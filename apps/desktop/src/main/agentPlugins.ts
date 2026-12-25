@@ -58,7 +58,7 @@ const home = (variable: string, fallback: string): string => process.env[variabl
 const PLUGIN_AGENTS: readonly PluginAgent[] = [
   { id: 'claude', name: 'Claude Code', file: () => path.join(home('CLAUDE_CONFIG_DIR', '.claude'), 'settings.json'), events: CLAUDE_HOOK_EVENTS },
   // The moments Codex's hooks reference lists that say what it is doing.
-  { id: 'codex', name: 'Codex', file: () => path.join(home('CODEX_HOME', '.codex'), 'hooks.json'), events: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'Stop', 'SessionEnd'] },
+  { id: 'codex', name: 'Codex', file: () => path.join(home('CODEX_HOME', '.codex'), 'hooks.json'), events: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Stop', 'SessionEnd'] },
   // Only the moments whose hooks decide nothing: one that answers whether a tool may run would have to say yes or no
   // for the user, and Cursor waits for no answer from these. It has no moment for waiting on the user's approval.
   {
@@ -74,7 +74,7 @@ const PLUGIN_AGENTS: readonly PluginAgent[] = [
     name: 'Antigravity CLI',
     shape: 'antigravity',
     file: () => path.join(os.homedir(), '.gemini', 'config', 'hooks.json'),
-    events: ['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop'],
+    events: ['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop'],
   },
   // Copilot's moments by their Claude Code names, under which it tells them in Claude Code's shape.
   { id: 'copilot', name: 'GitHub Copilot', file: () => path.join(home('COPILOT_HOME', '.copilot'), 'hooks', 'opengit.json'), source: copilotHooks(), mark: MARK },
@@ -90,7 +90,7 @@ const PLUGIN_AGENTS: readonly PluginAgent[] = [
 
 /** Copilot's hooks file of opengit's: a version, and the hook at each moment, as a command for its shell. */
 function copilotHooks(): string {
-  const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd']
+  const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd']
   const hook = { type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }
   return `${JSON.stringify({ version: 1, hooks: Object.fromEntries(events.map((event) => [event, [hook]])) }, null, 2)}\n`
 }

@@ -10,6 +10,12 @@ import {
   CLI_AGENT_STREAM_KIND,
   isCliAgentStatus,
   type CliAgentListFilter,
+  type CliAgentMessageKind,
+  type CliAgentMessageRecord,
+  type CliAgentMessageRole,
+  type CliAgentMessageStatus,
+  type CliAgentMessagesOptions,
+  type CliAgentMessagesPage,
   type CliAgentRecord,
   type CliAgentStatus,
   type EventBatch,
@@ -18,7 +24,7 @@ import {
 import { migrateDatabase, type Migration, type MigratorOptions } from './migrator'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 1
+export const OPENGIT_SCHEMA_VERSION = 2
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -68,6 +74,47 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         );
         CREATE INDEX IF NOT EXISTS idx_cli_agents_repo ON cli_agents(repo_path);
         CREATE INDEX IF NOT EXISTS idx_cli_agents_status ON cli_agents(status);
+      `)
+    },
+  },
+  {
+    version: 2,
+    description: 'Create cli_agent_messages, cli_agent_sync_state, and cli_agents message summary columns',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cli_agent_messages (
+          id            INTEGER PRIMARY KEY AUTOINCREMENT,
+          agent_id      TEXT NOT NULL REFERENCES cli_agents(id) ON DELETE CASCADE,
+          event_seq     INTEGER NOT NULL,
+          role          TEXT NOT NULL,
+          kind          TEXT NOT NULL,
+          text          TEXT NOT NULL DEFAULT '',
+          tool_name     TEXT,
+          tool_call_id  TEXT,
+          tool_input    TEXT,
+          tool_output   TEXT,
+          status        TEXT,
+          error         TEXT,
+          turn_id       TEXT,
+          source_key    TEXT,
+          at            INTEGER NOT NULL,
+          UNIQUE(agent_id, source_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_messages_agent ON cli_agent_messages(agent_id, id);
+
+        CREATE TABLE IF NOT EXISTS cli_agent_sync_state (
+          agent_id        TEXT PRIMARY KEY REFERENCES cli_agents(id) ON DELETE CASCADE,
+          harness_id      TEXT NOT NULL,
+          transcript_path TEXT NOT NULL,
+          byte_offset     INTEGER NOT NULL DEFAULT 0,
+          line_count      INTEGER NOT NULL DEFAULT 0,
+          last_turn_id    TEXT,
+          updated_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_sync_state_path ON cli_agent_sync_state(transcript_path);
+
+        ALTER TABLE cli_agents ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE cli_agents ADD COLUMN last_message_at INTEGER;
       `)
     },
   },
@@ -141,6 +188,16 @@ export interface EventsAfterOptions {
   limit?: number
 }
 
+export interface CliAgentSyncState {
+  agentId: string
+  harnessId: string
+  transcriptPath: string
+  byteOffset: number
+  lineCount: number
+  lastTurnId: string | null
+  updatedAt: number
+}
+
 /** Pluggable transactional projector for a stream `kind`. */
 export interface StreamProjector {
   readonly kind: string
@@ -161,6 +218,28 @@ function nullableString(value: unknown): string | null {
 
 function nullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value)
+}
+
+function validMessageRole(value: unknown): CliAgentMessageRole {
+  return value === 'user' || value === 'assistant' || value === 'tool' ? value : 'assistant'
+}
+
+function validMessageKind(value: unknown): CliAgentMessageKind {
+  return value === 'text' || value === 'thinking' || value === 'tool_call' || value === 'tool_result' ? value : 'text'
+}
+
+function validMessageStatus(value: unknown): CliAgentMessageStatus | null {
+  return value === 'done' || value === 'error' || value === 'aborted' || value === 'running' ? value : null
+}
+
+function stringifyToolPayload(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
 }
 
 function rowToEventStream(row: Record<string, unknown>): EventStreamRecord {
@@ -203,11 +282,96 @@ function rowToCliAgent(row: Record<string, unknown>): CliAgentRecord {
     harnessSessionId: nullableString(row.harness_session_id),
     status,
     activity: nullableString(row.activity),
+    messageCount: Number(row.message_count ?? 0),
+    lastMessageAt: nullableNumber(row.last_message_at),
     lastSeq: Number(row.last_seq),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     endedAt: nullableNumber(row.ended_at),
   }
+}
+
+function rowToCliAgentMessage(row: Record<string, unknown>): CliAgentMessageRecord {
+  return {
+    id: Number(row.id),
+    agentId: String(row.agent_id),
+    eventSeq: Number(row.event_seq),
+    role: validMessageRole(row.role),
+    kind: validMessageKind(row.kind),
+    text: typeof row.text === 'string' ? row.text : '',
+    toolName: nullableString(row.tool_name),
+    toolCallId: nullableString(row.tool_call_id),
+    toolInput: nullableString(row.tool_input),
+    toolOutput: nullableString(row.tool_output),
+    status: validMessageStatus(row.status),
+    error: nullableString(row.error),
+    turnId: nullableString(row.turn_id),
+    sourceKey: nullableString(row.source_key),
+    at: Number(row.at),
+  }
+}
+
+function rowToSyncState(row: Record<string, unknown>): CliAgentSyncState {
+  return {
+    agentId: String(row.agent_id),
+    harnessId: String(row.harness_id),
+    transcriptPath: String(row.transcript_path),
+    byteOffset: Number(row.byte_offset ?? 0),
+    lineCount: Number(row.line_count ?? 0),
+    lastTurnId: nullableString(row.last_turn_id),
+    updatedAt: Number(row.updated_at),
+  }
+}
+
+const MESSAGE_EVENT_SQL_LIST = `'agent_user_message', 'agent_assistant_message', 'agent_thinking', 'agent_tool_call', 'agent_tool_result'`
+
+function projectMessageRow(
+  db: SqliteDatabase,
+  event: StoredEvent,
+  row: {
+    role: CliAgentMessageRole
+    kind: CliAgentMessageKind
+    text: string
+    toolName: string | null
+    toolCallId: string | null
+    toolInput: string | null
+    toolOutput: string | null
+    status: CliAgentMessageStatus | null
+    error: string | null
+    turnId: string | null
+    sourceKey: string | null
+  },
+): void {
+  assertCliAgentRowExists(db, event.streamId, event.type)
+  db.prepare(`
+    INSERT OR IGNORE INTO cli_agent_messages (
+      agent_id, event_seq, role, kind, text, tool_name, tool_call_id,
+      tool_input, tool_output, status, error, turn_id, source_key, at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    event.streamId,
+    event.seq,
+    row.role,
+    row.kind,
+    row.text,
+    row.toolName,
+    row.toolCallId,
+    row.toolInput,
+    row.toolOutput,
+    row.status,
+    row.error,
+    row.turnId,
+    row.sourceKey,
+    event.at,
+  )
+  db.prepare(`
+    UPDATE cli_agents
+    SET message_count = (SELECT COUNT(*) FROM cli_agent_messages WHERE agent_id = ?),
+        last_message_at = (SELECT MAX(at) FROM cli_agent_messages WHERE agent_id = ?),
+        updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END,
+        last_seq = CASE WHEN ? > last_seq THEN ? ELSE last_seq END
+    WHERE id = ?
+  `).run(event.streamId, event.streamId, event.at, event.at, event.seq, event.seq, event.streamId)
 }
 
 function assertCliAgentRowExists(db: SqliteDatabase, streamId: string, eventType: string): Record<string, unknown> {
@@ -242,8 +406,9 @@ export const cliAgentProjector: StreamProjector = {
           INSERT INTO cli_agents (
             id, harness_id, repo_path, worktree_path, cwd, branch, task,
             session_name, harness_session_id, status, activity,
+            message_count, last_message_at,
             last_seq, created_at, updated_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, NULL)
           ON CONFLICT(id) DO UPDATE SET
             harness_id = excluded.harness_id,
             repo_path = excluded.repo_path,
@@ -255,6 +420,8 @@ export const cliAgentProjector: StreamProjector = {
             harness_session_id = excluded.harness_session_id,
             status = excluded.status,
             activity = excluded.activity,
+            message_count = 0,
+            last_message_at = NULL,
             last_seq = excluded.last_seq,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
@@ -351,6 +518,99 @@ export const cliAgentProjector: StreamProjector = {
         )
         return
       }
+      case 'agent_user_message': {
+        projectMessageRow(db, event, {
+          role: 'user',
+          kind: 'text',
+          text: typeof payload.text === 'string' ? payload.text : '',
+          toolName: null,
+          toolCallId: null,
+          toolInput: null,
+          toolOutput: null,
+          status: 'done',
+          error: null,
+          turnId: nullableString(payload.turnId),
+          sourceKey: nullableString(payload.sourceKey),
+        })
+        return
+      }
+      case 'agent_assistant_message': {
+        projectMessageRow(db, event, {
+          role: 'assistant',
+          kind: 'text',
+          text: typeof payload.text === 'string' ? payload.text : '',
+          toolName: null,
+          toolCallId: null,
+          toolInput: null,
+          toolOutput: null,
+          status: payload.intermediate === true ? 'running' : 'done',
+          error: null,
+          turnId: nullableString(payload.turnId),
+          sourceKey: nullableString(payload.sourceKey),
+        })
+        return
+      }
+      case 'agent_thinking': {
+        projectMessageRow(db, event, {
+          role: 'assistant',
+          kind: 'thinking',
+          text: typeof payload.text === 'string' ? payload.text : '',
+          toolName: null,
+          toolCallId: null,
+          toolInput: null,
+          toolOutput: null,
+          status: 'done',
+          error: null,
+          turnId: nullableString(payload.turnId),
+          sourceKey: nullableString(payload.sourceKey),
+        })
+        return
+      }
+      case 'agent_tool_call': {
+        projectMessageRow(db, event, {
+          role: 'assistant',
+          kind: 'tool_call',
+          text: '',
+          toolName: nullableString(payload.toolName) ?? '',
+          toolCallId: nullableString(payload.toolCallId),
+          toolInput: stringifyToolPayload(payload.input),
+          toolOutput: null,
+          status: 'running',
+          error: null,
+          turnId: nullableString(payload.turnId),
+          sourceKey: nullableString(payload.sourceKey),
+        })
+        return
+      }
+      case 'agent_tool_result': {
+        const isError = Boolean(payload.isError)
+        const output = stringifyToolPayload(payload.output)
+        const status = validMessageStatus(payload.status) ?? (isError ? 'error' : 'done')
+        const error = nullableString(payload.error) ?? (isError && output ? output : null)
+        projectMessageRow(db, event, {
+          role: 'tool',
+          kind: 'tool_result',
+          text: '',
+          toolName: nullableString(payload.toolName),
+          toolCallId: nullableString(payload.toolCallId),
+          toolInput: null,
+          toolOutput: output,
+          status,
+          error,
+          turnId: nullableString(payload.turnId),
+          sourceKey: nullableString(payload.sourceKey),
+        })
+        return
+      }
+      case 'agent_turn_completed': {
+        assertCliAgentRowExists(db, event.streamId, event.type)
+        db.prepare('UPDATE cli_agents SET updated_at = ?, last_seq = ? WHERE id = ?').run(
+          event.at,
+          event.seq,
+          event.streamId,
+        )
+        return
+      }
       default:
         throw new Error(`Unknown cli_agent event type "${event.type}" for stream "${event.streamId}".`)
     }
@@ -358,7 +618,25 @@ export const cliAgentProjector: StreamProjector = {
 
   getStreamLastSeq(db, streamId) {
     const row = db.prepare('SELECT last_seq FROM cli_agents WHERE id = ?').get(streamId)
-    return row ? Number(row.last_seq) : 0
+    if (!row) return 0
+    const agentLastSeq = Number(row.last_seq)
+    const missingMsg = db
+      .prepare(`
+        SELECT MIN(e.seq) AS min_seq
+        FROM events e
+        WHERE e.stream_id = ?
+          AND e.type IN (${MESSAGE_EVENT_SQL_LIST})
+          AND NOT EXISTS (
+            SELECT 1 FROM cli_agent_messages m
+            WHERE m.agent_id = e.stream_id
+              AND (m.event_seq = e.seq OR (json_extract(e.payload, '$.sourceKey') IS NOT NULL AND m.source_key = json_extract(e.payload, '$.sourceKey')))
+          )
+      `)
+      .get(streamId)
+    if (missingMsg?.min_seq !== null && missingMsg?.min_seq !== undefined) {
+      return Math.min(agentLastSeq, Math.max(0, Number(missingMsg.min_seq) - 1))
+    }
+    return agentLastSeq
   },
 
   getRecoveryCursor(db) {
@@ -380,6 +658,20 @@ export const cliAgentProjector: StreamProjector = {
         )
       `)
       .get()
+    const missingMessagesRow = db
+      .prepare(`
+        SELECT MIN(e.seq) AS min_seq
+        FROM events e
+        JOIN event_streams s ON s.stream_id = e.stream_id
+        WHERE s.kind = ?
+          AND e.type IN (${MESSAGE_EVENT_SQL_LIST})
+          AND NOT EXISTS (
+            SELECT 1 FROM cli_agent_messages m
+            WHERE m.agent_id = e.stream_id
+              AND (m.event_seq = e.seq OR (json_extract(e.payload, '$.sourceKey') IS NOT NULL AND m.source_key = json_extract(e.payload, '$.sourceKey')))
+          )
+      `)
+      .get(CLI_AGENT_STREAM_KIND)
 
     const candidates: number[] = []
     if (missingRow?.min_seq !== null && missingRow?.min_seq !== undefined) {
@@ -387,6 +679,9 @@ export const cliAgentProjector: StreamProjector = {
     }
     if (laggingRow?.min_last_seq !== null && laggingRow?.min_last_seq !== undefined) {
       candidates.push(Math.max(0, Number(laggingRow.min_last_seq)))
+    }
+    if (missingMessagesRow?.min_seq !== null && missingMessagesRow?.min_seq !== undefined) {
+      candidates.push(Math.max(0, Number(missingMessagesRow.min_seq) - 1))
     }
     if (candidates.length === 0) return null
     return Math.min(...candidates)
@@ -405,9 +700,21 @@ export interface OpengitDb {
   eventsAfter(seq: number, options?: EventsAfterOptions): StoredEvent[]
   streamEvents(streamId: string, afterSeqInStream?: number): StoredEvent[]
   recoverProjections(): { replayed: number }
+  rebuildCliAgentProjections(): { replayed: number }
   getCliAgent(id: string): CliAgentRecord | null
   listCliAgents(filter?: CliAgentListFilter): CliAgentRecord[]
   getCliAgentsSnapshot(filter?: CliAgentListFilter): { watermark: number; agents: CliAgentRecord[] }
+  listCliAgentMessages(agentId: string, options?: CliAgentMessagesOptions): CliAgentMessagesPage
+  getCliAgentMessage(agentId: string, messageId: number): CliAgentMessageRecord | null
+  getKnownSourceKeys(agentId: string, options?: { harnessSessionId?: string | null; transcriptPath?: string | null }): Set<string>
+  getInitialTaskMessage(
+    agentId: string,
+    options?: { harnessSessionId?: string | null; transcriptPath?: string | null },
+  ): { initialTask: CliAgentMessageRecord | null; hasOtherUserMessages: boolean; fromEarlierAgent: boolean }
+  hasEarlierAgentForSession(harnessSessionId: string, excludeAgentId?: string): boolean
+  getSyncState(agentId: string): CliAgentSyncState | null
+  upsertSyncState(state: CliAgentSyncState): void
+  listSyncStates(): CliAgentSyncState[]
   close(): void
 }
 
@@ -447,6 +754,21 @@ export function createOpengitDbHandle(
     ORDER BY seq_in_stream ASC
   `)
   const stmtGetCliAgent = db.prepare('SELECT * FROM cli_agents WHERE id = ?')
+  const stmtGetCliAgentMessage = db.prepare('SELECT * FROM cli_agent_messages WHERE agent_id = ? AND id = ?')
+  const stmtGetSyncState = db.prepare('SELECT * FROM cli_agent_sync_state WHERE agent_id = ?')
+  const stmtListSyncStates = db.prepare('SELECT * FROM cli_agent_sync_state ORDER BY updated_at DESC')
+  const stmtUpsertSyncState = db.prepare(`
+    INSERT INTO cli_agent_sync_state (
+      agent_id, harness_id, transcript_path, byte_offset, line_count, last_turn_id, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      harness_id = excluded.harness_id,
+      transcript_path = excluded.transcript_path,
+      byte_offset = excluded.byte_offset,
+      line_count = excluded.line_count,
+      last_turn_id = excluded.last_turn_id,
+      updated_at = excluded.updated_at
+  `)
 
   function readGlobalWatermark(): number {
     const row = stmtGlobalWatermark.get()
@@ -624,6 +946,36 @@ export function createOpengitDbHandle(
         'IMMEDIATE',
       )
     },
+    rebuildCliAgentProjections() {
+      return withTransaction(
+        db,
+        () => {
+          const savedSyncStates = stmtListSyncStates.all().map(rowToSyncState)
+          db.exec('DELETE FROM cli_agent_messages; DELETE FROM cli_agents;')
+          const events = queryEventsAfter(0, { kind: CLI_AGENT_STREAM_KIND })
+          let replayed = 0
+          for (const event of events) {
+            cliAgentProjector.apply(db, event)
+            replayed++
+          }
+          for (const state of savedSyncStates) {
+            if (stmtGetCliAgent.get(state.agentId)) {
+              stmtUpsertSyncState.run(
+                state.agentId,
+                state.harnessId,
+                state.transcriptPath,
+                state.byteOffset,
+                state.lineCount,
+                state.lastTurnId,
+                state.updatedAt,
+              )
+            }
+          }
+          return { replayed }
+        },
+        'IMMEDIATE',
+      )
+    },
     getCliAgent(id) {
       const row = stmtGetCliAgent.get(id)
       return row ? rowToCliAgent(row) : null
@@ -634,6 +986,143 @@ export function createOpengitDbHandle(
         watermark: readGlobalWatermark(),
         agents: queryCliAgents(filter),
       }))
+    },
+    listCliAgentMessages(agentId, queryOptions = {}) {
+      const safeAfterId =
+        queryOptions.afterId !== undefined && Number.isFinite(queryOptions.afterId)
+          ? Math.max(0, Math.floor(queryOptions.afterId))
+          : 0
+      const hasLimit =
+        queryOptions.limit !== undefined && Number.isFinite(queryOptions.limit) && queryOptions.limit > 0
+      const limit = hasLimit ? Math.floor(queryOptions.limit!) : null
+      const rows =
+        limit !== null
+          ? db
+              .prepare(`
+                SELECT * FROM cli_agent_messages
+                WHERE agent_id = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+              `)
+              .all(agentId, safeAfterId, limit + 1)
+          : db
+              .prepare(`
+                SELECT * FROM cli_agent_messages
+                WHERE agent_id = ? AND id > ?
+                ORDER BY id ASC
+              `)
+              .all(agentId, safeAfterId)
+      const hasMore = limit !== null && rows.length > limit
+      const pageRows = hasMore ? rows.slice(0, limit!) : rows
+      const messages = pageRows.map(rowToCliAgentMessage)
+      const nextAfterId = messages.length > 0 ? messages[messages.length - 1].id : null
+      return { messages, hasMore, nextAfterId }
+    },
+    getCliAgentMessage(agentId, messageId) {
+      if (!Number.isInteger(messageId) || messageId < 1) return null
+      const row = stmtGetCliAgentMessage.get(agentId, messageId)
+      return row ? rowToCliAgentMessage(row) : null
+    },
+    getKnownSourceKeys(agentId, keyOptions = {}) {
+      const sessionId = keyOptions.harnessSessionId?.trim() || null
+      const transcriptPath = keyOptions.transcriptPath?.trim() || null
+      const rows = db
+        .prepare(`
+          SELECT DISTINCT m.source_key AS source_key
+          FROM cli_agent_messages m
+          WHERE m.source_key IS NOT NULL
+            AND (
+              m.agent_id = ?
+              OR (? IS NOT NULL AND m.agent_id IN (
+                SELECT id FROM cli_agents WHERE harness_session_id = ? AND id != ?
+              ))
+              OR (? IS NOT NULL AND m.agent_id IN (
+                SELECT agent_id FROM cli_agent_sync_state WHERE transcript_path = ? AND agent_id != ?
+              ))
+            )
+        `)
+        .all(agentId, sessionId, sessionId, agentId, transcriptPath, transcriptPath, agentId)
+      const keys = new Set<string>()
+      for (const row of rows) {
+        if (typeof row.source_key === 'string') keys.add(row.source_key)
+      }
+      return keys
+    },
+    getInitialTaskMessage(agentId, taskOptions = {}) {
+      const ownInitialRow = db
+        .prepare("SELECT * FROM cli_agent_messages WHERE agent_id = ? AND source_key = 'initial-task' LIMIT 1")
+        .get(agentId)
+      const otherRow = db
+        .prepare(
+          "SELECT 1 AS found FROM cli_agent_messages WHERE agent_id = ? AND role = 'user' AND (source_key IS NULL OR source_key != 'initial-task') LIMIT 1",
+        )
+        .get(agentId)
+      if (ownInitialRow) {
+        return {
+          initialTask: rowToCliAgentMessage(ownInitialRow),
+          hasOtherUserMessages: Boolean(otherRow?.found),
+          fromEarlierAgent: false,
+        }
+      }
+      const sessionId = taskOptions.harnessSessionId?.trim() || null
+      const transcriptPath = taskOptions.transcriptPath?.trim() || null
+      if (sessionId || transcriptPath) {
+        const earlierInitialRow = db
+          .prepare(`
+            SELECT m.*
+            FROM cli_agent_messages m
+            WHERE m.source_key = 'initial-task'
+              AND (
+                (? IS NOT NULL AND m.agent_id IN (
+                  SELECT id FROM cli_agents WHERE harness_session_id = ? AND id != ?
+                ))
+                OR (? IS NOT NULL AND m.agent_id IN (
+                  SELECT agent_id FROM cli_agent_sync_state WHERE transcript_path = ? AND agent_id != ?
+                ))
+              )
+            ORDER BY m.id ASC
+            LIMIT 1
+          `)
+          .get(sessionId, sessionId, agentId, transcriptPath, transcriptPath, agentId)
+        if (earlierInitialRow) {
+          return {
+            initialTask: rowToCliAgentMessage(earlierInitialRow),
+            hasOtherUserMessages: Boolean(otherRow?.found),
+            fromEarlierAgent: true,
+          }
+        }
+      }
+      return {
+        initialTask: null,
+        hasOtherUserMessages: Boolean(otherRow?.found),
+        fromEarlierAgent: false,
+      }
+    },
+    hasEarlierAgentForSession(harnessSessionId, excludeAgentId) {
+      const trimmed = harnessSessionId.trim()
+      if (!trimmed) return false
+      const row = excludeAgentId
+        ? db.prepare('SELECT 1 AS found FROM cli_agents WHERE harness_session_id = ? AND id != ? LIMIT 1').get(trimmed, excludeAgentId)
+        : db.prepare('SELECT 1 AS found FROM cli_agents WHERE harness_session_id = ? LIMIT 1').get(trimmed)
+      return Boolean(row?.found)
+    },
+    getSyncState(agentId) {
+      const row = stmtGetSyncState.get(agentId)
+      return row ? rowToSyncState(row) : null
+    },
+    upsertSyncState(state) {
+      stmtUpsertSyncState.run(
+        state.agentId,
+        state.harnessId,
+        state.transcriptPath,
+        state.byteOffset,
+        state.lineCount,
+        state.lastTurnId,
+        state.updatedAt,
+      )
+    },
+    listSyncStates() {
+      return stmtListSyncStates.all().map(rowToSyncState)
     },
     close() {
       db.close()

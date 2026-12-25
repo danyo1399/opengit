@@ -1,0 +1,112 @@
+---
+status: implemented
+tags: ["#app", "#agents", "#sqlite", "#migrations", "#terminal", "#profiles", "#preferences"]
+created: 2026-12-25
+updated: 2026-12-25
+related: [docs/specs/cli-agent-event-persistence.md, docs/specs/app/sqlite-migrations.md]
+---
+
+# CLI agent conversation recording
+
+## Context
+
+`opengit.sqlite` records CLI agent lifecycle events in per-agent `cli_agent` event streams and projects live metadata into `cli_agents`, as defined in [cli-agent-event-persistence.md](docs/specs/cli-agent-event-persistence.md). However, the actual conversation — user prompts, intermediate and final assistant responses, reasoning/thinking blocks, tool calls, and tool results — was previously left solely inside each harness's private storage, while status hooks overwrote a single note file and truncated prompts and details for compact display.
+
+This spec defines the conversation recording pipeline for CLI agents running in opengit terminals: lossless hook event spooling, per-harness transcript adapters with incremental tailing and hook-payload fallback, six conversation event types appended to each agent's `cli_agent` stream, the schema v2 `cli_agent_messages` projection, a paginated IPC read API for downstream GUI and bot-management consumers, and a privacy preference toggle.
+
+## Goals
+
+- Capture full, untruncated CLI agent conversations (user messages, intermediate and final assistant messages, thinking/reasoning when provided, tool calls with full input, tool results with full output/status/error, and turn completion markers) into each agent's `cli_agent` event stream in `opengit.sqlite`.
+- Project conversation events atomically into `cli_agent_messages` (schema v2) and maintain list-level summary fields (`messageCount`, `lastMessageAt`) on `cli_agents`.
+- Support native transcript adapters for all seven supported harnesses (`claude`, `codex`, `copilot`, `cursor`, `antigravity`, `pi`, `opencode`) with incremental tailing, lossless hook spooling, deduplication across restarts and resumed sessions, and graceful hook-payload fallback when transcripts are unavailable.
+- Expose a typed IPC read API (`cliAgents.messages` and `cliAgents.readMessage`) for follow-up GUI and bot-management features.
+- Provide a Preferences toggle (enabled by default) to stop recording new CLI agent conversations while preserving existing local rows.
+
+## Non-goals
+
+- Rendering a CLI-agent conversation GUI or session timeline view.
+- Adding bot tools to inspect, start, resume, stop, message, or steer CLI agents.
+- Full-text search across CLI-agent messages, automatic retention/pruning policies, or clear-history UI.
+- Migrating built-in Agent Chat or Bot transcripts (this spec covers CLI agents only).
+- Redacting or uploading conversation content to remote services.
+
+## Functional requirements
+
+- **FR-1** — Every recorded CLI agent conversation item must preserve full, untruncated text, thinking content, tool arguments, and tool outputs in both the `events` log and the `cli_agent_messages` projection. Conversation capture must never reuse truncated status summary strings.
+- **FR-2** — Conversation capture must record user prompts, intermediate and final assistant messages, thinking/reasoning blocks (as `kind: 'thinking'` when exposed by the harness), tool calls with full inputs, tool results with full outputs/status/error, and turn completion markers (`done`, `failed`, `aborted`). System prompts, developer prompts, and harness housekeeping metadata must be excluded.
+- **FR-3** — When a CLI agent session is launched with an initial task (`agent.task`), that task must be recorded once as an initial user message unless the session is resuming an existing harness session or the captured transcript already contains that initial user message (deduplicated).
+- **FR-4** — Hook and plugin delivery for CLI agents running in opengit terminals must use an append-only event spool alongside the live status note so rapid back-to-back hook events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`, etc.) are not lost by overwriting, while live status updates remain backward-compatible.
+- **FR-5** — Per-harness transcript adapters must support all seven supported harnesses (`claude`, `codex`, `copilot`, `cursor`, `antigravity`, `pi`, `opencode`), translating native transcript or event-stream records into canonical timeline items with stable native deduplication keys.
+- **FR-6** — Transcript synchronization must tail transcript files incrementally using per-agent watermarks and run on hook triggers, debounced filesystem watch updates while live, final sync on `SessionEnd` or terminal close, and startup catch-up on application launch.
+- **FR-7** — Deduplication must prevent re-recording previously stored items across repeated sync triggers, application restarts, and resumed sessions (a resumed session referencing the same harness session or transcript file must not duplicate items already recorded under an earlier agent record).
+- **FR-8** — When a harness's transcript file is missing, unreported, unreadable, or unparseable, capture must fall back gracefully to lossless hook payloads without failing terminal operation, and must surface transcript read/parse failures in the activity log.
+- **FR-9** — Recording of CLI agent conversations must be enabled by default and controlled by a per-profile Preferences toggle (**Agents › Record CLI agent conversations**). When disabled, new conversation events and `cli_agent_messages` rows must not be appended (while agent lifecycle/status events may continue), and existing stored messages must remain intact.
+- **FR-10** — The main process must expose a typed IPC read API supporting cursor-paginated message listing (`cliAgents.messages(agentId, { afterId?, limit? })`) and single-message lookup (`cliAgents.readMessage(agentId, messageId)`), and `cli_agents` snapshots must include `messageCount` and `lastMessageAt`.
+- **FR-11** — `cli_agent_messages` and `cli_agents` message summary counts must be fully rebuildable by replaying `cli_agent` streams from `events`.
+
+### Per-harness coverage matrix
+
+Coverage applies to sessions running inside opengit terminals with hooks/plugins enabled (or OpenCode launched from opengit with its standalone plugin).
+
+| Harness | Primary source | User prompts | Intermediate + final assistant text | Thinking / reasoning | Tool calls (full input) | Tool results (full output/error) | Known coverage gaps / fallback |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `claude` | Native JSONL (`transcript_path`) | Full | Full | Full (`thinking` blocks) | Full | Full | Falls back to spooled hook payloads (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `StopFailure`) if transcript is unavailable; hook fallback lacks thinking and intermediate assistant messages. |
+| `codex` | Native rollout JSONL (`transcript_path`) | Full | Full | Readable reasoning summary/text (`reasoning` items) | Full (`function_call` / `custom_tool_call` / `local_shell_call`) | Full (`*_output` items) | Encrypted-only reasoning blobs without plaintext summary are skipped. Falls back to spooled hook payloads if rollout file is unavailable. |
+| `copilot` | Native event JSONL (`transcript_path`) | Full | Full | Full when `assistant.reasoning` / `reasoningText` is present | Full | Full | Hook-only fallback (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `ErrorOccurred`) when Copilot does not emit `transcript_path` or transcript file is absent; hook fallback lacks thinking and intermediate assistant text. |
+| `cursor` | Native transcript JSONL (`transcript_path`) | Full | Full | Full when `thinking` / `reasoning` content blocks are present | Full | Full | Hook-only fallback (`beforeSubmitPrompt`, `postToolUse`, `stop`) when transcript is absent; Cursor hooks omit `preToolUse` (by design, to avoid answering tool permissions) and omit assistant response body on `stop`. |
+| `antigravity` | Native JSONL (`transcript_full.jsonl` preferred over compact `transcript.jsonl` via `transcriptPath`) | Full | Full | Full when thought/thinking parts are present | Full | Full | Falls back to spooled hook payloads (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) when transcript is unavailable; hook fallback omits thinking and final assistant text. |
+| `pi` | Native session JSONL (`transcript_path` from `sessionManager.getSessionFile()`) | Full | Full | Full (`thinking` content blocks) | Full | Full | For ephemeral `--no-session` runs without a session file, falls back to spooled extension events (`before_agent_start`, `tool_execution_start`, `tool_execution_end`, `agent_end` messages, `agent_settled`). |
+| `opencode` | Standalone plugin event stream (spooled via `OPENGIT_AGENT_SPOOL`) + optional transcript JSONL | Full | Full (`session.text.ended` + final `Stop`) | Full when `session.reasoning.ended` / `session.thinking.ended` events are emitted | Full | Full when tool completion/failure events are emitted | Limited to OpenCode sessions started from opengit (`--standalone`); externally started OpenCode instances share a background service outside opengit's terminal environment. |
+
+## Technical requirements
+
+- **TR-1** — Migration v2 (`OPENGIT_SCHEMA_VERSION = 2`) must be non-destructive, upgrading v1 `opengit.sqlite` databases in place by creating `cli_agent_messages` with `UNIQUE(agent_id, source_key)` and index `idx_cli_agent_messages_agent(agent_id, id)`, adding `message_count INTEGER NOT NULL DEFAULT 0` and `last_message_at INTEGER` to `cli_agents`, and creating operational watermark storage for incremental transcript tailing.
+- **TR-2** — The `cli_agent` event taxonomy must add six event types appended via the existing single-writer `BEGIN IMMEDIATE` transaction and `events:batch` broadcast:
+  - `agent_user_message`: `{ text, turnId, sourceKey }`
+  - `agent_assistant_message`: `{ text, turnId, intermediate?, sourceKey }`
+  - `agent_thinking`: `{ text, turnId, sourceKey }`
+  - `agent_tool_call`: `{ toolName, toolCallId, input, turnId, sourceKey }`
+  - `agent_tool_result`: `{ toolCallId, toolName?, output, isError, status, error?, turnId, sourceKey }`
+  - `agent_turn_completed`: `{ turnId, status: 'done' | 'failed' | 'aborted', error? }`
+- **TR-3** — Event insertion into `events`, row insertion into `cli_agent_messages`, and summary updates on `cli_agents` (`message_count`, `last_message_at`, `updated_at`, `last_seq`) must commit atomically in the same SQLite transaction. Tool calls and tool results must be projected as separate rows linked by `tool_call_id`.
+- **TR-4** — The shared pure event folder and renderer `cliAgents` store must fold all six new event types deterministically, matching the SQLite projector's `messageCount`, `lastMessageAt`, `updatedAt`, and `lastSeq` without breaking `events:batch` watermark reconciliation.
+- **TR-5** — Incremental transcript reads must seek from the stored byte offset rather than re-reading entire files on every trigger, safely handle partial trailing lines during live writes, reset cleanly if a file shrinks/rotates, and debounce live filesystem watch triggers while always flushing immediately on session end or terminal close.
+- **TR-6** — Degraded database mode must preserve existing safety guarantees: `cliAgents.messages` returns an empty page, `cliAgents.readMessage` returns `null`, and passive capture triggers fail safely without breaking terminal operation.
+- **TR-7** — Unit tests must cover all seven harness transcript fixtures (extraction, ordering, full untruncated large payloads, system/developer exclusion, dedupe keys), incremental multi-trigger sync, restart catch-up, resumed-session cross-agent dedupe, atomic projection and rebuild-from-events equivalence, event folder and store updates, initial `agent.task` recording and dedupe, Preferences toggle gating, paginated read API, v1 → v2 migration, lossless hook spooling, and missing/unparseable transcript fallback.
+- **TR-8** — End-to-end tests against a real Electron app and Git repository must launch a CLI agent in a built-in terminal, execute a multi-step turn with thinking/intermediate text/tool call/tool result/final response, verify `events` and `cli_agent_messages` hold untruncated payloads, and verify persistence across app restart through the IPC read API.
+
+## Constraints
+
+### Functional constraints
+
+- **C-1** — All recorded CLI agent conversations must remain strictly local to the active profile's `opengit.sqlite` database; no network transmission, telemetry, or automatic redaction is performed.
+- **C-2** — Disabling the recording toggle must never delete previously recorded rows or break live agent status reporting.
+
+### Technical constraints
+
+- **C-3** — Must run on Node 22+ and Electron using the existing SQLite driver abstraction with no new native dependencies.
+- **C-4** — Hook commands installed in external harness configs must continue exiting `0` cleanly and silently outside opengit terminals (and returning valid JSON on stdout for Antigravity CLI hooks) so harness execution is never blocked.
+
+## Acceptance criteria
+
+| Requirement | How it is shown |
+| --- | --- |
+| FR-1 | Unit tests with multi-kilobyte/100 KB+ prompt, assistant, thinking, tool input, and tool output payloads confirming exact untruncated equality in `events` and `cli_agent_messages`, plus E2E verification |
+| FR-2 | Adapter unit tests across all seven harnesses verifying user, intermediate/final assistant, thinking, tool call, tool result, and turn completion capture while excluding system/developer/metadata entries |
+| FR-3 | Unit tests verifying initial `agent.task` records once on launch and is deduplicated when the transcript contains the same prompt or when resuming an existing session |
+| FR-4 | Unit tests verifying lossless append-only hook spooling delivers rapid back-to-back hook events (`PreToolUse`, `PostToolUse`, `Stop`, etc.) in order while keeping live status intact |
+| FR-5 | Per-harness fixture unit tests for `claude`, `codex`, `copilot`, `cursor`, `antigravity`, `pi`, and `opencode` |
+| FR-6 | Unit tests covering incremental byte-offset tailing across repeated writes, partial-line safety, debounced live watch, final sync on close/SessionEnd, and startup catch-up |
+| FR-7 | Unit tests covering repeated syncs, restart catch-up, and resumed-session deduplication across earlier and newer agent records |
+| FR-8 | Unit tests with missing and corrupt transcripts confirming graceful hook-payload fallback and activity error logging without throwing |
+| FR-9 | Unit tests verifying default-enabled setting, disabled toggle suppressing new conversation events/rows while keeping existing rows and lifecycle events, and Preferences UI toggle |
+| FR-10 | Unit tests and E2E test verifying `cliAgents.messages` pagination (`afterId`, `limit`, `hasMore`, `nextAfterId`), `cliAgents.readMessage`, and `messageCount`/`lastMessageAt` snapshot fields |
+| FR-11 | Unit test wiping `cli_agent_messages` / `cli_agents` and rebuilding from `events`, asserting exact row-for-row and snapshot equivalence |
+| TR-1 | Unit test migrating a real v1 `opengit.sqlite` database to v2 and verifying new tables, columns, indexes, `UNIQUE(agent_id, source_key)`, and preserved v1 data |
+| TR-2 | Unit tests verifying all six new event types commit through the single-writer transaction and broadcast via `events:batch` |
+| TR-3 | Unit tests verifying atomic rollback when projection fails and separate `tool_call` / `tool_result` rows linked by `tool_call_id` |
+| TR-4 | Unit tests verifying `applyCliAgentEvent` and `cliAgentsStore` fold all six event types identically to SQLite without breaking `events:batch` reconciliation |
+| TR-5 | Unit tests verifying byte-offset seeking without full re-reads, partial trailing line buffering, file shrink reset, and immediate flush on session end |
+| TR-6 | Unit test in degraded database mode verifying empty `messages` page, `null` `readMessage`, and non-throwing capture hooks |
+| TR-7 | Passing desktop unit test suite |
+| TR-8 | Passing Electron E2E test suite verifying full multi-step conversation recording and read-API persistence across app restart |

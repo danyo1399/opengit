@@ -132,6 +132,10 @@ export async function loadSettings(): Promise<AppSettings> {
         typeof cleanAgents.switchWorktreeOnSessionStart === 'boolean'
           ? cleanAgents.switchWorktreeOnSessionStart
           : base.agents.switchWorktreeOnSessionStart,
+      recordConversations:
+        typeof cleanAgents.recordConversations === 'boolean'
+          ? cleanAgents.recordConversations
+          : base.agents.recordConversations,
       chatAccess: validAgentAccess(rawAccess),
       chatMinimalView: typeof cleanAgents.chatMinimalView === 'boolean' ? cleanAgents.chatMinimalView : base.agents.chatMinimalView,
       chatSessionsSidebar: typeof cleanAgents.chatSessionsSidebar === 'boolean' ? cleanAgents.chatSessionsSidebar : base.agents.chatSessionsSidebar,

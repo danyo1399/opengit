@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agents", "#sqlite", "#migrations", "#terminal", "#profiles"]
 created: 2026-12-22
-updated: 2026-12-22
-related: [docs/specs/app/sqlite-migrations.md, docs/specs/global-agents-indicator.md]
+updated: 2026-12-25
+related: [docs/specs/app/sqlite-migrations.md, docs/specs/app/cli-agent-conversations.md, docs/specs/global-agents-indicator.md]
 ---
 
 # General opengit database and CLI agent event persistence
@@ -24,7 +24,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 
 ## Non-goals
 
-- Storing full agent conversation transcripts (harnesses persist their own transcripts; this registry records lifecycle state only).
+- Storing full agent conversation transcripts (covered separately in [cli-agent-conversations.md](docs/specs/app/cli-agent-conversations.md); this spec covers the v1 lifecycle registry spine).
 - Importing existing saved agent session entries from the legacy JSON list.
 - Rewiring the global agents indicator or running-agents panel derivation to read from `cli_agents`.
 - Event retention or pruning policies (events are retained unbounded in v1).

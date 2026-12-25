@@ -2099,6 +2099,12 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
           value={agents.switchWorktreeOnSessionStart}
           onChange={(switchWorktreeOnSessionStart) => void update({ agents: { switchWorktreeOnSessionStart } })}
         />
+        <SwitchRow
+          label="Record CLI agent conversations"
+          hint="Save full prompts, assistant responses, thinking, and tool calls from coding agents running in opengit terminals to the local profile database. Turning this off keeps existing history and stops recording new messages."
+          value={agents.recordConversations}
+          onChange={(recordConversations) => void update({ agents: { recordConversations } })}
+        />
         <Row label="Default coding agent" hint="The one the Start button of the Agents view starts. Starting another from the dialog makes it the default.">
           <Select
             aria-label="Default coding agent"

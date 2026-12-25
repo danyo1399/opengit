@@ -68,7 +68,14 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
       }),
     }))
   }
-  const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
+  const agents: AgentSettings = {
+    ...current.agents,
+    ...(patch.agents ?? {}),
+    recordConversations:
+      typeof patch.agents?.recordConversations === 'boolean'
+        ? patch.agents.recordConversations
+        : current.agents.recordConversations,
+  }
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
   }
@@ -441,6 +448,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   agents: {
     showWorktreeWip: true,
     switchWorktreeOnSessionStart: true,
+    recordConversations: true,
     setupCommands: {},
     defaultAgent: '',
     chatAccess: 'ask',

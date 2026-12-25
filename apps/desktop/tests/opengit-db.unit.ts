@@ -89,14 +89,14 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, cli_agents, and required indexes via migrateDatabase() v1', async () => {
+  it('creates event_streams, events, cli_agents, cli_agent_messages, cli_agent_sync_state, and required indexes via migrateDatabase() v2', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(1)
-    expect(handle.getSchemaVersion()).toBe(1)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(2)
+    expect(handle.getSchemaVersion()).toBe(2)
     expect(handle.getJournalMode()).toBe('wal')
 
     const inspect = openSqliteConnection(dbPath)
@@ -105,13 +105,19 @@ describe('main/db/opengitDb schema & migration integration', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
       .all()
       .map((row) => String(row.name))
-    expect(tables).toEqual(['cli_agents', 'event_streams', 'events'])
+    expect(tables).toEqual(['cli_agent_messages', 'cli_agent_sync_state', 'cli_agents', 'event_streams', 'events'])
 
     const indexes = inspect
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name ASC")
       .all()
       .map((row) => String(row.name))
-    expect(indexes).toEqual(['idx_cli_agents_repo', 'idx_cli_agents_status', 'idx_events_stream_seq'])
+    expect(indexes).toEqual([
+      'idx_cli_agent_messages_agent',
+      'idx_cli_agent_sync_state_path',
+      'idx_cli_agents_repo',
+      'idx_cli_agents_status',
+      'idx_events_stream_seq',
+    ])
 
     // Verify CHECK (status IN ('idle', 'working')) constraint at the SQLite level.
     const streamId = generateUuidV7()
@@ -174,15 +180,16 @@ describe('main/db/opengitDb schema & migration integration', () => {
     closeables.push(() => conn.close())
     configureSqliteConnection(conn)
 
+    const nextVersion = OPENGIT_SCHEMA_VERSION + 1
     const migrations: Migration[] = [
       ...OPENGIT_MIGRATIONS,
       {
-        version: 2,
-        description: 'failing destructive v2',
+        version: nextVersion,
+        description: `failing destructive v${nextVersion}`,
         destructive: true,
         up({ db }) {
           db.exec('DELETE FROM cli_agents;')
-          throw new Error('destructive v2 failed')
+          throw new Error(`destructive v${nextVersion} failed`)
         },
       },
     ]
@@ -195,9 +202,9 @@ describe('main/db/opengitDb schema & migration integration', () => {
         backup: { mode: 'destructive-only', dir: backupDir, keepFailures: 3 },
         now: () => 25_000,
       }),
-    ).toThrow(/destructive v2 failed/)
+    ).toThrow(new RegExp(`destructive v${nextVersion} failed`))
 
-    expect(getUserVersion(conn)).toBe(1)
+    expect(getUserVersion(conn)).toBe(OPENGIT_SCHEMA_VERSION)
     expect(Number(conn.prepare('SELECT COUNT(*) AS c FROM cli_agents').get()?.c)).toBe(1)
     const snapshots = listBackupSnapshots(backupDir, 'opengit')
     expect(snapshots).toHaveLength(1)
@@ -554,6 +561,7 @@ describe('main/cliAgents service lifecycle & degraded mode', () => {
     expect(stream.map((e) => e.type)).toEqual([
       'agent_created',
       'agent_started',
+      'agent_user_message', // initial launch task recorded once
       'agent_metadata_updated', // harnessSessionId
       'agent_status_changed', // idle
       'agent_activity_updated', // Waiting for a task

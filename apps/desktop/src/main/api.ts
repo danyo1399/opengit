@@ -138,6 +138,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     emitEvent: broadcast,
   })
+  cliAgentsService.setRecordingEnabled(initialSettings.agents.recordConversations)
   cliAgentsService.open()
   const databaseService = createDatabaseService({
     dataDir: () => activeProfileDataDir(),
@@ -149,6 +150,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       sessionId: note.sessionId,
       prompt: note.prompt,
       reason: note.reason,
+      rawNote: note.rawNote,
     }),
   )
   const terminal = createTerminalApi({ cliAgents: cliAgentsService.terminalHooks })
@@ -213,6 +215,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
+      cliAgentsService.setRecordingEnabled(settings.agents.recordConversations)
       liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       const nextIgnoredPatternsKey = settings.agents.ignoredArtifactPatterns.join('\0')

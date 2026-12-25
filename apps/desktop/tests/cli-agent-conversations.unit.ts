@@ -1,0 +1,1002 @@
+import { promises as fs, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  applyCliAgentEvent,
+  CLI_AGENT_STREAM_KIND,
+  type CliAgentRecord,
+  type EventBatch,
+  type StoredEvent,
+} from '../src/shared/cliAgents'
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
+import { generateUuidV7 } from '../src/shared/uuid'
+import { activityLog, clearActivity } from '../src/main/activity'
+import {
+  getTranscriptAdapter,
+  listRegisteredTranscriptAdapters,
+  readTranscriptIncremental,
+} from '../src/main/cliAgentTranscript'
+import { createCliAgentsService } from '../src/main/cliAgents'
+import { clearDatabaseAlerts } from '../src/main/db/alerts'
+import { migrateDatabase } from '../src/main/db/migrator'
+import { OPENGIT_MIGRATIONS, OPENGIT_SCHEMA_VERSION, openOpengitDb } from '../src/main/db/opengitDb'
+import { configureSqliteConnection, getUserVersion, openSqliteConnection } from '../src/main/db/sqlite'
+
+vi.mock('@renderer/api/client', () => ({
+  api: {
+    cliAgents: {
+      snapshot: vi.fn(),
+    },
+    events: {
+      eventsAfter: vi.fn(),
+    },
+  },
+}))
+
+const { createCliAgentsStore } = await import('@renderer/state/cliAgentsStore')
+
+const tempDirs: string[] = []
+const closeables: Array<() => void> = []
+
+async function makeTempDir(prefix = 'opengit-conv-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  for (const close of closeables.splice(0).reverse()) {
+    try {
+      close()
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+  clearActivity('application')
+  clearDatabaseAlerts()
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+describe('cliAgentTranscript per-harness adapters', () => {
+  it('registers native adapters for all seven supported harnesses', () => {
+    expect(listRegisteredTranscriptAdapters()).toEqual([
+      'claude',
+      'codex',
+      'copilot',
+      'cursor',
+      'antigravity',
+      'pi',
+      'opencode',
+    ])
+  })
+
+  it('parses Claude Code JSONL preserving full large content, thinking, intermediate/final text, tools, and excluding system/meta entries', () => {
+    const largePrompt = `Investigate build failure:\n${'P'.repeat(120_000)}`
+    const largeOutput = `stdout:\n${'O'.repeat(150_000)}`
+    const lines = [
+      JSON.stringify({ uuid: 'sys-1', type: 'system', message: { role: 'system', content: 'Hidden system prompt' } }),
+      JSON.stringify({ uuid: 'meta-1', type: 'user', isMeta: true, message: { role: 'user', content: 'Hook meta' } }),
+      JSON.stringify({ uuid: 'prog-1', type: 'progress', data: { step: 1 } }),
+      JSON.stringify({ uuid: 'u-1', type: 'user', timestamp: '2026-12-25T10:00:00.000Z', message: { role: 'user', content: largePrompt } }),
+      JSON.stringify({
+        uuid: 'a-1',
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:01.000Z',
+        message: {
+          role: 'assistant',
+          stop_reason: 'tool_use',
+          content: [
+            { type: 'thinking', thinking: 'I should run the test suite first.' },
+            { type: 'text', text: 'Running tests now.' },
+            { type: 'tool_use', id: 'toolu_01', name: 'Bash', input: { command: 'pnpm test', note: 'X'.repeat(50_000) } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        uuid: 'u-2',
+        type: 'user',
+        timestamp: '2026-12-25T10:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_01', content: largeOutput, is_error: false }],
+        },
+      }),
+      JSON.stringify({
+        uuid: 'a-2',
+        type: 'assistant',
+        timestamp: '2026-12-25T10:00:03.000Z',
+        message: {
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'All tests passed.' }],
+        },
+      }),
+    ]
+
+    const res = getTranscriptAdapter('claude').parseLines(lines, {
+      startLineIndex: 0,
+      initialTurnId: null,
+      fallbackTimestamp: 1_000,
+    })
+    expect(res.parseErrors).toEqual([])
+    expect(res.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'assistant_message',
+      'tool_call',
+      'tool_result',
+      'assistant_message',
+    ])
+    const [u, think, inter, call, result, final] = res.items
+    expect(u.kind === 'user_message' && u.text).toBe(largePrompt)
+    expect(u.sourceKey).toBe('claude:u-1:user')
+    expect(think.kind === 'thinking' && think.text).toBe('I should run the test suite first.')
+    expect(inter.kind === 'assistant_message' && inter.intermediate).toBe(true)
+    expect(call.kind === 'tool_call' && call.toolCallId).toBe('toolu_01')
+    expect(call.kind === 'tool_call' && call.input.length).toBeGreaterThan(50_000)
+    expect(result.kind === 'tool_result' && result.output).toBe(largeOutput)
+    expect(result.kind === 'tool_result' && result.toolCallId).toBe('toolu_01')
+    expect(final.kind === 'assistant_message' && final.intermediate).toBe(false)
+    expect(final.kind === 'assistant_message' && final.text).toBe('All tests passed.')
+    // Turn ID stays paired with u-1 across the whole turn.
+    expect(res.items.every((item) => item.turnId === 'u-1')).toBe(true)
+  })
+
+  it('parses Codex rollout JSONL excluding developer/system prompts and session_meta', () => {
+    const lines = [
+      JSON.stringify({ timestamp: 1_766_000_000, type: 'session_meta', payload: { id: 'codex-1' } }),
+      JSON.stringify({
+        timestamp: 1_766_000_001,
+        type: 'response_item',
+        payload: { id: 'dev-1', type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Developer instructions' }] },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_002,
+        type: 'response_item',
+        payload: { id: 'usr-1', type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Fix lint' }] },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_003,
+        type: 'response_item',
+        payload: { id: 'rs-1', type: 'reasoning', summary: [{ type: 'summary_text', text: 'Checking eslint config' }] },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_004,
+        type: 'response_item',
+        payload: { id: 'fc-1', type: 'function_call', call_id: 'call_codex_1', name: 'shell', arguments: '{"cmd":"pnpm lint"}' },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_005,
+        type: 'response_item',
+        payload: { type: 'function_call_output', call_id: 'call_codex_1', output: '0 errors' },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_006,
+        type: 'response_item',
+        payload: { id: 'asst-1', type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Lint is clean.' }] },
+      }),
+      JSON.stringify({
+        timestamp: 1_766_000_007,
+        type: 'event_msg',
+        payload: { type: 'task_complete', turn_id: 'turn-1' },
+      }),
+    ]
+
+    const res = getTranscriptAdapter('codex').parseLines(lines, { startLineIndex: 0, initialTurnId: null, fallbackTimestamp: 1_000 })
+    expect(res.parseErrors).toEqual([])
+    expect(res.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'tool_call',
+      'tool_result',
+      'assistant_message',
+      'turn_completed',
+    ])
+    expect(res.items[0]).toMatchObject({ text: 'Fix lint', sourceKey: 'codex:usr-1:user' })
+    expect(res.items[2]).toMatchObject({ toolName: 'shell', toolCallId: 'call_codex_1', input: '{"cmd":"pnpm lint"}' })
+    expect(res.items[3]).toMatchObject({ toolCallId: 'call_codex_1', output: '0 errors', isError: false })
+  })
+
+  it('parses Copilot events.jsonl including reasoning, tool requests/results, errors, and turn_end', () => {
+    const lines = [
+      JSON.stringify({ id: 'e0', type: 'session.start', timestamp: '2026-12-25T10:00:00Z', data: { sessionId: 'cp-1' } }),
+      JSON.stringify({ id: 'e1', type: 'system.message', timestamp: '2026-12-25T10:00:00Z', data: { content: 'System prompt' } }),
+      JSON.stringify({ id: 'e2', type: 'user.message', timestamp: '2026-12-25T10:00:01Z', data: { content: 'Run tests' } }),
+      JSON.stringify({
+        id: 'e3',
+        type: 'assistant.message',
+        timestamp: '2026-12-25T10:00:02Z',
+        data: {
+          messageId: 'm1',
+          reasoningText: 'Need to invoke bash',
+          content: 'Running tests now.',
+          toolRequests: [{ toolCallId: 'cp-tc-1', name: 'bash', arguments: { command: 'npm test' } }],
+        },
+      }),
+      // Duplicate tool.execution_start shares the exact same sourceKey `copilot:tool_call:cp-tc-1`.
+      JSON.stringify({
+        id: 'e4',
+        type: 'tool.execution_start',
+        timestamp: '2026-12-25T10:00:02Z',
+        data: { toolCallId: 'cp-tc-1', toolName: 'bash', arguments: { command: 'npm test' } },
+      }),
+      JSON.stringify({
+        id: 'e5',
+        type: 'tool.execution_complete',
+        timestamp: '2026-12-25T10:00:03Z',
+        data: { toolCallId: 'cp-tc-1', toolName: 'bash', success: false, error: { message: 'Exit code 1' }, result: { content: '1 failed' } },
+      }),
+      JSON.stringify({ id: 'e6', type: 'assistant.turn_end', timestamp: '2026-12-25T10:00:04Z', data: { turnId: 't1' } }),
+    ]
+
+    const res = getTranscriptAdapter('copilot').parseLines(lines, { startLineIndex: 0, initialTurnId: null, fallbackTimestamp: 1_000 })
+    expect(res.parseErrors).toEqual([])
+    expect(res.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'assistant_message',
+      'tool_call',
+      'tool_call',
+      'tool_result',
+      'turn_completed',
+    ])
+    // Both tool_call entries carry the exact same dedupe key so the writer deduplicates them.
+    expect(res.items[3].sourceKey).toBe('copilot:tool_call:cp-tc-1')
+    expect(res.items[4].sourceKey).toBe('copilot:tool_call:cp-tc-1')
+    expect(res.items[5]).toMatchObject({ isError: true, status: 'error', error: 'Exit code 1', output: '1 failed' })
+  })
+
+  it('parses Cursor JSONL excluding system/developer roles and handling OpenAI tool_calls + tool results', () => {
+    const lines = [
+      JSON.stringify({ id: 's1', role: 'system', content: 'Cursor system instructions' }),
+      JSON.stringify({ id: 'u1', role: 'user', content: [{ type: 'text', text: 'Update README' }] }),
+      JSON.stringify({
+        id: 'a1',
+        role: 'assistant',
+        content: [{ type: 'reasoning', text: 'Check README contents' }, { type: 'text', text: 'Reading README.' }],
+        tool_calls: [{ id: 'cur-1', function: { name: 'Read', arguments: '{"file_path":"README.md"}' } }],
+      }),
+      JSON.stringify({ id: 't1', role: 'tool', tool_call_id: 'cur-1', name: 'Read', content: '# opengit' }),
+      JSON.stringify({ id: 'a2', role: 'assistant', content: 'Updated README.' }),
+    ]
+    const res = getTranscriptAdapter('cursor').parseLines(lines, { startLineIndex: 0, initialTurnId: null, fallbackTimestamp: 1_000 })
+    expect(res.items.map((i) => i.kind)).toEqual(['user_message', 'thinking', 'assistant_message', 'tool_call', 'tool_result', 'assistant_message'])
+    expect(res.items[3]).toMatchObject({ toolName: 'Read', toolCallId: 'cur-1', input: '{"file_path":"README.md"}' })
+    expect(res.items[4]).toMatchObject({ toolCallId: 'cur-1', output: '# opengit', isError: false })
+  })
+
+  it('parses Antigravity CLI transcripts and prefers sibling transcript_full.jsonl over compact transcript.jsonl', async () => {
+    const dir = await makeTempDir()
+    const compactPath = path.join(dir, 'transcript.jsonl')
+    const fullPath = path.join(dir, 'transcript_full.jsonl')
+    const fullOutput = `FULL:${'Z'.repeat(20_000)}`
+    await fs.writeFile(
+      compactPath,
+      `${JSON.stringify({ id: 's1', role: 'user', parts: [{ text: 'truncated' }] })}\n`,
+    )
+    await fs.writeFile(
+      fullPath,
+      [
+        JSON.stringify({ id: 'sys', role: 'system', parts: [{ text: 'hidden' }] }),
+        JSON.stringify({ id: 'st-1', role: 'user', parts: [{ text: 'Check git status' }] }),
+        JSON.stringify({
+          id: 'st-2',
+          role: 'model',
+          parts: [
+            { thought: true, text: 'Calling run_command' },
+            { text: 'Checking status.' },
+            { functionCall: { id: 'agy-call-1', name: 'run_command', args: { CommandLine: 'git status' } } },
+          ],
+        }),
+        JSON.stringify({
+          id: 'st-3',
+          role: 'user',
+          parts: [{ functionResponse: { id: 'agy-call-1', name: 'run_command', response: { output: fullOutput } } }],
+        }),
+        JSON.stringify({ id: 'st-4', role: 'model', parts: [{ text: 'Working tree clean.' }] }),
+      ].join('\n') + '\n',
+    )
+
+    const readRes = await readTranscriptIncremental('antigravity', compactPath, {
+      byteOffset: 0,
+      lineCount: 0,
+      lastTurnId: null,
+    })
+    expect(readRes.status).toBe('ok')
+    expect(readRes.resolvedPath).toBe(fullPath)
+    expect(readRes.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'assistant_message',
+      'tool_call',
+      'tool_result',
+      'assistant_message',
+    ])
+    expect(readRes.items[4]).toMatchObject({ toolCallId: 'agy-call-1', output: fullOutput })
+  })
+
+  it('parses pi session JSONL format including thinking, toolCall, and toolResult', () => {
+    const lines = [
+      JSON.stringify({ type: 'session', version: 3, id: 'pi-s1', timestamp: '2026-12-25T10:00:00Z', cwd: '/repo' }),
+      JSON.stringify({ type: 'model_change', id: 'mc1', provider: 'anthropic', modelId: 'claude-sonnet' }),
+      JSON.stringify({
+        type: 'message',
+        id: 'm1',
+        timestamp: '2026-12-25T10:00:01Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Summarize changes' }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'm2',
+        timestamp: '2026-12-25T10:00:02Z',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          content: [
+            { type: 'thinking', thinking: 'Inspecting diff' },
+            { type: 'text', text: 'Let me check git diff.' },
+            { type: 'toolCall', id: 'pi-tc-1', name: 'bash', arguments: { command: 'git diff' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'm3',
+        timestamp: '2026-12-25T10:00:03Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'pi-tc-1',
+          toolName: 'bash',
+          content: [{ type: 'text', text: 'diff --git a/a.ts b/a.ts' }],
+          isError: false,
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'm4',
+        timestamp: '2026-12-25T10:00:04Z',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Modified a.ts.' }] },
+      }),
+    ]
+    const res = getTranscriptAdapter('pi').parseLines(lines, { startLineIndex: 0, initialTurnId: null, fallbackTimestamp: 1_000 })
+    expect(res.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'assistant_message',
+      'tool_call',
+      'tool_result',
+      'assistant_message',
+    ])
+    expect(res.items[3]).toMatchObject({ toolName: 'bash', toolCallId: 'pi-tc-1', input: '{"command":"git diff"}' })
+    expect(res.items[4]).toMatchObject({ toolCallId: 'pi-tc-1', output: 'diff --git a/a.ts b/a.ts', isError: false })
+  })
+
+  it('parses OpenCode event-stream JSONL format', () => {
+    const lines = [
+      JSON.stringify({ id: 'oc1', type: 'session.inbox.enqueued', data: { item: { id: 'u1', type: 'user', payload: { text: 'Hello OC' } } } }),
+      JSON.stringify({ id: 'oc2', type: 'session.reasoning.ended', data: { text: 'Thinking...' } }),
+      JSON.stringify({ id: 'oc3', type: 'session.tool.input.started', data: { id: 'call_1', name: 'read' } }),
+      JSON.stringify({ id: 'oc4', type: 'session.tool.called', data: { id: 'call_1', input: { filePath: 'a.ts' } } }),
+      JSON.stringify({ id: 'oc5', type: 'session.tool.succeeded', data: { id: 'call_1', output: 'export const x = 1' } }),
+      JSON.stringify({ id: 'oc6', type: 'session.text.ended', data: { text: 'Done reading a.ts.' } }),
+      JSON.stringify({ id: 'oc7', type: 'session.execution.succeeded', data: {} }),
+    ]
+    const res = getTranscriptAdapter('opencode').parseLines(lines, { startLineIndex: 0, initialTurnId: null, fallbackTimestamp: 1_000 })
+    expect(res.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'tool_call',
+      'tool_result',
+      'assistant_message',
+      'turn_completed',
+    ])
+  })
+})
+
+describe('opengit.sqlite v1 -> v2 migration, projection rebuild, and read API', () => {
+  it('migrates an existing v1 database cleanly to v2 without losing existing rows', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+
+    // Create a genuine v1 database using only migration v1.
+    const v1Conn = openSqliteConnection(dbPath)
+    configureSqliteConnection(v1Conn)
+    migrateDatabase(v1Conn, {
+      name: 'opengit',
+      filePath: dbPath,
+      migrations: [OPENGIT_MIGRATIONS[0]],
+      maxKnownVersion: 1,
+    })
+    const existingId = generateUuidV7(1_000)
+    v1Conn.prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)').run(existingId, CLI_AGENT_STREAM_KIND, 1_000)
+    v1Conn
+      .prepare('INSERT INTO events (stream_id, seq_in_stream, type, payload, at) VALUES (?, 1, ?, ?, 1000)')
+      .run(
+        existingId,
+        'agent_created',
+        JSON.stringify({
+          harnessId: 'claude',
+          repoPath: '/repo',
+          worktreePath: null,
+          cwd: '/repo',
+          branch: 'main',
+          task: 'Existing v1 task',
+          sessionName: null,
+          harnessSessionId: null,
+          status: 'idle',
+          activity: null,
+        }),
+      )
+    v1Conn
+      .prepare(
+        `INSERT INTO cli_agents (id, harness_id, repo_path, cwd, task, status, last_seq, created_at, updated_at)
+         VALUES (?, 'claude', '/repo', '/repo', 'Existing v1 task', 'idle', 1, 1000, 1000)`,
+      )
+      .run(existingId)
+    expect(getUserVersion(v1Conn)).toBe(1)
+    v1Conn.close()
+
+    // Reopen through openOpengitDb -> migrates v1 -> v2.
+    const db = openOpengitDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
+    const agent = db.getCliAgent(existingId)
+    expect(agent).toMatchObject({
+      id: existingId,
+      task: 'Existing v1 task',
+      messageCount: 0,
+      lastMessageAt: null,
+    })
+
+    // Append conversation events on top of the migrated v1 stream.
+    db.appendEvents({
+      streamId: existingId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        { type: 'agent_user_message', payload: { text: 'Hello after v2', turnId: 't1', sourceKey: 'k1' }, at: 2_000 },
+        { type: 'agent_assistant_message', payload: { text: 'Hi!', turnId: 't1', sourceKey: 'k2' }, at: 2_001 },
+      ],
+    })
+    expect(db.getCliAgent(existingId)).toMatchObject({ messageCount: 2, lastMessageAt: 2_001 })
+    const page = db.listCliAgentMessages(existingId)
+    expect(page.messages.map((m) => m.text)).toEqual(['Hello after v2', 'Hi!'])
+  })
+
+  it('projects conversation events atomically, supports pagination + readMessage, and rebuilds identically from events', async () => {
+    const dir = await makeTempDir()
+    const db = openOpengitDb(path.join(dir, 'opengit.sqlite'))
+    closeables.push(() => db.close())
+
+    const agentId = generateUuidV7(1_000)
+    db.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_created',
+          payload: {
+            harnessId: 'claude',
+            repoPath: '/repo',
+            worktreePath: null,
+            cwd: '/repo',
+            branch: 'main',
+            task: 'Run check',
+            sessionName: null,
+            harnessSessionId: 's-1',
+            status: 'idle',
+            activity: null,
+          },
+          at: 1_000,
+        },
+        { type: 'agent_started', payload: {}, at: 1_001 },
+        { type: 'agent_user_message', payload: { text: 'Run check', turnId: 't1', sourceKey: 'u1' }, at: 1_002 },
+        { type: 'agent_thinking', payload: { text: 'Let me run tests', turnId: 't1', sourceKey: 'th1' }, at: 1_003 },
+        { type: 'agent_assistant_message', payload: { text: 'Running tests…', turnId: 't1', intermediate: true, sourceKey: 'a1' }, at: 1_004 },
+        { type: 'agent_tool_call', payload: { toolName: 'Bash', toolCallId: 'tc1', input: '{"command":"pnpm test"}', turnId: 't1', sourceKey: 'tc1' }, at: 1_005 },
+        { type: 'agent_tool_result', payload: { toolName: 'Bash', toolCallId: 'tc1', output: 'OK', isError: false, status: 'done', turnId: 't1', sourceKey: 'tr1' }, at: 1_006 },
+        { type: 'agent_assistant_message', payload: { text: 'All green.', turnId: 't1', intermediate: false, sourceKey: 'a2' }, at: 1_007 },
+        { type: 'agent_turn_completed', payload: { turnId: 't1', status: 'done' }, at: 1_008 },
+      ],
+    })
+
+    const liveAgent = db.getCliAgent(agentId)!
+    expect(liveAgent.messageCount).toBe(6)
+    expect(liveAgent.lastMessageAt).toBe(1_007)
+
+    // Paginated read API.
+    const p1 = db.listCliAgentMessages(agentId, { limit: 2 })
+    expect(p1.messages).toHaveLength(2)
+    expect(p1.hasMore).toBe(true)
+    expect(p1.nextAfterId).toBe(p1.messages[1].id)
+
+    const p2 = db.listCliAgentMessages(agentId, { afterId: p1.nextAfterId!, limit: 2 })
+    expect(p2.messages).toHaveLength(2)
+    expect(p2.hasMore).toBe(true)
+
+    const p3 = db.listCliAgentMessages(agentId, { afterId: p2.nextAfterId!, limit: 2 })
+    expect(p3.messages).toHaveLength(2)
+    expect(p3.hasMore).toBe(false)
+
+    const liveMessages = [...p1.messages, ...p2.messages, ...p3.messages]
+    expect(liveMessages.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'text'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    // Single message read API.
+    const toolCallMsg = db.getCliAgentMessage(agentId, liveMessages[3].id)
+    expect(toolCallMsg).toEqual(liveMessages[3])
+    expect(db.getCliAgentMessage('other-agent', liveMessages[3].id)).toBeNull()
+    expect(db.getCliAgentMessage(agentId, 999_999)).toBeNull()
+
+    // Rebuild from events matches live projection identically (ignoring autoincrement id offset).
+    const { replayed } = db.rebuildCliAgentProjections()
+    expect(replayed).toBe(9)
+    expect(db.getCliAgent(agentId)).toEqual(liveAgent)
+    const rebuiltMessages = db.listCliAgentMessages(agentId).messages
+    expect(rebuiltMessages.map(({ id: _id, ...rest }) => rest)).toEqual(liveMessages.map(({ id: _id, ...rest }) => rest))
+
+    // Verify pure shared folder `applyCliAgentEvent` matches SQLite snapshot 1:1.
+    const allEvents = db.streamEvents(agentId)
+    let folded: CliAgentRecord | undefined
+    for (const ev of allEvents) {
+      folded = applyCliAgentEvent(folded, ev)
+    }
+    expect(folded).toEqual(liveAgent)
+  })
+
+  it('folds all six new conversation event types in cliAgentsStore without breaking events:batch reconciliation', async () => {
+    const id = generateUuidV7(1_000)
+    const log: StoredEvent[] = [
+      {
+        seq: 1,
+        streamId: id,
+        seqInStream: 1,
+        type: 'agent_created',
+        payload: {
+          harnessId: 'claude',
+          repoPath: '/repo',
+          worktreePath: null,
+          cwd: '/repo',
+          branch: 'main',
+          task: null,
+          sessionName: null,
+          harnessSessionId: null,
+          status: 'working',
+          activity: null,
+        },
+        at: 1_000,
+      },
+    ]
+
+    const store = createCliAgentsStore({
+      async snapshot() {
+        return { watermark: 1, agents: [applyCliAgentEvent(undefined, log[0])!], degraded: null }
+      },
+      async eventsAfter(seq) {
+        return log.filter((e) => e.seq > seq)
+      },
+    })
+    await store.getState().hydrate()
+
+    // Contiguous conversation events batch.
+    const e2: StoredEvent = { seq: 2, streamId: id, seqInStream: 2, type: 'agent_user_message', payload: { text: 'Hi', turnId: 't1', sourceKey: 'u1' }, at: 1_010 }
+    const e3: StoredEvent = { seq: 3, streamId: id, seqInStream: 3, type: 'agent_thinking', payload: { text: 'Hmm', turnId: 't1', sourceKey: 'th1' }, at: 1_011 }
+    log.push(e2, e3)
+    store.getState().receiveBatch({ fromSeq: 1, events: [e2, e3] })
+    expect(store.getState().lastSeq).toBe(3)
+    expect(store.getState().agents[id]?.messageCount).toBe(2)
+    expect(store.getState().agents[id]?.lastMessageAt).toBe(1_011)
+
+    // Gap (miss e4 tool_call & e5 tool_result, receive e6 assistant_message + e7 turn_completed).
+    const e4: StoredEvent = { seq: 4, streamId: id, seqInStream: 4, type: 'agent_tool_call', payload: { toolName: 'Read', toolCallId: 'c1', input: '{}', turnId: 't1', sourceKey: 'tc1' }, at: 1_012 }
+    const e5: StoredEvent = { seq: 5, streamId: id, seqInStream: 5, type: 'agent_tool_result', payload: { toolCallId: 'c1', output: 'ok', isError: false, status: 'done', turnId: 't1', sourceKey: 'tr1' }, at: 1_013 }
+    const e6: StoredEvent = { seq: 6, streamId: id, seqInStream: 6, type: 'agent_assistant_message', payload: { text: 'Done', turnId: 't1', sourceKey: 'a1' }, at: 1_014 }
+    const e7: StoredEvent = { seq: 7, streamId: id, seqInStream: 7, type: 'agent_turn_completed', payload: { turnId: 't1', status: 'done' }, at: 1_015 }
+    log.push(e4, e5, e6, e7)
+
+    store.getState().receiveBatch({ fromSeq: 5, events: [e6, e7] })
+    await store.getState().reconcile()
+
+    expect(store.getState().lastSeq).toBe(7)
+    expect(store.getState().agents[id]?.messageCount).toBe(5) // turn_completed does not increment messageCount
+    expect(store.getState().agents[id]?.lastMessageAt).toBe(1_014)
+    expect(store.getState().agents[id]?.updatedAt).toBe(1_015)
+  })
+})
+
+describe('cliAgentsService conversation sync, dedupe, fallback, and preferences toggle', () => {
+  it('syncs incrementally across partial lines, multiple triggers, restart catch-up, and resumed sessions without duplicating items', async () => {
+    const dir = await makeTempDir()
+    const transcriptFile = path.join(dir, 'claude-session.jsonl')
+    const batches: EventBatch[] = []
+    let tick = 5_000
+
+    const service1 = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: (_event, payload) => batches.push(payload),
+      now: () => tick++,
+      transcriptWatchDebounceMs: 20,
+    })
+    closeables.push(() => service1.shutdown())
+    service1.open()
+
+    // Launch agent with initial task "Fix auth".
+    const agent1 = service1.terminalHooks.createFromTerminal('term-1', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Fix auth',
+      harnessSessionId: null,
+    })!
+    expect(agent1.messageCount).toBe(1)
+
+    // Write turn 1 user prompt (same text as initial task -> must be deduped!) + partial trailing line.
+    const line1 = JSON.stringify({ uuid: 'u1', type: 'user', message: { role: 'user', content: 'Fix auth' } })
+    const line2Full = JSON.stringify({
+      uuid: 'a1',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Auth fixed.' }] },
+    })
+    const halfLine2 = line2Full.slice(0, 30)
+    await fs.writeFile(transcriptFile, `${line1}\n${halfLine2}`)
+
+    service1.handleHookNote('term-1', {
+      status: { activity: 'working', detail: 'On: Fix auth', at: 5_100 },
+      agentName: 'Claude Code',
+      sessionId: 'sess-auth-1',
+      rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'sess-auth-1', transcript_path: transcriptFile, prompt: 'Fix auth' },
+    })
+    await service1.syncAgentTranscript(agent1.id)
+
+    // Initial task deduped (still 1 message), halfLine2 left unread cleanly.
+    const afterFirst = await service1.cliAgentsApi.messages(agent1.id)
+    expect(afterFirst.messages).toHaveLength(1)
+    expect(afterFirst.messages[0]).toMatchObject({ role: 'user', text: 'Fix auth', sourceKey: 'initial-task' })
+
+    // Complete line2 and sync again.
+    await fs.appendFile(transcriptFile, `${line2Full.slice(30)}\n`)
+    await service1.syncAgentTranscript(agent1.id)
+    const afterSecond = await service1.cliAgentsApi.messages(agent1.id)
+    expect(afterSecond.messages).toHaveLength(2)
+    expect(afterSecond.messages[1]).toMatchObject({ role: 'assistant', text: 'Auth fixed.', sourceKey: 'claude:a1:assistant:0' })
+
+    // Re-syncing with no changes is a no-op (no duplicates).
+    await service1.syncAgentTranscript(agent1.id)
+    expect((await service1.cliAgentsApi.messages(agent1.id)).messages).toHaveLength(2)
+
+    // Shut down service1, append a new message while app is "down", then start service2 -> startup catch-up captures it!
+    service1.shutdown()
+    const line3 = JSON.stringify({
+      uuid: 'a1-extra',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Added regression test.' }] },
+    })
+    await fs.appendFile(transcriptFile, `${line3}\n`)
+
+    const service2 = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => tick++,
+    })
+    closeables.push(() => service2.shutdown())
+    service2.open()
+    await service2.syncAllPersistedTranscripts()
+
+    const afterRestart = await service2.cliAgentsApi.messages(agent1.id)
+    expect(afterRestart.messages.map((m) => m.text)).toEqual(['Fix auth', 'Auth fixed.', 'Added regression test.'])
+
+    // Now resume session 'sess-auth-1' under a new agent record (agent2).
+    // Agent2 must NOT emit a duplicate initial-task AND must NOT re-record items already stored under agent1!
+    const agent2 = service2.terminalHooks.createFromTerminal('term-2', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Fix auth',
+      harnessSessionId: 'sess-auth-1',
+      initialStatus: 'idle',
+    })!
+    expect(agent2.messageCount).toBe(0)
+
+    const line4 = JSON.stringify({ uuid: 'u2', type: 'user', message: { role: 'user', content: 'Now add docs' } })
+    const line5 = JSON.stringify({
+      uuid: 'a2',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Docs updated.' }] },
+    })
+    await fs.appendFile(transcriptFile, `${line4}\n${line5}\n`)
+
+    service2.handleHookNote('term-2', {
+      status: { activity: 'working', detail: 'On: Now add docs', at: 6_000 },
+      agentName: 'Claude Code',
+      sessionId: 'sess-auth-1',
+      rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'sess-auth-1', transcript_path: transcriptFile, prompt: 'Now add docs' },
+    })
+    await service2.syncAgentTranscript(agent2.id)
+
+    const resumedMsgs = await service2.cliAgentsApi.messages(agent2.id)
+    expect(resumedMsgs.messages.map((m) => [m.role, m.text])).toEqual([
+      ['user', 'Now add docs'],
+      ['assistant', 'Docs updated.'],
+    ])
+  })
+
+  it('respects the Preferences recording toggle (enabled by default; disabled writes no conversation events and keeps existing rows)', async () => {
+    expect(DEFAULT_SETTINGS.agents.recordConversations).toBe(true)
+    expect(mergeSettings(DEFAULT_SETTINGS, { agents: { recordConversations: false } }).agents.recordConversations).toBe(false)
+
+    const dir = await makeTempDir()
+    const transcriptFile = path.join(dir, 'transcript.jsonl')
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // Enabled by default: records initial task + synced transcript.
+    const agent1 = service.terminalHooks.createFromTerminal('term-1', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Recorded task',
+    })!
+    expect((await service.cliAgentsApi.messages(agent1.id)).messages).toHaveLength(1)
+
+    // Disable recording: existing rows stay intact, new conversation events are NOT appended, lifecycle still works.
+    service.setRecordingEnabled(false)
+    await fs.writeFile(
+      transcriptFile,
+      `${JSON.stringify({ uuid: 'a1', type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Should not be recorded' }] } })}\n`,
+    )
+    service.handleHookNote('term-1', {
+      status: { activity: 'done', detail: 'Finished', at: 2_000 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'Stop', transcript_path: transcriptFile, last_assistant_message: 'Should not be recorded' },
+    })
+    await service.syncAgentTranscript(agent1.id)
+
+    // Existing row preserved, new assistant message NOT recorded, status still transitioned to idle.
+    expect((await service.cliAgentsApi.messages(agent1.id)).messages).toHaveLength(1)
+    expect((await service.cliAgentsApi.get(agent1.id))?.status).toBe('idle')
+
+    // New agent launched while disabled records zero initial-task messages.
+    const agent2 = service.terminalHooks.createFromTerminal('term-2', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Disabled task',
+    })!
+    expect(agent2.messageCount).toBe(0)
+    expect((await service.cliAgentsApi.messages(agent2.id)).messages).toEqual([])
+  })
+
+  it('falls back gracefully to lossless hook payloads when transcript is missing or unparseable and logs parse errors', async () => {
+    const dir = await makeTempDir()
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // Case 1: Missing transcript file -> flushes lossless hook payloads on SessionEnd without truncation.
+    const longPrompt = `Long prompt: ${'A'.repeat(5_000)}`
+    const missingPath = path.join(dir, 'does-not-exist.jsonl')
+    const agent1 = service.terminalHooks.createFromTerminal('term-missing', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: null,
+    })!
+    service.handleHookNote('term-missing', {
+      status: { activity: 'working', detail: 'On: Long prompt', at: 1_000 },
+      agentName: 'Claude Code',
+      prompt: longPrompt.slice(0, 2000), // status prompt is truncated, rawNote is full!
+      rawNote: { hook_event_name: 'UserPromptSubmit', transcript_path: missingPath, prompt: longPrompt },
+    })
+    service.handleHookNote('term-missing', {
+      status: { activity: 'working', detail: 'Bash: ls', at: 1_001 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'PreToolUse', transcript_path: missingPath, tool_name: 'Bash', tool_call_id: 'c1', tool_input: { command: 'ls -la' } },
+    })
+    service.handleHookNote('term-missing', {
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'PostToolUse', transcript_path: missingPath, tool_name: 'Bash', tool_call_id: 'c1', tool_response: 'README.md\nsrc' },
+    })
+    service.handleHookNote('term-missing', {
+      status: { activity: 'done', detail: 'Done', at: 1_002 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'Stop', transcript_path: missingPath, last_assistant_message: 'Found README.md and src.' },
+    })
+    service.handleHookNote('term-missing', {
+      status: { activity: 'ended', detail: 'Session ended', at: 1_003 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'SessionEnd', transcript_path: missingPath, reason: 'quit' },
+    })
+
+    const missingMsgs = (await service.cliAgentsApi.messages(agent1.id)).messages
+    expect(missingMsgs.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    // Full 5,000+ char prompt preserved without status truncation!
+    expect(missingMsgs[0].text).toBe(longPrompt)
+    expect(missingMsgs[2].toolOutput).toBe('README.md\nsrc')
+    expect(missingMsgs[3].text).toBe('Found README.md and src.')
+
+    // Case 2: Unparseable/corrupt transcript file -> falls back to hook payloads and records activity error.
+    const corruptPath = path.join(dir, 'corrupt.jsonl')
+    writeFileSync(corruptPath, '{not valid json\n<<<corrupt>>>\n')
+    const agent2 = service.terminalHooks.createFromTerminal('term-corrupt', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: null,
+    })!
+    service.handleHookNote('term-corrupt', {
+      status: { activity: 'working', detail: 'On: Hello', at: 2_000 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'UserPromptSubmit', transcript_path: corruptPath, prompt: 'Fallback prompt' },
+    })
+    await service.syncAgentTranscript(agent2.id, { isFinal: true })
+
+    const corruptMsgs = (await service.cliAgentsApi.messages(agent2.id)).messages
+    expect(corruptMsgs).toHaveLength(1)
+    expect(corruptMsgs[0].text).toBe('Fallback prompt')
+    expect(activityLog('application').some((e) => !e.ok && e.label === 'CLI agent transcript')).toBe(true)
+  })
+
+  it('returns empty page and null readMessage in degraded database mode without throwing', async () => {
+    const dir = await makeTempDir()
+    writeFileSync(path.join(dir, 'opengit.sqlite'), 'not a sqlite file')
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => service.shutdown())
+
+    expect(await service.cliAgentsApi.messages('any-id')).toEqual({
+      messages: [],
+      hasMore: false,
+      nextAfterId: null,
+    })
+    expect(await service.cliAgentsApi.readMessage('any-id', 1)).toBeNull()
+  })
+
+  it('tails a live transcript via debounced fs-watch, emits agent_turn_completed from Stop, and captures OpenCode spooled events directly', async () => {
+    const dir = await makeTempDir()
+    const transcriptFile = path.join(dir, 'live-claude.jsonl')
+    await fs.writeFile(
+      transcriptFile,
+      `${JSON.stringify({ uuid: 'u1', type: 'user', message: { role: 'user', content: 'Watch me live' } })}\n`,
+    )
+
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      transcriptWatchDebounceMs: 30,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    const agent = service.terminalHooks.createFromTerminal('term-live', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: null,
+    })!
+
+    service.handleHookNote('term-live', {
+      status: { activity: 'working', detail: 'On: Watch me live', at: 1_000 },
+      agentName: 'Claude Code',
+      sessionId: 'live-sess-1',
+      rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'live-sess-1', transcript_path: transcriptFile, prompt: 'Watch me live' },
+    })
+    await service.syncAgentTranscript(agent.id)
+    expect((await service.cliAgentsApi.messages(agent.id)).messages).toHaveLength(1)
+
+    // Append directly to the live transcript without firing any hook; debounced fs-watch must pick it up.
+    await fs.appendFile(
+      transcriptFile,
+      `${JSON.stringify({ uuid: 'a1', type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Streamed via watch' }] } })}\n`,
+    )
+    const deadline = Date.now() + 3_000
+    while (Date.now() < deadline) {
+      const page = await service.cliAgentsApi.messages(agent.id)
+      if (page.messages.length >= 2) break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect((await service.cliAgentsApi.messages(agent.id)).messages.map((m) => m.text)).toEqual([
+      'Watch me live',
+      'Streamed via watch',
+    ])
+
+    // Stop hook emits agent_turn_completed paired with the transcript's active turnId ('u1').
+    service.handleHookNote('term-live', {
+      status: { activity: 'done', detail: 'Finished', at: 2_000 },
+      agentName: 'Claude Code',
+      rawNote: { hook_event_name: 'Stop', session_id: 'live-sess-1', transcript_path: transcriptFile, last_assistant_message: 'Streamed via watch' },
+    })
+    await service.syncAgentTranscript(agent.id)
+    const stream = await service.eventsApi.streamEvents(agent.id)
+    const turnCompleted = stream.filter((e) => e.type === 'agent_turn_completed')
+    expect(turnCompleted).toHaveLength(1)
+    expect(turnCompleted[0].payload).toMatchObject({ turnId: 'u1', status: 'done' })
+
+    // OpenCode standalone plugin stream (no transcript_path) captures thinking, intermediate/final text, and tools directly.
+    const ocAgent = service.terminalHooks.createFromTerminal('term-oc', {
+      harnessId: 'opencode',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: null,
+    })!
+    service.handleHookNote('term-oc', {
+      status: { activity: 'working', detail: 'On: Check repo', at: 3_000 },
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'UserPromptSubmit', event_id: 'oc:1', prompt: 'Check repo', opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'AgentThinking', event_id: 'oc:2', text: 'Inspecting files', opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'AgentAssistantMessage', event_id: 'oc:3', text: 'Let me read README.', opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      status: { activity: 'working', detail: 'Read README.md', at: 3_001 },
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'PreToolUse', event_id: 'oc:4', raw_tool_name: 'read', tool_name: 'Read', tool_call_id: 'call_1', full_tool_input: { filePath: 'README.md' }, opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'PostToolUse', event_id: 'oc:5', raw_tool_name: 'read', tool_name: 'Read', tool_call_id: 'call_1', tool_output: '# opengit', is_error: false, opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'AgentAssistantMessage', event_id: 'oc:6', text: 'Done.', opengit_agent: 'opencode' },
+    })
+    service.handleHookNote('term-oc', {
+      status: { activity: 'done', detail: 'Done.', at: 3_002 },
+      agentName: 'OpenCode',
+      rawNote: { hook_event_name: 'Stop', event_id: 'oc:7', last_assistant_message: 'Done.', turn_status: 'done', assistant_already_emitted: true, opengit_agent: 'opencode' },
+    })
+
+    const ocMsgs = (await service.cliAgentsApi.messages(ocAgent.id)).messages
+    expect(ocMsgs.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'text'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    expect(ocMsgs[3]).toMatchObject({ toolName: 'read', toolCallId: 'call_1', toolInput: '{"filePath":"README.md"}' })
+    expect(ocMsgs[4]).toMatchObject({ toolCallId: 'call_1', toolOutput: '# opengit', status: 'done' })
+  })
+})

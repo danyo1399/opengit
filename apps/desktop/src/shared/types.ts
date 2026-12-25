@@ -158,6 +158,8 @@ export interface AgentSettings {
   showWorktreeWip: boolean
   /** Switch to the target worktree and show its terminal when starting an agent session in another worktree. */
   switchWorktreeOnSessionStart: boolean
+  /** Record CLI agent conversations (prompts, assistant responses, thinking, and tool calls/results) in `opengit.sqlite`. */
+  recordConversations: boolean
   /** Commands run one after another in a new session's worktree before its agent starts, one per line; by repository path. */
   setupCommands: Record<string, string>
   /** The agent the Start button starts, by id; empty for the first one installed. */

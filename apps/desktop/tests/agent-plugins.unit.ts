@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PLUGIN_COMMAND, agentPlugins, antigravityHookCommand, installAgentPlugin, uninstallAgentPlugin, withPlugin, withoutPlugin } from '../src/main/agentPlugins'
-import { agentOfNote } from '../src/main/agentStatus'
+import { NOTE_SCRIPT, agentOfNote } from '../src/main/agentStatus'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../src/shared/agentPluginAutoInstall'
 import { agentStatusText, statusFromHook } from '../src/shared/agentStatus'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAutoInstalledPlugins } from '../src/shared/settings'
@@ -13,7 +13,15 @@ import { PI_EXTENSION_FILE, PI_STATUS_EXTENSION } from '../src/shared/piStatusEx
 import { OPENCODE_STATUS_PLUGIN } from '../src/shared/opencodeStatusPlugin'
 
 let dir = ''
-const saved = { claude: process.env.CLAUDE_CONFIG_DIR, codex: process.env.CODEX_HOME, pi: process.env.PI_CODING_AGENT_DIR, copilot: process.env.COPILOT_HOME, home: process.env.HOME, note: process.env.OPENGIT_AGENT_NOTE }
+const saved = {
+  claude: process.env.CLAUDE_CONFIG_DIR,
+  codex: process.env.CODEX_HOME,
+  pi: process.env.PI_CODING_AGENT_DIR,
+  copilot: process.env.COPILOT_HOME,
+  home: process.env.HOME,
+  note: process.env.OPENGIT_AGENT_NOTE,
+  spool: process.env.OPENGIT_AGENT_SPOOL,
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'opengit-plugins-'))
@@ -33,6 +41,7 @@ afterEach(() => {
   restore('PI_CODING_AGENT_DIR', saved.pi)
   restore('COPILOT_HOME', saved.copilot)
   restore('OPENGIT_AGENT_NOTE', saved.note)
+  restore('OPENGIT_AGENT_SPOOL', saved.spool)
 })
 
 /** Put an environment variable back as it was, unset where it was not set. */
@@ -75,7 +84,16 @@ describe('agent plugins', () => {
     await installAgentPlugin('claude')
     await installAgentPlugin('codex')
     expect(Object.keys((read(claudeFile) as { hooks: object }).hooks)).toContain('PermissionRequest')
-    expect(Object.keys((read(join(dir, 'codex', 'hooks.json')) as { hooks: object }).hooks)).toEqual(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'Stop', 'SessionEnd'])
+    expect(Object.keys((read(claudeFile) as { hooks: object }).hooks)).toContain('PostToolUse')
+    expect(Object.keys((read(join(dir, 'codex', 'hooks.json')) as { hooks: object }).hooks)).toEqual([
+      'SessionStart',
+      'UserPromptSubmit',
+      'PreToolUse',
+      'PostToolUse',
+      'PermissionRequest',
+      'Stop',
+      'SessionEnd',
+    ])
     expect((await agentPlugins()).filter((plugin) => plugin.installed).map((plugin) => plugin.id)).toEqual(['claude', 'codex'])
     await uninstallAgentPlugin('claude')
     expect(read(claudeFile)).toEqual({})
@@ -218,14 +236,16 @@ describe('agent plugins', () => {
         SessionStart: { type: string; command: string }[]
         PreInvocation: { type: string; command: string }[]
         PreToolUse: { matcher: string; hooks: { type: string; command: string }[] }[]
+        PostToolUse: { matcher: string; hooks: { type: string; command: string }[] }[]
         Stop: { type: string; command: string }[]
       }
     }
     expect(installed['my-linter']).toEqual(user['my-linter'])
-    expect(Object.keys(installed.opengit)).toEqual(['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop'])
+    expect(Object.keys(installed.opengit)).toEqual(['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop'])
     expect(installed.opengit.SessionStart).toEqual([{ type: 'command', command: antigravityHookCommand('{}') }])
     expect(installed.opengit.PreInvocation).toEqual([{ type: 'command', command: antigravityHookCommand('{}') }])
     expect(installed.opengit.PreToolUse).toEqual([{ matcher: '*', hooks: [{ type: 'command', command: antigravityHookCommand('{"decision":"allow"}') }] }])
+    expect(installed.opengit.PostToolUse).toEqual([{ matcher: '*', hooks: [{ type: 'command', command: antigravityHookCommand('{}') }] }])
     expect(installed.opengit.Stop).toEqual([{ type: 'command', command: antigravityHookCommand('{}') }])
     expect((await agentPlugins()).find((plugin) => plugin.id === 'antigravity')?.installed).toBe(true)
     // Re-installing is idempotent.
@@ -301,7 +321,16 @@ describe('agent plugins', () => {
     await installAgentPlugin('copilot')
     const hooks = read(file) as { version: number; hooks: Record<string, { type: string; bash: string }[]> }
     expect(hooks.version).toBe(1)
-    expect(Object.keys(hooks.hooks)).toEqual(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd'])
+    expect(Object.keys(hooks.hooks)).toEqual([
+      'SessionStart',
+      'UserPromptSubmit',
+      'PreToolUse',
+      'PostToolUse',
+      'Notification',
+      'Stop',
+      'ErrorOccurred',
+      'SessionEnd',
+    ])
     expect(hooks.hooks.PreToolUse).toEqual([{ type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }])
     expect((await agentPlugins()).find((plugin) => plugin.id === 'copilot')?.installed).toBe(true)
     await uninstallAgentPlugin('copilot')
@@ -394,6 +423,142 @@ describe('agent plugins', () => {
     expect(await says('session.execution.failed', { ...session, error: { message: 'Rate limited' } })).toEqual(['failed', 'Failed: Rate limited'])
     expect(await says('location.shutdown', {})).toEqual(['ended', 'Ended'])
     await stop()
+  })
+
+  it('spools rapid back-to-back hook events losslessly via NOTE_SCRIPT, pi extension, and OpenCode plugin', async () => {
+    // 1. NOTE_SCRIPT appends every hook payload to OPENGIT_AGENT_SPOOL while still atomically replacing OPENGIT_AGENT_NOTE.
+    const hookScript = join(dir, 'note.sh')
+    writeFileSync(hookScript, NOTE_SCRIPT)
+    chmodSync(hookScript, 0o755)
+    const note = join(dir, 'term-1.json')
+    const spool = join(dir, 'term-1.spool.jsonl')
+    const payloads = [
+      { hook_event_name: 'UserPromptSubmit', prompt: 'Line 1\nLine 2' },
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_call_id: 'c1', tool_input: { command: 'echo hi' } },
+      { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_call_id: 'c1', tool_response: 'hi\n' },
+      { hook_event_name: 'Stop', last_assistant_message: 'All done' },
+    ]
+    for (const payload of payloads) {
+      const res = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], {
+        // Pretty-printed JSON with raw newlines must still compact cleanly onto one JSONL line.
+        input: JSON.stringify(payload, null, 2),
+        env: { PATH: process.env.PATH ?? '', OPENGIT_AGENT_HOOK: hookScript, OPENGIT_AGENT_NOTE: note, OPENGIT_AGENT_SPOOL: spool },
+        encoding: 'utf8',
+      })
+      expect(res.status).toBe(0)
+    }
+    expect(read(note)).toEqual(payloads[payloads.length - 1])
+    const spooledLines = readFileSync(spool, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(spooledLines).toEqual(payloads)
+
+    // 2. pi extension writes transcript_path, full tool args, and PostToolUse results to OPENGIT_AGENT_SPOOL.
+    const piFile = join(dir, 'pi-spool-ext.ts')
+    writeFileSync(piFile, PI_STATUS_EXTENSION)
+    const piHandlers = new Map<string, (event: unknown, ctx?: unknown) => Promise<void>>()
+    const piApi = { on: (name: string, handler: (event: unknown, ctx?: unknown) => Promise<void>) => piHandlers.set(name, handler) }
+    const piExt = ((await import(piFile)) as { default: (api: typeof piApi) => void }).default
+    const piNote = join(dir, 'pi-note.json')
+    const piSpool = join(dir, 'pi-note.spool.jsonl')
+    process.env.OPENGIT_AGENT_NOTE = piNote
+    process.env.OPENGIT_AGENT_SPOOL = piSpool
+    piExt(piApi)
+    const piCtx = {
+      sessionManager: {
+        getSessionId: () => 'pi-sess-99',
+        getSessionFile: () => '/tmp/.pi/sessions/pi-sess-99.jsonl',
+      },
+    }
+    await piHandlers.get('tool_execution_start')!(
+      { toolName: 'bash', toolCallId: 'tc-1', args: { command: 'pnpm test', cwd: '/repo', extra: 42 } },
+      piCtx,
+    )
+    await piHandlers.get('tool_execution_end')!(
+      { toolName: 'bash', toolCallId: 'tc-1', result: { content: [{ type: 'text', text: '100 passed' }] }, isError: false },
+      piCtx,
+    )
+    const piSpooled = readFileSync(piSpool, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(piSpooled).toHaveLength(2)
+    expect(piSpooled[0]).toMatchObject({
+      hook_event_name: 'PreToolUse',
+      transcript_path: '/tmp/.pi/sessions/pi-sess-99.jsonl',
+      tool_call_id: 'tc-1',
+      raw_tool_name: 'bash',
+      full_tool_input: { command: 'pnpm test', cwd: '/repo', extra: 42 },
+    })
+    expect(piSpooled[1]).toMatchObject({
+      hook_event_name: 'PostToolUse',
+      tool_call_id: 'tc-1',
+      is_error: false,
+    })
+
+    // 3. OpenCode plugin spools thinking, intermediate + final assistant text, and tool results losslessly.
+    mkdirSync(join(dir, 'opencode-spool-test'))
+    const ocFile = join(dir, 'opencode-spool-test', 'index.mjs')
+    writeFileSync(ocFile, OPENCODE_STATUS_PLUGIN)
+    const ocPlugin = ((await import(ocFile)) as { default: { setup: (ctx: unknown) => Promise<() => Promise<void>> } }).default
+    const ocNote = join(dir, 'oc-note.json')
+    const ocSpool = join(dir, 'oc-note.spool.jsonl')
+    process.env.OPENGIT_AGENT_NOTE = ocNote
+    process.env.OPENGIT_AGENT_SPOOL = ocSpool
+    const ocQueue: { type: string; data: object }[] = []
+    let ocWake = () => {}
+    const ocCtx = {
+      event: {
+        subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+          signal.addEventListener('abort', () => ocWake())
+          while (!signal.aborted) {
+            const next = ocQueue.shift()
+            if (next) yield next
+            else await new Promise<void>((resolve) => (ocWake = resolve))
+          }
+        },
+      },
+    }
+    const ocStop = await ocPlugin.setup(ocCtx)
+    const pushOc = async (type: string, data: object) => {
+      ocQueue.push({ type, data })
+      ocWake()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const s = { sessionID: 'ses_oc_1' }
+    await pushOc('session.created', s)
+    await pushOc('session.inbox.enqueued', { ...s, item: { type: 'user', payload: { text: 'Inspect files' } } })
+    await pushOc('session.execution.started', s)
+    await pushOc('session.reasoning.ended', { ...s, text: 'Let me check README first.' })
+    await pushOc('session.text.ended', { ...s, text: 'Checking README now.' })
+    await pushOc('session.tool.input.started', { ...s, id: 'call_1', name: 'read' })
+    await pushOc('session.tool.called', { ...s, id: 'call_1', input: { filePath: '/repo/README.md', offset: 1 } })
+    await pushOc('session.tool.succeeded', { ...s, id: 'call_1', output: '# Hello' })
+    await pushOc('session.text.ended', { ...s, text: 'README says Hello.' })
+    await pushOc('session.execution.succeeded', s)
+    await ocStop()
+
+    const ocSpooled = readFileSync(ocSpool, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(ocSpooled.map((e) => e.hook_event_name)).toEqual([
+      'SessionStart',
+      'SessionStart',
+      'UserPromptSubmit',
+      'AgentThinking',
+      'AgentAssistantMessage',
+      'PreToolUse',
+      'PostToolUse',
+      'AgentAssistantMessage',
+      'Stop',
+    ])
+    expect(ocSpooled.find((e) => e.hook_event_name === 'PostToolUse')).toMatchObject({
+      tool_call_id: 'call_1',
+      tool_output: '# Hello',
+      is_error: false,
+    })
   })
 })
 

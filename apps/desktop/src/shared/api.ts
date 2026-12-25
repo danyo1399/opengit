@@ -130,6 +130,9 @@ import type { AgentHooks } from './agentStatus'
 import type {
   AgentMetadataUpdatedPayload,
   CliAgentListFilter,
+  CliAgentMessageRecord,
+  CliAgentMessagesOptions,
+  CliAgentMessagesPage,
   CliAgentRecord,
   CliAgentsSnapshot,
   CliAgentStatus,
@@ -1064,6 +1067,10 @@ export interface CliAgentsApi {
   get(id: string): Promise<CliAgentRecord | null>
   /** Append `agent_metadata_updated` when any supplied metadata field differs from the current row. */
   updateMetadata(id: string, patch: AgentMetadataUpdatedPayload): Promise<CliAgentRecord | null>
+  /** Return projected conversation messages for `agentId`, paginated ascending by `id`. */
+  messages(agentId: string, options?: CliAgentMessagesOptions): Promise<CliAgentMessagesPage>
+  /** Fetch a single projected conversation message by `agentId` and `messageId`. */
+  readMessage(agentId: string, messageId: number): Promise<CliAgentMessageRecord | null>
 }
 
 /** Database querying and maintenance workbench (SQLite first, extensible to other engines). */

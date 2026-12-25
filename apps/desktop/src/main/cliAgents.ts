@@ -1,11 +1,13 @@
 /**
  * Single-writer main-process service for `opengit.sqlite`, its generic event
- * stream spine, and the `cli_agents` lifecycle registry.
+ * stream spine, the `cli_agents` lifecycle registry, and CLI agent conversation
+ * recording (`cli_agent_messages` + incremental transcript sync).
  *
  * All writes commit through `OpengitDb.appendEvents` inside a single
  * `BEGIN IMMEDIATE` transaction and broadcast `{ fromSeq, events }` over IPC
  * only after the transaction commits.
  */
+import { existsSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import { findAgentByName } from '../shared/agents'
 import type { AgentStatus } from '../shared/agentStatus'
@@ -15,7 +17,9 @@ import {
   cliAgentStatusFromHookActivity,
   type AgentCreatedPayload,
   type AgentMetadataUpdatedPayload,
+  type AgentUserMessagePayload,
   type CliAgentListFilter,
+  type CliAgentMessagesOptions,
   type CliAgentRecord,
   type CliAgentStatus,
   type EventBatch,
@@ -23,7 +27,18 @@ import {
 } from '../shared/cliAgents'
 import type { DatabaseAlert } from '../shared/notifications'
 import { generateUuidV7 } from '../shared/uuid'
-import { recordActivity } from './activity'
+import { recordActivity, recordActivityError } from './activity'
+import {
+  canonicalItemToAppendEvent,
+  createHookFallbackState,
+  extractItemsFromHookPayload,
+  extractTranscriptPathFromHook,
+  extractTurnCompletedFromHook,
+  getTranscriptAdapter,
+  readTranscriptIncremental,
+  type CanonicalTimelineItem,
+  type HookFallbackState,
+} from './cliAgentTranscript'
 import { recordDatabaseAlert } from './db/alerts'
 import {
   OPENGIT_MIGRATIONS,
@@ -41,6 +56,9 @@ import { logger } from './log'
 import { broadcast } from './rpc'
 
 const log = logger('cli-agents')
+
+const DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS = 250
+const INITIAL_TASK_SOURCE_KEY = 'initial-task'
 
 export interface TerminalContext {
   cwd: string
@@ -63,6 +81,8 @@ export interface HookNoteInput {
   sessionId?: string
   prompt?: string
   reason?: string
+  /** Full untruncated hook/plugin payload from the lossless spool. */
+  rawNote?: Record<string, unknown>
 }
 
 export interface CliAgentTerminalHooks {
@@ -82,6 +102,10 @@ export interface CreateCliAgentsServiceOptions {
   onDatabaseAlert?: (alert: DatabaseAlert) => void
   /** Injectable clock (epoch ms) for deterministic tests. */
   now?: () => number
+  /** Whether recording new CLI agent conversations is enabled (defaults to `true`). */
+  isRecordingEnabled?: () => boolean
+  /** Debounce delay in ms for live transcript filesystem watches (defaults to 250 ms). */
+  transcriptWatchDebounceMs?: number
 }
 
 export interface CliAgentsService {
@@ -90,7 +114,34 @@ export interface CliAgentsService {
   cliAgentsApi: CliAgentsApi
   terminalHooks: CliAgentTerminalHooks
   handleHookNote(terminalId: string, note: HookNoteInput): string | undefined
+  /** Update the recording preference dynamically when no external getter was supplied. */
+  setRecordingEnabled(enabled: boolean): void
+  /** Trigger an explicit transcript sync for a single agent (awaits completion). */
+  syncAgentTranscript(agentId: string, options?: { isFinal?: boolean }): Promise<void>
+  /** Catch up all persisted transcript watermarks on startup or on demand. */
+  syncAllPersistedTranscripts(): Promise<void>
   shutdown(): void
+}
+
+interface AgentCaptureRuntime {
+  agentId: string
+  harnessId: string
+  transcriptPath: string | null
+  transcriptVerified: boolean
+  fallbackState: HookFallbackState
+  pendingHookPayloads: Array<{ note: Record<string, unknown>; at: number }>
+  emittedTurnKeys: Set<string>
+  pendingTurnCompleted: Extract<CanonicalTimelineItem, { kind: 'turn_completed' }> | null
+  turnHookSeq: number
+  reportedErrors: Set<string>
+  initialTaskDeduped: boolean
+  watcher: FSWatcher | null
+  watchedTarget: string | null
+  watchingParentDir: boolean
+  debounceTimer: NodeJS.Timeout | null
+  syncInFlight: Promise<void> | null
+  resyncRequested: boolean
+  resyncFinal: boolean
 }
 
 function degradedInfoOf(state: ManagedDatabaseDegradedState): OpengitDatabaseDegradedInfo {
@@ -111,6 +162,10 @@ function normalizeOptionalText(value: string | null | undefined): string | null 
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   return trimmed ? trimmed : null
+}
+
+function normalizeComparableText(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim()
 }
 
 function buildMetadataDiff(
@@ -170,6 +225,10 @@ function buildMetadataDiff(
 export function createCliAgentsService(options: CreateCliAgentsServiceOptions): CliAgentsService {
   const now = options.now ?? Date.now
   const emitEvent = options.emitEvent ?? broadcast
+  const watchDebounceMs = Math.max(0, options.transcriptWatchDebounceMs ?? DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS)
+
+  let recordingFlag = true
+  const isRecordingEnabled = (): boolean => (options.isRecordingEnabled ? options.isRecordingEnabled() : recordingFlag)
 
   let db: OpengitDb | null = null
   let degradedState: ManagedDatabaseDegradedState | null = null
@@ -177,6 +236,67 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
   const terminalToAgentId = new Map<string, string>()
   const terminalContexts = new Map<string, TerminalContext>()
+  const captureRuntimes = new Map<string, AgentCaptureRuntime>()
+
+  function getOrCreateRuntime(agentId: string, harnessId: string): AgentCaptureRuntime {
+    let runtime = captureRuntimes.get(agentId)
+    if (!runtime) {
+      runtime = {
+        agentId,
+        harnessId,
+        transcriptPath: null,
+        transcriptVerified: false,
+        fallbackState: createHookFallbackState(),
+        pendingHookPayloads: [],
+        emittedTurnKeys: new Set<string>(),
+        pendingTurnCompleted: null,
+        turnHookSeq: 0,
+        reportedErrors: new Set<string>(),
+        initialTaskDeduped: false,
+        watcher: null,
+        watchedTarget: null,
+        watchingParentDir: false,
+        debounceTimer: null,
+        syncInFlight: null,
+        resyncRequested: false,
+        resyncFinal: false,
+      }
+      captureRuntimes.set(agentId, runtime)
+    } else if (harnessId && harnessId !== 'custom' && runtime.harnessId === 'custom') {
+      runtime.harnessId = harnessId
+    }
+    return runtime
+  }
+
+  function stopRuntimeWatch(runtime: AgentCaptureRuntime): void {
+    if (runtime.debounceTimer) {
+      clearTimeout(runtime.debounceTimer)
+      runtime.debounceTimer = null
+    }
+    if (runtime.watcher) {
+      try {
+        runtime.watcher.close()
+      } catch {
+        // Ignore watcher teardown errors.
+      }
+      runtime.watcher = null
+      runtime.watchedTarget = null
+      runtime.watchingParentDir = false
+    }
+  }
+
+  function reportTranscriptErrorOnce(runtime: AgentCaptureRuntime, detail: string, error: unknown): void {
+    const key = `${detail}:${error instanceof Error ? error.message : String(error)}`
+    if (runtime.reportedErrors.has(key)) return
+    runtime.reportedErrors.add(key)
+    log.warn('cli agent transcript sync error', { agentId: runtime.agentId, harnessId: runtime.harnessId, detail, error })
+    recordActivityError({
+      scope: 'application',
+      label: 'CLI agent transcript',
+      detail,
+      error,
+    })
+  }
 
   function tryEnsureDb(): OpengitDb | null {
     if (closed) return null
@@ -254,6 +374,333 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     }
   }
 
+  /**
+   * Filter canonical conversation items against stored dedupe keys (including
+   * earlier agent records for resumed sessions and initial `agent.task`) and
+   * convert the remaining items into `AppendEventInput[]`.
+   */
+  function buildConversationEvents(
+    store: OpengitDb,
+    agent: CliAgentRecord,
+    runtime: AgentCaptureRuntime,
+    items: readonly CanonicalTimelineItem[],
+  ): AppendEventInput[] {
+    if (items.length === 0 || !isRecordingEnabled()) return []
+
+    const knownSourceKeys = store.getKnownSourceKeys(agent.id, {
+      harnessSessionId: agent.harnessSessionId,
+      transcriptPath: runtime.transcriptPath,
+    })
+    const { initialTask, hasOtherUserMessages } = store.getInitialTaskMessage(agent.id, {
+      harnessSessionId: agent.harnessSessionId,
+      transcriptPath: runtime.transcriptPath,
+    })
+    let pendingInitialTaskNorm =
+      initialTask && !hasOtherUserMessages && !runtime.initialTaskDeduped
+        ? normalizeComparableText(initialTask.text)
+        : null
+
+    const batchSeenKeys = new Set<string>()
+    const events: AppendEventInput[] = []
+
+    for (const item of items) {
+      if (item.kind === 'turn_completed') {
+        if (runtime.emittedTurnKeys.has(item.sourceKey)) continue
+        runtime.emittedTurnKeys.add(item.sourceKey)
+        events.push(canonicalItemToAppendEvent(item))
+        continue
+      }
+
+      if (knownSourceKeys.has(item.sourceKey) || batchSeenKeys.has(item.sourceKey)) {
+        continue
+      }
+
+      if (item.kind === 'user_message' && pendingInitialTaskNorm !== null) {
+        runtime.initialTaskDeduped = true
+        const matched = normalizeComparableText(item.text) === pendingInitialTaskNorm
+        pendingInitialTaskNorm = null
+        if (matched) {
+          batchSeenKeys.add(item.sourceKey)
+          continue
+        }
+      }
+
+      batchSeenKeys.add(item.sourceKey)
+      events.push(canonicalItemToAppendEvent(item))
+    }
+
+    return events
+  }
+
+  function flushPendingHookPayloads(
+    store: OpengitDb,
+    agent: CliAgentRecord,
+    runtime: AgentCaptureRuntime,
+  ): AppendEventInput[] {
+    if (runtime.pendingHookPayloads.length === 0) return []
+    const buffered = runtime.pendingHookPayloads.splice(0)
+    const items: CanonicalTimelineItem[] = []
+    for (const entry of buffered) {
+      items.push(...extractItemsFromHookPayload(runtime.harnessId, entry.note, runtime.fallbackState, entry.at))
+    }
+    return buildConversationEvents(store, agent, runtime, items)
+  }
+
+  function ensureTranscriptWatcher(runtime: AgentCaptureRuntime, reportedPath: string): void {
+    if (closed) return
+    const adapter = getTranscriptAdapter(runtime.harnessId)
+    const resolvedPath = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
+    const fileExists = existsSync(resolvedPath)
+    const target = fileExists ? resolvedPath : path.dirname(resolvedPath)
+    const watchingParent = !fileExists
+
+    if (runtime.watcher && runtime.watchedTarget === target && runtime.watchingParentDir === watchingParent) {
+      return
+    }
+    stopRuntimeWatch(runtime)
+
+    if (!existsSync(target)) return
+    const baseName = path.basename(resolvedPath)
+    try {
+      const watcher = watchFs(target, (_eventType, filename) => {
+        if (closed) return
+        if (watchingParent && typeof filename === 'string' && filename !== baseName && filename !== 'transcript_full.jsonl') {
+          return
+        }
+        if (runtime.debounceTimer) clearTimeout(runtime.debounceTimer)
+        runtime.debounceTimer = setTimeout(() => {
+          runtime.debounceTimer = null
+          void syncAgentTranscript(runtime.agentId, { isFinal: false })
+        }, watchDebounceMs)
+      })
+      watcher.on('error', () => {
+        if (runtime.watcher === watcher) {
+          stopRuntimeWatch(runtime)
+        }
+      })
+      runtime.watcher = watcher
+      runtime.watchedTarget = target
+      runtime.watchingParentDir = watchingParent
+    } catch {
+      // File or directory may not be watchable; hook triggers and final sync still run.
+    }
+  }
+
+  async function runSingleTranscriptSync(agentId: string, isFinal: boolean): Promise<void> {
+    if (closed) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const agent = store.getCliAgent(agentId)
+    if (!agent) return
+
+    const syncState = store.getSyncState(agentId)
+    const runtime = getOrCreateRuntime(agentId, syncState?.harnessId || agent.harnessId)
+    const reportedPath = runtime.transcriptPath ?? syncState?.transcriptPath ?? null
+    if (!reportedPath) return
+    runtime.transcriptPath = reportedPath
+
+    const watermark = syncState
+      ? {
+          byteOffset: syncState.byteOffset,
+          lineCount: syncState.lineCount,
+          lastTurnId: syncState.lastTurnId,
+        }
+      : { byteOffset: 0, lineCount: 0, lastTurnId: null }
+
+    const result = await readTranscriptIncremental(runtime.harnessId, reportedPath, watermark, {
+      isFinal,
+      now,
+    })
+    if (closed) return
+
+    // If the resolved path changed (e.g. Antigravity upgraded from transcript.jsonl to transcript_full.jsonl),
+    // re-read from byte 0 if we had an offset against a different path.
+    if (syncState && syncState.transcriptPath !== result.resolvedPath && result.status === 'unchanged') {
+      store.upsertSyncState({
+        agentId,
+        harnessId: runtime.harnessId,
+        transcriptPath: result.resolvedPath,
+        byteOffset: result.nextByteOffset,
+        lineCount: result.nextLineCount,
+        lastTurnId: result.nextTurnId,
+        updatedAt: now(),
+      })
+    }
+
+    if (result.status === 'missing') {
+      if (isFinal && !runtime.transcriptVerified) {
+        const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
+        if (fallbackEvents.length > 0) {
+          try {
+            commitAndBroadcast(store, agentId, fallbackEvents)
+          } catch (error) {
+            log.warn('failed to flush hook fallback events on missing transcript', { agentId, error })
+          }
+        }
+      }
+      return
+    }
+
+    if (result.status === 'error') {
+      reportTranscriptErrorOnce(runtime, path.basename(result.resolvedPath) || result.resolvedPath, result.error ?? 'Failed to read transcript')
+      if (!runtime.transcriptVerified) {
+        const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
+        if (fallbackEvents.length > 0) {
+          try {
+            commitAndBroadcast(store, agentId, fallbackEvents)
+          } catch (error) {
+            log.warn('failed to flush hook fallback events on transcript error', { agentId, error })
+          }
+        }
+      }
+      return
+    }
+
+    if (result.parseErrors.length > 0) {
+      reportTranscriptErrorOnce(
+        runtime,
+        path.basename(result.resolvedPath) || result.resolvedPath,
+        result.parseErrors[0],
+      )
+    }
+
+    runtime.transcriptPath = result.resolvedPath
+
+    if (result.status === 'unchanged') {
+      if (result.nextByteOffset > 0) {
+        runtime.transcriptVerified = true
+        runtime.pendingHookPayloads = []
+        if (runtime.pendingTurnCompleted) {
+          const pendingTurn = runtime.pendingTurnCompleted
+          runtime.pendingTurnCompleted = null
+          const turnEvents = buildConversationEvents(store, agent, runtime, [
+            { ...pendingTurn, turnId: result.nextTurnId ?? pendingTurn.turnId },
+          ])
+          if (turnEvents.length > 0) {
+            try {
+              commitAndBroadcast(store, agentId, turnEvents)
+            } catch (error) {
+              log.warn('failed to commit hook turn_completed event', { agentId, error })
+            }
+          }
+        }
+      } else if (isFinal && !runtime.transcriptVerified) {
+        // Transcript exists on disk but stayed 0 bytes through session end: fall back to hook payloads.
+        runtime.pendingTurnCompleted = null
+        const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
+        if (fallbackEvents.length > 0) {
+          try {
+            commitAndBroadcast(store, agentId, fallbackEvents)
+          } catch (error) {
+            log.warn('failed to flush hook fallback events for empty transcript', { agentId, error })
+          }
+        }
+      }
+      if (!isFinal && agent.endedAt === null) {
+        ensureTranscriptWatcher(runtime, result.resolvedPath)
+      }
+      return
+    }
+
+    // status === 'ok'
+    runtime.transcriptVerified = true
+    runtime.pendingHookPayloads = []
+
+    // Advance sync watermark even when recording is disabled so disabled-window messages
+    // are not retroactively ingested if the user re-enables recording later.
+    store.upsertSyncState({
+      agentId,
+      harnessId: runtime.harnessId,
+      transcriptPath: result.resolvedPath,
+      byteOffset: result.nextByteOffset,
+      lineCount: result.nextLineCount,
+      lastTurnId: result.nextTurnId,
+      updatedAt: now(),
+    })
+
+    const itemsToCommit: CanonicalTimelineItem[] = [...result.items]
+    if (runtime.pendingTurnCompleted) {
+      const pendingTurn = runtime.pendingTurnCompleted
+      runtime.pendingTurnCompleted = null
+      if (!itemsToCommit.some((item) => item.kind === 'turn_completed')) {
+        itemsToCommit.push({ ...pendingTurn, turnId: result.nextTurnId ?? pendingTurn.turnId })
+      }
+    }
+
+    const conversationEvents = buildConversationEvents(store, agent, runtime, itemsToCommit)
+    if (conversationEvents.length > 0) {
+      try {
+        commitAndBroadcast(store, agentId, conversationEvents)
+      } catch (error) {
+        log.warn('failed to commit transcript conversation events', { agentId, error })
+      }
+    }
+
+    if (!isFinal && agent.endedAt === null) {
+      ensureTranscriptWatcher(runtime, result.resolvedPath)
+    }
+  }
+
+  async function syncAgentTranscript(agentId: string, syncOptions: { isFinal?: boolean } = {}): Promise<void> {
+    if (closed) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const agent = store.getCliAgent(agentId)
+    if (!agent) return
+    const runtime = getOrCreateRuntime(agentId, agent.harnessId)
+    const isFinal = Boolean(syncOptions.isFinal)
+
+    if (runtime.syncInFlight) {
+      runtime.resyncRequested = true
+      if (isFinal) runtime.resyncFinal = true
+      await runtime.syncInFlight
+      return
+    }
+
+    const runner = (async () => {
+      let currentFinal = isFinal
+      for (;;) {
+        runtime.resyncRequested = false
+        runtime.resyncFinal = false
+        try {
+          await runSingleTranscriptSync(agentId, currentFinal)
+        } catch (error) {
+          log.warn('unexpected error syncing cli agent transcript', { agentId, error })
+        }
+        if (closed || !runtime.resyncRequested) break
+        currentFinal = runtime.resyncFinal
+      }
+    })()
+
+    runtime.syncInFlight = runner
+    try {
+      await runner
+    } finally {
+      if (runtime.syncInFlight === runner) {
+        runtime.syncInFlight = null
+      }
+      if (isFinal) {
+        stopRuntimeWatch(runtime)
+      }
+    }
+  }
+
+  async function syncAllPersistedTranscripts(): Promise<void> {
+    if (closed) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const states = store.listSyncStates()
+    for (const state of states) {
+      if (closed) break
+      if (!existsSync(state.transcriptPath)) continue
+      const agent = store.getCliAgent(state.agentId)
+      if (!agent) continue
+      const runtime = getOrCreateRuntime(state.agentId, state.harnessId || agent.harnessId)
+      runtime.transcriptPath = state.transcriptPath
+      await syncAgentTranscript(state.agentId, { isFinal: agent.endedAt !== null })
+    }
+  }
+
   function registerTerminalContext(terminalId: string, ctx: TerminalContext): void {
     terminalContexts.set(terminalId, ctx)
   }
@@ -272,21 +719,33 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const at = now()
     const agentId = generateUuidV7(at)
     const startWorking = input.initialStatus !== 'idle'
+    const normalizedTask = normalizeOptionalText(input.task)
+    const normalizedSessionId = normalizeOptionalText(input.harnessSessionId)
     const createdPayload: AgentCreatedPayload = {
       harnessId: input.harnessId.trim() || 'custom',
       repoPath: input.repoPath,
       worktreePath: input.worktreePath,
       cwd: input.cwd,
       branch: normalizeOptionalText(input.branch),
-      task: normalizeOptionalText(input.task),
+      task: normalizedTask,
       sessionName: normalizeOptionalText(input.sessionName),
-      harnessSessionId: normalizeOptionalText(input.harnessSessionId),
+      harnessSessionId: normalizedSessionId,
       status: 'idle',
       activity: startWorking ? null : 'Waiting for a task',
     }
     const events: AppendEventInput[] = [{ type: 'agent_created', payload: { ...createdPayload }, at }]
     if (startWorking) {
       events.push({ type: 'agent_started', payload: {}, at })
+    }
+    // Record the initial launch task as a user message unless resuming an existing harness session
+    // or recording is disabled in Preferences.
+    if (normalizedTask && !normalizedSessionId && isRecordingEnabled()) {
+      const userPayload: AgentUserMessagePayload = {
+        text: normalizedTask,
+        turnId: INITIAL_TASK_SOURCE_KEY,
+        sourceKey: INITIAL_TASK_SOURCE_KEY,
+      }
+      events.push({ type: 'agent_user_message', payload: { ...userPayload }, at })
     }
 
     try {
@@ -296,6 +755,76 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     } catch (error) {
       log.warn('failed to record cli agent creation', { terminalId, error })
       return null
+    }
+  }
+
+  function handleConversationCapture(
+    store: OpengitDb,
+    agent: CliAgentRecord,
+    rawNote: Record<string, unknown>,
+    at: number,
+    isEnded: boolean,
+  ): void {
+    const runtime = getOrCreateRuntime(agent.id, agent.harnessId)
+    const reportedPath = extractTranscriptPathFromHook(rawNote, runtime.harnessId)
+    if (reportedPath) {
+      runtime.transcriptPath = reportedPath
+      const existingSync = store.getSyncState(agent.id)
+      if (!existingSync) {
+        store.upsertSyncState({
+          agentId: agent.id,
+          harnessId: runtime.harnessId,
+          transcriptPath: reportedPath,
+          byteOffset: 0,
+          lineCount: 0,
+          lastTurnId: null,
+          updatedAt: at,
+        })
+      }
+    }
+
+    const activeTranscriptPath = runtime.transcriptPath
+    if (activeTranscriptPath) {
+      if (!runtime.transcriptVerified) {
+        runtime.pendingHookPayloads.push({ note: rawNote, at })
+      }
+      const turnDone = extractTurnCompletedFromHook(runtime.harnessId, rawNote, null, at, ++runtime.turnHookSeq)
+      if (turnDone) {
+        runtime.pendingTurnCompleted = turnDone
+      }
+      if (isEnded) {
+        stopRuntimeWatch(runtime)
+        const adapter = getTranscriptAdapter(runtime.harnessId)
+        const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activeTranscriptPath) : activeTranscriptPath
+        if (!runtime.transcriptVerified && !existsSync(resolved)) {
+          const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
+          if (fallbackEvents.length > 0) {
+            try {
+              commitAndBroadcast(store, agent.id, fallbackEvents)
+            } catch (error) {
+              log.warn('failed to flush hook fallback events on session end', { agentId: agent.id, error })
+            }
+          }
+        } else {
+          void syncAgentTranscript(agent.id, { isFinal: true })
+        }
+      } else {
+        ensureTranscriptWatcher(runtime, activeTranscriptPath)
+        void syncAgentTranscript(agent.id, { isFinal: false })
+      }
+      return
+    }
+
+    // No transcript file reported (e.g. OpenCode standalone plugin or hook-only harness):
+    // capture directly from lossless spooled hook payloads.
+    const items = extractItemsFromHookPayload(runtime.harnessId, rawNote, runtime.fallbackState, at)
+    const events = buildConversationEvents(store, agent, runtime, items)
+    if (events.length > 0) {
+      try {
+        commitAndBroadcast(store, agent.id, events)
+      } catch (error) {
+        log.warn('failed to commit hook conversation events', { agentId: agent.id, error })
+      }
     }
   }
 
@@ -311,6 +840,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     // If no live record exists yet (e.g. an agent discovered in a plain terminal),
     // create the stream and fold the hook's state transitions in one atomic transaction.
     if (!current || current.endedAt !== null) {
+      // Capture-only hooks without lifecycle context cannot establish a new agent row on their own.
+      if (!note.status && !note.sessionId && !note.prompt) return undefined
       const ctx = terminalContexts.get(terminalId)
       if (!ctx) return undefined
       const agentId = generateUuidV7(at)
@@ -349,6 +880,10 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         } else {
           terminalToAgentId.delete(terminalId)
         }
+        const createdAgent = store.getCliAgent(agentId)
+        if (createdAgent && note.rawNote) {
+          handleConversationCapture(store, createdAgent, note.rawNote, at, isEnded)
+        }
         return agentId
       } catch (error) {
         log.warn('failed to lazily record cli agent from hook note', { terminalId, error })
@@ -356,6 +891,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
     }
 
+    const isEnded = note.status?.activity === 'ended'
     const events: AppendEventInput[] = []
     const metadataPatch: AgentMetadataUpdatedPayload = {}
     if (detected?.id && (current.harnessId === 'custom' || current.harnessId === 'unknown')) {
@@ -383,26 +919,53 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       if (nextActivity !== current.activity) {
         events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
       }
-      if (note.status.activity === 'ended') {
-        const reason = normalizeOptionalText(note.reason)
-        events.push({ type: 'agent_exited', payload: reason ? { reason } : {}, at })
+    }
+
+    // On SessionEnd when falling back to buffered hook payloads (missing transcript),
+    // append the fallback conversation items BEFORE `agent_exited` in the same transaction
+    // so the exited snapshot's `lastSeq` immediately reflects the full conversation.
+    let handledCaptureInline = false
+    if (isEnded && note.rawNote) {
+      const runtime = getOrCreateRuntime(current.id, diff?.harnessId ?? current.harnessId)
+      const reportedPath = extractTranscriptPathFromHook(note.rawNote, runtime.harnessId)
+      if (reportedPath) runtime.transcriptPath = reportedPath
+      const activePath = runtime.transcriptPath
+      if (activePath) {
+        const adapter = getTranscriptAdapter(runtime.harnessId)
+        const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activePath) : activePath
+        if (!runtime.transcriptVerified && !existsSync(resolved)) {
+          stopRuntimeWatch(runtime)
+          runtime.pendingHookPayloads.push({ note: note.rawNote, at })
+          const fallbackEvents = flushPendingHookPayloads(store, current, runtime)
+          events.push(...fallbackEvents)
+          handledCaptureInline = true
+        }
       }
     }
 
-    if (events.length === 0) {
-      return current.id
+    if (isEnded) {
+      const reason = normalizeOptionalText(note.reason)
+      events.push({ type: 'agent_exited', payload: reason ? { reason } : {}, at })
     }
 
-    try {
-      commitAndBroadcast(store, current.id, events, at)
-      if (note.status?.activity === 'ended') {
-        terminalToAgentId.delete(terminalId)
+    if (events.length > 0) {
+      try {
+        commitAndBroadcast(store, current.id, events, at)
+        if (isEnded) {
+          terminalToAgentId.delete(terminalId)
+        }
+      } catch (error) {
+        log.warn('failed to record cli agent hook event', { terminalId, agentId: current.id, error })
+        return current.id
       }
-      return current.id
-    } catch (error) {
-      log.warn('failed to record cli agent hook event', { terminalId, agentId: current.id, error })
-      return current.id
     }
+
+    if (note.rawNote && !handledCaptureInline) {
+      const refreshed = store.getCliAgent(current.id) ?? current
+      handleConversationCapture(store, refreshed, note.rawNote, at, isEnded)
+    }
+
+    return current.id
   }
 
   function handleTerminalClosed(terminalId: string, exitCode?: number | null): void {
@@ -414,14 +977,42 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const store = tryEnsureDb()
     if (!store) return
     const current = store.getCliAgent(agentId)
-    if (!current || current.endedAt !== null) return
+    if (!current) return
 
-    try {
+    const runtime = captureRuntimes.get(agentId)
+    let flushSyncLater = false
+    const events: AppendEventInput[] = []
+
+    if (runtime) {
+      stopRuntimeWatch(runtime)
+      const activePath = runtime.transcriptPath ?? store.getSyncState(agentId)?.transcriptPath ?? null
+      if (activePath) {
+        const adapter = getTranscriptAdapter(runtime.harnessId)
+        const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activePath) : activePath
+        if (!runtime.transcriptVerified && !existsSync(resolved)) {
+          events.push(...flushPendingHookPayloads(store, current, runtime))
+        } else {
+          flushSyncLater = true
+        }
+      }
+    }
+
+    if (current.endedAt === null) {
       const payload: Record<string, unknown> = {}
       if (exitCode !== undefined && exitCode !== null) payload.exitCode = exitCode
-      commitAndBroadcast(store, agentId, [{ type: 'agent_exited', payload, at: now() }])
-    } catch (error) {
-      log.warn('failed to record cli agent exit', { terminalId, agentId, error })
+      events.push({ type: 'agent_exited', payload, at: now() })
+    }
+
+    if (events.length > 0) {
+      try {
+        commitAndBroadcast(store, agentId, events)
+      } catch (error) {
+        log.warn('failed to record cli agent exit', { terminalId, agentId, error })
+      }
+    }
+
+    if (flushSyncLater) {
+      void syncAgentTranscript(agentId, { isFinal: true })
     }
   }
 
@@ -469,11 +1060,26 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       commitAndBroadcast(store, id, [{ type: 'agent_metadata_updated', payload: { ...diff }, at: now() }])
       return store.getCliAgent(id)
     },
+    async messages(agentId: string, queryOptions?: CliAgentMessagesOptions) {
+      const store = tryEnsureDb()
+      if (!store) return { messages: [], hasMore: false, nextAfterId: null }
+      return store.listCliAgentMessages(agentId, queryOptions)
+    },
+    async readMessage(agentId: string, messageId: number) {
+      const store = tryEnsureDb()
+      if (!store) return null
+      return store.getCliAgentMessage(agentId, messageId)
+    },
   }
 
   return {
     open() {
-      tryEnsureDb()
+      const store = tryEnsureDb()
+      if (store) {
+        void syncAllPersistedTranscripts().catch((error: unknown) => {
+          log.warn('startup cli agent transcript catch-up failed', { error })
+        })
+      }
     },
     eventsApi,
     cliAgentsApi,
@@ -483,8 +1089,17 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       handleTerminalClosed,
     },
     handleHookNote,
+    setRecordingEnabled(enabled: boolean) {
+      recordingFlag = enabled
+    },
+    syncAgentTranscript,
+    syncAllPersistedTranscripts,
     shutdown() {
       closed = true
+      for (const runtime of captureRuntimes.values()) {
+        stopRuntimeWatch(runtime)
+      }
+      captureRuntimes.clear()
       terminalToAgentId.clear()
       terminalContexts.clear()
       if (db) {

@@ -11,6 +11,22 @@ export const CLI_AGENT_STREAM_KIND = 'cli_agent'
 
 export type CliAgentStatus = 'idle' | 'working'
 
+export type CliAgentMessageRole = 'user' | 'assistant' | 'tool'
+
+export type CliAgentMessageKind = 'text' | 'thinking' | 'tool_call' | 'tool_result'
+
+export type CliAgentMessageStatus = 'done' | 'error' | 'aborted' | 'running'
+
+export type CliAgentTurnStatus = 'done' | 'failed' | 'aborted'
+
+export type CliAgentConversationEventType =
+  | 'agent_user_message'
+  | 'agent_assistant_message'
+  | 'agent_thinking'
+  | 'agent_tool_call'
+  | 'agent_tool_result'
+  | 'agent_turn_completed'
+
 export type CliAgentEventType =
   | 'agent_created'
   | 'agent_started'
@@ -18,6 +34,7 @@ export type CliAgentEventType =
   | 'agent_activity_updated'
   | 'agent_metadata_updated'
   | 'agent_exited'
+  | CliAgentConversationEventType
 
 export interface AgentCreatedPayload {
   harnessId: string
@@ -56,6 +73,50 @@ export interface AgentExitedPayload {
   reason?: string
 }
 
+export interface AgentUserMessagePayload {
+  text: string
+  turnId: string | null
+  sourceKey: string
+}
+
+export interface AgentAssistantMessagePayload {
+  text: string
+  turnId: string | null
+  intermediate?: boolean
+  sourceKey: string
+}
+
+export interface AgentThinkingPayload {
+  text: string
+  turnId: string | null
+  sourceKey: string
+}
+
+export interface AgentToolCallPayload {
+  toolName: string
+  toolCallId: string | null
+  input: string
+  turnId: string | null
+  sourceKey: string
+}
+
+export interface AgentToolResultPayload {
+  toolCallId: string | null
+  toolName?: string | null
+  output: string
+  isError: boolean
+  status: CliAgentMessageStatus
+  error?: string | null
+  turnId: string | null
+  sourceKey: string
+}
+
+export interface AgentTurnCompletedPayload {
+  turnId: string | null
+  status: CliAgentTurnStatus
+  error?: string | null
+}
+
 export interface StoredEvent<TPayload = Record<string, unknown>> {
   /** Global high watermark assigned by SQLite `events.seq`. */
   seq: number
@@ -87,10 +148,43 @@ export interface CliAgentRecord {
   harnessSessionId: string | null
   status: CliAgentStatus
   activity: string | null
+  messageCount: number
+  lastMessageAt: number | null
   lastSeq: number
   createdAt: number
   updatedAt: number
   endedAt: number | null
+}
+
+export interface CliAgentMessageRecord {
+  id: number
+  agentId: string
+  eventSeq: number
+  role: CliAgentMessageRole
+  kind: CliAgentMessageKind
+  text: string
+  toolName: string | null
+  toolCallId: string | null
+  toolInput: string | null
+  toolOutput: string | null
+  status: CliAgentMessageStatus | null
+  error: string | null
+  turnId: string | null
+  sourceKey: string | null
+  at: number
+}
+
+export interface CliAgentMessagesOptions {
+  /** Return messages with `id > afterId`, ordered ascending. */
+  afterId?: number
+  /** Maximum number of messages to return in this page. */
+  limit?: number
+}
+
+export interface CliAgentMessagesPage {
+  messages: CliAgentMessageRecord[]
+  hasMore: boolean
+  nextAfterId: number | null
 }
 
 export interface CliAgentListFilter {
@@ -116,6 +210,24 @@ export interface CliAgentsSnapshot {
 /** True when `value` is a valid two-value `CliAgentStatus` (`'idle'` or `'working'`). */
 export function isCliAgentStatus(value: unknown): value is CliAgentStatus {
   return value === 'idle' || value === 'working'
+}
+
+const MESSAGE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'agent_user_message',
+  'agent_assistant_message',
+  'agent_thinking',
+  'agent_tool_call',
+  'agent_tool_result',
+])
+
+/** True when `eventType` projects a row into `cli_agent_messages`. */
+export function isCliAgentMessageEventType(eventType: string): boolean {
+  return MESSAGE_EVENT_TYPES.has(eventType)
+}
+
+/** True when `eventType` is one of the six CLI agent conversation event types. */
+export function isCliAgentConversationEventType(eventType: string): eventType is CliAgentConversationEventType {
+  return MESSAGE_EVENT_TYPES.has(eventType) || eventType === 'agent_turn_completed'
 }
 
 /**
@@ -156,6 +268,8 @@ export function applyCliAgentEvent(
         harnessSessionId: nullableString(payload.harnessSessionId),
         status,
         activity: nullableString(payload.activity),
+        messageCount: 0,
+        lastMessageAt: null,
         lastSeq: event.seq,
         createdAt: event.at,
         updatedAt: event.at,
@@ -209,6 +323,30 @@ export function applyCliAgentEvent(
       return {
         ...current,
         endedAt: event.at,
+        updatedAt: event.at,
+        lastSeq: event.seq,
+      }
+    }
+    case 'agent_user_message':
+    case 'agent_assistant_message':
+    case 'agent_thinking':
+    case 'agent_tool_call':
+    case 'agent_tool_result': {
+      if (!current) return undefined
+      const lastMessageAt =
+        current.lastMessageAt === null || event.at > current.lastMessageAt ? event.at : current.lastMessageAt
+      return {
+        ...current,
+        messageCount: current.messageCount + 1,
+        lastMessageAt,
+        updatedAt: event.at,
+        lastSeq: event.seq,
+      }
+    }
+    case 'agent_turn_completed': {
+      if (!current) return undefined
+      return {
+        ...current,
         updatedAt: event.at,
         lastSeq: event.seq,
       }

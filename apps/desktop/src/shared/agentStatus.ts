@@ -246,7 +246,7 @@ export function statusFromHook(note: unknown, at: number): AgentStatus | null {
 }
 
 /** The moments of a Claude Code session whose notes say what is going on. */
-export const CLAUDE_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const
+export const CLAUDE_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const
 
 /**
  * Settings for Claude Code, in the shape of its settings files, that make it

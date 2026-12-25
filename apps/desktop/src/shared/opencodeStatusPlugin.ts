@@ -28,7 +28,7 @@ export function opencodePluginConfig(folder: string): string {
 }
 
 export const OPENCODE_STATUS_PLUGIN = `// opengit-agent-status: tells opengit what OpenCode is doing, in a session opengit started.
-import { renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, renameSync, writeFileSync } from 'node:fs'
 
 // OpenCode's tools by the names opengit shows them with.
 const TOOLS = { shell: 'Bash', bash: 'Bash', read: 'Read', edit: 'Edit', multiedit: 'Edit', apply_patch: 'Edit', write: 'Write' }
@@ -36,16 +36,31 @@ const TOOLS = { shell: 'Bash', bash: 'Bash', read: 'Read', edit: 'Edit', multied
 async function setup(ctx) {
   const noop = async () => {}
   const note = process.env.OPENGIT_AGENT_NOTE
+  const spool = process.env.OPENGIT_AGENT_SPOOL
   // OpenCode may look at a plugin with no context; whatever goes wrong, it must not fail OpenCode.
   try {
     if (!note || !ctx || typeof ctx.event?.subscribe !== 'function') return noop
     let count = 0
+    let seq = 0
     let sessionID = ''
-    const tell = (moment) => {
+    const tell = (moment, options) => {
       try {
-        const aside = note + '.' + process.pid + '.' + count++
-        writeFileSync(aside, JSON.stringify({ ...moment, ...(sessionID ? { session_id: sessionID } : {}), opengit_agent: '${OPENCODE_NOTE_AGENT}' }))
-        renameSync(aside, note)
+        const payload = JSON.stringify({
+          ...moment,
+          ...(sessionID ? { session_id: sessionID } : {}),
+          event_id: 'oc:' + (++seq),
+          opengit_agent: '${OPENCODE_NOTE_AGENT}',
+        })
+        if (spool) {
+          try {
+            appendFileSync(spool, payload + '\\n')
+          } catch {}
+        }
+        if (!options?.captureOnly) {
+          const aside = note + '.' + process.pid + '.' + count++
+          writeFileSync(aside, payload)
+          renameSync(aside, note)
+        }
       } catch {}
     }
     // A subagent works in a session of its own, under the one the user talks to: only that one is told.
@@ -53,6 +68,7 @@ async function setup(ctx) {
     const toolNames = new Map()
     let prompt = ''
     let answer = ''
+    let emittedAssistantInTurn = false
     const controller = new AbortController()
     const consume = async () => {
       for await (const input of ctx.event.subscribe({ signal: controller.signal })) {
@@ -75,19 +91,69 @@ async function setup(ctx) {
             break
           case 'session.execution.started':
             answer = ''
+            emittedAssistantInTurn = false
             tell({ hook_event_name: 'UserPromptSubmit', prompt })
             break
           case 'session.tool.input.started':
             toolNames.set(data.id, data.name)
             break
           case 'session.tool.called': {
-            const name = toolNames.get(data.id) ?? ''
+            const name = toolNames.get(data.id) ?? (typeof data.name === 'string' ? data.name : '')
             const args = data.input && typeof data.input === 'object' ? data.input : {}
             tell({
               hook_event_name: 'PreToolUse',
               tool_name: TOOLS[name] ?? name,
+              raw_tool_name: name,
+              ...(typeof data.id === 'string' && data.id ? { tool_call_id: data.id } : {}),
               tool_input: { file_path: args.filePath ?? args.file_path ?? args.path, command: args.command, description: args.description },
+              full_tool_input: args,
             })
+            break
+          }
+          case 'session.tool.succeeded':
+          case 'session.tool.completed':
+          case 'session.tool.result':
+          case 'session.tool.output': {
+            const callId = typeof data.id === 'string' ? data.id : typeof data.callID === 'string' ? data.callID : ''
+            const name = toolNames.get(callId) ?? (typeof data.name === 'string' ? data.name : '')
+            tell(
+              {
+                hook_event_name: 'PostToolUse',
+                tool_name: TOOLS[name] ?? name,
+                raw_tool_name: name,
+                ...(callId ? { tool_call_id: callId } : {}),
+                tool_output: data.output ?? data.result ?? data.content ?? '',
+                is_error: Boolean(data.isError ?? data.is_error),
+              },
+              { captureOnly: true },
+            )
+            break
+          }
+          case 'session.tool.failed':
+          case 'session.tool.errored': {
+            const callId = typeof data.id === 'string' ? data.id : typeof data.callID === 'string' ? data.callID : ''
+            const name = toolNames.get(callId) ?? (typeof data.name === 'string' ? data.name : '')
+            const errMsg = typeof data.error?.message === 'string' ? data.error.message : typeof data.error === 'string' ? data.error : 'Tool failed'
+            tell(
+              {
+                hook_event_name: 'PostToolUse',
+                tool_name: TOOLS[name] ?? name,
+                raw_tool_name: name,
+                ...(callId ? { tool_call_id: callId } : {}),
+                tool_output: data.output ?? data.result ?? '',
+                is_error: true,
+                error: errMsg,
+              },
+              { captureOnly: true },
+            )
+            break
+          }
+          case 'session.reasoning.ended':
+          case 'session.thinking.ended': {
+            const thought = typeof data.text === 'string' ? data.text : typeof data.reasoning === 'string' ? data.reasoning : ''
+            if (thought) {
+              tell({ hook_event_name: 'AgentThinking', text: thought }, { captureOnly: true })
+            }
             break
           }
           case 'permission.asked':
@@ -105,19 +171,37 @@ async function setup(ctx) {
           case 'form.cancelled':
           case 'question.replied':
           case 'question.rejected':
-            tell({ hook_event_name: 'UserPromptSubmit', prompt })
+            tell({ hook_event_name: 'UserPromptSubmit', prompt, status_only: true })
             break
           case 'session.text.ended':
-            if (typeof data.text === 'string' && data.text.trim()) answer = data.text
+            if (typeof data.text === 'string' && data.text.trim()) {
+              answer = data.text
+              emittedAssistantInTurn = true
+              tell({ hook_event_name: 'AgentAssistantMessage', text: data.text }, { captureOnly: true })
+            }
             break
           case 'session.execution.succeeded':
-            tell({ hook_event_name: 'Stop', last_assistant_message: answer })
+            tell({
+              hook_event_name: 'Stop',
+              last_assistant_message: answer,
+              turn_status: 'done',
+              ...(emittedAssistantInTurn ? { assistant_already_emitted: true } : {}),
+            })
             break
           case 'session.execution.interrupted':
-            tell({ hook_event_name: 'Stop', last_assistant_message: 'Stopped' })
+            tell({
+              hook_event_name: 'Stop',
+              last_assistant_message: 'Stopped',
+              turn_status: 'aborted',
+              ...(emittedAssistantInTurn ? { assistant_already_emitted: true } : {}),
+            })
             break
           case 'session.execution.failed':
-            tell({ hook_event_name: 'StopFailure', error: typeof data.error?.message === 'string' ? data.error.message : typeof data.error === 'string' ? data.error : 'The turn failed' })
+            tell({
+              hook_event_name: 'StopFailure',
+              error: typeof data.error?.message === 'string' ? data.error.message : typeof data.error === 'string' ? data.error : 'The turn failed',
+              turn_status: 'failed',
+            })
             break
           case 'location.shutdown':
             tell({ hook_event_name: 'SessionEnd', reason: 'quit' })
