@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { BotsApi } from '../src/shared/api'
-import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '../src/shared/agentChat'
+import { EMPTY_TRANSCRIPT, type AgentModelInfo, type AgentTranscriptItem } from '../src/shared/agentChat'
 import { defaultBotSettings, type BotDetail, type BotSummary } from '../src/shared/bots'
 import { effectivePiShellTool } from '../src/shared/settings'
 import { buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
@@ -604,6 +604,422 @@ describe('Remote Access: mobile web interface E2E', () => {
       await server.applySettings({ enabled: false, port })
       await server.applySettings({ enabled: true, port })
       await expect.poll(() => openCount, { timeout: 15_000 }).toBeGreaterThan(opensBefore)
+    },
+    60_000,
+  )
+
+  test(
+    'keeps tool calls, thinking blocks, notices, and activity rows uncollapsed in long overflowing transcripts on mobile and desktop',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-long-transcript-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: true,
+        images: true,
+      }
+      const now = Date.now()
+      const bot: BotSummary = {
+        id: 'long-chat',
+        name: 'Long Chat Bot',
+        parentBotId: null,
+        profile: 'Investigates repositories with many tool calls',
+        createdAt: now - 60_000,
+        updatedAt: now - 1_000,
+        model: null,
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: { ...defaultBotSettings(), showThinkingAndTools: true },
+        mcpServers: [],
+        homeDir: path.join(dataDir, 'bots', 'long-chat'),
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Finishing final verification pass.',
+        lastMessageAt: now - 1_000,
+        unread: 0,
+        pinned: false,
+        busy: true,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const transcriptItems: AgentTranscriptItem[] = []
+      const expectedTools: Array<{ name: string; summary: string; input: string; output: string }> = [
+        {
+          name: 'read_file',
+          summary: 'apps/desktop/src/remote-web/src/styles.css',
+          input: JSON.stringify({ path: 'apps/desktop/src/remote-web/src/styles.css', startLine: 790, endLine: 1160 }, null, 2),
+          output: '.rw-transcript { display: flex; flex-direction: column; overflow-y: auto; }\n.rw-tool { flex: none; overflow: hidden; }',
+        },
+        {
+          name: 'grep',
+          summary: 'rw-tool in apps/desktop/src/remote-web',
+          input: JSON.stringify({ pattern: 'rw-tool', path: 'apps/desktop/src/remote-web' }, null, 2),
+          output: 'TranscriptView.tsx:387 rw-tool\nstyles.css:1021 .rw-tool',
+        },
+        {
+          name: 'bash',
+          summary: 'pnpm --filter opengit typecheck',
+          input: 'pnpm --filter opengit typecheck',
+          output: 'All TypeScript projects compiled cleanly with 0 errors.',
+        },
+        {
+          name: 'bash',
+          summary: 'rm -rf /tmp/staging-cache',
+          input: 'rm -rf /tmp/staging-cache',
+          output: 'Denied by user',
+        },
+        {
+          name: 'run_tests',
+          summary: 'vitest run tests/remote-web-server.unit.ts',
+          input: JSON.stringify({ suite: 'remote-web-server.unit.ts' }, null, 2),
+          output: 'Error: simulated failure checking error state styling',
+        },
+        {
+          name: 'git_diff',
+          summary: 'apps/desktop/src/remote-web/src/styles.css',
+          input: 'git diff -- apps/desktop/src/remote-web/src/styles.css',
+          output: '+.rw-transcript > * { flex: none; }\n+.rw-tool { flex: none; min-width: 0; }',
+        },
+      ]
+
+      expectedTools.forEach((tool, idx) => {
+        const turn = idx + 1
+        transcriptItems.push({
+          kind: 'user',
+          id: String(turn * 2 - 1),
+          text: `Turn ${turn}: Please inspect component ${turn} and report every detail clearly so we have a thorough audit trail across the entire conversation.`,
+          at: now - (expectedTools.length - idx + 2) * 10_000,
+        })
+        transcriptItems.push({
+          kind: 'assistant',
+          id: String(turn * 2),
+          text: `Completed step ${turn} analysis.\n\n- Checked layout constraints for item ${turn}\n- Verified flex container sizing and scroll behavior across long conversations\n- Recorded detailed notes for downstream review`,
+          thinking: `Step ${turn} reasoning: checking flex-shrink and min-height rules for transcript entry ${turn}.`,
+          streaming: false,
+          at: now - (expectedTools.length - idx + 1) * 10_000,
+          thinkingDurationMs: 420 + idx * 110,
+        })
+        transcriptItems.push({
+          kind: 'tool',
+          id: `tool-${turn}`,
+          name: tool.name,
+          summary: tool.summary,
+          input: tool.input,
+          status: idx === 4 ? 'error' : 'done',
+          output: tool.output,
+          at: now - (expectedTools.length - idx + 1) * 10_000 + 500,
+          durationMs: 150 + idx * 95,
+          ...(idx === 2 ? { approval: { requestId: 'req-allowed', answer: 'allowed' as const } } : {}),
+          ...(idx === 3 ? { approval: { requestId: 'req-denied', answer: 'denied' as const } } : {}),
+        })
+        if (idx === 2) {
+          transcriptItems.push({
+            kind: 'notice',
+            text: 'Context compacted earlier in this session.',
+            tone: 'info',
+            at: now - 25_000,
+          })
+        }
+      })
+
+      const eventBus = createEventBus({ validatePayloads: false })
+      const makeDetail = (): BotDetail => ({
+        bot: { ...bot, settings: { ...bot.settings } },
+        transcript: {
+          ...EMPTY_TRANSCRIPT,
+          busy: true,
+          activityStartedAt: now - 4_000,
+          items: transcriptItems,
+        },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments: [],
+        knowledge: [],
+        pins: [],
+      })
+
+      const stubBots: BotsApi = {
+        list: async () => ({
+          bots: [{ ...bot, settings: { ...bot.settings } }],
+          defaultModel: model,
+          defaultReasoningEffort: 'medium',
+          models: [model],
+          degraded: null,
+        }),
+        create: async () => bot,
+        update: async (_id, patch) => {
+          if (typeof patch.settings?.showThinkingAndTools === 'boolean') {
+            bot.settings = { ...bot.settings, showThinkingAndTools: patch.settings.showThinkingAndTools }
+          }
+          return { ...bot, settings: { ...bot.settings } }
+        },
+        setPinned: async () => bot,
+        delete: async () => undefined,
+        open: async () => makeDetail(),
+        prompt: async () => undefined,
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        setModel: async () => makeDetail(),
+        setReasoningEffort: async () => makeDetail(),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: stubBots,
+        eventBus,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+
+      browser = await chromium.launch({ headless: true })
+
+      const viewports = [
+        { label: 'mobile', width: 390, height: 844 },
+        { label: 'desktop', width: 1280, height: 800 },
+      ]
+
+      for (const viewport of viewports) {
+        // Ensure each viewport starts with showThinkingAndTools enabled
+        bot.settings = { ...bot.settings, showThinkingAndTools: true }
+
+        const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } })
+        const page = await context.newPage()
+        const cspErrors: string[] = []
+        page.on('console', (msg) => {
+          if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+            cspErrors.push(msg.text())
+          }
+        })
+
+        try {
+          await page.goto(status.url!)
+          await page.getByTestId('remote-login-key').fill(apiKey)
+          await page.getByTestId('remote-login-submit').click()
+          await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
+
+          await page.locator('[data-testid="bot-row"][data-bot-id="long-chat"] .rw-bot-row__btn').click()
+          await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(expectedTools.length)
+          await expect.poll(() => page.getByTestId('bot-thinking').count()).toBe(expectedTools.length)
+          await expect.poll(() => page.getByTestId('bot-notice').count()).toBe(1)
+          await expect.poll(() => page.getByTestId('bot-activity').count()).toBe(1)
+
+          // Verify transcript overflows vertically without horizontal overflow and composer stays pinned below
+          const layoutMetrics = await page.evaluate(() => {
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            const composer = document.querySelector('[data-testid="bot-composer"]') as HTMLElement
+            const tRect = transcript.getBoundingClientRect()
+            const cRect = composer.getBoundingClientRect()
+            const directChildren = Array.from(transcript.children) as HTMLElement[]
+            const childFlexShrinks = directChildren.map((el) => ({
+              className: el.className,
+              flexShrink: getComputedStyle(el).flexShrink,
+              height: el.getBoundingClientRect().height,
+            }))
+            return {
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              scrollHeight: transcript.scrollHeight,
+              clientHeight: transcript.clientHeight,
+              scrollWidth: transcript.scrollWidth,
+              clientWidth: transcript.clientWidth,
+              transcriptBottom: tRect.bottom,
+              composerTop: cRect.top,
+              composerBottom: cRect.bottom,
+              viewportHeight: window.innerHeight,
+              childFlexShrinks,
+            }
+          })
+
+          expect(layoutMetrics.scrollHeight, `${viewport.label}: transcript should overflow vertically`).toBeGreaterThan(
+            layoutMetrics.clientHeight + 100,
+          )
+          expect(layoutMetrics.docScrollWidth, `${viewport.label}: no page horizontal overflow`).toBeLessThanOrEqual(
+            layoutMetrics.docClientWidth,
+          )
+          expect(layoutMetrics.scrollWidth, `${viewport.label}: no transcript horizontal overflow`).toBeLessThanOrEqual(
+            layoutMetrics.clientWidth,
+          )
+          expect(layoutMetrics.composerTop, `${viewport.label}: composer pinned below transcript`).toBeGreaterThanOrEqual(
+            layoutMetrics.transcriptBottom - 1,
+          )
+          expect(layoutMetrics.composerBottom, `${viewport.label}: composer stays inside viewport`).toBeLessThanOrEqual(
+            layoutMetrics.viewportHeight + 1,
+          )
+          for (const child of layoutMetrics.childFlexShrinks) {
+            expect(child.flexShrink, `${viewport.label}: ${child.className} should not shrink`).toBe('0')
+            expect(child.height, `${viewport.label}: ${child.className} should keep natural height`).toBeGreaterThanOrEqual(24)
+          }
+
+          // Verify every tool row renders at full header height with name & summary, and thinking/tool order is preserved
+          const toolInspection = await page.evaluate(() => {
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            const tools = Array.from(transcript.querySelectorAll('[data-testid="bot-tool"]')) as HTMLElement[]
+            const toolInfo = tools.map((el) => {
+              const head = el.querySelector('.rw-tool__head') as HTMLElement
+              const name = el.querySelector('.rw-tool__name')?.textContent?.trim() ?? ''
+              const summary = el.querySelector('.rw-tool__summary')?.textContent?.trim() ?? ''
+              const style = getComputedStyle(el)
+              return {
+                height: el.getBoundingClientRect().height,
+                headHeight: head.getBoundingClientRect().height,
+                flexShrink: style.flexShrink,
+                name,
+                summary,
+              }
+            })
+            const orderedKinds = Array.from(
+              transcript.querySelectorAll('[data-testid="bot-thinking"], [data-testid="bot-tool"]'),
+            ).map((el) => el.getAttribute('data-testid'))
+            return { toolInfo, orderedKinds }
+          })
+
+          expect(toolInspection.toolInfo).toHaveLength(expectedTools.length)
+          toolInspection.toolInfo.forEach((info, idx) => {
+            expect(info.flexShrink, `${viewport.label} tool ${idx} flex-shrink`).toBe('0')
+            expect(info.height, `${viewport.label} tool ${idx} height should not collapse`).toBeGreaterThanOrEqual(30)
+            expect(info.headHeight, `${viewport.label} tool ${idx} header height`).toBeGreaterThanOrEqual(28)
+            expect(info.height, `${viewport.label} tool ${idx} should not clip header`).toBeGreaterThanOrEqual(info.headHeight)
+            expect(info.name).toBe(expectedTools[idx].name)
+            expect(info.summary).toContain(expectedTools[idx].summary)
+          })
+          // Thinking block precedes its corresponding tool row on each turn
+          expect(toolInspection.orderedKinds).toEqual(
+            expectedTools.flatMap(() => ['bot-thinking', 'bot-tool']),
+          )
+
+          // Scroll to top -> verify jump-to-latest appears and first tool row is reachable, then expand & collapse it
+          await page.evaluate(() => {
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            transcript.scrollTop = 0
+            transcript.dispatchEvent(new Event('scroll'))
+          })
+          await expect.poll(() => page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
+
+          const firstTool = page.getByTestId('bot-tool').first()
+          await firstTool.scrollIntoViewIfNeeded()
+          await expect.poll(() => firstTool.isVisible()).toBe(true)
+          const collapsedBox = await firstTool.boundingBox()
+          expect(collapsedBox?.height ?? 0).toBeGreaterThanOrEqual(30)
+
+          const firstHead = firstTool.locator('.rw-tool__head')
+          await firstHead.click()
+          expect(await firstHead.getAttribute('aria-expanded')).toBe('true')
+          await expect.poll(() => firstTool.locator('.rw-tool__section').count()).toBe(2)
+          const expandedText = await firstTool.textContent()
+          expect(expandedText).toContain('styles.css')
+          expect(expandedText).toContain('Output')
+          expect(expandedText).toContain('flex: none')
+          const expandedBox = await firstTool.boundingBox()
+          expect(expandedBox?.height ?? 0).toBeGreaterThan((collapsedBox?.height ?? 0) + 20)
+
+          // Still no horizontal overflow while expanded
+          const expandedWidthCheck = await page.evaluate(() => {
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            return {
+              docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+              transcriptOverflow: transcript.scrollWidth > transcript.clientWidth,
+            }
+          })
+          expect(expandedWidthCheck.docOverflow).toBe(false)
+          expect(expandedWidthCheck.transcriptOverflow).toBe(false)
+
+          // Collapse again
+          await firstHead.click()
+          expect(await firstHead.getAttribute('aria-expanded')).toBe('false')
+          await expect.poll(() => firstTool.locator('.rw-tool__section').count()).toBe(0)
+          const recollapsedBox = await firstTool.boundingBox()
+          expect(recollapsedBox?.height ?? 0).toBeGreaterThanOrEqual(30)
+          expect(recollapsedBox?.height ?? 0).toBeLessThan(expandedBox?.height ?? 0)
+
+          // Jump-to-latest scrolls back to bottom
+          await page.getByTestId('bot-scroll-bottom').click()
+          await expect
+            .poll(() =>
+              page.evaluate(() => {
+                const t = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+                return t.scrollHeight - (t.scrollTop + t.clientHeight)
+              }),
+            )
+            .toBeLessThanOrEqual(24)
+
+          // Toggle showThinkingAndTools off: thinking blocks hide, only denied-approval tool stays visible without collapse
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('bot-toggle-traces').click()
+          await expect.poll(() => page.getByTestId('bot-thinking').count()).toBe(0)
+          await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(1)
+
+          const hiddenModeTool = await page.evaluate(() => {
+            const el = document.querySelector('[data-testid="bot-tool"]') as HTMLElement
+            return {
+              height: el.getBoundingClientRect().height,
+              flexShrink: getComputedStyle(el).flexShrink,
+              text: el.textContent ?? '',
+            }
+          })
+          expect(hiddenModeTool.flexShrink).toBe('0')
+          expect(hiddenModeTool.height).toBeGreaterThanOrEqual(30)
+          expect(hiddenModeTool.text).toContain('denied')
+          expect((await page.getByTestId('bot-notice').boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(24)
+          expect((await page.getByTestId('bot-activity').boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(24)
+
+          // Toggle showThinkingAndTools back on: all tool calls & thinking blocks reappear uncollapsed
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('bot-toggle-traces').click()
+          await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(expectedTools.length)
+          await expect.poll(() => page.getByTestId('bot-thinking').count()).toBe(expectedTools.length)
+
+          const reshownHeights = await page.evaluate(() =>
+            Array.from(document.querySelectorAll('[data-testid="bot-tool"]')).map((el) => ({
+              height: el.getBoundingClientRect().height,
+              flexShrink: getComputedStyle(el).flexShrink,
+            })),
+          )
+          for (const row of reshownHeights) {
+            expect(row.flexShrink).toBe('0')
+            expect(row.height).toBeGreaterThanOrEqual(30)
+          }
+
+          expect(cspErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      }
     },
     60_000,
   )
