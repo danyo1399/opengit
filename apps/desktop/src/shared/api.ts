@@ -131,6 +131,9 @@ import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
   AgentMetadataUpdatedPayload,
+  CliAgentLaunchEvent,
+  CliAgentLaunchOrigin,
+  CliAgentLaunchResult,
   CliAgentListFilter,
   CliAgentMessageRecord,
   CliAgentMessagesOptions,
@@ -138,6 +141,12 @@ import type {
   CliAgentRecord,
   CliAgentsSnapshot,
   CliAgentStatus,
+  RemoveCliWorktreeInput,
+  RemoveCliWorktreeResult,
+  ResumeCliAgentInput,
+  SendCliAgentMessageResult,
+  StartCliAgentInput,
+  StopCliAgentResult,
   StoredEvent,
 } from './cliAgents'
 import type {
@@ -892,6 +901,10 @@ export interface TerminalAgentLaunchOptions {
   resumed?: boolean
   /** Optional explicit launch command override (redacted before persistence). */
   launchCommand?: string
+  /** Launcher origin (`'user'` or `'bot'`). */
+  origin?: CliAgentLaunchOrigin
+  /** Bot ID that launched this session when `origin === 'bot'`. */
+  launchedByBotId?: string | null
 }
 
 /** Optional context passed when opening a built-in terminal for a CLI agent (or plain shell). */
@@ -916,6 +929,8 @@ export interface TerminalAgentOpenOptions {
   initialStatus?: CliAgentStatus
   /** Frozen launch configuration metadata captured at terminal open time. */
   launch?: TerminalAgentLaunchOptions
+  /** Optional command written to the PTY once the login shell prints its first output (or fallback timeout). */
+  startupCommand?: string
 }
 
 /** A shell started by the terminal panel. */
@@ -1128,7 +1143,7 @@ export interface EventStreamApi {
   streamEvents(streamId: string, afterSeqInStream?: number): Promise<StoredEvent[]>
 }
 
-/** Projected `cli_agents` registry API backed by `opengit.sqlite`. */
+/** Projected `cli_agents` registry and shared main-process lifecycle runtime API. */
 export interface CliAgentsApi {
   /** Return current projected CLI agent rows and the matching global high watermark atomically. */
   snapshot(filter?: CliAgentListFilter): Promise<CliAgentsSnapshot>
@@ -1142,6 +1157,18 @@ export interface CliAgentsApi {
   messages(agentId: string, options?: CliAgentMessagesOptions): Promise<CliAgentMessagesPage>
   /** Fetch a single projected conversation message by `agentId` and `messageId`. */
   readMessage(agentId: string, messageId: number): Promise<CliAgentMessageRecord | null>
+  /** Launch a managed CLI agent in a new worktree or existing checkout via the shared main-process runtime. */
+  start(input: StartCliAgentInput): Promise<CliAgentLaunchResult>
+  /** Resume a paused/ended CLI agent session via the shared main-process runtime. */
+  resume(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
+  /** Send a follow-up prompt safely to a live idle CLI agent PTY. */
+  sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
+  /** Stop a live CLI agent terminal cleanly (idempotent if already ended). */
+  stop(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult>
+  /** Remove a linked CLI agent worktree (and optionally its local/remote branches) with UI-parity cleanup and guards. */
+  removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
+  /** List currently live main-process-managed CLI agent terminal sessions for late renderer adoption. */
+  listLive(): Promise<CliAgentLaunchEvent[]>
 }
 
 /** Database querying and maintenance workbench (SQLite first, extensible to other engines). */

@@ -996,6 +996,60 @@ export function toolSummary(tool: string, args: unknown): string {
       if (scope === 'children') return 'children'
       return input.includeDescendants ? 'all descendants' : 'children'
     }
+    case 'list_cli_agents': {
+      const parts: string[] = []
+      const repo = text('repoPath').trim()
+      const status = text('status').trim()
+      const search = text('search').trim()
+      if (repo) parts.push(repo.split(/[\\/]/).pop() || repo)
+      if (status) parts.push(status)
+      if (input.liveOnly === true) parts.push('live')
+      if (search) parts.push(`"${search}"`)
+      return parts.join(' · ') || 'all'
+    }
+    case 'get_cli_agent':
+    case 'stop_cli_agent':
+      return text('cliAgentId').trim()
+    case 'read_cli_agent_messages': {
+      const id = text('cliAgentId').trim()
+      const limit = typeof input.limit === 'number' ? `limit ${input.limit}` : ''
+      return [id, limit].filter(Boolean).join(' · ')
+    }
+    case 'wait_cli_agent': {
+      const id = text('cliAgentId').trim()
+      const until = text('until').trim()
+      const timeout = typeof input.timeoutSeconds === 'number' ? `${input.timeoutSeconds}s` : ''
+      return [id, until, timeout].filter(Boolean).join(' · ')
+    }
+    case 'start_cli_agent': {
+      const agent = text('agent').trim()
+      const repo = text('repoPath').trim()
+      const repoLabel = repo ? repo.split(/[\\/]/).pop() || repo : ''
+      const target = text('newBranch').trim() || (text('worktreePath').trim() ? text('worktreePath').trim().split(/[\\/]/).pop() || '' : '')
+      const task = (text('task') || text('prompt')).replace(/\s+/g, ' ').trim()
+      const snippet = task.length > 80 ? `${task.slice(0, 79).trimEnd()}…` : task
+      return [agent, repoLabel, target, snippet].filter(Boolean).join(' · ')
+    }
+    case 'send_cli_agent_message': {
+      const id = text('cliAgentId').trim()
+      const body = text('text').replace(/\s+/g, ' ').trim()
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      return id && snippet ? `${id}: ${snippet}` : id || snippet
+    }
+    case 'resume_cli_agent': {
+      const id = text('cliAgentId').trim()
+      const msg = text('message').replace(/\s+/g, ' ').trim()
+      const snippet = msg.length > 80 ? `${msg.slice(0, 79).trimEnd()}…` : msg
+      return id && snippet ? `${id}: ${snippet}` : id
+    }
+    case 'remove_cli_worktree': {
+      const wt = text('worktreePath').trim()
+      const label = wt ? wt.split(/[\\/]/).pop() || wt : ''
+      const flags: string[] = []
+      if (input.deleteBranch === true) flags.push('deleteBranch')
+      if (input.force === true) flags.push('force')
+      return [label, flags.length > 0 ? `(${flags.join(', ')})` : ''].filter(Boolean).join(' ')
+    }
     case 'delete_issue': {
       const rawIssue = input.issue
       const issueStr =
@@ -1056,6 +1110,33 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'stop_bot':
     case 'list_bots':
       return undefined
+    case 'list_cli_agents':
+    case 'get_cli_agent':
+    case 'read_cli_agent_messages':
+    case 'wait_cli_agent':
+    case 'stop_cli_agent':
+    case 'remove_cli_worktree':
+      return undefined
+    case 'start_cli_agent': {
+      const task = (text('task') || text('prompt')).trim()
+      if (!task) return undefined
+      const head = [text('agent').trim(), text('repoPath').trim(), text('newBranch').trim() || text('worktreePath').trim()].filter(Boolean).join(' · ')
+      const full = head ? `${head}\n\n${task}` : task
+      return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'send_cli_agent_message': {
+      const id = text('cliAgentId').trim()
+      const body = text('text').trim()
+      const full = id && body ? (body.includes('\n') ? `${id}:\n${body}` : `${id}: ${body}`) : body || id
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'resume_cli_agent': {
+      const id = text('cliAgentId').trim()
+      const body = text('message').trim()
+      if (!body) return undefined
+      const full = id ? `${id}:\n${body}` : body
+      return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
     case 'add_rule': {
       const content = text('content').trim()
       return content && content !== summary ? capToolText(content, MAX_TOOL_INPUT_CHARS) : undefined

@@ -1,0 +1,1879 @@
+/**
+ * Shared main-process CLI agent lifecycle runtime used by BOTH the desktop UI
+ * (via `api.cliAgents.*`) and bot tools (`botCliAgentTools.ts`).
+ *
+ * Owns repository/worktree resolution, agent validation, Preferences inheritance
+ * (default model, allowAllTools, setup commands, workspace pre-trust, status
+ * plugin auto-install), PTY launch with main-side `runWhenReady`, safe follow-up
+ * prompt submission, resume, idempotent stop, bounded waiting, saved/paused
+ * session persistence, UI adoption broadcasts, and worktree removal cleanup.
+ */
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import path from 'node:path'
+import type { Branch, Worktree } from '@opengit/core'
+import {
+  AGENTS,
+  CUSTOM_AGENT,
+  buildResumeSessionCommand,
+  buildSessionCommand,
+  cleanSessionTitle,
+  findAgentById,
+  inlineAttachmentMode,
+  taskSlug,
+} from '../shared/agents'
+import { generateWorkspaceName } from '../shared/agentNames'
+import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../shared/agentPluginAutoInstall'
+import { resumedAgentStatus, type AgentActivity, type AgentHooks } from '../shared/agentStatus'
+import type { AgentChatApi, AppApi, GitApi, TerminalAgentOpenOptions } from '../shared/api'
+import {
+  cliAgentLaunchedByBotIdOf,
+  cliAgentLifecycleState,
+  cliAgentOriginOf,
+  type CliAgentLaunchEvent,
+  type CliAgentLaunchOrigin,
+  type CliAgentLaunchResult,
+  type CliAgentMessageRecord,
+  type CliAgentRecord,
+  type RemoveCliWorktreeGuardDetails,
+  type RemoveCliWorktreeInput,
+  type RemoveCliWorktreeResult,
+  type ResumeCliAgentInput,
+  type SendCliAgentMessageResult,
+  type StartCliAgentInput,
+  type StopCliAgentResult,
+} from '../shared/cliAgents'
+import { defaultBranchName } from '../shared/defaultBranch'
+import { linkedRemoteBranches, refNameError, refNameTaken } from '../shared/refs'
+import { normalizeRepoPinKey } from '../shared/repoPins'
+import { findRepoAlias } from '../shared/settings'
+import type { AgentInfo, AppSettings, RepoInfo, SavedAgentSession } from '../shared/types'
+import type { CliAgentsService, HookNoteInput } from './cliAgents'
+import type { EventBus, EventPublisher } from './events'
+import { logger } from './log'
+import { collectKnownRepositories, normalizeFsPathKey, resolveEffectiveDefaultBranch } from './repoMetadata'
+import type { RepoPinsStore } from './repoPins'
+import type { RepoManager } from './repos'
+import type { SavedAgentSessionsStore } from './savedAgentSessions'
+import type { TerminalController } from './terminal'
+
+const log = logger('cli-agent-runtime')
+
+export const DEFAULT_MAX_CONCURRENT_CLI_AGENTS_PER_BOT = 5
+export const DEFAULT_MAX_CONCURRENT_BOT_CLI_AGENTS_PROFILE = 15
+export const DEFAULT_WAIT_TIMEOUT_SECONDS = 30
+export const MAX_WAIT_TIMEOUT_SECONDS = 120
+
+export type CliAgentRuntimeErrorCode =
+  | 'invalid_input'
+  | 'not_found'
+  | 'repo_not_found'
+  | 'path_outside_repo'
+  | 'main_checkout_rejected'
+  | 'agent_unavailable'
+  | 'branch_conflict'
+  | 'concurrency_limit'
+  | 'busy'
+  | 'waiting'
+  | 'ended'
+  | 'not_resumable'
+  | 'guard_refused'
+  | 'operation_failed'
+
+export class CliAgentRuntimeError extends Error {
+  override readonly name = 'CliAgentRuntimeError'
+  readonly code: CliAgentRuntimeErrorCode
+  readonly details: Record<string, unknown>
+
+  constructor(code: CliAgentRuntimeErrorCode, message: string, details: Record<string, unknown> = {}) {
+    super(message)
+    this.code = code
+    this.details = details
+  }
+}
+
+export interface LiveCliAgentBinding {
+  cliAgentId: string
+  terminalId: string
+  shell: string
+  harnessId: string
+  agentName: string
+  repoPath: string
+  worktreePath: string | null
+  cwd: string
+  branch: string | null
+  task: string
+  sessionName?: string
+  harnessSessionId?: string
+  hooks?: AgentHooks
+  agentStatusSettings?: string
+  origin: CliAgentLaunchOrigin
+  launchedByBotId: string | null
+  resumed: boolean
+  liveActivity: AgentActivity | null
+  liveDetail: string | null
+  liveUpdatedAt: number
+}
+
+export interface WaitCliAgentOptions {
+  timeoutSeconds?: number
+  /** Internal override in milliseconds (used by unit tests for sub-second timeouts). */
+  timeoutMs?: number
+  until?: 'idle_or_ended' | 'status_change'
+  signal?: AbortSignal
+}
+
+export interface WaitCliAgentResult {
+  cliAgentId: string
+  status: CliAgentRecord['status']
+  lifecycle: 'working' | 'idle' | 'ended'
+  activity: string | null
+  liveActivity: AgentActivity | null
+  live: boolean
+  resumable: boolean
+  timedOut: boolean
+  changed: boolean
+  exitCode: number | null
+  exitReason: string | null
+  messageCount: number
+  recentMessages: CliAgentMessageRecord[]
+}
+
+export interface CliAgentRuntimeDeps {
+  cliAgents: CliAgentsService
+  terminal: Pick<
+    TerminalController,
+    'api' | 'isLive' | 'runWhenReady' | 'writePrompt' | 'closeWithReason'
+  >
+  repos: Pick<RepoManager, 'inspect' | 'resolve' | 'watchedPaths'>
+  git: Pick<
+    GitApi,
+    | 'branches'
+    | 'worktrees'
+    | 'addWorktree'
+    | 'removeWorktree'
+    | 'pruneWorktrees'
+    | 'isWorktreeClean'
+    | 'deleteBranch'
+    | 'isAncestor'
+    | 'status'
+  > &
+    Partial<Pick<GitApi, 'refs' | 'remotes' | 'gitflowConfig' | 'defaultBranchOverride'>>
+  app: Pick<
+    AppApi,
+    | 'getOpenTabs'
+    | 'getRecentRepos'
+    | 'getFavorites'
+    | 'getWorkspaces'
+    | 'getSettings'
+    | 'updateSettings'
+    | 'listAgents'
+    | 'agentPlugins'
+    | 'installAgentPlugin'
+    | 'trustAgentWorkspace'
+  > &
+    Partial<Pick<AppApi, 'getRepoPins'>>
+  chat?: Pick<AgentChatApi, 'listRunning' | 'stopForCwd' | 'deleteForCwd'>
+  repoPins?: Pick<RepoPinsStore, 'getPinnedWorktrees' | 'setPinnedWorktrees'>
+  savedSessions: SavedAgentSessionsStore
+  eventBus?: Pick<EventBus, 'publish' | 'subscribe'> | EventPublisher
+  /** Injectable platform override (defaults to `process.platform`). */
+  platform?: string
+  /** Injectable clock (defaults to `Date.now`). */
+  now?: () => number
+  /** Per-bot concurrent live CLI agent cap (defaults to 5; UI launches are exempt). */
+  maxConcurrentPerBot?: number
+  /** Profile-wide concurrent live bot-launched CLI agent cap (defaults to 15). */
+  maxConcurrentBotProfile?: number
+  /** Optional timing overrides for fast deterministic unit tests. */
+  timings?: {
+    runWhenReadyFallbackMs?: number
+    runWhenReadySettleMs?: number
+    promptSubmitDelayMs?: number
+    resumeMessageReadyTimeoutMs?: number
+    resumeMessageFallbackDelayMs?: number
+  }
+}
+
+export interface CliAgentRuntime {
+  startSession(input: StartCliAgentInput): Promise<CliAgentLaunchResult>
+  resumeSession(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
+  sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
+  stopSession(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult>
+  waitSession(cliAgentId: string, options?: WaitCliAgentOptions): Promise<WaitCliAgentResult>
+  removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
+  listLive(): CliAgentLaunchEvent[]
+  getLiveInfo(cliAgentId: string): {
+    live: boolean
+    terminalId: string | null
+    liveActivity: AgentActivity | null
+    liveDetail: string | null
+  }
+  isResumable(record: CliAgentRecord): { resumable: boolean; reason?: string }
+  listAvailableAgents(): Promise<AgentInfo[]>
+  resolveRepoTarget(repoInput: string): Promise<{
+    mainRepoPath: string
+    inspectedPath: string
+    commonDir: string
+    info: RepoInfo
+  }>
+  shutdown(): void
+}
+
+function normalizePath(target: string): string {
+  return normalizeFsPathKey(target)
+}
+
+function canonicalizePath(target: string): string {
+  const resolved = path.resolve(target)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    const tail: string[] = []
+    let cursor = resolved
+    while (true) {
+      const parent = path.dirname(cursor)
+      if (parent === cursor) return resolved
+      tail.unshift(path.basename(cursor))
+      cursor = parent
+      try {
+        return path.join(realpathSync(cursor), ...tail)
+      } catch {
+        // Walk up until an existing ancestor resolves.
+      }
+    }
+  }
+}
+
+function canonicalKey(target: string): string {
+  return normalizePath(canonicalizePath(target))
+}
+
+function sameCanonicalPath(a: string, b: string): boolean {
+  return canonicalKey(a) === canonicalKey(b)
+}
+
+function isSameOrSubpathCanonical(candidate: string, parent: string): boolean {
+  const a = canonicalKey(candidate)
+  const b = canonicalKey(parent)
+  if (a === b) return true
+  const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+  return a.startsWith(prefix)
+}
+
+/** Where a new session's worktree goes: `<repo>.worktrees/<branch>`, beside the main repository. */
+export function computeWorktreeFolder(mainPath: string, branch: string): string {
+  const parent = path.dirname(mainPath)
+  const base = path.basename(mainPath)
+  return path.join(parent, `${base}.worktrees`, branch.replace(/[\\/]+/g, '-'))
+}
+
+function lookupSetupCommands(settings: AppSettings, candidates: readonly string[]): string {
+  const map = settings.agents?.setupCommands
+  if (!map) return ''
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    if (typeof map[candidate] === 'string' && map[candidate].trim()) return map[candidate]
+  }
+  const candidateKeys = new Set(candidates.filter(Boolean).map((p) => canonicalKey(p)))
+  for (const [key, value] of Object.entries(map)) {
+    if (typeof value === 'string' && value.trim() && candidateKeys.has(canonicalKey(key))) {
+      return value
+    }
+  }
+  return ''
+}
+
+function customAgentDisplayName(command: string): string {
+  const first = command.trim().split(/\s+/)[0] ?? ''
+  return first.replace(/^.*[/\\]/, '') || 'agent'
+}
+
+function generateUniqueBranchName(task: string, taken: readonly string[]): string {
+  const trimmed = task.trim()
+  if (!trimmed) return generateWorkspaceName(taken)
+  const stem = taskSlug(trimmed)
+  const existing = new Set(taken.map((item) => item.toLowerCase()))
+  if (!existing.has(stem.toLowerCase())) return stem
+  for (let attempt = 2; ; attempt++) {
+    const candidate = `${stem}-${attempt}`
+    if (!existing.has(candidate.toLowerCase())) return candidate
+  }
+}
+
+function toLaunchEvent(binding: LiveCliAgentBinding): CliAgentLaunchEvent {
+  return {
+    terminalId: binding.terminalId,
+    cliAgentId: binding.cliAgentId,
+    shell: binding.shell,
+    cwd: binding.cwd,
+    repoPath: binding.repoPath,
+    worktreePath: binding.worktreePath,
+    branch: binding.branch,
+    harnessId: binding.harnessId,
+    agentName: binding.agentName,
+    task: binding.task,
+    ...(binding.sessionName ? { sessionName: binding.sessionName } : {}),
+    ...(binding.harnessSessionId ? { harnessSessionId: binding.harnessSessionId } : {}),
+    ...(binding.hooks ? { hooks: binding.hooks } : {}),
+    ...(binding.agentStatusSettings ? { agentStatusSettings: binding.agentStatusSettings } : {}),
+    ...(binding.liveActivity
+      ? {
+          status: {
+            activity: binding.liveActivity,
+            detail: binding.liveDetail ?? '',
+            at: binding.liveUpdatedAt,
+          },
+        }
+      : {}),
+    origin: binding.origin,
+    ...(binding.launchedByBotId !== null ? { launchedByBotId: binding.launchedByBotId } : {}),
+    resumed: binding.resumed,
+  }
+}
+
+/**
+ * Create the shared main-process CLI agent runtime.
+ */
+export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntime {
+  const now = deps.now ?? Date.now
+  const platform = deps.platform ?? process.platform
+  const maxPerBot = Math.max(1, deps.maxConcurrentPerBot ?? DEFAULT_MAX_CONCURRENT_CLI_AGENTS_PER_BOT)
+  const maxBotProfile = Math.max(maxPerBot, deps.maxConcurrentBotProfile ?? DEFAULT_MAX_CONCURRENT_BOT_CLI_AGENTS_PROFILE)
+
+  const liveByAgentId = new Map<string, LiveCliAgentBinding>()
+  const liveByTerminalId = new Map<string, LiveCliAgentBinding>()
+  const sendingLocks = new Set<string>()
+  const suppressedSaveTerminals = new Set<string>()
+  const pluginInFlight = new Map<string, Promise<AutoInstallPluginResult>>()
+  const pluginAttemptedThisSession = new Set<string>()
+  const waiters = new Set<(event: { agentId: string; kind: 'updated' | 'exited' }) => void>()
+
+  function notifyWaiters(agentId: string, kind: 'updated' | 'exited'): void {
+    for (const notify of [...waiters]) {
+      try {
+        notify({ agentId, kind })
+      } catch {
+        // Ignore waiter errors.
+      }
+    }
+  }
+
+  function persistPausedSessionIfResumable(agent: CliAgentRecord, terminalId: string): void {
+    if (suppressedSaveTerminals.has(terminalId)) return
+    if (agent.exitReason === 'terminal_closed') return
+    const known = findAgentById(agent.harnessId)
+    if (!known || !agent.harnessSessionId?.trim()) return
+    if (!existsSync(agent.cwd)) return
+    const saved: SavedAgentSession = {
+      id: terminalId || agent.id,
+      repoPath: agent.repoPath,
+      cwd: agent.cwd,
+      agentId: known.id,
+      agentName: agent.config?.agentName || known.name,
+      sessionId: agent.harnessSessionId.trim(),
+      task: agent.task ?? '',
+      ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
+      savedAt: agent.endedAt ?? now(),
+    }
+    void deps.savedSessions.upsert(saved).catch((error: unknown) => {
+      log.warn('failed to persist paused CLI agent session', { agentId: agent.id, error })
+    })
+  }
+
+  deps.cliAgents.setLifecycleObserver({
+    onSessionUpdated(agent: CliAgentRecord, terminalId: string, note: HookNoteInput) {
+      const binding = liveByAgentId.get(agent.id) ?? liveByTerminalId.get(terminalId)
+      if (binding) {
+        if (note.status) {
+          binding.liveActivity = note.status.activity
+          binding.liveDetail = note.status.detail || null
+          binding.liveUpdatedAt = note.status.at || now()
+        }
+        if (agent.harnessSessionId) binding.harnessSessionId = agent.harnessSessionId
+        if (agent.sessionName) binding.sessionName = agent.sessionName
+        if (agent.task && !binding.task) binding.task = agent.task
+      }
+      notifyWaiters(agent.id, 'updated')
+    },
+    onSessionExited(agent: CliAgentRecord, terminalId: string) {
+      liveByAgentId.delete(agent.id)
+      liveByTerminalId.delete(terminalId)
+      persistPausedSessionIfResumable(agent, terminalId)
+      suppressedSaveTerminals.delete(terminalId)
+      notifyWaiters(agent.id, 'exited')
+    },
+  })
+
+  // Also wake waitSession listeners whenever transcript/event batches commit on the bus.
+  let unsubscribeBus: (() => void) | null = null
+  if (deps.eventBus && 'subscribe' in deps.eventBus && typeof deps.eventBus.subscribe === 'function') {
+    unsubscribeBus = deps.eventBus.subscribe('cliAgent.events', (batch) => {
+      const seen = new Set<string>()
+      for (const ev of batch.events) {
+        if (seen.has(ev.streamId)) continue
+        seen.add(ev.streamId)
+        notifyWaiters(ev.streamId, ev.type === 'agent_exited' ? 'exited' : 'updated')
+      }
+    })
+  }
+
+  function isLiveTerminal(agentId: string): LiveCliAgentBinding | null {
+    const binding = liveByAgentId.get(agentId)
+    if (binding) {
+      if (deps.terminal.isLive(binding.terminalId)) return binding
+      liveByAgentId.delete(agentId)
+      liveByTerminalId.delete(binding.terminalId)
+      return null
+    }
+    const tid = deps.cliAgents.getTerminalIdForAgent(agentId)
+    if (tid && deps.terminal.isLive(tid)) {
+      return {
+        cliAgentId: agentId,
+        terminalId: tid,
+        shell: 'sh',
+        harnessId: 'custom',
+        agentName: 'Agent',
+        repoPath: '',
+        worktreePath: null,
+        cwd: '',
+        branch: null,
+        task: '',
+        origin: 'user',
+        launchedByBotId: null,
+        resumed: false,
+        liveActivity: null,
+        liveDetail: null,
+        liveUpdatedAt: now(),
+      }
+    }
+    return null
+  }
+
+  function countLiveBotSessions(botId: string | null): { forBot: number; totalBots: number } {
+    let forBot = 0
+    let totalBots = 0
+    for (const [agentId, binding] of [...liveByAgentId.entries()]) {
+      if (!deps.terminal.isLive(binding.terminalId)) {
+        liveByAgentId.delete(agentId)
+        liveByTerminalId.delete(binding.terminalId)
+        continue
+      }
+      if (binding.origin !== 'bot') continue
+      totalBots++
+      if (botId && binding.launchedByBotId === botId) forBot++
+    }
+    return { forBot, totalBots }
+  }
+
+  function enforceBotConcurrencyCap(origin: CliAgentLaunchOrigin, botId: string | null): void {
+    if (origin !== 'bot') return
+    const { forBot, totalBots } = countLiveBotSessions(botId)
+    if (botId && forBot >= maxPerBot) {
+      throw new CliAgentRuntimeError(
+        'concurrency_limit',
+        `Concurrent CLI agent limit reached for this bot (${forBot}/${maxPerBot} live sessions). Stop an existing session with stop_cli_agent before starting another.`,
+        { currentForBot: forBot, maxPerBot, totalBotSessions: totalBots, maxBotProfile },
+      )
+    }
+    if (totalBots >= maxBotProfile) {
+      throw new CliAgentRuntimeError(
+        'concurrency_limit',
+        `Profile-wide concurrent bot CLI agent limit reached (${totalBots}/${maxBotProfile} live bot sessions). Stop an existing session before starting another.`,
+        { currentForBot: forBot, maxPerBot, totalBotSessions: totalBots, maxBotProfile },
+      )
+    }
+  }
+
+  async function ensureAgentPluginMain(
+    agentId: string,
+    settings: AppSettings,
+  ): Promise<CliAgentLaunchResult['pluginNotice'] | undefined> {
+    let handled = [...(settings.agents?.autoInstalledPlugins ?? [])]
+    const result = await autoInstallAgentPlugin(agentId, {
+      getHandled: () => handled,
+      markHandled: (id) => {
+        if (handled.includes(id)) return
+        handled = [...handled, id]
+        void deps.app.updateSettings({ agents: { autoInstalledPlugins: handled } }).catch(() => undefined)
+      },
+      listPlugins: () => deps.app.agentPlugins(),
+      installPlugin: (id) => deps.app.installAgentPlugin(id),
+      attemptedThisSession: pluginAttemptedThisSession,
+      inFlight: pluginInFlight,
+    })
+    if (result.status === 'installed') {
+      return { status: 'installed', pluginName: result.plugin.name, agentId }
+    }
+    if (result.status === 'failed') {
+      return {
+        status: 'failed',
+        pluginName: result.plugin.name,
+        agentId,
+        error: result.error instanceof Error ? result.error.message : String(result.error),
+      }
+    }
+    return undefined
+  }
+
+  async function resolveRepoTarget(repoInput: string): Promise<{
+    mainRepoPath: string
+    inspectedPath: string
+    commonDir: string
+    info: RepoInfo
+  }> {
+    const trimmed = typeof repoInput === 'string' ? repoInput.trim() : ''
+    if (!trimmed) {
+      throw new CliAgentRuntimeError('invalid_input', 'repoPath is required.')
+    }
+
+    let candidatePath = trimmed
+    // First try direct filesystem inspection; if not an existing path, resolve by alias/name among known repos.
+    if (!existsSync(candidatePath)) {
+      const snapshot = await collectKnownRepositories({ repos: deps.repos, app: deps.app })
+      const lower = trimmed.toLowerCase()
+      let matchedPath: string | null = null
+      for (const entry of snapshot.entries) {
+        const aliasEntry = findRepoAlias(snapshot.settings?.repoAliases, { repoPath: entry.path })
+        if (aliasEntry && aliasEntry.alias.toLowerCase() === lower) {
+          matchedPath = entry.path
+          break
+        }
+      }
+      if (!matchedPath) {
+        // Also inspect known repos whose alias is keyed by commonDir.
+        for (const entry of snapshot.entries) {
+          if (!entry.exists) continue
+          const entryInfo = await deps.repos.inspect(entry.path).catch(() => null)
+          if (!entryInfo) continue
+          const aliasEntry = findRepoAlias(snapshot.settings?.repoAliases, {
+            repoPath: entryInfo.path,
+            commonDir: entryInfo.commonDir,
+          })
+          if (aliasEntry && aliasEntry.alias.toLowerCase() === lower) {
+            matchedPath = entryInfo.mainWorktreePath ?? entryInfo.path
+            break
+          }
+        }
+      }
+      if (matchedPath) candidatePath = matchedPath
+    }
+
+    if (!existsSync(candidatePath)) {
+      throw new CliAgentRuntimeError('repo_not_found', `Repository not found: "${trimmed}".`, { repoPath: trimmed })
+    }
+
+    const info = await deps.repos.inspect(candidatePath).catch(() => null)
+    if (!info) {
+      throw new CliAgentRuntimeError('repo_not_found', `Not a Git repository: "${trimmed}".`, { repoPath: trimmed })
+    }
+    if (info.isBare) {
+      throw new CliAgentRuntimeError('invalid_input', `Cannot run a CLI agent in a bare repository: "${info.path}".`, {
+        repoPath: info.path,
+      })
+    }
+
+    const mainRepoPath = info.mainWorktreePath ?? info.path
+    return {
+      mainRepoPath,
+      inspectedPath: info.path,
+      commonDir: info.commonDir,
+      info,
+    }
+  }
+
+  function isResumable(record: CliAgentRecord): { resumable: boolean; reason?: string } {
+    const known = findAgentById(record.harnessId)
+    if (!known) {
+      return { resumable: false, reason: `Agent "${record.harnessId}" does not support session resume.` }
+    }
+    if (!record.harnessSessionId?.trim()) {
+      return { resumable: false, reason: 'Session has no recorded harness session id.' }
+    }
+    if (!existsSync(record.cwd) || !statSync(record.cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      return { resumable: false, reason: `Working directory no longer exists: ${record.cwd}` }
+    }
+    return { resumable: true }
+  }
+
+  async function validateAgentSelection(
+    agentId: string,
+    customCommand?: string,
+  ): Promise<{ harnessId: string; agentName: string; hooks?: AgentHooks; customCommand?: string }> {
+    const trimmedAgent = typeof agentId === 'string' ? agentId.trim() : ''
+    if (!trimmedAgent) {
+      throw new CliAgentRuntimeError('invalid_input', 'agent is required.')
+    }
+    if (trimmedAgent === CUSTOM_AGENT) {
+      const cmd = typeof customCommand === 'string' ? customCommand.trim() : ''
+      if (!cmd) {
+        throw new CliAgentRuntimeError('invalid_input', 'command is required when agent is "custom".')
+      }
+      return {
+        harnessId: CUSTOM_AGENT,
+        agentName: customAgentDisplayName(cmd),
+        customCommand: cmd,
+      }
+    }
+    const known = findAgentById(trimmedAgent)
+    if (!known) {
+      const validIds = [...AGENTS.map((a) => a.id), CUSTOM_AGENT].join(', ')
+      throw new CliAgentRuntimeError(
+        'agent_unavailable',
+        `Unknown agent "${trimmedAgent}". Expected one of: ${validIds}.`,
+        { agent: trimmedAgent },
+      )
+    }
+    const availableList = await deps.app.listAgents().catch(() => [] as AgentInfo[])
+    const matched = availableList.find((item) => item.id === known.id)
+    if (!matched?.available) {
+      const installed = availableList.filter((item) => item.available).map((item) => item.id)
+      throw new CliAgentRuntimeError(
+        'agent_unavailable',
+        `Agent "${known.name}" (${known.id}) is not installed or not on PATH.${
+          installed.length > 0 ? ` Installed agents: ${installed.join(', ')}.` : ' No known CLI agents are currently installed.'
+        }`,
+        { agent: known.id, installedAgents: installed },
+      )
+    }
+    return {
+      harnessId: known.id,
+      agentName: known.name,
+      hooks: known.hooks,
+    }
+  }
+
+  async function startSession(input: StartCliAgentInput): Promise<CliAgentLaunchResult> {
+    const origin: CliAgentLaunchOrigin = input.origin === 'bot' ? 'bot' : 'user'
+    const launchedByBotId = origin === 'bot' ? (input.launchedByBotId?.trim() || null) : null
+    enforceBotConcurrencyCap(origin, launchedByBotId)
+
+    const resolvedRepo = await resolveRepoTarget(input.repoPath)
+    const agentSelection = await validateAgentSelection(input.agent, input.command)
+    const settings = await deps.app.getSettings()
+    const [worktrees, branches] = await Promise.all([
+      deps.git.worktrees(resolvedRepo.mainRepoPath).catch(() => [] as Worktree[]),
+      deps.git.branches(resolvedRepo.mainRepoPath).catch(() => [] as Branch[]),
+    ])
+    const localBranches = branches.filter((b) => b.isLocal)
+    const localBranchNames = localBranches.map((b) => b.name)
+    const takenNames = [
+      ...localBranchNames,
+      ...worktrees.filter((wt) => !wt.isMain && !wt.isBare).map((wt) => wt.name),
+    ]
+
+    const requestedWorktree = typeof input.worktreePath === 'string' && input.worktreePath.trim() ? input.worktreePath.trim() : null
+    const useNewWorktree =
+      requestedWorktree !== null
+        ? false
+        : typeof input.newWorktree === 'boolean'
+          ? input.newWorktree
+          : localBranches.length > 0
+
+    let targetCwd: string
+    let targetWorktreePath: string | null = null
+    let targetBranch: string | null = null
+    let setupText = ''
+
+    if (useNewWorktree) {
+      if (localBranches.length === 0 && !input.baseCommit?.trim()) {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          'Cannot create a new worktree because this repository has no local branches yet. Pass worktreePath to run in the main checkout instead.',
+        )
+      }
+
+      // Resolve base branch or commit ref.
+      let baseRef = input.baseCommit?.trim() || ''
+      if (!baseRef) {
+        const requestedBase = input.baseBranch?.trim() || ''
+        if (requestedBase) {
+          const validBranch = branches.find(
+            (b) =>
+              b.name === requestedBase ||
+              (b.isLocal && `refs/heads/${b.name}` === requestedBase) ||
+              (b.isRemote && `refs/remotes/${b.name}` === requestedBase),
+          )
+          if (!validBranch) {
+            throw new CliAgentRuntimeError(
+              'invalid_input',
+              `Base branch or ref "${requestedBase}" was not found in repository "${resolvedRepo.info.name}".`,
+              { baseBranch: requestedBase, localBranches: localBranchNames },
+            )
+          }
+          baseRef = validBranch.name
+        } else {
+          const effective = await resolveEffectiveDefaultBranch({ git: deps.git }, resolvedRepo.mainRepoPath, { branches })
+          if (effective.defaultBranch && localBranchNames.includes(effective.defaultBranch)) {
+            baseRef = effective.defaultBranch
+          } else {
+            const localDefault = defaultBranchName(
+              {
+                branches,
+                refs: effective.refs,
+                remotes: effective.remotes,
+                gitflow: effective.gitflow,
+                defaultBranchOverride: effective.defaultBranchOverride,
+              },
+              { localOnly: true },
+            )
+            baseRef = localDefault ?? effective.defaultBranch ?? localBranchNames[0] ?? ''
+          }
+        }
+      }
+
+      // Resolve and validate new branch name.
+      let newBranch = input.newBranch?.trim() || ''
+      if (newBranch) {
+        const invalid = refNameError(newBranch)
+        if (invalid) {
+          throw new CliAgentRuntimeError('invalid_input', `Invalid branch name "${newBranch}": ${invalid}`, {
+            newBranch,
+          })
+        }
+        const taken = refNameTaken(newBranch, localBranchNames)
+        if (taken) {
+          throw new CliAgentRuntimeError('branch_conflict', `Branch ${taken}`, { newBranch })
+        }
+      } else {
+        newBranch = generateUniqueBranchName(input.task ?? '', takenNames)
+      }
+
+      const folder = computeWorktreeFolder(resolvedRepo.mainRepoPath, newBranch)
+      if (existsSync(folder)) {
+        throw new CliAgentRuntimeError(
+          'branch_conflict',
+          `Worktree folder already exists: "${folder}". Choose a different newBranch or pass worktreePath to reuse an existing checkout.`,
+          { folder, newBranch },
+        )
+      }
+
+      try {
+        const created = await deps.git.addWorktree(resolvedRepo.mainRepoPath, {
+          path: folder,
+          newBranch,
+          ...(baseRef ? { sha: baseRef } : {}),
+        })
+        targetCwd = created.path
+        targetWorktreePath = created.path
+        targetBranch = created.branch ?? newBranch
+      } catch (error) {
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          `Could not create worktree "${folder}" on branch "${newBranch}": ${error instanceof Error ? error.message : String(error)}`,
+          { folder, newBranch, baseRef },
+        )
+      }
+
+      deps.eventBus?.publish('repo.changed', {
+        repoPath: resolvedRepo.mainRepoPath,
+        reason: 'refs',
+        commonDir: resolvedRepo.commonDir,
+      })
+      setupText = lookupSetupCommands(settings, [resolvedRepo.mainRepoPath, resolvedRepo.inspectedPath, input.repoPath])
+    } else {
+      // Existing checkout mode (main checkout or linked worktree).
+      const desiredPath = requestedWorktree ?? resolvedRepo.inspectedPath
+      if (!existsSync(desiredPath) || !statSync(desiredPath, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new CliAgentRuntimeError('path_outside_repo', `Checkout folder does not exist: "${desiredPath}".`, {
+          worktreePath: desiredPath,
+        })
+      }
+
+      const matchedWt = worktrees.find((wt) => !wt.isBare && sameCanonicalPath(wt.path, desiredPath))
+      const matchesMain = sameCanonicalPath(desiredPath, resolvedRepo.mainRepoPath)
+      if (!matchedWt && !matchesMain) {
+        throw new CliAgentRuntimeError(
+          'path_outside_repo',
+          `Path "${desiredPath}" is not an existing checkout or linked worktree of repository "${resolvedRepo.mainRepoPath}".`,
+          { repoPath: resolvedRepo.mainRepoPath, worktreePath: desiredPath },
+        )
+      }
+
+      targetCwd = matchedWt?.path ?? resolvedRepo.mainRepoPath
+      targetWorktreePath = matchedWt && !matchedWt.isMain ? matchedWt.path : null
+      targetBranch = matchedWt?.branch ?? null
+      if (!targetBranch) {
+        const wtStatus = await deps.git.status(targetCwd).catch(() => null)
+        if (wtStatus?.head && (wtStatus.head.type === 'branch' || wtStatus.head.type === 'unborn')) {
+          targetBranch = wtStatus.head.name
+        }
+      }
+
+      // Guard: bot calls never silently switch an existing checkout's branch.
+      const requestedBase = input.baseBranch?.trim()
+      if (origin === 'bot' && requestedBase && targetBranch && requestedBase !== targetBranch) {
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          `Checkout "${targetCwd}" is currently on branch "${targetBranch}", not "${requestedBase}". Bots do not silently switch an existing checkout's branch; omit worktreePath to create a new worktree from "${requestedBase}" or target a worktree already on "${requestedBase}".`,
+          { worktreePath: targetCwd, currentBranch: targetBranch, requestedBranch: requestedBase },
+        )
+      }
+    }
+
+    // Pre-trust workspace and ensure status plugin for known agents.
+    const trustPaths =
+      agentSelection.harnessId !== CUSTOM_AGENT
+        ? (
+            await deps.app
+              .trustAgentWorkspace(agentSelection.harnessId, targetCwd)
+              .catch(() => ({ paths: [targetCwd] }))
+          ).paths
+        : undefined
+    const pluginNotice =
+      agentSelection.harnessId !== CUSTOM_AGENT
+        ? await ensureAgentPluginMain(agentSelection.harnessId, settings)
+        : undefined
+
+    const rawTask = typeof input.task === 'string' ? input.task.trim() : ''
+    let effectiveTask = rawTask
+    let promptFile = input.promptFile
+    let stagedAttachments = input.attachments ? [...input.attachments] : []
+
+    if (!promptFile && (rawTask.includes('\n') || rawTask.length > 2_000)) {
+      const staged = await deps.terminal.api
+        .stageSessionFiles({
+          prompt: rawTask,
+          attachments: [],
+          inlinePaths: inlineAttachmentMode(agentSelection.harnessId),
+        })
+        .catch(() => ({ attachments: [], prompt: rawTask, promptFile: undefined }))
+      effectiveTask = staged.prompt
+      promptFile = staged.promptFile
+      if (staged.attachments.length > 0) stagedAttachments = staged.attachments
+    }
+
+    const setupCommands = setupText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const allowAllTools = Boolean(settings.agents?.configs?.[agentSelection.harnessId]?.allowAllTools)
+    const model = settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
+    const sessionName =
+      typeof input.sessionName === 'string' && input.sessionName.trim()
+        ? input.sessionName.trim()
+        : rawTask
+          ? cleanSessionTitle(rawTask) || undefined
+          : undefined
+
+    const openOptions: TerminalAgentOpenOptions = {
+      ...(agentSelection.hooks ? { hooks: agentSelection.hooks } : {}),
+      harnessId: agentSelection.harnessId,
+      repoPath: resolvedRepo.mainRepoPath,
+      worktreePath: targetWorktreePath,
+      branch: targetBranch,
+      task: rawTask || null,
+      sessionName: sessionName ?? null,
+      harnessSessionId: null,
+      initialStatus: 'working',
+      launch: {
+        agentName: agentSelection.agentName,
+        ...(agentSelection.customCommand ? { customCommand: agentSelection.customCommand } : {}),
+        setupCommands,
+        allowAllTools,
+        model: model ?? null,
+        ...(trustPaths ? { trustPaths: [...trustPaths] } : {}),
+        ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+        ...(promptFile ? { promptFile } : {}),
+        resumed: false,
+        origin,
+        ...(launchedByBotId !== null ? { launchedByBotId } : {}),
+      },
+    }
+
+    const handle = await deps.terminal.api.open(targetCwd, { cols: 80, rows: 24 }, openOptions)
+    const cliAgentId = handle.cliAgentId ?? deps.cliAgents.getAgentIdForTerminal(handle.id)
+    if (!cliAgentId) {
+      deps.terminal.closeWithReason(handle.id, 'registration_failed', { broadcastExit: false })
+      throw new CliAgentRuntimeError('operation_failed', 'Failed to register CLI agent session in opengit.sqlite.')
+    }
+
+    const startupCommand = buildSessionCommand(
+      {
+        task: effectiveTask,
+        sessionName,
+        agent: agentSelection.harnessId,
+        command: agentSelection.customCommand ?? '',
+        setup: setupText,
+        attachments: stagedAttachments,
+        promptFile,
+      },
+      handle.agentStatus?.settings,
+      {
+        cwd: targetCwd,
+        platform,
+        allowAllTools,
+        trustPaths,
+        model,
+      },
+    )
+
+    if (startupCommand.trim()) {
+      deps.terminal.runWhenReady(handle.id, startupCommand, {
+        fallbackMs: deps.timings?.runWhenReadyFallbackMs,
+        settleMs: deps.timings?.runWhenReadySettleMs,
+      })
+    }
+
+    const binding: LiveCliAgentBinding = {
+      cliAgentId,
+      terminalId: handle.id,
+      shell: handle.shell,
+      harnessId: agentSelection.harnessId,
+      agentName: agentSelection.agentName,
+      repoPath: resolvedRepo.mainRepoPath,
+      worktreePath: targetWorktreePath,
+      cwd: targetCwd,
+      branch: targetBranch,
+      task: rawTask,
+      ...(sessionName ? { sessionName } : {}),
+      ...(agentSelection.hooks ? { hooks: agentSelection.hooks } : {}),
+      ...(handle.agentStatus?.settings ? { agentStatusSettings: handle.agentStatus.settings } : {}),
+      origin,
+      launchedByBotId,
+      resumed: false,
+      liveActivity: null,
+      liveDetail: null,
+      liveUpdatedAt: now(),
+    }
+    liveByAgentId.set(cliAgentId, binding)
+    liveByTerminalId.set(handle.id, binding)
+
+    deps.eventBus?.publish('cliAgent.launched', toLaunchEvent(binding))
+
+    const record = await deps.cliAgents.cliAgentsApi.get(cliAgentId)
+    return {
+      cliAgentId,
+      terminalId: handle.id,
+      shell: handle.shell,
+      harnessId: agentSelection.harnessId,
+      agentName: agentSelection.agentName,
+      repoPath: resolvedRepo.mainRepoPath,
+      worktreePath: targetWorktreePath,
+      cwd: targetCwd,
+      branch: targetBranch,
+      task: record?.task ?? (rawTask || null),
+      sessionName: record?.sessionName ?? sessionName ?? null,
+      harnessSessionId: record?.harnessSessionId ?? null,
+      status: record?.status ?? 'working',
+      activity: record?.activity ?? null,
+      origin,
+      launchedByBotId,
+      resumed: false,
+      config: record?.config ?? null,
+      ...(pluginNotice ? { pluginNotice } : {}),
+      ...(handle.agentStatus ? { agentStatus: handle.agentStatus } : {}),
+    }
+  }
+
+  async function sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult> {
+    const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+    if (!trimmedId) {
+      throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
+    }
+    const rawText = typeof text === 'string' ? text : ''
+    if (!rawText.trim()) {
+      throw new CliAgentRuntimeError('invalid_input', 'Message text must be non-empty.')
+    }
+
+    const record = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+    if (!record) {
+      throw new CliAgentRuntimeError('not_found', `CLI agent session "${trimmedId}" was not found.`, {
+        cliAgentId: trimmedId,
+      })
+    }
+
+    const binding = isLiveTerminal(trimmedId)
+    if (record.endedAt !== null || !binding) {
+      const resumableInfo = isResumable(record)
+      throw new CliAgentRuntimeError(
+        'ended',
+        `CLI agent session "${trimmedId}" has ended and is not live.${
+          resumableInfo.resumable ? ' Use resume_cli_agent to resume this session.' : ''
+        }`,
+        {
+          cliAgentId: trimmedId,
+          status: 'ended',
+          live: false,
+          resumable: resumableInfo.resumable,
+          ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
+        },
+      )
+    }
+
+    if (binding.liveActivity === 'waiting') {
+      throw new CliAgentRuntimeError(
+        'waiting',
+        `CLI agent session "${trimmedId}" is waiting for interactive user approval (${binding.liveDetail ?? record.activity ?? 'waiting'}). Follow-up prompts cannot be sent while waiting on interactive approval.`,
+        {
+          cliAgentId: trimmedId,
+          status: record.status,
+          liveActivity: 'waiting',
+          activity: binding.liveDetail ?? record.activity,
+        },
+      )
+    }
+
+    if (record.status === 'working' || binding.liveActivity === 'working' || sendingLocks.has(trimmedId)) {
+      throw new CliAgentRuntimeError(
+        'busy',
+        `CLI agent session "${trimmedId}" is currently working (${binding.liveDetail ?? record.activity ?? 'busy'}). Wait for it to become idle with wait_cli_agent before sending another message.`,
+        {
+          cliAgentId: trimmedId,
+          status: 'working',
+          liveActivity: binding.liveActivity ?? 'working',
+          activity: binding.liveDetail ?? record.activity,
+        },
+      )
+    }
+
+    sendingLocks.add(trimmedId)
+    try {
+      // Mark working BEFORE writing to PTY so a fast harness reply cannot race
+      // ahead of markPromptSubmitted and so an immediate wait_cli_agent always waits.
+      binding.liveActivity = 'working'
+      binding.liveDetail = 'Prompt submitted'
+      binding.liveUpdatedAt = now()
+      const marked = deps.cliAgents.markPromptSubmitted(trimmedId, 'Prompt submitted')
+      const written = await deps.terminal.writePrompt(binding.terminalId, rawText, {
+        submitDelayMs: deps.timings?.promptSubmitDelayMs,
+      })
+      if (!written) {
+        throw new CliAgentRuntimeError('ended', `CLI agent terminal for "${trimmedId}" closed before the message could be delivered.`, {
+          cliAgentId: trimmedId,
+          status: 'ended',
+          live: false,
+        })
+      }
+      const updated = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? marked ?? record
+      return {
+        cliAgentId: trimmedId,
+        terminalId: binding.terminalId,
+        accepted: true,
+        status: updated.status,
+        activity: updated.activity,
+        liveActivity: binding.liveActivity,
+      }
+    } finally {
+      sendingLocks.delete(trimmedId)
+    }
+  }
+
+  async function waitForResumeReady(agentId: string, timeoutMs: number, fallbackMs: number): Promise<void> {
+    const binding = liveByAgentId.get(agentId)
+    if (!binding) return
+    if (binding.liveActivity === 'ready') return
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(hardTimer)
+        clearTimeout(fallbackTimer)
+        waiters.delete(onEvent)
+        resolve()
+      }
+      const onEvent = (event: { agentId: string; kind: 'updated' | 'exited' }) => {
+        if (event.agentId !== agentId) return
+        const current = liveByAgentId.get(agentId)
+        if (event.kind === 'exited' || !current || current.liveActivity === 'ready') {
+          finish()
+        }
+      }
+      waiters.add(onEvent)
+      const hardTimer = setTimeout(finish, timeoutMs)
+      const fallbackTimer = setTimeout(finish, fallbackMs)
+    })
+  }
+
+  async function resumeSession(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult> {
+    const origin: CliAgentLaunchOrigin = input.origin === 'bot' ? 'bot' : 'user'
+    const launchedByBotId = origin === 'bot' ? (input.launchedByBotId?.trim() || null) : null
+    enforceBotConcurrencyCap(origin, launchedByBotId)
+
+    let harnessId: string
+    let harnessSessionId: string
+    let cwd: string
+    let repoPath: string
+    let worktreePath: string | null = null
+    let branch: string | null = null
+    let task = ''
+    let sessionName: string | undefined
+    let previousCliAgentId: string | null = null
+    let preferredAgentName: string | undefined
+
+    if (input.cliAgentId?.trim()) {
+      const sourceId = input.cliAgentId.trim()
+      const record = await deps.cliAgents.cliAgentsApi.get(sourceId)
+      if (!record) {
+        throw new CliAgentRuntimeError('not_found', `CLI agent session "${sourceId}" was not found.`, {
+          cliAgentId: sourceId,
+        })
+      }
+      if (record.endedAt === null && isLiveTerminal(sourceId)) {
+        throw new CliAgentRuntimeError(
+          'busy',
+          `CLI agent session "${sourceId}" is already live. Use send_cli_agent_message instead of resume_cli_agent.`,
+          { cliAgentId: sourceId, status: record.status, live: true },
+        )
+      }
+      const resumableCheck = isResumable(record)
+      if (!resumableCheck.resumable) {
+        throw new CliAgentRuntimeError(
+          'not_resumable',
+          `CLI agent session "${sourceId}" cannot be resumed: ${resumableCheck.reason ?? 'not resumable'}`,
+          { cliAgentId: sourceId, reason: resumableCheck.reason },
+        )
+      }
+      previousCliAgentId = record.id
+      harnessId = record.harnessId
+      harnessSessionId = record.harnessSessionId!.trim()
+      cwd = record.cwd
+      repoPath = record.repoPath
+      worktreePath = record.worktreePath
+      branch = record.branch
+      task = record.task ?? ''
+      sessionName = record.sessionName ?? undefined
+      preferredAgentName = record.config?.agentName
+    } else if (input.savedSession) {
+      const saved = input.savedSession
+      harnessId = saved.agentId
+      harnessSessionId = saved.sessionId.trim()
+      cwd = saved.cwd
+      repoPath = saved.repoPath
+      task = saved.task ?? ''
+      sessionName = saved.sessionName
+      preferredAgentName = saved.agentName
+    } else {
+      throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
+    }
+
+    if (!harnessSessionId) {
+      throw new CliAgentRuntimeError('not_resumable', 'Session has no harness session id to resume.')
+    }
+    if (!existsSync(cwd) || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CliAgentRuntimeError('not_resumable', `Session working directory no longer exists: "${cwd}".`, { cwd })
+    }
+
+    const agentSelection = await validateAgentSelection(harnessId)
+    const known = findAgentById(agentSelection.harnessId)
+    if (!known) {
+      throw new CliAgentRuntimeError('not_resumable', `Agent "${harnessId}" does not support resuming sessions.`)
+    }
+
+    // Refresh canonical repo/worktree/branch info when cwd is a git checkout.
+    const inspected = await deps.repos.inspect(cwd).catch(() => null)
+    if (inspected) {
+      repoPath = inspected.mainWorktreePath ?? inspected.path
+      worktreePath = inspected.isLinkedWorktree ? inspected.path : null
+      const wtStatus = await deps.git.status(cwd).catch(() => null)
+      if (wtStatus?.head && (wtStatus.head.type === 'branch' || wtStatus.head.type === 'unborn')) {
+        branch = wtStatus.head.name
+      }
+    }
+
+    const settings = await deps.app.getSettings()
+    const trustPaths = (
+      await deps.app.trustAgentWorkspace(known.id, cwd).catch(() => ({ paths: [cwd] }))
+    ).paths
+    const pluginNotice = await ensureAgentPluginMain(known.id, settings)
+    const allowAllTools = Boolean(settings.agents?.configs?.[known.id]?.allowAllTools)
+    const displayName = preferredAgentName || known.name
+    const resumedStatus = resumedAgentStatus()
+
+    const openOptions: TerminalAgentOpenOptions = {
+      ...(known.hooks ? { hooks: known.hooks } : {}),
+      harnessId: known.id,
+      repoPath,
+      worktreePath,
+      branch,
+      task: task || null,
+      sessionName: sessionName ?? null,
+      harnessSessionId,
+      initialStatus: 'idle',
+      launch: {
+        agentName: displayName,
+        setupCommands: [],
+        allowAllTools,
+        model: null,
+        trustPaths: [...trustPaths],
+        resumed: true,
+        origin,
+        ...(launchedByBotId !== null ? { launchedByBotId } : {}),
+      },
+    }
+
+    const handle = await deps.terminal.api.open(cwd, { cols: 80, rows: 24 }, openOptions)
+    const cliAgentId = handle.cliAgentId ?? deps.cliAgents.getAgentIdForTerminal(handle.id)
+    if (!cliAgentId) {
+      deps.terminal.closeWithReason(handle.id, 'registration_failed', { broadcastExit: false })
+      throw new CliAgentRuntimeError('operation_failed', 'Failed to register resumed CLI agent session.')
+    }
+
+    const resumeCommand = buildResumeSessionCommand(known.id, harnessSessionId, handle.agentStatus?.settings, {
+      allowAllTools,
+      trustPaths,
+      platform,
+    })
+    if (!resumeCommand) {
+      deps.terminal.closeWithReason(handle.id, 'resume_command_failed', { broadcastExit: false })
+      throw new CliAgentRuntimeError('not_resumable', `Could not construct resume command for "${known.name}".`)
+    }
+
+    deps.terminal.runWhenReady(handle.id, resumeCommand, {
+      fallbackMs: deps.timings?.runWhenReadyFallbackMs,
+      settleMs: deps.timings?.runWhenReadySettleMs,
+    })
+
+    // Remove paused entry now that a live terminal owns (cwd, agentId, sessionId).
+    await deps.savedSessions.removeByIdentity(cwd, known.id, harnessSessionId).catch(() => undefined)
+
+    const binding: LiveCliAgentBinding = {
+      cliAgentId,
+      terminalId: handle.id,
+      shell: handle.shell,
+      harnessId: known.id,
+      agentName: displayName,
+      repoPath,
+      worktreePath,
+      cwd,
+      branch,
+      task,
+      ...(sessionName ? { sessionName } : {}),
+      harnessSessionId,
+      ...(known.hooks ? { hooks: known.hooks } : {}),
+      ...(handle.agentStatus?.settings ? { agentStatusSettings: handle.agentStatus.settings } : {}),
+      origin,
+      launchedByBotId,
+      resumed: true,
+      liveActivity: resumedStatus.activity,
+      liveDetail: resumedStatus.detail,
+      liveUpdatedAt: resumedStatus.at,
+    }
+    liveByAgentId.set(cliAgentId, binding)
+    liveByTerminalId.set(handle.id, binding)
+
+    deps.eventBus?.publish('cliAgent.launched', toLaunchEvent(binding))
+
+    let messageSent = false
+    const initialMessage = typeof input.message === 'string' ? input.message.trim() : ''
+    if (initialMessage) {
+      await waitForResumeReady(
+        cliAgentId,
+        deps.timings?.resumeMessageReadyTimeoutMs ?? 5_000,
+        deps.timings?.resumeMessageFallbackDelayMs ?? 400,
+      )
+      if (deps.terminal.isLive(handle.id)) {
+        messageSent = await deps.terminal.writePrompt(handle.id, input.message!, {
+          submitDelayMs: deps.timings?.promptSubmitDelayMs,
+        })
+      }
+    }
+
+    const record = await deps.cliAgents.cliAgentsApi.get(cliAgentId)
+    return {
+      cliAgentId,
+      terminalId: handle.id,
+      shell: handle.shell,
+      harnessId: known.id,
+      agentName: displayName,
+      repoPath,
+      worktreePath,
+      cwd,
+      branch,
+      task: record?.task ?? (task || null),
+      sessionName: record?.sessionName ?? sessionName ?? null,
+      harnessSessionId: record?.harnessSessionId ?? harnessSessionId,
+      status: record?.status ?? 'idle',
+      activity: record?.activity ?? resumedStatus.detail,
+      origin,
+      launchedByBotId,
+      resumed: true,
+      previousCliAgentId,
+      messageSent,
+      config: record?.config ?? null,
+      ...(pluginNotice ? { pluginNotice } : {}),
+      ...(handle.agentStatus ? { agentStatus: handle.agentStatus } : {}),
+    }
+  }
+
+  async function stopSession(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult> {
+    const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+    if (!trimmedId) {
+      throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
+    }
+    const record = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+    if (!record) {
+      throw new CliAgentRuntimeError('not_found', `CLI agent session "${trimmedId}" was not found.`, {
+        cliAgentId: trimmedId,
+      })
+    }
+
+    const binding = isLiveTerminal(trimmedId)
+    if (!binding && record.endedAt !== null) {
+      const resumableInfo = isResumable(record)
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded: true,
+        stopped: false,
+        status: 'ended',
+        exitCode: record.exitCode,
+        exitReason: record.exitReason,
+        resumable: resumableInfo.resumable,
+      }
+    }
+
+    const reason = options?.reason?.trim() || 'stopped'
+    if (binding) {
+      deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
+      liveByAgentId.delete(trimmedId)
+      liveByTerminalId.delete(binding.terminalId)
+    }
+
+    const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
+    const resumableInfo = isResumable(after)
+    return {
+      cliAgentId: trimmedId,
+      alreadyEnded: !binding,
+      stopped: Boolean(binding),
+      status: 'ended',
+      exitCode: after.exitCode,
+      exitReason: after.exitReason ?? reason,
+      resumable: resumableInfo.resumable,
+    }
+  }
+
+  async function waitSession(cliAgentId: string, options: WaitCliAgentOptions = {}): Promise<WaitCliAgentResult> {
+    const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+    if (!trimmedId) {
+      throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
+    }
+    const initial = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+    if (!initial) {
+      throw new CliAgentRuntimeError('not_found', `CLI agent session "${trimmedId}" was not found.`, {
+        cliAgentId: trimmedId,
+      })
+    }
+
+    const until = options.until === 'status_change' ? 'status_change' : 'idle_or_ended'
+    const timeoutSeconds = Math.max(
+      1,
+      Math.min(MAX_WAIT_TIMEOUT_SECONDS, Math.floor(options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS)),
+    )
+    const timeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+        ? options.timeoutMs
+        : timeoutSeconds * 1000
+
+    const snapshotOf = async () => {
+      const rec = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? initial
+      const binding = isLiveTerminal(trimmedId)
+      return {
+        record: rec,
+        live: Boolean(binding) && rec.endedAt === null,
+        liveActivity: binding?.liveActivity ?? null,
+        liveDetail: binding?.liveDetail ?? null,
+      }
+    }
+
+    const initialState = await snapshotOf()
+    const isIdleOrEnded = (snap: Awaited<ReturnType<typeof snapshotOf>>): boolean => {
+      if (snap.record.endedAt !== null || !snap.live) return true
+      return snap.record.status === 'idle' && snap.liveActivity !== 'working' && snap.liveActivity !== 'waiting'
+    }
+    const hasStatusChanged = (snap: Awaited<ReturnType<typeof snapshotOf>>): boolean => {
+      return (
+        snap.record.status !== initialState.record.status ||
+        snap.record.activity !== initialState.record.activity ||
+        snap.record.endedAt !== initialState.record.endedAt ||
+        snap.record.lastMessageAt !== initialState.record.lastMessageAt ||
+        snap.record.messageCount !== initialState.record.messageCount ||
+        snap.liveActivity !== initialState.liveActivity ||
+        snap.live !== initialState.live
+      )
+    }
+
+    let finalState = initialState
+    let timedOut = false
+    let changed = false
+
+    const alreadySatisfied = until === 'idle_or_ended' && isIdleOrEnded(initialState)
+    if (!alreadySatisfied && timeoutMs > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false
+        let checking = false
+        let queued = false
+
+        const finish = (didTimeout: boolean) => {
+          if (settled) return
+          settled = true
+          timedOut = didTimeout
+          clearTimeout(timer)
+          waiters.delete(onNotify)
+          options.signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }
+
+        const check = async () => {
+          if (settled) return
+          if (checking) {
+            queued = true
+            return
+          }
+          checking = true
+          try {
+            do {
+              queued = false
+              const snap = await snapshotOf()
+              finalState = snap
+              if (hasStatusChanged(snap)) changed = true
+              if (until === 'idle_or_ended' ? isIdleOrEnded(snap) : hasStatusChanged(snap)) {
+                finish(false)
+                return
+              }
+            } while (queued && !settled)
+          } finally {
+            checking = false
+          }
+        }
+
+        const onNotify = (ev: { agentId: string; kind: 'updated' | 'exited' }) => {
+          if (ev.agentId === trimmedId) void check()
+        }
+        const onAbort = () => finish(false)
+
+        if (options.signal?.aborted) {
+          finish(false)
+          return
+        }
+        waiters.add(onNotify)
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+        const timer = setTimeout(() => {
+          void snapshotOf().then((snap) => {
+            finalState = snap
+            if (hasStatusChanged(snap)) changed = true
+            finish(true)
+          })
+        }, timeoutMs)
+        // Re-check once after subscribing so no transition between initial read and subscribe is missed.
+        void check()
+      })
+    } else if (!alreadySatisfied && timeoutMs === 0) {
+      timedOut = true
+    }
+
+    await deps.cliAgents.syncAgentTranscript(trimmedId).catch(() => undefined)
+    const refreshedRecord = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? finalState.record
+    const page = await deps.cliAgents.cliAgentsApi.messages(trimmedId, { order: 'desc', limit: 5 }).catch(() => ({
+      messages: [],
+      hasMore: false,
+      nextAfterId: null,
+    }))
+    const recentMessages = [...page.messages].reverse()
+    const resumableInfo = isResumable(refreshedRecord)
+
+    return {
+      cliAgentId: trimmedId,
+      status: refreshedRecord.status,
+      lifecycle: cliAgentLifecycleState(refreshedRecord),
+      activity: finalState.liveDetail ?? refreshedRecord.activity,
+      liveActivity: finalState.liveActivity,
+      live: finalState.live,
+      resumable: resumableInfo.resumable,
+      timedOut,
+      changed,
+      exitCode: refreshedRecord.exitCode,
+      exitReason: refreshedRecord.exitReason,
+      messageCount: refreshedRecord.messageCount,
+      recentMessages,
+    }
+  }
+
+  async function removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult> {
+    const resolvedRepo = await resolveRepoTarget(input.repoPath)
+    const rawWorktreePath = typeof input.worktreePath === 'string' ? input.worktreePath.trim() : ''
+    if (!rawWorktreePath) {
+      throw new CliAgentRuntimeError('invalid_input', 'worktreePath is required.')
+    }
+
+    const worktrees = await deps.git.worktrees(resolvedRepo.mainRepoPath)
+    const matched = worktrees.find((wt) => !wt.isBare && sameCanonicalPath(wt.path, rawWorktreePath))
+    if (!matched) {
+      if (sameCanonicalPath(rawWorktreePath, resolvedRepo.mainRepoPath)) {
+        throw new CliAgentRuntimeError(
+          'main_checkout_rejected',
+          `Cannot remove the main repository checkout "${resolvedRepo.mainRepoPath}". Only linked worktrees can be removed.`,
+          { repoPath: resolvedRepo.mainRepoPath, worktreePath: rawWorktreePath },
+        )
+      }
+      throw new CliAgentRuntimeError(
+        'path_outside_repo',
+        `Worktree "${rawWorktreePath}" is not a registered linked worktree of repository "${resolvedRepo.mainRepoPath}".`,
+        { repoPath: resolvedRepo.mainRepoPath, worktreePath: rawWorktreePath },
+      )
+    }
+
+    if (matched.isMain) {
+      throw new CliAgentRuntimeError(
+        'main_checkout_rejected',
+        `Cannot remove the main repository checkout "${matched.path}". Only linked worktrees can be removed.`,
+        { repoPath: resolvedRepo.mainRepoPath, worktreePath: matched.path },
+      )
+    }
+
+    const targetPath = matched.path
+    const deleteBranch = Boolean(input.deleteBranch)
+    const force = Boolean(input.force)
+    const requestedRemotes = (input.deleteRemoteBranches ?? []).map((item) => item.trim()).filter(Boolean)
+
+    // Gather branches & remotes for guard checks and explicit remote validation.
+    const [branches, remotes] = await Promise.all([
+      deps.git.branches(resolvedRepo.mainRepoPath).catch(() => [] as Branch[]),
+      deps.git.remotes ? deps.git.remotes(resolvedRepo.mainRepoPath).catch(() => []) : Promise.resolve([]),
+    ])
+
+    // Resolve explicit remote branches before mutating anything.
+    const remoteTargets: Array<{ name: string; remote: string; branch: string }> = []
+    if (requestedRemotes.length > 0) {
+      const linked = matched.branch ? linkedRemoteBranches(branches, matched.branch, remotes) : []
+      const allRemoteBranches = branches.filter((b) => b.isRemote && b.remote && b.shortName)
+      for (const req of requestedRemotes) {
+        const foundLinked = linked.find((item) => item.name === req)
+        if (foundLinked) {
+          remoteTargets.push({ name: foundLinked.name, remote: foundLinked.remote, branch: foundLinked.branch })
+          continue
+        }
+        const foundAny = allRemoteBranches.find((b) => b.name === req)
+        if (foundAny && foundAny.remote && foundAny.shortName) {
+          remoteTargets.push({ name: foundAny.name, remote: foundAny.remote, branch: foundAny.shortName })
+          continue
+        }
+        throw new CliAgentRuntimeError(
+          'invalid_input',
+          `Remote branch "${req}" was not found in repository "${resolvedRepo.info.name}".`,
+          { remoteBranch: req },
+        )
+      }
+    }
+
+    // Detect live CLI agents and running built-in agent chats inside this worktree.
+    const liveAgentsInWorktree: LiveCliAgentBinding[] = []
+    for (const [agentId, binding] of [...liveByAgentId.entries()]) {
+      if (!deps.terminal.isLive(binding.terminalId)) {
+        liveByAgentId.delete(agentId)
+        liveByTerminalId.delete(binding.terminalId)
+        continue
+      }
+      if (isSameOrSubpathCanonical(binding.cwd, targetPath)) {
+        liveAgentsInWorktree.push(binding)
+      }
+    }
+
+    let runningAgentChats = 0
+    if (deps.chat?.listRunning) {
+      const runningChats = await deps.chat.listRunning().catch(() => [])
+      const seenChatIds = new Set<string>()
+      for (const chat of runningChats) {
+        if (!chat.busy || seenChatIds.has(chat.id)) continue
+        if (isSameOrSubpathCanonical(chat.cwd, targetPath)) {
+          seenChatIds.add(chat.id)
+          runningAgentChats++
+        }
+      }
+    }
+
+    // Dirty check (only if directory still exists on disk).
+    const wtExistsOnDisk = existsSync(targetPath)
+    let dirty = false
+    if (wtExistsOnDisk) {
+      const clean = await deps.git.isWorktreeClean(resolvedRepo.mainRepoPath, targetPath).catch(() => false)
+      dirty = !clean
+    }
+
+    // Unmerged / unpushed check for the worktree's branch.
+    let unmerged = false
+    let unpushed = false
+    const branchName = matched.branch ?? null
+    if (branchName) {
+      const localBranch = branches.find((b) => b.isLocal && b.name === branchName)
+      if (localBranch) {
+        const effective = await resolveEffectiveDefaultBranch({ git: deps.git }, resolvedRepo.mainRepoPath, {
+          branches,
+          remotes,
+        })
+        const mainWt = worktrees.find((wt) => wt.isMain)
+        const compareBranch = effective.defaultBranch
+          ? branches.find((b) => b.isLocal && b.name === effective.defaultBranch)
+          : undefined
+        const compareSha = compareBranch?.sha ?? mainWt?.sha
+        if (compareSha && localBranch.sha) {
+          const isMerged = await deps.git.isAncestor(resolvedRepo.mainRepoPath, localBranch.sha, compareSha).catch(() => false)
+          if (!isMerged) unmerged = true
+        }
+        if (typeof localBranch.ahead === 'number' && localBranch.ahead > 0) {
+          unpushed = true
+        } else if (!localBranch.upstream && unmerged) {
+          unpushed = true
+        }
+      }
+    }
+
+    // Enforce safety guards when !force.
+    // Bot calls have no interactive confirmation dialog, so dirty, unmerged/unpushed branch
+    // deletion, and running agents/chats all require explicit `force: true`.
+    // User calls arrive after the renderer confirmation dialog (which already warned about
+    // unmerged commits and running agents) and only refuse dirty worktrees without `force`.
+    const isBotCaller = input.origin === 'bot'
+    const reasons: string[] = []
+    if (dirty) reasons.push('Worktree has uncommitted or untracked changes.')
+    if (isBotCaller && deleteBranch && unmerged) reasons.push(`Branch "${branchName}" has commits that are not merged.`)
+    if (isBotCaller && deleteBranch && unpushed) reasons.push(`Branch "${branchName}" has unpushed commits.`)
+    if (isBotCaller && liveAgentsInWorktree.length > 0) {
+      reasons.push(
+        `${liveAgentsInWorktree.length} live CLI ${liveAgentsInWorktree.length === 1 ? 'agent is' : 'agents are'} running in this worktree.`,
+      )
+    }
+    if (isBotCaller && runningAgentChats > 0) {
+      reasons.push(
+        `${runningAgentChats} built-in agent ${runningAgentChats === 1 ? 'chat is' : 'chats are'} running in this worktree.`,
+      )
+    }
+
+    if (!force && reasons.length > 0) {
+      const guard: RemoveCliWorktreeGuardDetails = {
+        dirty,
+        unmerged,
+        unpushed,
+        runningCliAgents: liveAgentsInWorktree.length,
+        runningAgentChats,
+        reasons,
+      }
+      return {
+        removed: false,
+        refused: true,
+        guard,
+        repoPath: resolvedRepo.mainRepoPath,
+        worktreePath: targetPath,
+        worktreeName: matched.name,
+        branch: branchName,
+        deletedBranch: null,
+        deletedRemoteBranches: [],
+        closedCliAgentIds: [],
+        closedTerminalIds: [],
+        stoppedAgentChats: 0,
+        clearedPinnedWorktree: false,
+        dismissedSavedSessions: 0,
+        partialFailures: [],
+      }
+    }
+
+    const partialFailures: Array<{ step: string; target: string; error: string }> = []
+
+    // 1. Close live CLI agent terminals under this worktree (preserving history rows as ended, not re-saving paused sessions).
+    const closedCliAgentIds: string[] = []
+    const closedTerminalIds: string[] = []
+    for (const binding of liveAgentsInWorktree) {
+      suppressedSaveTerminals.add(binding.terminalId)
+      deps.terminal.closeWithReason(binding.terminalId, 'worktree_removed', { broadcastExit: true })
+      liveByAgentId.delete(binding.cliAgentId)
+      liveByTerminalId.delete(binding.terminalId)
+      closedCliAgentIds.push(binding.cliAgentId)
+      closedTerminalIds.push(binding.terminalId)
+    }
+
+    // 2. Stop live built-in agent chats in this worktree before removing the directory.
+    if (deps.chat?.stopForCwd) {
+      await deps.chat.stopForCwd(targetPath).catch((error: unknown) => {
+        partialFailures.push({
+          step: 'stop_agent_chats',
+          target: targetPath,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
+    }
+
+    // 3. Remove the git worktree itself.
+    try {
+      await deps.git.removeWorktree(resolvedRepo.mainRepoPath, targetPath, { force })
+    } catch (error) {
+      if (!wtExistsOnDisk) {
+        // Missing/prunable worktree fallback.
+        try {
+          await deps.git.pruneWorktrees(resolvedRepo.mainRepoPath)
+        } catch (pruneError) {
+          throw new CliAgentRuntimeError(
+            'operation_failed',
+            `Could not remove missing worktree "${targetPath}": ${pruneError instanceof Error ? pruneError.message : String(pruneError)}`,
+            { worktreePath: targetPath },
+          )
+        }
+      } else {
+        throw new CliAgentRuntimeError(
+          'operation_failed',
+          `Could not remove worktree "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,
+          { worktreePath: targetPath },
+        )
+      }
+    }
+
+    // 4. Relocate/clean up built-in agent chats to main checkout (same as Agents tab removal).
+    if (deps.chat?.deleteForCwd) {
+      await deps.chat
+        .deleteForCwd(targetPath, {
+          mainCwd: resolvedRepo.mainRepoPath,
+          ...(branchName ? { branch: branchName } : {}),
+          worktreeName: matched.name,
+        })
+        .catch((error: unknown) => {
+          partialFailures.push({
+            step: 'relocate_agent_chats',
+            target: targetPath,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
+    }
+
+    // 5. Dismiss paused saved agent sessions for this worktree.
+    let dismissedSavedSessions = 0
+    try {
+      const removedSaved = await deps.savedSessions.removeForCwd(targetPath)
+      dismissedSavedSessions = removedSaved.removed
+    } catch (error) {
+      partialFailures.push({
+        step: 'dismiss_saved_sessions',
+        target: targetPath,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+
+    // 6. Remove pinned-worktree metadata from #114 main-managed repoPins store.
+    let clearedPinnedWorktree = false
+    if (deps.repoPins) {
+      try {
+        const pinKey = normalizeRepoPinKey(resolvedRepo.commonDir)
+        const existingPins = await deps.repoPins.getPinnedWorktrees(pinKey)
+        const filtered = existingPins.filter((pinPath) => !sameCanonicalPath(pinPath, targetPath))
+        if (filtered.length !== existingPins.length) {
+          await deps.repoPins.setPinnedWorktrees(pinKey, filtered)
+          clearedPinnedWorktree = true
+        }
+      } catch (error) {
+        partialFailures.push({
+          step: 'clear_pinned_worktree',
+          target: targetPath,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+
+    // 7. Optionally delete local branch checked out in the removed worktree.
+    let deletedBranch: string | null = null
+    if (deleteBranch && branchName) {
+      try {
+        await deps.git.deleteBranch(resolvedRepo.mainRepoPath, branchName, { force: true })
+        deletedBranch = branchName
+      } catch (error) {
+        partialFailures.push({
+          step: 'delete_branch',
+          target: branchName,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+
+    // 8. Optionally delete explicitly named linked remote branches.
+    const deletedRemoteBranches: string[] = []
+    for (const remote of remoteTargets) {
+      try {
+        await deps.git.deleteBranch(resolvedRepo.mainRepoPath, remote.branch, { remote: remote.remote })
+        deletedRemoteBranches.push(remote.name)
+      } catch (error) {
+        partialFailures.push({
+          step: 'delete_remote_branch',
+          target: remote.name,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+
+    // 9. Broadcast worktree removal & repo change so open UI settles tabs and refreshes refs.
+    deps.eventBus?.publish('worktree.removed', {
+      repoPath: resolvedRepo.mainRepoPath,
+      worktreePath: targetPath,
+      branch: branchName,
+      worktreeName: matched.name,
+      deletedBranch,
+      deletedRemoteBranches,
+      closedTerminalIds,
+    })
+    deps.eventBus?.publish('repo.changed', {
+      repoPath: resolvedRepo.mainRepoPath,
+      reason: 'refs',
+      commonDir: resolvedRepo.commonDir,
+    })
+
+    return {
+      removed: true,
+      repoPath: resolvedRepo.mainRepoPath,
+      worktreePath: targetPath,
+      worktreeName: matched.name,
+      branch: branchName,
+      deletedBranch,
+      deletedRemoteBranches,
+      closedCliAgentIds,
+      closedTerminalIds,
+      stoppedAgentChats: runningAgentChats,
+      clearedPinnedWorktree,
+      dismissedSavedSessions,
+      partialFailures,
+    }
+  }
+
+  return {
+    startSession,
+    resumeSession,
+    sendMessage,
+    stopSession,
+    waitSession,
+    removeWorktree,
+    listLive(): CliAgentLaunchEvent[] {
+      const out: CliAgentLaunchEvent[] = []
+      for (const [agentId, binding] of [...liveByAgentId.entries()]) {
+        if (!deps.terminal.isLive(binding.terminalId)) {
+          liveByAgentId.delete(agentId)
+          liveByTerminalId.delete(binding.terminalId)
+          continue
+        }
+        out.push(toLaunchEvent(binding))
+      }
+      return out
+    },
+    getLiveInfo(cliAgentId: string) {
+      const binding = isLiveTerminal(cliAgentId)
+      return {
+        live: Boolean(binding),
+        terminalId: binding?.terminalId ?? null,
+        liveActivity: binding?.liveActivity ?? null,
+        liveDetail: binding?.liveDetail ?? null,
+      }
+    },
+    isResumable,
+    async listAvailableAgents(): Promise<AgentInfo[]> {
+      return deps.app.listAgents().catch(() => [])
+    },
+    resolveRepoTarget,
+    shutdown() {
+      unsubscribeBus?.()
+      unsubscribeBus = null
+      deps.cliAgents.setLifecycleObserver(null)
+      waiters.clear()
+      liveByAgentId.clear()
+      liveByTerminalId.clear()
+      sendingLocks.clear()
+      suppressedSaveTerminals.clear()
+    },
+  }
+}
+
+/** Expose `origin` and `launchedByBotId` helpers for consumers formatting session summaries. */
+export { cliAgentOriginOf, cliAgentLaunchedByBotIdOf }

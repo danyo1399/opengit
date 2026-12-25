@@ -15,6 +15,7 @@ import { listRemotes } from '@opengit/core/git'
 import { readJson, writeJson } from './jsonStore'
 import type { RepoManager } from './repos'
 import type { RepoPinsStore } from './repoPins'
+import type { SavedAgentSessionsStore } from './savedAgentSessions'
 import { loadSettings, updateSettings } from './settings'
 import { createProfile, deleteProfile, listProfiles, openProfileWindow, switchProfile, updateProfile } from './profiles'
 import { activityLog, activityRepositories, clearActivity } from './activity'
@@ -44,6 +45,7 @@ const MAX_PREVIEW_IMAGE_BYTES = 32 * 1024 * 1024
 export interface AppApiContext {
   repos: RepoManager
   repoPins: RepoPinsStore
+  savedAgentSessions?: SavedAgentSessionsStore
   getGitStatus: () => GitStatus
   recheckGit: () => Promise<GitStatus>
   /** The window a dialog should attach to. */
@@ -385,6 +387,7 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     async getSavedAgentSessions(): Promise<SavedAgentSession[]> {
+      if (context.savedAgentSessions) return context.savedAgentSessions.list()
       const saved = parseSavedAgentSessions(await readJson<unknown>(SAVED_AGENT_SESSIONS_FILE, []))
       // Drop entries whose worktree folder no longer exists on disk.
       const kept: SavedAgentSession[] = []
@@ -399,6 +402,9 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     setSavedAgentSessions(sessions): Promise<void> {
+      if (context.savedAgentSessions) {
+        return context.savedAgentSessions.setAll(sessions).then(() => undefined)
+      }
       const write = savingAgentSessions.then(() => writeJson(SAVED_AGENT_SESSIONS_FILE, sessions))
       savingAgentSessions = write.catch(() => undefined)
       return write

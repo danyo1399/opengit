@@ -4,7 +4,7 @@
  */
 import type { GitProgress } from '@opengit/core'
 import type { AgentStatus } from './agentStatus'
-import type { EventBatch } from './cliAgents'
+import type { CliAgentLaunchEvent, EventBatch, WorktreeRemovedEvent } from './cliAgents'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
@@ -1167,6 +1167,12 @@ export interface AppEvents {
   'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string; cliAgentId?: string }
   /** Committed event-stream batch appended to `opengit.sqlite`. */
   'events:batch': EventBatch
+  /** Main-process runtime launched or resumed a managed CLI agent terminal for renderer adoption. */
+  'cli_agent:launched': CliAgentLaunchEvent
+  /** Main-process saved/paused CLI agent sessions list changed. */
+  'agent:savedSessions': { sessions: SavedAgentSession[] }
+  /** Main-process runtime removed a linked worktree; open windows should settle tabs and refresh. */
+  'worktree:removed': WorktreeRemovedEvent
   /** Agent chat for the checkout at `cwd` emitted an event. */
   'chat:event': { cwd: string; sessionId: string; event: AgentChatEvent }
   /** Committed agent chat sessions for the checkout at `cwd` changed. */

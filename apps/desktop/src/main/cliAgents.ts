@@ -20,6 +20,7 @@ import {
   type AgentMetadataUpdatedPayload,
   type AgentUserMessagePayload,
   type CliAgentLaunchConfig,
+  type CliAgentLaunchOrigin,
   type CliAgentListFilter,
   type CliAgentMessagesOptions,
   type CliAgentRecord,
@@ -79,6 +80,10 @@ export interface CreateCliAgentTerminalInput extends TerminalContext {
   initialStatus?: CliAgentStatus
   /** Frozen, secret-redacted launch configuration snapshot captured at terminal creation time. */
   config?: CliAgentLaunchConfig | null
+  /** Optional launcher origin (`'user'` or `'bot'`). */
+  origin?: CliAgentLaunchOrigin
+  /** Optional bot ID that launched this session. */
+  launchedByBotId?: string | null
 }
 
 export interface HookNoteInput {
@@ -94,7 +99,7 @@ export interface HookNoteInput {
 export interface CliAgentTerminalHooks {
   registerTerminalContext(terminalId: string, ctx: TerminalContext): void
   createFromTerminal(terminalId: string, input: CreateCliAgentTerminalInput): CliAgentRecord | null
-  handleTerminalClosed(terminalId: string, exitCode?: number | null): void
+  handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void
 }
 
 export interface CreateCliAgentsServiceOptions {
@@ -118,14 +123,36 @@ export interface CreateCliAgentsServiceOptions {
   transcriptWatchDebounceMs?: number
 }
 
+export type CliAgentsBaseApi = Pick<
+  CliAgentsApi,
+  'snapshot' | 'list' | 'get' | 'updateMetadata' | 'messages' | 'readMessage'
+>
+
 export interface CliAgentsService {
   open(): void
   eventsApi: EventStreamApi
-  cliAgentsApi: CliAgentsApi
+  cliAgentsApi: CliAgentsBaseApi
   terminalHooks: CliAgentTerminalHooks
   handleHookNote(terminalId: string, note: HookNoteInput): string | undefined
   /** Update the recording preference dynamically when no external getter was supplied. */
   setRecordingEnabled(enabled: boolean): void
+  /** Whether conversation recording is currently enabled. */
+  isRecordingEnabled(): boolean
+  /** Return the active terminal id bound to `agentId`, or `null` if not currently live. */
+  getTerminalIdForAgent(agentId: string): string | null
+  /** Return the active cliAgentId bound to `terminalId`, or `null` if none. */
+  getAgentIdForTerminal(terminalId: string): string | null
+  /** Return stored transcript sync state for `agentId` (without exposing secrets). */
+  getSyncStateInfo(agentId: string): { hasTranscript: boolean; lineCount: number; updatedAt: number } | null
+  /** Register an optional lifecycle observer notified when a session exits or updates its harnessSessionId. */
+  setLifecycleObserver(
+    observer: {
+      onSessionExited?: (agent: CliAgentRecord, terminalId: string) => void
+      onSessionUpdated?: (agent: CliAgentRecord, terminalId: string, note: HookNoteInput) => void
+    } | null,
+  ): void
+  /** Mark a live agent as working immediately after submitting a follow-up PTY prompt. */
+  markPromptSubmitted(agentId: string, detail?: string): CliAgentRecord | null
   /** Trigger an explicit transcript sync for a single agent (awaits completion). */
   syncAgentTranscript(agentId: string, options?: { isFinal?: boolean }): Promise<void>
   /** Catch up all persisted transcript watermarks on startup or on demand. */
@@ -246,8 +273,29 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   let closed = false
 
   const terminalToAgentId = new Map<string, string>()
+  const agentIdToTerminal = new Map<string, string>()
   const terminalContexts = new Map<string, TerminalContext>()
   const captureRuntimes = new Map<string, AgentCaptureRuntime>()
+  let lifecycleObserver: {
+    onSessionExited?: (agent: CliAgentRecord, terminalId: string) => void
+    onSessionUpdated?: (agent: CliAgentRecord, terminalId: string, note: HookNoteInput) => void
+  } | null = null
+
+  function bindTerminalAgent(terminalId: string, agentId: string): void {
+    const prevAgent = terminalToAgentId.get(terminalId)
+    if (prevAgent && prevAgent !== agentId) agentIdToTerminal.delete(prevAgent)
+    terminalToAgentId.set(terminalId, agentId)
+    agentIdToTerminal.set(agentId, terminalId)
+  }
+
+  function unbindTerminalAgent(terminalId: string): string | undefined {
+    const agentId = terminalToAgentId.get(terminalId)
+    terminalToAgentId.delete(terminalId)
+    if (agentId && agentIdToTerminal.get(agentId) === terminalId) {
+      agentIdToTerminal.delete(agentId)
+    }
+    return agentId
+  }
 
   function getOrCreateRuntime(agentId: string, harnessId: string): AgentCaptureRuntime {
     let runtime = captureRuntimes.get(agentId)
@@ -742,7 +790,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const startWorking = input.initialStatus !== 'idle'
     const normalizedTask = normalizeOptionalText(input.task)
     const normalizedSessionId = normalizeOptionalText(input.harnessSessionId)
-    const normalizedConfig = input.config ? normalizeCliAgentLaunchConfig(input.config) : null
+    const normalizedConfig = input.config
+      ? normalizeCliAgentLaunchConfig({
+          ...input.config,
+          ...(input.origin && !input.config.origin ? { origin: input.origin } : {}),
+          ...(input.launchedByBotId !== undefined && input.config.launchedByBotId === undefined
+            ? { launchedByBotId: input.launchedByBotId }
+            : {}),
+        })
+      : null
     const createdPayload: AgentCreatedPayload = {
       harnessId: input.harnessId.trim() || 'custom',
       repoPath: input.repoPath,
@@ -755,6 +811,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       status: 'idle',
       activity: startWorking ? null : 'Waiting for a task',
       ...(normalizedConfig ? { config: normalizedConfig } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.launchedByBotId !== undefined ? { launchedByBotId: input.launchedByBotId } : {}),
     }
     const events: AppendEventInput[] = [{ type: 'agent_created', payload: { ...createdPayload }, at }]
     if (startWorking) {
@@ -773,7 +831,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
     try {
       commitAndBroadcast(store, agentId, events, at)
-      terminalToAgentId.set(terminalId, agentId)
+      bindTerminalAgent(terminalId, agentId)
       return store.getCliAgent(agentId)
     } catch (error) {
       log.warn('failed to record cli agent creation', { terminalId, error })
@@ -899,13 +957,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       try {
         commitAndBroadcast(store, agentId, events, at)
         if (!isEnded) {
-          terminalToAgentId.set(terminalId, agentId)
+          bindTerminalAgent(terminalId, agentId)
         } else {
-          terminalToAgentId.delete(terminalId)
+          unbindTerminalAgent(terminalId)
         }
         const createdAgent = store.getCliAgent(agentId)
-        if (createdAgent && note.rawNote) {
-          handleConversationCapture(store, createdAgent, note.rawNote, at, isEnded)
+        if (createdAgent) {
+          if (note.rawNote) handleConversationCapture(store, createdAgent, note.rawNote, at, isEnded)
+          lifecycleObserver?.onSessionUpdated?.(createdAgent, terminalId, note)
+          if (isEnded) lifecycleObserver?.onSessionExited?.(createdAgent, terminalId)
         }
         return agentId
       } catch (error) {
@@ -975,7 +1035,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       try {
         commitAndBroadcast(store, current.id, events, at)
         if (isEnded) {
-          terminalToAgentId.delete(terminalId)
+          unbindTerminalAgent(terminalId)
         }
       } catch (error) {
         log.warn('failed to record cli agent hook event', { terminalId, agentId: current.id, error })
@@ -983,18 +1043,21 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
     }
 
+    const refreshed = store.getCliAgent(current.id) ?? current
     if (note.rawNote && !handledCaptureInline) {
-      const refreshed = store.getCliAgent(current.id) ?? current
       handleConversationCapture(store, refreshed, note.rawNote, at, isEnded)
+    }
+    lifecycleObserver?.onSessionUpdated?.(refreshed, terminalId, note)
+    if (isEnded) {
+      lifecycleObserver?.onSessionExited?.(refreshed, terminalId)
     }
 
     return current.id
   }
 
-  function handleTerminalClosed(terminalId: string, exitCode?: number | null): void {
+  function handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void {
     terminalContexts.delete(terminalId)
-    const agentId = terminalToAgentId.get(terminalId)
-    terminalToAgentId.delete(terminalId)
+    const agentId = unbindTerminalAgent(terminalId)
     if (!agentId) return
 
     const store = tryEnsureDb()
@@ -1023,6 +1086,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (current.endedAt === null) {
       const payload: Record<string, unknown> = {}
       if (exitCode !== undefined && exitCode !== null) payload.exitCode = exitCode
+      const cleanReason = normalizeOptionalText(reason)
+      if (cleanReason) payload.reason = cleanReason
       events.push({ type: 'agent_exited', payload, at: now() })
     }
 
@@ -1033,6 +1098,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         log.warn('failed to record cli agent exit', { terminalId, agentId, error })
       }
     }
+
+    const finalRecord = store.getCliAgent(agentId) ?? current
+    lifecycleObserver?.onSessionExited?.(finalRecord, terminalId)
 
     if (flushSyncLater) {
       void syncAgentTranscript(agentId, { isFinal: true })
@@ -1052,7 +1120,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     },
   }
 
-  const cliAgentsApi: CliAgentsApi = {
+  const cliAgentsApi: CliAgentsBaseApi = {
     async snapshot(filter?: CliAgentListFilter) {
       const store = tryEnsureDb()
       if (!store) {
@@ -1118,6 +1186,46 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     setRecordingEnabled(enabled: boolean) {
       recordingFlag = enabled
     },
+    isRecordingEnabled,
+    getTerminalIdForAgent(agentId: string) {
+      return agentIdToTerminal.get(agentId) ?? null
+    },
+    getAgentIdForTerminal(terminalId: string) {
+      return terminalToAgentId.get(terminalId) ?? null
+    },
+    getSyncStateInfo(agentId: string) {
+      const store = tryEnsureDb()
+      if (!store) return null
+      const state = store.getSyncState(agentId)
+      if (!state) return null
+      return { hasTranscript: Boolean(state.transcriptPath), lineCount: state.lineCount, updatedAt: state.updatedAt }
+    },
+    setLifecycleObserver(observer) {
+      lifecycleObserver = observer
+    },
+    markPromptSubmitted(agentId: string, detail?: string) {
+      const store = tryEnsureDb()
+      if (!store) return null
+      const current = store.getCliAgent(agentId)
+      if (!current || current.endedAt !== null) return current
+      const at = now()
+      const events: AppendEventInput[] = []
+      if (current.status !== 'working') {
+        events.push({ type: 'agent_status_changed', payload: { status: 'working' }, at })
+      }
+      const nextActivity = normalizeOptionalText(detail)
+      if (nextActivity !== null && nextActivity !== current.activity) {
+        events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
+      }
+      if (events.length > 0) {
+        try {
+          commitAndBroadcast(store, agentId, events, at)
+        } catch (error) {
+          log.warn('failed to mark cli agent prompt submitted', { agentId, error })
+        }
+      }
+      return store.getCliAgent(agentId)
+    },
     syncAgentTranscript,
     syncAllPersistedTranscripts,
     shutdown() {
@@ -1127,7 +1235,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
       captureRuntimes.clear()
       terminalToAgentId.clear()
+      agentIdToTerminal.clear()
       terminalContexts.clear()
+      lifecycleObserver = null
       if (db) {
         try {
           db.close()

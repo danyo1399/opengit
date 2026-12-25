@@ -14,6 +14,9 @@ export type CliAgentStatus = 'idle' | 'working'
 
 export type CliAgentLifecycleState = 'working' | 'idle' | 'ended'
 
+/** Who initiated a managed CLI agent launch (`'user'` from desktop UI or `'bot'` from bot tools). */
+export type CliAgentLaunchOrigin = 'user' | 'bot'
+
 export interface CliAgentLaunchAttachment {
   name: string
   path: string
@@ -55,6 +58,10 @@ export interface CliAgentLaunchConfig {
   hooksKind: AgentHooks | null
   /** True when hook/status settings were created for the terminal session. */
   hookSettingsCreated: boolean
+  /** Launcher origin (`'user'` or `'bot'`), when recorded. */
+  origin?: CliAgentLaunchOrigin
+  /** Bot ID that launched this CLI agent when `origin === 'bot'`. */
+  launchedByBotId?: string | null
 }
 
 export type CliAgentMessageRole = 'user' | 'assistant' | 'tool'
@@ -95,6 +102,10 @@ export interface AgentCreatedPayload {
   activity: string | null
   /** Frozen launch configuration snapshot (secret-redacted), absent for legacy or hook-discovered rows. */
   config?: CliAgentLaunchConfig | null
+  /** Optional launcher origin (`'user' | 'bot'`). */
+  origin?: CliAgentLaunchOrigin
+  /** Optional bot ID that launched this session. */
+  launchedByBotId?: string | null
 }
 
 export type AgentStartedPayload = Record<string, never>
@@ -427,6 +438,8 @@ export interface BuildCliAgentLaunchConfigInput {
   resumed?: boolean
   hooksKind?: AgentHooks | null
   hookSettingsCreated?: boolean
+  origin?: CliAgentLaunchOrigin
+  launchedByBotId?: string | null
 }
 
 /** Construct a normalized, secret-redacted `CliAgentLaunchConfig` snapshot at agent launch time. */
@@ -466,6 +479,14 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
   const sessionName = typeof input.sessionName === 'string' && input.sessionName.trim() ? input.sessionName.trim() : null
   const harnessSessionId =
     typeof input.harnessSessionId === 'string' && input.harnessSessionId.trim() ? input.harnessSessionId.trim() : null
+  const origin: CliAgentLaunchOrigin | undefined =
+    input.origin === 'bot' || input.origin === 'user' ? input.origin : undefined
+  const launchedByBotId =
+    typeof input.launchedByBotId === 'string' && input.launchedByBotId.trim()
+      ? input.launchedByBotId.trim()
+      : origin === 'bot'
+        ? null
+        : undefined
 
   return {
     harnessId,
@@ -485,6 +506,8 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     resumed: Boolean(input.resumed),
     hooksKind: validHooksKind(input.hooksKind ?? known?.hooks ?? null),
     hookSettingsCreated: Boolean(input.hookSettingsCreated),
+    ...(origin ? { origin } : {}),
+    ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
   }
 }
 
@@ -530,6 +553,15 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
         .filter((item): item is CliAgentLaunchAttachment => item !== null)
     : []
 
+  const origin: CliAgentLaunchOrigin | undefined =
+    obj.origin === 'bot' || obj.origin === 'user' ? obj.origin : undefined
+  const launchedByBotId =
+    typeof obj.launchedByBotId === 'string' && obj.launchedByBotId.trim()
+      ? obj.launchedByBotId.trim()
+      : obj.launchedByBotId === null
+        ? null
+        : undefined
+
   return {
     harnessId,
     agentName,
@@ -550,7 +582,201 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
     resumed: Boolean(obj.resumed),
     hooksKind: validHooksKind(obj.hooksKind),
     hookSettingsCreated: Boolean(obj.hookSettingsCreated),
+    ...(origin ? { origin } : {}),
+    ...(launchedByBotId !== undefined ? { launchedByBotId } : {}),
   }
+}
+
+/** Extract the launcher origin (`'user' | 'bot' | null`) from a `CliAgentRecord`. */
+export function cliAgentOriginOf(agent: Pick<CliAgentRecord, 'config'>): CliAgentLaunchOrigin | null {
+  return agent.config?.origin ?? null
+}
+
+/** Extract the launching bot ID from a `CliAgentRecord`, or `null` when not bot-launched. */
+export function cliAgentLaunchedByBotIdOf(agent: Pick<CliAgentRecord, 'config'>): string | null {
+  return agent.config?.launchedByBotId ?? null
+}
+
+/** Broadcast event emitted when main-process `cliAgentRuntime` launches or resumes a managed CLI agent terminal. */
+export interface CliAgentLaunchEvent {
+  terminalId: string
+  cliAgentId: string
+  shell: string
+  cwd: string
+  repoPath: string
+  worktreePath: string | null
+  branch: string | null
+  harnessId: string
+  agentName: string
+  task: string
+  sessionName?: string
+  harnessSessionId?: string
+  hooks?: AgentHooks
+  agentStatusSettings?: string
+  status?: { activity: AgentActivity; detail: string; at: number }
+  origin: CliAgentLaunchOrigin
+  launchedByBotId?: string | null
+  resumed: boolean
+}
+
+/** Broadcast event emitted when main-process `cliAgentRuntime` removes a linked worktree. */
+export interface WorktreeRemovedEvent {
+  repoPath: string
+  worktreePath: string
+  branch?: string | null
+  worktreeName?: string | null
+  deletedBranch?: string | null
+  deletedRemoteBranches?: string[]
+  closedTerminalIds: string[]
+}
+
+/** Input to start a managed CLI agent through the shared main-process runtime. */
+export interface StartCliAgentInput {
+  /** Target repository path or alias. */
+  repoPath: string
+  /** Known agent id from `AGENTS`, or `'custom'`. */
+  agent: string
+  /** Custom command when `agent === 'custom'` (`{task}` placeholder supported). */
+  command?: string
+  /** Initial prompt/task (may be empty for interactive start). */
+  task?: string
+  /** Optional display name for the session. */
+  sessionName?: string
+  /** Existing checkout path (main checkout or linked worktree). When omitted in new-worktree mode, creates a new worktree. */
+  worktreePath?: string
+  /** Explicit new-worktree toggle (defaults to `true` when `worktreePath` is omitted and local branches exist). */
+  newWorktree?: boolean
+  /** Base branch or ref for new-worktree mode (defaults to effective default branch). */
+  baseBranch?: string
+  /** Optional explicit base commit SHA for new-worktree mode. */
+  baseCommit?: string
+  /** Explicit new branch name for new-worktree mode (auto-generated when omitted). */
+  newBranch?: string
+  /** Optional staged attachments (used by desktop UI). */
+  attachments?: SessionAttachment[]
+  /** Optional pre-staged prompt file (used by desktop UI). */
+  promptFile?: string
+  /** Launcher origin (`'user'` default for IPC callers, `'bot'` for bot tools). */
+  origin?: CliAgentLaunchOrigin
+  /** Launching bot id when `origin === 'bot'`. */
+  launchedByBotId?: string | null
+}
+
+/** Input to resume an ended/paused CLI agent session through the shared main-process runtime. */
+export interface ResumeCliAgentInput {
+  /** Existing `cli_agents` id to resume (or omit when resuming from a `savedSession`). */
+  cliAgentId?: string
+  /** Optional saved-session descriptor (used by Agents panel paused session click). */
+  savedSession?: {
+    id: string
+    repoPath: string
+    cwd: string
+    agentId: string
+    agentName: string
+    sessionId: string
+    task: string
+    sessionName?: string
+  }
+  /** Optional follow-up message to send immediately once the resumed agent is ready. */
+  message?: string
+  /** Launcher origin (`'user'` default for IPC callers, `'bot'` for bot tools). */
+  origin?: CliAgentLaunchOrigin
+  /** Launching bot id when `origin === 'bot'`. */
+  launchedByBotId?: string | null
+}
+
+/** Result of starting or resuming a managed CLI agent session. */
+export interface CliAgentLaunchResult {
+  cliAgentId: string
+  terminalId: string
+  shell: string
+  harnessId: string
+  agentName: string
+  repoPath: string
+  worktreePath: string | null
+  cwd: string
+  branch: string | null
+  task: string | null
+  sessionName: string | null
+  harnessSessionId: string | null
+  status: CliAgentStatus
+  activity: string | null
+  origin: CliAgentLaunchOrigin
+  launchedByBotId: string | null
+  resumed: boolean
+  previousCliAgentId?: string | null
+  messageSent?: boolean
+  config: CliAgentLaunchConfig | null
+  /** Non-fatal notice, e.g. if a plugin auto-install succeeded or failed. */
+  pluginNotice?: { status: 'installed' | 'failed'; pluginName: string; agentId: string; error?: string }
+  /** Agent status settings path for hook-enabled sessions (internal metadata). */
+  agentStatus?: { settings: string }
+}
+
+/** Result of sending a follow-up prompt to a live idle CLI agent. */
+export interface SendCliAgentMessageResult {
+  cliAgentId: string
+  terminalId: string
+  accepted: boolean
+  status: CliAgentStatus
+  activity: string | null
+  liveActivity: AgentActivity | null
+}
+
+/** Result of stopping a CLI agent session (idempotent). */
+export interface StopCliAgentResult {
+  cliAgentId: string
+  alreadyEnded: boolean
+  stopped: boolean
+  status: 'ended'
+  exitCode: number | null
+  exitReason: string | null
+  resumable: boolean
+}
+
+/** Input for removing a linked CLI agent worktree and optionally its branch(es). */
+export interface RemoveCliWorktreeInput {
+  /** Repository path or alias. */
+  repoPath: string
+  /** Linked worktree path (main checkout is always rejected). */
+  worktreePath: string
+  /** Also delete the local branch checked out in the worktree (default `false`). */
+  deleteBranch?: boolean
+  /** Explicit linked remote branch names (e.g. `origin/feat-foo`) to delete. Never deletes remote branches unless explicitly named. */
+  deleteRemoteBranches?: string[]
+  /** Override dirty, unmerged/unpushed, and running-agent safety guards (default `false`). */
+  force?: boolean
+  /** Caller origin (`'user'` or `'bot'`). */
+  origin?: CliAgentLaunchOrigin
+}
+
+/** Structured guard refusal details returned when `removeWorktree` refuses without `force: true`. */
+export interface RemoveCliWorktreeGuardDetails {
+  dirty: boolean
+  unmerged: boolean
+  unpushed: boolean
+  runningCliAgents: number
+  runningAgentChats: number
+  reasons: string[]
+}
+
+/** Result of removing a linked CLI agent worktree. */
+export interface RemoveCliWorktreeResult {
+  removed: boolean
+  refused?: boolean
+  guard?: RemoveCliWorktreeGuardDetails
+  repoPath: string
+  worktreePath: string
+  worktreeName: string
+  branch: string | null
+  deletedBranch: string | null
+  deletedRemoteBranches: string[]
+  closedCliAgentIds: string[]
+  closedTerminalIds: string[]
+  stoppedAgentChats: number
+  clearedPinnedWorktree: boolean
+  dismissedSavedSessions: number
+  partialFailures: Array<{ step: string; target: string; error: string }>
 }
 
 const MESSAGE_EVENT_TYPES: ReadonlySet<string> = new Set([

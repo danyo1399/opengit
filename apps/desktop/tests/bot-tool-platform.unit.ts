@@ -344,6 +344,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'opengit-read',
       'opengit-action',
       'agent-management',
+      'cli-agents',
       'mcp',
     ])
     expect(defaultApprovalForCategory('sandbox')).toBe('none')
@@ -352,6 +353,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(defaultApprovalForCategory('opengit-read')).toBe('none')
     expect(defaultApprovalForCategory('opengit-action')).toBe('none')
     expect(defaultApprovalForCategory('agent-management')).toBe('none')
+    expect(defaultApprovalForCategory('cli-agents')).toBe('none')
     expect(defaultApprovalForCategory('mcp')).toBe('none')
 
     expect(registry.names({ category: 'retrieval' })).toEqual([

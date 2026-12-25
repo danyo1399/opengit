@@ -17,9 +17,9 @@ import {
   type SessionAttachment,
 } from '@shared/agents'
 import { generateWorkspaceName } from '@shared/agentNames'
-import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '@shared/agentPluginAutoInstall'
-import { resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
+import { resumedAgentStatus } from '@shared/agentStatus'
 import { azureOrgName, sameAzureOrganization } from '@shared/azure'
+import type { CliAgentLaunchResult } from '@shared/cliAgents'
 import { defaultBranchName } from '@shared/defaultBranch'
 import { hostOf } from '@shared/github'
 import {
@@ -37,7 +37,7 @@ import type { AgentInfo, Issue, IssueDetails, SavedAgentSession } from '@shared/
 import { api, errorMessage } from '@renderer/api/client'
 import { StartAgentSessionBody, type SessionDialogDraft } from '@renderer/panels/StartAgentSessionBody'
 import { forgeInfoOf } from '@renderer/state/forge'
-import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
+import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { useUi } from '@renderer/state/uiStore'
@@ -46,7 +46,7 @@ import { joinPath, samePath } from '@renderer/util/paths'
 import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { prompt } from '@renderer/ui/prompt'
 import { checkout } from './branch'
-import { addTerminal, setAgentSessionName } from './terminal'
+import { adoptCliAgentSession, setAgentSessionName } from './terminal'
 
 export interface Session {
   /** What the agent is asked to do; empty when it is left to the user to tell it in the terminal. */
@@ -63,12 +63,6 @@ export interface Session {
   attachments?: readonly SessionAttachment[]
   /** Path to a temp file holding the prompt when it is multi-line or long. */
   promptFile?: string
-}
-
-/** The first word of a custom command, which is what to call the agent on its tab. */
-const agentName = (session: Session): string => {
-  if (session.agent !== CUSTOM_AGENT) return AGENTS.find((agent) => agent.id === session.agent)?.name ?? session.agent
-  return session.command.trim().split(/\s+/)[0].replace(/^.*[/\\]/, '') || 'agent'
 }
 
 /**
@@ -92,25 +86,6 @@ export function resumeSessionCommand(
   options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
 ): string | null {
   return buildResumeSessionCommand(agentId, sessionId, settings, options)
-}
-
-/** Run `command` in a terminal once its shell is up: a shell prints a prompt before it reads anything. */
-function runWhenReady(id: string, command: string): void {
-  let timer = 0
-  let done = false
-  const finish = () => {
-    if (done) return
-    done = true
-    window.clearTimeout(timer)
-    stop()
-    // The prompt has been printed, but the line editor may be a moment behind it.
-    window.setTimeout(() => api.terminal.write(id, `${command}\r`), 150)
-  }
-  const stop = window.opengit.on('terminal:data', ({ id: from }) => {
-    if (from === id) finish()
-  })
-  // A shell that prints nothing still reads what is typed.
-  timer = window.setTimeout(finish, 3000)
 }
 
 /** A memorable Docker-style branch and worktree name nobody uses yet, e.g. `bold-hopper`. */
@@ -155,119 +130,93 @@ export function defaultAgent(agents: readonly AgentInfo[]): AgentInfo | undefine
   return agents.find((agent) => agent.id === chosen && agent.available) ?? agents.find((agent) => agent.available)
 }
 
-/** In-flight and session-attempted plugin auto-install tracking, keyed by agent id. */
-const pluginInFlight = new Map<string, Promise<AutoInstallPluginResult>>()
-const pluginAttemptedThisSession = new Set<string>()
-
-function markPluginAutoInstallHandled(agentId: string): void {
-  const handled = useApp.getState().settings.agents.autoInstalledPlugins ?? []
-  if (handled.includes(agentId)) return
-  void useApp.getState().updateSettings({ agents: { autoInstalledPlugins: [...handled, agentId] } })
-}
-
-/**
- * Automatically install `agentId`'s status plugin the first time it is started or resumed
- * in the built-in terminal if supported and not yet installed. Explicit uninstalls are
- * remembered via `autoInstalledPlugins`, and failures never block starting the session.
- */
-async function ensureAgentPlugin(agentId: string): Promise<void> {
-  const result = await autoInstallAgentPlugin(agentId, {
-    getHandled: () => useApp.getState().settings.agents.autoInstalledPlugins ?? [],
-    markHandled: markPluginAutoInstallHandled,
-    listPlugins: () => api.app.agentPlugins(),
-    installPlugin: (id) => api.app.installAgentPlugin(id),
-    attemptedThisSession: pluginAttemptedThisSession,
-    inFlight: pluginInFlight,
-  })
-  if (result.status === 'installed') {
-    toast(
-      'success',
-      `${result.plugin.name} plugin installed`,
-      agentId === 'codex'
-        ? 'Codex asks you to trust new hooks once: run /hooks in Codex.'
-        : 'You can manage or uninstall it from Agent plugins.',
-    )
-  } else if (result.status === 'failed') {
-    toast('error', `The ${result.plugin.name} plugin could not be installed`, errorMessage(result.error))
-  }
-}
-
 /** Saved sessions currently being resumed, so rapid clicks cannot open two shells for one session. */
 const resumingSaved = new Set<string>()
 
-/** Start the session's agent in the built-in terminal, in `cwd`. */
-async function run(store: StoreApi<RepoState>, session: Session, cwd: string): Promise<void> {
-  const platform = useApp.getState().info?.platform
+function showPluginNoticeToast(notice: CliAgentLaunchResult['pluginNotice']): void {
+  if (!notice) return
+  if (notice.status === 'installed') {
+    toast(
+      'success',
+      `${notice.pluginName} plugin installed`,
+      notice.agentId === 'codex'
+        ? 'Codex asks you to trust new hooks once: run /hooks in Codex.'
+        : 'You can manage or uninstall it from Agent plugins.',
+    )
+  } else if (notice.status === 'failed') {
+    toast('error', `The ${notice.pluginName} plugin could not be installed`, notice.error ?? 'Unknown error')
+  }
+}
+
+async function adoptLaunchedResult(
+  store: StoreApi<RepoState>,
+  result: CliAgentLaunchResult,
+  options: { openCheckout?: boolean } = {},
+): Promise<void> {
+  showPluginNoticeToast(result.pluginNotice)
   let targetStore = store
-  let resolvedCwd = cwd
-  if (!samePath(cwd, store.getState().path)) {
-    if (useApp.getState().settings.agents.switchWorktreeOnSessionStart) {
-      const opened = await useApp.getState().openRepo(cwd)
+  if (!samePath(result.cwd, store.getState().path)) {
+    if (options.openCheckout) {
+      const opened = await useApp.getState().openRepo(result.cwd)
       if (opened?.kind === 'repo') {
-        resolvedCwd = opened.repoPath
         targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
       }
     } else {
-      const existing = Object.entries(useApp.getState().repoStores).find(([repoPath]) => samePath(repoPath, cwd))?.[1]
-      if (existing) {
-        targetStore = existing
-        resolvedCwd = existing.getState().path
-      }
+      const existing = Object.entries(useApp.getState().repoStores).find(([repoPath]) =>
+        samePath(repoPath, result.cwd),
+      )?.[1]
+      if (existing) targetStore = existing
     }
   }
-  const trustPaths =
-    session.agent !== CUSTOM_AGENT
-      ? (await api.app.trustAgentWorkspace(session.agent, resolvedCwd).catch(() => ({ paths: [resolvedCwd] }))).paths
-      : undefined
-  if (session.agent !== CUSTOM_AGENT) await ensureAgentPlugin(session.agent)
-  // Always a shell of its own, even when the panel has one open already.
-  const known = AGENTS.find((item) => item.id === session.agent)
-  const hooks: AgentHooks | undefined = known?.hooks
-  const targetState = targetStore.getState()
-  const tabCwd = targetState.info?.isLinkedWorktree || !samePath(resolvedCwd, targetState.path) ? resolvedCwd : undefined
-  const setupCommands = session.setup
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-  const allowAllTools = allowAllToolsFor(session.agent)
-  const model = defaultModelFor(session.agent)
-  const displayName = agentName(session)
-  const terminalId = await addTerminal(
-    targetStore,
+  const known = AGENTS.find((item) => item.id === result.harnessId)
+  adoptCliAgentSession(
     {
-      id: known?.id,
-      name: displayName,
+      terminalId: result.terminalId,
+      cliAgentId: result.cliAgentId,
+      shell: result.shell,
+      cwd: result.cwd,
+      repoPath: result.repoPath,
+      worktreePath: result.worktreePath,
+      branch: result.branch,
+      harnessId: result.harnessId,
+      agentName: result.agentName,
+      task: result.task ?? '',
+      ...(result.sessionName ? { sessionName: result.sessionName } : {}),
+      ...(result.harnessSessionId ? { harnessSessionId: result.harnessSessionId } : {}),
+      ...(known?.hooks ? { hooks: known.hooks } : {}),
+      ...(result.agentStatus?.settings ? { agentStatusSettings: result.agentStatus.settings } : {}),
+      ...(result.resumed ? { status: resumedAgentStatus() } : {}),
+      origin: result.origin,
+      ...(result.launchedByBotId !== null ? { launchedByBotId: result.launchedByBotId } : {}),
+      resumed: result.resumed,
+    },
+    { preferredStore: targetStore, activate: true },
+  )
+}
+
+/** Start the session's agent in the built-in terminal, in an existing checkout `cwd`, via the shared main-process runtime. */
+async function run(store: StoreApi<RepoState>, session: Session, cwd: string): Promise<void> {
+  let result: CliAgentLaunchResult
+  try {
+    result = await api.cliAgents.start({
+      repoPath: mainCheckout(store.getState()),
+      agent: session.agent,
+      ...(session.agent === CUSTOM_AGENT ? { command: session.command.trim() } : {}),
       task: session.task.trim(),
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
-      hooks,
-      launch: {
-        agentName: displayName,
-        ...(session.agent === CUSTOM_AGENT ? { customCommand: session.command.trim() } : {}),
-        setupCommands,
-        allowAllTools,
-        model: model ?? null,
-        ...(trustPaths ? { trustPaths: [...trustPaths] } : {}),
-        ...(session.attachments?.length ? { attachments: [...session.attachments] } : {}),
-        ...(session.promptFile ? { promptFile: session.promptFile } : {}),
-        resumed: false,
-      },
-    },
-    tabCwd,
-  )
-  const terminal = terminalId ? targetStore.getState().terminals.find((tab) => tab.id === terminalId) : undefined
-  // Told what it is doing by the agent where it can: its settings are part of what starts it.
-  if (terminal) {
-    runWhenReady(
-      terminal.id,
-      sessionCommand(session, terminal.agent?.live?.settings, {
-        cwd: resolvedCwd,
-        platform,
-        allowAllTools,
-        trustPaths,
-        model,
-      }),
-    )
+      worktreePath: cwd,
+      newWorktree: false,
+      ...(session.attachments?.length ? { attachments: [...session.attachments] } : {}),
+      ...(session.promptFile ? { promptFile: session.promptFile } : {}),
+      origin: 'user',
+    })
+  } catch (cause) {
+    toast('error', 'The terminal could not start', errorMessage(cause))
+    return
   }
+  await adoptLaunchedResult(store, result, {
+    openCheckout: useApp.getState().settings.agents.switchWorktreeOnSessionStart,
+  })
 }
 
 /** Resume a paused agent session remembered from an earlier run in its worktree folder. */
@@ -281,71 +230,48 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
   }
   resumingSaved.add(saved.id)
   try {
-    let targetStore = store
-    if (!samePath(saved.cwd, store.getState().path)) {
-      const opened = await useApp.getState().openRepo(saved.cwd)
-      if (opened?.kind === 'repo') {
-        targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
-      }
+    let result: CliAgentLaunchResult
+    try {
+      result = await api.cliAgents.resume({
+        savedSession: saved,
+        origin: 'user',
+      })
+    } catch (cause) {
+      toast('error', 'Cannot resume session', errorMessage(cause))
+      return
     }
-    const platform = useApp.getState().info?.platform
-    const trustPaths = (await api.app.trustAgentWorkspace(agent.id, saved.cwd).catch(() => ({ paths: [saved.cwd] }))).paths
-    await ensureAgentPlugin(agent.id)
-    const targetState = targetStore.getState()
-    const tabCwd = targetState.info?.isLinkedWorktree || !samePath(saved.cwd, targetState.path) ? saved.cwd : undefined
-    const allowAllTools = allowAllToolsFor(agent.id)
-    const terminalId = await addTerminal(
-      targetStore,
-      {
-        id: agent.id,
-        name: saved.agentName || agent.name,
-        task: saved.task,
-        ...(saved.sessionName ? { sessionName: saved.sessionName } : {}),
-        hooks: agent.hooks,
-        sessionId: saved.sessionId,
-        status: resumedAgentStatus(),
-        launch: {
-          agentName: saved.agentName || agent.name,
-          setupCommands: [],
-          allowAllTools,
-          model: null,
-          trustPaths: [...trustPaths],
-          resumed: true,
-        },
-      },
-      tabCwd,
-    )
-    if (!terminalId) return
-    // Remove from the paused list now that the live terminal carries this session id.
-    useApp.setState((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((item) => item.id !== saved.id) }))
-    syncSavedAgentSessions()
-    const terminal = targetStore.getState().terminals.find((tab) => tab.id === terminalId)
-    const command = terminal
-      ? resumeSessionCommand(agent.id, saved.sessionId, terminal.agent?.live?.settings, {
-          allowAllTools,
-          trustPaths,
-          platform,
-        })
-      : null
-    if (terminal && command) runWhenReady(terminal.id, command)
+    await adoptLaunchedResult(store, result, { openCheckout: true })
   } finally {
     resumingSaved.delete(saved.id)
   }
 }
 
-/** A new worktree on a new branch, then the session in it. */
+/** A new worktree on a new branch, then the session in it, via the shared main-process runtime. */
 async function launch(store: StoreApi<RepoState>, session: Session, branch: string, base: string): Promise<void> {
   const state = store.getState()
-  const folder = worktreeFolder(mainCheckout(state), branch)
-  let path: string
+  let result: CliAgentLaunchResult
   try {
-    path = (await api.git.addWorktree(state.path, { path: folder, newBranch: branch, ...(base ? { sha: base } : {}) })).path
+    result = await api.cliAgents.start({
+      repoPath: mainCheckout(state),
+      agent: session.agent,
+      ...(session.agent === CUSTOM_AGENT ? { command: session.command.trim() } : {}),
+      task: session.task.trim(),
+      ...(session.sessionName ? { sessionName: session.sessionName } : {}),
+      newWorktree: true,
+      ...(base ? { baseBranch: base } : {}),
+      newBranch: branch,
+      ...(session.attachments?.length ? { attachments: [...session.attachments] } : {}),
+      ...(session.promptFile ? { promptFile: session.promptFile } : {}),
+      origin: 'user',
+    })
   } catch (cause) {
     toast('error', 'The worktree could not be created', errorMessage(cause))
     return
   }
   await store.getState().refresh('refs')
-  await run(store, session, path)
+  await adoptLaunchedResult(store, result, {
+    openCheckout: useApp.getState().settings.agents.switchWorktreeOnSessionStart,
+  })
 }
 
 /** Start the default agent in a new worktree off the default branch, without asking anything. */
@@ -564,8 +490,19 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
   if (!submitted) return
   if (submitted.agent !== CUSTOM_AGENT) void useApp.getState().updateSettings({ agents: { defaultAgent: submitted.agent } })
 
-  let targetCwd = state.path
-  let setup = ''
+  let staged: StagedSessionFiles = { attachments: [], prompt: submitted.promptText }
+  if (submitted.promptText || submitted.attachments.length > 0) {
+    try {
+      staged = await api.terminal.stageSessionFiles({
+        prompt: submitted.promptText,
+        attachments: submitted.attachments.map((item) => item.input),
+        inlinePaths: inlineAttachmentMode(submitted.agent),
+      })
+    } catch (cause) {
+      toast('error', 'The attachments could not be prepared', errorMessage(cause))
+      return
+    }
+  }
 
   if (submitted.newWorktree) {
     const latestState = store.getState()
@@ -586,43 +523,31 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         }
       }
     }
-    const folder = worktreeFolder(mainCheckout(latestState), newBranch)
-    try {
-      const created = await api.git.addWorktree(state.path, {
-        path: folder,
-        newBranch,
-        ...(submitted.branch ? { sha: submitted.branch } : {}),
-      })
-      targetCwd = created.path
-    } catch (cause) {
-      toast('error', 'The worktree could not be created', errorMessage(cause))
-      return
-    }
-    await store.getState().refresh('refs')
-    setup = setupCommandsFor(repoPath)
-  } else {
-    const existing = store.getState().worktrees.find((wt) => !wt.isBare && wt.branch === submitted.branch)
-    if (existing) {
-      targetCwd = samePath(existing.path, state.path) ? state.path : existing.path
-    } else if (submitted.branch) {
-      const switched = await checkout(store, submitted.branch)
-      if (!switched) return
-      targetCwd = state.path
-    }
+    await launch(
+      store,
+      {
+        task: staged.prompt,
+        ...(submitted.meta.sessionName ? { sessionName: submitted.meta.sessionName } : {}),
+        agent: submitted.agent,
+        command: submitted.command,
+        setup: setupCommandsFor(repoPath),
+        attachments: staged.attachments,
+        promptFile: staged.promptFile,
+      },
+      newBranch,
+      submitted.branch,
+    )
+    return
   }
 
-  let staged: StagedSessionFiles = { attachments: [], prompt: submitted.promptText }
-  if (submitted.promptText || submitted.attachments.length > 0) {
-    try {
-      staged = await api.terminal.stageSessionFiles({
-        prompt: submitted.promptText,
-        attachments: submitted.attachments.map((item) => item.input),
-        inlinePaths: inlineAttachmentMode(submitted.agent),
-      })
-    } catch (cause) {
-      toast('error', 'The attachments could not be prepared', errorMessage(cause))
-      return
-    }
+  let targetCwd = state.path
+  const existing = store.getState().worktrees.find((wt) => !wt.isBare && wt.branch === submitted.branch)
+  if (existing) {
+    targetCwd = samePath(existing.path, state.path) ? state.path : existing.path
+  } else if (submitted.branch) {
+    const switched = await checkout(store, submitted.branch)
+    if (!switched) return
+    targetCwd = state.path
   }
 
   await run(
@@ -632,7 +557,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       ...(submitted.meta.sessionName ? { sessionName: submitted.meta.sessionName } : {}),
       agent: submitted.agent,
       command: submitted.command,
-      setup,
+      setup: '',
       attachments: staged.attachments,
       promptFile: staged.promptFile,
     },

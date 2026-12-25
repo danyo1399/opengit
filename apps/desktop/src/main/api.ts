@@ -35,6 +35,9 @@ import { createLiveServerApi } from './liveServer'
 import { createRemoteWebServer } from './remoteWebServer'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
+import { createCliAgentRuntime } from './cliAgentRuntime'
+import { registerCliAgentBotTools } from './botCliAgentTools'
+import { createSavedAgentSessionsStore } from './savedAgentSessions'
 import { createDatabaseService } from './database/service'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
@@ -417,10 +420,15 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     onChanged: (payload) => events.publish('repo.pins', payload),
   })
+  const savedAgentSessionsStore = createSavedAgentSessionsStore({
+    dataDir: () => activeProfileDataDir(),
+    onChanged: (sessions) => events.publish('savedAgentSessions.changed', { sessions }),
+  })
   let updaterRef: UpdaterHandle | null = null
   const app = createAppApi({
     repos,
     repoPins,
+    savedAgentSessions: savedAgentSessionsStore,
     getGitStatus: () => gitStatus,
     recheckGit: async () => configureGit((await loadSettings()).gitPath, { refreshPath: true, broadcast: true }),
     parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
@@ -483,7 +491,19 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     }
   }
 
-  // Workspace-level shared tool catalog: all OpenGit, bot, workflow capability, and workflow authoring
+  const cliAgentRuntime = createCliAgentRuntime({
+    cliAgents: cliAgentsService,
+    terminal,
+    repos,
+    git: gitApi,
+    app,
+    chat: chat.api,
+    repoPins,
+    savedSessions: savedAgentSessionsStore,
+    eventBus: events,
+  })
+
+  // Workspace-level shared tool catalog: all OpenGit, CLI agent, bot, workflow capability, and workflow authoring
   // tools register once here so bot sessions and durable workflow runs stay single-source.
   const toolCatalog = new BotToolRegistry()
   registerOpenGitBotTools(toolCatalog, {
@@ -495,6 +515,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     azure,
     jira,
     trello,
+  })
+  registerCliAgentBotTools(toolCatalog, {
+    cliAgents: cliAgentsService,
+    runtime: cliAgentRuntime,
   })
   registerWorkflowCapabilityTools(toolCatalog, {
     loadSettings,
@@ -618,7 +642,15 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     liveServer: liveServer.api,
     remoteWeb: remoteWeb.api,
     events: cliAgentsService.eventsApi,
-    cliAgents: cliAgentsService.cliAgentsApi,
+    cliAgents: {
+      ...cliAgentsService.cliAgentsApi,
+      start: (input) => cliAgentRuntime.startSession(input),
+      resume: (input) => cliAgentRuntime.resumeSession(input),
+      sendMessage: (cliAgentId, text) => cliAgentRuntime.sendMessage(cliAgentId, text),
+      stop: (cliAgentId, stopOptions) => cliAgentRuntime.stopSession(cliAgentId, stopOptions),
+      removeWorktree: (input) => cliAgentRuntime.removeWorktree(input),
+      listLive: async () => cliAgentRuntime.listLive(),
+    },
     database: databaseService.api,
     queues: queues.api,
     jobs: jobs.api,
@@ -663,6 +695,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       workflows.shutdown()
       jobs.shutdown()
       queues.shutdown()
+      cliAgentRuntime.shutdown()
       cliAgentsService.shutdown()
       databaseService.shutdown()
       liveServer.shutdown()

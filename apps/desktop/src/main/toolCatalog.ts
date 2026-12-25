@@ -37,6 +37,7 @@ export const BOT_TOOL_CATEGORIES = [
   'opengit-read',
   'opengit-action',
   'agent-management',
+  'cli-agents',
   'mcp',
 ] as const
 
@@ -192,6 +193,7 @@ export const DEFAULT_CATEGORY_APPROVAL: Readonly<Record<BotToolCategory, BotTool
   'opengit-read': 'none',
   'opengit-action': 'none',
   'agent-management': 'none',
+  'cli-agents': 'none',
   mcp: 'none',
 }
 
@@ -203,6 +205,7 @@ export function defaultScopeForCategory(category: BotToolCategory): ToolScope {
   switch (category) {
     case 'opengit-read':
     case 'opengit-action':
+    case 'cli-agents':
       return 'workspace'
     case 'sandbox':
     case 'retrieval':
@@ -222,6 +225,7 @@ export function isBotToolMutating(tool: Pick<CatalogTool, 'name' | 'category' | 
   switch (tool.category) {
     case 'opengit-action':
     case 'agent-management':
+    case 'cli-agents':
     case 'mcp':
       return true
     case 'sandbox':
@@ -247,6 +251,7 @@ export function isBotToolReadOnlySafe(
       return !isBotToolMutating(tool)
     case 'opengit-action':
     case 'agent-management':
+    case 'cli-agents':
     case 'mcp':
       return false
   }

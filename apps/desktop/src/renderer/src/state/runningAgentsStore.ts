@@ -255,6 +255,7 @@ function findStoreForPath(
 export function useRunningAgents(options: { refreshKey?: number } = {}): RunningAgentItem[] {
   const refreshKey = options.refreshKey ?? 0
   const repoStores = useApp((state) => state.repoStores)
+  const adoptedTerminals = useApp((state) => state.adoptedTerminals ?? [])
   const workspaces = useApp((state) => state.workspaces)
   const chatSessions = useRunningChats((state) => state.sessions)
 
@@ -303,6 +304,21 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
       }
     }
 
+    for (const entry of adoptedTerminals) {
+      const { tab, repoPath } = entry
+      if (!isTerminalAgentRunning(tab) && !isTerminalAgentInspectable(tab)) continue
+      const repoKey = canonicalRepoKey(repoPath, null)
+      addRepoPath(repoKey, repoPath)
+      addRepoPath(repoKey, tab.cwd)
+      entries.push({ tab, repoPath, info: null })
+      if (isTerminalAgentRunning(tab)) {
+        workingByRepo.set(repoKey, true)
+      }
+      if (isTerminalAgentInspectable(tab) && !inspectRepoPaths.has(repoKey)) {
+        inspectRepoPaths.set(repoKey, repoPath)
+      }
+    }
+
     const inspectTargets: InspectableRepoTarget[] = [...inspectRepoPaths.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([repoKey, fetchPath]) => ({
@@ -330,7 +346,7 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
     const next: TerminalSnapshot = { entries, inspectTargets, inspectSignature }
     last.current = next
     return next
-  }, [repoStores])
+  }, [repoStores, adoptedTerminals])
 
   const { entries: agentTerminals, inspectTargets } = useSyncExternalStore(subscribe, snapshot, snapshot)
   const checkoutTargets = useMemo<MultiRepoCheckoutTarget[]>(() => {

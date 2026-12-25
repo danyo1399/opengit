@@ -17,6 +17,10 @@ import { logger } from './log'
 
 const log = logger('terminal')
 
+export const DEFAULT_RUN_WHEN_READY_FALLBACK_MS = 3_000
+export const DEFAULT_RUN_WHEN_READY_SETTLE_MS = 150
+export const DEFAULT_PROMPT_SUBMIT_DELAY_MS = 40
+
 /**
  * The shells of the built-in terminal panel. Each one is a pseudo-terminal
  * holding the user's login shell in a folder. What the shell prints is sent on
@@ -28,10 +32,113 @@ interface Session {
   /** Output not sent yet. It goes out in batches, so a flood is not one message per byte. */
   pending: string[]
   timer: NodeJS.Timeout | null
+  /** One-shot or active main-process listeners notified synchronously on PTY output. */
+  dataListeners: Set<(data: string) => void>
+  /** Pending timers (e.g. `runWhenReady` fallback/settle) cleared on close/exit. */
+  cleanupTimers: Set<NodeJS.Timeout>
+  /** Whether the shell has already emitted at least one byte of output (prompt ready). */
+  hasOutput: boolean
 }
 
 const sessions = new Map<string, Session>()
 const FLUSH_MS = 8
+
+/**
+ * Normalize and sanitize a prompt before writing to an interactive CLI agent PTY:
+ * - normalizes CRLF/CR line endings to LF
+ * - strips NUL bytes and embedded bracketed-paste control markers (`\x1b[200~` / `\x1b[201~`)
+ * - wraps multi-line prompts in bracketed paste so TUI harnesses treat them as one logical prompt
+ */
+export function formatPtyPromptPayload(text: string): { payload: string; normalized: string; isMultiline: boolean } {
+  const normalized = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/\0/g, '')
+    .replace(/\x1b\[20[01]~/g, '')
+  const isMultiline = normalized.includes('\n')
+  const payload = isMultiline ? `\x1b[200~${normalized}\x1b[201~` : normalized
+  return { payload, normalized, isMultiline }
+}
+
+/**
+ * Schedule `command` to be written into a live terminal once its shell prints
+ * its first output (prompt ready), or after `fallbackMs` if the shell stays silent.
+ * Waits `settleMs` after the trigger so the shell's line editor is ready to read.
+ */
+export function scheduleRunWhenReady(
+  target: {
+    hasOutput: boolean
+    isLive: () => boolean
+    onData: (listener: (data: string) => void) => () => void
+    write: (data: string) => void
+    trackTimer?: (timer: NodeJS.Timeout) => void
+    untrackTimer?: (timer: NodeJS.Timeout) => void
+  },
+  command: string,
+  options?: { fallbackMs?: number; settleMs?: number },
+): () => void {
+  const fallbackMs = Math.max(0, options?.fallbackMs ?? DEFAULT_RUN_WHEN_READY_FALLBACK_MS)
+  const settleMs = Math.max(0, options?.settleMs ?? DEFAULT_RUN_WHEN_READY_SETTLE_MS)
+  let done = false
+  let fallbackTimer: NodeJS.Timeout | null = null
+  let settleTimer: NodeJS.Timeout | null = null
+  let unsubscribeData: (() => void) | null = null
+
+  const clearTracked = (timer: NodeJS.Timeout | null) => {
+    if (!timer) return
+    clearTimeout(timer)
+    target.untrackTimer?.(timer)
+  }
+
+  const cancel = () => {
+    if (done) return
+    done = true
+    clearTracked(fallbackTimer)
+    fallbackTimer = null
+    clearTracked(settleTimer)
+    settleTimer = null
+    unsubscribeData?.()
+    unsubscribeData = null
+  }
+
+  const triggerWrite = () => {
+    if (done) return
+    done = true
+    clearTracked(fallbackTimer)
+    fallbackTimer = null
+    unsubscribeData?.()
+    unsubscribeData = null
+    const doWrite = () => {
+      settleTimer = null
+      if (!target.isLive()) return
+      target.write(`${command}\r`)
+    }
+    if (settleMs === 0) {
+      doWrite()
+      return
+    }
+    settleTimer = setTimeout(() => {
+      if (settleTimer) target.untrackTimer?.(settleTimer)
+      doWrite()
+    }, settleMs)
+    target.trackTimer?.(settleTimer)
+  }
+
+  if (target.hasOutput) {
+    triggerWrite()
+    return cancel
+  }
+
+  unsubscribeData = target.onData(() => {
+    triggerWrite()
+  })
+  fallbackTimer = setTimeout(() => {
+    if (fallbackTimer) target.untrackTimer?.(fallbackTimer)
+    fallbackTimer = null
+    triggerWrite()
+  }, fallbackMs)
+  target.trackTimer?.(fallbackTimer)
+  return cancel
+}
 
 /**
  * Build the environment for a new terminal PTY, merging active in-app git
@@ -155,22 +262,43 @@ export function captureLaunchConfigForTerminal(
     resumed: launch?.resumed,
     hooksKind: agent.hooks ?? null,
     hookSettingsCreated: Boolean(statusSettings),
+    ...(launch?.origin ? { origin: launch.origin } : {}),
+    ...(launch?.launchedByBotId !== undefined ? { launchedByBotId: launch.launchedByBotId } : {}),
   })
 }
 
+export interface TerminalController {
+  api: TerminalApi
+  shutdown: () => void
+  isLive: (id: string) => boolean
+  runWhenReady: (id: string, command: string, options?: { fallbackMs?: number; settleMs?: number }) => () => void
+  writePrompt: (id: string, text: string, options?: { submitDelayMs?: number }) => Promise<boolean>
+  closeWithReason: (id: string, reason?: string, options?: { broadcastExit?: boolean }) => boolean
+}
+
 /** The terminal API, and a way to end every shell, e.g. when the app quits. */
-export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api: TerminalApi; shutdown: () => void } {
+export function createTerminalApi(options: CreateTerminalApiOptions = {}): TerminalController {
   const cliAgents = options.cliAgents
-  const end = (id: string, force = false): void => {
+  const clearSessionTimers = (session: Session): void => {
+    for (const timer of session.cleanupTimers) clearTimeout(timer)
+    session.cleanupTimers.clear()
+    session.dataListeners.clear()
+  }
+
+  const end = (id: string, force = false, reason?: string, broadcastExit = false): boolean => {
     const session = sessions.get(id)
-    if (!session) return
+    if (!session) return false
     sessions.delete(id)
+    clearSessionTimers(session)
     flush(id, session)
     // Taken off the list first, the shell's exit is not reported: so what is kept for it goes here.
     closeAgentStatus(id)
-    cliAgents?.handleTerminalClosed(id)
+    cliAgents?.handleTerminalClosed(id, null, reason)
+    if (broadcastExit) {
+      broadcast('terminal:exit', { id, exitCode: 0 })
+    }
     const pid = session.pty.pid
-    log.debug('terminal closed', { id, pid })
+    log.debug('terminal closed', { id, pid, reason })
     if (process.platform !== 'win32' && pid > 0) {
       try {
         process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM')
@@ -184,6 +312,65 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
       // Already gone.
       log.debug('terminal was already gone', { id, error })
     }
+    return true
+  }
+
+  const runWhenReady = (
+    id: string,
+    command: string,
+    opts?: { fallbackMs?: number; settleMs?: number },
+  ): (() => void) => {
+    const session = sessions.get(id)
+    if (!session) return () => undefined
+    return scheduleRunWhenReady(
+      {
+        hasOutput: session.hasOutput,
+        isLive: () => sessions.get(id) === session,
+        onData: (listener) => {
+          session.dataListeners.add(listener)
+          return () => {
+            session.dataListeners.delete(listener)
+          }
+        },
+        write: (data) => {
+          sessions.get(id)?.pty.write(data)
+        },
+        trackTimer: (timer) => {
+          session.cleanupTimers.add(timer)
+        },
+        untrackTimer: (timer) => {
+          session.cleanupTimers.delete(timer)
+        },
+      },
+      command,
+      opts,
+    )
+  }
+
+  const writePrompt = async (
+    id: string,
+    text: string,
+    opts?: { submitDelayMs?: number },
+  ): Promise<boolean> => {
+    const session = sessions.get(id)
+    if (!session) return false
+    const { payload, normalized } = formatPtyPromptPayload(text)
+    if (!normalized.trim()) return false
+    session.pty.write(payload)
+    const delayMs = Math.max(0, opts?.submitDelayMs ?? DEFAULT_PROMPT_SUBMIT_DELAY_MS)
+    if (delayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          session.cleanupTimers.delete(timer)
+          resolve()
+        }, delayMs)
+        session.cleanupTimers.add(timer)
+      })
+    }
+    const live = sessions.get(id)
+    if (!live || live !== session) return false
+    live.pty.write('\r')
+    return true
   }
 
   return {
@@ -218,7 +405,14 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
           throw new Error(`The terminal could not start ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
         }
         log.info('terminal opened', { id, pid: pty.pid, shell: file, args, cwd, cols: size?.cols, rows: size?.rows, agent: agent ? { hooks: agent.hooks, harnessId: agent.harnessId } : undefined })
-        const session: Session = { pty, pending: [], timer: null }
+        const session: Session = {
+          pty,
+          pending: [],
+          timer: null,
+          dataListeners: new Set(),
+          cleanupTimers: new Set(),
+          hasOutput: false,
+        }
         sessions.set(id, session)
         const terminalContext = {
           cwd,
@@ -237,21 +431,41 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
             harnessSessionId: agent.harnessSessionId ?? null,
             initialStatus: agent.initialStatus,
             config,
+            ...(agent.launch?.origin ? { origin: agent.launch.origin } : {}),
+            ...(agent.launch?.launchedByBotId !== undefined
+              ? { launchedByBotId: agent.launch.launchedByBotId }
+              : {}),
           })
           cliAgentId = created?.id
         } else {
           cliAgents?.registerTerminalContext(id, terminalContext)
         }
-        pty.onData((data) => queue(id, session, data))
+        pty.onData((data) => {
+          session.hasOutput = true
+          if (session.dataListeners.size > 0) {
+            for (const listener of [...session.dataListeners]) {
+              try {
+                listener(data)
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+          queue(id, session, data)
+        })
         pty.onExit(({ exitCode, signal }) => {
           if (!sessions.has(id)) return
           log.info('terminal shell exited', { id, exitCode, signal })
           sessions.delete(id)
+          clearSessionTimers(session)
           flush(id, session)
           closeAgentStatus(id)
           cliAgents?.handleTerminalClosed(id, exitCode ?? null)
           broadcast('terminal:exit', { id, exitCode })
         })
+        if (agent?.startupCommand?.trim()) {
+          runWhenReady(id, agent.startupCommand.trim())
+        }
         return {
           id,
           pid: pty.pid,
@@ -272,7 +486,9 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
         }
       },
 
-      close: (id) => end(id),
+      close: (id) => {
+        end(id, false, 'terminal_closed', false)
+      },
 
       clipboardFiles: (images) => clipboardFilePaths(images),
 
@@ -281,5 +497,9 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
     shutdown: () => {
       for (const id of [...sessions.keys()]) end(id, true)
     },
+    isLive: (id) => sessions.has(id),
+    runWhenReady,
+    writePrompt,
+    closeWithReason: (id, reason, opts) => end(id, false, reason, opts?.broadcastExit ?? true),
   }
 }

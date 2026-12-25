@@ -1,0 +1,542 @@
+import { existsSync, promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, afterEach, describe, expect, test } from 'vitest'
+import { cleanupFixtures, createFixture } from './fixture'
+import { configureAi, launchApp, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  while (cleanups.length > 0) {
+    await cleanups.pop()!().catch(() => undefined)
+  }
+})
+
+afterAll(async () => {
+  await cleanupFixtures()
+})
+
+interface AiMessage {
+  role: string
+  text: string
+}
+
+interface AiRequestInfo {
+  messages: AiMessage[]
+  lastUser: string
+  toolNames: string[]
+}
+
+type AiReply =
+  | string
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+
+function extractContentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : ''))
+      .join('')
+  }
+  return ''
+}
+
+function sendSseReply(res: import('node:http').ServerResponse, model: string, reply: AiReply): void {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+  const send = (chunk: unknown) => res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  if (typeof reply === 'string') {
+    send({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: null }],
+    })
+    send({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    })
+  } else {
+    send({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: reply.id,
+                type: 'function',
+                function: { name: reply.name, arguments: JSON.stringify(reply.args) },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    })
+    send({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    })
+  }
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+async function startMultiTurnAi(
+  handler: (req: AiRequestInfo) => AiReply | Promise<AiReply>,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      void (async () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          model?: string
+          messages?: { role?: string; content?: unknown }[]
+          tools?: { function?: { name?: string } }[]
+        }
+        const messages: AiMessage[] = (body.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          text: extractContentText(m.content),
+        }))
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.text ?? ''
+        const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
+        const reply = await handler({ messages, lastUser, toolNames })
+        sendSseReply(res, body.model ?? 'stand-in', reply)
+      })().catch((error: unknown) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: error instanceof Error ? error.message : String(error) } }))
+      })
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  }
+}
+
+async function createBot(page: LaunchedApp['page'], name: string, profile: string): Promise<void> {
+  await page.getByTestId('toolbar-bots').click()
+  await page.getByTestId('bots-pane').waitFor()
+  await page.getByTestId('bots-new').click()
+  const dialog = page.getByRole('dialog', { name: 'New bot' })
+  await dialog.waitFor()
+  await dialog.getByLabel('Name').fill(name)
+  await dialog.getByLabel('Profile').fill(profile)
+  await dialog.getByRole('button', { name: 'Create bot' }).click()
+  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+}
+
+async function sendBotMessage(page: LaunchedApp['page'], text: string, expectReplyText: string): Promise<void> {
+  const input = page.getByTestId('bot-input')
+  await input.fill(text)
+  await input.press('Enter')
+  await page.getByTestId('bot-transcript').getByText(expectReplyText).waitFor({ timeout: 30_000 })
+}
+
+/** Interactive fake `claude` CLI supporting `--settings`, `--resume`, hook notes, JSONL transcripts, and stdin follow-up prompts. */
+const INTERACTIVE_FAKE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const readline = require('node:readline')
+const { spawnSync } = require('node:child_process')
+
+const args = process.argv.slice(2)
+const settingsIdx = args.indexOf('--settings')
+const settings = settingsIdx >= 0 ? JSON.parse(fs.readFileSync(args[settingsIdx + 1], 'utf8')) : null
+const resumeIdx = args.indexOf('--resume')
+const isResume = resumeIdx >= 0
+const sessionId = isResume ? args[resumeIdx + 1] : 'e2e-sess-' + Date.now()
+const transcriptDir = path.join(process.env.HOME, '.claude', 'projects', 'bot-cli-e2e')
+fs.mkdirSync(transcriptDir, { recursive: true })
+const transcriptPath = path.join(transcriptDir, sessionId + '.jsonl')
+
+let msgSeq = 0
+const appendLine = (obj) => fs.appendFileSync(transcriptPath, JSON.stringify(obj) + '\\n')
+const fireHook = (event, fields = {}) => {
+  const hook = settings?.hooks?.[event]?.[0]?.hooks?.[0]
+  if (!hook) return
+  spawnSync(hook.command, hook.args ?? [], {
+    input: JSON.stringify({
+      session_id: sessionId,
+      cwd: process.cwd(),
+      transcript_path: transcriptPath,
+      hook_event_name: event,
+      ...fields,
+    }),
+    encoding: 'utf8',
+  })
+}
+
+// Determine initial prompt (last positional argument not owned by a flag).
+let initialPrompt = ''
+if (!isResume) {
+  const skipNext = new Set(['--settings', '--model', '--name', '--add-dir', '--resume'])
+  const positionals = []
+  for (let i = 0; i < args.length; i++) {
+    if (skipNext.has(args[i])) { i++; continue }
+    if (args[i] === '--') { positionals.push(...args.slice(i + 1)); break }
+    if (args[i].startsWith('-')) continue
+    positionals.push(args[i])
+  }
+  initialPrompt = positionals[positionals.length - 1] || ''
+}
+
+fireHook('SessionStart', { source: isResume ? 'resume' : 'startup' })
+
+if (!isResume && initialPrompt) {
+  appendLine({
+    uuid: 'u-' + (++msgSeq),
+    type: 'user',
+    timestamp: new Date().toISOString(),
+    message: { role: 'user', content: initialPrompt },
+  })
+  fireHook('UserPromptSubmit', { prompt: initialPrompt })
+  const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
+  appendLine({
+    uuid: 'a-' + (++msgSeq),
+    type: 'assistant',
+    timestamp: new Date().toISOString(),
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+  })
+  fireHook('Stop', { last_assistant_message: reply })
+} else {
+  fireHook('Stop', { last_assistant_message: isResume ? 'E2E_RESUMED_READY' : 'E2E_INTERACTIVE_READY' })
+}
+
+const rl = readline.createInterface({ input: process.stdin, terminal: false })
+rl.on('line', (raw) => {
+  const cleaned = raw.replace(/\\x1b\\[20[01]~/g, '').trim()
+  if (!cleaned) return
+  appendLine({
+    uuid: 'u-' + (++msgSeq),
+    type: 'user',
+    timestamp: new Date().toISOString(),
+    message: { role: 'user', content: cleaned },
+  })
+  fireHook('UserPromptSubmit', { prompt: cleaned })
+  const reply = 'E2E_FOLLOWUP_ACK: ' + cleaned
+  appendLine({
+    uuid: 'a-' + (++msgSeq),
+    type: 'assistant',
+    timestamp: new Date().toISOString(),
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+  })
+  fireHook('Stop', { last_assistant_message: reply })
+})
+
+process.on('SIGTERM', () => process.exit(0))
+process.on('SIGINT', () => process.exit(0))
+`
+
+describe('Bots managed CLI agent lifecycle E2E', () => {
+  test('bot starts CLI agent in new worktree and main checkout, UI adopts session, bot waits/sends follow-up/reads/stops/resumes and cleans up worktree with force guards', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bot cli-agents e2e\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), INTERACTIVE_FAKE_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const realRepoPath = await fs.realpath(fixture.dir)
+    const worktreePath = path.join(path.dirname(realRepoPath), `${path.basename(realRepoPath)}.worktrees`, 'feat-bot-cli')
+
+    // Track captured tool results returned to the stand-in AI across multi-step tool calls.
+    const toolResults: Array<{ step: string; text: string }> = []
+    let worktreeAgentId = ''
+    let resumedAgentId = ''
+    let mainAgentId = ''
+    let turnStep = 0
+
+    const ai = await startMultiTurnAi((req) => {
+      const toolMsgs = req.messages.filter((m) => m.role === 'tool')
+      const lastTool = toolMsgs.at(-1)?.text ?? ''
+
+      // Turn 1: list_cli_agents -> start_cli_agent (new worktree) -> wait_cli_agent -> get_cli_agent -> read_cli_agent_messages -> send_cli_agent_message -> wait_cli_agent -> read_cli_agent_messages
+      if (req.lastUser.includes('PHASE_1_WORKTREE_FLOW')) {
+        if (turnStep === 0) {
+          turnStep = 1
+          return { type: 'tool_call', id: 'tc-1', name: 'list_cli_agents', args: {} }
+        }
+        if (turnStep === 1) {
+          toolResults.push({ step: 'list_initial', text: lastTool })
+          turnStep = 2
+          return {
+            type: 'tool_call',
+            id: 'tc-2',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              agent: 'claude',
+              newBranch: 'feat-bot-cli',
+              task: 'Build initial widget',
+            },
+          }
+        }
+        if (turnStep === 2) {
+          toolResults.push({ step: 'start_worktree', text: lastTool })
+          const match = /cliAgentId:\s*(\S+)/.exec(lastTool)
+          worktreeAgentId = match?.[1] ?? ''
+          turnStep = 3
+          return {
+            type: 'tool_call',
+            id: 'tc-3',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: worktreeAgentId, timeoutSeconds: 20 },
+          }
+        }
+        if (turnStep === 3) {
+          toolResults.push({ step: 'wait_initial', text: lastTool })
+          turnStep = 4
+          return { type: 'tool_call', id: 'tc-4', name: 'get_cli_agent', args: { cliAgentId: worktreeAgentId } }
+        }
+        if (turnStep === 4) {
+          toolResults.push({ step: 'get_agent', text: lastTool })
+          turnStep = 5
+          return {
+            type: 'tool_call',
+            id: 'tc-5',
+            name: 'send_cli_agent_message',
+            args: { cliAgentId: worktreeAgentId, text: 'Commit your changes and summarize' },
+          }
+        }
+        if (turnStep === 5) {
+          toolResults.push({ step: 'send_followup', text: lastTool })
+          turnStep = 6
+          return {
+            type: 'tool_call',
+            id: 'tc-6',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: worktreeAgentId, until: 'idle_or_ended', timeoutSeconds: 15 },
+          }
+        }
+        if (turnStep === 6) {
+          toolResults.push({ step: 'wait_followup', text: lastTool })
+          turnStep = 7
+          return {
+            type: 'tool_call',
+            id: 'tc-7',
+            name: 'read_cli_agent_messages',
+            args: { cliAgentId: worktreeAgentId, limit: 20 },
+          }
+        }
+        toolResults.push({ step: 'read_after_followup', text: lastTool })
+        return `PHASE_1_COMPLETE:${worktreeAgentId}`
+      }
+
+      // Turn 2: stop_cli_agent -> resume_cli_agent -> wait_cli_agent -> stop resumed -> remove_cli_worktree (guard refused -> force:true) -> start in main checkout -> reject main removal
+      if (req.lastUser.includes('PHASE_2_LIFECYCLE_AND_CLEANUP')) {
+        if (turnStep === 7) {
+          turnStep = 8
+          return { type: 'tool_call', id: 'tc-8', name: 'stop_cli_agent', args: { cliAgentId: worktreeAgentId } }
+        }
+        if (turnStep === 8) {
+          toolResults.push({ step: 'stop_first', text: lastTool })
+          turnStep = 9
+          return {
+            type: 'tool_call',
+            id: 'tc-9',
+            name: 'resume_cli_agent',
+            args: { cliAgentId: worktreeAgentId, message: 'Continue after pause' },
+          }
+        }
+        if (turnStep === 9) {
+          toolResults.push({ step: 'resume_agent', text: lastTool })
+          const match = /New cliAgentId:\s*(\S+)/.exec(lastTool)
+          resumedAgentId = match?.[1] ?? ''
+          turnStep = 10
+          return {
+            type: 'tool_call',
+            id: 'tc-10',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: resumedAgentId, timeoutSeconds: 15 },
+          }
+        }
+        if (turnStep === 10) {
+          toolResults.push({ step: 'wait_resumed', text: lastTool })
+          turnStep = 11
+          // Remove without force while resumed agent is still live (and dirty file exists) -> must refuse!
+          return {
+            type: 'tool_call',
+            id: 'tc-11',
+            name: 'remove_cli_worktree',
+            args: { repoPath: realRepoPath, worktreePath, deleteBranch: true },
+          }
+        }
+        if (turnStep === 11) {
+          toolResults.push({ step: 'remove_refused', text: lastTool })
+          turnStep = 12
+          return {
+            type: 'tool_call',
+            id: 'tc-12',
+            name: 'remove_cli_worktree',
+            args: { repoPath: realRepoPath, worktreePath, deleteBranch: true, force: true },
+          }
+        }
+        if (turnStep === 12) {
+          toolResults.push({ step: 'remove_forced', text: lastTool })
+          turnStep = 13
+          return {
+            type: 'tool_call',
+            id: 'tc-13',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              worktreePath: realRepoPath,
+              agent: 'claude',
+              task: 'Quick main checkout check',
+            },
+          }
+        }
+        if (turnStep === 13) {
+          toolResults.push({ step: 'start_main', text: lastTool })
+          const match = /cliAgentId:\s*(\S+)/.exec(lastTool)
+          mainAgentId = match?.[1] ?? ''
+          turnStep = 14
+          return {
+            type: 'tool_call',
+            id: 'tc-14',
+            name: 'remove_cli_worktree',
+            args: { repoPath: realRepoPath, worktreePath: realRepoPath, force: true },
+          }
+        }
+        if (turnStep === 14) {
+          toolResults.push({ step: 'remove_main_rejected', text: lastTool })
+          turnStep = 15
+          return { type: 'tool_call', id: 'tc-15', name: 'stop_cli_agent', args: { cliAgentId: mainAgentId } }
+        }
+        toolResults.push({ step: 'stop_main', text: lastTool })
+        return `PHASE_2_COMPLETE:${resumedAgentId}:${mainAgentId}`
+      }
+
+      return 'UNEXPECTED'
+    })
+    cleanups.push(() => ai.close())
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cli-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await configureAi(page, ai.url)
+
+    // Configure agent Preferences with a secret in setupCommands to verify redaction + inheritance.
+    const secretToken = 'sk-proj-e2e-bot-secret-999999999999'
+    await page.evaluate(
+      async ({ repoPath, secret }) => {
+        await window.opengit.invoke('app.updateSettings', [
+          {
+            agents: {
+              defaultAgent: 'claude',
+              setupCommands: { [repoPath]: `OPENAI_API_KEY=${secret} true` },
+              configs: { claude: { allowAllTools: true, defaultModel: 'sonnet' } },
+            },
+          },
+        ])
+      },
+      { repoPath: realRepoPath, secret: secretToken },
+    )
+
+    await createBot(page, 'CLI Orchestrator', 'Manages CLI coding agents end-to-end.')
+
+    // Phase 1: list, start in new worktree, wait idle, inspect, send follow-up prompt, wait, read transcript.
+    await sendBotMessage(page, 'PHASE_1_WORKTREE_FLOW', 'PHASE_1_COMPLETE:')
+    expect(worktreeAgentId).toBeTruthy()
+    expect(existsSync(worktreePath)).toBe(true)
+
+    const byStep = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep.get('list_initial')).toContain('claude (Claude Code)')
+    expect(byStep.get('get_agent')).toContain('Origin: bot')
+    expect(byStep.get('get_agent')).toContain('model: sonnet')
+    expect(byStep.get('get_agent')).toContain('allowAllTools: true')
+    expect(byStep.get('get_agent')).not.toContain(secretToken)
+    expect(byStep.get('send_followup')).toContain('Sent follow-up prompt')
+    expect(byStep.get('wait_followup')).toContain('timedOut=false')
+    expect(byStep.get('read_after_followup')).toContain('E2E_INITIAL_DONE: Build initial widget')
+    expect(byStep.get('read_after_followup')).toContain('E2E_FOLLOWUP_ACK: Commit your changes and summarize')
+
+    // Verify UI adopted the bot-launched session into live runtime & Agents panel!
+    await waitFor(
+      () =>
+        page.evaluate(async () => {
+          const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+            ok: boolean
+            value?: Array<{ cliAgentId: string }>
+          }
+          return res.ok && Array.isArray(res.value) ? res.value.length : 0
+        }),
+      (count) => count >= 1,
+      'live bot CLI agent in runtime',
+      10_000,
+    )
+    // Open left-panel Agents tab and confirm the bot-created worktree card & session appear in UI.
+    const agentsTab = page.getByTestId('left-tab-agents')
+    if (await agentsTab.isVisible()) {
+      await agentsTab.click()
+      await page.getByText('feat-bot-cli').first().waitFor({ timeout: 10_000 })
+    }
+
+    // Make the worktree dirty so remove_cli_worktree without force triggers both dirty & live-agent guards.
+    await fs.writeFile(path.join(worktreePath, 'uncommitted.txt'), 'dirty\n')
+
+    // Phase 2: stop, resume with message, remove_cli_worktree refused -> forced, start in main checkout, reject main removal.
+    await sendBotMessage(page, 'PHASE_2_LIFECYCLE_AND_CLEANUP', 'PHASE_2_COMPLETE:')
+    expect(resumedAgentId).toBeTruthy()
+    expect(resumedAgentId).not.toBe(worktreeAgentId)
+    expect(mainAgentId).toBeTruthy()
+
+    const byStep2 = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep2.get('stop_first')).toContain('Stopped CLI agent')
+    expect(byStep2.get('stop_first')).toContain('resumable: yes')
+    expect(byStep2.get('resume_agent')).toContain('Resumed Claude Code')
+    expect(byStep2.get('remove_refused')).toContain('Refused to remove worktree')
+    expect(byStep2.get('remove_refused')).toContain('uncommitted or untracked')
+    expect(byStep2.get('remove_forced')).toContain('Removed worktree')
+    expect(byStep2.get('remove_forced')).toContain('Deleted local branch: feat-bot-cli')
+    expect(byStep2.get('start_main')).toContain('(main checkout)')
+    expect(byStep2.get('remove_main_rejected')).toContain('Cannot remove the main repository checkout')
+
+    // Confirm worktree folder was removed while historical cli_agents records remain persisted!
+    expect(existsSync(worktreePath)).toBe(false)
+    const preserved = await page.evaluate(
+      async ({ id1, id2 }) => {
+        const a1 = (await window.opengit.invoke('cliAgents.get', [id1])) as { ok: boolean; value?: { id: string; endedAt: number | null } }
+        const a2 = (await window.opengit.invoke('cliAgents.get', [id2])) as { ok: boolean; value?: { id: string; endedAt: number | null } }
+        return { a1: a1.value ?? null, a2: a2.value ?? null }
+      },
+      { id1: worktreeAgentId, id2: resumedAgentId },
+    )
+    expect(preserved.a1?.id).toBe(worktreeAgentId)
+    expect(preserved.a1?.endedAt).not.toBeNull()
+    expect(preserved.a2?.id).toBe(resumedAgentId)
+    expect(preserved.a2?.endedAt).not.toBeNull()
+  }, 120_000)
+})

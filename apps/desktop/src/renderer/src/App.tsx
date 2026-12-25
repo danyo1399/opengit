@@ -21,7 +21,16 @@ import { useSecrets } from '@renderer/state/secretsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { syncRepository } from '@renderer/state/actions/remote'
 import { startAgentSession } from '@renderer/state/actions/agents'
-import { addTerminal, agentStatusHeard, closeTerminal, terminalExited } from '@renderer/state/actions/terminal'
+import {
+  addTerminal,
+  adoptCliAgentSession,
+  adoptedAgentStatusHeard,
+  adoptedTerminalExited,
+  agentStatusHeard,
+  closeTerminal,
+  terminalExited,
+} from '@renderer/state/actions/terminal'
+import { handleExternalWorktreeRemoved } from '@renderer/state/actions/worktrees'
 import { cloneRepository, initRepository, openInTerminal, openRepository, terminalCommand } from '@renderer/state/actions/repository'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { handleUpdateState, triggerUpdateAction } from '@renderer/state/actions/updater'
@@ -438,10 +447,29 @@ function App() {
   const terminalsOf = (id: string): StoreApi<RepoState>[] =>
     Object.values(useApp.getState().repoStores).filter((store) => store.getState().terminals.some((tab) => tab.id === id))
   useAppEvent('terminal:exit', ({ id, exitCode }) => {
-    for (const store of terminalsOf(id)) terminalExited(store, id, exitCode)
+    const stores = terminalsOf(id)
+    if (stores.length > 0) {
+      for (const store of stores) terminalExited(store, id, exitCode)
+    } else {
+      adoptedTerminalExited(id, exitCode)
+    }
   })
   useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt, cliAgentId }) => {
-    for (const store of terminalsOf(id)) agentStatusHeard(store, id, status, agent, sessionId, prompt, cliAgentId)
+    const stores = terminalsOf(id)
+    if (stores.length > 0) {
+      for (const store of stores) agentStatusHeard(store, id, status, agent, sessionId, prompt, cliAgentId)
+    } else {
+      adoptedAgentStatusHeard(id, status, agent, sessionId, cliAgentId)
+    }
+  })
+  useAppEvent('cli_agent:launched', (launched) => {
+    adoptCliAgentSession(launched)
+  })
+  useAppEvent('agent:savedSessions', ({ sessions }) => {
+    useApp.getState().receiveSavedAgentSessions(sessions)
+  })
+  useAppEvent('worktree:removed', (event) => {
+    void handleExternalWorktreeRemoved(event)
   })
   useAppEvent('events:batch', (batch) => useCliAgents.getState().receiveBatch(batch))
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {

@@ -104,6 +104,9 @@ export interface EventMap {
   // CLI Agents & Terminal Agent Status
   'agent.status': AppEvents['agent:status']
   'cliAgent.events': AppEvents['events:batch']
+  'cliAgent.launched': AppEvents['cli_agent:launched']
+  'savedAgentSessions.changed': AppEvents['agent:savedSessions']
+  'worktree.removed': AppEvents['worktree:removed']
 
   // Agent Chat
   'chat.event': AppEvents['chat:event']

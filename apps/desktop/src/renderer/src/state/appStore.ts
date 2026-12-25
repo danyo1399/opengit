@@ -17,9 +17,9 @@ import { ApiError, api, errorMessage } from '@renderer/api/client'
 import { reportError, reportGitUnavailable } from '@renderer/state/run'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { invalidateTracker } from '@renderer/state/forge'
-import { createRepoStore, isWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
+import { createRepoStore, isWorktreeTerminal, type RepoState, type TerminalTab } from '@renderer/state/repoStore'
 import { migrateLegacyLocalStoragePins } from '@renderer/state/repoPinsMigration'
-import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
+import { adoptCliAgentSession, adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
@@ -82,6 +82,8 @@ export interface AppState {
   repoCommonDirs: Record<string, string>
   /** Paused agent sessions remembered from earlier runs, awaiting lazy resume or dismissal. */
   savedAgentSessions: SavedAgentSession[]
+  /** Live CLI agent terminals launched from main process (e.g. by bots) whose repo tab is not open yet. */
+  adoptedTerminals: Array<{ repoPath: string; tab: TerminalTab }>
   /** Auto-updater status, progress, and app-wide preference. */
   updateState: UpdateState
   /** Label of the operation in progress, by repository path. */
@@ -103,6 +105,8 @@ export interface AppState {
   /** Persist ordered pinned worktrees for `repoKey` in the main-process store. */
   setRepoPinnedWorktrees: (repoKey: string, worktrees: readonly string[]) => Promise<void>
   setUpdateState: (updateState: UpdateState) => void
+  /** Accept main-process saved/paused CLI agent sessions broadcasts. */
+  receiveSavedAgentSessions: (sessions: SavedAgentSession[]) => void
   /** Forget one paused saved agent session and update disk. */
   dismissSavedAgentSession: (id: string) => void
   /** Rename one paused saved agent session and update disk. */
@@ -281,6 +285,7 @@ export const useApp = create<AppState>()((set, get) => ({
   repoStores: {},
   repoCommonDirs: {},
   savedAgentSessions: [],
+  adoptedTerminals: [],
   updateState: { status: 'idle', autoUpdate: true, receiveReleaseCandidates: false },
   busy: {},
   progress: {},
@@ -398,7 +403,7 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   bootstrap: async () => {
-    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts, initialRepoPins] = await Promise.all([
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts, initialRepoPins, liveCliAgents] = await Promise.all([
       api.app.getInfo(),
       api.app.getSettings(),
       api.app.getRecentRepos(),
@@ -413,6 +418,7 @@ export const useApp = create<AppState>()((set, get) => ({
       api.liveServer.status().catch(() => [] as LiveServerInfo[]),
       api.app.listDatabaseAlerts().catch(() => [] as DatabaseAlert[]),
       api.app.getRepoPins().catch(() => EMPTY_REPO_PINS),
+      api.cliAgents?.listLive ? api.cliAgents.listLive().catch(() => []) : Promise.resolve([]),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true
@@ -479,6 +485,8 @@ export const useApp = create<AppState>()((set, get) => ({
     }
     // A link the system handed over before the interface listened is followed now; from now on each arrives as it comes.
     for (const link of await api.app.takeLinks().catch(() => [])) void followLink(link)
+    // Adopt any CLI agent sessions already running in the main process before this window opened.
+    for (const liveAgent of liveCliAgents) adoptCliAgentSession(liveAgent)
   },
 
   updateSettings: async (patch) => {
@@ -655,6 +663,11 @@ export const useApp = create<AppState>()((set, get) => ({
     }
     const last = get().tabs.filter((tab) => tab.kind === 'repo').at(-1)
     if (last) get().activateTab(last.id)
+  },
+
+  receiveSavedAgentSessions: (sessions) => {
+    writtenSavedSessions = JSON.stringify(sessions)
+    set({ savedAgentSessions: sessions })
   },
 
   dismissSavedAgentSession: (id) => {

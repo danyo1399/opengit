@@ -1,0 +1,1164 @@
+/**
+ * Managed CLI agent lifecycle tools for Bots (and permission-gated workflows),
+ * registered into `BotToolRegistry` / `ToolCatalog` under category `'cli-agents'`:
+ *
+ * Read-only tools (`readOnlySafe: true`, `mutating: false`):
+ * - `list_cli_agents`: list/filter/paginate profile CLI agent sessions + installed `availableAgents`.
+ * - `get_cli_agent`: inspect full session metadata, frozen redacted launch config, and live/resumable state.
+ * - `read_cli_agent_messages`: read paginated structured transcript messages (never raw ANSI/secrets).
+ * - `wait_cli_agent`: bounded long-poll waiting for idle/ended or status/activity change.
+ *
+ * Mutating tools (`readOnlySafe: false`, `mutating: true`, audited with `scope: 'bot'`):
+ * - `start_cli_agent`: start a managed CLI agent in a new worktree or existing checkout (inheriting Preferences).
+ * - `send_cli_agent_message`: send a follow-up prompt safely to a live idle CLI agent.
+ * - `resume_cli_agent`: resume a paused/ended session (with optional initial follow-up message).
+ * - `stop_cli_agent`: idempotently stop a live CLI agent terminal while preserving history and resumability.
+ * - `remove_cli_worktree`: remove a linked CLI agent worktree (and optionally branches) with safety guards.
+ */
+import { AGENTS, CUSTOM_AGENT, findAgentById } from '../shared/agents'
+import { toolSummary } from '../shared/agentChat'
+import {
+  cliAgentLaunchedByBotIdOf,
+  cliAgentLifecycleState,
+  cliAgentOriginOf,
+  redactCliConfigText,
+  type CliAgentLaunchConfig,
+  type CliAgentMessageKind,
+  type CliAgentMessageRecord,
+  type CliAgentMessageRole,
+  type CliAgentRecord,
+  type CliAgentStatus,
+  type CliAgentTurnCompletionRecord,
+} from '../shared/cliAgents'
+import type { BotTool, BotToolContext, BotToolRegistry, BotToolResult } from './botToolRegistry'
+import type { CliAgentsService } from './cliAgents'
+import {
+  CliAgentRuntimeError,
+  DEFAULT_WAIT_TIMEOUT_SECONDS,
+  MAX_WAIT_TIMEOUT_SECONDS,
+  type CliAgentRuntime,
+} from './cliAgentRuntime'
+
+export const CLI_AGENT_READ_TOOL_NAMES: readonly string[] = [
+  'list_cli_agents',
+  'get_cli_agent',
+  'read_cli_agent_messages',
+  'wait_cli_agent',
+]
+
+export const CLI_AGENT_MUTATING_TOOL_NAMES: readonly string[] = [
+  'start_cli_agent',
+  'send_cli_agent_message',
+  'resume_cli_agent',
+  'stop_cli_agent',
+  'remove_cli_worktree',
+]
+
+export const CLI_AGENT_BOT_TOOL_NAMES: readonly string[] = [
+  ...CLI_AGENT_READ_TOOL_NAMES,
+  ...CLI_AGENT_MUTATING_TOOL_NAMES,
+]
+
+const MAX_OUTPUT_BYTES = 24_576
+const MAX_OUTPUT_LINES = 300
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+
+const VALID_MESSAGE_KINDS: ReadonlySet<string> = new Set([
+  'text',
+  'thinking',
+  'tool_call',
+  'tool_result',
+  'turn_completed',
+])
+const VALID_MESSAGE_ROLES: ReadonlySet<string> = new Set(['user', 'assistant', 'tool'])
+
+export interface CreateCliAgentBotToolsOptions {
+  cliAgents: Pick<CliAgentsService, 'cliAgentsApi' | 'isRecordingEnabled' | 'getSyncStateInfo' | 'syncAgentTranscript'>
+  runtime: CliAgentRuntime
+}
+
+function asRecord(args: unknown): Record<string, unknown> {
+  return args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+}
+
+function stringParam(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  let parsed: number | undefined
+  if (typeof value === 'number' && Number.isFinite(value)) parsed = Math.floor(value)
+  else if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.trim())
+    if (Number.isFinite(n)) parsed = Math.floor(n)
+  }
+  if (parsed === undefined) return fallback
+  return Math.max(min, Math.min(max, parsed))
+}
+
+function sanitizeText(text: string): string {
+  return redactCliConfigText(text.replace(ANSI_ESCAPE_RE, ''))
+}
+
+function sanitizeNullableText(text: string | null | undefined): string | null {
+  if (typeof text !== 'string') return null
+  const cleaned = sanitizeText(text)
+  return cleaned
+}
+
+function truncateText(text: string, maxLines = MAX_OUTPUT_LINES, maxBytes = MAX_OUTPUT_BYTES): { text: string; truncated: boolean } {
+  const lines = text.split('\n')
+  let truncated = false
+  let output = text
+  if (lines.length > maxLines) {
+    output = lines.slice(0, maxLines).join('\n')
+    truncated = true
+  }
+  if (Buffer.byteLength(output, 'utf8') > maxBytes) {
+    output = output.slice(0, maxBytes)
+    while (Buffer.byteLength(output, 'utf8') > maxBytes && output.length > 0) {
+      output = output.slice(0, Math.floor(output.length * 0.9))
+    }
+    truncated = true
+  }
+  return truncated ? { text: `${output}\n\n[truncated]`, truncated: true } : { text: output, truncated: false }
+}
+
+function errorResult(message: string, details: Record<string, unknown> = {}, repoPath?: string | null): BotToolResult {
+  return {
+    text: sanitizeText(message),
+    details: { error: true, ...details },
+    isError: true,
+    ...(repoPath !== undefined ? { repoPath } : {}),
+  }
+}
+
+function runtimeErrorResult(error: unknown, repoPath?: string | null): BotToolResult {
+  if (error instanceof CliAgentRuntimeError) {
+    return errorResult(error.message, { code: error.code, ...error.details }, repoPath)
+  }
+  return errorResult(error instanceof Error ? error.message : String(error), {}, repoPath)
+}
+
+function abortedResult(): BotToolResult {
+  return { text: 'Aborted.', details: { aborted: true } }
+}
+
+function isoTime(epochMs: number | null | undefined): string | null {
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs) || epochMs <= 0) return null
+  return new Date(epochMs).toISOString()
+}
+
+function sanitizeLaunchConfigForTool(config: CliAgentLaunchConfig | null): Record<string, unknown> | null {
+  if (!config) return null
+  return {
+    harnessId: config.harnessId,
+    agentName: config.agentName,
+    customCommand: config.customCommand ? sanitizeText(config.customCommand) : null,
+    customArgs: config.customArgs.map(sanitizeText),
+    launchCommand: config.launchCommand ? sanitizeText(config.launchCommand) : null,
+    model: config.model ? sanitizeText(config.model) : null,
+    usesDefaultModel: config.usesDefaultModel,
+    allowAllTools: config.allowAllTools,
+    setupCommands: config.setupCommands.map(sanitizeText),
+    trustPathCount: config.trustPaths.length,
+    attachments: config.attachments.map((att) => ({
+      name: att.name,
+      ...(att.image !== undefined ? { image: att.image } : {}),
+    })),
+    task: config.task ? sanitizeText(config.task) : null,
+    sessionName: config.sessionName,
+    harnessSessionId: config.harnessSessionId,
+    resumed: config.resumed,
+    hooksKind: config.hooksKind,
+    hookSettingsCreated: config.hookSettingsCreated,
+    ...(config.origin ? { origin: config.origin } : {}),
+    ...(config.launchedByBotId !== undefined ? { launchedByBotId: config.launchedByBotId } : {}),
+  }
+}
+
+function sanitizeMessageForTool(msg: CliAgentMessageRecord): Record<string, unknown> {
+  return {
+    id: msg.id,
+    role: msg.role,
+    kind: msg.kind,
+    text: sanitizeText(msg.text),
+    ...(msg.toolName ? { toolName: msg.toolName } : {}),
+    ...(msg.toolCallId ? { toolCallId: msg.toolCallId } : {}),
+    ...(msg.toolInput !== null ? { toolInput: sanitizeText(msg.toolInput) } : {}),
+    ...(msg.toolOutput !== null ? { toolOutput: sanitizeText(msg.toolOutput) } : {}),
+    ...(msg.status ? { status: msg.status } : {}),
+    ...(msg.error ? { error: sanitizeText(msg.error) } : {}),
+    ...(msg.turnId ? { turnId: msg.turnId } : {}),
+    at: msg.at,
+  }
+}
+
+function formatMessageLine(msg: CliAgentMessageRecord): string {
+  const ts = isoTime(msg.at) ?? String(msg.at)
+  switch (msg.kind) {
+    case 'text': {
+      const content = sanitizeText(msg.text).trim()
+      return `[#${msg.id} ${ts}] ${msg.role}: ${content}`
+    }
+    case 'thinking': {
+      const content = sanitizeText(msg.text).trim()
+      const preview = content.length > 400 ? `${content.slice(0, 399)}…` : content
+      return `[#${msg.id} ${ts}] thinking: ${preview}`
+    }
+    case 'tool_call': {
+      const input = msg.toolInput ? sanitizeText(msg.toolInput).trim() : ''
+      const preview = input.length > 400 ? `${input.slice(0, 399)}…` : input
+      return `[#${msg.id} ${ts}] tool_call ${msg.toolName || 'tool'}${preview ? `: ${preview}` : ''}`
+    }
+    case 'tool_result': {
+      const output = msg.toolOutput ? sanitizeText(msg.toolOutput).trim() : ''
+      const preview = output.length > 600 ? `${output.slice(0, 599)}…` : output
+      const status = msg.status ? ` (${msg.status})` : ''
+      return `[#${msg.id} ${ts}] tool_result ${msg.toolName || msg.toolCallId || 'tool'}${status}${preview ? `: ${preview}` : ''}`
+    }
+  }
+}
+
+function formatTurnCompletionLine(tc: CliAgentTurnCompletionRecord): string {
+  const ts = isoTime(tc.at) ?? String(tc.at)
+  const err = tc.error ? ` — ${sanitizeText(tc.error)}` : ''
+  return `[turn_completed ${ts}] status=${tc.status}${tc.turnId ? ` turnId=${tc.turnId}` : ''}${err}`
+}
+
+function summarizeRecord(record: CliAgentRecord, runtime: CliAgentRuntime): Record<string, unknown> {
+  const liveInfo = runtime.getLiveInfo(record.id)
+  const resumableInfo = runtime.isResumable(record)
+  const known = findAgentById(record.harnessId)
+  const lifecycle = cliAgentLifecycleState(record)
+  const live = liveInfo.live && record.endedAt === null
+  return {
+    cliAgentId: record.id,
+    harnessId: record.harnessId,
+    agentName: record.config?.agentName || known?.name || record.harnessId,
+    isCustom: record.harnessId === CUSTOM_AGENT,
+    repoPath: record.repoPath,
+    worktreePath: record.worktreePath,
+    branch: record.branch,
+    cwd: record.cwd,
+    task: sanitizeNullableText(record.task),
+    sessionName: record.sessionName,
+    status: record.status,
+    lifecycle,
+    activity: sanitizeNullableText(liveInfo.liveDetail ?? record.activity),
+    liveActivity: liveInfo.liveActivity,
+    live,
+    ended: record.endedAt !== null,
+    resumable: resumableInfo.resumable,
+    messageCount: record.messageCount,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lastMessageAt: record.lastMessageAt,
+    endedAt: record.endedAt,
+    exitCode: record.exitCode,
+    exitReason: record.exitReason,
+    origin: cliAgentOriginOf(record),
+    launchedByBotId: cliAgentLaunchedByBotIdOf(record),
+  }
+}
+
+/** Build the 9 managed CLI agent tools in category `'cli-agents'`. */
+export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): BotTool[] {
+  const { cliAgents, runtime } = options
+
+  // -------------------------------------------------------------------------
+  // Read-only tools (`readOnlySafe: true`, `mutating: false`)
+  // -------------------------------------------------------------------------
+
+  const listCliAgentsTool: BotTool = {
+    name: 'list_cli_agents',
+    label: 'List CLI agents',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List managed CLI agent sessions (live or historical) and installed CLI agents available to start',
+    description:
+      'List managed CLI agent sessions in this profile with optional filters (repoPath, worktreePath, status, liveOnly, includeEnded, search) and pagination (limit/offset). Also returns availableAgents (installed known CLI harnesses) so you know which agents can be launched with start_cli_agent.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Optional repository path or alias to filter sessions.' },
+        worktreePath: { type: 'string', description: 'Optional worktree or checkout path to filter sessions.' },
+        status: { type: 'string', enum: ['idle', 'working'], description: 'Optional status filter (idle or working).' },
+        liveOnly: { type: 'boolean', description: 'When true, return only currently live (non-ended) sessions.' },
+        includeEnded: {
+          type: 'boolean',
+          description: 'Include ended historical sessions (default true unless liveOnly is true).',
+        },
+        search: { type: 'string', description: 'Case-insensitive substring search across title, task, branch, paths, and harness.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum rows to return (1–100, default 20).' },
+        offset: { type: 'integer', minimum: 0, description: 'Number of matching rows to skip (default 0).' },
+      },
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('list_cli_agents', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+
+      let repoPathFilter = stringParam(params.repoPath)
+      if (repoPathFilter) {
+        const resolved = await runtime.resolveRepoTarget(repoPathFilter).catch(() => null)
+        if (resolved) repoPathFilter = resolved.mainRepoPath
+      }
+      const worktreePathFilter = stringParam(params.worktreePath)
+      const statusRaw = stringParam(params.status)
+      if (statusRaw && statusRaw !== 'idle' && statusRaw !== 'working') {
+        return errorResult(`Invalid status "${statusRaw}". Expected "idle" or "working".`)
+      }
+      const status = statusRaw as CliAgentStatus | undefined
+      const liveOnlyParam = optionalBoolean(params.liveOnly)
+      const includeEndedParam = optionalBoolean(params.includeEnded)
+      const liveOnly = liveOnlyParam === true || includeEndedParam === false
+      const search = stringParam(params.search)
+      const limit = clampInt(params.limit, 20, 1, 100)
+      const offset = clampInt(params.offset, 0, 0, 100_000)
+
+      const [allMatching, installedList] = await Promise.all([
+        cliAgents.cliAgentsApi.list({
+          ...(repoPathFilter ? { repoPath: repoPathFilter } : {}),
+          ...(worktreePathFilter ? { worktreePath: worktreePathFilter } : {}),
+          ...(status ? { status } : {}),
+          ...(liveOnly ? { liveOnly: true } : {}),
+          ...(search ? { query: search } : {}),
+        }),
+        runtime.listAvailableAgents(),
+      ])
+
+      const total = allMatching.length
+      const pageRecords = allMatching.slice(offset, offset + limit)
+      const summaries = pageRecords.map((rec) => summarizeRecord(rec, runtime))
+      const hasMore = offset + summaries.length < total
+      const availableAgents = installedList
+        .filter((a) => a.available)
+        .map((a) => ({ id: a.id, name: a.name }))
+
+      const lines: string[] = []
+      if (summaries.length === 0) {
+        lines.push('No matching CLI agent sessions found.')
+      } else {
+        lines.push(`CLI agent sessions (showing ${summaries.length} of ${total}${hasMore ? ', more available' : ''}):`)
+        for (const item of summaries) {
+          const title = (item.sessionName as string) || (item.task as string) || '(untitled)'
+          const branchPart = item.branch ? ` on ${item.branch}` : ''
+          const statePart = item.ended
+            ? `ended${item.exitCode !== null ? ` (exit ${item.exitCode})` : ''}${item.resumable ? ', resumable' : ''}`
+            : `${item.status}${item.live ? '' : ' (detached)'}`
+          const originPart = item.origin ? ` [${item.origin}]` : ''
+          lines.push(
+            `- ${item.cliAgentId} | ${item.agentName} | ${statePart}${originPart} | ${title}${branchPart} | msgs: ${item.messageCount} | cwd: ${item.cwd}`,
+          )
+        }
+      }
+      lines.push(
+        '',
+        availableAgents.length > 0
+          ? `Available installed agents: ${availableAgents.map((a) => `${a.id} (${a.name})`).join(', ')}`
+          : 'Available installed agents: none detected (custom command still supported).',
+      )
+
+      const { text } = truncateText(lines.join('\n'))
+      return {
+        text,
+        details: {
+          agents: summaries,
+          total,
+          limit,
+          offset,
+          hasMore,
+          availableAgents,
+        },
+      }
+    },
+  }
+
+  const getCliAgentTool: BotTool = {
+    name: 'get_cli_agent',
+    label: 'Get CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Inspect one managed CLI agent session’s metadata, frozen redacted launch config, status, and resumability',
+    description:
+      'Return full metadata, frozen secret-redacted launch configuration snapshot, live/lifecycle status, activity, exit details, transcript recording availability, and resumability for one CLI agent session.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The CLI agent session ID (UUIDv7).' },
+      },
+      required: ['cliAgentId'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('get_cli_agent', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      if (!cliAgentId) return errorResult('cliAgentId is required.')
+
+      const record = await cliAgents.cliAgentsApi.get(cliAgentId)
+      if (!record) return errorResult(`CLI agent session "${cliAgentId}" was not found.`, { cliAgentId })
+
+      const liveInfo = runtime.getLiveInfo(record.id)
+      const resumableInfo = runtime.isResumable(record)
+      const syncInfo = cliAgents.getSyncStateInfo(record.id)
+      const recordingEnabled = cliAgents.isRecordingEnabled()
+      const known = findAgentById(record.harnessId)
+      const agentName = record.config?.agentName || known?.name || record.harnessId
+      const lifecycle = cliAgentLifecycleState(record)
+      const live = liveInfo.live && record.endedAt === null
+      const sanitizedConfig = sanitizeLaunchConfigForTool(record.config)
+      const origin = cliAgentOriginOf(record)
+      const launchedByBotId = cliAgentLaunchedByBotIdOf(record)
+
+      const lines: string[] = [
+        `CLI Agent ${record.id} (${agentName}, harness=${record.harnessId})`,
+        `Lifecycle: ${lifecycle} | Live terminal: ${live ? 'yes' : 'no'}${liveInfo.liveActivity ? ` (${liveInfo.liveActivity})` : ''}`,
+        `Repository: ${record.repoPath}`,
+        `Checkout (cwd): ${record.cwd}${record.worktreePath ? ' (linked worktree)' : ' (main checkout)'}`,
+        ...(record.branch ? [`Branch: ${record.branch}`] : []),
+        ...(record.sessionName ? [`Session name: ${record.sessionName}`] : []),
+        ...(record.task ? [`Task: ${sanitizeText(record.task)}`] : []),
+        ...(liveInfo.liveDetail || record.activity ? [`Activity: ${sanitizeText(liveInfo.liveDetail ?? record.activity ?? '')}`] : []),
+        ...(origin ? [`Origin: ${origin}${launchedByBotId ? ` (botId: ${launchedByBotId})` : ''}`] : []),
+        `Resumable: ${resumableInfo.resumable ? 'yes' : `no (${resumableInfo.reason ?? 'unavailable'})`}`,
+        `Messages: ${record.messageCount} | Recording enabled: ${recordingEnabled ? 'yes' : 'no'}`,
+        `Created: ${isoTime(record.createdAt) ?? record.createdAt} | Updated: ${isoTime(record.updatedAt) ?? record.updatedAt}`,
+        ...(record.endedAt !== null
+          ? [
+              `Ended: ${isoTime(record.endedAt) ?? record.endedAt}${record.exitCode !== null ? ` | Exit code: ${record.exitCode}` : ''}${record.exitReason ? ` | Reason: ${record.exitReason}` : ''}`,
+            ]
+          : []),
+      ]
+      if (sanitizedConfig) {
+        lines.push(
+          '',
+          'Frozen launch config:',
+          `- model: ${sanitizedConfig.model ?? '(agent default)'}`,
+          `- allowAllTools: ${sanitizedConfig.allowAllTools ? 'true' : 'false'}`,
+          `- resumed: ${sanitizedConfig.resumed ? 'true' : 'false'}`,
+          ...(sanitizedConfig.customCommand ? [`- customCommand: ${sanitizedConfig.customCommand}`] : []),
+          ...(sanitizedConfig.launchCommand ? [`- launchCommand: ${sanitizedConfig.launchCommand}`] : []),
+        )
+      } else {
+        lines.push('', 'Frozen launch config: not recorded.')
+      }
+
+      const { text } = truncateText(lines.join('\n'))
+      return {
+        text,
+        repoPath: record.repoPath,
+        details: {
+          cliAgentId: record.id,
+          harnessId: record.harnessId,
+          agentName,
+          isCustom: record.harnessId === CUSTOM_AGENT,
+          repoPath: record.repoPath,
+          worktreePath: record.worktreePath,
+          cwd: record.cwd,
+          branch: record.branch,
+          task: sanitizeNullableText(record.task),
+          sessionName: record.sessionName,
+          harnessSessionId: record.harnessSessionId,
+          status: record.status,
+          lifecycle,
+          activity: sanitizeNullableText(liveInfo.liveDetail ?? record.activity),
+          liveActivity: liveInfo.liveActivity,
+          live,
+          hasLiveTerminal: liveInfo.live,
+          ended: record.endedAt !== null,
+          exitCode: record.exitCode,
+          exitReason: record.exitReason,
+          resumable: resumableInfo.resumable,
+          ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
+          recordingEnabled,
+          transcriptAvailable: Boolean(syncInfo?.hasTranscript || record.messageCount > 0),
+          transcriptSync: syncInfo,
+          messageCount: record.messageCount,
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          lastMessageAt: record.lastMessageAt,
+          endedAt: record.endedAt,
+          origin,
+          launchedByBotId,
+          config: sanitizedConfig,
+        },
+      }
+    },
+  }
+
+  const readCliAgentMessagesTool: BotTool = {
+    name: 'read_cli_agent_messages',
+    label: 'Read CLI agent messages',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Read paginated recorded conversation messages from a managed CLI agent session',
+    description:
+      'Read structured recorded conversation messages (user, assistant, thinking, tool_call, tool_result, and turn_completed markers) for a CLI agent session with pagination (afterId, beforeId, order, limit) and optional kinds/roles filters. Never returns raw terminal ANSI output or secrets.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The CLI agent session ID.' },
+        afterId: { type: 'integer', description: 'Return messages with id strictly greater than afterId.' },
+        beforeId: { type: 'integer', description: 'Return older messages with id strictly less than beforeId.' },
+        order: { type: 'string', enum: ['asc', 'desc'], description: 'Sort order (default asc).' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum messages to return (1–200, default 50).' },
+        kinds: {
+          type: 'array',
+          items: { type: 'string', enum: ['text', 'thinking', 'tool_call', 'tool_result', 'turn_completed'] },
+          description: 'Optional filter for message kinds.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string', enum: ['user', 'assistant', 'tool'] },
+          description: 'Optional filter for message roles.',
+        },
+      },
+      required: ['cliAgentId'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('read_cli_agent_messages', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      if (!cliAgentId) return errorResult('cliAgentId is required.')
+
+      const record = await cliAgents.cliAgentsApi.get(cliAgentId)
+      if (!record) return errorResult(`CLI agent session "${cliAgentId}" was not found.`, { cliAgentId })
+
+      const afterId = typeof params.afterId === 'number' && Number.isFinite(params.afterId) ? Math.floor(params.afterId) : undefined
+      const beforeId = typeof params.beforeId === 'number' && Number.isFinite(params.beforeId) ? Math.floor(params.beforeId) : undefined
+      const orderRaw = stringParam(params.order)
+      if (orderRaw && orderRaw !== 'asc' && orderRaw !== 'desc') {
+        return errorResult(`Invalid order "${orderRaw}". Expected "asc" or "desc".`)
+      }
+      const order = (orderRaw as 'asc' | 'desc' | undefined) ?? 'asc'
+      const limit = clampInt(params.limit, 50, 1, 200)
+
+      let kindsFilter: Set<string> | null = null
+      if (params.kinds !== undefined) {
+        if (!Array.isArray(params.kinds)) return errorResult('kinds must be an array of message kinds.')
+        kindsFilter = new Set<string>()
+        for (const entry of params.kinds) {
+          if (typeof entry !== 'string' || !VALID_MESSAGE_KINDS.has(entry)) {
+            return errorResult(`Invalid kind "${String(entry)}". Expected one of: ${[...VALID_MESSAGE_KINDS].join(', ')}.`)
+          }
+          kindsFilter.add(entry)
+        }
+      }
+
+      let rolesFilter: Set<CliAgentMessageRole> | null = null
+      if (params.roles !== undefined) {
+        if (!Array.isArray(params.roles)) return errorResult('roles must be an array of roles.')
+        rolesFilter = new Set<CliAgentMessageRole>()
+        for (const entry of params.roles) {
+          if (typeof entry !== 'string' || !VALID_MESSAGE_ROLES.has(entry)) {
+            return errorResult(`Invalid role "${String(entry)}". Expected one of: user, assistant, tool.`)
+          }
+          rolesFilter.add(entry as CliAgentMessageRole)
+        }
+      }
+
+      await cliAgents.syncAgentTranscript(cliAgentId).catch(() => undefined)
+      const recordingEnabled = cliAgents.isRecordingEnabled()
+      const page = await cliAgents.cliAgentsApi.messages(cliAgentId, {
+        ...(afterId !== undefined ? { afterId } : {}),
+        ...(beforeId !== undefined ? { beforeId } : {}),
+        order,
+        limit,
+      })
+
+      const filteredMessages = page.messages.filter((msg) => {
+        if (kindsFilter && !kindsFilter.has(msg.kind as CliAgentMessageKind)) return false
+        if (rolesFilter && !rolesFilter.has(msg.role)) return false
+        return true
+      })
+
+      const includeTurns = !kindsFilter || kindsFilter.has('turn_completed')
+      const turnCompletions = includeTurns ? (page.turnCompletions ?? []) : []
+
+      const sanitizedMessages = filteredMessages.map(sanitizeMessageForTool)
+      const sanitizedTurns = turnCompletions.map((tc) => ({
+        eventSeq: tc.eventSeq,
+        turnId: tc.turnId,
+        status: tc.status,
+        error: tc.error ? sanitizeText(tc.error) : null,
+        at: tc.at,
+      }))
+
+      if (filteredMessages.length === 0 && turnCompletions.length === 0) {
+        const notice = !recordingEnabled && record.messageCount === 0
+          ? `No recorded messages for CLI agent ${cliAgentId}: conversation recording is currently disabled in Preferences.`
+          : `No recorded messages matched for CLI agent ${cliAgentId}.`
+        return {
+          text: notice,
+          repoPath: record.repoPath,
+          details: {
+            cliAgentId,
+            messages: [],
+            turnCompletions: [],
+            hasMore: page.hasMore,
+            nextAfterId: page.nextAfterId,
+            nextBeforeId: page.nextBeforeId ?? null,
+            recordingEnabled,
+            recordingDisabled: !recordingEnabled && record.messageCount === 0,
+          },
+        }
+      }
+
+      const lines: string[] = [
+        `Recorded messages for ${cliAgentId} (${filteredMessages.length} returned${page.hasMore ? ', more available' : ''}):`,
+        ...filteredMessages.map(formatMessageLine),
+      ]
+      if (turnCompletions.length > 0) {
+        lines.push('', 'Turn completions:', ...turnCompletions.map(formatTurnCompletionLine))
+      }
+
+      const { text } = truncateText(lines.join('\n'))
+      return {
+        text,
+        repoPath: record.repoPath,
+        details: {
+          cliAgentId,
+          messages: sanitizedMessages,
+          turnCompletions: sanitizedTurns,
+          hasMore: page.hasMore,
+          nextAfterId: page.nextAfterId,
+          nextBeforeId: page.nextBeforeId ?? null,
+          recordingEnabled,
+        },
+      }
+    },
+  }
+
+  const waitCliAgentTool: BotTool = {
+    name: 'wait_cli_agent',
+    label: 'Wait for CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Long-poll a managed CLI agent until it becomes idle/ended or changes status (bounded timeout)',
+    description:
+      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to become idle/ended (default) or to change status/activity. Returns current status, activity, recent message excerpts, and a timedOut flag so you can call again without busy-looping.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The CLI agent session ID.' },
+        timeoutSeconds: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_WAIT_TIMEOUT_SECONDS,
+          description: `Maximum wait duration in seconds (1–${MAX_WAIT_TIMEOUT_SECONDS}, default ${DEFAULT_WAIT_TIMEOUT_SECONDS}).`,
+        },
+        until: {
+          type: 'string',
+          enum: ['idle_or_ended', 'status_change'],
+          description: 'Wait condition: "idle_or_ended" (default) or "status_change".',
+        },
+      },
+      required: ['cliAgentId'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('wait_cli_agent', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      if (!cliAgentId) return errorResult('cliAgentId is required.')
+
+      const untilRaw = stringParam(params.until)
+      if (untilRaw && untilRaw !== 'idle_or_ended' && untilRaw !== 'status_change') {
+        return errorResult(`Invalid until condition "${untilRaw}". Expected "idle_or_ended" or "status_change".`)
+      }
+      const timeoutSeconds = clampInt(
+        params.timeoutSeconds,
+        DEFAULT_WAIT_TIMEOUT_SECONDS,
+        1,
+        MAX_WAIT_TIMEOUT_SECONDS,
+      )
+
+      try {
+        const result = await runtime.waitSession(cliAgentId, {
+          timeoutSeconds,
+          until: (untilRaw as 'idle_or_ended' | 'status_change' | undefined) ?? 'idle_or_ended',
+          signal: ctx.signal,
+        })
+        const sanitizedRecent = result.recentMessages.map(sanitizeMessageForTool)
+        const lines: string[] = [
+          `CLI agent ${result.cliAgentId}: ${result.lifecycle}${result.liveActivity ? ` (${result.liveActivity})` : ''} | timedOut=${result.timedOut ? 'true' : 'false'} | changed=${result.changed ? 'true' : 'false'}`,
+          ...(result.activity ? [`Activity: ${sanitizeText(result.activity)}`] : []),
+          ...(result.exitCode !== null || result.exitReason
+            ? [`Exit: code=${result.exitCode ?? 'unknown'}${result.exitReason ? ` reason=${result.exitReason}` : ''}`]
+            : []),
+          `Messages recorded: ${result.messageCount} | Resumable: ${result.resumable ? 'yes' : 'no'}`,
+        ]
+        if (result.recentMessages.length > 0) {
+          lines.push('', 'Recent messages:', ...result.recentMessages.map(formatMessageLine))
+        }
+        const { text } = truncateText(lines.join('\n'))
+        return {
+          text,
+          details: {
+            ...result,
+            activity: sanitizeNullableText(result.activity),
+            recentMessages: sanitizedRecent,
+          },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error)
+      }
+    },
+  }
+
+  // -------------------------------------------------------------------------
+  // Mutating tools (`readOnlySafe: false`, `mutating: true`, audited)
+  // -------------------------------------------------------------------------
+
+  const startCliAgentTool: BotTool = {
+    name: 'start_cli_agent',
+    label: 'Start CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout',
+    description:
+      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Repository path or alias.' },
+        agent: {
+          type: 'string',
+          description: `Known agent id (${AGENTS.map((a) => a.id).join(', ')}) or "${CUSTOM_AGENT}".`,
+        },
+        command: {
+          type: 'string',
+          description: 'Custom command when agent is "custom" (supports {task} placeholder or trailing task).',
+        },
+        task: { type: 'string', description: 'Optional initial task/prompt (omit or empty to start interactively).' },
+        prompt: { type: 'string', description: 'Alias for task.' },
+        sessionName: { type: 'string', description: 'Optional short display name for the session.' },
+        worktreePath: {
+          type: 'string',
+          description: 'Optional existing checkout path (main checkout or linked worktree). Omit to create a new worktree.',
+        },
+        cwd: { type: 'string', description: 'Alias for worktreePath.' },
+        baseBranch: {
+          type: 'string',
+          description: 'Base local branch/ref for new-worktree mode (defaults to effective default branch).',
+        },
+        newBranch: {
+          type: 'string',
+          description: 'New branch name for new-worktree mode (auto-generated when omitted).',
+        },
+        baseCommit: {
+          type: 'string',
+          description: 'Optional base commit SHA for new-worktree mode.',
+        },
+      },
+      required: ['repoPath', 'agent'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('start_cli_agent', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+
+      if ('model' in params || 'allowAllTools' in params) {
+        return errorResult(
+          'Per-call model and allowAllTools overrides are not supported; CLI agents inherit user Preferences automatically.',
+          { code: 'invalid_input' },
+        )
+      }
+
+      const repoPath = stringParam(params.repoPath)
+      const agent = stringParam(params.agent)
+      if (!repoPath) return errorResult('repoPath is required.', { code: 'invalid_input' })
+      if (!agent) return errorResult('agent is required.', { code: 'invalid_input' })
+
+      const command = stringParam(params.command)
+      const task = typeof params.task === 'string' ? params.task : typeof params.prompt === 'string' ? params.prompt : undefined
+      const sessionName = stringParam(params.sessionName)
+      const worktreePath = stringParam(params.worktreePath) ?? stringParam(params.cwd)
+      const baseBranch = stringParam(params.baseBranch)
+      const newBranch = stringParam(params.newBranch)
+      const baseCommit = stringParam(params.baseCommit)
+
+      try {
+        const result = await runtime.startSession({
+          repoPath,
+          agent,
+          ...(command ? { command } : {}),
+          ...(task !== undefined ? { task } : {}),
+          ...(sessionName ? { sessionName } : {}),
+          ...(worktreePath ? { worktreePath } : {}),
+          ...(baseBranch ? { baseBranch } : {}),
+          ...(newBranch ? { newBranch } : {}),
+          ...(baseCommit ? { baseCommit } : {}),
+          origin: 'bot',
+          launchedByBotId: ctx.botId || null,
+        })
+
+        const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
+        const lines: string[] = [
+          `Started ${result.agentName} (${result.harnessId})`,
+          `cliAgentId: ${result.cliAgentId}`,
+          `terminalId: ${result.terminalId}`,
+          `Repository: ${result.repoPath}`,
+          `Checkout (cwd): ${result.cwd}${result.worktreePath ? ' (new/linked worktree)' : ' (main checkout)'}`,
+          ...(result.branch ? [`Branch: ${result.branch}`] : []),
+          `Status: ${result.status}`,
+          ...(sanitizedConfig?.launchCommand ? [`Launch command: ${sanitizedConfig.launchCommand}`] : []),
+        ]
+
+        return {
+          text: lines.join('\n'),
+          repoPath: result.repoPath,
+          activityDetail: `${result.agentName} in ${result.cwd}${result.branch ? ` (${result.branch})` : ''}`,
+          details: {
+            cliAgentId: result.cliAgentId,
+            terminalId: result.terminalId,
+            harnessId: result.harnessId,
+            agentName: result.agentName,
+            repoPath: result.repoPath,
+            worktreePath: result.worktreePath,
+            cwd: result.cwd,
+            branch: result.branch,
+            sessionName: result.sessionName,
+            task: sanitizeNullableText(result.task),
+            status: result.status,
+            origin: result.origin,
+            launchedByBotId: result.launchedByBotId,
+            config: sanitizedConfig,
+          },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error, repoPath)
+      }
+    },
+  }
+
+  const sendCliAgentMessageTool: BotTool = {
+    name: 'send_cli_agent_message',
+    label: 'Send message to CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Send a follow-up prompt to a live idle managed CLI agent session',
+    description:
+      'Send a follow-up prompt safely to a live interactive CLI agent session that is currently idle/ready. Rejects with current status if the session is actively working, waiting on interactive approval, or has ended (use wait_cli_agent first or resume_cli_agent if ended).',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The live CLI agent session ID.' },
+        text: { type: 'string', description: 'Non-empty follow-up prompt to submit to the agent.' },
+      },
+      required: ['cliAgentId', 'text'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('send_cli_agent_message', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      const text = typeof params.text === 'string' ? params.text : ''
+      if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
+      if (!text.trim()) return errorResult('text must be a non-empty string.', { code: 'invalid_input' })
+
+      const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
+      try {
+        const result = await runtime.sendMessage(cliAgentId, text)
+        return {
+          text: `Sent follow-up prompt to CLI agent ${result.cliAgentId} (status: ${result.status}${result.activity ? `, activity: ${sanitizeText(result.activity)}` : ''}). Use wait_cli_agent and read_cli_agent_messages to observe progress.`,
+          repoPath: existing?.repoPath ?? null,
+          activityDetail: `Prompted ${cliAgentId}: ${sanitizeText(text.replace(/\s+/g, ' ').trim()).slice(0, 100)}`,
+          details: {
+            ...result,
+            activity: sanitizeNullableText(result.activity),
+          },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error, existing?.repoPath ?? null)
+      }
+    },
+  }
+
+  const resumeCliAgentTool: BotTool = {
+    name: 'resume_cli_agent',
+    label: 'Resume CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Resume a paused or ended CLI agent session (optionally sending an initial follow-up message)',
+    description:
+      'Resume an ended/paused CLI agent session that has a recorded harnessSessionId and existing checkout folder. Preserves the original session record and starts a new linked session terminal referencing the same harness session.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The ended/paused CLI agent session ID to resume.' },
+        message: { type: 'string', description: 'Optional follow-up prompt to submit once the resumed session is ready.' },
+      },
+      required: ['cliAgentId'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('resume_cli_agent', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
+      const message = typeof params.message === 'string' && params.message.trim() ? params.message : undefined
+
+      const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
+      try {
+        const result = await runtime.resumeSession({
+          cliAgentId,
+          ...(message ? { message } : {}),
+          origin: 'bot',
+          launchedByBotId: ctx.botId || null,
+        })
+        const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
+        const lines: string[] = [
+          `Resumed ${result.agentName} (${result.harnessId}) from ${cliAgentId}`,
+          `New cliAgentId: ${result.cliAgentId}`,
+          `terminalId: ${result.terminalId}`,
+          `Checkout (cwd): ${result.cwd}`,
+          ...(result.branch ? [`Branch: ${result.branch}`] : []),
+          `Status: ${result.status}`,
+          ...(message ? [`Initial message sent: ${result.messageSent ? 'yes' : 'no'}`] : []),
+        ]
+        return {
+          text: lines.join('\n'),
+          repoPath: result.repoPath,
+          activityDetail: `Resumed ${result.agentName} (${cliAgentId} -> ${result.cliAgentId})`,
+          details: {
+            cliAgentId: result.cliAgentId,
+            previousCliAgentId: result.previousCliAgentId ?? cliAgentId,
+            terminalId: result.terminalId,
+            harnessId: result.harnessId,
+            agentName: result.agentName,
+            repoPath: result.repoPath,
+            worktreePath: result.worktreePath,
+            cwd: result.cwd,
+            branch: result.branch,
+            harnessSessionId: result.harnessSessionId,
+            status: result.status,
+            resumed: true,
+            messageSent: Boolean(result.messageSent),
+            origin: result.origin,
+            launchedByBotId: result.launchedByBotId,
+            config: sanitizedConfig,
+          },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error, existing?.repoPath ?? null)
+      }
+    },
+  }
+
+  const stopCliAgentTool: BotTool = {
+    name: 'stop_cli_agent',
+    label: 'Stop CLI agent',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Stop a running managed CLI agent terminal (idempotent; preserves history and resumability)',
+    description:
+      'Terminate a live CLI agent terminal cleanly, recording agent_exited while preserving its conversation history and resumability. Idempotent if the session has already ended.',
+    parameters: {
+      type: 'object',
+      properties: {
+        cliAgentId: { type: 'string', description: 'The CLI agent session ID to stop.' },
+      },
+      required: ['cliAgentId'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('stop_cli_agent', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const cliAgentId = stringParam(params.cliAgentId)
+      if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
+
+      const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
+      try {
+        const result = await runtime.stopSession(cliAgentId, { reason: 'stopped' })
+        const summary = result.alreadyEnded
+          ? `CLI agent ${result.cliAgentId} was already ended (resumable: ${result.resumable ? 'yes' : 'no'}).`
+          : `Stopped CLI agent ${result.cliAgentId} (resumable: ${result.resumable ? 'yes' : 'no'}).`
+        return {
+          text: summary,
+          repoPath: existing?.repoPath ?? null,
+          activityDetail: result.alreadyEnded ? `${cliAgentId} (already ended)` : `Stopped ${cliAgentId}`,
+          details: { ...result },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error, existing?.repoPath ?? null)
+      }
+    },
+  }
+
+  const removeCliWorktreeTool: BotTool = {
+    name: 'remove_cli_worktree',
+    label: 'Remove CLI worktree',
+    category: 'cli-agents',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Remove a linked CLI agent worktree (and optionally its branch) with dirty/unmerged/running-agent guards',
+    description:
+      'Remove a linked Git worktree used by CLI agents (main repository checkout is always rejected). Without force: true, refuses if the worktree has uncommitted/untracked changes, unmerged/unpushed commits (when deleteBranch is true), or running CLI agents / built-in agent chats. Preserves CLI conversation history as ended records, stops/relocates chats, dismisses paused sessions, and clears pinned worktree metadata. Never deletes remote branches unless explicitly listed in deleteRemoteBranches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Repository path or alias.' },
+        worktreePath: { type: 'string', description: 'Path of the linked worktree to remove (main checkout rejected).' },
+        deleteBranch: {
+          type: 'boolean',
+          description: 'Also delete the local branch checked out in the worktree (default false).',
+        },
+        deleteRemoteBranches: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Explicit linked remote branch names (e.g. ["origin/feat-x"]) to delete.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Override dirty, unmerged/unpushed, and running-agent safety guards (default false).',
+        },
+      },
+      required: ['repoPath', 'worktreePath'],
+      additionalProperties: false,
+    },
+    summarize: (args) => toolSummary('remove_cli_worktree', args),
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const worktreePath = stringParam(params.worktreePath)
+      if (!repoPath) return errorResult('repoPath is required.', { code: 'invalid_input' })
+      if (!worktreePath) return errorResult('worktreePath is required.', { code: 'invalid_input' })
+
+      const deleteBranch = optionalBoolean(params.deleteBranch) ?? false
+      const force = optionalBoolean(params.force) ?? false
+      let deleteRemoteBranches: string[] | undefined
+      if (params.deleteRemoteBranches !== undefined) {
+        if (!Array.isArray(params.deleteRemoteBranches)) {
+          return errorResult('deleteRemoteBranches must be an array of remote branch names.', { code: 'invalid_input' })
+        }
+        deleteRemoteBranches = params.deleteRemoteBranches
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      }
+
+      try {
+        const result = await runtime.removeWorktree({
+          repoPath,
+          worktreePath,
+          deleteBranch,
+          ...(deleteRemoteBranches ? { deleteRemoteBranches } : {}),
+          force,
+          origin: 'bot',
+        })
+
+        if (result.refused && result.guard) {
+          const reasonList = result.guard.reasons.map((r) => `- ${r}`).join('\n')
+          return errorResult(
+            `Refused to remove worktree "${result.worktreeName}" (${result.worktreePath}) without force: true:\n${reasonList}\nRe-run with force: true to override safety guards.`,
+            {
+              code: 'guard_refused',
+              refused: true,
+              guard: result.guard,
+              worktreePath: result.worktreePath,
+              branch: result.branch,
+            },
+            result.repoPath,
+          )
+        }
+
+        const lines: string[] = [
+          `Removed worktree "${result.worktreeName}" (${result.worktreePath}).`,
+          ...(result.deletedBranch ? [`Deleted local branch: ${result.deletedBranch}`] : []),
+          ...(result.deletedRemoteBranches.length > 0
+            ? [`Deleted remote branches: ${result.deletedRemoteBranches.join(', ')}`]
+            : []),
+          ...(result.closedCliAgentIds.length > 0
+            ? [`Closed live CLI agents: ${result.closedCliAgentIds.join(', ')}`]
+            : []),
+          ...(result.stoppedAgentChats > 0 ? [`Stopped/relocated built-in agent chats: ${result.stoppedAgentChats}`] : []),
+          ...(result.dismissedSavedSessions > 0 ? [`Dismissed paused sessions: ${result.dismissedSavedSessions}`] : []),
+          ...(result.clearedPinnedWorktree ? ['Cleared pinned worktree metadata.'] : []),
+        ]
+        if (result.partialFailures.length > 0) {
+          lines.push(
+            '',
+            'Partial failures:',
+            ...result.partialFailures.map((pf) => `- ${pf.step} (${pf.target}): ${sanitizeText(pf.error)}`),
+          )
+        }
+
+        return {
+          text: lines.join('\n'),
+          repoPath: result.repoPath,
+          activityDetail: `Removed worktree ${result.worktreeName}${result.deletedBranch ? ` + branch ${result.deletedBranch}` : ''}`,
+          details: { ...result },
+        }
+      } catch (error) {
+        return runtimeErrorResult(error, repoPath)
+      }
+    },
+  }
+
+  return [
+    listCliAgentsTool,
+    getCliAgentTool,
+    readCliAgentMessagesTool,
+    waitCliAgentTool,
+    startCliAgentTool,
+    sendCliAgentMessageTool,
+    resumeCliAgentTool,
+    stopCliAgentTool,
+    removeCliWorktreeTool,
+  ]
+}
+
+/** Register all 9 `cli-agents` tools into `registry`. */
+export function registerCliAgentBotTools(
+  registry: BotToolRegistry,
+  options: CreateCliAgentBotToolsOptions,
+): BotTool[] {
+  const tools = createCliAgentBotTools(options)
+  registry.registerAll(tools)
+  return tools
+}

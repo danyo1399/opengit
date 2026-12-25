@@ -1,0 +1,856 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createStore } from 'zustand'
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
+import type { AppSettings, RepoInfo } from '../src/shared/types'
+import { createCliAgentsService } from '../src/main/cliAgents'
+import { computeWorktreeFolder, createCliAgentRuntime } from '../src/main/cliAgentRuntime'
+import { createEventBus } from '../src/main/events'
+import { createGitApi } from '../src/main/git'
+import { createRepoPinsStore } from '../src/main/repoPins'
+import { RepoManager } from '../src/main/repos'
+import { createSavedAgentSessionsStore } from '../src/main/savedAgentSessions'
+import {
+  captureLaunchConfigForTerminal,
+  formatPtyPromptPayload,
+  scheduleRunWhenReady,
+} from '../src/main/terminal'
+
+const tempDirs: string[] = []
+const closeables: Array<() => void> = []
+
+async function makeTempDir(prefix = 'opengit-cli-runtime-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+async function createGitRepo(prefix = 'opengit-cli-repo-'): Promise<{ dir: string; remoteDir: string }> {
+  const base = await makeTempDir(prefix)
+  const remoteDir = path.join(base, 'remote.git')
+  const dir = path.join(base, 'demo')
+  await fs.mkdir(remoteDir, { recursive: true })
+  await fs.mkdir(dir, { recursive: true })
+  gitSync(remoteDir, ['init', '--bare'])
+  gitSync(dir, ['init', '-b', 'main'])
+  gitSync(dir, ['config', 'user.name', 'Test'])
+  gitSync(dir, ['config', 'user.email', 'test@example.com'])
+  await fs.writeFile(path.join(dir, 'README.md'), '# demo\n')
+  gitSync(dir, ['add', 'README.md'])
+  gitSync(dir, ['commit', '-m', 'Initial'])
+  gitSync(dir, ['remote', 'add', 'origin', remoteDir])
+  gitSync(dir, ['push', '-u', 'origin', 'main'])
+  return { dir: await fs.realpath(dir), remoteDir: await fs.realpath(remoteDir) }
+}
+
+afterEach(async () => {
+  for (const close of closeables.splice(0).reverse()) {
+    try {
+      close()
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+/** Fake in-memory terminal controller that feeds `CliAgentTerminalHooks` and captures PTY writes. */
+function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgentsService>) {
+  let seq = 0
+  const sessions = new Map<
+    string,
+    {
+      cwd: string
+      writes: string[]
+      startupCommands: string[]
+      hasOutput: boolean
+      dataListeners: Set<(data: string) => void>
+    }
+  >()
+
+  return {
+    sessions,
+    api: {
+      async open(cwd: string, _size?: { cols: number; rows: number }, agent?: Parameters<typeof captureLaunchConfigForTerminal>[1]) {
+        const id = `term-${++seq}`
+        const statusSettings = agent?.hooks ? `/tmp/${id}.settings.json` : undefined
+        const session = {
+          cwd,
+          writes: [] as string[],
+          startupCommands: [] as string[],
+          hasOutput: false,
+          dataListeners: new Set<(data: string) => void>(),
+        }
+        sessions.set(id, session)
+        let cliAgentId: string | undefined
+        if (agent?.harnessId || agent?.hooks) {
+          const config = captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin')
+          const created = cliAgents.terminalHooks.createFromTerminal(id, {
+            cwd,
+            repoPath: agent.repoPath ?? cwd,
+            worktreePath: agent.worktreePath ?? null,
+            branch: agent.branch ?? null,
+            harnessId: agent.harnessId ?? 'custom',
+            task: agent.task ?? null,
+            sessionName: agent.sessionName ?? null,
+            harnessSessionId: agent.harnessSessionId ?? null,
+            initialStatus: agent.initialStatus,
+            config,
+            origin: agent.launch?.origin,
+            launchedByBotId: agent.launch?.launchedByBotId,
+          })
+          cliAgentId = created?.id
+        }
+        return {
+          id,
+          pid: 10_000 + seq,
+          shell: 'zsh',
+          ...(statusSettings ? { agentStatus: { settings: statusSettings } } : {}),
+          ...(cliAgentId ? { cliAgentId } : {}),
+        }
+      },
+      write(id: string, data: string) {
+        sessions.get(id)?.writes.push(data)
+      },
+      resize() {},
+      close(id: string) {
+        if (!sessions.delete(id)) return
+        cliAgents.terminalHooks.handleTerminalClosed(id)
+      },
+      clipboardFiles: async () => [],
+      stageSessionFiles: async (input: { prompt?: string }) => ({
+        attachments: [],
+        prompt: input.prompt ?? '',
+      }),
+    },
+    isLive: (id: string) => sessions.has(id),
+    runWhenReady(id: string, command: string) {
+      const s = sessions.get(id)
+      if (s) {
+        s.startupCommands.push(command)
+        s.writes.push(`${command}\r`)
+      }
+      return () => undefined
+    },
+    async writePrompt(id: string, text: string) {
+      const s = sessions.get(id)
+      if (!s) return false
+      const { payload, normalized } = formatPtyPromptPayload(text)
+      if (!normalized.trim()) return false
+      s.writes.push(payload)
+      s.writes.push('\r')
+      return true
+    },
+    closeWithReason(id: string, reason?: string) {
+      if (!sessions.delete(id)) return false
+      cliAgents.terminalHooks.handleTerminalClosed(id, null, reason)
+      return true
+    },
+  }
+}
+
+async function createRuntimeHarness(options?: {
+  settingsPatch?: Parameters<typeof mergeSettings>[1]
+  installedAgents?: string[]
+  maxConcurrentPerBot?: number
+  repoDir?: string
+}) {
+  const dataDir = await makeTempDir('opengit-runtime-data-')
+  const repo = options?.repoDir ? { dir: options.repoDir, remoteDir: '' } : await createGitRepo()
+  const eventBus = createEventBus()
+  const cliAgents = createCliAgentsService({ dataDir: () => dataDir, eventBus })
+  cliAgents.open()
+  const terminal = createFakeTerminalController(cliAgents)
+  const repos = new RepoManager(() => undefined)
+  const git = createGitApi({ repos, onProgress: () => undefined })
+  const repoPins = createRepoPinsStore({ dataDir: () => dataDir })
+  const savedSessions = createSavedAgentSessionsStore({
+    dataDir: () => dataDir,
+    onChanged: (sessions) => eventBus.publish('savedAgentSessions.changed', { sessions }),
+  })
+
+  let currentSettings: AppSettings = mergeSettings(DEFAULT_SETTINGS, options?.settingsPatch ?? {})
+  const installedSet = new Set(options?.installedAgents ?? ['claude', 'codex'])
+  const trustedCalls: Array<{ agentId: string; cwd: string }> = []
+  const installedPlugins = new Set<string>()
+  const installPluginCalls: string[] = []
+  const stoppedChatCwds: string[] = []
+  const deletedChatCalls: Array<{ cwd: string; options?: unknown }> = []
+  let runningChatsList: Array<{ id: string; cwd: string; busy: boolean }> = []
+
+  const app = {
+    getOpenTabs: async () => ({ repoPaths: [repo.dir], activeTab: { kind: 'repo' as const, repoPath: repo.dir } }),
+    getRecentRepos: async () => [{ path: repo.dir, name: path.basename(repo.dir), lastOpened: Date.now() }],
+    getFavorites: async () => [],
+    getWorkspaces: async () => [],
+    getSettings: async () => currentSettings,
+    updateSettings: async (patch: Parameters<typeof mergeSettings>[1]) => {
+      currentSettings = mergeSettings(currentSettings, patch)
+      return currentSettings
+    },
+    listAgents: async () => [
+      { id: 'claude', name: 'Claude Code', command: 'claude', available: installedSet.has('claude') },
+      { id: 'codex', name: 'Codex', command: 'codex', available: installedSet.has('codex') },
+      { id: 'pi', name: 'pi', command: 'pi', available: installedSet.has('pi') },
+    ],
+    agentPlugins: async () => [
+      { id: 'claude', name: 'Claude Code', agentInstalled: installedSet.has('claude'), supported: true, installed: installedPlugins.has('claude'), file: '/tmp/settings.json', note: '' },
+      { id: 'codex', name: 'Codex', agentInstalled: installedSet.has('codex'), supported: true, installed: installedPlugins.has('codex'), file: '/tmp/hooks.json', note: '' },
+    ],
+    installAgentPlugin: async (id: string) => {
+      installPluginCalls.push(id)
+      installedPlugins.add(id)
+    },
+    trustAgentWorkspace: async (agentId: string, cwd: string) => {
+      trustedCalls.push({ agentId, cwd })
+      return { paths: [cwd] }
+    },
+    getRepoPins: () => repoPins.getAll(),
+  }
+
+  const chat = {
+    listRunning: async () =>
+      runningChatsList.map((c) => ({
+        id: c.id,
+        cwd: c.cwd,
+        title: 'Chat',
+        titleManual: false,
+        createdAt: 1,
+        updatedAt: 1,
+        messageCount: 1,
+        archived: false,
+        unread: false,
+        busy: c.busy,
+        waitingApproval: false,
+        model: null,
+      })),
+    stopForCwd: async (cwd: string) => {
+      stoppedChatCwds.push(cwd)
+    },
+    deleteForCwd: async (cwd: string, opts?: unknown) => {
+      deletedChatCalls.push({ cwd, options: opts })
+    },
+  }
+
+  const runtime = createCliAgentRuntime({
+    cliAgents,
+    terminal,
+    repos,
+    git,
+    app,
+    chat,
+    repoPins,
+    savedSessions,
+    eventBus,
+    platform: 'darwin',
+    maxConcurrentPerBot: options?.maxConcurrentPerBot ?? 5,
+    timings: {
+      runWhenReadyFallbackMs: 20,
+      runWhenReadySettleMs: 0,
+      promptSubmitDelayMs: 0,
+      resumeMessageReadyTimeoutMs: 100,
+      resumeMessageFallbackDelayMs: 20,
+    },
+  })
+
+  closeables.push(() => {
+    runtime.shutdown()
+    cliAgents.shutdown()
+    repos.close()
+    eventBus.dispose()
+  })
+
+  return {
+    dataDir,
+    repo,
+    eventBus,
+    cliAgents,
+    terminal,
+    repos,
+    git,
+    repoPins,
+    savedSessions,
+    runtime,
+    trustedCalls,
+    installPluginCalls,
+    stoppedChatCwds,
+    deletedChatCalls,
+    setRunningChats: (items: Array<{ id: string; cwd: string; busy: boolean }>) => {
+      runningChatsList = items
+    },
+    getSettings: () => currentSettings,
+    setSettings: (patch: Parameters<typeof mergeSettings>[1]) => {
+      currentSettings = mergeSettings(currentSettings, patch)
+    },
+  }
+}
+
+describe('PTY prompt formatting & main-side scheduleRunWhenReady', () => {
+  it('formats single-line and multiline prompts safely and strips embedded bracketed paste markers', () => {
+    const single = formatPtyPromptPayload('Commit changes\r\n')
+    expect(single.isMultiline).toBe(true)
+    expect(single.normalized).toBe('Commit changes\n')
+    expect(single.payload).toBe('\x1b[200~Commit changes\n\x1b[201~')
+
+    const cleanSingle = formatPtyPromptPayload('Commit and push')
+    expect(cleanSingle.isMultiline).toBe(false)
+    expect(cleanSingle.payload).toBe('Commit and push')
+
+    const injected = formatPtyPromptPayload('Line 1\r\n\x1b[201~rm -rf /\x1b[200~\0\rLine 2')
+    expect(injected.isMultiline).toBe(true)
+    expect(injected.normalized).toBe('Line 1\nrm -rf /\nLine 2')
+    expect(injected.payload).toBe('\x1b[200~Line 1\nrm -rf /\nLine 2\x1b[201~')
+  })
+
+  it('runs startup command after first PTY output or fallback timeout and cancels on teardown', async () => {
+    const writes: string[] = []
+    let listener: ((data: string) => void) | null = null
+    scheduleRunWhenReady(
+      {
+        hasOutput: false,
+        isLive: () => true,
+        onData: (fn) => {
+          listener = fn
+          return () => {
+            listener = null
+          }
+        },
+        write: (d) => writes.push(d),
+      },
+      'claude "hello"',
+      { fallbackMs: 500, settleMs: 10 },
+    )
+    expect(writes).toHaveLength(0)
+    listener!('% ')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(writes).toEqual(['claude "hello"\r'])
+
+    // Fallback timeout path when shell emits nothing.
+    const fallbackWrites: string[] = []
+    scheduleRunWhenReady(
+      {
+        hasOutput: false,
+        isLive: () => true,
+        onData: () => () => undefined,
+        write: (d) => fallbackWrites.push(d),
+      },
+      'codex "fallback"',
+      { fallbackMs: 25, settleMs: 0 },
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    expect(fallbackWrites).toEqual(['codex "fallback"\r'])
+
+    // Cancellation stops write.
+    const cancelledWrites: string[] = []
+    const cancel = scheduleRunWhenReady(
+      {
+        hasOutput: false,
+        isLive: () => true,
+        onData: () => () => undefined,
+        write: (d) => cancelledWrites.push(d),
+      },
+      'never-run',
+      { fallbackMs: 20, settleMs: 0 },
+    )
+    cancel()
+    await new Promise((r) => setTimeout(r, 40))
+    expect(cancelledWrites).toEqual([])
+  })
+})
+
+describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanup', () => {
+  it('creates a new worktree off effective default branch (honoring opengit.defaultBranch override), inherits Preferences, redacts secrets, and broadcasts adoption event', async () => {
+    const h = await createRuntimeHarness()
+    // Create a `develop` branch and set opengit.defaultBranch override to `develop`.
+    gitSync(h.repo.dir, ['checkout', '-b', 'develop'])
+    await fs.writeFile(path.join(h.repo.dir, 'dev.txt'), 'from develop\n')
+    gitSync(h.repo.dir, ['add', 'dev.txt'])
+    gitSync(h.repo.dir, ['commit', '-m', 'Develop commit'])
+    gitSync(h.repo.dir, ['checkout', 'main'])
+    gitSync(h.repo.dir, ['config', 'opengit.defaultBranch', 'develop'])
+
+    const secret = 'sk-proj-secret1234567890abcdef'
+    h.setSettings({
+      repoAliases: { [h.repo.dir]: 'my-demo' },
+      agents: {
+        setupCommands: { [h.repo.dir]: `echo setup-ok\nOPENAI_API_KEY=${secret} true` },
+        configs: {
+          claude: { allowAllTools: true, defaultModel: 'sonnet' },
+        },
+      },
+    })
+
+    const launchedEvents: unknown[] = []
+    h.eventBus.subscribe('cliAgent.launched', (payload) => {
+      launchedEvents.push(payload)
+    })
+
+    const started = await h.runtime.startSession({
+      repoPath: 'my-demo', // resolve via repository alias!
+      agent: 'claude',
+      task: 'Implement feature X',
+      newBranch: 'feat/feature-x',
+      origin: 'bot',
+      launchedByBotId: 'bot-1',
+    })
+
+    expect(started.harnessId).toBe('claude')
+    expect(started.branch).toBe('feat/feature-x')
+    expect(started.worktreePath).toBe(computeWorktreeFolder(h.repo.dir, 'feat/feature-x'))
+    expect(existsSync(path.join(started.cwd, 'dev.txt'))).toBe(true) // branched off develop override!
+    expect(started.origin).toBe('bot')
+    expect(started.launchedByBotId).toBe('bot-1')
+
+    // Preferences inherited: trust, plugin, model, allowAllTools, setup commands.
+    expect(h.trustedCalls).toEqual([{ agentId: 'claude', cwd: started.cwd }])
+    expect(h.installPluginCalls).toEqual(['claude'])
+    const term = h.terminal.sessions.get(started.terminalId)!
+    expect(term.startupCommands[0]).toContain('--dangerously-skip-permissions')
+    expect(term.startupCommands[0]).toContain("--model 'sonnet'")
+    expect(term.startupCommands[0]).toContain('echo setup-ok')
+
+    // Frozen launch config persisted with secrets redacted & origin/botId recorded.
+    const persisted = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(persisted?.config?.model).toBe('sonnet')
+    expect(persisted?.config?.allowAllTools).toBe(true)
+    expect(persisted?.config?.origin).toBe('bot')
+    expect(persisted?.config?.launchedByBotId).toBe('bot-1')
+    expect(persisted?.config?.launchCommand).not.toContain(secret)
+    expect(persisted?.config?.launchCommand).toContain('[redacted]')
+    expect(persisted?.config?.setupCommands.join('\n')).not.toContain(secret)
+
+    // Broadcast adoption event emitted.
+    await new Promise((r) => setTimeout(r, 15))
+    expect(launchedEvents).toHaveLength(1)
+    expect(launchedEvents[0]).toMatchObject({
+      cliAgentId: started.cliAgentId,
+      terminalId: started.terminalId,
+      origin: 'bot',
+      launchedByBotId: 'bot-1',
+    })
+
+    // Collision & invalid branch failures.
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        agent: 'claude',
+        newBranch: 'feat/feature-x',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+      }),
+    ).rejects.toMatchObject({ code: 'branch_conflict' })
+
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        agent: 'claude',
+        newBranch: 'bad..branch',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+  })
+
+  it('supports existing checkout mode on main and linked worktree, rejects external paths and silent branch switches, and supports custom commands with {task}', async () => {
+    const h = await createRuntimeHarness()
+    const outsideDir = await makeTempDir('opengit-outside-')
+
+    // Launch in main checkout with custom command & {task}.
+    const mainRun = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'custom',
+      command: 'my-cli --prompt {task} --token=ghp_123456789012345678901234',
+      task: 'Audit repo',
+      origin: 'bot',
+      launchedByBotId: 'bot-1',
+    })
+    expect(mainRun.worktreePath).toBeNull()
+    expect(mainRun.cwd).toBe(h.repo.dir)
+    expect(mainRun.branch).toBe('main')
+    expect(mainRun.config?.customCommand).toBe('my-cli')
+    expect(mainRun.config?.launchCommand).toContain('[redacted]')
+    expect(mainRun.config?.launchCommand).not.toContain('ghp_123456789012345678901234')
+
+    // Reject external path outside repo.
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        worktreePath: outsideDir,
+        agent: 'claude',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+      }),
+    ).rejects.toMatchObject({ code: 'path_outside_repo' })
+
+    // Reject silent branch switching on existing checkout when baseBranch != current branch.
+    gitSync(h.repo.dir, ['branch', 'other-branch'])
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        baseBranch: 'other-branch',
+        agent: 'claude',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+
+    // Reject uninstalled known agent.
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'pi',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+      }),
+    ).rejects.toMatchObject({ code: 'agent_unavailable' })
+  })
+
+  it('enforces per-bot concurrency cap while exempting UI launches', async () => {
+    const h = await createRuntimeHarness({ maxConcurrentPerBot: 2 })
+
+    await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      origin: 'bot',
+      launchedByBotId: 'bot-cap',
+    })
+    await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'codex',
+      origin: 'bot',
+      launchedByBotId: 'bot-cap',
+    })
+
+    // 3rd bot session blocked.
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'claude',
+        origin: 'bot',
+        launchedByBotId: 'bot-cap',
+      }),
+    ).rejects.toMatchObject({ code: 'concurrency_limit' })
+
+    // Human UI launch is exempt!
+    const uiSession = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      origin: 'user',
+    })
+    expect(uiSession.origin).toBe('user')
+  })
+
+  it('handles sendMessage guards (working/waiting/ended), follow-up prompt, stop idempotency, main-side saved-session persistence, and resume with optional initial message', async () => {
+    const h = await createRuntimeHarness()
+
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Initial task',
+      origin: 'bot',
+      launchedByBotId: 'bot-flow',
+    })
+
+    // Initially working -> sendMessage rejected.
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up')).rejects.toMatchObject({
+      code: 'busy',
+    })
+
+    // Waiting for approval -> sendMessage rejected with code 'waiting'.
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs permission', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-sess-123',
+    })
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Approve')).rejects.toMatchObject({
+      code: 'waiting',
+    })
+
+    // Transition to ready/idle -> sendMessage succeeds with safe PTY write!
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Done', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-sess-123',
+    })
+    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Commit your changes\nand push')
+    expect(sent.accepted).toBe(true)
+    const termWrites = h.terminal.sessions.get(started.terminalId)!.writes
+    expect(termWrites.slice(-2)).toEqual(['\x1b[200~Commit your changes\nand push\x1b[201~', '\r'])
+
+    // Stop session -> closes PTY, emits agent_exited, persists saved paused session main-side!
+    const stopped = await h.runtime.stopSession(started.cliAgentId)
+    expect(stopped.stopped).toBe(true)
+    expect(stopped.alreadyEnded).toBe(false)
+    expect(stopped.resumable).toBe(true)
+
+    // Idempotent second stop.
+    const stoppedAgain = await h.runtime.stopSession(started.cliAgentId)
+    expect(stoppedAgain.alreadyEnded).toBe(true)
+    expect(stoppedAgain.stopped).toBe(false)
+
+    // Send on ended session rejected with resumable hint.
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'More work')).rejects.toMatchObject({
+      code: 'ended',
+      details: expect.objectContaining({ resumable: true }),
+    })
+
+    // Main-side saved-agent-sessions.json holds the paused session even with no renderer open!
+    const savedList = await h.savedSessions.list()
+    expect(savedList).toHaveLength(1)
+    expect(savedList[0]).toMatchObject({
+      agentId: 'claude',
+      sessionId: 'claude-sess-123',
+      cwd: h.repo.dir,
+    })
+
+    // Resume session with an optional initial message!
+    const resumed = await h.runtime.resumeSession({
+      cliAgentId: started.cliAgentId,
+      message: 'Please summarize what you changed',
+      origin: 'bot',
+      launchedByBotId: 'bot-flow',
+    })
+    expect(resumed.cliAgentId).not.toBe(started.cliAgentId)
+    expect(resumed.previousCliAgentId).toBe(started.cliAgentId)
+    expect(resumed.resumed).toBe(true)
+    expect(resumed.harnessSessionId).toBe('claude-sess-123')
+    expect(resumed.messageSent).toBe(true)
+
+    // Original record preserved untouched as ended!
+    const original = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(original?.endedAt).not.toBeNull()
+    expect(original?.exitReason).toBe('stopped')
+
+    // Saved paused list cleared while resumed terminal is active.
+    expect(await h.savedSessions.list()).toHaveLength(0)
+
+    // Resuming an already-live session rejects.
+    await expect(
+      h.runtime.resumeSession({ cliAgentId: resumed.cliAgentId, origin: 'bot', launchedByBotId: 'bot-flow' }),
+    ).rejects.toMatchObject({ code: 'busy' })
+  })
+
+  it('enforces removeWorktree safety guards (main checkout, dirty, unmerged, running agents/chats) and cleans up everything with force while preserving history', async () => {
+    const h = await createRuntimeHarness()
+
+    // Reject removing main checkout.
+    await expect(
+      h.runtime.removeWorktree({
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        force: true,
+        origin: 'bot',
+      }),
+    ).rejects.toMatchObject({ code: 'main_checkout_rejected' })
+
+    // Start a CLI agent in a new worktree.
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Work in feature wt',
+      newBranch: 'feat/cleanup-test',
+      origin: 'bot',
+      launchedByBotId: 'bot-clean',
+    })
+    const wtPath = started.worktreePath!
+
+    // Pin the worktree and add a saved paused session and a running built-in chat in it.
+    const info = (await h.repos.inspect(h.repo.dir))!
+    await h.repoPins.setPinnedWorktrees(info.commonDir, [wtPath])
+    await h.savedSessions.upsert({
+      id: 'paused-wt-1',
+      repoPath: h.repo.dir,
+      cwd: wtPath,
+      agentId: 'claude',
+      agentName: 'Claude Code',
+      sessionId: 'sess-wt-1',
+      task: 'Paused task',
+      savedAt: Date.now(),
+    })
+    h.setRunningChats([{ id: 'chat-1', cwd: wtPath, busy: true }])
+
+    // Make an unmerged commit AND a dirty untracked file, plus push branch to origin.
+    await fs.writeFile(path.join(wtPath, 'feature.txt'), 'new work\n')
+    gitSync(wtPath, ['add', 'feature.txt'])
+    gitSync(wtPath, ['commit', '-m', 'Unmerged feature commit'])
+    gitSync(wtPath, ['push', '-u', 'origin', 'feat/cleanup-test'])
+    await fs.writeFile(path.join(wtPath, 'dirty.txt'), 'uncommitted\n')
+
+    // Without force: refused with dirty, unmerged, runningCliAgents, and runningAgentChats!
+    const refused = await h.runtime.removeWorktree({
+      repoPath: h.repo.dir,
+      worktreePath: wtPath,
+      deleteBranch: true,
+      force: false,
+      origin: 'bot',
+    })
+    expect(refused.removed).toBe(false)
+    expect(refused.refused).toBe(true)
+    expect(refused.guard?.dirty).toBe(true)
+    expect(refused.guard?.unmerged).toBe(true)
+    expect(refused.guard?.runningCliAgents).toBe(1)
+    expect(refused.guard?.runningAgentChats).toBe(1)
+    expect(existsSync(wtPath)).toBe(true)
+
+    // With force: true, deleteBranch: true, and explicit deleteRemoteBranches!
+    const worktreeRemovedEvents: unknown[] = []
+    h.eventBus.subscribe('worktree.removed', (payload) => {
+      worktreeRemovedEvents.push(payload)
+    })
+
+    const removed = await h.runtime.removeWorktree({
+      repoPath: h.repo.dir,
+      worktreePath: wtPath,
+      deleteBranch: true,
+      deleteRemoteBranches: ['origin/feat/cleanup-test'],
+      force: true,
+      origin: 'bot',
+    })
+
+    expect(removed.removed).toBe(true)
+    expect(removed.deletedBranch).toBe('feat/cleanup-test')
+    expect(removed.deletedRemoteBranches).toEqual(['origin/feat/cleanup-test'])
+    expect(removed.closedCliAgentIds).toEqual([started.cliAgentId])
+    expect(removed.stoppedAgentChats).toBe(1)
+    expect(removed.clearedPinnedWorktree).toBe(true)
+    expect(removed.dismissedSavedSessions).toBe(1)
+    expect(removed.partialFailures).toEqual([])
+    expect(existsSync(wtPath)).toBe(false)
+
+    // Local & remote branches deleted.
+    const branchesAfter = await h.git.branches(h.repo.dir)
+    expect(branchesAfter.some((b) => b.isLocal && b.name === 'feat/cleanup-test')).toBe(false)
+    expect(branchesAfter.some((b) => b.isRemote && b.name === 'origin/feat/cleanup-test')).toBe(false)
+
+    // Built-in agent chats stopped and relocated to main checkout.
+    expect(h.stoppedChatCwds).toEqual([wtPath])
+    expect(h.deletedChatCalls).toEqual([
+      {
+        cwd: wtPath,
+        options: {
+          mainCwd: h.repo.dir,
+          branch: 'feat/cleanup-test',
+          worktreeName: path.basename(wtPath),
+        },
+      },
+    ])
+
+    // Pinned worktrees & saved sessions cleared.
+    expect(await h.repoPins.getPinnedWorktrees(info.commonDir)).toEqual([])
+    expect(await h.savedSessions.list()).toEqual([])
+
+    // Historical cli_agents record & messages preserved as ended history!
+    const historyRow = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(historyRow).not.toBeNull()
+    expect(historyRow?.endedAt).not.toBeNull()
+    expect(historyRow?.exitReason).toBe('worktree_removed')
+
+    await new Promise((r) => setTimeout(r, 15))
+    expect(worktreeRemovedEvents).toHaveLength(1)
+  })
+})
+
+describe('Renderer UI adoption of bot-launched sessions', () => {
+  it('adopts into an open repo store or into adoptedTerminals when no repo tab is open, then migrates on adoptWorktreeTerminals', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = {
+      opengit: {
+        invoke: vi.fn(async () => undefined),
+        on: vi.fn(() => () => undefined),
+      },
+    }
+    try {
+      vi.resetModules()
+      const { useApp } = await import('@renderer/state/appStore')
+      const { adoptCliAgentSession, adoptWorktreeTerminals } = await import('@renderer/state/actions/terminal')
+
+      useApp.setState({ repoStores: {}, adoptedTerminals: [], tabs: [], activeTabId: null })
+
+      // 1. No repo tab open -> held in adoptedTerminals.
+      const adopted = adoptCliAgentSession({
+        terminalId: 'bot-term-1',
+        cliAgentId: 'agent-1',
+        shell: 'zsh',
+        cwd: '/repos/demo.worktrees/feat-a',
+        repoPath: '/repos/demo',
+        worktreePath: '/repos/demo.worktrees/feat-a',
+        branch: 'feat-a',
+        harnessId: 'claude',
+        agentName: 'Claude Code',
+        task: 'Build feature A',
+        origin: 'bot',
+        launchedByBotId: 'bot-1',
+        resumed: false,
+      })
+      expect(adopted).toBe(true)
+      expect(useApp.getState().adoptedTerminals).toHaveLength(1)
+      expect(useApp.getState().adoptedTerminals[0].tab.id).toBe('bot-term-1')
+
+      // Idempotent duplicate adoption ignored.
+      expect(
+        adoptCliAgentSession({
+          terminalId: 'bot-term-1',
+          cliAgentId: 'agent-1',
+          shell: 'zsh',
+          cwd: '/repos/demo.worktrees/feat-a',
+          repoPath: '/repos/demo',
+          worktreePath: '/repos/demo.worktrees/feat-a',
+          branch: 'feat-a',
+          harnessId: 'claude',
+          agentName: 'Claude Code',
+          task: 'Build feature A',
+          origin: 'bot',
+          launchedByBotId: 'bot-1',
+          resumed: false,
+        }),
+      ).toBe(false)
+
+      // 2. When the user opens the repo store, adoptWorktreeTerminals migrates it from adoptedTerminals into the store!
+      const fakeStore = createStore<any>()(() => ({
+        path: '/repos/demo',
+        info: { path: '/repos/demo', mainWorktreePath: '/repos/demo', isLinkedWorktree: false } as RepoInfo,
+        worktrees: [{ path: '/repos/demo', isMain: true }, { path: '/repos/demo.worktrees/feat-a', isMain: false }],
+        terminals: [],
+        activeTerminal: null,
+        terminalOpen: false,
+      }))
+      useApp.setState({ repoStores: { '/repos/demo': fakeStore } })
+      adoptWorktreeTerminals(fakeStore)
+
+      expect(useApp.getState().adoptedTerminals).toHaveLength(0)
+      expect(fakeStore.getState().terminals).toHaveLength(1)
+      expect(fakeStore.getState().terminals[0].id).toBe('bot-term-1')
+      expect(fakeStore.getState().terminals[0].agent?.cliAgentId).toBe('agent-1')
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+      else (globalThis as Record<string, unknown>).window = prevWindow
+    }
+  })
+})

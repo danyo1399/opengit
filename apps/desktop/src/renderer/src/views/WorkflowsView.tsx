@@ -48,6 +48,7 @@ const PERMISSION_PRESETS: ReadonlyArray<{ pattern: string; label: string; descri
   { pattern: 'retrieval:*', label: 'Bot Retrieval & Workflows', description: 'Search bot rules/skills/history and manage workflows' },
   { pattern: 'communication:*', label: 'Bot Communication', description: 'Message other bots (requires runAsBotId)' },
   { pattern: 'agent-management:*', label: 'Sub-bot Management (mutating)', description: 'Create/stop sub-bots (requires runAsBotId)' },
+  { pattern: 'cli-agents:*', label: 'CLI Agents (mutating)', description: 'Start, message, inspect, resume, stop, and clean up managed CLI agents' },
 ]
 
 const STARTER_WORKFLOW_CODE = `// Code-mode durable workflow (QuickJS-WASI sandbox)

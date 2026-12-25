@@ -1,6 +1,7 @@
 /** Linked worktrees: a second checkout of the repository in its own folder. */
 import type { Branch, Worktree } from '@opengit/core'
 import type { DeleteForCwdOptions } from '@shared/api'
+import type { WorktreeRemovedEvent } from '@shared/cliAgents'
 import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
 import { isTerminalAgentRunning } from '@shared/runningAgents'
@@ -302,6 +303,57 @@ export async function addWorktreeFromBranch(store: StoreApi<RepoState>, branch: 
   })
 }
 
+/** Settle open tabs, terminals, running chats, and stores when a linked worktree is removed by the main-process runtime. */
+export async function handleExternalWorktreeRemoved(event: WorktreeRemovedEvent): Promise<void> {
+  const { worktreePath, repoPath: mainPath, closedTerminalIds } = event
+  const closedSet = new Set(closedTerminalIds)
+  const app = useApp.getState()
+
+  for (const [repoPath, repoStore] of Object.entries(app.repoStores ?? {})) {
+    for (const tab of repoStore.getState().terminals) {
+      if (closedSet.has(tab.id) || isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) {
+        closeTerminal(repoStore, tab.id)
+      }
+    }
+  }
+  if (app.adoptedTerminals?.length) {
+    useApp.setState((state) => ({
+      adoptedTerminals: state.adoptedTerminals.filter(
+        (entry) => !closedSet.has(entry.tab.id) && !isSameOrSubpath(entry.tab.cwd ?? entry.repoPath, worktreePath),
+      ),
+    }))
+  }
+
+  useRunningChats.getState().clearForCwd(worktreePath)
+
+  const openTabForRemoved = app.tabs?.find(
+    (item): item is Extract<Tab, { kind: 'repo' }> => item.kind === 'repo' && samePath(item.repoPath, worktreePath),
+  )
+  const commonDir = openTabForRemoved?.commonDir ?? app.repoStores?.[worktreePath]?.getState().info?.commonDir
+  if (openTabForRemoved && !samePath(mainPath, worktreePath)) {
+    await app.openRepo(mainPath, { activate: false, replaceRepoPath: worktreePath })
+  }
+  const latestApp = useApp.getState()
+  const remainingTab = latestApp.tabs?.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
+  if (remainingTab) latestApp.closeTab(remainingTab.id)
+  latestApp.forgetRepoStore?.(worktreePath)
+
+  const postApp = useApp.getState()
+  const storesToRefresh = new Set<StoreApi<RepoState>>()
+  for (const [openPath, openStore] of Object.entries(postApp.repoStores ?? {})) {
+    if (samePath(openPath, worktreePath)) continue
+    const openInfo = openStore.getState().info
+    if (
+      samePath(openPath, mainPath) ||
+      (commonDir && openInfo?.commonDir && samePath(openInfo.commonDir, commonDir)) ||
+      (openInfo?.mainWorktreePath && samePath(openInfo.mainWorktreePath, mainPath))
+    ) {
+      storesToRefresh.add(openStore)
+    }
+  }
+  await Promise.all([...storesToRefresh].map((target) => target.getState().refresh('refs')))
+}
+
 export async function removeWorktree(store: StoreApi<RepoState>, worktree: Worktree): Promise<boolean> {
   const runningAgents = await runningAgentsInWorktree(worktree.path)
   const warning = runningWorktreeAgentsWarning(runningAgents)
@@ -320,6 +372,33 @@ export async function removeWorktree(store: StoreApi<RepoState>, worktree: Workt
   const removingCurrent = samePath(worktree.path, state.path)
   const closedSessions = closeWorktreeTerminals(worktree.path)
   await stopWorktreeAgentChats(worktree.path)
+  if (api.cliAgents?.removeWorktree) {
+    try {
+      const res = await api.cliAgents.removeWorktree({
+        repoPath: targetRepo,
+        worktreePath: worktree.path,
+        deleteBranch: false,
+        force: choice,
+        origin: 'user',
+      })
+      if (res.refused) {
+        if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
+        reportError(new Error(res.guard?.reasons.join(' ') || 'Worktree has uncommitted or unpushed changes.'), 'Remove worktree')
+        if (!removingCurrent) await store.getState().refresh('worktree')
+        return false
+      }
+      for (const failure of res.partialFailures) {
+        reportError(new Error(failure.error), `${failure.step}: ${failure.target}`)
+      }
+    } catch (error) {
+      if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
+      reportError(error, 'Remove worktree')
+      if (!removingCurrent) await store.getState().refresh('worktree')
+      return false
+    }
+    await settleRemovedWorktree(store, worktree.path, targetRepo, { branch: worktree.branch, worktreeName: worktree.name })
+    return true
+  }
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
   } catch (error) {
@@ -378,6 +457,36 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
   if (choice === null) return false
   const closedSessions = closeWorktreeTerminals(worktree.path)
   await stopWorktreeAgentChats(worktree.path)
+  if (api.cliAgents?.removeWorktree) {
+    let ok = true
+    try {
+      const res = await api.cliAgents.removeWorktree({
+        repoPath: targetRepo,
+        worktreePath: worktree.path,
+        deleteBranch: true,
+        deleteRemoteBranches: choice.remotes.map((remote) => remote.name),
+        force: choice.force,
+        origin: 'user',
+      })
+      if (res.refused) {
+        if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
+        reportError(new Error(res.guard?.reasons.join(' ') || 'Worktree has uncommitted or unpushed changes.'), 'Remove worktree')
+        if (!removingCurrent) await store.getState().refresh('worktree')
+        return false
+      }
+      for (const failure of res.partialFailures) {
+        ok = false
+        reportError(new Error(failure.error), `${failure.step}: ${failure.target}`)
+      }
+    } catch (error) {
+      if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
+      reportError(error, 'Remove worktree')
+      if (!removingCurrent) await store.getState().refresh('worktree')
+      return false
+    }
+    await settleRemovedWorktree(store, worktree.path, targetRepo, { branch: branchName || worktree.branch, worktreeName: worktree.name })
+    return ok
+  }
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice.force })
   } catch (error) {
