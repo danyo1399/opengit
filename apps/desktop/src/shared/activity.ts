@@ -82,6 +82,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   cliAgents: 'CLI Agents',
   database: 'Database',
   queues: 'Queues',
+  jobs: 'Background jobs',
 }
 
 const PATH_FIRST_ARG_METHODS: ReadonlySet<string> = new Set([
@@ -243,6 +244,10 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'MCP sign-in', detail: typeof args[0] === 'string' ? args[0] : '' }
     case 'mcp.signOut':
       return { scope: 'application', label: 'MCP sign-out', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'jobs.cancel':
+      return { scope: 'application', label: 'Cancelled background job', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'jobs.retry':
+      return { scope: 'application', label: 'Retried background job', detail: typeof args[0] === 'string' ? args[0] : '' }
     default:
       return null
   }

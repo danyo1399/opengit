@@ -30,6 +30,7 @@ import type {
   SecretUpdateDescriptionInput,
 } from './secrets'
 import type { McpListResult } from './mcp'
+import type { JobsChangedPayload } from './jobs'
 
 export type {
   GitHubIssueFilter,
@@ -1012,6 +1013,7 @@ export type MenuAction =
   | 'close-tab'
   | 'preferences'
   | 'activity'
+  | 'jobs'
   | 'launchpad'
   | 'repo-management'
   | 'database'
@@ -1192,4 +1194,6 @@ export interface AppEvents {
   'secrets:changed': SecretsListResult
   /** Profile MCP server configuration or connection status changed. */
   'mcp:changed': McpListResult
+  /** Background jobs list or a job's state changed in the active profile. */
+  'jobs:changed': JobsChangedPayload
 }

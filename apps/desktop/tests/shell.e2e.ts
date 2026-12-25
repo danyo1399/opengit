@@ -20,7 +20,7 @@ describe('application shell', () => {
     expect(menus).toEqual(['opengit', 'File', 'Edit', 'View', 'Window', 'Help'])
 
     const view = await electron.evaluate(({ Menu }) => Menu.getApplicationMenu()!.getMenuItemById('view')!.submenu!.items.map((item) => item.label))
-    expect(view.slice(0, 5)).toEqual(['Launchpad', 'Fuzzy finder…', 'Terminal', 'Activity log', 'Toggle light/dark theme'])
+    expect(view.slice(0, 6)).toEqual(['Launchpad', 'Fuzzy finder…', 'Terminal', 'Activity log', 'Background jobs', 'Toggle light/dark theme'])
 
     // Activating "Toggle light/dark theme" as the menu does switches the theme in the window.
     await electron.evaluate(({ BrowserWindow, Menu }) => {

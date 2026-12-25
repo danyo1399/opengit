@@ -45,6 +45,7 @@ import { recordActivity, recordActivityError, setExtendedActivityLog } from './a
 import { recordDatabaseAlert } from './db/alerts'
 import { createSharedOpengitDb } from './db/opengitDb'
 import { createQueuesService, type QueuesService } from './queues'
+import { createJobsService, NonRetryableJobError, type JobsService } from './jobs'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit } from './tooling'
@@ -58,6 +59,8 @@ export interface ApiHandle {
   repos: RepoManager
   /** Durable message queues service backed by `opengit.sqlite`. */
   queues: QueuesService
+  /** Durable background jobs service backed by `opengit.sqlite`. */
+  jobs: JobsService
   /** Stop watching every repository and shut down background services cleanly. */
   shutdown: () => void
 }
@@ -164,6 +167,73 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const queues = createQueuesService({
     sharedDb: sharedOpengitDb,
   })
+  const jobs = createJobsService({
+    sharedDb: sharedOpengitDb,
+    onChanged: (payload) => broadcast('jobs:changed', payload),
+  })
+  const testJobsLog = process.env.OPENGIT_TEST_JOBS_LOG
+  if (testJobsLog || process.env.OPENGIT_TEST_JOBS_FIXTURE === '1') {
+    const appendTestJobLog = (entry: Record<string, unknown>): void => {
+      if (!testJobsLog) return
+      mkdirSync(path.dirname(testJobsLog), { recursive: true })
+      appendFileSync(testJobsLog, `${JSON.stringify(entry)}\n`, 'utf8')
+    }
+    const waitWithAbort = (ms: number, signal: AbortSignal): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        if (signal.aborted) {
+          resolve(false)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          resolve(false)
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(true)
+        }, ms)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+
+    jobs.register<{
+      botName?: string
+      filename?: string
+      target?: string
+      holdMs?: number
+      failMessage?: string
+      failOnFirstRun?: boolean
+      nonRetryable?: boolean
+      summary?: string
+    }>('test.work', {
+      label: 'Test background job',
+      description: 'Deterministic E2E fixture job kind',
+      concurrency: 2,
+      maxAttempts: 3,
+      describeTarget: (payload) => {
+        if (payload?.botName && payload?.filename) return `${payload.botName} · ${payload.filename}`
+        return payload?.target ?? null
+      },
+      handler: async (payload, ctx) => {
+        const holdMs = typeof payload?.holdMs === 'number' && payload.holdMs > 0 ? payload.holdMs : 0
+        if (holdMs > 0) {
+          const completed = await waitWithAbort(holdMs, ctx.signal)
+          if (!completed) {
+            appendTestJobLog({ id: ctx.jobId, kind: ctx.kind, attempt: ctx.attempt, status: 'aborted', at: Date.now() })
+            return
+          }
+        }
+        if (payload?.failMessage) {
+          if (payload.nonRetryable) {
+            throw new NonRetryableJobError(payload.failMessage)
+          }
+          throw new Error(payload.failMessage)
+        }
+        const summary = payload?.summary ?? 'Completed'
+        appendTestJobLog({ id: ctx.jobId, kind: ctx.kind, attempt: ctx.attempt, status: 'done', summary, at: Date.now() })
+        return { summary }
+      },
+    })
+  }
   const testQueueConsumerLog = process.env.OPENGIT_TEST_QUEUE_CONSUMER_LOG
   if (testQueueConsumerLog) {
     const testQueueName = process.env.OPENGIT_TEST_QUEUE_NAME?.trim() || 'test.e2e'
@@ -423,13 +493,15 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     cliAgents: cliAgentsService.cliAgentsApi,
     database: databaseService.api,
     queues: queues.api,
+    jobs: jobs.api,
   }
 
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
-  // Phase 2 startup: recover prior claims, prune expired terminal rows, and start registered consumers.
+  // Phase 2 startup: recover prior claims, prune expired terminal rows, and start registered consumers/workers.
   queues.start()
+  jobs.start()
   updaterRef.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
@@ -443,6 +515,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   return {
     repos,
     queues,
+    jobs,
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
       updaterRef?.stop()
@@ -450,6 +523,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopAzureTokenRefreshTimer()
       terminal.shutdown()
       setAgentStatusListener(null)
+      jobs.shutdown()
       queues.shutdown()
       cliAgentsService.shutdown()
       sharedOpengitDb.close()

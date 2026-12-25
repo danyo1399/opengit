@@ -142,11 +142,11 @@ describe('opengit.sqlite v2 -> v3 migration for queue_messages', () => {
     raw.prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)').run('stream-v2', 'cli_agent', 1000)
     raw.close()
 
-    // Reopen through openOpengitDb -> upgrades v2 -> v3.
+    // Reopen through openOpengitDb -> upgrades v2 -> latest schema (>= v3).
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(3)
-    expect(upgraded.getSchemaVersion()).toBe(3)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(3)
+    expect(upgraded.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(upgraded.getStream('stream-v2')).toEqual({ streamId: 'stream-v2', kind: 'cli_agent', createdAt: 1000 })
 
     const indexes = upgraded.rawDb

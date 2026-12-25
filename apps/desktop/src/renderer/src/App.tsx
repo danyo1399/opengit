@@ -42,6 +42,8 @@ import { RepoManagementView } from '@renderer/views/RepoManagementView'
 import { DatabaseView } from '@renderer/views/DatabaseView'
 import { ActivityView } from '@renderer/views/ActivityView'
 import { useActivity } from '@renderer/state/activityStore'
+import { BackgroundJobsView } from '@renderer/views/BackgroundJobsView'
+import { useJobs } from '@renderer/state/jobsStore'
 import { PreferencesView } from '@renderer/views/PreferencesView'
 import { RepoView } from '@renderer/views/RepoView'
 import { GalleryView } from '@renderer/views/dev/GalleryView'
@@ -94,6 +96,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'activity':
       app.showActivity()
+      break
+    case 'jobs':
+      app.showJobs()
       break
     case 'launchpad':
       app.showLaunchpad()
@@ -445,6 +450,7 @@ function App() {
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('mcp:changed', (state) => useMcp.getState().receive(state))
+  useAppEvent('jobs:changed', (payload) => useJobs.getState().receive(payload))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
@@ -508,6 +514,8 @@ function App() {
     content = <PreferencesView />
   } else if (activeTab.kind === 'activity') {
     content = <ActivityView />
+  } else if (activeTab.kind === 'jobs') {
+    content = <BackgroundJobsView />
   } else if (repoStore) {
     content = <RepoView key={activeTab.repoPath} store={repoStore} />
   }

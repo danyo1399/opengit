@@ -25,7 +25,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 3
+export const OPENGIT_SCHEMA_VERSION = 4
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -153,6 +153,46 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
           WHERE mutex_key IS NOT NULL AND state = 'claimed';
         CREATE INDEX IF NOT EXISTS idx_queue_partition
           ON queue_messages(queue, partition_key, id);
+      `)
+    },
+  },
+  {
+    version: 4,
+    description: 'Create jobs background jobs table and indexes',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS jobs (
+          id            TEXT PRIMARY KEY,
+          kind          TEXT NOT NULL,
+          payload       TEXT NOT NULL,
+          unique_key    TEXT UNIQUE,
+          scheduler_key TEXT,
+          mutex_key     TEXT,
+          state         TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+          priority      INTEGER NOT NULL DEFAULT 0,
+          attempts      INTEGER NOT NULL DEFAULT 0,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          run_at        INTEGER NOT NULL,
+          started_at    INTEGER,
+          finished_at   INTEGER,
+          last_error    TEXT,
+          result        TEXT,
+          lease_until   INTEGER,
+          claimed_by    TEXT,
+          created_at    INTEGER NOT NULL,
+          updated_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_claim
+          ON jobs(state, run_at, priority);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_scheduler_queued
+          ON jobs(scheduler_key)
+          WHERE scheduler_key IS NOT NULL AND state = 'queued';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_scheduler_running
+          ON jobs(scheduler_key)
+          WHERE scheduler_key IS NOT NULL AND state = 'running';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_mutex_running
+          ON jobs(mutex_key)
+          WHERE mutex_key IS NOT NULL AND state = 'running';
       `)
     },
   },
