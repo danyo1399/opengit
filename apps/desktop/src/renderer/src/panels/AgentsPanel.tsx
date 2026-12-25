@@ -5,7 +5,7 @@
  * folder, so the work goes on where it can be watched beside the graph.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
-import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Regex, Search, X, Zap } from 'lucide-react'
+import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, History, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Regex, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -199,6 +199,14 @@ function SessionRow({
         event.preventDefault()
         event.stopPropagation()
         openMenuAt(event.clientX, event.clientY, [
+          ...(tab.agent?.cliAgentId
+            ? [
+                {
+                  label: 'Inspect CLI session',
+                  onSelect: () => useApp.getState().showCliSessions(tab.agent!.cliAgentId!),
+                },
+              ]
+            : []),
           { label: 'Rename session…', onSelect: onRename },
           { type: 'separator' },
           { label: 'Close session', danger: true, onSelect: onClose },
@@ -948,6 +956,14 @@ export function AgentsPanel() {
           </span>
         )}
         <span className="og-agents__spacer" />
+        <IconButton
+          icon={History}
+          label="CLI Sessions"
+          tip="CLI Sessions: browse all recorded CLI agent sessions and transcripts"
+          size="sm"
+          onClick={() => useApp.getState().showCliSessions()}
+          data-testid="agents-cli-sessions"
+        />
         <IconButton
           icon={Plug}
           label="Agent plugins"

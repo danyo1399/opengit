@@ -1,0 +1,366 @@
+import { existsSync, promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, afterEach, describe, expect, test } from 'vitest'
+import { CLI_AGENT_STREAM_KIND, type CliAgentsSnapshot } from '../src/shared/cliAgents'
+import { MISSING_CONFIG_NOTICE } from '../src/shared/cliSessions'
+import { generateUuidV7 } from '../src/shared/uuid'
+import { OPENGIT_SCHEMA_VERSION } from '../src/main/db/opengitDb'
+import { openSqliteConnection } from '../src/main/db/sqlite'
+import { cleanupFixtures, createFixture } from './fixture'
+import { launchApp, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const cleanup of cleanups.splice(0)) await cleanup()
+})
+
+afterAll(async () => {
+  await cleanupFixtures()
+})
+
+async function openCliSessionsFromMenu(launched: LaunchedApp): Promise<void> {
+  await launched.electron.evaluate(({ BrowserWindow, Menu }) => {
+    const viewMenu = Menu.getApplicationMenu()!.getMenuItemById('view')!
+    const item = viewMenu.submenu!.items.find((entry) => entry.label === 'CLI Sessions')!
+    const win = BrowserWindow.getAllWindows()[0]
+    item.click(undefined as never, win, win.webContents)
+  })
+  await launched.page.getByTestId('cli-sessions-view').waitFor()
+}
+
+describe('Global CLI Sessions view E2E', () => {
+  test('captures full frozen launch config (with secret redaction), renders live transcript updates and final exit state, supports filters/search, displays legacy missing-config fallback, and persists across restart', async () => {
+    const largeToolOutput = `E2E_UNTRUNCATED_RESULT:${'Z'.repeat(3_500)}`
+    const releaseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-sessions-gate-'))
+    cleanups.push(() => fs.rm(releaseDir, { recursive: true, force: true }))
+    const releaseFile = path.join(releaseDir, 'release.flag')
+    const attachFile = path.join(releaseDir, 'notes.txt')
+    await fs.writeFile(attachFile, 'Attachment content for E2E\n')
+
+    const standInClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const at = args.indexOf('--settings')
+if (at < 0) { console.error('started without settings'); process.exit(2) }
+const settings = JSON.parse(fs.readFileSync(args[at + 1], 'utf8'))
+const transcriptDir = path.join(process.env.HOME, '.claude', 'projects', 'cli-sessions-e2e')
+fs.mkdirSync(transcriptDir, { recursive: true })
+const transcriptPath = path.join(transcriptDir, 'sess-live-1.jsonl')
+const toolOutputText = ${JSON.stringify(largeToolOutput)}
+const releasePath = ${JSON.stringify(releaseFile)}
+const appendLine = (obj) => fs.appendFileSync(transcriptPath, JSON.stringify(obj) + '\\n')
+const fireHook = (event, fields) => {
+  const hook = settings.hooks[event]?.[0]?.hooks?.[0]
+  if (!hook) return
+  const told = spawnSync(hook.command, hook.args ?? [], {
+    input: JSON.stringify({
+      session_id: 'sess-live-1',
+      cwd: process.cwd(),
+      transcript_path: transcriptPath,
+      hook_event_name: event,
+      ...fields,
+    }),
+    encoding: 'utf8',
+  })
+  if (told.status !== 0) {
+    console.error('hook failed for ' + event + ': ' + told.status + ' ' + told.stderr)
+    process.exit(4)
+  }
+}
+
+fireHook('SessionStart', { source: 'startup' })
+appendLine({ uuid: 'u-1', type: 'user', timestamp: '2026-12-26T10:00:00.000Z', message: { role: 'user', content: 'Review architecture and run checks' } })
+fireHook('UserPromptSubmit', { prompt: 'Review architecture and run checks' })
+spawnSync('sleep', ['0.25'])
+
+appendLine({
+  uuid: 'a-1',
+  type: 'assistant',
+  timestamp: '2026-12-26T10:00:01.000Z',
+  message: {
+    role: 'assistant',
+    stop_reason: 'tool_use',
+    content: [
+      { type: 'thinking', thinking: 'Let me inspect files first before concluding.' },
+      { type: 'text', text: 'Running directory check now.' },
+      { type: 'tool_use', id: 'toolu_live_1', name: 'Bash', input: { command: 'ls -la', description: 'List files' } },
+    ],
+  },
+})
+fireHook('PreToolUse', { tool_name: 'Bash', tool_use_id: 'toolu_live_1', tool_input: { command: 'ls -la', description: 'List files' } })
+spawnSync('sleep', ['0.25'])
+
+appendLine({
+  uuid: 'u-2',
+  type: 'user',
+  timestamp: '2026-12-26T10:00:02.000Z',
+  message: {
+    role: 'user',
+    content: [{ type: 'tool_result', tool_use_id: 'toolu_live_1', content: toolOutputText, is_error: false }],
+  },
+})
+fireHook('PostToolUse', { tool_name: 'Bash', tool_use_id: 'toolu_live_1', tool_response: toolOutputText })
+
+// Pause while live so the E2E test can inspect the active session and verify live append!
+const deadline = Date.now() + 20000
+while (!fs.existsSync(releasePath) && Date.now() < deadline) {
+  spawnSync('sleep', ['0.15'])
+}
+
+appendLine({
+  uuid: 'a-2',
+  type: 'assistant',
+  timestamp: '2026-12-26T10:00:05.000Z',
+  message: {
+    role: 'assistant',
+    stop_reason: 'end_turn',
+    content: [{ type: 'text', text: 'LIVE_FINAL_RESPONSE: All checks passed.' }],
+  },
+})
+fireHook('Stop', { last_assistant_message: 'LIVE_FINAL_RESPONSE: All checks passed.' })
+spawnSync('sleep', ['0.25'])
+fireHook('SessionEnd', { reason: 'completed' })
+`
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# cli sessions demo\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), standInClaude)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-sessions-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Configure model override, allow-all-tools, and setup commands (including a secret token to test redaction).
+    const secretToken = 'sk-proj-supersecret1234567890abcdef'
+    const realRepoPath = await fs.realpath(fixture.dir)
+    await page.evaluate(
+      async ({ repoPath, secret }) => {
+        await window.opengit.invoke('app.updateSettings', [
+          {
+            agents: {
+              defaultAgent: 'claude',
+              setupCommands: {
+                [repoPath]: `echo setup-ready\nOPENAI_API_KEY=${secret} true`,
+              },
+              configs: {
+                claude: {
+                  allowAllTools: true,
+                  defaultModel: 'claude-sonnet-4-5',
+                },
+              },
+            },
+          },
+        ])
+      },
+      { repoPath: realRepoPath, secret: secretToken },
+    )
+
+    // Launch a fully configured session in a new worktree via the Start an Agent Session dialog.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByTestId('start-agent-session').click()
+    await page.getByTestId('session-prompt').waitFor()
+    await page.getByTestId('session-prompt').fill('Review architecture and run checks')
+    await page.getByTestId('session-file-input').setInputFiles(attachFile)
+    await page.getByTestId('session-attachment-chip').waitFor()
+    await page.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    // Wait until the live session has recorded its initial tool_call + tool_result while still running!
+    await waitFor(
+      async () => {
+        const snap = await page.evaluate(() => window.opengit.invoke<CliAgentsSnapshot>('cliAgents.snapshot', []))
+        if (!snap.ok) return false
+        return snap.value.agents.some((a) => a.endedAt === null && a.messageCount >= 4)
+      },
+      (ok) => ok,
+      'live session to record initial multi-step messages',
+      25_000,
+    )
+
+    // Open CLI Sessions from the real Electron View menu.
+    await openCliSessionsFromMenu(app)
+    await page.getByTestId('cli-session-row').first().waitFor()
+    await page.getByTestId('cli-session-row').first().click()
+    await page.getByTestId('cli-session-header').waitFor()
+
+    // Verify live status badge, frozen launch configuration, secret redaction, and initial transcript.
+    await expect.poll(async () => page.getByTestId('cli-session-detail-status').innerText()).toBe('Working')
+    expect(await page.getByTestId('cli-session-config-model').innerText()).toContain('claude-sonnet-4-5')
+    expect(await page.getByTestId('cli-session-config-allow-all').innerText()).toBe('Enabled')
+    const setupText = await page.getByTestId('cli-session-config-setup').innerText()
+    expect(setupText).toContain('echo setup-ready')
+    expect(setupText).toContain('OPENAI_API_KEY=[redacted]')
+    expect(setupText).not.toContain(secretToken)
+    expect(await page.getByTestId('cli-session-config-attachments').innerText()).toContain('notes.txt')
+    expect(await page.getByTestId('cli-session-config-trust-paths').innerText()).toContain('.worktrees')
+    const launchCmd = await page.getByTestId('cli-session-launch-command').innerText()
+    expect(launchCmd).toContain('--dangerously-skip-permissions')
+    expect(launchCmd).toContain("--model 'claude-sonnet-4-5'")
+    expect(launchCmd).not.toContain(secretToken)
+
+    // Verify thinking block (collapsed by default -> expandable) & full untruncated paired tool output.
+    const thinking = page.getByTestId('cli-session-thinking').first()
+    await thinking.waitFor()
+    expect(await thinking.getAttribute('open')).toBeNull()
+    await thinking.locator('summary').click()
+    expect(await page.getByTestId('cli-session-thinking-body').first().innerText()).toContain(
+      'Let me inspect files first before concluding.',
+    )
+    expect(await page.getByTestId('cli-session-tool-output').first().innerText()).toBe(largeToolOutput)
+
+    // Release the stand-in agent so it emits its final response, turn completion, and SessionEnd live!
+    await fs.writeFile(releaseFile, 'go\n')
+
+    // Verify live append of final assistant message, turn completion marker, and final ended/exit info!
+    await page
+      .getByTestId('cli-session-transcript')
+      .getByText('LIVE_FINAL_RESPONSE: All checks passed.')
+      .waitFor({ timeout: 20_000 })
+    await page.getByTestId('cli-session-turn-marker').first().waitFor()
+    await expect.poll(async () => page.getByTestId('cli-session-detail-status').innerText()).toBe('Ended')
+    await page.getByTestId('cli-session-detail-exit').waitFor()
+    expect(await page.getByTestId('cli-session-detail-exit').innerText()).toContain('completed')
+
+    // Close app, seed a legacy session without config_json (with recorded messages), and relaunch to verify
+    // persistence across restart + legacy "Configuration not recorded" fallback + filters/search.
+    await app.close()
+    app = null
+
+    const dbPath = path.join(userDataDir, 'opengit.sqlite')
+    expect(existsSync(dbPath)).toBe(true)
+    const legacyId = generateUuidV7(Date.now() - 10_000)
+    const seed = openSqliteConnection(dbPath)
+    try {
+      seed.prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)').run(
+        legacyId,
+        CLI_AGENT_STREAM_KIND,
+        1_700_000_000_000,
+      )
+      const insertEv = seed.prepare(
+        'INSERT INTO events (stream_id, seq_in_stream, type, payload, at) VALUES (?, ?, ?, ?, ?)',
+      )
+      const r1 = insertEv.run(
+        legacyId,
+        1,
+        'agent_created',
+        JSON.stringify({
+          harnessId: 'codex',
+          repoPath: '/repos/legacy-repo',
+          worktreePath: null,
+          cwd: '/repos/legacy-repo',
+          branch: 'legacy-branch',
+          task: 'Legacy recorded task',
+          sessionName: 'Legacy Historical Session',
+          harnessSessionId: 'legacy-codex-1',
+          status: 'idle',
+          activity: null,
+        }),
+        1_700_000_000_000,
+      )
+      const r2 = insertEv.run(
+        legacyId,
+        2,
+        'agent_user_message',
+        JSON.stringify({ text: 'Legacy prompt text', turnId: 't-leg', sourceKey: 'leg-1' }),
+        1_700_000_001_000,
+      )
+      seed
+        .prepare(
+          `INSERT INTO cli_agents (
+            id, harness_id, repo_path, worktree_path, cwd, branch, task, session_name,
+            harness_session_id, status, activity, config_json, exit_code, exit_reason,
+            message_count, last_message_at, last_seq, created_at, updated_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          legacyId,
+          'codex',
+          '/repos/legacy-repo',
+          null,
+          '/repos/legacy-repo',
+          'legacy-branch',
+          'Legacy recorded task',
+          'Legacy Historical Session',
+          'legacy-codex-1',
+          'idle',
+          null,
+          1_700_000_001_000,
+          Number(r2.lastInsertRowid),
+          1_700_000_000_000,
+          1_700_000_002_000,
+          1_700_000_002_000,
+        )
+      seed
+        .prepare(
+          `INSERT INTO cli_agent_messages (
+            agent_id, event_seq, role, kind, text, status, turn_id, source_key, at
+          ) VALUES (?, ?, 'user', 'text', ?, 'done', 't-leg', 'leg-1', ?)`,
+        )
+        .run(legacyId, Number(r2.lastInsertRowid), 'Legacy prompt text', 1_700_000_001_000)
+      void r1
+    } finally {
+      seed.close()
+    }
+
+    // Relaunch and verify both sessions persist, filters work, and legacy row shows "Configuration not recorded".
+    app = await launchApp({ userDataDir, openPath: fixture.dir })
+    await app.page.getByTestId('repo-view').waitFor()
+    await openCliSessionsFromMenu(app)
+
+    await expect.poll(async () => app!.page.getByTestId('cli-session-row').count()).toBe(2)
+
+    // Filter by harness = codex -> only legacy session shown.
+    await app.page.getByTestId('cli-sessions-harness-filter').selectOption('codex')
+    await expect.poll(async () => app!.page.getByTestId('cli-session-row').count()).toBe(1)
+    await app.page.getByTestId('cli-session-row').first().click()
+    await app.page.getByTestId('cli-session-config-missing').waitFor()
+    expect(await app.page.getByTestId('cli-session-config-missing').innerText()).toContain(MISSING_CONFIG_NOTICE)
+    await app.page.getByText('Legacy prompt text').waitFor()
+
+    // Clear filter and search for the configured session.
+    await app.page.getByTestId('cli-sessions-clear-filters').click()
+    await expect.poll(async () => app!.page.getByTestId('cli-session-row').count()).toBe(2)
+    await app.page.getByTestId('cli-sessions-search').fill('Review architecture')
+    await expect.poll(async () => app!.page.getByTestId('cli-session-row').count()).toBe(1)
+    await app.page.getByTestId('cli-session-row').first().click()
+    await app.page
+      .getByTestId('cli-session-transcript')
+      .getByText('LIVE_FINAL_RESPONSE: All checks passed.')
+      .waitFor()
+    expect(await app.page.getByTestId('cli-session-config-model').innerText()).toContain('claude-sonnet-4-5')
+  })
+
+  test('renders degraded database banner cleanly when opengit.sqlite is from a newer schema version', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-sessions-degraded-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    const dbPath = path.join(userDataDir, 'opengit.sqlite')
+
+    // Seed an opengit.sqlite with a future user_version so recovery latches degraded mode cleanly.
+    const futureDb = openSqliteConnection(dbPath)
+    futureDb.exec(`PRAGMA user_version = ${OPENGIT_SCHEMA_VERSION + 10};`)
+    futureDb.close()
+
+    app = await launchApp({ userDataDir })
+    await app.page.getByTestId('welcome-view').waitFor()
+    await openCliSessionsFromMenu(app)
+
+    await app.page.getByTestId('cli-sessions-degraded-banner').waitFor()
+    expect(await app.page.getByTestId('cli-sessions-degraded-banner').innerText()).toContain('newer-version')
+    await app.page.getByText('CLI sessions unavailable').waitFor()
+  })
+})

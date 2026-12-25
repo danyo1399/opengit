@@ -22,7 +22,7 @@ export const AGENT_ATTENTION_LABELS: Record<AgentAttentionReason, string> = {
 export const ATTENTION_PULSE_DELAY_MS = 60_000
 
 export type RunningAgentSource =
-  | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentId?: string; agentName: string }
+  | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentId?: string; agentName: string; cliAgentId?: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId: string }
 
 export interface RunningAgentItem {

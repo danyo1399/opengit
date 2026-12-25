@@ -3,7 +3,9 @@ import { chmodSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
-import type { TerminalApi, TerminalHandle } from '../shared/api'
+import type { TerminalAgentOpenOptions, TerminalApi, TerminalHandle } from '../shared/api'
+import { buildResumeSessionCommand, buildSessionCommand } from '../shared/agents'
+import { buildCliAgentLaunchConfig, type CliAgentLaunchConfig } from '../shared/cliAgents'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
 import type { CliAgentTerminalHooks } from './cliAgents'
 import { recordActivityError } from './activity'
@@ -94,6 +96,68 @@ export interface CreateTerminalApiOptions {
   cliAgents?: CliAgentTerminalHooks
 }
 
+/**
+ * Capture a frozen, secret-redacted launch configuration snapshot from terminal open options
+ * and the generated agent-status settings path (if any).
+ */
+export function captureLaunchConfigForTerminal(
+  cwd: string,
+  agent: TerminalAgentOpenOptions,
+  statusSettings: string | undefined,
+  platform: string = process.platform,
+): CliAgentLaunchConfig {
+  const harnessId = agent.harnessId?.trim() || 'custom'
+  const launch = agent.launch
+  let launchCommand: string | null = launch?.launchCommand?.trim() || null
+  if (!launchCommand) {
+    if (launch?.resumed && agent.harnessSessionId) {
+      launchCommand = buildResumeSessionCommand(harnessId, agent.harnessSessionId, statusSettings, {
+        allowAllTools: launch.allowAllTools,
+        trustPaths: launch.trustPaths,
+        platform,
+      })
+    } else if (launch || harnessId !== 'custom') {
+      launchCommand = buildSessionCommand(
+        {
+          task: agent.task ?? '',
+          sessionName: agent.sessionName ?? undefined,
+          agent: harnessId,
+          command: launch?.customCommand ?? '',
+          setup: (launch?.setupCommands ?? []).join('\n'),
+          attachments: launch?.attachments,
+          promptFile: launch?.promptFile,
+        },
+        statusSettings,
+        {
+          cwd,
+          platform,
+          allowAllTools: launch?.allowAllTools,
+          trustPaths: launch?.trustPaths,
+          model: launch?.model ?? undefined,
+        },
+      )
+    }
+  }
+
+  return buildCliAgentLaunchConfig({
+    harnessId,
+    agentName: launch?.agentName ?? null,
+    customCommand: launch?.customCommand ?? null,
+    launchCommand,
+    model: launch?.model ?? null,
+    allowAllTools: launch?.allowAllTools,
+    setupCommands: launch?.setupCommands,
+    trustPaths: launch?.trustPaths,
+    attachments: launch?.attachments,
+    task: agent.task ?? null,
+    sessionName: agent.sessionName ?? null,
+    harnessSessionId: agent.harnessSessionId ?? null,
+    resumed: launch?.resumed,
+    hooksKind: agent.hooks ?? null,
+    hookSettingsCreated: Boolean(statusSettings),
+  })
+}
+
 /** The terminal API, and a way to end every shell, e.g. when the app quits. */
 export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api: TerminalApi; shutdown: () => void } {
   const cliAgents = options.cliAgents
@@ -164,6 +228,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
         }
         let cliAgentId: string | undefined
         if (agent?.harnessId || agent?.hooks) {
+          const config = captureLaunchConfigForTerminal(cwd, agent, status?.settings)
           const created = cliAgents?.createFromTerminal(id, {
             ...terminalContext,
             harnessId: agent.harnessId ?? 'custom',
@@ -171,6 +236,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api
             sessionName: agent.sessionName ?? null,
             harnessSessionId: agent.harnessSessionId ?? null,
             initialStatus: agent.initialStatus,
+            config,
           })
           cliAgentId = created?.id
         } else {

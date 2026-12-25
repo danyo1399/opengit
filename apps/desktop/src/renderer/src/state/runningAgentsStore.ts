@@ -381,6 +381,7 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
           terminalId: tab.id,
           cwd,
           ...(tab.agent.id ? { agentId: tab.agent.id } : {}),
+          ...(tab.agent.cliAgentId ? { cliAgentId: tab.agent.cliAgentId } : {}),
           agentName,
         },
         title: terminalAgentRunningTitle(agentName, sessionName),

@@ -43,6 +43,7 @@ import { DatabaseView } from '@renderer/views/DatabaseView'
 import { ActivityView } from '@renderer/views/ActivityView'
 import { useActivity } from '@renderer/state/activityStore'
 import { BackgroundJobsView } from '@renderer/views/BackgroundJobsView'
+import { CliSessionsView } from '@renderer/views/CliSessionsView'
 import { useJobs } from '@renderer/state/jobsStore'
 import { WorkflowsView } from '@renderer/views/WorkflowsView'
 import { useWorkflows } from '@renderer/state/workflowsStore'
@@ -101,6 +102,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'jobs':
       app.showJobs()
+      break
+    case 'cli-sessions':
+      app.showCliSessions()
       break
     case 'workflows':
       app.showWorkflows()
@@ -529,6 +533,8 @@ function App() {
     content = <ActivityView />
   } else if (activeTab.kind === 'jobs') {
     content = <BackgroundJobsView />
+  } else if (activeTab.kind === 'cli-sessions') {
+    content = <CliSessionsView />
   } else if (activeTab.kind === 'workflows') {
     content = <WorkflowsView />
   } else if (repoStore) {

@@ -4,12 +4,58 @@
  *
  * Must stay free of Node and DOM APIs.
  */
-import type { AgentActivity } from './agentStatus'
+import type { AgentActivity, AgentHooks } from './agentStatus'
+import { CUSTOM_AGENT, findAgentById, type SessionAttachment } from './agents'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
 
 export const CLI_AGENT_STREAM_KIND = 'cli_agent'
 
 export type CliAgentStatus = 'idle' | 'working'
+
+export type CliAgentLifecycleState = 'working' | 'idle' | 'ended'
+
+export interface CliAgentLaunchAttachment {
+  name: string
+  path: string
+  image?: boolean
+}
+
+export interface CliAgentLaunchConfig {
+  /** Known agent id (`claude`, `codex`, ...) or `'custom'`. */
+  harnessId: string
+  /** Agent display name captured at launch time. */
+  agentName: string
+  /** Executable/command for custom agents (without `{task}` duplication). */
+  customCommand: string | null
+  /** Arguments for custom agents (without `{task}` duplication). */
+  customArgs: string[]
+  /** Actual launch command line sent to the shell, with secrets/credentials redacted. */
+  launchCommand: string | null
+  /** Model override passed at launch, or `null` when using the agent's own default model. */
+  model: string | null
+  /** True when the agent used its own default model rather than a model override. */
+  usesDefaultModel: boolean
+  /** Whether allow-all-tools mode was enabled at launch. */
+  allowAllTools: boolean
+  /** Setup commands configured to run before the agent (secret-redacted). */
+  setupCommands: string[]
+  /** Workspace paths pre-trusted for the agent at launch. */
+  trustPaths: string[]
+  /** Initial attachments passed at launch (name/path metadata only). */
+  attachments: CliAgentLaunchAttachment[]
+  /** Initial task/prompt captured at launch (secret-redacted). */
+  task: string | null
+  /** Initial display name captured at launch. */
+  sessionName: string | null
+  /** Harness-specific session id known at launch (e.g. when resuming). */
+  harnessSessionId: string | null
+  /** True when this launch resumed an existing harness session. */
+  resumed: boolean
+  /** Hook/plugin integration kind (`'claude' | 'pi' | 'opencode'` or `null`). */
+  hooksKind: AgentHooks | null
+  /** True when hook/status settings were created for the terminal session. */
+  hookSettingsCreated: boolean
+}
 
 export type CliAgentMessageRole = 'user' | 'assistant' | 'tool'
 
@@ -47,6 +93,8 @@ export interface AgentCreatedPayload {
   harnessSessionId: string | null
   status: CliAgentStatus
   activity: string | null
+  /** Frozen launch configuration snapshot (secret-redacted), absent for legacy or hook-discovered rows. */
+  config?: CliAgentLaunchConfig | null
 }
 
 export type AgentStartedPayload = Record<string, never>
@@ -148,12 +196,26 @@ export interface CliAgentRecord {
   harnessSessionId: string | null
   status: CliAgentStatus
   activity: string | null
+  /** Frozen launch configuration snapshot captured at creation time, or `null` for legacy/unrecorded sessions. */
+  config: CliAgentLaunchConfig | null
+  /** Process exit code projected from `agent_exited`, or `null` when running or unknown. */
+  exitCode: number | null
+  /** Exit reason projected from `agent_exited`, or `null` when running or unknown. */
+  exitReason: string | null
   messageCount: number
   lastMessageAt: number | null
   lastSeq: number
   createdAt: number
   updatedAt: number
   endedAt: number | null
+}
+
+export interface CliAgentTurnCompletionRecord {
+  eventSeq: number
+  turnId: string | null
+  status: CliAgentTurnStatus
+  error: string | null
+  at: number
 }
 
 export interface CliAgentMessageRecord {
@@ -177,6 +239,10 @@ export interface CliAgentMessageRecord {
 export interface CliAgentMessagesOptions {
   /** Return messages with `id > afterId`, ordered ascending. */
   afterId?: number
+  /** Return messages with `id < beforeId` (for loading older pages). */
+  beforeId?: number
+  /** Sort order for returned messages (`'asc'` default, or `'desc'` for tail-first loading). */
+  order?: 'asc' | 'desc'
   /** Maximum number of messages to return in this page. */
   limit?: number
 }
@@ -185,12 +251,28 @@ export interface CliAgentMessagesPage {
   messages: CliAgentMessageRecord[]
   hasMore: boolean
   nextAfterId: number | null
+  /** Smallest message id in this page for fetching an older page via `beforeId`, or `null` when empty. */
+  nextBeforeId?: number | null
+  /** Turn completion markers recorded on this agent's event stream. */
+  turnCompletions?: CliAgentTurnCompletionRecord[]
 }
 
 export interface CliAgentListFilter {
   repoPath?: string
+  worktreePath?: string
+  harnessId?: string
   status?: CliAgentStatus
   liveOnly?: boolean
+  /** Lifecycle filter: `'working'` (live working), `'idle'` (live idle), `'ended'` (exited), or `'all'`. */
+  lifecycle?: CliAgentLifecycleState | 'all'
+  /** Inclusive lower timestamp bound (epoch ms). */
+  fromAt?: number
+  /** Inclusive upper timestamp bound (epoch ms). */
+  toAt?: number
+  /** Timestamp field used for `fromAt`/`toAt` bounds (`'activity'` by default). */
+  dateField?: 'activity' | 'createdAt'
+  /** Case-insensitive substring query across session metadata fields. */
+  query?: string
 }
 
 export interface OpengitDatabaseDegradedInfo {
@@ -210,6 +292,265 @@ export interface CliAgentsSnapshot {
 /** True when `value` is a valid two-value `CliAgentStatus` (`'idle'` or `'working'`). */
 export function isCliAgentStatus(value: unknown): value is CliAgentStatus {
   return value === 'idle' || value === 'working'
+}
+
+/** Derive the user-facing lifecycle state (`'working'`, `'idle'`, or `'ended'`) from a `CliAgentRecord`. */
+export function cliAgentLifecycleState(agent: Pick<CliAgentRecord, 'status' | 'endedAt'>): CliAgentLifecycleState {
+  if (agent.endedAt !== null) return 'ended'
+  return agent.status === 'working' ? 'working' : 'idle'
+}
+
+const CLI_CONFIG_SECRET_PATTERNS: readonly [RegExp, string][] = [
+  // https://user:token@host and https://token@host
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(:[^\s/@]*)?@/gi, '$1[redacted]@'],
+  // Authorization headers
+  [/\b(authorization\s*[:=]\s*)(bearer|basic|token)?\s*[^\s"',]+/gi, '$1$2 [redacted]'],
+  [/\b(bearer)\s+[a-z0-9._~+/=-]{8,}/gi, '$1 [redacted]'],
+  [/\b(Basic)\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{12,}={0,2}/g, '$1 [redacted]'],
+  // Secret env/key-value assignments (quoted or unquoted), e.g. OPENAI_API_KEY=sk-..., TOKEN='abc', --api-key=xyz
+  [
+    /(^|[\s?&;])((?:--)?[A-Za-z0-9_.-]*(?:access_token|refresh_token|private_token|auth_token|api[-_]?key|apikey|token|password|passwd|passphrase|client_secret|access_key|private_key|credential|secret|pat|sig|signature)=)(?:'[^']*'|"[^"]*"|[^\s&"']+)/gi,
+    '$1$2[redacted]',
+  ],
+  // Secret CLI flags with separate value argument: --api-key <val>, --token <val>, --password <val>, --secret <val>
+  [
+    /((?:^|\s)--(?:api[-_]?key|auth[-_]?token|access[-_]?token|token|password|passwd|passphrase|secret|client[-_]?secret)\s+)(?:'[^']*'|"[^"]*"|[^\s"']+)/gi,
+    '$1[redacted]',
+  ],
+  // Well-known provider token prefixes
+  [
+    /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|ATATT[A-Za-z0-9_=-]{20,}|ogk_[A-Za-z0-9_-]{32,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16})\b/g,
+    '[redacted]',
+  ],
+]
+
+/** Redact credential-looking values, tokens, and secret env/flag arguments from command/config strings. */
+export function redactCliConfigText(text: string): string {
+  let out = text
+  for (const [pattern, replacement] of CLI_CONFIG_SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement)
+  }
+  return out
+}
+
+/** Split a shell-style command string into tokens, respecting single/double quotes and backslash escapes. */
+function splitShellTokens(input: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let hasToken = false
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (escaped) {
+      current += ch
+      escaped = false
+      hasToken = true
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true
+      hasToken = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (hasToken) tokens.push(current)
+  return tokens
+}
+
+/**
+ * Parse a user-entered custom agent command string into its executable (`customCommand`)
+ * and remaining arguments (`customArgs`), excluding `{task}` placeholders so task text is
+ * never duplicated in the frozen config snapshot.
+ */
+export function parseCustomAgentCommand(rawCommand: string): { customCommand: string | null; customArgs: string[] } {
+  const trimmed = rawCommand.trim()
+  if (!trimmed) return { customCommand: null, customArgs: [] }
+  const redacted = redactCliConfigText(trimmed)
+  const tokens = splitShellTokens(redacted)
+    .map((token) => (token === '{task}' ? '' : token.replaceAll('{task}', '').trim()))
+    .filter((token) => token.length > 0)
+  if (tokens.length === 0) return { customCommand: null, customArgs: [] }
+  return {
+    customCommand: tokens[0],
+    customArgs: tokens.slice(1),
+  }
+}
+
+function validHooksKind(value: unknown): AgentHooks | null {
+  return value === 'claude' || value === 'pi' || value === 'opencode' ? value : null
+}
+
+function attachmentFileName(filePath: string): string {
+  const normalized = filePath.replace(/[\\/]+$/, '')
+  const parts = normalized.split(/[\\/]/)
+  return parts[parts.length - 1] || normalized
+}
+
+export interface BuildCliAgentLaunchConfigInput {
+  harnessId: string
+  agentName?: string | null
+  customCommand?: string | null
+  launchCommand?: string | null
+  model?: string | null
+  allowAllTools?: boolean
+  setupCommands?: readonly string[]
+  trustPaths?: readonly string[]
+  attachments?: readonly (SessionAttachment | CliAgentLaunchAttachment)[]
+  task?: string | null
+  sessionName?: string | null
+  harnessSessionId?: string | null
+  resumed?: boolean
+  hooksKind?: AgentHooks | null
+  hookSettingsCreated?: boolean
+}
+
+/** Construct a normalized, secret-redacted `CliAgentLaunchConfig` snapshot at agent launch time. */
+export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput): CliAgentLaunchConfig {
+  const harnessId = input.harnessId.trim() || CUSTOM_AGENT
+  const known = findAgentById(harnessId)
+  const parsedCustom =
+    harnessId === CUSTOM_AGENT && input.customCommand
+      ? parseCustomAgentCommand(input.customCommand)
+      : { customCommand: null, customArgs: [] }
+  const agentName =
+    input.agentName?.trim() ||
+    known?.name ||
+    (parsedCustom.customCommand ? attachmentFileName(parsedCustom.customCommand) : harnessId)
+  const model = typeof input.model === 'string' && input.model.trim() ? redactCliConfigText(input.model.trim()) : null
+  const setupCommands = (input.setupCommands ?? [])
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => redactCliConfigText(line))
+  const trustPaths = [...new Set((input.trustPaths ?? []).map((p) => p.trim()).filter(Boolean))]
+  const attachments: CliAgentLaunchAttachment[] = (input.attachments ?? [])
+    .filter((att) => typeof att.path === 'string' && att.path.trim().length > 0)
+    .map((att) => {
+      const cleanPath = att.path.trim()
+      const explicitName = 'name' in att && typeof att.name === 'string' && att.name.trim() ? att.name.trim() : null
+      return {
+        name: explicitName ?? attachmentFileName(cleanPath),
+        path: cleanPath,
+        ...(att.image !== undefined ? { image: Boolean(att.image) } : {}),
+      }
+    })
+  const rawTask = typeof input.task === 'string' && input.task.trim() ? redactCliConfigText(input.task.trim()) : null
+  const rawLaunchCommand =
+    typeof input.launchCommand === 'string' && input.launchCommand.trim()
+      ? redactCliConfigText(input.launchCommand.trim())
+      : null
+  const sessionName = typeof input.sessionName === 'string' && input.sessionName.trim() ? input.sessionName.trim() : null
+  const harnessSessionId =
+    typeof input.harnessSessionId === 'string' && input.harnessSessionId.trim() ? input.harnessSessionId.trim() : null
+
+  return {
+    harnessId,
+    agentName,
+    customCommand: parsedCustom.customCommand,
+    customArgs: parsedCustom.customArgs,
+    launchCommand: rawLaunchCommand,
+    model,
+    usesDefaultModel: model === null,
+    allowAllTools: Boolean(input.allowAllTools),
+    setupCommands,
+    trustPaths,
+    attachments,
+    task: rawTask,
+    sessionName,
+    harnessSessionId,
+    resumed: Boolean(input.resumed),
+    hooksKind: validHooksKind(input.hooksKind ?? known?.hooks ?? null),
+    hookSettingsCreated: Boolean(input.hookSettingsCreated),
+  }
+}
+
+/** Validate and normalize a persisted `CliAgentLaunchConfig` object (from DB JSON or event payload). */
+export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const harnessId = typeof obj.harnessId === 'string' && obj.harnessId.trim() ? obj.harnessId.trim() : ''
+  if (!harnessId) return null
+  const known = findAgentById(harnessId)
+  const customCommand =
+    typeof obj.customCommand === 'string' && obj.customCommand.trim() ? redactCliConfigText(obj.customCommand.trim()) : null
+  const customArgs = Array.isArray(obj.customArgs)
+    ? obj.customArgs.filter((item): item is string => typeof item === 'string' && item.length > 0).map(redactCliConfigText)
+    : []
+  const agentName =
+    typeof obj.agentName === 'string' && obj.agentName.trim()
+      ? obj.agentName.trim()
+      : known?.name ?? (customCommand ? attachmentFileName(customCommand) : harnessId)
+  const model = typeof obj.model === 'string' && obj.model.trim() ? redactCliConfigText(obj.model.trim()) : null
+  const usesDefaultModel = typeof obj.usesDefaultModel === 'boolean' ? obj.usesDefaultModel : model === null
+  const setupCommands = Array.isArray(obj.setupCommands)
+    ? obj.setupCommands
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => redactCliConfigText(item.trim()))
+    : []
+  const trustPaths = Array.isArray(obj.trustPaths)
+    ? obj.trustPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+    : []
+  const attachments: CliAgentLaunchAttachment[] = Array.isArray(obj.attachments)
+    ? obj.attachments
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+        .map((item) => {
+          const attPath = typeof item.path === 'string' ? item.path.trim() : ''
+          const attName = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : attachmentFileName(attPath)
+          if (!attPath && !attName) return null
+          return {
+            name: attName,
+            path: attPath,
+            ...(typeof item.image === 'boolean' ? { image: item.image } : {}),
+          }
+        })
+        .filter((item): item is CliAgentLaunchAttachment => item !== null)
+    : []
+
+  return {
+    harnessId,
+    agentName,
+    customCommand,
+    customArgs,
+    launchCommand:
+      typeof obj.launchCommand === 'string' && obj.launchCommand.trim() ? redactCliConfigText(obj.launchCommand.trim()) : null,
+    model,
+    usesDefaultModel,
+    allowAllTools: Boolean(obj.allowAllTools),
+    setupCommands,
+    trustPaths,
+    attachments,
+    task: typeof obj.task === 'string' && obj.task.trim() ? redactCliConfigText(obj.task.trim()) : null,
+    sessionName: typeof obj.sessionName === 'string' && obj.sessionName.trim() ? obj.sessionName.trim() : null,
+    harnessSessionId:
+      typeof obj.harnessSessionId === 'string' && obj.harnessSessionId.trim() ? obj.harnessSessionId.trim() : null,
+    resumed: Boolean(obj.resumed),
+    hooksKind: validHooksKind(obj.hooksKind),
+    hookSettingsCreated: Boolean(obj.hookSettingsCreated),
+  }
 }
 
 const MESSAGE_EVENT_TYPES: ReadonlySet<string> = new Set([
@@ -242,6 +583,154 @@ function nullableString(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
+function nullableTrimmedString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed ? trimmed : null
+}
+
+function nullableInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null
+}
+
+function stringifyPayloadField(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function validMessageStatus(value: unknown): CliAgentMessageStatus | null {
+  return value === 'done' || value === 'error' || value === 'aborted' || value === 'running' ? value : null
+}
+
+function validTurnStatus(value: unknown): CliAgentTurnStatus {
+  return value === 'failed' || value === 'aborted' ? value : 'done'
+}
+
+/**
+ * Convert a stored conversation message event into a `CliAgentMessageRecord`
+ * (mirroring SQLite `projectMessageRow` 1:1 for live renderer appends).
+ */
+export function storedEventToCliAgentMessage(event: StoredEvent, id: number): CliAgentMessageRecord | null {
+  const payload = (event.payload ?? {}) as Record<string, unknown>
+  switch (event.type) {
+    case 'agent_user_message':
+      return {
+        id,
+        agentId: event.streamId,
+        eventSeq: event.seq,
+        role: 'user',
+        kind: 'text',
+        text: typeof payload.text === 'string' ? payload.text : '',
+        toolName: null,
+        toolCallId: null,
+        toolInput: null,
+        toolOutput: null,
+        status: 'done',
+        error: null,
+        turnId: nullableString(payload.turnId),
+        sourceKey: nullableString(payload.sourceKey),
+        at: event.at,
+      }
+    case 'agent_assistant_message':
+      return {
+        id,
+        agentId: event.streamId,
+        eventSeq: event.seq,
+        role: 'assistant',
+        kind: 'text',
+        text: typeof payload.text === 'string' ? payload.text : '',
+        toolName: null,
+        toolCallId: null,
+        toolInput: null,
+        toolOutput: null,
+        status: payload.intermediate === true ? 'running' : 'done',
+        error: null,
+        turnId: nullableString(payload.turnId),
+        sourceKey: nullableString(payload.sourceKey),
+        at: event.at,
+      }
+    case 'agent_thinking':
+      return {
+        id,
+        agentId: event.streamId,
+        eventSeq: event.seq,
+        role: 'assistant',
+        kind: 'thinking',
+        text: typeof payload.text === 'string' ? payload.text : '',
+        toolName: null,
+        toolCallId: null,
+        toolInput: null,
+        toolOutput: null,
+        status: 'done',
+        error: null,
+        turnId: nullableString(payload.turnId),
+        sourceKey: nullableString(payload.sourceKey),
+        at: event.at,
+      }
+    case 'agent_tool_call':
+      return {
+        id,
+        agentId: event.streamId,
+        eventSeq: event.seq,
+        role: 'assistant',
+        kind: 'tool_call',
+        text: '',
+        toolName: nullableString(payload.toolName) ?? '',
+        toolCallId: nullableString(payload.toolCallId),
+        toolInput: stringifyPayloadField(payload.input),
+        toolOutput: null,
+        status: 'running',
+        error: null,
+        turnId: nullableString(payload.turnId),
+        sourceKey: nullableString(payload.sourceKey),
+        at: event.at,
+      }
+    case 'agent_tool_result': {
+      const isError = Boolean(payload.isError)
+      const output = stringifyPayloadField(payload.output)
+      const status = validMessageStatus(payload.status) ?? (isError ? 'error' : 'done')
+      const error = nullableString(payload.error) ?? (isError && output ? output : null)
+      return {
+        id,
+        agentId: event.streamId,
+        eventSeq: event.seq,
+        role: 'tool',
+        kind: 'tool_result',
+        text: '',
+        toolName: nullableString(payload.toolName),
+        toolCallId: nullableString(payload.toolCallId),
+        toolInput: null,
+        toolOutput: output,
+        status,
+        error,
+        turnId: nullableString(payload.turnId),
+        sourceKey: nullableString(payload.sourceKey),
+        at: event.at,
+      }
+    }
+    default:
+      return null
+  }
+}
+
+/** Convert an `agent_turn_completed` stored event into a `CliAgentTurnCompletionRecord`. */
+export function storedEventToTurnCompletion(event: StoredEvent): CliAgentTurnCompletionRecord | null {
+  if (event.type !== 'agent_turn_completed') return null
+  const payload = (event.payload ?? {}) as Record<string, unknown>
+  return {
+    eventSeq: event.seq,
+    turnId: nullableString(payload.turnId),
+    status: validTurnStatus(payload.status),
+    error: nullableTrimmedString(payload.error),
+    at: event.at,
+  }
+}
+
 /**
  * Fold a single stored event into a `CliAgentRecord` snapshot deterministically.
  * Mirrors the main-process SQLite projector 1:1. Unknown event types (e.g.
@@ -268,6 +757,9 @@ export function applyCliAgentEvent(
         harnessSessionId: nullableString(payload.harnessSessionId),
         status,
         activity: nullableString(payload.activity),
+        config: normalizeCliAgentLaunchConfig(payload.config ?? payload.launchConfig),
+        exitCode: null,
+        exitReason: null,
         messageCount: 0,
         lastMessageAt: null,
         lastSeq: event.seq,
@@ -323,6 +815,8 @@ export function applyCliAgentEvent(
       return {
         ...current,
         endedAt: event.at,
+        exitCode: nullableInt(payload.exitCode),
+        exitReason: nullableTrimmedString(payload.reason),
         updatedAt: event.at,
         lastSeq: event.seq,
       }

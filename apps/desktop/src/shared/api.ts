@@ -870,6 +870,30 @@ export interface AiApi {
   summarizeIssue(input: SummarizeIssueInput): Promise<SummarizeIssueResult>
 }
 
+/** Optional launch configuration details forwarded from the renderer to `terminal.open` for frozen session snapshots. */
+export interface TerminalAgentLaunchOptions {
+  /** Agent display name at launch time. */
+  agentName?: string
+  /** Raw custom command string for custom agents (may contain `{task}`). */
+  customCommand?: string
+  /** Setup commands configured to run before the agent starts. */
+  setupCommands?: string[]
+  /** Whether allow-all-tools mode was enabled for this launch. */
+  allowAllTools?: boolean
+  /** Model override configured at launch, or null/undefined for the agent's default model. */
+  model?: string | null
+  /** Pre-trusted workspace paths passed to the agent. */
+  trustPaths?: string[]
+  /** Initial file/image attachments staged for this session. */
+  attachments?: SessionAttachment[]
+  /** Temporary prompt file path used when the prompt is multi-line/long. */
+  promptFile?: string
+  /** True when resuming an existing harness session. */
+  resumed?: boolean
+  /** Optional explicit launch command override (redacted before persistence). */
+  launchCommand?: string
+}
+
 /** Optional context passed when opening a built-in terminal for a CLI agent (or plain shell). */
 export interface TerminalAgentOpenOptions {
   /** Hook integration kind for agents that report lifecycle status notes. */
@@ -890,6 +914,8 @@ export interface TerminalAgentOpenOptions {
   harnessSessionId?: string | null
   /** Initial status when registering the agent (`'working'` by default for launched agents). */
   initialStatus?: CliAgentStatus
+  /** Frozen launch configuration metadata captured at terminal open time. */
+  launch?: TerminalAgentLaunchOptions
 }
 
 /** A shell started by the terminal panel. */

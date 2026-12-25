@@ -232,8 +232,8 @@ describe('SQLite migration v5 -> v6 for durable workflows', () => {
 
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(6)
-    expect(upgraded.getSchemaVersion()).toBe(6)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(6)
+    expect(upgraded.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(upgraded.getStream('s1')).toEqual({ streamId: 's1', kind: 'cli_agent', createdAt: 1000 })
 
     const tables = upgraded.rawDb

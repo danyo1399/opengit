@@ -9,6 +9,8 @@
 import {
   CLI_AGENT_STREAM_KIND,
   isCliAgentStatus,
+  normalizeCliAgentLaunchConfig,
+  type CliAgentLaunchConfig,
   type CliAgentListFilter,
   type CliAgentMessageKind,
   type CliAgentMessageRecord,
@@ -18,14 +20,17 @@ import {
   type CliAgentMessagesPage,
   type CliAgentRecord,
   type CliAgentStatus,
+  type CliAgentTurnCompletionRecord,
+  type CliAgentTurnStatus,
   type EventBatch,
   type StoredEvent,
 } from '../../shared/cliAgents'
+import { AGENTS } from '../../shared/agents'
 import { migrateDatabase, type Migration, type MigratorOptions } from './migrator'
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 6
+export const OPENGIT_SCHEMA_VERSION = 7
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -304,6 +309,20 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 7,
+    description: 'Add config_json, exit_code, and exit_reason columns to cli_agents',
+    up({ db }) {
+      db.exec(`
+        ALTER TABLE cli_agents ADD COLUMN config_json TEXT;
+        ALTER TABLE cli_agents ADD COLUMN exit_code INTEGER;
+        ALTER TABLE cli_agents ADD COLUMN exit_reason TEXT;
+        CREATE INDEX IF NOT EXISTS idx_cli_agents_harness ON cli_agents(harness_id);
+        CREATE INDEX IF NOT EXISTS idx_cli_agents_activity
+          ON cli_agents(last_message_at DESC, updated_at DESC, created_at DESC);
+      `)
+    },
+  },
 ]
 
 export type EventSequenceErrorCode = 'duplicate' | 'out-of-order' | 'invalid'
@@ -406,6 +425,33 @@ function nullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value)
 }
 
+function nullableTrimmedString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed ? trimmed : null
+}
+
+function nullableInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null
+}
+
+function parseConfigJson(value: unknown): CliAgentLaunchConfig | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  try {
+    return normalizeCliAgentLaunchConfig(JSON.parse(value))
+  } catch {
+    return null
+  }
+}
+
+function validTurnStatus(value: unknown): CliAgentTurnStatus {
+  return value === 'failed' || value === 'aborted' ? value : 'done'
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&')
+}
+
 function validMessageRole(value: unknown): CliAgentMessageRole {
   return value === 'user' || value === 'assistant' || value === 'tool' ? value : 'assistant'
 }
@@ -468,6 +514,9 @@ function rowToCliAgent(row: Record<string, unknown>): CliAgentRecord {
     harnessSessionId: nullableString(row.harness_session_id),
     status,
     activity: nullableString(row.activity),
+    config: parseConfigJson(row.config_json),
+    exitCode: nullableNumber(row.exit_code),
+    exitReason: nullableString(row.exit_reason),
     messageCount: Number(row.message_count ?? 0),
     lastMessageAt: nullableNumber(row.last_message_at),
     lastSeq: Number(row.last_seq),
@@ -588,13 +637,16 @@ export const cliAgentProjector: StreamProjector = {
             `agent_created for stream "${event.streamId}" requires non-empty harnessId, repoPath, and cwd.`,
           )
         }
+        const normalizedConfig = normalizeCliAgentLaunchConfig(payload.config ?? payload.launchConfig)
+        const configJson = normalizedConfig ? JSON.stringify(normalizedConfig) : null
         db.prepare(`
           INSERT INTO cli_agents (
             id, harness_id, repo_path, worktree_path, cwd, branch, task,
             session_name, harness_session_id, status, activity,
+            config_json, exit_code, exit_reason,
             message_count, last_message_at,
             last_seq, created_at, updated_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, ?, NULL)
           ON CONFLICT(id) DO UPDATE SET
             harness_id = excluded.harness_id,
             repo_path = excluded.repo_path,
@@ -606,6 +658,9 @@ export const cliAgentProjector: StreamProjector = {
             harness_session_id = excluded.harness_session_id,
             status = excluded.status,
             activity = excluded.activity,
+            config_json = excluded.config_json,
+            exit_code = NULL,
+            exit_reason = NULL,
             message_count = 0,
             last_message_at = NULL,
             last_seq = excluded.last_seq,
@@ -624,6 +679,7 @@ export const cliAgentProjector: StreamProjector = {
           nullableString(payload.harnessSessionId),
           payload.status,
           nullableString(payload.activity),
+          configJson,
           event.seq,
           event.at,
           event.at,
@@ -696,12 +752,11 @@ export const cliAgentProjector: StreamProjector = {
       }
       case 'agent_exited': {
         assertCliAgentRowExists(db, event.streamId, event.type)
-        db.prepare('UPDATE cli_agents SET ended_at = ?, updated_at = ?, last_seq = ? WHERE id = ?').run(
-          event.at,
-          event.at,
-          event.seq,
-          event.streamId,
-        )
+        const exitCode = nullableInt(payload.exitCode)
+        const exitReason = nullableTrimmedString(payload.reason)
+        db.prepare(
+          'UPDATE cli_agents SET ended_at = ?, exit_code = ?, exit_reason = ?, updated_at = ?, last_seq = ? WHERE id = ?',
+        ).run(event.at, exitCode, exitReason, event.at, event.seq, event.streamId)
         return
       }
       case 'agent_user_message': {
@@ -1003,6 +1058,14 @@ export function createOpengitDbHandle(
       conditions.push('repo_path = ?')
       params.push(filter.repoPath)
     }
+    if (filter.worktreePath !== undefined) {
+      conditions.push('(worktree_path = ? OR (worktree_path IS NULL AND cwd = ?))')
+      params.push(filter.worktreePath, filter.worktreePath)
+    }
+    if (filter.harnessId !== undefined) {
+      conditions.push('harness_id = ?')
+      params.push(filter.harnessId)
+    }
     if (filter.status !== undefined) {
       conditions.push('status = ?')
       params.push(filter.status)
@@ -1010,9 +1073,53 @@ export function createOpengitDbHandle(
     if (filter.liveOnly) {
       conditions.push('ended_at IS NULL')
     }
+    if (filter.lifecycle !== undefined && filter.lifecycle !== 'all') {
+      if (filter.lifecycle === 'ended') {
+        conditions.push('ended_at IS NOT NULL')
+      } else {
+        conditions.push('ended_at IS NULL AND status = ?')
+        params.push(filter.lifecycle)
+      }
+    }
+    const tsExpr =
+      filter.dateField === 'createdAt' ? 'created_at' : 'COALESCE(last_message_at, updated_at, created_at)'
+    if (filter.fromAt !== undefined && Number.isFinite(filter.fromAt)) {
+      conditions.push(`${tsExpr} >= ?`)
+      params.push(Math.floor(filter.fromAt))
+    }
+    if (filter.toAt !== undefined && Number.isFinite(filter.toAt)) {
+      conditions.push(`${tsExpr} <= ?`)
+      params.push(Math.floor(filter.toAt))
+    }
+    const trimmedQuery = filter.query?.trim().toLowerCase() ?? ''
+    if (trimmedQuery) {
+      const pattern = `%${escapeLikePattern(trimmedQuery)}%`
+      const searchClauses = [
+        "LOWER(COALESCE(session_name, '')) LIKE ? ESCAPE '\\'",
+        "LOWER(COALESCE(task, '')) LIKE ? ESCAPE '\\'",
+        "LOWER(COALESCE(branch, '')) LIKE ? ESCAPE '\\'",
+        "LOWER(repo_path) LIKE ? ESCAPE '\\'",
+        "LOWER(COALESCE(worktree_path, '')) LIKE ? ESCAPE '\\'",
+        "LOWER(cwd) LIKE ? ESCAPE '\\'",
+        "LOWER(harness_id) LIKE ? ESCAPE '\\'",
+        "LOWER(COALESCE(harness_session_id, '')) LIKE ? ESCAPE '\\'",
+        "LOWER(COALESCE(json_extract(config_json, '$.agentName'), '')) LIKE ? ESCAPE '\\'",
+      ]
+      for (let i = 0; i < searchClauses.length; i++) params.push(pattern)
+      const matchingKnownIds = AGENTS.filter((agent) => agent.name.toLowerCase().includes(trimmedQuery)).map(
+        (agent) => agent.id,
+      )
+      if (matchingKnownIds.length > 0) {
+        searchClauses.push(`harness_id IN (${matchingKnownIds.map(() => '?').join(', ')})`)
+        params.push(...matchingKnownIds)
+      }
+      conditions.push(`(${searchClauses.join(' OR ')})`)
+    }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
     return db
-      .prepare(`SELECT * FROM cli_agents ${where} ORDER BY created_at DESC, id DESC`)
+      .prepare(
+        `SELECT * FROM cli_agents ${where} ORDER BY COALESCE(last_message_at, updated_at, created_at) DESC, updated_at DESC, created_at DESC, id DESC`,
+      )
       .all(...params)
       .map(rowToCliAgent)
   }
@@ -1177,35 +1284,89 @@ export function createOpengitDbHandle(
       }))
     },
     listCliAgentMessages(agentId, queryOptions = {}) {
-      const safeAfterId =
-        queryOptions.afterId !== undefined && Number.isFinite(queryOptions.afterId)
-          ? Math.max(0, Math.floor(queryOptions.afterId))
-          : 0
+      const hasAfterId = queryOptions.afterId !== undefined && Number.isFinite(queryOptions.afterId)
+      const safeAfterId = hasAfterId ? Math.max(0, Math.floor(queryOptions.afterId!)) : null
+      const hasBeforeId = queryOptions.beforeId !== undefined && Number.isFinite(queryOptions.beforeId)
+      const safeBeforeId = hasBeforeId ? Math.max(0, Math.floor(queryOptions.beforeId!)) : null
+      const order: 'asc' | 'desc' = queryOptions.order === 'desc' ? 'desc' : 'asc'
       const hasLimit =
         queryOptions.limit !== undefined && Number.isFinite(queryOptions.limit) && queryOptions.limit > 0
       const limit = hasLimit ? Math.floor(queryOptions.limit!) : null
-      const rows =
-        limit !== null
-          ? db
-              .prepare(`
-                SELECT * FROM cli_agent_messages
-                WHERE agent_id = ? AND id > ?
-                ORDER BY id ASC
-                LIMIT ?
-              `)
-              .all(agentId, safeAfterId, limit + 1)
-          : db
-              .prepare(`
-                SELECT * FROM cli_agent_messages
-                WHERE agent_id = ? AND id > ?
-                ORDER BY id ASC
-              `)
-              .all(agentId, safeAfterId)
+
+      const conditions = ['agent_id = ?']
+      const params: unknown[] = [agentId]
+      if (safeAfterId !== null) {
+        conditions.push('id > ?')
+        params.push(safeAfterId)
+      }
+      if (safeBeforeId !== null) {
+        conditions.push('id < ?')
+        params.push(safeBeforeId)
+      }
+      // When paging backward with `beforeId` and ascending output, fetch the `limit` rows immediately
+      // preceding `beforeId` (DESC) and reverse them back to chronological ascending order.
+      const fetchDesc = order === 'desc' || safeBeforeId !== null
+      const sqlOrder = fetchDesc ? 'DESC' : 'ASC'
+      const limitSql = limit !== null ? 'LIMIT ?' : ''
+      if (limit !== null) params.push(limit + 1)
+
+      const rows = db
+        .prepare(`
+          SELECT * FROM cli_agent_messages
+          WHERE ${conditions.join(' AND ')}
+          ORDER BY id ${sqlOrder}
+          ${limitSql}
+        `)
+        .all(...params)
+
       const hasMore = limit !== null && rows.length > limit
-      const pageRows = hasMore ? rows.slice(0, limit!) : rows
-      const messages = pageRows.map(rowToCliAgentMessage)
-      const nextAfterId = messages.length > 0 ? messages[messages.length - 1].id : null
-      return { messages, hasMore, nextAfterId }
+      const sliced = hasMore ? rows.slice(0, limit!) : rows
+      if (fetchDesc && order === 'asc') sliced.reverse()
+
+      const messages = sliced.map(rowToCliAgentMessage)
+      const nextAfterId =
+        messages.length === 0
+          ? null
+          : order === 'desc'
+            ? messages[0].id
+            : messages[messages.length - 1].id
+      const nextBeforeId =
+        messages.length === 0
+          ? null
+          : order === 'desc'
+            ? messages[messages.length - 1].id
+            : messages[0].id
+
+      const turnCompletions: CliAgentTurnCompletionRecord[] = db
+        .prepare(`
+          SELECT seq, payload, at
+          FROM events
+          WHERE stream_id = ? AND type = 'agent_turn_completed'
+          ORDER BY seq ASC
+        `)
+        .all(agentId)
+        .map((row) => {
+          let payload: Record<string, unknown> = {}
+          if (typeof row.payload === 'string' && row.payload.trim()) {
+            try {
+              const parsed = JSON.parse(row.payload) as unknown
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                payload = parsed as Record<string, unknown>
+              }
+            } catch {
+              payload = {}
+            }
+          }
+          return {
+            eventSeq: Number(row.seq),
+            turnId: nullableString(payload.turnId),
+            status: validTurnStatus(payload.status),
+            error: nullableTrimmedString(payload.error),
+            at: Number(row.at),
+          }
+        })
+
+      return { messages, hasMore, nextAfterId, nextBeforeId, turnCompletions }
     },
     getCliAgentMessage(agentId, messageId) {
       if (!Number.isInteger(messageId) || messageId < 1) return null

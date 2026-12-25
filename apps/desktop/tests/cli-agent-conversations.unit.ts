@@ -876,7 +876,7 @@ describe('cliAgentsService conversation sync, dedupe, fallback, and preferences 
     })
     closeables.push(() => service.shutdown())
 
-    expect(await service.cliAgentsApi.messages('any-id')).toEqual({
+    expect(await service.cliAgentsApi.messages('any-id')).toMatchObject({
       messages: [],
       hasMore: false,
       nextAfterId: null,

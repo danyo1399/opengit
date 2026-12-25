@@ -4,6 +4,7 @@
 import type { StoreApi } from 'zustand'
 import { cleanSessionTitle, findAgentByName } from '@shared/agents'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import type { TerminalAgentLaunchOptions } from '@shared/api'
 import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } from '@shared/notifications'
 import { api, errorMessage } from '@renderer/api/client'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
@@ -74,7 +75,16 @@ export function toggleTerminalMaximized(store: StoreApi<RepoState>): void {
  */
 export async function addTerminal(
   store: StoreApi<RepoState>,
-  agent?: { id?: string; name: string; task: string; sessionName?: string; hooks?: AgentHooks; sessionId?: string; status?: AgentStatus },
+  agent?: {
+    id?: string
+    name: string
+    task: string
+    sessionName?: string
+    hooks?: AgentHooks
+    sessionId?: string
+    status?: AgentStatus
+    launch?: TerminalAgentLaunchOptions
+  },
   cwd?: string,
 ): Promise<string | null> {
   const initialState = store.getState()
@@ -104,6 +114,7 @@ export async function addTerminal(
         sessionName: agent.sessionName ?? null,
         harnessSessionId: agent.sessionId ?? null,
         initialStatus: agent.status?.activity === 'ready' ? ('idle' as const) : ('working' as const),
+        ...(agent.launch ? { launch: agent.launch } : {}),
       }
     : undefined
   const handle = await api.terminal

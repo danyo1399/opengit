@@ -1025,6 +1025,7 @@ export type MenuAction =
   | 'preferences'
   | 'activity'
   | 'jobs'
+  | 'cli-sessions'
   | 'workflows'
   | 'launchpad'
   | 'repo-management'

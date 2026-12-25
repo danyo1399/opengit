@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, Check } from 'lucide-react'
+import { Bot, Check, History } from 'lucide-react'
 import {
   AGENT_ATTENTION_LABELS,
   agentAttentionReason,
@@ -11,6 +11,7 @@ import {
   runningAgentsSummaryLabel,
   type RunningAgentItem,
 } from '@shared/runningAgents'
+import { useApp } from '@renderer/state/appStore'
 import { navigateToRunningAgent, useRunningAgents } from '@renderer/state/runningAgentsStore'
 import { AgentIcon } from '@renderer/ui/AgentIcon'
 import { cx } from '@renderer/util/cx'
@@ -96,63 +97,80 @@ export function RunningAgentsIndicator() {
       : item.state === 'working'
         ? 'Working'
         : 'Running'
+    const cliAgentId = item.source.kind === 'agent-terminal' ? item.source.cliAgentId : undefined
     return (
-      <button
-        key={item.id}
-        type="button"
-        className="og-running-agent"
-        data-testid="running-agent-item"
-        data-section={isAttention ? 'attention' : 'running'}
-        data-attention-reason={reason ?? undefined}
-        data-kind={item.source.kind}
-        data-state={item.state}
-        data-agent-id={item.id}
-        onClick={() => {
-          setOpen(false)
-          void navigateToRunningAgent(item)
-        }}
-      >
-        <span className="og-running-agent__glyph">
-          <span
-            className={cx(
-              'og-running-agent__dot',
-              isAttention ? 'og-running-agent__dot--attention' : `og-running-agent__dot--${item.state}`,
-            )}
-            aria-hidden
-          />
-          {item.source.kind === 'agent-chat' ? (
-            <Bot className="og-running-agent__icon" aria-hidden />
-          ) : (
-            <AgentIcon
-              agentId={item.source.agentId}
-              agentName={item.source.agentName}
-              className="og-running-agent__icon"
-            />
-          )}
-        </span>
-        <span className="og-running-agent__content">
-          <span className="og-running-agent__top">
-            <span className="og-running-agent__title">{item.title}</span>
+      <div key={item.id} className="og-running-agent-row">
+        <button
+          type="button"
+          className="og-running-agent"
+          data-testid="running-agent-item"
+          data-section={isAttention ? 'attention' : 'running'}
+          data-attention-reason={reason ?? undefined}
+          data-kind={item.source.kind}
+          data-state={item.state}
+          data-agent-id={item.id}
+          onClick={() => {
+            setOpen(false)
+            void navigateToRunningAgent(item)
+          }}
+        >
+          <span className="og-running-agent__glyph">
             <span
               className={cx(
-                'og-running-agent__state',
-                isAttention ? 'og-running-agent__state--attention' : `og-running-agent__state--${item.state}`,
+                'og-running-agent__dot',
+                isAttention ? 'og-running-agent__dot--attention' : `og-running-agent__dot--${item.state}`,
               )}
-            >
-              {stateLabel}
-            </span>
+              aria-hidden
+            />
+            {item.source.kind === 'agent-chat' ? (
+              <Bot className="og-running-agent__icon" aria-hidden />
+            ) : (
+              <AgentIcon
+                agentId={item.source.agentId}
+                agentName={item.source.agentName}
+                className="og-running-agent__icon"
+              />
+            )}
           </span>
-          <span className="og-running-agent__context" data-tip={item.cwd}>
-            {item.workspaceName && <span className="og-running-agent__workspace">{item.workspaceName}</span>}
-            <span className="og-running-agent__repo">{item.context}</span>
-          </span>
-          {item.detail && (
-            <span className="og-running-agent__detail" data-tip={item.detail}>
-              {item.detail}
+          <span className="og-running-agent__content">
+            <span className="og-running-agent__top">
+              <span className="og-running-agent__title">{item.title}</span>
+              <span
+                className={cx(
+                  'og-running-agent__state',
+                  isAttention ? 'og-running-agent__state--attention' : `og-running-agent__state--${item.state}`,
+                )}
+              >
+                {stateLabel}
+              </span>
             </span>
-          )}
-        </span>
-      </button>
+            <span className="og-running-agent__context" data-tip={item.cwd}>
+              {item.workspaceName && <span className="og-running-agent__workspace">{item.workspaceName}</span>}
+              <span className="og-running-agent__repo">{item.context}</span>
+            </span>
+            {item.detail && (
+              <span className="og-running-agent__detail" data-tip={item.detail}>
+                {item.detail}
+              </span>
+            )}
+          </span>
+        </button>
+        {cliAgentId && (
+          <button
+            type="button"
+            className="og-running-agent__inspect"
+            aria-label={`Inspect ${item.title} in CLI Sessions`}
+            data-tip="Inspect in CLI Sessions"
+            data-testid="running-agent-inspect-session"
+            onClick={() => {
+              setOpen(false)
+              useApp.getState().showCliSessions(cliAgentId)
+            }}
+          >
+            <History aria-hidden />
+          </button>
+        )}
+      </div>
     )
   }
 
@@ -242,6 +260,18 @@ export function RunningAgentsIndicator() {
             <div className="og-running-agents-popover__header">
               <div className="og-running-agents-popover__heading">
                 <span className="og-running-agents-popover__title">Agents</span>
+                <button
+                  type="button"
+                  className="og-running-agents-popover__history-btn"
+                  data-testid="running-agents-cli-sessions"
+                  onClick={() => {
+                    setOpen(false)
+                    useApp.getState().showCliSessions()
+                  }}
+                >
+                  <History aria-hidden />
+                  <span>CLI Sessions</span>
+                </button>
               </div>
               <div className="og-running-agents-popover__statuses">
                 {hasAttention && (

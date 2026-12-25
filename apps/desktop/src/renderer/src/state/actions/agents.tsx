@@ -9,17 +9,16 @@ import { Settings } from 'lucide-react'
 import {
   AGENTS,
   CUSTOM_AGENT,
-  agentCommand,
-  agentResumeCommand,
+  buildResumeSessionCommand,
+  buildSessionCommand,
   cleanSessionTitle,
-  customAgentCommand,
   inlineAttachmentMode,
   taskSlug,
   type SessionAttachment,
 } from '@shared/agents'
 import { generateWorkspaceName } from '@shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '@shared/agentPluginAutoInstall'
-import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
+import { resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
 import { azureOrgName, sameAzureOrganization } from '@shared/azure'
 import { defaultBranchName } from '@shared/defaultBranch'
 import { hostOf } from '@shared/github'
@@ -82,33 +81,7 @@ export function sessionCommand(
   settings?: string,
   options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[]; model?: string },
 ): string {
-  const task = session.task.trim()
-  const agent = AGENTS.find((item) => item.id === session.agent)
-  const model = options?.model?.trim() || undefined
-  const status = settings ? agentStatusArgs(agent?.hooks, settings, { model }) : { env: [], args: [] }
-  const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
-  // Without a task or attachments the agent is started alone (still carrying `--name` when set), and waits for one in the terminal.
-  const start = agent
-    ? [...status.env, agentCommand(agent, task, status.args, {
-        sessionName: session.sessionName,
-        attachments: session.attachments,
-        cwd: options?.cwd,
-        promptFile: session.promptFile,
-        platform: options?.platform,
-        allowAllTools: options?.allowAllTools,
-        trustPaths: options?.trustPaths,
-        // OpenCode's model is already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
-        model: agent.hooks === 'opencode' && settings ? undefined : model,
-      })].join(' ')
-    : hasPromptOrFiles
-      ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
-      : session.command.trim().replace(/\s*\{task\}/, '')
-  const setup = session.setup
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-  // Each setup command must succeed for the next, and the agent, to run.
-  return [...setup, start].filter(Boolean).join(' && ')
+  return buildSessionCommand(session, settings, options)
 }
 
 /** What to type in the shell to resume a saved session for `agentId` on `sessionId`. */
@@ -118,17 +91,7 @@ export function resumeSessionCommand(
   settings?: string,
   options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
 ): string | null {
-  const agent = AGENTS.find((item) => item.id === agentId)
-  if (!agent) return null
-  const status = settings ? agentStatusArgs(agent.hooks, settings) : { env: [], args: [] }
-  return [
-    ...status.env,
-    agentResumeCommand(agent, sessionId, status.args, {
-      allowAllTools: options?.allowAllTools,
-      trustPaths: options?.trustPaths,
-      platform: options?.platform,
-    }),
-  ].join(' ')
+  return buildResumeSessionCommand(agentId, sessionId, settings, options)
 }
 
 /** Run `command` in a terminal once its shell is up: a shell prints a prompt before it reads anything. */
@@ -262,14 +225,32 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string): P
   const hooks: AgentHooks | undefined = known?.hooks
   const targetState = targetStore.getState()
   const tabCwd = targetState.info?.isLinkedWorktree || !samePath(resolvedCwd, targetState.path) ? resolvedCwd : undefined
+  const setupCommands = session.setup
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const allowAllTools = allowAllToolsFor(session.agent)
+  const model = defaultModelFor(session.agent)
+  const displayName = agentName(session)
   const terminalId = await addTerminal(
     targetStore,
     {
       id: known?.id,
-      name: agentName(session),
+      name: displayName,
       task: session.task.trim(),
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
       hooks,
+      launch: {
+        agentName: displayName,
+        ...(session.agent === CUSTOM_AGENT ? { customCommand: session.command.trim() } : {}),
+        setupCommands,
+        allowAllTools,
+        model: model ?? null,
+        ...(trustPaths ? { trustPaths: [...trustPaths] } : {}),
+        ...(session.attachments?.length ? { attachments: [...session.attachments] } : {}),
+        ...(session.promptFile ? { promptFile: session.promptFile } : {}),
+        resumed: false,
+      },
     },
     tabCwd,
   )
@@ -281,9 +262,9 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string): P
       sessionCommand(session, terminal.agent?.live?.settings, {
         cwd: resolvedCwd,
         platform,
-        allowAllTools: allowAllToolsFor(session.agent),
+        allowAllTools,
         trustPaths,
-        model: defaultModelFor(session.agent),
+        model,
       }),
     )
   }
@@ -312,6 +293,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     await ensureAgentPlugin(agent.id)
     const targetState = targetStore.getState()
     const tabCwd = targetState.info?.isLinkedWorktree || !samePath(saved.cwd, targetState.path) ? saved.cwd : undefined
+    const allowAllTools = allowAllToolsFor(agent.id)
     const terminalId = await addTerminal(
       targetStore,
       {
@@ -322,6 +304,14 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         hooks: agent.hooks,
         sessionId: saved.sessionId,
         status: resumedAgentStatus(),
+        launch: {
+          agentName: saved.agentName || agent.name,
+          setupCommands: [],
+          allowAllTools,
+          model: null,
+          trustPaths: [...trustPaths],
+          resumed: true,
+        },
       },
       tabCwd,
     )
@@ -332,7 +322,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     const terminal = targetStore.getState().terminals.find((tab) => tab.id === terminalId)
     const command = terminal
       ? resumeSessionCommand(agent.id, saved.sessionId, terminal.agent?.live?.settings, {
-          allowAllTools: allowAllToolsFor(agent.id),
+          allowAllTools,
           trustPaths,
           platform,
         })

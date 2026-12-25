@@ -3,7 +3,7 @@
  * Both processes use this: the main process to tell which are installed,
  * the interface to write the command that starts one.
  */
-import type { AgentHooks } from './agentStatus'
+import { agentStatusArgs, type AgentHooks } from './agentStatus'
 export interface SessionAttachment {
   path: string
   image: boolean
@@ -72,6 +72,77 @@ export const AGENTS: readonly AgentDef[] = [
 /** Look up a known agent by its display name (as reported by `agentOfNote`). */
 export function findAgentByName(name: string): AgentDef | undefined {
   return AGENTS.find((agent) => agent.name === name)
+}
+
+/** Look up a known agent by its id. */
+export function findAgentById(id: string): AgentDef | undefined {
+  return AGENTS.find((agent) => agent.id === id)
+}
+
+export interface SessionCommandSpec {
+  task: string
+  sessionName?: string
+  agent: string
+  command: string
+  setup: string
+  attachments?: readonly SessionAttachment[]
+  promptFile?: string
+}
+
+/**
+ * Build the full shell command line that runs setup commands followed by starting
+ * the configured known or custom coding agent (including status hook args when present).
+ */
+export function buildSessionCommand(
+  session: SessionCommandSpec,
+  settings?: string,
+  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[]; model?: string },
+): string {
+  const task = session.task.trim()
+  const agent = AGENTS.find((item) => item.id === session.agent)
+  const model = options?.model?.trim() || undefined
+  const status = settings ? agentStatusArgs(agent?.hooks, settings, { model }) : { env: [], args: [] }
+  const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
+  const start = agent
+    ? [...status.env, agentCommand(agent, task, status.args, {
+        sessionName: session.sessionName,
+        attachments: session.attachments,
+        cwd: options?.cwd,
+        promptFile: session.promptFile,
+        platform: options?.platform,
+        allowAllTools: options?.allowAllTools,
+        trustPaths: options?.trustPaths,
+        // OpenCode's model is already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
+        model: agent.hooks === 'opencode' && settings ? undefined : model,
+      })].join(' ')
+    : hasPromptOrFiles
+      ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
+      : session.command.trim().replace(/\s*\{task\}/, '')
+  const setup = session.setup
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  return [...setup, start].filter(Boolean).join(' && ')
+}
+
+/** Build the shell command line that resumes a saved coding agent session. */
+export function buildResumeSessionCommand(
+  agentId: string,
+  sessionId: string,
+  settings?: string,
+  options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
+): string | null {
+  const agent = AGENTS.find((item) => item.id === agentId)
+  if (!agent) return null
+  const status = settings ? agentStatusArgs(agent.hooks, settings) : { env: [], args: [] }
+  return [
+    ...status.env,
+    agentResumeCommand(agent, sessionId, status.args, {
+      allowAllTools: options?.allowAllTools,
+      trustPaths: options?.trustPaths,
+      platform: options?.platform,
+    }),
+  ].join(' ')
 }
 
 /** The id under which the user types a command of their own. */

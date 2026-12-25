@@ -15,9 +15,11 @@ import type { CliAgentsApi, EventStreamApi } from '../shared/api'
 import {
   CLI_AGENT_STREAM_KIND,
   cliAgentStatusFromHookActivity,
+  normalizeCliAgentLaunchConfig,
   type AgentCreatedPayload,
   type AgentMetadataUpdatedPayload,
   type AgentUserMessagePayload,
+  type CliAgentLaunchConfig,
   type CliAgentListFilter,
   type CliAgentMessagesOptions,
   type CliAgentRecord,
@@ -75,6 +77,8 @@ export interface CreateCliAgentTerminalInput extends TerminalContext {
   sessionName?: string | null
   harnessSessionId?: string | null
   initialStatus?: CliAgentStatus
+  /** Frozen, secret-redacted launch configuration snapshot captured at terminal creation time. */
+  config?: CliAgentLaunchConfig | null
 }
 
 export interface HookNoteInput {
@@ -738,6 +742,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const startWorking = input.initialStatus !== 'idle'
     const normalizedTask = normalizeOptionalText(input.task)
     const normalizedSessionId = normalizeOptionalText(input.harnessSessionId)
+    const normalizedConfig = input.config ? normalizeCliAgentLaunchConfig(input.config) : null
     const createdPayload: AgentCreatedPayload = {
       harnessId: input.harnessId.trim() || 'custom',
       repoPath: input.repoPath,
@@ -749,6 +754,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       harnessSessionId: normalizedSessionId,
       status: 'idle',
       activity: startWorking ? null : 'Waiting for a task',
+      ...(normalizedConfig ? { config: normalizedConfig } : {}),
     }
     const events: AppendEventInput[] = [{ type: 'agent_created', payload: { ...createdPayload }, at }]
     if (startWorking) {
@@ -1080,7 +1086,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     },
     async messages(agentId: string, queryOptions?: CliAgentMessagesOptions) {
       const store = tryEnsureDb()
-      if (!store) return { messages: [], hasMore: false, nextAfterId: null }
+      if (!store) {
+        return { messages: [], hasMore: false, nextAfterId: null, nextBeforeId: null, turnCompletions: [] }
+      }
       return store.listCliAgentMessages(agentId, queryOptions)
     },
     async readMessage(agentId: string, messageId: number) {
