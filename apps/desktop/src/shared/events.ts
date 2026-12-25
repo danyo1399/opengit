@@ -130,6 +130,8 @@ export interface EventMap {
   'job.changed': JobChangeEvent
   'job.list': JobsChangedPayload
   'workflow.run.changed': WorkflowRunChangedEvent
+  'workflows.changed': AppEvents['workflows:changed']
+  'workflow.hostAction': AppEvents['workflow:host-action']
 }
 
 /** Union of all valid dot-namespaced topic names on the event bus. */

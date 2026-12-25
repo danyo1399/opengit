@@ -46,13 +46,13 @@ const STANDARD_IMAGE_MIMES: ReadonlySet<string> = new Set([
 
 export interface CreateAttachmentBotToolsOptions {
   getDb: () => BotsDb
-  getHomeDir: () => string
+  getHomeDir: (botId?: string) => string
   /** Returns whether the active model accepts image inputs. */
-  activeModelSupportsImages: () => boolean
+  activeModelSupportsImages: (botId?: string) => boolean
   /** Optional converter/resizer returning an `ImageContent` block suitable for the model. */
   prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
   /** Optional lazy resolver for `prepareImageForModel` (preferred when session handle is assigned after registration). */
-  getPrepareImageForModel?: () => ((filePath: string) => Promise<{ data: string; mimeType: string } | null>) | undefined
+  getPrepareImageForModel?: (botId?: string) => ((filePath: string) => Promise<{ data: string; mimeType: string } | null>) | undefined
   /** Notified whenever an attachment is added or deleted so main broadcasts & extracts. */
   onAttachmentAdded?: (record: BotAttachmentRecord) => void
   onAttachmentDeleted?: (record: BotAttachmentRecord) => void
@@ -155,11 +155,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
 
       let images: Array<{ type: 'image'; data: string; mimeType: string }> | undefined
       if (record.kind === 'image' && includeImage) {
-        if (!activeModelSupportsImages()) {
+        if (!activeModelSupportsImages(ctx.botId)) {
           sections.push('Note: Active model does not support image inputs; raw image omitted.')
         } else {
           let payload: { data: string; mimeType: string } | null = null
-          const resizer = getPrepareImageForModel ? getPrepareImageForModel() : prepareImageForModel
+          const resizer = getPrepareImageForModel ? getPrepareImageForModel(ctx.botId) : prepareImageForModel
           if (resizer) {
             payload = await resizer(record.storedPath).catch(() => null)
           } else if (STANDARD_IMAGE_MIMES.has(record.mimeType.toLowerCase())) {
@@ -209,6 +209,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     name: 'bot_attachment_add',
     label: 'Add bot attachment',
     category: 'opengit-action',
+    scope: 'bot',
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
@@ -246,7 +247,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       const displayName = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : undefined
       const record = await addFileToBotAttachmentStore({
         botId: ctx.botId,
-        homeDir: ctx.homeDir ?? getHomeDir(),
+        homeDir: ctx.homeDir ?? getHomeDir(ctx.botId),
         sourcePath,
         displayName,
         messageId: null,
@@ -276,6 +277,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     name: 'bot_attachment_delete',
     label: 'Delete bot attachment',
     category: 'opengit-action',
+    scope: 'bot',
     approval: 'none',
     readOnlySafe: false,
     mutating: true,

@@ -6,7 +6,8 @@ import { resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MyIssuesTab, buildLaunchpadIssueDeleteMenuItems } from '@renderer/components/launchpad/MyIssuesTab'
 import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
-import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { getEnabledIssueWorkflowActions, invokeIssueWorkflowAction } from '@renderer/state/workflowsStore'
 import { checkoutPullRequest, createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { deleteIssueWithConfirm } from '@renderer/state/actions/issues'
 import { openRepositoryContextMenu } from '@renderer/state/actions/repoContextMenu'
@@ -607,7 +608,7 @@ export function LaunchpadView() {
     await triageIssueWithAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
-  const assignFromCard = async (item: LaunchpadIssueItem) => {
+  const runWorkflowActionFromCard = async (actionId: string, item: LaunchpadIssueItem) => {
     const targetRepo = item.localRepo ?? recentRepos[0]
     if (!targetRepo) return
     const tab = await openRepo(targetRepo.path)
@@ -615,7 +616,7 @@ export function LaunchpadView() {
     if (!store) return
     if (!store.getState().loaded) await store.getState().init()
     const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
-    await assignIssueToAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+    await invokeIssueWorkflowAction(actionId, store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
   const issueCardMenu = (item: LaunchpadIssueItem): MenuItem[] => [
@@ -629,11 +630,11 @@ export function LaunchpadView() {
       disabled: !item.localRepo && recentRepos.length === 0,
       onSelect: () => void triageFromCard(item),
     },
-    {
-      label: 'Assign to agent…',
+    ...getEnabledIssueWorkflowActions().map((action) => ({
+      label: action.name,
       disabled: !item.localRepo && recentRepos.length === 0,
-      onSelect: () => void assignFromCard(item),
-    },
+      onSelect: () => void runWorkflowActionFromCard(action.id, item),
+    })),
     {
       label: 'Create a branch',
       disabled: !item.localRepo && recentRepos.length === 0,

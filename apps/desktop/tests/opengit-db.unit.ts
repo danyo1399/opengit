@@ -89,14 +89,14 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, and required indexes via migrateDatabase() v5', async () => {
+  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v6', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(5)
-    expect(handle.getSchemaVersion()).toBe(5)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(6)
+    expect(handle.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(handle.getJournalMode()).toBe('wal')
 
     const inspect = openSqliteConnection(dbPath)
@@ -105,7 +105,21 @@ describe('main/db/opengitDb schema & migration integration', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
       .all()
       .map((row) => String(row.name))
-    expect(tables).toEqual(['cli_agent_messages', 'cli_agent_sync_state', 'cli_agents', 'event_cursors', 'event_streams', 'events', 'jobs', 'queue_messages'])
+    expect(tables).toEqual([
+      'cli_agent_messages',
+      'cli_agent_sync_state',
+      'cli_agents',
+      'event_cursors',
+      'event_streams',
+      'events',
+      'jobs',
+      'queue_messages',
+      'workflow_actions',
+      'workflow_revisions',
+      'workflow_runs',
+      'workflow_steps',
+      'workflows',
+    ])
 
     const indexes = inspect
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name ASC")
@@ -127,6 +141,11 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'idx_queue_dedupe_active',
       'idx_queue_mutex_claimed',
       'idx_queue_partition',
+      'idx_workflow_actions_placement',
+      'idx_workflow_runs_status',
+      'idx_workflow_runs_workflow',
+      'idx_workflow_steps_run',
+      'idx_workflows_updated',
     ])
 
     // Verify CHECK (status IN ('idle', 'working')) constraint at the SQLite level.

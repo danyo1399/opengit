@@ -775,7 +775,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repositories, PRs, issues, and actions across connected integrations; start with `list_repositories` when you need a repository path.',
+      '- OpenGit tools cover repositories, PRs, issues, actions, and durable workflows (`list_repositories` finds repo paths; bot-authored workflows/actions start disabled until enabled).',
     ].join('\n'),
   )
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''

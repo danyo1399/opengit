@@ -83,6 +83,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   database: 'Database',
   queues: 'Queues',
   jobs: 'Background jobs',
+  workflows: 'Workflows',
 }
 
 const PATH_FIRST_ARG_METHODS: ReadonlySet<string> = new Set([
@@ -248,6 +249,22 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Cancelled background job', detail: typeof args[0] === 'string' ? args[0] : '' }
     case 'jobs.retry':
       return { scope: 'application', label: 'Retried background job', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'workflows.create':
+      return { scope: 'application', label: 'Created workflow', detail: named(args, 0) }
+    case 'workflows.update':
+      return { scope: 'application', label: 'Updated workflow', detail: named(args, 1) || (typeof args[0] === 'string' ? args[0] : '') }
+    case 'workflows.delete':
+      return { scope: 'application', label: 'Deleted workflow', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'workflows.createAction':
+      return { scope: 'application', label: 'Created workflow action', detail: named(args, 0) }
+    case 'workflows.deleteAction':
+      return { scope: 'application', label: 'Deleted workflow action', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'workflows.run':
+      return { scope: 'application', label: 'Started workflow', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'workflows.invokeAction':
+      return { scope: 'application', label: 'Invoked workflow action', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'workflows.cancelRun':
+      return { scope: 'application', label: 'Cancelled workflow run', detail: typeof args[0] === 'string' ? args[0] : '' }
     default:
       return null
   }

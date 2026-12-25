@@ -207,6 +207,10 @@ describe('assign issue to agent', () => {
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Nothing works')
 
     // 3. Re-opening Assign auto-suffixes the branch name when issue-7-nothing-works is already taken.
+    // Starting the session switches the repo tab in-place to the new worktree, so reopen issue #7.
+    await ensureSectionOpen(page, 'issues')
+    await page.getByTestId('issue-7').click()
+    await page.getByTestId('issue-assign-agent').waitFor()
     await page.getByTestId('issue-assign-agent').click()
     dialog = page.getByRole('dialog')
     await dialog.waitFor()

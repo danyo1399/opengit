@@ -8,7 +8,12 @@ import { nextDuplicateFilterName, normalizeGitHubFilterRepoKey } from '@shared/g
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import { GitHubIssueFilterDialog } from '@renderer/components/github/GitHubIssueFilterDialog'
 import { ManageGitHubIssueFiltersDialog } from '@renderer/components/github/ManageGitHubIssueFiltersDialog'
-import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import {
+  getCustomIssueWorkflowActions,
+  getSystemAssignWorkflowAction,
+  invokeIssueWorkflowAction,
+} from '@renderer/state/workflowsStore'
 import { addIssueToChat } from '@renderer/state/actions/chatContext'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { deleteIssueMenuLabel, deleteIssueWithConfirm, isDeletableIssueProvider } from '@renderer/state/actions/issues'
@@ -343,11 +348,20 @@ export function buildIssueContextMenu(
 ): MenuItem[] {
   const repoSlug = slug || undefined
   const hasAgentActions = Boolean(provider && provider !== 'bitbucket')
+  const assignAction = hasAgentActions ? getSystemAssignWorkflowAction() : null
+  const customActions = hasAgentActions ? getCustomIssueWorkflowActions() : []
   return [
     ...(hasAgentActions && provider && provider !== 'bitbucket'
       ? [
           { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug }) },
-          { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider, repoSlug }) },
+          ...(assignAction
+            ? [
+                {
+                  label: assignAction.name,
+                  onSelect: () => void invokeIssueWorkflowAction(assignAction.id, store, { issue, provider, repoSlug }),
+                },
+              ]
+            : []),
         ]
       : []),
     ...(provider === 'github'
@@ -358,6 +372,12 @@ export function buildIssueContextMenu(
             onSelect: () => addIssueToChat(store, { issue, repoSlug }),
           },
         ]
+      : []),
+    ...(hasAgentActions && provider && provider !== 'bitbucket'
+      ? customActions.map((action) => ({
+          label: action.name,
+          onSelect: () => void invokeIssueWorkflowAction(action.id, store, { issue, provider, repoSlug }),
+        }))
       : []),
     ...(hasAgentActions ? [{ type: 'separator' as const }] : []),
     { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },

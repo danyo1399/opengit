@@ -1531,6 +1531,8 @@ export const RENDERER_EVENT_BRIDGE = {
   'issue.createProgress': 'issue:createProgress',
   'jira.account': 'jira:account',
   'job.list': 'jobs:changed',
+  'workflows.changed': 'workflows:changed',
+  'workflow.hostAction': 'workflow:host-action',
 } as const satisfies Partial<Record<EventTopic, keyof AppEvents>>
 
 export type BridgedEventTopic = keyof typeof RENDERER_EVENT_BRIDGE

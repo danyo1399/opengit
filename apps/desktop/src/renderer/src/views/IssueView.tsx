@@ -10,7 +10,13 @@ import type { IssueDetails, IssueEditOptions, UpdateIssueInput } from '@shared/t
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { AssigneeAvatar, AssigneePicker, LabelPicker, ProviderIcon } from '@renderer/components/issues/IssueEditControls'
-import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import {
+  getEnabledIssueWorkflowActions,
+  invokeIssueWorkflowAction,
+  useWorkflows,
+} from '@renderer/state/workflowsStore'
+import { SYSTEM_ASSIGN_ACTION_ID } from '@shared/workflows'
 import { checkout } from '@renderer/state/actions/branch'
 import { createBranchForIssue } from '@renderer/state/actions/github'
 import { deleteIssueWithConfirm, isDeletableIssueProvider } from '@renderer/state/actions/issues'
@@ -60,6 +66,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const workflowActions = useWorkflows((state) => state.actions)
 
   // Inline editing states
   const [editingTitle, setEditingTitle] = useState(false)
@@ -821,16 +828,21 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
               >
                 Triage with agent
               </Button>
-              <Button
-                size="sm"
-                block
-                icon={Bot}
-                disabled={!source || busy}
-                onClick={() => source && void assignIssueToAgent(store, { issue, details: issue, provider: source.kind })}
-                data-testid="issue-assign-agent"
-              >
-                Assign to agent
-              </Button>
+              {getEnabledIssueWorkflowActions(workflowActions).map((action) => (
+                <Button
+                  key={action.id}
+                  size="sm"
+                  block
+                  icon={Bot}
+                  disabled={!source || busy}
+                  onClick={() =>
+                    source && void invokeIssueWorkflowAction(action.id, store, { issue, details: issue, provider: source.kind })
+                  }
+                  data-testid={action.id === SYSTEM_ASSIGN_ACTION_ID ? 'issue-assign-agent' : `issue-workflow-action-${action.id}`}
+                >
+                  {action.id === SYSTEM_ASSIGN_ACTION_ID ? 'Assign to agent' : action.name}
+                </Button>
+              ))}
               {canDelete && source && (
                 <div className="og-issue__danger-zone">
                   <Button

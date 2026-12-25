@@ -214,6 +214,7 @@ import type {
 } from './mcp'
 import type { QueuesApi } from './queues'
 import type { JobsApi } from './jobs'
+import type { WorkflowsApi } from './workflows'
 
 export interface OpenTerminalOptions {
   /** Shell command to execute once the terminal opens in `repoPath` (e.g. starting an AI coding agent). */
@@ -1153,6 +1154,7 @@ export interface OpenGitApi {
   database: DatabaseApi
   queues: QueuesApi
   jobs: JobsApi
+  workflows: WorkflowsApi
 }
 
 /**

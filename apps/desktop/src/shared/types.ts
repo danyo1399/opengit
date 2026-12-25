@@ -31,6 +31,7 @@ import type {
 } from './secrets'
 import type { McpListResult } from './mcp'
 import type { JobsChangedPayload } from './jobs'
+import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
 
 export type {
   GitHubIssueFilter,
@@ -1014,6 +1015,7 @@ export type MenuAction =
   | 'preferences'
   | 'activity'
   | 'jobs'
+  | 'workflows'
   | 'launchpad'
   | 'repo-management'
   | 'database'
@@ -1196,4 +1198,8 @@ export interface AppEvents {
   'mcp:changed': McpListResult
   /** Background jobs list or a job's state changed in the active profile. */
   'jobs:changed': JobsChangedPayload
+  /** Durable workflows, actions, or runs changed in the active profile. */
+  'workflows:changed': WorkflowsChangedPayload
+  /** Host UI action dispatched by a running workflow (e.g. open pre-filled agent session dialog or toast). */
+  'workflow:host-action': WorkflowHostActionEvent
 }

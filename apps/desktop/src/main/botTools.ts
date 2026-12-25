@@ -56,7 +56,7 @@ function optionalInt(value: unknown): number | undefined {
 export interface CreateRetrievalBotToolsOptions {
   getDb: () => BotsDb
   /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule` / `add_skill`). */
-  getLatestMessageId?: () => number | null
+  getLatestMessageId?: (botId?: string) => number | null
   /** Optional callback fired after rules are added, updated, or removed (compatibility hook). */
   onRulesChanged?: (botId: string) => void | Promise<void>
   /** Optional callback fired after rules or skills change so UI panes refresh (and `AGENTS.md` refreshes for rules). */
@@ -271,7 +271,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return { text: 'Provide non-empty rule content to save.', details: { saved: false }, isError: true }
       }
       const explicitSource = optionalInt(params.sourceMessageId)
-      const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
+      const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
       const result = getDb().addRule(ctx.botId, { content, sourceMessageId })
       await onKnowledgeChanged?.(ctx.botId, 'rule')
       await onRulesChanged?.(ctx.botId)
@@ -616,7 +616,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       }
 
       const explicitSource = optionalInt(params.sourceMessageId)
-      const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
+      const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
       const result = getDb().upsertKnowledge(ctx.botId, {
         kind: 'skill',
         name,

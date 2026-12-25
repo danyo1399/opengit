@@ -211,6 +211,8 @@ export interface CreateBotsApiOptions {
   now?: () => number
   /** Resolve the active profile's git identity for `BotToolContext`. */
   getProfileIdentity?: () => BotProfileIdentity
+  /** Optional workspace-level shared tool catalog. When provided, bot-scoped tools register once into it and bot sessions compile from it. */
+  toolCatalog?: BotToolRegistry
   /** Optional hook to register additional `BotTool`s into each bot session's `BotToolRegistry`. */
   registerTools?: (registry: BotToolRegistry, scope: { botId: string; homeDir: string }) => void
   /** Optional communication depth/budget policy hook for `communication`-category tools. */
@@ -321,6 +323,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   refreshAgentsMd: () => Promise<void>
   /** Reload MCP extensions on affected live bot sessions (immediately if idle, deferred if busy). */
   reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
+  /** Resolve bot metadata and home folder for workflow `runAsBotId` execution. */
+  getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   shutdown: () => void
@@ -2121,8 +2125,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
     let session: LiveBotSession | null = null
 
-    const latestMessageId = (): number | null => {
-      const target = session
+    const latestMessageIdFor = (targetBotId?: string): number | null => {
+      const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
       if (!target) return null
       for (let i = target.transcript.items.length - 1; i >= 0; i--) {
         const rowId = target.itemRowIds.get(i)
@@ -2132,68 +2136,76 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const initialShellTool = activeShellTool()
-    const registry = new BotToolRegistry()
+    const registry = new BotToolRegistry(options.toolCatalog ?? null)
     registry.registerBuiltinSandboxTools(undefined, { shellTool: initialShellTool })
-    registerRetrievalBotTools(registry, {
-      getDb: ensureDb,
-      getLatestMessageId: latestMessageId,
-      onKnowledgeChanged: async (id, kind) => {
-        broadcastKnowledge(id)
-        if (kind !== 'rule' || closed || !db) return
-        const current = db.getBot(id)
-        if (current) {
-          await syncBotAgentsMd(current, db)
-        }
-      },
-      onAttachmentsRemoved: (id, removed) => {
-        if (removed.length === 0) return
-        for (const att of removed) abortExtraction(att.id)
-        broadcastAttachments(id)
-      },
-    })
-    const liveHandlePrepareImage = () =>
-      session?.handle.prepareImageForModel
-        ? (filePath: string) => session!.handle.prepareImageForModel!(filePath)
-        : undefined
-    registerAttachmentBotTools(registry, {
-      getDb: ensureDb,
-      getHomeDir: () => homeDir,
-      activeModelSupportsImages: () => Boolean(session?.handle.model?.images),
-      getPrepareImageForModel: liveHandlePrepareImage,
-      onAttachmentAdded: (attRecord) => {
-        broadcastAttachments(record.id)
-        if (attRecord.kind === 'image') {
-          if (session && (session.transcript.busy || session.compacting)) {
-            session.pendingImageDescriptions.push(attRecord.id)
-          } else {
-            runBackgroundImageDescriptions(
-              record.id,
-              [attRecord.id],
-              session?.handle.model ?? null,
-              liveHandlePrepareImage(),
-            )
+    if (!options.toolCatalog) {
+      registerRetrievalBotTools(registry, {
+        getDb: ensureDb,
+        getLatestMessageId: latestMessageIdFor,
+        onKnowledgeChanged: async (id, kind) => {
+          broadcastKnowledge(id)
+          if (kind !== 'rule' || closed || !db) return
+          const current = db.getBot(id)
+          if (current) {
+            await syncBotAgentsMd(current, db)
           }
-        } else {
-          runBackgroundExtraction(record.id, attRecord)
-        }
-      },
-      onAttachmentDeleted: (deleted) => {
-        abortExtraction(deleted.id)
-        broadcastAttachments(record.id)
-      },
-      now,
-    })
-    registerCommunicationBotTools(registry, {
-      dispatchMessage: dispatchBotMessage,
-    })
-    registerSubBotTools(registry, {
-      maxDepth: maxSubBotDepth,
-      createSubBot: createSubBotFromTool,
-      getBotStatus: getSubBotStatusFromTool,
-      listBots: listBotsFromTool,
-      stopSubBot: stopSubBotFromTool,
-    })
-    options.registerTools?.(registry, { botId: record.id, homeDir })
+        },
+        onAttachmentsRemoved: (id, removed) => {
+          if (removed.length === 0) return
+          for (const att of removed) abortExtraction(att.id)
+          broadcastAttachments(id)
+        },
+      })
+      const liveHandlePrepareImage = (targetBotId?: string) => {
+        const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
+        return target?.handle.prepareImageForModel
+          ? (filePath: string) => target.handle.prepareImageForModel!(filePath)
+          : undefined
+      }
+      registerAttachmentBotTools(registry, {
+        getDb: ensureDb,
+        getHomeDir: (targetBotId) => (targetBotId ? botHomeDir(targetBotId) : homeDir),
+        activeModelSupportsImages: (targetBotId) => {
+          const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
+          return Boolean(target?.handle.model?.images)
+        },
+        getPrepareImageForModel: liveHandlePrepareImage,
+        onAttachmentAdded: (attRecord) => {
+          broadcastAttachments(attRecord.botId)
+          const target = resolvedLive.get(attRecord.botId) ?? (attRecord.botId === record.id ? session : null)
+          if (attRecord.kind === 'image') {
+            if (target && (target.transcript.busy || target.compacting)) {
+              target.pendingImageDescriptions.push(attRecord.id)
+            } else {
+              runBackgroundImageDescriptions(
+                attRecord.botId,
+                [attRecord.id],
+                target?.handle.model ?? null,
+                liveHandlePrepareImage(attRecord.botId),
+              )
+            }
+          } else {
+            runBackgroundExtraction(attRecord.botId, attRecord)
+          }
+        },
+        onAttachmentDeleted: (deleted) => {
+          abortExtraction(deleted.id)
+          broadcastAttachments(deleted.botId)
+        },
+        now,
+      })
+      registerCommunicationBotTools(registry, {
+        dispatchMessage: dispatchBotMessage,
+      })
+      registerSubBotTools(registry, {
+        maxDepth: maxSubBotDepth,
+        createSubBot: createSubBotFromTool,
+        getBotStatus: getSubBotStatusFromTool,
+        listBots: listBotsFromTool,
+        stopSubBot: stopSubBotFromTool,
+      })
+      options.registerTools?.(registry, { botId: record.id, homeDir })
+    }
 
     const getProfileIdentity = options.getProfileIdentity ?? defaultBotProfileIdentity
     const toolSet = registry.buildSessionToolSet({
@@ -3031,6 +3043,86 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
   }
 
+  if (options.toolCatalog) {
+    const sharedCatalog = options.toolCatalog
+    const latestMessageIdForBot = (botId?: string): number | null => {
+      if (!botId) return null
+      const target = resolvedLive.get(botId)
+      if (!target) return null
+      for (let i = target.transcript.items.length - 1; i >= 0; i--) {
+        const rowId = target.itemRowIds.get(i)
+        if (rowId !== undefined) return rowId
+      }
+      return null
+    }
+    const prepareImageForBot = (botId?: string) => {
+      if (!botId) return undefined
+      const target = resolvedLive.get(botId)
+      return target?.handle.prepareImageForModel
+        ? (filePath: string) => target.handle.prepareImageForModel!(filePath)
+        : undefined
+    }
+    registerRetrievalBotTools(sharedCatalog, {
+      getDb: ensureDb,
+      getLatestMessageId: latestMessageIdForBot,
+      onKnowledgeChanged: async (id, kind) => {
+        broadcastKnowledge(id)
+        if (kind !== 'rule' || closed || !db) return
+        const current = db.getBot(id)
+        if (current) {
+          await syncBotAgentsMd(current, db)
+        }
+      },
+      onAttachmentsRemoved: (id, removed) => {
+        if (removed.length === 0) return
+        for (const att of removed) abortExtraction(att.id)
+        broadcastAttachments(id)
+      },
+    })
+    registerAttachmentBotTools(sharedCatalog, {
+      getDb: ensureDb,
+      getHomeDir: (botId) => (botId ? botHomeDir(botId) : options.dataDir()),
+      activeModelSupportsImages: (botId) => {
+        if (!botId) return false
+        return Boolean(resolvedLive.get(botId)?.handle.model?.images)
+      },
+      getPrepareImageForModel: prepareImageForBot,
+      onAttachmentAdded: (attRecord) => {
+        broadcastAttachments(attRecord.botId)
+        const target = resolvedLive.get(attRecord.botId)
+        if (attRecord.kind === 'image') {
+          if (target && (target.transcript.busy || target.compacting)) {
+            target.pendingImageDescriptions.push(attRecord.id)
+          } else {
+            runBackgroundImageDescriptions(
+              attRecord.botId,
+              [attRecord.id],
+              target?.handle.model ?? null,
+              prepareImageForBot(attRecord.botId),
+            )
+          }
+        } else {
+          runBackgroundExtraction(attRecord.botId, attRecord)
+        }
+      },
+      onAttachmentDeleted: (deleted) => {
+        abortExtraction(deleted.id)
+        broadcastAttachments(deleted.botId)
+      },
+      now,
+    })
+    registerCommunicationBotTools(sharedCatalog, {
+      dispatchMessage: dispatchBotMessage,
+    })
+    registerSubBotTools(sharedCatalog, {
+      maxDepth: maxSubBotDepth,
+      createSubBot: createSubBotFromTool,
+      getBotStatus: getSubBotStatusFromTool,
+      listBots: listBotsFromTool,
+      stopSubBot: stopSubBotFromTool,
+    })
+  }
+
   const startupRefresh = refreshAllAgentsMd().catch((error: unknown) => {
     log.warn('startup AGENTS.md refresh failed', { error })
   })
@@ -3040,6 +3132,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     ready: startupRefresh,
     refreshAgentsMd: () => startupRefresh.then(() => refreshAllAgentsMd()),
     reloadMcpForBots,
+    getBotContext(botId: string): { botId: string; botName: string; homeDir: string } | null {
+      const trimmed = botId.trim()
+      if (!trimmed) return null
+      try {
+        const record = ensureDb().getBot(trimmed)
+        if (!record) return null
+        return { botId: record.id, botName: record.name, homeDir: botHomeDir(record.id) }
+      } catch {
+        return null
+      }
+    },
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return

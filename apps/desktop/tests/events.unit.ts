@@ -423,8 +423,8 @@ describe('main/events durable topics, migration v5, cursors, and retention', () 
     const upgraded = openOpengitDb(dbPath)
     cleanups.push(() => upgraded.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(5)
-    expect(upgraded.getSchemaVersion()).toBe(5)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(5)
+    expect(upgraded.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(upgraded.getStream('cli-stream-1')).toEqual({
       streamId: 'cli-stream-1',
       kind: CLI_AGENT_STREAM_KIND,

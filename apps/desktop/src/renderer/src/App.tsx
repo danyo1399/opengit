@@ -44,6 +44,8 @@ import { ActivityView } from '@renderer/views/ActivityView'
 import { useActivity } from '@renderer/state/activityStore'
 import { BackgroundJobsView } from '@renderer/views/BackgroundJobsView'
 import { useJobs } from '@renderer/state/jobsStore'
+import { WorkflowsView } from '@renderer/views/WorkflowsView'
+import { useWorkflows } from '@renderer/state/workflowsStore'
 import { PreferencesView } from '@renderer/views/PreferencesView'
 import { RepoView } from '@renderer/views/RepoView'
 import { GalleryView } from '@renderer/views/dev/GalleryView'
@@ -99,6 +101,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'jobs':
       app.showJobs()
+      break
+    case 'workflows':
+      app.showWorkflows()
       break
     case 'launchpad':
       app.showLaunchpad()
@@ -398,11 +403,15 @@ function App() {
 
   useEffect(() => {
     trackPointer()
-    bootstrapApp().catch((error: unknown) => {
-      const reason = String(error)
-      setBootError(reason)
-      void api.app.reportStartupFailure(reason).catch(() => undefined)
-    })
+    bootstrapApp()
+      .then(() => {
+        void useWorkflows.getState().hydrate()
+      })
+      .catch((error: unknown) => {
+        const reason = String(error)
+        setBootError(reason)
+        void api.app.reportStartupFailure(reason).catch(() => undefined)
+      })
   }, [])
   useEffect(() => startNotificationEngagementTracking(), [])
   useReposLifecycle()
@@ -451,6 +460,8 @@ function App() {
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('mcp:changed', (state) => useMcp.getState().receive(state))
   useAppEvent('jobs:changed', (payload) => useJobs.getState().receive(payload))
+  useAppEvent('workflows:changed', (payload) => useWorkflows.getState().receiveChanged(payload))
+  useAppEvent('workflow:host-action', (event) => void useWorkflows.getState().handleHostAction(event))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
@@ -516,6 +527,8 @@ function App() {
     content = <ActivityView />
   } else if (activeTab.kind === 'jobs') {
     content = <BackgroundJobsView />
+  } else if (activeTab.kind === 'workflows') {
+    content = <WorkflowsView />
   } else if (repoStore) {
     content = <RepoView key={activeTab.repoPath} store={repoStore} />
   }

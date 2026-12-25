@@ -1,0 +1,949 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  buildWorkflowIssueInput,
+  isToolAllowedByPermissions,
+  SYSTEM_ASSIGN_ACTION_ID,
+  SYSTEM_ASSIGN_WORKFLOW_ID,
+  toWorkflowToolIdentifier,
+  WORKFLOW_INBOX_QUEUE,
+  type WorkflowHostActionEvent,
+} from '../src/shared/workflows'
+import {
+  assignBranchForIssue,
+  assignSessionName,
+  buildIssueAssignPrompt,
+  ISSUE_SUMMARY_FALLBACK_NOTICE,
+} from '../src/shared/issueAssign'
+import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import { OPENGIT_MIGRATIONS, OPENGIT_SCHEMA_VERSION, openOpengitDb } from '../src/main/db/opengitDb'
+import { migrateDatabase } from '../src/main/db/migrator'
+import { openSqliteConnection } from '../src/main/db/sqlite'
+import { createEventBus } from '../src/main/events'
+import { createJobsService } from '../src/main/jobs'
+import { createQueuesService } from '../src/main/queues'
+import { createAssignIssueToAgentSeed, registerWorkflowCapabilityTools } from '../src/main/systemWorkflows'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { ToolCatalog, type ToolAuditInput } from '../src/main/toolCatalog'
+import { registerWorkflowBotTools } from '../src/main/workflowBotTools'
+import { createWorkflowsService, type CreateWorkflowsServiceOptions } from '../src/main/workflows'
+import { validateWorkflowCode } from '../src/main/workflowSandbox'
+
+const tempDirs: string[] = []
+const closeables: Array<() => void> = []
+
+afterEach(async () => {
+  for (const close of closeables.splice(0).reverse()) {
+    try {
+      close()
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-workflows-unit-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function createTestHarness(opts: {
+  dbPath?: string
+  now?: () => number
+  random?: () => number
+  limits?: CreateWorkflowsServiceOptions['limits']
+  catalog?: BotToolRegistry
+  systemWorkflows?: CreateWorkflowsServiceOptions['systemWorkflows']
+  resolveBotContext?: CreateWorkflowsServiceOptions['resolveBotContext']
+  auditSink?: (entry: ToolAuditInput) => void
+} = {}) {
+  const dir = opts.dbPath ? path.dirname(opts.dbPath) : await makeTempDir()
+  const dbPath = opts.dbPath ?? path.join(dir, 'opengit.sqlite')
+  const dbHandle = openOpengitDb(dbPath)
+  closeables.push(() => dbHandle.close())
+
+  let clock = 1_700_000_000_000
+  const now = opts.now ?? (() => clock)
+  const setClock = (next: number) => {
+    clock = next
+  }
+  const advanceClock = (deltaMs: number) => {
+    clock += deltaMs
+  }
+
+  const events = createEventBus({ db: dbHandle.rawDb, now })
+  events.start()
+  closeables.push(() => events.dispose())
+
+  const queues = createQueuesService({
+    db: dbHandle.rawDb,
+    now,
+    eventBus: events,
+    manual: true,
+    recordDeadLetterErrors: false,
+  })
+  closeables.push(() => queues.shutdown())
+
+  const jobs = createJobsService({
+    db: dbHandle.rawDb,
+    now,
+    eventBus: events,
+    manual: true,
+    recordFailureErrors: false,
+  })
+  closeables.push(() => jobs.shutdown())
+
+  const catalog = opts.catalog ?? new BotToolRegistry()
+  const auditEntries: ToolAuditInput[] = []
+
+  const workflows = createWorkflowsService({
+    db: dbHandle.rawDb,
+    queues,
+    jobs,
+    events,
+    toolCatalog: catalog,
+    resolveBotContext: opts.resolveBotContext,
+    systemWorkflows: opts.systemWorkflows,
+    now,
+    random: opts.random,
+    limits: opts.limits,
+    auditSink: (entry) => {
+      auditEntries.push(entry)
+      opts.auditSink?.(entry)
+    },
+  })
+  closeables.push(() => workflows.shutdown())
+
+  workflows.register()
+  queues.start()
+  jobs.start()
+  workflows.start()
+
+  const pumpAll = async (rounds = 12): Promise<void> => {
+    for (let i = 0; i < rounds; i++) {
+      const qClaimed = queues.pump()
+      await queues.waitForIdle()
+      const jClaimed = jobs.pump()
+      await jobs.waitForIdle()
+      await workflows.waitForIdle()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (qClaimed === 0 && jClaimed === 0) {
+        // One extra micro-check for delayed microtask event-bus dispatches.
+        const q2 = queues.pump()
+        await queues.waitForIdle()
+        const j2 = jobs.pump()
+        await jobs.waitForIdle()
+        if (q2 === 0 && j2 === 0) break
+      }
+    }
+  }
+
+  return {
+    dir,
+    dbPath,
+    dbHandle,
+    events,
+    queues,
+    jobs,
+    catalog,
+    workflows,
+    auditEntries,
+    now,
+    setClock,
+    advanceClock,
+    pumpAll,
+    shutdown: () => {
+      workflows.shutdown()
+      jobs.shutdown()
+      queues.shutdown()
+      events.dispose()
+      dbHandle.close()
+    },
+  }
+}
+
+describe('shared workflow helpers, permissions, and context mapping', () => {
+  it('converts tool names to Pi-codemode identifiers and evaluates permission patterns', () => {
+    expect(toWorkflowToolIdentifier('view_issue')).toBe('view_issue')
+    expect(toWorkflowToolIdentifier('my-custom-tool')).toBe('my_custom_tool')
+    expect(toWorkflowToolIdentifier('123bad')).toBe('_23bad')
+
+    expect(isToolAllowedByPermissions(['opengit-read:*'], 'view_issue', 'opengit-read')).toBe(true)
+    expect(isToolAllowedByPermissions(['opengit-read:*'], 'comment_on_issue', 'opengit-action')).toBe(false)
+    expect(isToolAllowedByPermissions(['opengit-read:*', 'comment_on_issue'], 'comment_on_issue', 'opengit-action')).toBe(true)
+    expect(isToolAllowedByPermissions(['git_*'], 'git_status', 'opengit-read')).toBe(true)
+    expect(isToolAllowedByPermissions(['git_*'], 'view_issue', 'opengit-read')).toBe(false)
+  })
+
+  it('maps UI issues to canonical WorkflowIssueContextInput', () => {
+    const mapped = buildWorkflowIssueInput({
+      repoPath: '/repo',
+      repoSlug: 'octocat/demo',
+      provider: 'github',
+      issue: {
+        number: 42,
+        title: 'Fix bug',
+        state: 'open',
+        labels: ['bug'],
+        url: 'https://github.com/octocat/demo/issues/42',
+      },
+      details: {
+        body: 'Body text',
+        comments: [{ author: 'ada', createdAt: 100, body: 'Looks real', url: 'https://example.com' }],
+      },
+    })
+    expect(mapped).toEqual({
+      repoPath: '/repo',
+      repoSlug: 'octocat/demo',
+      provider: 'github',
+      issue: {
+        number: 42,
+        title: 'Fix bug',
+        state: 'open',
+        labels: ['bug'],
+        url: 'https://github.com/octocat/demo/issues/42',
+      },
+      details: {
+        body: 'Body text',
+        comments: [{ author: 'ada', createdAt: 100, body: 'Looks real', url: 'https://example.com' }],
+      },
+    })
+  })
+})
+
+describe('SQLite migration v5 -> v6 for durable workflows', () => {
+  it('migrates a real v5 opengit.sqlite to v6 preserving existing data and creating all workflow tables', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const raw = openSqliteConnection(dbPath)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      migrations: OPENGIT_MIGRATIONS.filter((m) => m.version <= 5),
+      maxKnownVersion: 5,
+    })
+    raw.prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)').run('s1', 'cli_agent', 1000)
+    raw.close()
+
+    const upgraded = openOpengitDb(dbPath)
+    closeables.push(() => upgraded.close())
+    expect(OPENGIT_SCHEMA_VERSION).toBe(6)
+    expect(upgraded.getSchemaVersion()).toBe(6)
+    expect(upgraded.getStream('s1')).toEqual({ streamId: 's1', kind: 'cli_agent', createdAt: 1000 })
+
+    const tables = upgraded.rawDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workflow%' ORDER BY name ASC")
+      .all()
+      .map((r) => String(r.name))
+    expect(tables).toEqual([
+      'workflow_actions',
+      'workflow_revisions',
+      'workflow_runs',
+      'workflow_steps',
+      'workflows',
+    ])
+  })
+})
+
+describe('QuickJS-WASI sandbox determinism, limits, memoization, and revision snapshots', () => {
+  it('validates syntax and enforces code size limits', async () => {
+    expect((await validateWorkflowCode('const x = await ctx.step("a", () => 1); return x;')).valid).toBe(true)
+    const bad = await validateWorkflowCode('function broken( {')
+    expect(bad.valid).toBe(false)
+    expect(bad.error).toMatch(/syntax/i)
+
+    const oversized = await validateWorkflowCode('a'.repeat(500), { maxCodeBytes: 100 })
+    expect(oversized.valid).toBe(false)
+    expect(oversized.error).toMatch(/maximum size/i)
+  })
+
+  it('forbids ambient Date, Math.random, and timers, while journaling deterministic ctx.now() and ctx.random()', async () => {
+    let randomCall = 0
+    const randomVals = [0.25, 0.75, 0.5]
+    const h = await createTestHarness({
+      random: () => randomVals[randomCall++] ?? 0.9,
+    })
+
+    // 1. Ambient Date/setTimeout/Math.random are unavailable
+    const envWf = await h.workflows.api.create({
+      name: 'Determinism check',
+      code: `
+        let mathRandomBlocked = false;
+        try { Math.random(); } catch (e) { mathRandomBlocked = /ctx\\.random/.test(e.message); }
+        return {
+          hasDate: typeof Date !== 'undefined',
+          hasSetTimeout: typeof setTimeout !== 'undefined',
+          hasFetch: typeof fetch !== 'undefined',
+          hasProcess: typeof process !== 'undefined',
+          mathRandomBlocked,
+        };
+      `,
+    })
+    const envRun = await h.workflows.api.run(envWf.id, {})
+    await h.pumpAll()
+    const envDetail = await h.workflows.api.getRun(envRun.id)
+    expect(envDetail?.run.status).toBe('succeeded')
+    expect(envDetail?.run.output).toEqual({
+      hasDate: false,
+      hasSetTimeout: false,
+      hasFetch: false,
+      hasProcess: false,
+      mathRandomBlocked: true,
+    })
+
+    // 2. ctx.now() and ctx.random() replay identically across a sleep suspension
+    const detWf = await h.workflows.api.create({
+      name: 'Journaled time & random',
+      code: `
+        const t1 = ctx.now();
+        const r1 = ctx.random();
+        await ctx.sleep(1000);
+        const t2 = ctx.now();
+        const r2 = ctx.random();
+        return { t1, r1, t2, r2 };
+      `,
+    })
+    const detRun = await h.workflows.api.run(detWf.id, {})
+    await h.pumpAll()
+    let detail = await h.workflows.api.getRun(detRun.id)
+    expect(detail?.run.status).toBe('waiting')
+
+    // Advance clock by 5000ms before firing timer
+    h.advanceClock(5_000)
+    await h.pumpAll()
+    detail = await h.workflows.api.getRun(detRun.id)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.output).toEqual({
+      t1: 1_700_000_000_000,
+      r1: 0.25,
+      t2: 1_700_000_005_000,
+      r2: 0.75,
+    })
+  })
+
+  it('enforces slice timeout, max steps, and output size limits', async () => {
+    const h = await createTestHarness({
+      limits: {
+        sliceTimeoutMs: 150,
+        maxSteps: 3,
+        outputMaxBytes: 128,
+      },
+    })
+
+    // Infinite loop interrupted by slice timeout
+    const loopWf = await h.workflows.api.create({
+      name: 'Infinite loop',
+      code: 'while (true) {}',
+    })
+    const loopRun = await h.workflows.api.run(loopWf.id, {})
+    await h.pumpAll()
+    const loopDetail = await h.workflows.api.getRun(loopRun.id)
+    expect(loopDetail?.run.status).toBe('failed')
+    expect(loopDetail?.run.error).toMatch(/timed out|interrupted/i)
+
+    // Max steps limit
+    const manyStepsWf = await h.workflows.api.create({
+      name: 'Too many steps',
+      code: `
+        for (let i = 0; i < 6; i++) {
+          await ctx.step('s' + i, () => i);
+        }
+        return 'done';
+      `,
+    })
+    const manyRun = await h.workflows.api.run(manyStepsWf.id, {})
+    await h.pumpAll()
+    const manyDetail = await h.workflows.api.getRun(manyRun.id)
+    expect(manyDetail?.run.status).toBe('failed')
+    expect(manyDetail?.run.error).toMatch(/maximum step limit/i)
+
+    // Output size limit
+    const bigOutWf = await h.workflows.api.create({
+      name: 'Oversized output',
+      code: 'return { data: "x".repeat(500) };',
+    })
+    const bigRun = await h.workflows.api.run(bigOutWf.id, {})
+    await h.pumpAll()
+    const bigDetail = await h.workflows.api.getRun(bigRun.id)
+    expect(bigDetail?.run.status).toBe('failed')
+    expect(bigDetail?.run.error).toMatch(/maximum output size/i)
+  })
+
+  it('memoizes ctx.step and automatically journals ctx.tools.* calls without re-executing on replay', async () => {
+    const h = await createTestHarness()
+    let toolExecutions = 0
+    let stepProbeCount = 0
+
+    h.catalog.register({
+      name: 'count_ping',
+      label: 'Count ping',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Increments a host counter and returns the count.',
+      parameters: { type: 'object', properties: { tag: { type: 'string' } } },
+      async handler(_ctx, args) {
+        toolExecutions += 1
+        return { text: `ping:${toolExecutions}`, details: { count: toolExecutions, args } }
+      },
+    })
+    h.catalog.register({
+      name: 'probe_step',
+      label: 'Probe step',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Counts step body executions.',
+      parameters: { type: 'object', properties: {} },
+      async handler() {
+        stepProbeCount += 1
+        return { text: String(stepProbeCount), details: { n: stepProbeCount } }
+      },
+    })
+
+    const wf = await h.workflows.api.create({
+      name: 'Replay memoization',
+      permissions: ['opengit-read:*'],
+      code: `
+        const s1 = await ctx.step('first', async () => {
+          const p = await ctx.tools.probe_step({});
+          return { fromStep: p.details.n };
+        });
+        const t1 = await ctx.tools.count_ping({ tag: 'before-sleep' });
+        await ctx.sleep(2000);
+        const t2 = await ctx.tools.count_ping({ tag: 'after-sleep' });
+        return { s1, t1: t1.details.count, t2: t2.details.count };
+      `,
+    })
+
+    const run = await h.workflows.api.run(wf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('waiting')
+    expect(stepProbeCount).toBe(1)
+    expect(toolExecutions).toBe(1)
+
+    // Resume after sleep: s1 and first count_ping MUST replay from cache!
+    h.advanceClock(2500)
+    await h.pumpAll()
+
+    const detail = await h.workflows.api.getRun(run.id)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.output).toEqual({
+      s1: { fromStep: 1 },
+      t1: 1,
+      t2: 2,
+    })
+    expect(stepProbeCount).toBe(1)
+    expect(toolExecutions).toBe(2)
+  })
+
+  it('snapshots workflow revision at run start so edits never affect in-flight runs', async () => {
+    const h = await createTestHarness()
+    const wf = await h.workflows.api.create({
+      name: 'Snapshot test',
+      code: `
+        const ans = await ctx.askUser('Proceed?');
+        return { version: 'v1', ans };
+      `,
+    })
+    const run = await h.workflows.api.run(wf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('waiting')
+
+    // Edit workflow to v2 while run is in flight
+    const updated = await h.workflows.api.update(wf.id, {
+      code: `
+        const ans = await ctx.askUser('Proceed?');
+        return { version: 'v2', ans };
+      `,
+    })
+    expect(updated.currentRevision).toBe(2)
+
+    await h.workflows.api.answerWait(run.id, 'yes')
+    await h.pumpAll()
+    const detail = await h.workflows.api.getRun(run.id)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.revision).toBe(1)
+    expect(detail?.run.output).toEqual({ version: 'v1', ans: 'yes' })
+  })
+})
+
+describe('Queue/inbox transitions, Pause/Resume/Cancel, restart recovery, and durable waitFor', () => {
+  it('supports pause while waiting, buffers timer_fired while paused, resumes cleanly, and tolerates duplicate messages', async () => {
+    const h = await createTestHarness()
+    const wf = await h.workflows.api.create({
+      name: 'Pause resume timer',
+      code: `
+        const a = await ctx.step('a', () => 10);
+        await ctx.sleep(1000);
+        const b = await ctx.step('b', () => a + 5);
+        return b;
+      `,
+    })
+    const run = await h.workflows.api.run(wf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('waiting')
+
+    // Pause the run before the timer fires
+    await h.workflows.api.pauseRun(run.id)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('paused')
+
+    // Advance clock past sleep deadline while paused: timer_fired should buffer without advancing out of paused
+    h.advanceClock(2000)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('paused')
+
+    // Push a duplicate timer_fired message manually to verify idempotency
+    h.workflows.pushInbox({ type: 'timer_fired', runId: run.id, waitSeq: 2, reason: 'sleep' })
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('paused')
+
+    // Resume: run immediately finishes step b!
+    await h.workflows.api.resumeRun(run.id)
+    await h.pumpAll()
+    const detail = await h.workflows.api.getRun(run.id)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.output).toBe(15)
+  })
+
+  it('cancels waiting runs and drops scheduled timers; supports retry after failure preserving completed steps', async () => {
+    const h = await createTestHarness()
+    let failOnce = true
+    let firstStepCount = 0
+
+    h.catalog.register({
+      name: 'flaky_op',
+      label: 'Flaky op',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Fails on first call, succeeds on second.',
+      parameters: { type: 'object', properties: {} },
+      async handler() {
+        if (failOnce) {
+          failOnce = false
+          return { text: 'Transient outage', details: {}, isError: true }
+        }
+        return { text: 'ok', details: { ok: true } }
+      },
+    })
+    h.catalog.register({
+      name: 'first_op',
+      label: 'First op',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Counts executions.',
+      parameters: { type: 'object', properties: {} },
+      async handler() {
+        firstStepCount += 1
+        return { text: 'first', details: { count: firstStepCount } }
+      },
+    })
+
+    // 1. Cancel a waiting run
+    const cancelWf = await h.workflows.api.create({
+      name: 'Cancellable',
+      code: 'await ctx.sleep(60000); return "never";',
+    })
+    const cRun = await h.workflows.api.run(cancelWf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(cRun.id))?.run.status).toBe('waiting')
+    await h.workflows.api.cancelRun(cRun.id)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(cRun.id))?.run.status).toBe('cancelled')
+    expect(h.queues.peek(WORKFLOW_INBOX_QUEUE, { state: 'queued' })).toHaveLength(0)
+
+    // 2. Retry failed run preserves already-succeeded first_op step
+    const retryWf = await h.workflows.api.create({
+      name: 'Retryable',
+      permissions: ['opengit-read:*'],
+      code: `
+        const first = await ctx.tools.first_op({});
+        const second = await ctx.tools.flaky_op({});
+        return { first: first.details.count, second: second.details.ok };
+      `,
+    })
+    const rRun = await h.workflows.api.run(retryWf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(rRun.id))?.run.status).toBe('failed')
+    expect(firstStepCount).toBe(1)
+
+    await h.workflows.api.retryRun(rRun.id)
+    await h.pumpAll()
+    const retried = await h.workflows.api.getRun(rRun.id)
+    expect(retried?.run.status).toBe('succeeded')
+    expect(retried?.run.output).toEqual({ first: 1, second: true })
+    expect(firstStepCount).toBe(1)
+  })
+
+  it('supports waitFor via #104 durable topics with predicate filtering, timeout, and restart cursor recovery', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    let clock = 1_700_000_000_000
+
+    // Boot 1: start workflow waiting on durable `bot.settled` for botId === 'bot-target'
+    const h1 = await createTestHarness({ dbPath, now: () => clock })
+    const wf = await h1.workflows.api.create({
+      name: 'Wait for bot settle',
+      code: `
+        const ev = await ctx.waitFor('bot.settled', (p) => p.botId === 'bot-target', { timeoutMs: 10000 });
+        return { matchedBot: ev.botId, reply: ev.replyText };
+      `,
+    })
+    const run = await h1.workflows.api.run(wf.id, {})
+    await h1.pumpAll()
+    expect((await h1.workflows.api.getRun(run.id))?.run.status).toBe('waiting')
+
+    // Non-matching event should keep the workflow waiting
+    h1.events.publish('bot.settled', { botId: 'other-bot', aborted: false, replyText: 'nope', at: clock }, { durable: true })
+    await h1.pumpAll()
+    expect((await h1.workflows.api.getRun(run.id))?.run.status).toBe('waiting')
+
+    // Simulate process restart!
+    h1.shutdown()
+
+    // Boot 2 on the same SQLite DB: publish matching durable event AFTER restart (or during recovery)
+    clock += 1000
+    const h2 = await createTestHarness({ dbPath, now: () => clock })
+    h2.events.publish('bot.settled', { botId: 'bot-target', aborted: false, replyText: 'all clear', at: clock }, { durable: true })
+    await h2.pumpAll()
+
+    const detail = await h2.workflows.api.getRun(run.id)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.output).toEqual({ matchedBot: 'bot-target', reply: 'all clear' })
+
+    // Also test waitFor timeout via delayed timer_fired
+    const timeoutWf = await h2.workflows.api.create({
+      name: 'Wait timeout',
+      code: `
+        await ctx.waitFor('issue.changed', { issueId: 999 }, { timeoutMs: 500 });
+        return 'never';
+      `,
+    })
+    const tRun = await h2.workflows.api.run(timeoutWf.id, {})
+    await h2.pumpAll()
+    expect((await h2.workflows.api.getRun(tRun.id))?.run.status).toBe('waiting')
+    clock += 600
+    await h2.pumpAll()
+    const tDetail = await h2.workflows.api.getRun(tRun.id)
+    expect(tDetail?.run.status).toBe('failed')
+    expect(tDetail?.run.error).toMatch(/timed out/i)
+  })
+})
+
+describe('Permission gating, activity auditing, run-as-bot context, and bot authoring tools', () => {
+  it('enforces declared permissions, blocks sandbox/MCP tools, audits mutating calls, and enforces bot context', async () => {
+    const h = await createTestHarness({
+      resolveBotContext: (botId) => (botId === 'bot-1' ? { botId: 'bot-1', botName: 'Ops Bot', homeDir: '/tmp/bot-1' } : null),
+    })
+
+    h.catalog.register({
+      name: 'mutate_demo',
+      label: 'Mutate demo',
+      category: 'opengit-action',
+      scope: 'workspace',
+      mutating: true,
+      description: 'Mutates something.',
+      parameters: { type: 'object', properties: { target: { type: 'string' } } },
+      async handler(_ctx, args) {
+        return { text: 'mutated', details: { args }, activityDetail: 'demo target' }
+      },
+    })
+    h.catalog.register({
+      name: 'bot_only_read',
+      label: 'Bot only read',
+      category: 'retrieval',
+      scope: 'bot',
+      mutating: false,
+      description: 'Requires bot context.',
+      parameters: { type: 'object', properties: {} },
+      async handler(ctx) {
+        return { text: `bot:${ctx.botId}`, details: { botId: ctx.botId, botName: ctx.botName } }
+      },
+    })
+
+    // 1. Undeclared mutating tool is rejected
+    const deniedWf = await h.workflows.api.create({
+      name: 'Undeclared call',
+      permissions: ['opengit-read:*'],
+      code: 'return await ctx.tools.mutate_demo({ target: "x" });',
+    })
+    const deniedRun = await h.workflows.api.run(deniedWf.id, {})
+    await h.pumpAll()
+    const deniedDetail = await h.workflows.api.getRun(deniedRun.id)
+    expect(deniedDetail?.run.status).toBe('failed')
+    expect(deniedDetail?.run.error).toMatch(/permission denied/i)
+
+    // 2. Sandbox built-ins are blocked even if wildcard '*' is granted
+    const sandboxWf = await h.workflows.api.create({
+      name: 'Sandbox attempt',
+      permissions: ['*'],
+      code: 'return await ctx.tools.call("bash", { command: "echo hi" });',
+    })
+    const sandboxRun = await h.workflows.api.run(sandboxWf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(sandboxRun.id))?.run.status).toBe('failed')
+    expect((await h.workflows.api.getRun(sandboxRun.id))?.run.error).toMatch(/sandbox/i)
+
+    // 3. Declared mutating tool succeeds and emits workflow-attributed audit record
+    const allowedWf = await h.workflows.api.create({
+      name: 'Declared mutator',
+      permissions: ['mutate_demo'],
+      code: 'return await ctx.tools.mutate_demo({ target: "repo-1" });',
+    })
+    const allowedRun = await h.workflows.api.run(allowedWf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(allowedRun.id))?.run.status).toBe('succeeded')
+    expect(h.auditEntries).toHaveLength(1)
+    expect(h.auditEntries[0]).toMatchObject({
+      toolName: 'mutate_demo',
+      ok: true,
+      detail: 'demo target',
+      actor: expect.objectContaining({
+        kind: 'workflow',
+        workflowId: allowedWf.id,
+        runId: allowedRun.id,
+        authorKind: 'user',
+      }),
+    })
+
+    // 4. Bot-scoped tool fails cleanly without runAsBotId, succeeds with runAsBotId
+    const botToolWf = await h.workflows.api.create({
+      name: 'Bot scoped check',
+      permissions: ['retrieval:*'],
+      code: 'return await ctx.tools.bot_only_read({});',
+    })
+    const noBotRun = await h.workflows.api.run(botToolWf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(noBotRun.id))?.run.status).toBe('failed')
+    expect((await h.workflows.api.getRun(noBotRun.id))?.run.error).toMatch(/requires a bot context/i)
+
+    const withBotRun = await h.workflows.api.run(botToolWf.id, {}, { runAsBotId: 'bot-1' })
+    await h.pumpAll()
+    const withBotDetail = await h.workflows.api.getRun(withBotRun.id)
+    expect(withBotDetail?.run.status).toBe('succeeded')
+    expect(withBotDetail?.run.output).toEqual({
+      text: 'bot:bot-1',
+      details: { botId: 'bot-1', botName: 'Ops Bot' },
+    })
+
+    // 5. Shared ToolCatalog compiles bot session toolSet without breaking bot behavior
+    const sharedCatalog = new ToolCatalog()
+    sharedCatalog.register({
+      name: 'ws_echo',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Echoes input',
+      parameters: { type: 'object', properties: { v: { type: 'string' } } },
+      async handler(_ctx, args) {
+        return { text: JSON.stringify(args), details: args }
+      },
+    })
+    const sessionToolSet = sharedCatalog.compileBotSessionToolSet({
+      botId: 'bot-1',
+      botName: 'Ops Bot',
+      homeDir: '/tmp/bot-1',
+      includeBuiltinSandbox: true,
+    })
+    expect(sessionToolSet.activeTools).toContain('read')
+    expect(sessionToolSet.activeTools).toContain('ws_echo')
+    expect(sharedCatalog.listWorkflowTools().map((t) => t.name)).toEqual(['ws_echo'])
+  })
+
+  it('bot workflow authoring tools enforce draft-disabled defaults, syntax errors, and direct execution', async () => {
+    const h = await createTestHarness()
+    registerWorkflowBotTools(h.catalog, { getService: () => h.workflows })
+
+    const botCtx = {
+      botId: 'bot-author',
+      botName: 'Author Bot',
+      profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 'test@example.com' },
+      emit: () => undefined,
+    }
+
+    // Syntax error returned cleanly
+    const badRes = await h.catalog.executeTool(
+      'create_workflow',
+      { name: 'Broken', code: 'const x = ;' },
+      botCtx,
+    )
+    expect(badRes.isError).toBe(true)
+    expect(badRes.text).toMatch(/syntax/i)
+
+    // Valid bot-created workflow starts disabled and defaults runAsBotId = bot-author
+    const createRes = await h.catalog.executeTool(
+      'create_workflow',
+      { name: 'Bot Draft', code: 'return { ok: true, got: input.x };', permissions: ['opengit-read:*'] },
+      botCtx,
+    )
+    expect(createRes.isError).toBeFalsy()
+    const createdWf = (createRes.details as { workflow: { id: string; enabled: boolean; authorKind: string; runAsBotId: string | null } }).workflow
+    expect(createdWf.enabled).toBe(false)
+    expect(createdWf.authorKind).toBe('bot')
+    expect(createdWf.runAsBotId).toBe('bot-author')
+
+    // Bot-created action also starts disabled
+    const actionRes = await h.catalog.executeTool(
+      'create_workflow_action',
+      { name: 'Bot Action', placement: 'issue.context-menu', workflowId: createdWf.id },
+      botCtx,
+    )
+    expect(actionRes.isError).toBeFalsy()
+    const createdAct = (actionRes.details as { action: { id: string; enabled: boolean; authorKind: string } }).action
+    expect(createdAct.enabled).toBe(false)
+    expect(createdAct.authorKind).toBe('bot')
+
+    // Bot can run its draft workflow directly via run_workflow
+    const runRes = await h.catalog.executeTool(
+      'run_workflow',
+      { workflowId: createdWf.id, input: { x: 42 } },
+      botCtx,
+    )
+    expect(runRes.isError).toBeFalsy()
+    const runId = (runRes.details as { run: { id: string } }).run.id
+    await h.pumpAll()
+    const detail = await h.workflows.api.getRun(runId)
+    expect(detail?.run.status).toBe('succeeded')
+    expect(detail?.run.output).toEqual({ ok: true, got: 42 })
+  })
+})
+
+describe('Dogfooding: Assign to Agent system workflow parity', () => {
+  it('matches buildIssueAssignPrompt, assignBranchForIssue, and assignSessionName with and without AI, and shows fallback toast on AI error', async () => {
+    const hostActions: WorkflowHostActionEvent[] = []
+    let aiMode: 'unconfigured' | 'ok' | 'failed' = 'unconfigured'
+
+    const catalog = new BotToolRegistry()
+    catalog.register({
+      name: 'view_issue',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Mock view_issue',
+      parameters: { type: 'object', properties: {} },
+      async handler() {
+        return {
+          text: 'Issue #7',
+          details: {
+            provider: 'github',
+            issue: {
+              number: 7,
+              title: 'Nothing works',
+              state: 'open',
+              labels: ['bug'],
+              url: 'https://github.com/octocat/demo/issues/7',
+              body: 'Initial **issue** description.',
+              comments: [{ author: 'ada', createdAt: 100, body: 'Reproduced on main.', url: '' }],
+            },
+          },
+        }
+      },
+    })
+
+    registerWorkflowCapabilityTools(catalog, {
+      loadSettings: async () => ({
+        ...DEFAULT_SETTINGS,
+        ai:
+          aiMode === 'unconfigured'
+            ? DEFAULT_SETTINGS.ai
+            : {
+                ...DEFAULT_SETTINGS.ai,
+                providers: [
+                  {
+                    id: 'p1',
+                    name: 'StandIn',
+                    kind: 'custom',
+                    api: 'openai-completions',
+                    baseUrl: 'http://localhost',
+                    apiKey: 'k',
+                    enabled: true,
+                    models: [{ id: 'm1', name: 'm1' }],
+                  },
+                ],
+                defaultModel: { provider: 'p1', id: 'm1' },
+              },
+      }),
+      ai: {
+        summarizeIssue: vi.fn(async () => {
+          if (aiMode === 'ok') return { status: 'ok' as const, summary: '- Fix login flow\n- Add tests' }
+          if (aiMode === 'failed') return { status: 'failed' as const, reason: 'endpoint down' }
+          return { status: 'unconfigured' as const }
+        }),
+      },
+      emitHostAction: (action) => hostActions.push(action),
+    })
+
+    const h = await createTestHarness({
+      catalog,
+      systemWorkflows: [createAssignIssueToAgentSeed()],
+    })
+
+    // System workflow and action are seeded and read-only
+    const systemWf = await h.workflows.api.get(SYSTEM_ASSIGN_WORKFLOW_ID)
+    expect(systemWf?.authorKind).toBe('system')
+    await expect(h.workflows.api.update(SYSTEM_ASSIGN_WORKFLOW_ID, { name: 'Hacked' })).rejects.toThrow(/read-only/i)
+    await expect(h.workflows.api.delete(SYSTEM_ASSIGN_WORKFLOW_ID)).rejects.toThrow(/cannot be deleted/i)
+    await expect(h.workflows.api.deleteAction(SYSTEM_ASSIGN_ACTION_ID)).rejects.toThrow(/cannot be deleted/i)
+
+    const issue = {
+      number: 7,
+      title: 'Nothing works',
+      state: 'open' as const,
+      labels: ['bug'],
+      url: 'https://github.com/octocat/demo/issues/7',
+    }
+    const details = {
+      body: 'Initial **issue** description.',
+      comments: [{ author: 'ada', createdAt: 100, body: 'Reproduced on main.', url: '' }],
+    }
+    const input = buildWorkflowIssueInput({ repoPath: '/repo', repoSlug: 'octocat/demo', provider: 'github', issue })
+
+    // Case 1: AI unconfigured -> exact parity with buildIssueAssignPrompt, no warning toast
+    const run1 = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run1.id))?.run.status).toBe('succeeded')
+    expect(hostActions).toHaveLength(1)
+    expect(hostActions[0]).toMatchObject({
+      kind: 'open-agent-session-dialog',
+      repoPath: '/repo',
+      options: {
+        title: 'Assign #7 to agent',
+        submitLabel: 'Start Session',
+        initialPrompt: buildIssueAssignPrompt({ issue, provider: 'github', repoSlug: 'octocat/demo', details }),
+        initialNewBranch: assignBranchForIssue(issue),
+        initialSessionName: assignSessionName(issue),
+        issueContext: { ref: '#7', title: 'Nothing works', provider: 'GitHub' },
+      },
+    })
+
+    // Case 2: AI configured & succeeds -> Task brief prompt
+    hostActions.length = 0
+    aiMode = 'ok'
+    const run2 = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run2.id))?.run.status).toBe('succeeded')
+    expect(hostActions).toHaveLength(1)
+    const dialog2 = hostActions[0]
+    expect(dialog2.kind).toBe('open-agent-session-dialog')
+    if (dialog2.kind === 'open-agent-session-dialog') {
+      expect(dialog2.options.initialPrompt).toBe(
+        buildIssueAssignPrompt({ issue, provider: 'github', repoSlug: 'octocat/demo', details }, '- Fix login flow\n- Add tests'),
+      )
+    }
+
+    // Case 3: AI fails -> warning toast + verbatim fallback prompt
+    hostActions.length = 0
+    aiMode = 'failed'
+    const run3 = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run3.id))?.run.status).toBe('succeeded')
+    expect(hostActions.map((a) => a.kind)).toEqual(['toast', 'open-agent-session-dialog'])
+    expect(hostActions[0]).toMatchObject({
+      kind: 'toast',
+      level: 'warning',
+      message: ISSUE_SUMMARY_FALLBACK_NOTICE,
+    })
+  })
+})

@@ -9,7 +9,8 @@ import { Plus, Search } from 'lucide-react'
 import type { StoreApi } from 'zustand'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
-import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { getEnabledIssueWorkflowActions, invokeIssueWorkflowAction } from '@renderer/state/workflowsStore'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { deleteIssueMenuLabel, deleteIssueWithConfirm } from '@renderer/state/actions/issues'
 import { useApp } from '@renderer/state/appStore'
@@ -34,9 +35,13 @@ export function buildTrackerContextMenu(
   store: StoreApi<RepoState>,
   { issue, kind }: { issue: Issue; kind: TrackerKind },
 ): MenuItem[] {
+  const workflowActions = getEnabledIssueWorkflowActions()
   return [
     { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider: kind }) },
-    { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider: kind }) },
+    ...workflowActions.map((action) => ({
+      label: action.name,
+      onSelect: () => void invokeIssueWorkflowAction(action.id, store, { issue, provider: kind }),
+    })),
     { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
     { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
     { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },

@@ -37,6 +37,7 @@ import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
 import { registerOpenGitBotTools } from './botOpenGitTools'
+import { BotToolRegistry } from './botToolRegistry'
 import { createPromptStore } from './prompts'
 import { createMcpService, type McpService } from './mcp'
 import { createSecretsStore } from './secrets'
@@ -48,6 +49,9 @@ import { createSharedOpengitDb } from './db/opengitDb'
 import { attachRendererBridge, createEventBus, type EventBus } from './events'
 import { createQueuesService, type QueuesService } from './queues'
 import { createJobsService, NonRetryableJobError, type JobsService } from './jobs'
+import { createWorkflowsService, type WorkflowsService } from './workflows'
+import { createAssignIssueToAgentSeed, registerWorkflowCapabilityTools } from './systemWorkflows'
+import { registerWorkflowBotTools } from './workflowBotTools'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit } from './tooling'
@@ -65,6 +69,8 @@ export interface ApiHandle {
   queues: QueuesService
   /** Durable background jobs service backed by `opengit.sqlite`. */
   jobs: JobsService
+  /** Durable code-mode workflows service backed by `opengit.sqlite`. */
+  workflows: WorkflowsService
   /** Stop watching every repository and shut down background services cleanly. */
   shutdown: () => void
 }
@@ -452,35 +458,68 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     },
   })
   mcpRef = mcp
+  const trello = createTrelloApi()
+  const aiApi = createAiApi({ backend: aiBackend, loadSettings, saveSettings })
+  const getProfileIdentity = () => {
+    const profile = activeProfile()
+    return {
+      profileId: profile.id,
+      profileName: profile.name,
+      authorName: profile.authorName,
+      email: profile.email,
+      ...(process.env.GIT_CONFIG_GLOBAL ? { gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL } : {}),
+    }
+  }
+
+  // Workspace-level shared tool catalog: all OpenGit, bot, workflow capability, and workflow authoring
+  // tools register once here so bot sessions and durable workflow runs stay single-source.
+  const toolCatalog = new BotToolRegistry()
+  registerOpenGitBotTools(toolCatalog, {
+    repos,
+    git: gitApi,
+    app,
+    github,
+    gitlab,
+    azure,
+    jira,
+    trello,
+  })
+  registerWorkflowCapabilityTools(toolCatalog, {
+    loadSettings,
+    ai: aiApi,
+    github,
+    gitlab,
+    azure,
+    jira,
+    emitHostAction: (action) => events.publish('workflow.hostAction', action),
+  })
+
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
     mcp,
-    getProfileIdentity: () => {
-      const profile = activeProfile()
-      return {
-        profileId: profile.id,
-        profileName: profile.name,
-        authorName: profile.authorName,
-        email: profile.email,
-        ...(process.env.GIT_CONFIG_GLOBAL ? { gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL } : {}),
-      }
-    },
-    registerTools: (registry) =>
-      registerOpenGitBotTools(registry, {
-        repos,
-        git: gitApi,
-        app,
-        github,
-        gitlab,
-        azure,
-        jira,
-      }),
+    getProfileIdentity,
+    toolCatalog,
     eventBus: events,
   })
   botsRef = bots
+
+  const workflows = createWorkflowsService({
+    sharedDb: sharedOpengitDb,
+    queues,
+    jobs,
+    events,
+    toolCatalog,
+    getProfileIdentity,
+    resolveBotContext: (botId) => bots.getBotContext(botId),
+    systemWorkflows: [createAssignIssueToAgentSeed()],
+    onChanged: (payload) => events.publish('workflows.changed', payload),
+  })
+  registerWorkflowBotTools(toolCatalog, { getService: () => workflows })
+  workflows.register()
+
   updaterRef = createDefaultUpdater({
     broadcast: (state) => events.publish('update.state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
@@ -523,18 +562,15 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     azure,
     bitbucket: createBitbucketApi({ gitPath: () => gitStatus.path || 'git' }),
     jira,
-    trello: createTrelloApi(),
-    ai: (() => {
-      const aiApi = createAiApi({ backend: aiBackend, loadSettings, saveSettings })
-      return {
-        ...aiApi,
-        updateSettings: async (nextAi) => {
-          await aiApi.updateSettings(nextAi)
-          await chat.syncSettings(nextAi)
-          await bots.syncSettings(nextAi)
-        },
-      }
-    })(),
+    trello,
+    ai: {
+      ...aiApi,
+      updateSettings: async (nextAi) => {
+        await aiApi.updateSettings(nextAi)
+        await chat.syncSettings(nextAi)
+        await bots.syncSettings(nextAi)
+      },
+    },
     terminal: terminal.api,
     chat: chat.api,
     bots: bots.api,
@@ -547,6 +583,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     database: databaseService.api,
     queues: queues.api,
     jobs: jobs.api,
+    workflows: workflows.api,
   }
 
   registerApi(api, {
@@ -555,6 +592,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   // Phase 2 startup: recover prior claims, prune expired terminal rows, and start registered consumers/workers.
   queues.start()
   jobs.start()
+  workflows.start()
   updaterRef.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
@@ -570,6 +608,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     events,
     queues,
     jobs,
+    workflows,
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
       updaterRef?.stop()
@@ -580,6 +619,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setAgentStatusEventBus(null)
       setActivityBroadcaster(null)
       setDatabaseAlertBroadcaster(null)
+      workflows.shutdown()
       jobs.shutdown()
       queues.shutdown()
       cliAgentsService.shutdown()

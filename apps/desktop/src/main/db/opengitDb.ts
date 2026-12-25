@@ -25,7 +25,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 5
+export const OPENGIT_SCHEMA_VERSION = 6
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -211,6 +211,96 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         ALTER TABLE event_streams ADD COLUMN pruned_through_seq INTEGER NOT NULL DEFAULT 0;
         CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(type, seq);
         CREATE INDEX IF NOT EXISTS idx_events_stream_at ON events(stream_id, at);
+      `)
+    },
+  },
+  {
+    version: 6,
+    description: 'Create durable workflows, revisions, actions, runs, and steps tables',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS workflows (
+          id                TEXT PRIMARY KEY,
+          name              TEXT NOT NULL,
+          description       TEXT NOT NULL DEFAULT '',
+          enabled           INTEGER NOT NULL DEFAULT 1,
+          author_kind       TEXT NOT NULL CHECK (author_kind IN ('system', 'user', 'bot')),
+          author_bot_id     TEXT,
+          run_as_bot_id     TEXT,
+          source_message_id INTEGER,
+          current_revision  INTEGER NOT NULL DEFAULT 1,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflows_updated ON workflows(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_revisions (
+          workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+          revision    INTEGER NOT NULL,
+          code        TEXT NOT NULL,
+          permissions TEXT NOT NULL DEFAULT '[]',
+          created_at  INTEGER NOT NULL,
+          PRIMARY KEY (workflow_id, revision)
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_actions (
+          id            TEXT PRIMARY KEY,
+          name          TEXT NOT NULL,
+          description   TEXT NOT NULL DEFAULT '',
+          icon          TEXT,
+          placement     TEXT NOT NULL,
+          workflow_id   TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+          enabled       INTEGER NOT NULL DEFAULT 1,
+          sort_order    INTEGER NOT NULL DEFAULT 0,
+          author_kind   TEXT NOT NULL CHECK (author_kind IN ('system', 'user', 'bot')),
+          author_bot_id TEXT,
+          created_at    INTEGER NOT NULL,
+          updated_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_actions_placement
+          ON workflow_actions(placement, sort_order, created_at);
+
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+          id                   TEXT PRIMARY KEY,
+          workflow_id          TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+          revision             INTEGER NOT NULL,
+          code_snapshot        TEXT NOT NULL,
+          permissions_snapshot TEXT NOT NULL DEFAULT '[]',
+          run_as_bot_id        TEXT,
+          status               TEXT NOT NULL CHECK (status IN ('queued', 'running', 'waiting', 'paused', 'succeeded', 'failed', 'cancelled')),
+          input                TEXT NOT NULL DEFAULT '{}',
+          output               TEXT,
+          error                TEXT,
+          trigger              TEXT NOT NULL DEFAULT '{}',
+          wait_state           TEXT,
+          journal_meta         TEXT NOT NULL DEFAULT '{}',
+          created_at           INTEGER NOT NULL,
+          started_at           INTEGER,
+          finished_at          INTEGER,
+          updated_at           INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow
+          ON workflow_runs(workflow_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
+          ON workflow_runs(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_steps (
+          run_id       TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+          seq          INTEGER NOT NULL,
+          name         TEXT NOT NULL,
+          kind         TEXT NOT NULL CHECK (kind IN ('step', 'tool_call', 'wait')),
+          status       TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'waiting', 'cancelled')),
+          tool_name    TEXT,
+          args_summary TEXT,
+          result       TEXT,
+          error        TEXT,
+          attempts     INTEGER NOT NULL DEFAULT 1,
+          started_at   INTEGER NOT NULL,
+          finished_at  INTEGER,
+          PRIMARY KEY (run_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_run
+          ON workflow_steps(run_id, seq ASC);
       `)
     },
   },

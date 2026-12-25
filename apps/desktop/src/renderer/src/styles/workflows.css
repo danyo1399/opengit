@@ -1,0 +1,329 @@
+.og-workflows {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-0);
+  color: var(--ink-0);
+}
+
+.og-workflows__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line-0);
+  flex-shrink: 0;
+}
+
+.og-workflows__header-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.og-workflows__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-workflows__body {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.og-workflows__sidebar {
+  border-right: 1px solid var(--line-0);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  gap: 4px;
+  background: var(--bg-1);
+}
+
+.og-workflows__list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-workflows__list-item:hover {
+  background: var(--bg-2);
+}
+
+.og-workflows__list-item--active {
+  background: var(--bg-2);
+  border-color: var(--accent);
+}
+
+.og-workflows__list-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.og-workflows__list-name {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-workflows__list-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.og-workflows__main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.og-workflows__tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line-0);
+  flex-shrink: 0;
+}
+
+.og-workflows__content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.og-workflows__field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.og-workflows__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-workflows__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-1);
+}
+
+.og-workflows__input,
+.og-workflows__select,
+.og-workflows__textarea {
+  background: var(--bg-1);
+  color: var(--ink-0);
+  border: 1px solid var(--line-1);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.og-workflows__code {
+  min-height: 240px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  tab-size: 2;
+}
+
+.og-workflows__json {
+  min-height: 110px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.og-workflows__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.og-workflows__bar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.og-workflows__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-2);
+  color: var(--ink-1);
+}
+
+.og-workflows__badge--system {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.og-workflows__badge--bot {
+  background: color-mix(in srgb, var(--warn, #e5a00d) 18%, transparent);
+  color: var(--warn, #e5a00d);
+}
+
+.og-workflows__badge--mutating {
+  background: color-mix(in srgb, var(--danger, #e5484d) 16%, transparent);
+  color: var(--danger, #e5484d);
+}
+
+.og-workflows__badge--succeeded {
+  background: color-mix(in srgb, var(--ok, #30a46c) 18%, transparent);
+  color: var(--ok, #30a46c);
+}
+
+.og-workflows__badge--failed,
+.og-workflows__badge--cancelled {
+  background: color-mix(in srgb, var(--danger, #e5484d) 16%, transparent);
+  color: var(--danger, #e5484d);
+}
+
+.og-workflows__badge--running,
+.og-workflows__badge--queued {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.og-workflows__badge--waiting,
+.og-workflows__badge--paused {
+  background: color-mix(in srgb, var(--warn, #e5a00d) 18%, transparent);
+  color: var(--warn, #e5a00d);
+}
+
+.og-workflows__card {
+  border: 1px solid var(--line-0);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--bg-1);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.og-workflows__perm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+}
+
+.og-workflows__perm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-0);
+  background: var(--bg-0);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.og-workflows__runs-layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 12px;
+  min-height: 260px;
+}
+
+.og-workflows__runs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-workflows__run-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-0);
+  background: var(--bg-1);
+  cursor: pointer;
+}
+
+.og-workflows__run-row--active {
+  border-color: var(--accent);
+}
+
+.og-workflows__step-row {
+  border: 1px solid var(--line-0);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--bg-0);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-workflows__pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 4px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-0);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.og-workflows__docs {
+  font-size: 12px;
+  color: var(--ink-1);
+  line-height: 1.5;
+}
+
+.og-workflows__docs code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  background: var(--bg-2);
+  padding: 1px 4px;
+  border-radius: 3px;
+}

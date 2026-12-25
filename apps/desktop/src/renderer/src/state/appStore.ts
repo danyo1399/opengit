@@ -38,6 +38,7 @@ export type Tab =
   | { id: string; kind: 'preferences' }
   | { id: string; kind: 'activity' }
   | { id: string; kind: 'jobs' }
+  | { id: string; kind: 'workflows' }
 
 const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
 const REPO_MANAGEMENT_TAB: Tab = { id: 'repo-management', kind: 'repo-management' }
@@ -45,6 +46,7 @@ const DATABASE_TAB: Tab = { id: 'database', kind: 'database' }
 const PREFERENCES_TAB: Tab = { id: 'preferences', kind: 'preferences' }
 const ACTIVITY_TAB: Tab = { id: 'activity', kind: 'activity' }
 const JOBS_TAB: Tab = { id: 'jobs', kind: 'jobs' }
+const WORKFLOWS_TAB: Tab = { id: 'workflows', kind: 'workflows' }
 /** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
 const LEGACY_TABS_STORAGE_KEY = 'opengit.open-tabs'
 
@@ -123,6 +125,7 @@ export interface AppState {
   noteJiraAccountChanged: () => void
   showActivity: () => void
   showJobs: () => void
+  showWorkflows: () => void
   setActivityRepoPath: (repoPath: string | null) => void
   goHome: () => void
   refreshRecents: () => Promise<void>
@@ -734,6 +737,12 @@ export const useApp = create<AppState>()((set, get) => ({
     set((state) => ({
       tabs: state.tabs.some((tab) => tab.id === JOBS_TAB.id) ? state.tabs : [...state.tabs, JOBS_TAB],
       activeTabId: JOBS_TAB.id,
+    })),
+
+  showWorkflows: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === WORKFLOWS_TAB.id) ? state.tabs : [...state.tabs, WORKFLOWS_TAB],
+      activeTabId: WORKFLOWS_TAB.id,
     })),
 
   setActivityRepoPath: (activityRepoPath) => set({ activityRepoPath }),

@@ -95,6 +95,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean; app
         shortcut('Terminal', 'Ctrl+`', 'terminal'),
         { label: 'Activity log', click: send('activity') },
         { label: 'Background jobs', click: send('jobs') },
+        { label: 'Workflows', click: send('workflows') },
         { label: 'Toggle light/dark theme', click: send('toggle-theme') },
         { label: 'Repository Management', click: send('repo-management') },
         { label: 'Database', click: send('database') },

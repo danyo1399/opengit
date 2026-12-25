@@ -26,7 +26,7 @@
 import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { Branch, Commit, FileDiff, Tag, WorkingTreeStatus } from '@opengit/core'
-import type { AppApi, AzureApi, GitApi, GitHubApi, GitLabApi, JiraApi } from '../shared/api'
+import type { AppApi, AzureApi, GitApi, GitHubApi, GitLabApi, JiraApi, TrelloApi } from '../shared/api'
 import { toolSummary } from '../shared/agentChat'
 import { WORD_BREAK, fuzzyMatch, fuzzyScore } from '../shared/fuzzy'
 import { mergeRequestQuery } from '../shared/gitlab'
@@ -108,6 +108,7 @@ export interface CreateOpenGitBotToolsOptions {
   >
   azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue' | 'deleteIssue'>
   jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem' | 'deleteIssue'>
+  trello?: Pick<TrelloApi, 'connection' | 'listCards' | 'viewCard' | 'commentOnCard' | 'updateCard'>
 }
 
 function asRecord(args: unknown): Record<string, unknown> {
@@ -1246,11 +1247,19 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
       type: 'object',
       properties: {
         issue: {
-          description: 'Issue number (e.g. 7 or "#7") or Jira work item key (e.g. "TEAM-7").',
+          description: 'Issue number (e.g. 7 or "#7"), Jira work item key (e.g. "TEAM-7"), or Trello card id.',
           oneOf: [{ type: 'integer' }, { type: 'string' }],
         },
         repoPath: { type: 'string', description: 'Absolute path to the repository (required for GitHub, GitLab, and Azure DevOps).' },
-        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+        provider: {
+          type: 'string',
+          enum: [...OPENGIT_ISSUE_PROVIDERS, 'trello'],
+          description: 'Optional explicit forge/tracker provider.',
+        },
+        expectedRepoSlug: {
+          type: 'string',
+          description: 'Optional repository slug guard (if set and repoPath belongs to a different slug, returns an error instead of querying the wrong repository).',
+        },
       },
       required: ['issue'],
       additionalProperties: false,
@@ -1269,6 +1278,23 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         return errorResult('Provide an issue number or Jira key.')
       }
       const repoPath = stringParam(params.repoPath)
+      const expectedRepoSlug = stringParam(params.expectedRepoSlug)
+
+      if (typeof params.provider === 'string' && params.provider.trim().toLowerCase() === 'trello') {
+        if (!options.trello) return errorResult('Trello integration is not available.')
+        const cardId = String(rawIssue).trim()
+        try {
+          const details = await options.trello.viewCard(cardId)
+          return {
+            text: formatIssueDetails('jira', details).replace('Jira', 'Trello'),
+            details: { provider: 'trello', repoPath: null, issue: details },
+            repoPath: null,
+          }
+        } catch (error) {
+          return errorResult(error instanceof Error ? error.message : String(error), { provider: 'trello' })
+        }
+      }
+
       const providerResult = parseIssueProvider(params.provider)
       if (!providerResult.ok) return errorResult(providerResult.error)
 
@@ -1279,6 +1305,21 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         mode: 'issue',
       })
       if (!resolved.ok) return errorResult(resolved.error)
+
+      if (
+        expectedRepoSlug &&
+        repoPath &&
+        (resolved.provider === 'github' || resolved.provider === 'gitlab' || resolved.provider === 'azure')
+      ) {
+        const api = options[resolved.provider]
+        const conn = api ? await api.connection(repoPath).catch(() => null) : null
+        if (conn?.slug && conn.slug.toLowerCase() !== expectedRepoSlug.toLowerCase()) {
+          return errorResult(
+            `Repository at "${repoPath}" points to "${conn.slug}", which does not match expected slug "${expectedRepoSlug}".`,
+            { provider: resolved.provider, repoPath },
+          )
+        }
+      }
 
       const viewed = await viewIssueWithProvider(
         options,

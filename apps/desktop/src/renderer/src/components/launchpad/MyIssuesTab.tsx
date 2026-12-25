@@ -16,7 +16,8 @@ import {
 } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
 import { checkout } from '@renderer/state/actions/branch'
-import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { getEnabledIssueWorkflowActions, invokeIssueWorkflowAction } from '@renderer/state/workflowsStore'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { deleteIssueMenuLabel, deleteIssueWithConfirm, isDeletableIssueProvider, type DeletableIssueProvider } from '@renderer/state/actions/issues'
 import { copyText } from '@renderer/state/actions/repository'
@@ -212,11 +213,11 @@ export function MyIssuesTab({
     await triageIssueWithAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
-  const assignInRepo = async (item: LaunchpadIssueItem, repoPath: string) => {
+  const runWorkflowActionInRepo = async (actionId: string, item: LaunchpadIssueItem, repoPath: string) => {
     const store = await openRepoStore(repoPath)
     if (!store) return
     const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
-    await assignIssueToAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+    await invokeIssueWorkflowAction(actionId, store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
   const deleteFromLaunchpad = async (item: LaunchpadIssueItem, provider: DeletableIssueProvider, repoPath: string | undefined) => {
@@ -289,23 +290,24 @@ export function MyIssuesTab({
             },
           }
 
-    const assignItem: MenuItem =
+    const workflowActionItems: MenuItem[] = getEnabledIssueWorkflowActions().map((action) =>
       !item.localRepo && recentRepos.length > 1
         ? {
-            label: 'Assign to agent…',
+            label: action.name,
             submenu: recentRepos.map((repo) => ({
               label: repo.name,
-              onSelect: () => void assignInRepo(item, repo.path),
+              onSelect: () => void runWorkflowActionInRepo(action.id, item, repo.path),
             })),
           }
         : {
-            label: 'Assign to agent…',
+            label: action.name,
             disabled: !canBranch,
             onSelect: () => {
               const target = item.localRepo?.path ?? recentRepos[0]?.path
-              if (target) void assignInRepo(item, target)
+              if (target) void runWorkflowActionInRepo(action.id, item, target)
             },
-          }
+          },
+    )
 
     const menu: MenuItem[] = [
       {
@@ -324,7 +326,7 @@ export function MyIssuesTab({
 
     menu.push(
       triageItem,
-      assignItem,
+      ...workflowActionItems,
       createBranchItem,
       { type: 'separator' },
       {
