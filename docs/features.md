@@ -194,8 +194,8 @@ payload JSON and sent as model context, and the UI transcript survives restarts
 even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes only Name, Profile, and Model), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
 bot-menu action (with optional focus instructions and `compaction_start` /
 `compaction_end` notices) that appends compaction entries to the same `chat-history.jsonl` file while keeping
-SQLite history intact; SQLite FTS5 BM25 retrieval tools
-(`bot_search_history`, `bot_read_message`) run without prompting
+SQLite history intact; SQLite FTS5 BM25 and structured-filter retrieval tools
+(`bot_search_history` with optional `role`, `kind` excluding `thinking`, exact case-insensitive `toolName` backed by schema v13 `bot_messages.tool_name`, inclusive ISO 8601 `from`/`to` local-date or timestamp bounds, optional `query` newest-first filter mode, attachment `created_at` date filtering, and message-level attachment suppression; plus `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven rule tools (`add_rule` with upsert deduplication and
 500-entry LRU pruning scoped to rules, `list_rules` with `#id` output, and bot-scoped

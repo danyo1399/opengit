@@ -846,6 +846,43 @@ function capToolText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters)` : text
 }
 
+/** Format a concise summary for `bot_search_history` tool chips and activity logs. */
+export function formatBotSearchHistorySummary(args: unknown): string {
+  const input = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>
+  const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string).trim() : '')
+  const query = text('query')
+  if (query) return query
+
+  const parts: string[] = []
+  const role = text('role')
+  if (role) parts.push(`role=${role}`)
+  const kind = text('kind')
+  if (kind) parts.push(`kind=${kind}`)
+  const toolName = text('toolName')
+  if (toolName) parts.push(`tool=${toolName}`)
+
+  const from = text('from')
+  const to = text('to')
+  if (from && to) parts.push(`${from}…${to}`)
+  else if (from) parts.push(`from ${from}`)
+  else if (to) parts.push(`to ${to}`)
+
+  const parseBound = (val: unknown): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val)) return Math.floor(val)
+    if (typeof val === 'string' && val.trim()) {
+      const n = Number(val.trim())
+      if (Number.isFinite(n)) return Math.floor(n)
+    }
+    return undefined
+  }
+  const afterId = parseBound(input.afterMessageId)
+  if (afterId !== undefined) parts.push(`after #${afterId}`)
+  const beforeId = parseBound(input.beforeMessageId)
+  if (beforeId !== undefined) parts.push(`before #${beforeId}`)
+
+  return parts.join(' ')
+}
+
 /** One line saying what a tool call does, from its arguments, e.g. `bash: git status`. */
 export function toolSummary(tool: string, args: unknown): string {
   const input = (args ?? {}) as Record<string, unknown>
@@ -869,7 +906,7 @@ export function toolSummary(tool: string, args: unknown): string {
         ? input.args.filter((item): item is string => typeof item === 'string').join(' ')
         : ''
     case 'bot_search_history':
-      return text('query')
+      return formatBotSearchHistorySummary(args)
     case 'bot_read_message':
       return input.messageId !== undefined ? `#${String(input.messageId)}` : ''
     case 'bot_read_attachment':

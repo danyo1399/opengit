@@ -66,12 +66,13 @@ describe('SQLite migration framework & recovery E2E', () => {
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(12)
+      expect(BOTS_SCHEMA_VERSION).toBe(13)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
       expect(hasColumn(check, 'bots', 'profile')).toBe(true)
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
+      expect(hasColumn(check, 'bot_messages', 'tool_name')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'knowledge_id')).toBe(true)
       expect(hasColumn(check, 'bot_knowledge', 'content')).toBe(true)
@@ -106,6 +107,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v9 → v10'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v10 → v11'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v11 → v12'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v12 → v13'))).toBe(true)
     }
   })
 

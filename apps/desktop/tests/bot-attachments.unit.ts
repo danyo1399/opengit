@@ -289,7 +289,7 @@ describe('schema v7 -> v8 migration and bot_attachments FTS5', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
 
     const msgId = db.insertMessage('bot-a', { kind: 'user', text: 'See attached', at: 1100 }, 1100)
     const rec: BotAttachmentRecord = {

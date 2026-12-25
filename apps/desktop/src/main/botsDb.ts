@@ -56,6 +56,7 @@ import {
 
 export type BotMessageRole = 'user' | 'assistant' | 'system'
 export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice'
+export type BotMessageSearchKind = Exclude<BotMessageKind, 'thinking'>
 
 export interface BotRecord {
   id: string
@@ -81,6 +82,7 @@ export interface BotMessageRow {
   botId: string
   role: BotMessageRole
   kind: BotMessageKind
+  toolName: string | null
   payload: string
   searchText: string
   at: number
@@ -90,9 +92,29 @@ export interface BotMessageSearchHit {
   id: number
   role: BotMessageRole
   kind: BotMessageKind
+  toolName?: string
   at: number
   excerpt: string
   rank: number
+}
+
+export interface BotMessageSearchOptions {
+  query?: string
+  limit?: number
+  beforeMessageId?: number
+  afterMessageId?: number
+  role?: BotMessageRole
+  kind?: BotMessageSearchKind
+  toolName?: string
+  from?: number
+  to?: number
+}
+
+export interface BotAttachmentSearchOptions {
+  query?: string
+  limit?: number
+  from?: number
+  to?: number
 }
 
 export interface BotReadableMessage {
@@ -155,7 +177,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 12
+export const BOTS_SCHEMA_VERSION = 13
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -220,6 +242,7 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
     kind: (row.kind === 'text' || row.kind === 'thinking' || row.kind === 'tool' || row.kind === 'approval' || row.kind === 'notice'
       ? row.kind
       : 'notice') as BotMessageKind,
+    toolName: typeof row.tool_name === 'string' && row.tool_name.trim() ? row.tool_name.trim() : null,
     payload: String(row.payload ?? '{}'),
     searchText: typeof row.search_text === 'string' ? row.search_text : '',
     at: Number(row.at),
@@ -313,19 +336,29 @@ function rowToAttachmentRecord(row: Record<string, unknown>): BotAttachmentRecor
   }
 }
 
-/** Map a transcript item to its SQLite `bot_messages` `(role, kind)` columns. */
-export function classifyTranscriptItem(item: AgentTranscriptItem): { role: BotMessageRole; kind: BotMessageKind } {
+/** Map a transcript item to its SQLite `bot_messages` `(role, kind, toolName)` columns. */
+export function classifyTranscriptItem(item: AgentTranscriptItem): {
+  role: BotMessageRole
+  kind: BotMessageKind
+  toolName: string | null
+} {
   switch (item.kind) {
     case 'user':
-      return { role: item.origin?.kind === 'system' ? 'system' : 'user', kind: 'text' }
+      return { role: item.origin?.kind === 'system' ? 'system' : 'user', kind: 'text', toolName: null }
     case 'assistant':
-      return { role: 'assistant', kind: item.thinking && !item.text && !item.error ? 'thinking' : 'text' }
-    case 'tool':
-      return { role: 'assistant', kind: 'tool' }
+      return {
+        role: 'assistant',
+        kind: item.thinking && !item.text && !item.error ? 'thinking' : 'text',
+        toolName: null,
+      }
+    case 'tool': {
+      const name = typeof item.name === 'string' ? item.name.trim() : ''
+      return { role: 'assistant', kind: 'tool', toolName: name || null }
+    }
     case 'approval':
-      return { role: 'system', kind: 'approval' }
+      return { role: 'system', kind: 'approval', toolName: null }
     case 'notice':
-      return { role: 'system', kind: 'notice' }
+      return { role: 'system', kind: 'notice', toolName: null }
   }
 }
 
@@ -517,10 +550,7 @@ export interface BotsDb {
   insertMessage(botId: string, item: AgentTranscriptItem, at: number): number
   updateMessage(messageId: number, item: AgentTranscriptItem, at: number): void
   listMessages(botId: string): BotMessageRow[]
-  searchMessages(
-    botId: string,
-    options: { query: string; limit?: number; beforeMessageId?: number; afterMessageId?: number },
-  ): BotMessageSearchHit[]
+  searchMessages(botId: string, options: BotMessageSearchOptions): BotMessageSearchHit[]
   readMessage(botId: string, messageId: number): BotReadableMessage | null
   listKnowledge(
     botId: string,
@@ -570,7 +600,7 @@ export interface BotsDb {
   getAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
   listAttachments(botId: string): BotAttachmentRecord[]
   deleteAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
-  searchAttachments(botId: string, options: { query: string; limit?: number }): BotAttachmentSearchHit[]
+  searchAttachments(botId: string, options: BotAttachmentSearchOptions): BotAttachmentSearchHit[]
   verifyFtsIntegrity(): void
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
@@ -893,6 +923,38 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       db.exec('CREATE INDEX IF NOT EXISTS idx_bot_attachments_knowledge_id ON bot_attachments(knowledge_id);')
     },
   },
+  {
+    version: 13,
+    description: 'Add nullable tool_name column to bot_messages, backfill tool rows, and add structured-filter indexes',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_messages', 'tool_name')) {
+        db.exec('ALTER TABLE bot_messages ADD COLUMN tool_name TEXT;')
+      }
+      const existingMessages = db.prepare('SELECT id, kind, payload FROM bot_messages').all()
+      if (existingMessages.length > 0) {
+        const updateToolName = db.prepare('UPDATE bot_messages SET tool_name = ? WHERE id = ?')
+        for (const row of existingMessages) {
+          if (row.kind !== 'tool') continue
+          let raw: unknown
+          try {
+            raw = JSON.parse(String(row.payload ?? ''))
+          } catch {
+            continue
+          }
+          if (raw && typeof raw === 'object' && (raw as Record<string, unknown>).kind === 'tool') {
+            const name = (raw as Record<string, unknown>).name
+            if (typeof name === 'string' && name.trim()) {
+              updateToolName.run(name.trim(), Number(row.id))
+            }
+          }
+        }
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_tool ON bot_messages(bot_id, tool_name COLLATE NOCASE, id);
+        CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_at ON bot_messages(bot_id, at, id);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -975,18 +1037,18 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtClearUnread = db.prepare('UPDATE bots SET unread = 0 WHERE id = ? AND unread > 0')
 
   const stmtInsertMessage = db.prepare(
-    'INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO bot_messages (bot_id, role, kind, tool_name, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   )
   const stmtGetMessageSearchText = db.prepare('SELECT search_text FROM bot_messages WHERE id = ?')
   const stmtUpdateMessage = db.prepare(
-    'UPDATE bot_messages SET role = ?, kind = ?, payload = ?, search_text = ?, at = ? WHERE id = ?',
+    'UPDATE bot_messages SET role = ?, kind = ?, tool_name = ?, payload = ?, search_text = ?, at = ? WHERE id = ?',
   )
   const stmtListMessages = db.prepare(
-    'SELECT id, bot_id, role, kind, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC',
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC',
   )
   const stmtListMessagesForDelete = db.prepare('SELECT id, search_text FROM bot_messages WHERE bot_id = ?')
   const stmtGetMessageForBot = db.prepare(
-    'SELECT id, bot_id, role, kind, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
   )
   const stmtFtsInsertMessage = db.prepare('INSERT INTO bot_messages_fts(rowid, search_text) VALUES (?, ?)')
   const stmtFtsDeleteMessage = db.prepare(
@@ -1292,17 +1354,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       })
     },
     insertMessage(botId, item, at) {
-      const { role, kind } = classifyTranscriptItem(item)
+      const { role, kind, toolName } = classifyTranscriptItem(item)
       const searchText = extractMessageSearchText(item)
       return withTransaction(db, () => {
-        const res = stmtInsertMessage.run(botId, role, kind, JSON.stringify(item), searchText, at)
+        const res = stmtInsertMessage.run(botId, role, kind, toolName, JSON.stringify(item), searchText, at)
         const rowId = Number(res.lastInsertRowid)
         stmtFtsInsertMessage.run(rowId, searchText)
         return rowId
       })
     },
     updateMessage(messageId, item, at) {
-      const { role, kind } = classifyTranscriptItem(item)
+      const { role, kind, toolName } = classifyTranscriptItem(item)
       const nextSearchText = extractMessageSearchText(item)
       withTransaction(db, () => {
         const existing = stmtGetMessageSearchText.get(messageId)
@@ -1311,7 +1373,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         if (prevSearchText !== nextSearchText) {
           stmtFtsDeleteMessage.run(messageId, prevSearchText)
         }
-        stmtUpdateMessage.run(role, kind, JSON.stringify(item), nextSearchText, at, messageId)
+        stmtUpdateMessage.run(role, kind, toolName, JSON.stringify(item), nextSearchText, at, messageId)
         if (prevSearchText !== nextSearchText) {
           stmtFtsInsertMessage.run(messageId, nextSearchText)
         }
@@ -1321,56 +1383,173 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       return stmtListMessages.all(botId).map(rowToMessageRow)
     },
     searchMessages(botId, options) {
-      const queries = buildFtsQueries(options.query)
-      if (!queries) return []
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)))
+      const trimmedQuery = typeof options.query === 'string' ? options.query.trim() : ''
 
-      const clauses = ['bot_messages_fts MATCH ?', 'm.bot_id = ?']
-      const extraParams: unknown[] = []
+      // Build shared SQL filter predicates. Thinking rows are always excluded.
+      const filterClauses: string[] = ["m.kind != 'thinking'"]
+      const filterParams: unknown[] = []
+      let hasFilterOrBound = false
+
       if (typeof options.beforeMessageId === 'number' && Number.isFinite(options.beforeMessageId)) {
-        clauses.push('m.id < ?')
-        extraParams.push(Math.floor(options.beforeMessageId))
+        filterClauses.push('m.id < ?')
+        filterParams.push(Math.floor(options.beforeMessageId))
+        hasFilterOrBound = true
       }
       if (typeof options.afterMessageId === 'number' && Number.isFinite(options.afterMessageId)) {
-        clauses.push('m.id > ?')
-        extraParams.push(Math.floor(options.afterMessageId))
+        filterClauses.push('m.id > ?')
+        filterParams.push(Math.floor(options.afterMessageId))
+        hasFilterOrBound = true
+      }
+      if (options.role !== undefined) {
+        if (options.role !== 'user' && options.role !== 'assistant' && options.role !== 'system') return []
+        filterClauses.push('m.role = ?')
+        filterParams.push(options.role)
+        hasFilterOrBound = true
+      }
+      if (options.kind !== undefined) {
+        if (
+          options.kind !== 'text' &&
+          options.kind !== 'tool' &&
+          options.kind !== 'approval' &&
+          options.kind !== 'notice'
+        ) {
+          return []
+        }
+        filterClauses.push('m.kind = ?')
+        filterParams.push(options.kind)
+        hasFilterOrBound = true
+      }
+      const trimmedToolName = typeof options.toolName === 'string' ? options.toolName.trim() : ''
+      if (trimmedToolName) {
+        filterClauses.push('m.tool_name = ? COLLATE NOCASE')
+        filterParams.push(trimmedToolName)
+        hasFilterOrBound = true
+      }
+      if (typeof options.from === 'number' && Number.isFinite(options.from)) {
+        filterClauses.push('m.at >= ?')
+        filterParams.push(options.from)
+        hasFilterOrBound = true
+      }
+      if (typeof options.to === 'number' && Number.isFinite(options.to)) {
+        filterClauses.push('m.at <= ?')
+        filterParams.push(options.to)
+        hasFilterOrBound = true
       }
 
+      const mapHitRow = (row: Record<string, unknown>, fallbackFromPayload: boolean): BotMessageSearchHit => {
+        const role = (
+          row.role === 'user' || row.role === 'assistant' || row.role === 'system' ? row.role : 'system'
+        ) as BotMessageRole
+        const kind = (
+          row.kind === 'text' ||
+          row.kind === 'thinking' ||
+          row.kind === 'tool' ||
+          row.kind === 'approval' ||
+          row.kind === 'notice'
+            ? row.kind
+            : 'notice'
+        ) as BotMessageKind
+        const toolName =
+          kind === 'tool' && typeof row.tool_name === 'string' && row.tool_name.trim()
+            ? row.tool_name.trim()
+            : undefined
+
+        let excerptRaw =
+          typeof row.excerpt === 'string' && row.excerpt.trim()
+            ? row.excerpt
+            : typeof row.search_text === 'string' && row.search_text.trim()
+              ? row.search_text
+              : ''
+        if (!excerptRaw && fallbackFromPayload && typeof row.payload === 'string') {
+          const parsed = parsePersistedItem({
+            id: Number(row.id),
+            payload: row.payload,
+            at: Number(row.at),
+          })
+          if (parsed) {
+            switch (parsed.kind) {
+              case 'approval':
+                excerptRaw = parsed.summary
+                  ? `${parsed.tool}: ${parsed.summary} (${parsed.answer})`
+                  : `${parsed.tool} (${parsed.answer})`
+                break
+              case 'notice':
+                excerptRaw = parsed.text
+                break
+              case 'tool':
+                excerptRaw = parsed.summary ? `${parsed.name}: ${parsed.summary}` : parsed.name
+                break
+              case 'user':
+                excerptRaw = parsed.text
+                break
+              case 'assistant':
+                excerptRaw = parsed.text || parsed.error || ''
+                break
+            }
+          }
+        }
+        const excerpt = excerptRaw.length > 400 ? `${excerptRaw.slice(0, 399).trimEnd()}…` : excerptRaw
+        return {
+          id: Number(row.id),
+          role,
+          kind,
+          ...(toolName !== undefined ? { toolName } : {}),
+          at: Number(row.at),
+          excerpt,
+          rank: Number(row.rank ?? 0),
+        }
+      }
+
+      if (trimmedQuery) {
+        const queries = buildFtsQueries(trimmedQuery)
+        if (!queries) return []
+
+        const clauses = ['bot_messages_fts MATCH ?', 'm.bot_id = ?', ...filterClauses]
+        const sql = `
+          SELECT
+            m.id,
+            m.role,
+            m.kind,
+            m.tool_name,
+            m.at,
+            m.search_text,
+            bm25(bot_messages_fts) AS rank,
+            snippet(bot_messages_fts, 0, '[', ']', '…', 24) AS excerpt
+          FROM bot_messages_fts
+          JOIN bot_messages m ON m.id = bot_messages_fts.rowid
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY rank ASC, m.id DESC
+          LIMIT ?
+        `
+        const stmt = db.prepare(sql)
+        let rows = stmt.all(queries.strict, botId, ...filterParams, limit)
+        if (rows.length === 0 && queries.fallback) {
+          rows = stmt.all(queries.fallback, botId, ...filterParams, limit)
+        }
+        return rows.map((row) => mapHitRow(row, false))
+      }
+
+      if (!hasFilterOrBound) return []
+
+      // Filters/bounds-only path: direct scan on bot_messages ordered newest-first without FTS5.
+      const clauses = ['m.bot_id = ?', ...filterClauses]
       const sql = `
         SELECT
           m.id,
           m.role,
           m.kind,
+          m.tool_name,
           m.at,
           m.search_text,
-          bm25(bot_messages_fts) AS rank,
-          snippet(bot_messages_fts, 0, '[', ']', '…', 24) AS excerpt
-        FROM bot_messages_fts
-        JOIN bot_messages m ON m.id = bot_messages_fts.rowid
+          m.payload
+        FROM bot_messages m
         WHERE ${clauses.join(' AND ')}
-        ORDER BY rank ASC, m.id DESC
+        ORDER BY m.id DESC
         LIMIT ?
       `
-      const stmt = db.prepare(sql)
-      let rows = stmt.all(queries.strict, botId, ...extraParams, limit)
-      if (rows.length === 0 && queries.fallback) {
-        rows = stmt.all(queries.fallback, botId, ...extraParams, limit)
-      }
-
-      return rows.map((row) => {
-        const excerptRaw = typeof row.excerpt === 'string' && row.excerpt.trim() ? row.excerpt : String(row.search_text ?? '')
-        const excerpt = excerptRaw.length > 400 ? `${excerptRaw.slice(0, 399).trimEnd()}…` : excerptRaw
-        return {
-          id: Number(row.id),
-          role: (row.role === 'user' || row.role === 'assistant' || row.role === 'system' ? row.role : 'system') as BotMessageRole,
-          kind: (row.kind === 'text' || row.kind === 'thinking' || row.kind === 'tool' || row.kind === 'approval' || row.kind === 'notice'
-            ? row.kind
-            : 'notice') as BotMessageKind,
-          at: Number(row.at),
-          excerpt,
-          rank: Number(row.rank ?? 0),
-        }
-      })
+      const rows = db.prepare(sql).all(botId, ...filterParams, limit)
+      return rows.map((row) => mapHitRow(row, true))
     },
     readMessage(botId, messageId) {
       if (!Number.isFinite(messageId)) return null
@@ -1902,34 +2081,21 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       })
     },
     searchAttachments(botId, options) {
-      const queries = buildFtsQueries(options.query)
-      if (!queries) return []
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)))
-      const sql = `
-        SELECT
-          a.id,
-          a.original_name,
-          a.stored_name,
-          a.kind,
-          a.mime_type,
-          a.message_id,
-          a.knowledge_id,
-          a.extracted_text,
-          a.image_description,
-          bm25(bot_attachments_fts) AS rank,
-          snippet(bot_attachments_fts, -1, '[', ']', '…', 24) AS excerpt
-        FROM bot_attachments_fts
-        JOIN bot_attachments a ON a.seq = bot_attachments_fts.rowid
-        WHERE bot_attachments_fts MATCH ? AND a.bot_id = ?
-        ORDER BY rank ASC, a.seq DESC
-        LIMIT ?
-      `
-      const stmt = db.prepare(sql)
-      let rows = stmt.all(queries.strict, botId, limit)
-      if (rows.length === 0 && queries.fallback) {
-        rows = stmt.all(queries.fallback, botId, limit)
+      const trimmedQuery = typeof options.query === 'string' ? options.query.trim() : ''
+
+      const timeClauses: string[] = []
+      const timeParams: unknown[] = []
+      if (typeof options.from === 'number' && Number.isFinite(options.from)) {
+        timeClauses.push('a.created_at >= ?')
+        timeParams.push(options.from)
       }
-      return rows.map((row) => {
+      if (typeof options.to === 'number' && Number.isFinite(options.to)) {
+        timeClauses.push('a.created_at <= ?')
+        timeParams.push(options.to)
+      }
+
+      const mapAttachmentHit = (row: Record<string, unknown>): BotAttachmentSearchHit => {
         const snippetRaw = typeof row.excerpt === 'string' && row.excerpt.trim() ? row.excerpt : ''
         const fallback =
           String(row.image_description ?? '').trim() ||
@@ -1948,7 +2114,60 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           excerpt,
           rank: Number(row.rank ?? 0),
         }
-      })
+      }
+
+      if (trimmedQuery) {
+        const queries = buildFtsQueries(trimmedQuery)
+        if (!queries) return []
+        const clauses = ['bot_attachments_fts MATCH ?', 'a.bot_id = ?', ...timeClauses]
+        const sql = `
+          SELECT
+            a.id,
+            a.original_name,
+            a.stored_name,
+            a.kind,
+            a.mime_type,
+            a.message_id,
+            a.knowledge_id,
+            a.extracted_text,
+            a.image_description,
+            bm25(bot_attachments_fts) AS rank,
+            snippet(bot_attachments_fts, -1, '[', ']', '…', 24) AS excerpt
+          FROM bot_attachments_fts
+          JOIN bot_attachments a ON a.seq = bot_attachments_fts.rowid
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY rank ASC, a.seq DESC
+          LIMIT ?
+        `
+        const stmt = db.prepare(sql)
+        let rows = stmt.all(queries.strict, botId, ...timeParams, limit)
+        if (rows.length === 0 && queries.fallback) {
+          rows = stmt.all(queries.fallback, botId, ...timeParams, limit)
+        }
+        return rows.map(mapAttachmentHit)
+      }
+
+      if (timeClauses.length === 0) return []
+
+      const clauses = ['a.bot_id = ?', ...timeClauses]
+      const sql = `
+        SELECT
+          a.id,
+          a.original_name,
+          a.stored_name,
+          a.kind,
+          a.mime_type,
+          a.message_id,
+          a.knowledge_id,
+          a.extracted_text,
+          a.image_description
+        FROM bot_attachments a
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY a.created_at DESC, a.seq DESC
+        LIMIT ?
+      `
+      const rows = db.prepare(sql).all(botId, ...timeParams, limit)
+      return rows.map(mapAttachmentHit)
     },
     verifyFtsIntegrity() {
       verifyBotsFtsIntegrity(db)

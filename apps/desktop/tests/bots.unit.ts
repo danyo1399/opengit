@@ -58,7 +58,7 @@ import { createOpenGitBotTools, type CreateOpenGitBotToolsOptions } from '../src
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
 import { createSubBotTools } from '../src/main/botSubBots'
 import type { BotTool } from '../src/main/botToolRegistry'
-import { createBotSessionTools, createRetrievalBotTools } from '../src/main/botTools'
+import { createBotSessionTools, createRetrievalBotTools, parseIsoDateBound } from '../src/main/botTools'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { createPiBackend, forwardAgentSessionEvent } from '../src/main/piBackend'
@@ -3255,7 +3255,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')
@@ -4154,7 +4154,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4215,7 +4215,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -4351,8 +4351,8 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(12)
-    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -4534,5 +4534,467 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const botActivity = activityLog('bot', bot.id)
     expect(botActivity.some((e) => e.label === 'User: Add bot skill' && e.ok)).toBe(true)
     expect(botActivity.some((e) => e.label === 'User: Remove bot skill' && e.ok)).toBe(true)
+  })
+})
+
+describe('schema v13 migration and bot_search_history structured filters', () => {
+  it('migrates v12 bots.sqlite to v13 backfilling bot_messages.tool_name for tool rows only and creating filter indexes', async () => {
+    const dir = await makeTempDir('opengit-bot-v13-mig-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 12) })
+    raw
+      .prepare(
+        `INSERT INTO bots (id, name, created_at, updated_at, profile, greeted, unread, pinned)
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0)`,
+      )
+      .run('mig-bot', 'Mig Bot', 1000, 1000, 'Filter tests.')
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run('mig-bot', 'user', 'text', JSON.stringify({ kind: 'user', text: 'Run checks' }), 'Run checks', 1100)
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        'mig-bot',
+        'assistant',
+        'tool',
+        JSON.stringify({ kind: 'tool', id: 't1', name: 'bash', summary: 'git status', status: 'done', output: 'clean' }),
+        'bash: git status',
+        1200,
+      )
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        'mig-bot',
+        'assistant',
+        'tool',
+        JSON.stringify({ kind: 'tool', id: 't2', name: '  list_issues  ', summary: 'open', status: 'done', output: '' }),
+        'list_issues: open',
+        1300,
+      )
+    // Tool row with empty/missing name and malformed payload stay NULL without throwing.
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run('mig-bot', 'assistant', 'tool', JSON.stringify({ kind: 'tool', id: 't3', name: '   ' }), '', 1400)
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run('mig-bot', 'assistant', 'tool', '{not-valid-json', '', 1500)
+    raw
+      .prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run('mig-bot', 'system', 'notice', JSON.stringify({ kind: 'notice', text: 'Compacted', tone: 'info' }), '', 1600)
+    raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(13)
+    expect(BOTS_SCHEMA_VERSION).toBe(13)
+
+    const rows = db.listMessages('mig-bot')
+    expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([
+      { kind: 'text', toolName: null },
+      { kind: 'tool', toolName: 'bash' },
+      { kind: 'tool', toolName: 'list_issues' },
+      { kind: 'tool', toolName: null },
+      { kind: 'tool', toolName: null },
+      { kind: 'notice', toolName: null },
+    ])
+
+    // Verify indexes were created.
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bot_messages', 'tool_name')).toBe(true)
+      const indexes = (
+        verify.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(indexes).toContain('idx_bot_messages_bot_tool')
+      expect(indexes).toContain('idx_bot_messages_bot_at')
+    } finally {
+      verify.close()
+    }
+
+    // insertMessage and updateMessage maintain tool_name accurately.
+    const newToolId = db.insertMessage(
+      'mig-bot',
+      { kind: 'tool', id: 't4', name: 'read', summary: 'README.md', status: 'running', output: '', at: 1700 },
+      1700,
+    )
+    expect(db.listMessages('mig-bot').find((r) => r.id === newToolId)?.toolName).toBe('read')
+
+    db.updateMessage(
+      newToolId,
+      { kind: 'tool', id: 't4', name: 'edit', summary: 'README.md', status: 'done', output: 'ok', at: 1750 },
+      1750,
+    )
+    expect(db.listMessages('mig-bot').find((r) => r.id === newToolId)?.toolName).toBe('edit')
+
+    const nonToolId = db.insertMessage('mig-bot', { kind: 'user', text: 'Thanks', at: 1800 }, 1800)
+    expect(db.listMessages('mig-bot').find((r) => r.id === nonToolId)?.toolName).toBeNull()
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+  })
+
+  it('parses ISO 8601 date-only local day bounds and full timestamps with or without offsets, rejecting invalid dates', () => {
+    const startLocal = new Date(2026, 5, 15, 0, 0, 0, 0).getTime()
+    const endLocal = new Date(2026, 5, 15, 23, 59, 59, 999).getTime()
+    expect(parseIsoDateBound('2026-06-15', 'start')).toBe(startLocal)
+    expect(parseIsoDateBound('2026-06-15', 'end')).toBe(endLocal)
+
+    expect(parseIsoDateBound('2026-06-15T12:30:45Z', 'start')).toBe(Date.UTC(2026, 5, 15, 12, 30, 45, 0))
+    expect(parseIsoDateBound('2026-06-15T12:30:45.25Z', 'end')).toBe(Date.UTC(2026, 5, 15, 12, 30, 45, 250))
+    expect(parseIsoDateBound('2026-06-15T14:30:00+02:00', 'start')).toBe(Date.UTC(2026, 5, 15, 12, 30, 0, 0))
+    expect(parseIsoDateBound('2026-06-15T07:30:00-05:00', 'end')).toBe(Date.UTC(2026, 5, 15, 12, 30, 0, 0))
+    expect(parseIsoDateBound('2026-06-15T08:15:30', 'start')).toBe(new Date(2026, 5, 15, 8, 15, 30, 0).getTime())
+    expect(parseIsoDateBound('2024-02-29', 'start')).toBe(new Date(2024, 1, 29, 0, 0, 0, 0).getTime())
+
+    // Invalid inputs and rolled-over dates return null.
+    expect(parseIsoDateBound('', 'start')).toBeNull()
+    expect(parseIsoDateBound('   ', 'end')).toBeNull()
+    expect(parseIsoDateBound(12345, 'start')).toBeNull()
+    expect(parseIsoDateBound('not-a-date', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026/06/15', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-02-30', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-02-29', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-02-30T10:00:00Z', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-13-01', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-06-15T25:00:00Z', 'start')).toBeNull()
+    expect(parseIsoDateBound('2026-06-15T12:00:00+25:00', 'start')).toBeNull()
+  })
+
+  it('filters messages by role, kind, case-insensitive exact toolName, ISO 8601 from/to, ID bounds, and combined query+filters, while excluding thinking', async () => {
+    const dir = await makeTempDir('opengit-bot-search-filters-')
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+
+    db.insertBot({
+      id: 'filter-bot',
+      name: 'Filter Bot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: 'History filtering.',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.insertBot({
+      id: 'other-bot',
+      name: 'Other Bot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: '',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    const tDay1Start = new Date(2026, 5, 10, 0, 0, 0, 0).getTime()
+    const tDay1Mid = new Date(2026, 5, 10, 12, 0, 0, 0).getTime()
+    const tDay1End = new Date(2026, 5, 10, 23, 59, 59, 999).getTime()
+    const tDay2Start = new Date(2026, 5, 11, 0, 0, 0, 0).getTime()
+    const tDay2Noon = new Date(2026, 5, 11, 12, 0, 0, 0).getTime()
+    const tDay3Utc = Date.UTC(2026, 5, 12, 15, 0, 0, 0)
+
+    const mUser1 = db.insertMessage(
+      'filter-bot',
+      { kind: 'user', text: 'Deploy checklist with deploy keyword and deploy step', at: tDay1Start },
+      tDay1Start,
+    )
+    const mThinking = db.insertMessage(
+      'filter-bot',
+      { kind: 'assistant', text: '', thinking: 'secret chain of thought', streaming: false, at: tDay1Mid },
+      tDay1Mid,
+    )
+    const mToolBash1 = db.insertMessage(
+      'filter-bot',
+      {
+        kind: 'tool',
+        id: 'tc-1',
+        name: 'bash',
+        summary: 'pnpm test deploy',
+        status: 'done',
+        output: 'ok',
+        at: tDay1Mid + 1000,
+      },
+      tDay1Mid + 1000,
+    )
+    const mToolBashExtra = db.insertMessage(
+      'filter-bot',
+      {
+        kind: 'tool',
+        id: 'tc-2',
+        name: 'bash_extra',
+        summary: 'unrelated helper',
+        status: 'done',
+        output: 'ok',
+        at: tDay1End,
+      },
+      tDay1End,
+    )
+    const mAssistant = db.insertMessage(
+      'filter-bot',
+      { kind: 'assistant', text: 'Deploy finished successfully with deploy confirmation', thinking: '', streaming: false, at: tDay2Start },
+      tDay2Start,
+    )
+    const mSystemText = db.insertMessage(
+      'filter-bot',
+      {
+        kind: 'user',
+        text: 'Sub-bot settled after deploy',
+        origin: { kind: 'system', source: 'sub-bot-settle', label: 'Worker' },
+        at: tDay2Noon,
+      },
+      tDay2Noon,
+    )
+    const mApproval = db.insertMessage(
+      'filter-bot',
+      { kind: 'approval', requestId: 'req-1', tool: 'bash', summary: 'rm -rf tmp', answer: 'denied', at: tDay2Noon + 500 },
+      tDay2Noon + 500,
+    )
+    const mNotice = db.insertMessage(
+      'filter-bot',
+      { kind: 'notice', text: 'Compaction completed.', tone: 'info', at: tDay2Noon + 1000 },
+      tDay2Noon + 1000,
+    )
+    const mToolIssues = db.insertMessage(
+      'filter-bot',
+      {
+        kind: 'tool',
+        id: 'tc-3',
+        name: 'List_Issues',
+        summary: 'deploy blockers',
+        status: 'done',
+        output: '[]',
+        at: tDay3Utc,
+      },
+      tDay3Utc,
+    )
+    // Other bot row must never leak.
+    db.insertMessage(
+      'other-bot',
+      { kind: 'tool', id: 'tc-other', name: 'bash', summary: 'other bot deploy', status: 'done', output: '', at: tDay1Mid },
+      tDay1Mid,
+    )
+
+    // Attachments on day 1 and day 2 for attachment filtering & suppression tests.
+    db.insertAttachment({
+      id: 'att-day1',
+      botId: 'filter-bot',
+      messageId: mUser1,
+      storedName: '0001-a-deploy-plan.md',
+      storedPath: path.join(dir, '0001-a-deploy-plan.md'),
+      originalPath: null,
+      originalName: 'deploy-plan.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 120,
+      kind: 'text',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: 'Day 1 deploy checklist details',
+      imageDescription: '',
+      createdAt: tDay1Mid,
+    })
+    db.insertAttachment({
+      id: 'att-day2',
+      botId: 'filter-bot',
+      messageId: mAssistant,
+      storedName: '0002-b-deploy-report.md',
+      storedPath: path.join(dir, '0002-b-deploy-report.md'),
+      originalPath: null,
+      originalName: 'deploy-report.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 140,
+      kind: 'text',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: 'Day 2 deploy summary',
+      imageDescription: '',
+      createdAt: tDay2Noon,
+    })
+
+    const tools = createBotSessionTools({ botId: 'filter-bot', getDb: () => db })
+    const searchTool = tools.find((t) => t.name === 'bot_search_history')!
+    const retrievalTool = createRetrievalBotTools({ getDb: () => db }).find((t) => t.name === 'bot_search_history')!
+
+    // 1. Validation errors: empty query + no filters, invalid role/kind/toolName/dates, from > to.
+    for (const badArgs of [
+      {},
+      { query: '' },
+      { query: '   ' },
+      { query: 123 },
+      { role: 'admin' },
+      { role: '' },
+      { role: 42 },
+      { kind: 'thinking' },
+      { kind: 'bogus' },
+      { toolName: '' },
+      { toolName: '   ' },
+      { toolName: 99 },
+      { from: 'not-a-date' },
+      { to: '2026-02-30' },
+      { from: '2026-06-12', to: '2026-06-10' },
+      { from: '2026-06-12T15:00:01Z', to: '2026-06-12T15:00:00Z' },
+    ]) {
+      const res = await searchTool.execute(badArgs)
+      expect(res.isError, `expected isError for ${JSON.stringify(badArgs)}`).toBe(true)
+    }
+
+    // 2. Role filter (filters-only -> newest-first, thinking excluded, attachments suppressed).
+    const assistantRes = await searchTool.execute({ role: 'assistant' })
+    expect(assistantRes.isError).toBeUndefined()
+    const assistantDetails = assistantRes.details as {
+      hits: Array<{ id: number; toolName?: string; kind: string }>
+      attachments: unknown[]
+    }
+    expect(assistantDetails.hits.map((h) => h.id)).toEqual([mToolIssues, mAssistant, mToolBashExtra, mToolBash1])
+    expect(assistantDetails.hits.map((h) => h.id)).not.toContain(mThinking)
+    expect(assistantDetails.attachments).toEqual([])
+
+    const systemRes = await searchTool.execute({ role: 'system' })
+    expect((systemRes.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id)).toEqual([
+      mNotice,
+      mApproval,
+      mSystemText,
+    ])
+
+    // 3. Kind filters (including approval and notice excerpts).
+    const noticeRes = await searchTool.execute({ kind: 'notice' })
+    expect((noticeRes.details as { hits: Array<{ id: number; excerpt: string }> }).hits).toMatchObject([
+      { id: mNotice, excerpt: 'Compaction completed.' },
+    ])
+    const approvalRes = await searchTool.execute({ kind: 'approval' })
+    expect((approvalRes.details as { hits: Array<{ id: number; excerpt: string }> }).hits).toMatchObject([
+      { id: mApproval, excerpt: 'bash: rm -rf tmp (denied)' },
+    ])
+    const toolRes = await searchTool.execute({ kind: 'tool' })
+    const toolDetails = toolRes.details as { hits: Array<{ id: number; toolName?: string }> }
+    expect(toolDetails.hits.map((h) => ({ id: h.id, toolName: h.toolName }))).toEqual([
+      { id: mToolIssues, toolName: 'List_Issues' },
+      { id: mToolBashExtra, toolName: 'bash_extra' },
+      { id: mToolBash1, toolName: 'bash' },
+    ])
+
+    // 4. Case-insensitive exact toolName filter (must NOT prefix-match bash_extra).
+    const bashRes = await searchTool.execute({ toolName: 'BASH' })
+    const bashDetails = bashRes.details as {
+      hits: Array<{ id: number; toolName?: string }>
+      attachments: unknown[]
+    }
+    expect(bashDetails.hits).toHaveLength(1)
+    expect(bashDetails.hits[0]).toMatchObject({ id: mToolBash1, toolName: 'bash' })
+    expect(bashDetails.attachments).toEqual([])
+    expect(bashRes.text).toContain(`- id: ${mToolBash1} | ${new Date(tDay1Mid + 1000).toISOString()} | assistant tool (bash):`)
+
+    const issuesRes = await searchTool.execute({ toolName: 'list_issues' })
+    expect((issuesRes.details as { hits: Array<{ id: number; toolName?: string }> }).hits).toMatchObject([
+      { id: mToolIssues, toolName: 'List_Issues' },
+    ])
+
+    // Non-tool lines remain unchanged and omit toolName from hit details.
+    const userRes = await searchTool.execute({ role: 'user' })
+    const userDetails = userRes.details as { hits: Array<{ id: number; toolName?: string }> }
+    expect(userDetails.hits).toHaveLength(1)
+    expect('toolName' in userDetails.hits[0]).toBe(false)
+    expect(userRes.text).toContain(`- id: ${mUser1} | ${new Date(tDay1Start).toISOString()} | user:`)
+
+    // 5. Date-only local day bounds (inclusive) + attachment date filtering (no message-level filters -> attachments included!).
+    const day1Res = await searchTool.execute({ from: '2026-06-10', to: '2026-06-10' })
+    const day1Details = day1Res.details as {
+      hits: Array<{ id: number }>
+      attachments: Array<{ attachmentId: string }>
+    }
+    // Includes tDay1Start (00:00:00.000) and tDay1End (23:59:59.999), excludes mThinking and tDay2Start.
+    expect(day1Details.hits.map((h) => h.id)).toEqual([mToolBashExtra, mToolBash1, mUser1])
+    expect(day1Details.attachments.map((a) => a.attachmentId)).toEqual(['att-day1'])
+
+    // Exact UTC timestamp inclusive boundary (at === from === to).
+    const exactUtcRes = await searchTool.execute({
+      from: '2026-06-12T15:00:00Z',
+      to: '2026-06-12T15:00:00.000Z',
+    })
+    expect((exactUtcRes.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id)).toEqual([mToolIssues])
+    expect((exactUtcRes.details as { attachments: unknown[] }).attachments).toEqual([])
+
+    // 6. Combined filters AND + beforeMessageId / afterMessageId bounds.
+    const combinedRes = await searchTool.execute({
+      role: 'assistant',
+      kind: 'tool',
+      from: '2026-06-10',
+      to: '2026-06-12',
+      afterMessageId: mToolBash1,
+      beforeMessageId: mToolIssues,
+    })
+    expect((combinedRes.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id)).toEqual([mToolBashExtra])
+
+    // 7. Query + filters uses FTS5 BM25 ranking AND SQL filters; attachment suppression vs date filtering.
+    const queryDay2Res = await searchTool.execute({
+      query: 'deploy',
+      from: '2026-06-11',
+      to: '2026-06-11',
+    })
+    const queryDay2Details = queryDay2Res.details as {
+      hits: Array<{ id: number; rank: number }>
+      attachments: Array<{ attachmentId: string }>
+    }
+    // mAssistant mentions "deploy" twice vs mSystemText once -> BM25 puts mAssistant first.
+    expect(queryDay2Details.hits.map((h) => h.id)).toEqual([mAssistant, mSystemText])
+    expect(queryDay2Details.hits[0].rank).toBeLessThanOrEqual(queryDay2Details.hits[1].rank)
+    expect(queryDay2Details.attachments.map((a) => a.attachmentId)).toEqual(['att-day2'])
+
+    // Same query with role/kind/toolName suppresses attachments.
+    const queryWithRole = await searchTool.execute({ query: 'deploy', role: 'user' })
+    expect((queryWithRole.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id)).toEqual([mUser1])
+    expect((queryWithRole.details as { attachments: unknown[] }).attachments).toEqual([])
+
+    const queryWithKind = await searchTool.execute({ query: 'deploy', kind: 'tool' })
+    expect((queryWithKind.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id).sort()).toEqual(
+      [mToolBash1, mToolIssues].sort(),
+    )
+    expect((queryWithKind.details as { attachments: unknown[] }).attachments).toEqual([])
+
+    const queryWithToolName = await searchTool.execute({ query: 'deploy', toolName: 'bash' })
+    expect((queryWithToolName.details as { hits: Array<{ id: number }> }).hits.map((h) => h.id)).toEqual([mToolBash1])
+    expect((queryWithToolName.details as { attachments: unknown[] }).attachments).toEqual([])
+
+    // 8. No-match messages with and without query.
+    const noMatchFilter = await searchTool.execute({ toolName: 'nonexistent_tool' })
+    expect(noMatchFilter.isError).toBeUndefined()
+    expect(noMatchFilter.text).toBe('No earlier messages or attachments matched the filters.')
+
+    const noMatchQuery = await searchTool.execute({ query: 'totallymissingtoken999' })
+    expect(noMatchQuery.isError).toBeUndefined()
+    expect(noMatchQuery.text).toBe('No earlier messages or attachments matched "totallymissingtoken999".')
+
+    // 9. Summarize / toolSummary formatting.
+    expect(toolSummary('bot_search_history', { query: 'deploy', role: 'user' })).toBe('deploy')
+    expect(retrievalTool.summarize?.({ query: 'deploy', role: 'user' })).toBe('deploy')
+    expect(toolSummary('bot_search_history', { role: 'user', kind: 'tool' })).toBe('role=user kind=tool')
+    expect(toolSummary('bot_search_history', { toolName: 'bash' })).toBe('tool=bash')
+    expect(toolSummary('bot_search_history', { from: '2026-06-10', to: '2026-06-12' })).toBe('2026-06-10…2026-06-12')
+    expect(toolSummary('bot_search_history', { from: '2026-06-10' })).toBe('from 2026-06-10')
+    expect(toolSummary('bot_search_history', { to: '2026-06-12' })).toBe('to 2026-06-12')
+    expect(toolSummary('bot_search_history', { toolName: 'bash', from: '2026-06-10', to: '2026-06-12' })).toBe(
+      'tool=bash 2026-06-10…2026-06-12',
+    )
+    expect(toolSummary('bot_search_history', { beforeMessageId: 42, afterMessageId: 10 })).toBe('after #10 before #42')
+    expect(retrievalTool.summarize?.({ toolName: 'bash', role: 'assistant' })).toBe('role=assistant tool=bash')
+
+    // 10. Direct DB API pure-filter check with empty query and empty options.
+    expect(db.searchMessages('filter-bot', {})).toEqual([])
+    expect(db.searchMessages('filter-bot', { query: '' })).toEqual([])
+    expect(db.searchAttachments('filter-bot', {})).toEqual([])
+    expect(db.searchAttachments('filter-bot', { from: tDay2Start, to: tDay2Noon }).map((a) => a.attachmentId)).toEqual([
+      'att-day2',
+    ])
   })
 })

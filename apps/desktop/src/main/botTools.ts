@@ -13,6 +13,7 @@
  *
  * All tools operate strictly within `ctx.botId`'s own SQLite rows.
  */
+import { formatBotSearchHistorySummary } from '../shared/agentChat'
 import {
   formatAttachmentBytes,
   skillContentError,
@@ -23,7 +24,7 @@ import {
 } from '../shared/bots'
 import type { AgentCustomTool } from './aiBackend'
 import { hardDeleteBotKnowledge } from './botAttachmentStore'
-import type { BotsDb } from './botsDb'
+import type { BotMessageRole, BotMessageSearchKind, BotsDb } from './botsDb'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
 
 export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
@@ -53,6 +54,84 @@ function optionalInt(value: unknown): number | undefined {
   return undefined
 }
 
+const VALID_SEARCH_ROLES: ReadonlySet<BotMessageRole> = new Set(['user', 'assistant', 'system'])
+const VALID_SEARCH_KINDS: ReadonlySet<BotMessageSearchKind> = new Set(['text', 'tool', 'approval', 'notice'])
+const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
+const ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$/
+
+/**
+ * Parse an ISO 8601 date (`YYYY-MM-DD`, interpreted as local start/end of day)
+ * or full ISO 8601 timestamp (with or without timezone offset) into epoch ms.
+ * Returns `null` for non-strings, unparseable formats, or invalid calendar dates/times.
+ */
+export function parseIsoDateBound(raw: unknown, edge: 'start' | 'end'): number | null {
+  if (typeof raw !== 'string') return null
+  const value = raw.trim()
+  if (!value) return null
+
+  const dateOnly = DATE_ONLY_PATTERN.exec(value)
+  if (dateOnly) {
+    const year = Number(dateOnly[1])
+    const month = Number(dateOnly[2])
+    const day = Number(dateOnly[3])
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null
+    const d =
+      edge === 'start'
+        ? new Date(year, month - 1, day, 0, 0, 0, 0)
+        : new Date(year, month - 1, day, 23, 59, 59, 999)
+    if (
+      Number.isNaN(d.getTime()) ||
+      d.getFullYear() !== year ||
+      d.getMonth() !== month - 1 ||
+      d.getDate() !== day
+    ) {
+      return null
+    }
+    return d.getTime()
+  }
+
+  const ts = ISO_TIMESTAMP_PATTERN.exec(value)
+  if (!ts) return null
+
+  const year = Number(ts[1])
+  const month = Number(ts[2])
+  const day = Number(ts[3])
+  const hour = Number(ts[4])
+  const minute = Number(ts[5])
+  const second = ts[6] !== undefined ? Number(ts[6]) : 0
+  const fracRaw = ts[7] ?? ''
+  const ms = fracRaw ? Number(fracRaw.slice(0, 3).padEnd(3, '0')) : 0
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  if (hour > 23 || minute > 59 || second > 59) return null
+
+  const calCheck = new Date(Date.UTC(year, month - 1, day))
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() !== month - 1 ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return null
+  }
+
+  if (ts[8]) {
+    return Date.UTC(year, month - 1, day, hour, minute, second, ms)
+  }
+
+  if (ts[9]) {
+    const sign = ts[9] === '+' ? 1 : -1
+    const offH = Number(ts[10])
+    const offM = Number(ts[11])
+    if (offH > 23 || offM > 59) return null
+    const offsetMs = sign * (offH * 60 + offM) * 60_000
+    return Date.UTC(year, month - 1, day, hour, minute, second, ms) - offsetMs
+  }
+
+  const local = new Date(year, month - 1, day, hour, minute, second, ms)
+  return Number.isNaN(local.getTime()) ? null : local.getTime()
+}
+
 export interface CreateRetrievalBotToolsOptions {
   getDb: () => BotsDb
   /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule` / `add_skill`). */
@@ -76,15 +155,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search this bot’s past conversation messages and stored attachments in SQLite (including pre-compaction history)',
+    promptSnippet:
+      'Search or filter this bot’s past conversation messages and stored attachments in SQLite (including pre-compaction history)',
     description:
-      'Search this bot’s full persisted conversation history and durable attachment index using full-text search (BM25 ranked). Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, attachment names, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array.',
+      'Search or filter this bot’s full persisted conversation history and durable attachment index. Supports full-text search (BM25 ranked) via query and/or structured metadata filters (role, kind, toolName, from/to time range, beforeMessageId/afterMessageId). Omit query when at least one filter or ID bound is provided to list matching messages newest-first. Date-only from/to strings (YYYY-MM-DD) are interpreted in local time as start/end of day (inclusive); full ISO 8601 timestamps are parsed as given. Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, specific tool calls, attachment names, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array (suppressed when message-level filters role, kind, or toolName are set).',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Search terms or phrases to find in past messages.',
+          description:
+            'Optional full-text search terms or phrases. Required unless at least one filter or ID bound (role, kind, toolName, from, to, beforeMessageId, afterMessageId) is provided.',
         },
         limit: {
           type: 'integer',
@@ -100,30 +181,165 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           type: 'integer',
           description: 'Optional lower bound: only return messages with id strictly greater than this message ID.',
         },
+        role: {
+          type: 'string',
+          enum: ['user', 'assistant', 'system'],
+          description: 'Optional filter by message role (user, assistant, or system). Suppresses attachment hits.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['text', 'tool', 'approval', 'notice'],
+          description:
+            'Optional filter by message kind (text, tool, approval, or notice; thinking is excluded). Suppresses attachment hits.',
+        },
+        toolName: {
+          type: 'string',
+          description:
+            'Optional exact, case-insensitive match against the tool name of tool messages (e.g. "bash", "list_issues"). Suppresses attachment hits.',
+        },
+        from: {
+          type: 'string',
+          description:
+            'Optional inclusive lower time bound (ISO 8601 date YYYY-MM-DD as local day start, or full ISO 8601 timestamp). Filters messages by timestamp and attachments by creation time.',
+        },
+        to: {
+          type: 'string',
+          description:
+            'Optional inclusive upper time bound (ISO 8601 date YYYY-MM-DD as local day end, or full ISO 8601 timestamp). Filters messages by timestamp and attachments by creation time.',
+        },
       },
-      required: ['query'],
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.query === 'string' ? params.query : ''
+      return formatBotSearchHistorySummary(args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
-      const query = typeof params.query === 'string' ? params.query.trim() : ''
-      if (!query) {
-        return { text: 'Provide a non-empty search query.', details: { count: 0, hits: [] }, isError: true }
+
+      if (params.query !== undefined && typeof params.query !== 'string') {
+        return { text: 'Invalid query: expected a string.', details: { count: 0, hits: [] }, isError: true }
       }
+      const query = typeof params.query === 'string' ? params.query.trim() : ''
+
+      let role: BotMessageRole | undefined
+      if (params.role !== undefined) {
+        if (typeof params.role !== 'string' || !VALID_SEARCH_ROLES.has(params.role as BotMessageRole)) {
+          return {
+            text: `Invalid role "${String(params.role)}". Expected one of: user, assistant, system.`,
+            details: { count: 0, hits: [] },
+            isError: true,
+          }
+        }
+        role = params.role as BotMessageRole
+      }
+
+      let kind: BotMessageSearchKind | undefined
+      if (params.kind !== undefined) {
+        if (typeof params.kind !== 'string' || !VALID_SEARCH_KINDS.has(params.kind as BotMessageSearchKind)) {
+          return {
+            text: `Invalid kind "${String(params.kind)}". Expected one of: text, tool, approval, notice.`,
+            details: { count: 0, hits: [] },
+            isError: true,
+          }
+        }
+        kind = params.kind as BotMessageSearchKind
+      }
+
+      let toolName: string | undefined
+      if (params.toolName !== undefined) {
+        if (typeof params.toolName !== 'string' || !params.toolName.trim()) {
+          return {
+            text: 'Invalid toolName: provide a non-empty tool name string.',
+            details: { count: 0, hits: [] },
+            isError: true,
+          }
+        }
+        toolName = params.toolName.trim()
+      }
+
+      let fromMs: number | undefined
+      if (params.from !== undefined) {
+        const parsed = parseIsoDateBound(params.from, 'start')
+        if (parsed === null) {
+          return {
+            text: `Invalid "from" timestamp "${String(params.from)}". Use ISO 8601 date (YYYY-MM-DD) or timestamp.`,
+            details: { count: 0, hits: [] },
+            isError: true,
+          }
+        }
+        fromMs = parsed
+      }
+
+      let toMs: number | undefined
+      if (params.to !== undefined) {
+        const parsed = parseIsoDateBound(params.to, 'end')
+        if (parsed === null) {
+          return {
+            text: `Invalid "to" timestamp "${String(params.to)}". Use ISO 8601 date (YYYY-MM-DD) or timestamp.`,
+            details: { count: 0, hits: [] },
+            isError: true,
+          }
+        }
+        toMs = parsed
+      }
+
+      if (fromMs !== undefined && toMs !== undefined && fromMs > toMs) {
+        return {
+          text: 'Invalid time range: "from" must be less than or equal to "to".',
+          details: { count: 0, hits: [] },
+          isError: true,
+        }
+      }
+
       const limit = optionalInt(params.limit)
       const beforeMessageId = optionalInt(params.beforeMessageId)
       const afterMessageId = optionalInt(params.afterMessageId)
-      const hits = getDb().searchMessages(ctx.botId, { query, limit, beforeMessageId, afterMessageId })
-      const attachments = getDb().searchAttachments(ctx.botId, { query, limit })
+
+      const hasFilterOrBound =
+        role !== undefined ||
+        kind !== undefined ||
+        toolName !== undefined ||
+        fromMs !== undefined ||
+        toMs !== undefined ||
+        beforeMessageId !== undefined ||
+        afterMessageId !== undefined
+
+      if (!query && !hasFilterOrBound) {
+        return {
+          text: 'Provide a non-empty search query or at least one filter (role, kind, toolName, from, to, beforeMessageId, afterMessageId).',
+          details: { count: 0, hits: [] },
+          isError: true,
+        }
+      }
+
+      const hits = getDb().searchMessages(ctx.botId, {
+        query: query || undefined,
+        limit,
+        beforeMessageId,
+        afterMessageId,
+        role,
+        kind,
+        toolName,
+        from: fromMs,
+        to: toMs,
+      })
+
+      const suppressAttachments = role !== undefined || kind !== undefined || toolName !== undefined
+      const attachments = suppressAttachments
+        ? []
+        : getDb().searchAttachments(ctx.botId, {
+            query: query || undefined,
+            limit,
+            from: fromMs,
+            to: toMs,
+          })
 
       if (hits.length === 0 && attachments.length === 0) {
         return {
-          text: `No earlier messages or attachments matched "${query}".`,
+          text: query
+            ? `No earlier messages or attachments matched "${query}".`
+            : 'No earlier messages or attachments matched the filters.',
           details: { count: 0, hits: [], attachmentCount: 0, attachments: [] },
         }
       }
@@ -132,7 +348,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (hits.length > 0) {
         const lines = hits.map((hit) => {
           const ts = new Date(hit.at).toISOString()
-          const label = hit.kind === 'tool' ? 'tool' : hit.role
+          const label =
+            hit.kind === 'tool'
+              ? hit.toolName
+                ? `${hit.role} tool (${hit.toolName})`
+                : `${hit.role} tool`
+              : hit.role
           const excerpt = hit.excerpt.replace(/\s+/g, ' ').trim()
           return `- id: ${hit.id} | ${ts} | ${label}: ${excerpt}`
         })
