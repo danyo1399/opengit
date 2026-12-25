@@ -5,7 +5,8 @@
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { GitProgress } from '@opengit/core'
-import type { AppInfo, AppSettings, GitStatus, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
+import type { AppInfo, AppSettings, GitStatus, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, RepoPinsChangedPayload, RepoPinsStoreData, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
+import { EMPTY_REPO_PINS, normalizePinnedRefsList, normalizePinnedWorktreesList, normalizeRepoPinKey } from '@shared/repoPins'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, liveServerInstanceKey, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
@@ -17,6 +18,7 @@ import { reportError, reportGitUnavailable } from '@renderer/state/run'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { invalidateTracker } from '@renderer/state/forge'
 import { createRepoStore, isWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
+import { migrateLegacyLocalStoragePins } from '@renderer/state/repoPinsMigration'
 import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
@@ -85,11 +87,19 @@ export interface AppState {
   progress: Record<string, GitProgress | undefined>
   /** Running persistent Live Servers, keyed by composite `(repoPath, root)` instance key. */
   liveServers: Record<string, LiveServerInfo>
+  /** Profile-scoped pinned refs and pinned worktrees synced from the main-process store. */
+  repoPins: RepoPinsStoreData
 
   bootstrap: () => Promise<void>
   setGitStatus: (gitStatus: GitStatus) => void
   recheckGit: () => Promise<GitStatus>
   receiveLiveServers: (servers: LiveServerInfo[]) => void
+  /** Accept pinned-refs / pinned-worktrees snapshots broadcast from the main process. */
+  receiveRepoPins: (payload: RepoPinsChangedPayload) => void
+  /** Persist ordered pinned refs for `repoKey` in the main-process store and sync open tabs. */
+  setRepoPinnedRefs: (repoKey: string, refs: readonly string[]) => Promise<void>
+  /** Persist ordered pinned worktrees for `repoKey` in the main-process store. */
+  setRepoPinnedWorktrees: (repoKey: string, worktrees: readonly string[]) => Promise<void>
   setUpdateState: (updateState: UpdateState) => void
   /** Forget one paused saved agent session and update disk. */
   dismissSavedAgentSession: (id: string) => void
@@ -193,6 +203,9 @@ export function flushSettingsSaves(): Promise<void> {
 }
 /** Number of `updateSettings` calls still in flight, so an earlier save's broadcast cannot overwrite a newer optimistic value. */
 let pendingSettingsSaves = 0
+/** Serialized pin saves and in-flight counter so earlier echoes do not clobber newer optimistic updates. */
+let savingRepoPins: Promise<void> = Promise.resolve()
+let pendingRepoPinSaves = 0
 /** Whether `bootstrap` has loaded saved agent sessions yet; nothing writes before then. */
 let agentSessionsBootstrapped = false
 /** True when tab restore was skipped because Git was unavailable at launch; prevents overwriting saved tabs. */
@@ -269,11 +282,93 @@ export const useApp = create<AppState>()((set, get) => ({
   busy: {},
   progress: {},
   liveServers: {},
+  repoPins: EMPTY_REPO_PINS,
 
   receiveLiveServers: (servers) => {
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of servers) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     set({ liveServers })
+  },
+
+  receiveRepoPins: (payload) => {
+    if (pendingRepoPinSaves > 0) return
+    set({ repoPins: payload.pins })
+    const targetKey = payload.repoKey ? normalizeRepoPinKey(payload.repoKey) : null
+    for (const store of Object.values(get().repoStores)) {
+      const state = store.getState()
+      const storeKey = normalizeRepoPinKey(state.info?.commonDir ?? state.path)
+      if (targetKey && storeKey !== targetKey) continue
+      const next = payload.pins.refs[storeKey] ?? []
+      const same =
+        next.length === state.pinnedRefs.length &&
+        next.every((item, index) => item === state.pinnedRefs[index])
+      if (!same) {
+        store.setState({ pinnedRefs: [...next] })
+        if (state.refVisibility.auto) void store.getState().refresh('refs')
+      }
+    }
+  },
+
+  setRepoPinnedRefs: async (repoKey, refs) => {
+    const key = normalizeRepoPinKey(repoKey)
+    if (!key) return
+    const list = normalizePinnedRefsList(refs)
+    set((state) => {
+      const nextRefs = { ...state.repoPins.refs }
+      if (list.length === 0) delete nextRefs[key]
+      else nextRefs[key] = list
+      return { repoPins: { ...state.repoPins, refs: nextRefs } }
+    })
+    for (const store of Object.values(get().repoStores)) {
+      const state = store.getState()
+      const storeKey = normalizeRepoPinKey(state.info?.commonDir ?? state.path)
+      if (storeKey !== key) continue
+      const same =
+        list.length === state.pinnedRefs.length &&
+        list.every((item, index) => item === state.pinnedRefs[index])
+      if (!same) {
+        store.setState({ pinnedRefs: [...list] })
+        if (state.refVisibility.auto) void store.getState().refresh('refs')
+      }
+    }
+    pendingRepoPinSaves++
+    const run = savingRepoPins.then(() => api.app.setPinnedRefs(key, list))
+    savingRepoPins = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    try {
+      await run
+    } catch {
+      // Best-effort persistence; main-store sync will reconcile on next change.
+    } finally {
+      pendingRepoPinSaves--
+    }
+  },
+
+  setRepoPinnedWorktrees: async (repoKey, worktrees) => {
+    const key = normalizeRepoPinKey(repoKey)
+    if (!key) return
+    const list = normalizePinnedWorktreesList(worktrees)
+    set((state) => {
+      const nextWorktrees = { ...state.repoPins.worktrees }
+      if (list.length === 0) delete nextWorktrees[key]
+      else nextWorktrees[key] = list
+      return { repoPins: { ...state.repoPins, worktrees: nextWorktrees } }
+    })
+    pendingRepoPinSaves++
+    const run = savingRepoPins.then(() => api.app.setPinnedWorktrees(key, list))
+    savingRepoPins = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    try {
+      await run
+    } catch {
+      // Best-effort persistence; main-store sync will reconcile on next change.
+    } finally {
+      pendingRepoPinSaves--
+    }
   },
 
   setUpdateState: (updateState) => set({ updateState }),
@@ -300,7 +395,7 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   bootstrap: async () => {
-    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts] = await Promise.all([
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts, initialRepoPins] = await Promise.all([
       api.app.getInfo(),
       api.app.getSettings(),
       api.app.getRecentRepos(),
@@ -314,13 +409,22 @@ export const useApp = create<AppState>()((set, get) => ({
       api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false })),
       api.liveServer.status().catch(() => [] as LiveServerInfo[]),
       api.app.listDatabaseAlerts().catch(() => [] as DatabaseAlert[]),
+      api.app.getRepoPins().catch(() => EMPTY_REPO_PINS),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of liveServersList) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     const gitReady = info.gitStatus.status === 'ok'
-    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
+    let repoPins = initialRepoPins
+    if (gitReady) {
+      const migrated = await migrateLegacyLocalStoragePins({
+        resolveCommonDirs: (paths) => api.repo.commonDirs(paths),
+        migrate: (incoming) => api.app.migrateRepoPins(incoming),
+      }).catch(() => null)
+      if (migrated) repoPins = migrated
+    }
+    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers, repoPins })
     useRunningChats.getState().hydrate(runningChats)
     for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
     void useBots.getState().hydrate()
@@ -503,7 +607,12 @@ export const useApp = create<AppState>()((set, get) => ({
 
     const tab: Tab = { id: `repo:${repoPath}`, kind: 'repo', repoPath, commonDir, name, ...(worktree ? { worktree } : {}) }
     const cached = state.repoStores[repoPath]
-    const store = cached ?? createRepoStore(repoPath, () => get().settings, info)
+    const store =
+      cached ??
+      createRepoStore(repoPath, () => get().settings, info, {
+        getPinnedRefs: (repoKey) => get().repoPins.refs[normalizeRepoPinKey(repoKey)] ?? [],
+        setPinnedRefs: (repoKey, refs) => void get().setRepoPinnedRefs(repoKey, refs),
+      })
     set((current) => {
       // Worktrees of an already-open repository switch that tab in place instead of opening another tab.
       const sameRepo = current.tabs.find((item) => item.kind === 'repo' && samePath(item.commonDir, commonDir))

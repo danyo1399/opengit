@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
 import { parseSavedAgentSessions } from '../shared/savedAgentSessions'
-import type { AppInfo, AppSettings, Gallery, GitStatus, OpenTabs, RecentRepo, SavedAgentSession, TextEditCommand, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
+import type { AppInfo, AppSettings, Gallery, GitStatus, OpenTabs, RecentRepo, RepoPinsStoreData, SavedAgentSession, TextEditCommand, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
 import { decodeText, detectEncoding, encodeText, type FileContent, type TextEncoding } from '@opengit/core'
 import { imageMimeType } from './git'
 import { listenForLinks } from './links'
@@ -14,6 +14,7 @@ import type { RepoLink } from '../shared/links'
 import { listRemotes } from '@opengit/core/git'
 import { readJson, writeJson } from './jsonStore'
 import type { RepoManager } from './repos'
+import type { RepoPinsStore } from './repoPins'
 import { loadSettings, updateSettings } from './settings'
 import { createProfile, deleteProfile, listProfiles, openProfileWindow, switchProfile, updateProfile } from './profiles'
 import { activityLog, activityRepositories, clearActivity } from './activity'
@@ -42,6 +43,7 @@ const MAX_PREVIEW_IMAGE_BYTES = 32 * 1024 * 1024
 
 export interface AppApiContext {
   repos: RepoManager
+  repoPins: RepoPinsStore
   getGitStatus: () => GitStatus
   recheckGit: () => Promise<GitStatus>
   /** The window a dialog should attach to. */
@@ -428,6 +430,15 @@ export function createAppApi(context: AppApiContext): AppApi {
       const others = (await api.getWorkspaces()).filter((item) => item.id !== workspace.id)
       await writeJson(WORKSPACE_FILE, [...others, workspace])
     },
+
+    getRepoPins: (): Promise<RepoPinsStoreData> => context.repoPins.getAll(),
+    getPinnedRefs: (repoKey: string): Promise<string[]> => context.repoPins.getPinnedRefs(repoKey),
+    setPinnedRefs: (repoKey: string, refs: string[]): Promise<string[]> => context.repoPins.setPinnedRefs(repoKey, refs),
+    getPinnedWorktrees: (repoKey: string): Promise<string[]> => context.repoPins.getPinnedWorktrees(repoKey),
+    setPinnedWorktrees: (repoKey: string, worktrees: string[]): Promise<string[]> =>
+      context.repoPins.setPinnedWorktrees(repoKey, worktrees),
+    migrateRepoPins: (incoming: Partial<RepoPinsStoreData>): Promise<RepoPinsStoreData> =>
+      context.repoPins.migrate(incoming),
 
     async takeLinks(): Promise<RepoLink[]> {
       return listenForLinks()

@@ -1506,6 +1506,7 @@ export function createEventBus(options: CreateEventBusOptions = {}): EventBus {
 /** Explicit whitelist mapping bus topics to existing renderer `AppEvents` names. */
 export const RENDERER_EVENT_BRIDGE = {
   'repo.changed': 'repo:changed',
+  'repo.pins': 'repo:pins',
   'git.checkouts': 'git:checkouts',
   'git.status': 'git:status',
   'git.progress': 'git:progress',

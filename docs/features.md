@@ -224,8 +224,9 @@ with sender avatars and distinct system-origin cards, surfacing unread badges
 and notifications, and enforcing mandatory loop guards (5-hop depth cap,
 directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
 reply-discipline system-prompt guidance). Built on top of the tool platform,
-OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters,
-`git_status`, `git_show_commit`, `git_list_branches`, `git_list_tags`,
+OpenGit registers 10 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters, and enriched with effective default branch and bounded pinned-ref labels,
+`get_repository_info` — returning full OpenGit and Git repository metadata including identity/layout, effective default branch honoring `opengit.defaultBranch` with source and stale-override state, profile-scoped main-store pinned refs and worktrees, membership flags, workspaces, conflict-prevention and Live Server settings, Gitflow configuration, and credential-redacted remotes,
+`git_status` — enriched with effective default branch resolution, `git_show_commit`, `git_list_branches` — enriched with `[default]` and `[pinned]` markers using full ref names, `git_list_tags`,
 `git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 9
 mutating `opengit-action` tools (`create_issue`, `comment_on_issue`,
 `label_issue`, `update_issue`, `delete_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
@@ -284,7 +285,7 @@ by the **Record full AI requests and responses** toggle in **Preferences › Bot
 exchanges). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
-endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
+endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI branch/worktree pinning persisted in main-process `repo-pins.json`, default branch override across all 4 repository/Git tools, aliases, favorites/workspaces, repo settings, and sanitized remotes across restart without an open repo tab), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
 stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
 rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
 stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
@@ -292,6 +293,7 @@ stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn, inspector views, preferences toggle, restart persistence, and log clear),
 `apps/desktop/tests/bot-ai-exchanges.unit.ts`,
+`apps/desktop/tests/repo-metadata.unit.ts`,
 `apps/desktop/tests/bot-message-pins.unit.ts`, `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,

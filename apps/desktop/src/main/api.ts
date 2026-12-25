@@ -30,6 +30,7 @@ import { createJiraApi } from './jira'
 import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
+import { createRepoPinsStore } from './repoPins'
 import { createLiveServerApi } from './liveServer'
 import { createRemoteWebServer } from './remoteWebServer'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
@@ -410,9 +411,14 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onAccountChanged: (account) => events.publish('jira.account', { account }),
   })
 
+  const repoPins = createRepoPinsStore({
+    dataDir: () => activeProfileDataDir(),
+    onChanged: (payload) => events.publish('repo.pins', payload),
+  })
   let updaterRef: UpdaterHandle | null = null
   const app = createAppApi({
     repos,
+    repoPins,
     getGitStatus: () => gitStatus,
     recheckGit: async () => configureGit((await loadSettings()).gitPath, { refreshPath: true, broadcast: true }),
     parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,

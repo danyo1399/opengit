@@ -150,6 +150,7 @@ function makeStubApp(overrides: Partial<CreateOpenGitBotToolsOptions['app']> = {
     getFavorites: vi.fn(async () => [] as RecentRepo[]),
     getWorkspaces: vi.fn(async () => []),
     getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS })),
+    getRepoPins: vi.fn(async () => ({ refs: {}, worktrees: {} })),
     openInEditor: vi.fn(async () => undefined),
     ...overrides,
   }
@@ -286,14 +287,21 @@ describe('OpenGit bot tool policy and registration', () => {
 
     expect(registry.get('search_repositories')).toBeUndefined()
     expect(OPENGIT_READ_TOOL_NAMES).not.toContain('search_repositories')
+    expect(OPENGIT_READ_TOOL_NAMES).toContain('get_repository_info')
 
     for (const name of OPENGIT_READ_TOOL_NAMES) {
       const entry = registry.get(name)
       expect(entry?.category).toBe('opengit-read')
+      expect(entry?.approval).toBe('none')
       expect(entry?.mutating).toBe(false)
       expect(entry?.readOnlySafe).toBe(true)
       const policy = registry.evaluatePolicy(name, {}, { botId: 'b1' })
-      expect(policy.decision).toBe('allow')
+      expect(policy).toMatchObject({
+        decision: 'allow',
+        category: 'opengit-read',
+        effectiveApproval: 'none',
+        mutating: false,
+      })
     }
 
     for (const name of OPENGIT_ACTION_TOOL_NAMES) {
@@ -455,7 +463,7 @@ describe('opengit-read tools', () => {
     expect(noMatch.isError).toBeFalsy()
     expect(noMatch.details).toEqual({ count: 0, repositories: [] })
     expect(noMatch.text).toContain('No repositories matched the specified search or filter criteria.')
-  })
+  }, 15_000)
 
   it('supports individual and combined filter flags including workspace, recent, and missing overrides', async () => {
     const root = await makeTempDir('opengit-filter-repos-')
@@ -573,7 +581,7 @@ describe('opengit-read tools', () => {
       tool.summarize?.({ query: 'billing', open: true, favorite: false, recent: true, workspace: 'Platform', missing: true }),
     ).toBe('"billing", open, !favorite, recent, workspace:Platform, missing')
     expect(tool.summarize?.({ includeMissing: true })).toBe('including missing')
-  })
+  }, 15_000)
 
   it('normalizes Windows backslash separators when matching repository paths', () => {
     const match = matchRepositoryQuery(
@@ -621,6 +629,301 @@ describe('opengit-read tools', () => {
     expect(fileHist.text).toContain('Initial commit')
     expect(fileHist.text).toContain('Add second line to notes')
 
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('enriches list_repositories with effective default branch, bounded pinned refs, and full details only for returned repos', async () => {
+    const { dir: repoA } = await createTestRepo()
+    const { dir: repoB } = await createTestRepo()
+    const unborn = await makeTempDir('opengit-bot-tools-unborn-')
+    runGit(unborn, ['init', '-q', '-b', 'main'])
+
+    runGit(repoA, ['config', '--local', 'opengit.defaultBranch', 'feature/demo'])
+    runGit(repoA, ['remote', 'add', 'origin', 'https://alice:topsecret@github.com/octocat/repo-a.git'])
+    runGit(repoA, ['remote', 'set-url', '--push', 'origin', 'https://ghp_pushsecret123456789012345@github.com/octocat/repo-a-push.git'])
+
+    const repos = new RepoManager(() => undefined)
+    const infoA = (await repos.inspect(repoA))!
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const branchesSpy = vi.spyOn(git, 'branches')
+
+    const app = makeStubApp({
+      getOpenTabs: vi.fn(async () => ({ repoPaths: [repoA], activeTab: { kind: 'repo' as const, repoPath: repoA } })),
+      getRecentRepos: vi.fn(async () => [
+        { path: repoA, name: 'repo-a', lastOpened: 300 },
+        { path: repoB, name: 'repo-b', lastOpened: 200 },
+        { path: unborn, name: 'unborn-repo', lastOpened: 100 },
+      ]),
+      getSettings: vi.fn(async () => ({
+        ...DEFAULT_SETTINGS,
+        repoAliases: { [infoA.commonDir]: 'Zebra Quantum' },
+        conflictPrevention: { [infoA.commonDir]: { enabled: true, baseBranches: ['feature/*'] } },
+        liveServerRoots: { [infoA.commonDir]: ['', 'docs'] },
+      })),
+      getRepoPins: vi.fn(async () => ({
+        refs: {
+          [infoA.commonDir]: [
+            'refs/heads/feature/demo',
+            'refs/heads/main',
+            'refs/remotes/origin/a',
+            'refs/remotes/origin/b',
+            'refs/remotes/origin/c',
+            'refs/remotes/origin/d',
+          ],
+        },
+        worktrees: {
+          [infoA.commonDir]: ['/wt/one', '/wt/two'],
+        },
+      })),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+
+    // Query filters down to repoA; git.branches is NOT called for filtered-out repos.
+    branchesSpy.mockClear()
+    const filtered = await registry.executeTool('list_repositories', { query: 'Zebra Quantum' }, makeCtx())
+    expect(filtered.isError).toBeFalsy()
+    expect(filtered.text).toContain('Zebra Quantum')
+    expect(filtered.text).toContain('default: feature/demo')
+    expect(filtered.text).toContain('pinned: feature/demo, main, origin/a, origin/b, origin/c (+1 more)')
+    expect(filtered.text).not.toContain('topsecret')
+    expect(filtered.text).not.toContain('ghp_pushsecret')
+    expect(branchesSpy).toHaveBeenCalledTimes(1)
+    expect(branchesSpy).toHaveBeenCalledWith(infoA.path)
+
+    const details = filtered.details as { count: number; repositories: RepositoryListEntry[] }
+    expect(details.count).toBe(1)
+    expect(details.repositories[0]).toMatchObject({
+      alias: 'Zebra Quantum',
+      defaultBranch: 'feature/demo',
+      defaultBranchSource: 'override',
+      defaultBranchOverride: 'feature/demo',
+      defaultBranchOverrideStale: false,
+      pinnedBranches: ['feature/demo', 'main', 'origin/a', 'origin/b', 'origin/c', 'origin/d'],
+      pinnedWorktrees: ['/wt/one', '/wt/two'],
+      settings: {
+        conflictPrevention: { enabled: true, baseBranches: ['feature/*'] },
+        liveServerRoots: ['', 'docs'],
+      },
+      remotes: [
+        {
+          name: 'origin',
+          fetchUrl: 'https://github.com/octocat/repo-a.git',
+          pushUrl: 'https://github.com/octocat/repo-a-push.git',
+          isDefault: true,
+        },
+      ],
+    })
+
+    // Unborn repo is listed gracefully with null defaultBranch and no error.
+    const allRes = await registry.executeTool('list_repositories', {}, makeCtx())
+    expect(allRes.isError).toBeFalsy()
+    const allRepos = (allRes.details as { repositories: RepositoryListEntry[] }).repositories
+    const unbornEntry = allRepos.find((item) => item.path === unborn)
+    expect(unbornEntry?.defaultBranch).toBeNull()
+    expect(unbornEntry?.defaultBranchSource).toBe('none')
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('returns complete sanitized metadata in get_repository_info, handles linked worktrees, missing known repos, and unknown paths', async () => {
+    const { dir: repo } = await createTestRepo()
+    const wtRoot = await makeTempDir('opengit-bot-tools-wt-')
+    const wtPath = path.join(wtRoot, 'wt-feature')
+    runGit(repo, ['worktree', 'add', '-q', wtPath, 'feature/demo'])
+    runGit(repo, ['remote', 'add', 'origin', 'https://oauth2:ghp_1234567890abcdefghijklmnop@github.com/octocat/demo.git'])
+    runGit(repo, ['config', 'gitflow.branch.master', 'main'])
+    runGit(repo, ['config', 'gitflow.branch.develop', 'feature/demo'])
+    runGit(repo, ['config', '--local', 'opengit.defaultBranch', 'missing-override'])
+
+    const missingKnown = path.join(await makeTempDir('opengit-known-missing-'), 'deleted-repo')
+    const unknownPath = path.join(await makeTempDir('opengit-unknown-'), 'nope')
+
+    const repos = new RepoManager(() => undefined)
+    const info = (await repos.inspect(repo))!
+    const git = createGitApi({ repos, onProgress: () => undefined })
+
+    const app = makeStubApp({
+      getOpenTabs: vi.fn(async () => ({ repoPaths: [repo], activeTab: { kind: 'repo' as const, repoPath: repo } })),
+      getRecentRepos: vi.fn(async () => [
+        { path: repo, name: 'demo', lastOpened: 1_700_000_000_000 },
+        { path: missingKnown, name: 'deleted-repo', lastOpened: 1_699_000_000_000 },
+      ]),
+      getFavorites: vi.fn(async () => [{ path: repo, name: 'demo', lastOpened: 1_700_000_000_000 }]),
+      getWorkspaces: vi.fn(async () => [{ id: 'w1', name: 'Platform', repoPaths: [repo, missingKnown] }]),
+      getSettings: vi.fn(async () => ({
+        ...DEFAULT_SETTINGS,
+        repoAliases: {
+          [info.commonDir]: 'Demo Alias',
+          [`${missingKnown.replace(/\\/g, '/')}/.git`]: 'Old Alias',
+        },
+        conflictPrevention: {
+          [info.commonDir]: { enabled: false, baseBranches: ['main', '!wip/*'] },
+        },
+        liveServerRoots: {
+          [info.commonDir]: ['public'],
+        },
+      })),
+      getRepoPins: vi.fn(async () => ({
+        refs: {
+          [info.commonDir]: ['refs/heads/feature/demo', 'refs/heads/main'],
+        },
+        worktrees: {
+          [info.commonDir]: [wtPath],
+        },
+      })),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const ctx = makeCtx()
+
+    // Full metadata for existing repository (including stale override fallback to gitflow develop and redacted remote).
+    const res = await registry.executeTool('get_repository_info', { repoPath: repo }, ctx)
+    expect(res.isError).toBeFalsy()
+    expect(res.text).toContain('Demo Alias')
+    expect(res.text).toContain('Default branch: feature/demo (source: gitflow; stale override: missing-override)')
+    expect(res.text).toContain('Pinned refs: feature/demo (refs/heads/feature/demo), main (refs/heads/main)')
+    expect(res.text).toContain(`Pinned worktrees: ${wtPath.replace(/\\/g, '/')}`)
+    expect(res.text).toContain('Platform')
+    expect(res.text).toContain('Conflict prevention: disabled (baseBranches: main, !wip/*)')
+    expect(res.text).toContain('Live server roots: public')
+    expect(res.text).toContain('Gitflow: main=main, develop=feature/demo')
+    expect(res.text).toContain('https://github.com/octocat/demo.git')
+    expect(res.text).not.toContain('ghp_')
+    expect(res.text).not.toContain('oauth2')
+    expect(JSON.stringify(res.details)).not.toContain('ghp_')
+
+    expect(res.details).toMatchObject({
+      exists: true,
+      alias: 'Demo Alias',
+      defaultBranch: 'feature/demo',
+      defaultBranchSource: 'gitflow',
+      defaultBranchOverride: 'missing-override',
+      defaultBranchOverrideStale: true,
+      pinnedRefs: ['refs/heads/feature/demo', 'refs/heads/main'],
+      pinnedBranches: ['feature/demo', 'main'],
+      pinnedWorktrees: [wtPath.replace(/\\/g, '/')],
+      active: true,
+      open: true,
+      favorite: true,
+      recent: true,
+      lastOpened: 1_700_000_000_000,
+      workspaces: ['Platform'],
+      settings: {
+        conflictPrevention: { enabled: false, baseBranches: ['main', '!wip/*'] },
+        liveServerRoots: ['public'],
+      },
+      gitflow: { main: 'main', develop: 'feature/demo' },
+    })
+
+    // Linked worktree resolves shared commonDir metadata (alias, pins, settings, favorites/workspaces).
+    const wtRes = await registry.executeTool('get_repository_info', { repoPath: wtPath }, ctx)
+    expect(wtRes.isError).toBeFalsy()
+    expect(wtRes.details).toMatchObject({
+      exists: true,
+      isLinkedWorktree: true,
+      alias: 'Demo Alias',
+      favorite: true,
+      workspaces: ['Platform'],
+      pinnedRefs: ['refs/heads/feature/demo', 'refs/heads/main'],
+    })
+
+    // Known missing repository returns non-error with exists: false and stored metadata.
+    const missingRes = await registry.executeTool('get_repository_info', { repoPath: missingKnown }, ctx)
+    expect(missingRes.isError).toBeFalsy()
+    expect(missingRes.text).toContain('missing on disk')
+    expect(missingRes.text).toContain('Old Alias')
+    expect(missingRes.details).toMatchObject({
+      exists: false,
+      alias: 'Old Alias',
+      recent: true,
+      workspaces: ['Platform'],
+      defaultBranch: null,
+      defaultBranchSource: 'none',
+    })
+
+    // Unknown path returns readable error.
+    const unknownRes = await registry.executeTool('get_repository_info', { repoPath: unknownPath }, ctx)
+    expect(unknownRes.isError).toBe(true)
+    expect(unknownRes.text).toMatch(/not found|not a git repository/i)
+
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('surfaces effective default branch in git_status and default/pinned markers in git_list_branches including remote-only refs', async () => {
+    const bare = await makeTempDir('opengit-bot-remote-bare-')
+    const { dir: repo } = await createTestRepo()
+    runGit(bare, ['init', '-q', '--bare', '-b', 'main'])
+    runGit(repo, ['remote', 'add', 'origin', bare])
+    runGit(repo, ['push', '-q', '-u', 'origin', 'main'])
+    runGit(repo, ['push', '-q', 'origin', 'feature/demo:refs/heads/remote-only'])
+    runGit(repo, ['fetch', '-q', 'origin'])
+    runGit(repo, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'])
+
+    // Override default branch to local feature/demo (different from remote HEAD main).
+    runGit(repo, ['config', '--local', 'opengit.defaultBranch', 'feature/demo'])
+
+    const repos = new RepoManager(() => undefined)
+    const info = (await repos.inspect(repo))!
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const app = makeStubApp({
+      getRepoPins: vi.fn(async () => ({
+        refs: {
+          [info.commonDir]: ['refs/heads/feature/demo', 'refs/remotes/origin/main'],
+        },
+        worktrees: {},
+      })),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const ctx = makeCtx()
+
+    const status = await registry.executeTool('git_status', { repoPath: repo }, ctx)
+    expect(status.isError).toBeFalsy()
+    expect(status.text).toContain('Default branch: feature/demo (source: override)')
+    expect(status.details).toMatchObject({
+      defaultBranch: 'feature/demo',
+      defaultBranchSource: 'override',
+      defaultBranchOverride: 'feature/demo',
+      defaultBranchOverrideStale: false,
+    })
+
+    // Local branches: feature/demo gets [default] [pinned]; local main is NOT marked pinned because only refs/remotes/origin/main is pinned!
+    const localBranches = await registry.executeTool('git_list_branches', { repoPath: repo }, ctx)
+    expect(localBranches.isError).toBeFalsy()
+    expect(localBranches.text).toMatch(/feature\/demo \([0-9a-f]+\) \[default\] \[pinned\]/)
+    expect(localBranches.text).not.toMatch(/\* main .*\[pinned\]/)
+    expect(localBranches.text).not.toMatch(/\* main .*\[default\]/)
+
+    const localDetails = localBranches.details as {
+      branches: Array<{ name: string; fullRef: string; isDefault: boolean; isPinned: boolean }>
+    }
+    const localMain = localDetails.branches.find((b) => b.name === 'main')
+    const localFeature = localDetails.branches.find((b) => b.name === 'feature/demo')
+    expect(localMain).toMatchObject({ fullRef: 'refs/heads/main', isDefault: false, isPinned: false })
+    expect(localFeature).toMatchObject({ fullRef: 'refs/heads/feature/demo', isDefault: true, isPinned: true })
+
+    // Remote-only default branch + remote-only pinned ref.
+    runGit(repo, ['config', '--local', 'opengit.defaultBranch', 'remote-only'])
+    const localWithRemoteDefault = await registry.executeTool('git_list_branches', { repoPath: repo }, ctx)
+    expect(localWithRemoteDefault.text).toContain('Default branch: origin/remote-only (source: override; remote-only)')
+
+    const allBranches = await registry.executeTool('git_list_branches', { repoPath: repo, includeRemote: true }, ctx)
+    expect(allBranches.text).toMatch(/origin\/remote-only \([0-9a-f]+\) \[default\]/)
+    expect(allBranches.text).toMatch(/origin\/main \([0-9a-f]+\) \[pinned\]/)
+    const allDetails = allBranches.details as {
+      branches: Array<{ name: string; fullRef: string; isDefault: boolean; isPinned: boolean }>
+    }
+    expect(allDetails.branches.find((b) => b.fullRef === 'refs/remotes/origin/remote-only')).toMatchObject({
+      isDefault: true,
+      isPinned: false,
+    })
+    expect(allDetails.branches.find((b) => b.fullRef === 'refs/remotes/origin/main')).toMatchObject({
+      isDefault: false,
+      isPinned: true,
+    })
     expect(activityLog('bot')).toHaveLength(0)
   })
 

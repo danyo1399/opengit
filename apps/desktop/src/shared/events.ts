@@ -83,6 +83,7 @@ export interface WorkflowRunChangedEvent {
 export interface EventMap {
   // Repository & Git
   'repo.changed': AppEvents['repo:changed']
+  'repo.pins': AppEvents['repo:pins']
   'git.checkouts': AppEvents['git:checkouts']
   'git.status': AppEvents['git:status']
   'git.progress': AppEvents['git:progress']

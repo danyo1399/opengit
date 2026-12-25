@@ -31,10 +31,11 @@ import type {
 } from './secrets'
 import type { McpListResult } from './mcp'
 import type { JobsChangedPayload } from './jobs'
+import type { RepoPinsChangedPayload, RepoPinsStoreData } from './repoPins'
 import type { RemoteWebSettings, RemoteWebStatus } from './remoteWeb'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
 
-export type { RemoteWebSettings, RemoteWebStatus }
+export type { RemoteWebSettings, RemoteWebStatus, RepoPinsChangedPayload, RepoPinsStoreData }
 
 export type {
   GitHubIssueFilter,
@@ -1142,6 +1143,8 @@ export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operati
 
 export interface AppEvents {
   'repo:changed': { repoPath: string; reason: RepoChangeReason; commonDir?: string }
+  /** Profile-scoped pinned refs or pinned worktrees changed in the main store. */
+  'repo:pins': RepoPinsChangedPayload
   'git:checkouts': { commonDir: string; checkouts: CheckoutSummary[] }
   'git:status': GitStatus
   'git:progress': { repoPath: string; progress: GitProgress }

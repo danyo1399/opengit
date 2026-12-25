@@ -470,6 +470,7 @@ function App() {
     useApp.getState().receiveSettings(settings)
     void useBots.getState().hydrate()
   })
+  useAppEvent('repo:pins', (payload) => useApp.getState().receiveRepoPins(payload))
   useAppEvent('update:state', handleUpdateState)
   useAppEvent('liveServer:changed', ({ servers }) => useApp.getState().receiveLiveServers(servers))
   useAppEvent('menu:action', ({ action }) => runShortcut(action, useApp.getState(), activeRepoStore(useApp.getState()), isEditing()))

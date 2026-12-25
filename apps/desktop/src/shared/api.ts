@@ -114,6 +114,7 @@ import type {
   PullRequest,
   RecentRepo,
   RepoInfo,
+  RepoPinsStoreData,
   SavedAgentSession,
   TerminalInfo,
   TextEditCommand,
@@ -317,6 +318,18 @@ export interface AppApi {
   getWorkspaces(): Promise<Workspace[]>
   saveWorkspace(workspace: Workspace): Promise<void>
   deleteWorkspace(id: string): Promise<void>
+  /** Read all profile-scoped pinned refs and pinned worktrees keyed by normalized repository common dir. */
+  getRepoPins(): Promise<RepoPinsStoreData>
+  /** Read ordered pinned full ref names for `repoKey`. */
+  getPinnedRefs(repoKey: string): Promise<string[]>
+  /** Persist ordered pinned full ref names for `repoKey` and broadcast updates to open windows. */
+  setPinnedRefs(repoKey: string, refs: string[]): Promise<string[]>
+  /** Read ordered pinned worktree paths for `repoKey`. */
+  getPinnedWorktrees(repoKey: string): Promise<string[]>
+  /** Persist ordered pinned worktree paths for `repoKey` and broadcast updates to open windows. */
+  setPinnedWorktrees(repoKey: string, worktrees: string[]): Promise<string[]>
+  /** One-time migration helper merging legacy renderer localStorage pins into the main store without losing existing order. */
+  migrateRepoPins(incoming: Partial<RepoPinsStoreData>): Promise<RepoPinsStoreData>
   /** The profiles, and which one the app runs in. */
   listProfiles(): Promise<ProfileList>
   /** Make a profile. It starts with nothing open and no repositories of its own. */

@@ -32,10 +32,9 @@ import { baseName } from '@renderer/util/format'
 import { isAttentionAgentSession, isRunningAgentSession, isSettled, isStoppedAgentSession, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator, type WorktreeSettledIndicator, type WorktreeStatusContext } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
-  loadPinnedWorktrees,
+  NO_PINNED_WORKTREES,
   orderPinnedWorktrees,
   prunePinnedWorktrees,
-  savePinnedWorktrees,
   withoutPinnedWorktree,
   withPinnedWorktree,
 } from '@renderer/state/pinnedWorktrees'
@@ -611,7 +610,7 @@ export function AgentsPanel() {
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
   const [regexMode, setRegexMode] = useState(false)
-  const [pinnedWorktrees, setPinnedWorktrees] = useState<string[]>(() => loadPinnedWorktrees(repoKey))
+  const pinnedWorktrees = useApp((state) => state.repoPins.worktrees[repoKey] ?? NO_PINNED_WORKTREES)
   const cardsRef = useRef<HTMLDivElement>(null)
   const prevSelectedKey = useRef<string | null>(null)
   const userScrolled = useRef(false)
@@ -690,15 +689,13 @@ export function AgentsPanel() {
     void api.app.listAgents().then(setAgents, () => setAgents([]))
   }, [])
   useEffect(() => {
-    setPinnedWorktrees(loadPinnedWorktrees(repoKey))
     setCollapsedGroups(loadAgentsGroupCollapsed(repoKey))
   }, [repoKey])
   useEffect(() => {
     if (!checkouts) return
     const pruned = prunePinnedWorktrees(pinnedWorktrees, checkouts)
     if (pruned !== pinnedWorktrees) {
-      savePinnedWorktrees(repoKey, pruned)
-      setPinnedWorktrees([...pruned])
+      void useApp.getState().setRepoPinnedWorktrees(repoKey, pruned)
     }
   }, [checkouts, pinnedWorktrees, repoKey])
 
@@ -785,8 +782,7 @@ export function AgentsPanel() {
       useRunningChats.getState().clearForCwd(checkout.path)
       if (isWorktreePinned(pinnedWorktrees, checkout.path)) {
         const next = withoutPinnedWorktree(pinnedWorktrees, checkout.path)
-        savePinnedWorktrees(repoKey, next)
-        setPinnedWorktrees(next)
+        void useApp.getState().setRepoPinnedWorktrees(repoKey, next)
       }
     }
     if (!removingCurrent) await refreshCheckoutsNow({ force: true })
@@ -805,8 +801,7 @@ export function AgentsPanel() {
     const next = isWorktreePinned(pinnedWorktrees, checkout.path)
       ? withoutPinnedWorktree(pinnedWorktrees, checkout.path)
       : withPinnedWorktree(pinnedWorktrees, checkout.path)
-    savePinnedWorktrees(repoKey, next)
-    setPinnedWorktrees(next)
+    void useApp.getState().setRepoPinnedWorktrees(repoKey, next)
   }
 
   const attentionCount = (checkouts ?? []).filter((checkout) => needsAttention(checkout, statusContext(checkout))).length

@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#bots", "#tools", "#search", "#git", "#navigation"]
 created: 2026-12-21
-updated: 2026-12-21
-related: [docs/specs/bots/bots.md, docs/specs/repository-aliases.md]
+updated: 2026-12-26
+related: [docs/specs/bots/bots.md, docs/specs/bots/repository-metadata.md, docs/specs/repository-aliases.md]
 ---
 
 # Bot repository search via `list_repositories`
@@ -45,7 +45,7 @@ Extending `list_repositories` directly with an optional search query and combina
 - **TR-1** — `list_repositories` must remain registered under the `opengit-read` permission category with `approval: 'none'`, read-only safe, and non-mutating across `readonly`, `ask`, and `full` bot access modes, and must not write mutating activity-log entries.
 - **TR-2** — Query matching must reuse the application's shared case-insensitive subsequence fuzzy matching and scoring behavior, normalizing backslash path separators to forward slashes when matching against repository paths.
 - **TR-3** — Structural filters (`missing`/`includeMissing`, `open`, `favorite`, `recent`, and `workspace`) must be applied before per-repository metadata inspection so filtered-out repositories do not trigger unnecessary repository inspection calls, while `query` matching must run after inspection so resolved repository names and configured aliases are available.
-- **TR-4** — The tool output text must remain bounded by existing output line and byte limits with truncation when exceeded, and the per-entry text format must stay compatible with existing callers (including active/open, favorite, missing, and workspace annotations).
+- **TR-4** — The tool output text must remain bounded by existing output line and byte limits with truncation when exceeded, and the per-entry text format must stay compatible with existing callers (including active/open, favorite, missing, and workspace annotations, alongside the enriched `default: <branch>` and bounded `pinned: <labels>` metadata specified in `docs/specs/bots/repository-metadata.md`).
 - **TR-5** — Default behavior, absence of a separate `search_repositories` tool, substring and fuzzy matching across name/alias/path, multi-word queries, ranking order, backslash path matching, individual and combined filter flags, empty-match messaging, and tool-call summarization must be covered by desktop unit tests against fixture repository sets.
 
 ## Constraints

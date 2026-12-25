@@ -1,9 +1,26 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Ref } from '@opengit/core'
-import { isPinned, loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs, withPinned, withoutPinned } from '@renderer/state/pinnedRefs'
+import { isPinned, prunePinnedRefs, withPinned, withoutPinned } from '@renderer/state/pinnedRefs'
+import { migrateLegacyLocalStoragePins } from '@renderer/state/repoPinsMigration'
+import { createRepoPinsStore } from '../src/main/repoPins'
+import type { RepoPinsChangedPayload } from '../src/shared/repoPins'
 
-afterEach(() => {
+const tempDirs: string[] = []
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
   vi.unstubAllGlobals()
+  while (tempDirs.length > 0) {
+    await fs.rm(tempDirs.pop()!, { recursive: true, force: true })
+  }
 })
 
 const ref = (name: string): Ref => ({
@@ -14,6 +31,24 @@ const ref = (name: string): Ref => ({
 })
 
 const refs = [ref('refs/heads/main'), ref('refs/heads/feature'), ref('refs/remotes/origin/main')]
+
+function makeMemoryStorage(initial: Record<string, string> = {}) {
+  const map = new Map<string, string>(Object.entries(initial))
+  return {
+    map,
+    get length() {
+      return map.size
+    },
+    key: (index: number) => [...map.keys()][index] ?? null,
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v)
+    },
+    removeItem: (k: string) => {
+      map.delete(k)
+    },
+  }
+}
 
 describe('pinnedRefs', () => {
   it('pins and unpins refs while preserving order and avoiding duplicates', () => {
@@ -35,63 +70,109 @@ describe('pinnedRefs', () => {
     expect(prunePinnedRefs(['refs/heads/gone', 'refs/remotes/origin/main'], refs)).toEqual(['refs/remotes/origin/main'])
   })
 
-  it('persists, loads, and migrates pinned refs by normalized repository key', () => {
-    const store = new Map<string, string>()
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v)
-      },
-      removeItem: (k: string) => {
-        store.delete(k)
-      },
+  it('persists, reloads, preserves order, cleans empty lists, and broadcasts updates via main repoPins store', async () => {
+    const dir = await makeTempDir('opengit-repo-pins-refs-')
+    const broadcasts: RepoPinsChangedPayload[] = []
+    const store = createRepoPinsStore({
+      dataDir: () => dir,
+      onChanged: (payload) => broadcasts.push(payload),
     })
 
-    expect(loadPinnedRefs('/repo/.git')).toEqual([])
+    expect(await store.getPinnedRefs('/repo/.git')).toEqual([])
 
-    savePinnedRefs('/repo/.git/', ['refs/heads/develop', 'refs/remotes/origin/staging'])
-    expect(loadPinnedRefs('/repo/.git')).toEqual(['refs/heads/develop', 'refs/remotes/origin/staging'])
-    expect(loadPinnedRefs('C:\\repo\\.git\\')).toEqual([])
-
-    // Migrates legacy per-worktree entries, merges with canonical pins, and deletes legacy key.
-    store.set('opengit.pinned-refs:/repo.wt/feature/', JSON.stringify(['refs/heads/staging', 'refs/heads/develop', '', 42, null]))
-    expect(readPinnedRefs('/repo/.git', '/repo.wt/feature/')).toEqual([
+    const saved = await store.setPinnedRefs('/repo/.git/', [
       'refs/heads/develop',
       'refs/remotes/origin/staging',
-      'refs/heads/staging',
-    ])
-    expect(store.has('opengit.pinned-refs:/repo.wt/feature/')).toBe(false)
-    expect(store.has('opengit.pinned-refs:/repo.wt/feature')).toBe(false)
-    expect(loadPinnedRefs('/repo/.git')).toEqual([
       'refs/heads/develop',
-      'refs/remotes/origin/staging',
-      'refs/heads/staging',
+      '',
     ])
+    expect(saved).toEqual(['refs/heads/develop', 'refs/remotes/origin/staging'])
+    expect(await store.getPinnedRefs('/repo/.git')).toEqual(['refs/heads/develop', 'refs/remotes/origin/staging'])
+    expect(broadcasts).toHaveLength(1)
+    expect(broadcasts[0]).toEqual({
+      kind: 'refs',
+      repoKey: '/repo/.git',
+      pins: { refs: { '/repo/.git': ['refs/heads/develop', 'refs/remotes/origin/staging'] }, worktrees: {} },
+    })
 
-    // Saving empty list clears the storage key.
-    savePinnedRefs('/repo/.git', [])
-    expect(store.has('opengit.pinned-refs:/repo/.git')).toBe(false)
+    // Writing identical order does not emit a redundant broadcast.
+    await store.setPinnedRefs('/repo/.git', ['refs/heads/develop', 'refs/remotes/origin/staging'])
+    expect(broadcasts).toHaveLength(1)
+
+    // Reloading in a fresh store instance reads persisted pins from disk (e.g. after app restart).
+    const reloaded = createRepoPinsStore({ dataDir: () => dir })
+    expect(await reloaded.getPinnedRefs('/repo/.git')).toEqual(['refs/heads/develop', 'refs/remotes/origin/staging'])
+
+    // Clearing removes the key from persisted storage and broadcasts the update.
+    await store.setPinnedRefs('/repo/.git', [])
+    expect(await store.getAll()).toEqual({ refs: {}, worktrees: {} })
+    expect(broadcasts).toHaveLength(2)
   })
 
-  it('handles corrupted or throwing localStorage gracefully', () => {
-    const store = new Map<string, string>([['opengit.pinned-refs:/repo/.git', '{not-json']])
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: () => {
-        throw new Error('quota exceeded')
-      },
-      removeItem: () => {
-        throw new Error('denied')
-      },
+  it('migrates legacy localStorage pinned-refs and per-worktree keys once and cleans them up', async () => {
+    const dir = await makeTempDir('opengit-repo-pins-migrate-')
+    const broadcasts: RepoPinsChangedPayload[] = []
+    const store = createRepoPinsStore({
+      dataDir: () => dir,
+      onChanged: (payload) => broadcasts.push(payload),
     })
 
-    expect(readPinnedRefs('/repo/.git')).toBeNull()
-    expect(loadPinnedRefs('/repo/.git')).toEqual([])
-    expect(() => savePinnedRefs('/repo/.git', ['refs/heads/main'])).not.toThrow()
-    expect(() => savePinnedRefs('/repo/.git', [])).not.toThrow()
+    // Existing main-store pin order is preserved ahead of migrated legacy entries.
+    await store.setPinnedRefs('/repo/.git', ['refs/heads/main'])
 
-    store.set('opengit.pinned-refs:/repo/.git', JSON.stringify({ ref: 'refs/heads/main' }))
-    expect(readPinnedRefs('/repo/.git')).toEqual([])
-    expect(loadPinnedRefs('/repo/.git')).toEqual([])
+    const storage = makeMemoryStorage({
+      'opengit.pinned-refs:/repo/.git': JSON.stringify(['refs/heads/develop', 'refs/remotes/origin/staging']),
+      'opengit.pinned-refs:/repo.wt/feature/': JSON.stringify(['refs/heads/release', 'refs/heads/develop', '', 42, null]),
+      'opengit.pinned-refs:/corrupt/.git': '{not-json',
+      'opengit.other-key': 'untouched',
+    })
+
+    const migrated = await migrateLegacyLocalStoragePins({
+      storage,
+      resolveCommonDirs: async (paths) => ({
+        '/repo/.git': '/repo/.git',
+        '/repo.wt/feature/': '/repo/.git',
+        ...(paths.includes('/corrupt/.git') ? { '/corrupt/.git': null } : {}),
+      }),
+      migrate: (incoming) => store.migrate(incoming),
+    })
+
+    expect(migrated?.refs['/repo/.git']).toEqual([
+      'refs/heads/main',
+      'refs/heads/develop',
+      'refs/remotes/origin/staging',
+      'refs/heads/release',
+    ])
+    expect(storage.map.has('opengit.pinned-refs:/repo/.git')).toBe(false)
+    expect(storage.map.has('opengit.pinned-refs:/repo.wt/feature/')).toBe(false)
+    expect(storage.map.has('opengit.pinned-refs:/corrupt/.git')).toBe(false)
+    expect(storage.map.get('opengit.other-key')).toBe('untouched')
+    expect(broadcasts.at(-1)?.kind).toBe('all')
+
+    // Subsequent call is a no-op once legacy keys are removed.
+    const second = await migrateLegacyLocalStoragePins({
+      storage,
+      resolveCommonDirs: vi.fn(async () => ({})),
+      migrate: vi.fn(async () => ({ refs: {}, worktrees: {} })),
+    })
+    expect(second).toBeNull()
+  })
+
+  it('keeps legacy localStorage keys intact when main-store migration fails', async () => {
+    const storage = makeMemoryStorage({
+      'opengit.pinned-refs:/repo/.git': JSON.stringify(['refs/heads/develop']),
+    })
+
+    await expect(
+      migrateLegacyLocalStoragePins({
+        storage,
+        resolveCommonDirs: async () => ({ '/repo/.git': '/repo/.git' }),
+        migrate: async () => {
+          throw new Error('disk full')
+        },
+      }),
+    ).rejects.toThrow('disk full')
+
+    expect(storage.map.has('opengit.pinned-refs:/repo/.git')).toBe(true)
   })
 })

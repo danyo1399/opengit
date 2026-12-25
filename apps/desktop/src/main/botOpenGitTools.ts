@@ -2,10 +2,11 @@
  * OpenGit action and inspection tools for Bots, registered into `BotToolRegistry`:
  *
  * Read tools (`category: 'opengit-read'`, allowed by default, read-only safe):
- * - `list_repositories`: list or search open/known repositories with paths, aliases, and status.
- * - `git_status`: working tree status, branch/HEAD/upstream, and in-progress operation.
+ * - `list_repositories`: list or search open/known repositories with paths, aliases, effective default branch, pinned refs, and status.
+ * - `get_repository_info`: inspect OpenGit repository metadata, effective default branch, pinned refs/worktrees, settings, Gitflow, and sanitized remotes.
+ * - `git_status`: working tree status, branch/HEAD/upstream, effective default branch, and in-progress operation.
  * - `git_show_commit`: commit metadata and bounded changed files/diff patch.
- * - `git_list_branches`: local (and optionally remote) branches with tracking info.
+ * - `git_list_branches`: local (and optionally remote) branches with tracking info, default branch, and pinned markers.
  * - `git_list_tags`: tags with target SHA, annotation metadata, and message.
  * - `git_search_history`: search/log commits (by query, author, path, rev, limit).
  * - `view_issue`: view an issue/work item via GitHub, GitLab, Azure DevOps, or Jira.
@@ -31,13 +32,29 @@ import { toolSummary } from '../shared/agentChat'
 import { WORD_BREAK, fuzzyMatch, fuzzyScore } from '../shared/fuzzy'
 import { mergeRequestQuery } from '../shared/gitlab'
 import { OWN_OPEN_WORK_ITEMS, workItemQuery } from '../shared/jira'
-import { repoAliasFor } from '../shared/settings'
-import type { Issue, IssueDetails, MergeMethod, PullRequestDetails, UpdateIssueInput } from '../shared/types'
+import {
+  branchFullRef,
+  formatPinnedBranchesInline,
+  resolveDefaultBranchRef,
+  type EffectiveDefaultBranchInfo,
+  type RepositoryMetadata,
+} from '../shared/repoMetadata'
+import { findRepoAlias } from '../shared/settings'
+import type { Issue, IssueDetails, MergeMethod, PullRequestDetails, RepoInfo, UpdateIssueInput } from '../shared/types'
 import { BotToolRegistry, type BotTool, type BotToolContext, type BotToolResult } from './botToolRegistry'
+import {
+  buildRepositoryMetadata,
+  collectKnownRepositories,
+  resolveEffectiveDefaultBranch,
+  resolvePinnedRefsForRepo,
+  resolveRepositoryInfo,
+  type KnownRepositoryBase,
+} from './repoMetadata'
 import type { RepoManager } from './repos'
 
 export const OPENGIT_READ_TOOL_NAMES: readonly string[] = [
   'list_repositories',
+  'get_repository_info',
   'git_status',
   'git_show_commit',
   'git_list_branches',
@@ -87,8 +104,10 @@ export interface CreateOpenGitBotToolsOptions {
     | 'stageAll'
     | 'commitChanges'
     | 'identity'
-  >
-  app: Pick<AppApi, 'getOpenTabs' | 'getRecentRepos' | 'getFavorites' | 'getWorkspaces' | 'getSettings' | 'openInEditor'>
+  > &
+    Partial<Pick<GitApi, 'refs' | 'remotes' | 'gitflowConfig' | 'defaultBranchOverride'>>
+  app: Pick<AppApi, 'getOpenTabs' | 'getRecentRepos' | 'getFavorites' | 'getWorkspaces' | 'getSettings' | 'openInEditor'> &
+    Partial<Pick<AppApi, 'getRepoPins'>>
   github?: Pick<
     GitHubApi,
     | 'connection'
@@ -134,23 +153,7 @@ function optionalBooleanParam(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined
 }
 
-export interface RepositoryListEntry {
-  path: string
-  name: string
-  alias?: string
-  open: boolean
-  watched: boolean
-  active: boolean
-  favorite: boolean
-  recent: boolean
-  lastOpened: number
-  workspaces: string[]
-  exists: boolean
-  webUrl?: string | null
-  commonDir?: string
-  isLinkedWorktree?: boolean
-  mainWorktreePath?: string
-}
+export type RepositoryListEntry = RepositoryMetadata
 
 export type RepositoryMatchKind = 'exact' | 'prefix' | 'substring' | 'fuzzy'
 export type RepositoryMatchField = 'name' | 'alias' | 'path'
@@ -259,7 +262,10 @@ export function matchRepositoryQuery(
   return null
 }
 
-function compareRepositoriesDefault(a: RepositoryListEntry, b: RepositoryListEntry): number {
+function compareRepositoriesDefault(
+  a: Pick<RepositoryListEntry, 'active' | 'open' | 'favorite' | 'lastOpened' | 'name'>,
+  b: Pick<RepositoryListEntry, 'active' | 'open' | 'favorite' | 'lastOpened' | 'name'>,
+): number {
   if (a.active !== b.active) return a.active ? -1 : 1
   if (a.open !== b.open) return a.open ? -1 : 1
   if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
@@ -461,7 +467,126 @@ function formatCommitLine(commit: Commit): string {
   return `- ${shortSha} ${date} ${commit.author.name} <${commit.author.email}>: ${commit.summary}`
 }
 
-function formatStatus(repoPath: string, status: WorkingTreeStatus, operation: { type: string } | null): string {
+function formatDefaultBranchLine(info: EffectiveDefaultBranchInfo): string {
+  if (info.defaultBranch) {
+    const staleNote =
+      info.defaultBranchOverrideStale && info.defaultBranchOverride
+        ? `; stale override: ${info.defaultBranchOverride}`
+        : ''
+    const overrideNote =
+      !info.defaultBranchOverrideStale && info.defaultBranchOverride && info.defaultBranchSource !== 'override'
+        ? `; override: ${info.defaultBranchOverride}`
+        : ''
+    return `Default branch: ${info.defaultBranch} (source: ${info.defaultBranchSource}${overrideNote}${staleNote})`
+  }
+  if (info.defaultBranchOverrideStale && info.defaultBranchOverride) {
+    return `Default branch: none (stale override: ${info.defaultBranchOverride})`
+  }
+  return 'Default branch: none'
+}
+
+function formatRepositoryInfo(meta: RepositoryMetadata): string {
+  const display = meta.alias ? `${meta.alias} (${meta.name})` : meta.name
+  const lines: string[] = [
+    `Repository: ${display}`,
+    `Status: ${meta.exists ? 'exists' : 'missing on disk'}`,
+    `Path: ${meta.path}`,
+  ]
+  if (meta.canonicalRoot && meta.canonicalRoot !== meta.path) {
+    lines.push(`Canonical root: ${meta.canonicalRoot}`)
+  }
+  if (meta.alias) lines.push(`Alias: ${meta.alias}`)
+  if (meta.webUrl) lines.push(`Web URL: ${meta.webUrl}`)
+  if (meta.commonDir) lines.push(`Common dir: ${meta.commonDir}`)
+
+  const layoutParts: string[] = []
+  if (meta.isBare) layoutParts.push('bare')
+  else if (meta.isLinkedWorktree) {
+    layoutParts.push(meta.mainWorktreePath ? `linked worktree (main: ${meta.mainWorktreePath})` : 'linked worktree')
+  } else if (meta.exists) {
+    layoutParts.push('standard')
+  }
+  if (meta.isShallow) layoutParts.push('shallow')
+  if (meta.usesLfs) layoutParts.push('LFS')
+  if (layoutParts.length > 0) lines.push(`Layout: ${layoutParts.join(', ')}`)
+
+  lines.push(formatDefaultBranchLine(meta))
+  if (meta.defaultBranchOverride) {
+    lines.push(
+      `Default branch override: ${meta.defaultBranchOverride}${meta.defaultBranchOverrideStale ? ' (stale)' : ''}`,
+    )
+  }
+
+  if (meta.pinnedRefs.length > 0) {
+    const pinnedText = meta.pinnedRefs
+      .map((ref, idx) => {
+        const label = meta.pinnedBranches[idx] ?? ref
+        return label === ref ? ref : `${label} (${ref})`
+      })
+      .join(', ')
+    lines.push(`Pinned refs: ${pinnedText}`)
+  } else {
+    lines.push('Pinned refs: none')
+  }
+
+  if (meta.pinnedWorktrees.length > 0) {
+    lines.push(`Pinned worktrees: ${meta.pinnedWorktrees.join(', ')}`)
+  } else {
+    lines.push('Pinned worktrees: none')
+  }
+
+  const membership: string[] = []
+  if (meta.active) membership.push('active')
+  if (meta.open) membership.push('open')
+  if (meta.watched) membership.push('watched')
+  if (meta.favorite) membership.push('favorite')
+  if (meta.recent) membership.push('recent')
+  lines.push(`Membership: ${membership.length > 0 ? membership.join(', ') : 'none'}`)
+  if (meta.lastOpened > 0) {
+    lines.push(`Last opened: ${formatDateIso(meta.lastOpened)}`)
+  }
+  lines.push(`Workspaces: ${meta.workspaces.length > 0 ? meta.workspaces.join(', ') : 'none'}`)
+
+  const cp = meta.settings.conflictPrevention
+  lines.push(
+    `Conflict prevention: ${cp.enabled ? 'enabled' : 'disabled'} (baseBranches: ${cp.baseBranches.length > 0 ? cp.baseBranches.join(', ') : 'none'})`,
+  )
+  const liveRoots = meta.settings.liveServerRoots.map((root) => (root === '' ? '(repo root)' : root))
+  lines.push(`Live server roots: ${liveRoots.length > 0 ? liveRoots.join(', ') : 'none'}`)
+
+  if (meta.gitflow) {
+    const gf = meta.gitflow
+    lines.push(
+      `Gitflow: main=${gf.main}, develop=${gf.develop}, feature=${gf.feature}, release=${gf.release}, hotfix=${gf.hotfix}, versionTag=${gf.versionTag || '(none)'}`,
+    )
+  } else {
+    lines.push('Gitflow: not initialized')
+  }
+
+  if (meta.remotes.length > 0) {
+    lines.push(`Remotes (${meta.remotes.length}):`)
+    for (const remote of meta.remotes) {
+      const def = remote.isDefault ? ' [default]' : ''
+      if (remote.fetchUrl && remote.pushUrl && remote.fetchUrl !== remote.pushUrl) {
+        lines.push(`- ${remote.name}${def}: fetch=${remote.fetchUrl}, push=${remote.pushUrl}`)
+      } else {
+        const url = remote.fetchUrl ?? remote.pushUrl ?? '(no URL)'
+        lines.push(`- ${remote.name}${def}: ${url}`)
+      }
+    }
+  } else {
+    lines.push('Remotes: none')
+  }
+
+  return truncateText(lines.join('\n')).text
+}
+
+function formatStatus(
+  repoPath: string,
+  status: WorkingTreeStatus,
+  operation: { type: string } | null,
+  defaultBranchInfo?: EffectiveDefaultBranchInfo,
+): string {
   const headText =
     status.head.type === 'branch'
       ? `branch ${status.head.name} (${status.head.sha.slice(0, 7)})`
@@ -469,6 +594,9 @@ function formatStatus(repoPath: string, status: WorkingTreeStatus, operation: { 
         ? `unborn branch ${status.head.name}`
         : `detached HEAD at ${status.head.sha.slice(0, 7)}`
   const lines: string[] = [`Repository: ${repoPath}`, `HEAD: ${headText}`]
+  if (defaultBranchInfo) {
+    lines.push(formatDefaultBranchLine(defaultBranchInfo))
+  }
   if (status.branch?.upstream) {
     const tracking = status.branch.gone
       ? `${status.branch.upstream} (gone)`
@@ -529,7 +657,7 @@ function formatDiffs(diffs: readonly FileDiff[]): string {
   return lines.join('\n')
 }
 
-function formatBranchLine(branch: Branch): string {
+function formatBranchLine(branch: Branch, markers: { isDefault?: boolean; isPinned?: boolean } = {}): string {
   const current = branch.isCurrent ? '* ' : '  '
   const shortSha = branch.sha.slice(0, 7)
   const upstream = branch.upstream
@@ -537,7 +665,11 @@ function formatBranchLine(branch: Branch): string {
       ? ` -> ${branch.upstream} [gone]`
       : ` -> ${branch.upstream} [ahead ${branch.ahead}, behind ${branch.behind}]`
     : ''
-  return `${current}${branch.name} (${shortSha})${upstream}`
+  const tags: string[] = []
+  if (markers.isDefault) tags.push('[default]')
+  if (markers.isPinned) tags.push('[pinned]')
+  const markerText = tags.length > 0 ? ` ${tags.join(' ')}` : ''
+  return `${current}${branch.name} (${shortSha})${upstream}${markerText}`
 }
 
 function formatTagLine(tag: Tag): string {
@@ -692,7 +824,7 @@ function summarizeRepoArg(args: unknown): string {
   return repoPath ? path.basename(repoPath) : ''
 }
 
-/** Build the 9 read-only OpenGit tools (`category: 'opengit-read'`). */
+/** Build the 10 read-only OpenGit tools (`category: 'opengit-read'`). */
 export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const listRepositoriesTool: BotTool = {
     name: 'list_repositories',
@@ -701,9 +833,9 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List or search open, recent, favorite, and workspace Git repositories known to OpenGit',
+    promptSnippet: 'List or search open, recent, favorite, and workspace Git repositories known to OpenGit with default branch and pinned refs',
     description:
-      'List or search local Git repositories known to OpenGit (currently open/watched tabs, recent repositories, favorites, and workspaces) with their paths, aliases, and status. Supports optional substring/fuzzy query matching on name, alias, and path, plus combinable filter flags.',
+      'List or search local Git repositories known to OpenGit (currently open/watched tabs, recent repositories, favorites, and workspaces) with their paths, aliases, effective default branch, pinned branches/refs, and status. Supports optional substring/fuzzy query matching on name, alias, and path, plus combinable filter flags.',
     parameters: {
       type: 'object',
       properties: {
@@ -782,81 +914,9 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
             ? stringParam(params.workspace)
             : undefined
 
-      const [openTabs, recents, favorites, workspaces, settings] = await Promise.all([
-        options.app.getOpenTabs().catch(() => null),
-        options.app.getRecentRepos().catch(() => []),
-        options.app.getFavorites().catch(() => []),
-        options.app.getWorkspaces().catch(() => []),
-        options.app.getSettings().catch(() => null),
-      ])
-      const watched = options.repos.watchedPaths()
-      const activeRepoPath = openTabs?.activeTab?.kind === 'repo' ? openTabs.activeTab.repoPath : null
-      const activeKey = activeRepoPath ? normalizePathKey(activeRepoPath) : null
+      const snapshot = await collectKnownRepositories(options)
 
-      const byKey = new Map<string, RepositoryListEntry>()
-      const workspaceMetaByKey = new Map<string, { id: string; name: string }[]>()
-      const ensureEntry = (rawPath: string, fallbackName?: string): RepositoryListEntry => {
-        const key = normalizePathKey(rawPath)
-        let entry = byKey.get(key)
-        if (!entry) {
-          entry = {
-            path: rawPath,
-            name: fallbackName || path.basename(rawPath) || rawPath,
-            open: false,
-            watched: false,
-            active: activeKey === key,
-            favorite: false,
-            recent: false,
-            lastOpened: 0,
-            workspaces: [],
-            exists: existsSync(rawPath),
-          }
-          byKey.set(key, entry)
-        }
-        return entry
-      }
-
-      for (const repoPath of watched) {
-        if (!repoPath) continue
-        const entry = ensureEntry(repoPath)
-        entry.watched = true
-        entry.open = true
-      }
-      for (const repoPath of openTabs?.repoPaths ?? []) {
-        if (!repoPath) continue
-        const entry = ensureEntry(repoPath)
-        entry.open = true
-      }
-      for (const recent of recents) {
-        if (!recent?.path) continue
-        const entry = ensureEntry(recent.path, recent.name)
-        entry.recent = true
-        if (recent.name && !entry.name) entry.name = recent.name
-        if (recent.lastOpened > entry.lastOpened) entry.lastOpened = recent.lastOpened
-      }
-      for (const fav of favorites) {
-        if (!fav?.path) continue
-        const entry = ensureEntry(fav.path, fav.name)
-        entry.favorite = true
-      }
-      for (const ws of workspaces) {
-        for (const repoPath of ws.repoPaths ?? []) {
-          if (!repoPath) continue
-          const entry = ensureEntry(repoPath)
-          if (ws.name && !entry.workspaces.includes(ws.name)) entry.workspaces.push(ws.name)
-          const key = normalizePathKey(repoPath)
-          let metaList = workspaceMetaByKey.get(key)
-          if (!metaList) {
-            metaList = []
-            workspaceMetaByKey.set(key, metaList)
-          }
-          if (!metaList.some((item) => item.id === ws.id && item.name === ws.name)) {
-            metaList.push({ id: ws.id, name: ws.name })
-          }
-        }
-      }
-
-      const candidates = [...byKey.values()].filter((entry) => {
+      const filteredBases = snapshot.entries.filter((entry) => {
         if (missingFilter === true) {
           if (entry.exists) return false
         } else if (missingFilter === false) {
@@ -868,7 +928,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         if (favoriteFilter !== undefined && entry.favorite !== favoriteFilter) return false
         if (recentFilter !== undefined && entry.recent !== recentFilter) return false
         if (workspaceFilter !== undefined) {
-          const wsList = workspaceMetaByKey.get(normalizePathKey(entry.path)) ?? []
+          const wsList = entry.workspaceMeta
           if (workspaceFilter === true) {
             if (wsList.length === 0) return false
           } else if (workspaceFilter === false) {
@@ -883,32 +943,49 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         return true
       })
 
-      await Promise.all(
-        candidates.map(async (entry) => {
-          if (!entry.exists) return
-          const info = await options.repos.inspect(entry.path).catch(() => null)
-          if (!info) return
-          entry.name = info.name || entry.name
-          entry.webUrl = info.webUrl ?? null
-          entry.commonDir = info.commonDir
-          entry.isLinkedWorktree = info.isLinkedWorktree
-          if (info.mainWorktreePath) entry.mainWorktreePath = info.mainWorktreePath
-          if (settings) {
-            const alias = repoAliasFor(settings, info.commonDir)
-            if (alias) entry.alias = alias
+      interface CandidateWithInfo {
+        base: KnownRepositoryBase
+        info: RepoInfo | null
+        name: string
+        alias?: string
+        path: string
+        active: boolean
+        open: boolean
+        favorite: boolean
+        lastOpened: number
+      }
+
+      const candidates: CandidateWithInfo[] = await Promise.all(
+        filteredBases.map(async (base) => {
+          const info = base.exists ? await options.repos.inspect(base.path).catch(() => null) : null
+          const name = info?.name || base.name
+          const alias = findRepoAlias(snapshot.settings?.repoAliases, {
+            repoPath: info?.path ?? base.path,
+            commonDir: info?.commonDir ?? null,
+          })?.alias
+          return {
+            base,
+            info,
+            name,
+            alias,
+            path: base.path,
+            active: base.active,
+            open: base.open,
+            favorite: base.favorite,
+            lastOpened: base.lastOpened,
           }
         }),
       )
 
-      let results: RepositoryListEntry[]
+      let selectedCandidates: CandidateWithInfo[]
       if (query) {
-        results = candidates
-          .map((entry) => ({ entry, match: matchRepositoryQuery(entry, query) }))
-          .filter((item): item is { entry: RepositoryListEntry; match: RepositoryQueryMatch } => item.match !== null)
-          .sort((a, b) => compareRepositoryMatches(a.match, b.match) || compareRepositoriesDefault(a.entry, b.entry))
-          .map((item) => item.entry)
+        selectedCandidates = candidates
+          .map((candidate) => ({ candidate, match: matchRepositoryQuery(candidate, query) }))
+          .filter((item): item is { candidate: CandidateWithInfo; match: RepositoryQueryMatch } => item.match !== null)
+          .sort((a, b) => compareRepositoryMatches(a.match, b.match) || compareRepositoriesDefault(a.candidate, b.candidate))
+          .map((item) => item.candidate)
       } else {
-        results = candidates.sort(compareRepositoriesDefault)
+        selectedCandidates = candidates.sort(compareRepositoriesDefault)
       }
 
       const hasSearchOrFilters =
@@ -919,7 +996,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         workspaceFilter !== undefined ||
         missingFilter !== undefined
 
-      if (results.length === 0) {
+      if (selectedCandidates.length === 0) {
         return {
           text: hasSearchOrFilters
             ? 'No repositories matched the specified search or filter criteria.'
@@ -927,6 +1004,18 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
           details: { count: 0, repositories: [] },
         }
       }
+
+      // Resolve effective default branch and full metadata only for repositories actually returned.
+      const results: RepositoryListEntry[] = await Promise.all(
+        selectedCandidates.map((candidate) =>
+          buildRepositoryMetadata(options, candidate.base, {
+            info: candidate.info,
+            settings: snapshot.settings,
+            repoPins: snapshot.repoPins,
+            resolveGitMetadata: true,
+          }),
+        ),
+      )
 
       const lines = results.map((entry) => {
         const flags: string[] = []
@@ -937,13 +1026,60 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         const display = entry.alias ? `${entry.alias} (${entry.name})` : entry.name
         const tagText = flags.length > 0 ? ` [${flags.join(', ')}]` : ''
         const wsText = entry.workspaces.length > 0 ? ` (workspaces: ${entry.workspaces.join(', ')})` : ''
-        return `- ${display}${tagText}: ${entry.path}${wsText}`
+        const extras: string[] = []
+        if (entry.defaultBranch) extras.push(`default: ${entry.defaultBranch}`)
+        if (entry.pinnedBranches.length > 0) {
+          extras.push(`pinned: ${formatPinnedBranchesInline(entry.pinnedBranches)}`)
+        }
+        const metaText = extras.length > 0 ? ` | ${extras.join(' | ')}` : ''
+        return `- ${display}${tagText}: ${entry.path}${wsText}${metaText}`
       })
 
       const body = `Found ${results.length} ${results.length === 1 ? 'repository' : 'repositories'}:\n${lines.join('\n')}`
       return {
         text: truncateText(body).text,
         details: { count: results.length, repositories: results },
+      }
+    },
+  }
+
+  const getRepositoryInfoTool: BotTool = {
+    name: 'get_repository_info',
+    label: 'Repository info',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Inspect OpenGit metadata, effective default branch, pinned refs/worktrees, settings, Gitflow, and remotes for a repository',
+    description:
+      'Inspect OpenGit repository metadata and Git layout for repoPath (a repository or linked worktree), including display alias, effective default branch (honoring opengit.defaultBranch override, source, and stale override state), ordered pinned branches/refs and pinned worktrees, membership flags, workspaces, last opened time, repo-level OpenGit settings, Gitflow configuration, and remotes with credentials redacted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: 'Absolute path to the Git repository or linked worktree.',
+        },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize: summarizeRepoArg,
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const repoPath = stringParam(asRecord(args).repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+
+      const resolved = await resolveRepositoryInfo(options, repoPath)
+      if (!resolved.ok) {
+        return errorResult(resolved.error, { repoPath, exists: false }, repoPath)
+      }
+
+      const meta = resolved.metadata
+      return {
+        text: formatRepositoryInfo(meta),
+        details: { ...meta },
+        repoPath: meta.path,
       }
     },
   }
@@ -955,9 +1091,9 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Inspect working tree status, branch, tracking info, and in-progress git operation',
+    promptSnippet: 'Inspect working tree status, branch, effective default branch, tracking info, and in-progress git operation',
     description:
-      'Inspect the working tree status for a repository at repoPath, including current branch/HEAD, ahead/behind counts, staged/unstaged/untracked/conflicted files, and any merge/rebase/cherry-pick in progress.',
+      'Inspect the working tree status for a repository at repoPath, including current branch/HEAD, OpenGit effective default branch (honoring opengit.defaultBranch override), ahead/behind counts, staged/unstaged/untracked/conflicted files, and any merge/rebase/cherry-pick in progress.',
     parameters: {
       type: 'object',
       properties: {
@@ -971,13 +1107,22 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
       if (ctx.signal?.aborted) return abortedResult()
       const repoPath = stringParam(asRecord(args).repoPath)
       if (!repoPath) return errorResult('Provide repoPath.')
-      const [status, operation] = await Promise.all([
+      const [status, operation, defaultBranchInfo] = await Promise.all([
         options.git.status(repoPath),
         options.git.operation(repoPath).catch(() => null),
+        resolveEffectiveDefaultBranch(options, repoPath),
       ])
       return {
-        text: formatStatus(repoPath, status, operation),
-        details: { repoPath, status, operation },
+        text: formatStatus(repoPath, status, operation, defaultBranchInfo),
+        details: {
+          repoPath,
+          status,
+          operation,
+          defaultBranch: defaultBranchInfo.defaultBranch,
+          defaultBranchSource: defaultBranchInfo.defaultBranchSource,
+          defaultBranchOverride: defaultBranchInfo.defaultBranchOverride,
+          defaultBranchOverrideStale: defaultBranchInfo.defaultBranchOverrideStale,
+        },
         repoPath,
       }
     },
@@ -1051,8 +1196,9 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List local (and optionally remote) branches in a repository',
-    description: 'List local branches (and optionally remote-tracking branches) in a repository, including current branch, commit SHA, and upstream ahead/behind status.',
+    promptSnippet: 'List local (and optionally remote) branches in a repository with default and pinned markers',
+    description:
+      'List local branches (and optionally remote-tracking branches) in a repository, including current branch, commit SHA, upstream ahead/behind status, effective OpenGit default branch ([default]), and pinned branches/refs ([pinned]).',
     parameters: {
       type: 'object',
       properties: {
@@ -1077,25 +1223,62 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
       const includeRemote = params.includeRemote === true
       const filter = stringParam(params.filter)?.toLowerCase()
 
-      const all = await options.git.branches(repoPath)
-      const branches = all.filter((branch) => {
-        if (!includeRemote && !branch.isLocal) return false
-        if (filter && !branch.name.toLowerCase().includes(filter)) return false
-        return true
-      })
+      const [all, pinnedRefs] = await Promise.all([
+        options.git.branches(repoPath),
+        resolvePinnedRefsForRepo(options, repoPath),
+      ])
+      const defaultBranchInfo = await resolveEffectiveDefaultBranch(options, repoPath, { branches: all })
+      const defaultBranchRef = resolveDefaultBranchRef(all, defaultBranchInfo.defaultBranch)
+      const pinnedRefSet = new Set(pinnedRefs)
+
+      const branches = all
+        .filter((branch) => {
+          if (!includeRemote && !branch.isLocal) return false
+          if (filter && !branch.name.toLowerCase().includes(filter)) return false
+          return true
+        })
+        .map((branch) => {
+          const fullRef = branchFullRef(branch)
+          return {
+            ...branch,
+            fullRef,
+            isDefault: defaultBranchRef !== null && fullRef === defaultBranchRef,
+            isPinned: pinnedRefSet.has(fullRef),
+          }
+        })
+
+      const defaultDetails = {
+        defaultBranch: defaultBranchInfo.defaultBranch,
+        defaultBranchRef,
+        defaultBranchSource: defaultBranchInfo.defaultBranchSource,
+        defaultBranchOverride: defaultBranchInfo.defaultBranchOverride,
+        defaultBranchOverrideStale: defaultBranchInfo.defaultBranchOverrideStale,
+        pinnedRefs,
+      }
 
       if (branches.length === 0) {
         return {
           text: filter ? `No branches matched "${filter}" in ${repoPath}.` : `No branches found in ${repoPath}.`,
-          details: { repoPath, count: 0, branches: [] },
+          details: { repoPath, count: 0, branches: [], ...defaultDetails },
           repoPath,
         }
       }
 
-      const lines = branches.map(formatBranchLine)
+      const lines = branches.map((branch) =>
+        formatBranchLine(branch, { isDefault: branch.isDefault, isPinned: branch.isPinned }),
+      )
+      const headerParts = [`Branches (${branches.length}):`]
+      const defaultShown = branches.some((branch) => branch.isDefault)
+      if (defaultBranchInfo.defaultBranch && !defaultShown) {
+        const remoteOnlyNote =
+          defaultBranchRef?.startsWith('refs/remotes/') && !includeRemote ? '; remote-only' : ''
+        headerParts.push(
+          `Default branch: ${defaultBranchInfo.defaultBranch} (source: ${defaultBranchInfo.defaultBranchSource}${remoteOnlyNote})`,
+        )
+      }
       return {
-        text: truncateText(`Branches (${branches.length}):\n${lines.join('\n')}`).text,
-        details: { repoPath, count: branches.length, branches },
+        text: truncateText(`${headerParts.join('\n')}\n${lines.join('\n')}`).text,
+        details: { repoPath, count: branches.length, branches, ...defaultDetails },
         repoPath,
       }
     },
@@ -1475,6 +1658,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
 
   return [
     listRepositoriesTool,
+    getRepositoryInfoTool,
     gitStatusTool,
     gitShowCommitTool,
     gitListBranchesTool,

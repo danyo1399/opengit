@@ -1,8 +1,12 @@
 /**
  * Worktrees pinned to the top of the Agents view, kept per repository in the
  * order they were pinned.
+ *
+ * Persistence is owned by the profile-scoped main-process store (`repo-pins.json`).
  */
 import { pathKey } from '@renderer/util/paths'
+
+export const NO_PINNED_WORKTREES: readonly string[] = []
 
 /** Whether a worktree checkout or path is pinned. The main checkout is always pinned. */
 export const isWorktreePinned = (pinned: readonly string[], worktree: string | { path: string; isMain?: boolean }): boolean => {
@@ -55,26 +59,4 @@ export function orderPinnedWorktrees<T extends { path: string; isMain?: boolean 
     if (!placed.has(pathKey(checkout.path))) result.push(checkout)
   }
   return result
-}
-
-const key = (repoKey: string): string => `opengit.pinned-worktrees:${pathKey(repoKey)}`
-
-/** Read the repository's pinned worktrees from storage; empty when nothing was kept or storage is unreadable. */
-export function loadPinnedWorktrees(repoKey: string): string[] {
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(key(repoKey)) ?? 'null')
-    if (!Array.isArray(stored)) return []
-    return [...new Set(stored.filter((item): item is string => typeof item === 'string' && item.length > 0).map(pathKey))]
-  } catch {
-    return []
-  }
-}
-
-export function savePinnedWorktrees(repoKey: string, pinned: readonly string[]): void {
-  try {
-    if (pinned.length === 0) localStorage.removeItem(key(repoKey))
-    else localStorage.setItem(key(repoKey), JSON.stringify(pinned))
-  } catch {
-    // Storage that is full or refused costs the choice its persistence, nothing else.
-  }
 }

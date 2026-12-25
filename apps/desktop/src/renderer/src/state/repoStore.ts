@@ -32,7 +32,7 @@ import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { conflictPreventionFor, normalizeConflictRepoKey } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
-import { loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
+import { prunePinnedRefs } from '@renderer/state/pinnedRefs'
 import {
   activeBranchForAuto,
   graphRevisions,
@@ -347,7 +347,17 @@ function isHeavy(reason: RepoChangeReason): boolean {
   return reason !== 'worktree' && reason !== 'index'
 }
 
-export function createRepoStore(path: string, settings: () => AppSettings, initialInfo: RepoInfo | null = null): StoreApi<RepoState> {
+export interface RepoPinStoreAdapter {
+  getPinnedRefs: (repoKey: string) => readonly string[]
+  setPinnedRefs: (repoKey: string, refs: readonly string[]) => void
+}
+
+export function createRepoStore(
+  path: string,
+  settings: () => AppSettings,
+  initialInfo: RepoInfo | null = null,
+  pinStore?: RepoPinStoreAdapter,
+): StoreApi<RepoState> {
   // Only the latest refresh may write state: file watchers fire in bursts.
   let refreshToken = 0
   let heavyPending = false
@@ -447,7 +457,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     graphSearching: false,
     refVisibility: loadRefVisibility(path, initialInfo?.commonDir, legacyAutoPaths(initialInfo)),
     branchBase: null,
-    pinnedRefs: loadPinnedRefs(pinnedStorageKey(initialInfo), path),
+    pinnedRefs: pinStore ? [...pinStore.getPinnedRefs(pinnedStorageKey(initialInfo))] : [],
     gitflow: null,
     defaultBranchOverride: null,
     selected: [],
@@ -527,8 +537,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
             saveRefVisibility(path, visibility)
             set({ refVisibility: visibility })
           }
-          const storedPinned = readPinnedRefs(pinnedStorageKey(info), path)
-          const currentPinned = storedPinned ?? get().pinnedRefs
+          const currentPinned = pinStore ? pinStore.getPinnedRefs(pinnedStorageKey(info)) : get().pinnedRefs
           const pinned = prunePinnedRefs(currentPinned, refs.refs)
           if (pinned !== currentPinned) get().setPinnedRefs(pinned)
           else if (!sameList(pinned, get().pinnedRefs)) set({ pinnedRefs: [...pinned] })
@@ -929,8 +938,10 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     setPinnedRefs: (next) => {
       const list = [...next]
-      savePinnedRefs(pinnedStorageKey(get().info), list)
+      const key = pinnedStorageKey(get().info)
       set({ pinnedRefs: list })
+      if (pinStore) pinStore.setPinnedRefs(key, list)
+      else void api.app?.setPinnedRefs?.(key, list)?.catch(() => undefined)
     },
 
     setCommitMessage: (message, amend = false) =>
