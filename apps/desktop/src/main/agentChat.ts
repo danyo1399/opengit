@@ -40,6 +40,7 @@ import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from 
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { recordActivityError } from './activity'
 import { logger } from './log'
+import type { EventPublisher } from './events'
 import { broadcast } from './rpc'
 
 const log = logger('chat')
@@ -114,6 +115,8 @@ export interface CreateAgentChatOptions {
   storageDir?: () => string
   /** Optional resolver to locate the main checkout (and original branch) when a linked worktree is removed. */
   resolveMainCheckout?: (cwd: string) => Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null>
+  /** Optional main-process event bus receiving `chat.event`, `chat.sessions`, and `chat.defaultModel`. */
+  eventBus?: EventPublisher
   /** Optional event broadcaster override (useful in unit tests outside Electron). */
   emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel'>(event: K, payload: AppEvents[K]) => void
   /** Optional platform override (defaults to `process.platform`), used by tests. */
@@ -270,7 +273,25 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 } {
   let accessMode: AgentAccessMode = options.initialAccess ?? 'ask'
   let aiSettings: AiSettings | undefined = options.initialSettings
-  const emitAppEvent = options.emitEvent ?? broadcast
+  const emitAppEvent: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel'>(
+    event: K,
+    payload: AppEvents[K],
+  ) => void = (event, payload) => {
+    if (options.eventBus) {
+      if (event === 'chat:event') {
+        options.eventBus.publish('chat.event', payload as AppEvents['chat:event'])
+      } else if (event === 'chat:sessions') {
+        options.eventBus.publish('chat.sessions', payload as AppEvents['chat:sessions'])
+      } else if (event === 'chat:defaultModel') {
+        options.eventBus.publish('chat.defaultModel', payload as AppEvents['chat:defaultModel'])
+      }
+    }
+    if (options.emitEvent) {
+      options.emitEvent(event, payload)
+    } else if (!options.eventBus) {
+      broadcast(event, payload)
+    }
+  }
 
   const records = new Map<string, StoredSessionMeta>()
   const liveSessions = new Map<string, Promise<LiveSession>>()

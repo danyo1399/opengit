@@ -149,8 +149,8 @@ describe('opengit.sqlite v3 -> v4 migration for jobs', () => {
     // Reopen through openOpengitDb -> upgrades v3 -> v4.
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(4)
-    expect(upgraded.getSchemaVersion()).toBe(4)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(4)
+    expect(upgraded.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(upgraded.getStream('stream-v3')).toEqual({ streamId: 'stream-v3', kind: 'cli_agent', createdAt: 1000 })
     const qm = upgraded.rawDb.prepare('SELECT id FROM queue_messages WHERE id = ?').get('qm-1')
     expect(qm?.id).toBe('qm-1')

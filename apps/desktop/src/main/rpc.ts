@@ -2,8 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { BrowserWindow, ipcMain, type WebContents } from 'electron'
 import { METHOD_LABELS, MUTATING_METHODS } from '../shared/api'
 import { describeCall, describeCallError, type ActivityScope } from '../shared/activity'
-import { isExtendedActivityLog, recordActivity, recordActivityError, setActivityBroadcaster } from './activity'
-import { setDatabaseAlertBroadcaster } from './db/alerts'
+import { isExtendedActivityLog, recordActivity, recordActivityError } from './activity'
 import type { OpenGitApi } from '../shared/api'
 import { serializeError, type IpcError, type IpcResult } from '../shared/ipc'
 import type { AppEvents } from '../shared/types'
@@ -100,8 +99,6 @@ function formatFailureError(failure: IpcError): string {
 export function registerApi(api: OpenGitApi, options: { onRepoMutated?: (repoPath: string) => void } = {}): void {
   const busy = new Map<string, number>()
   let nextCall = 1
-  setActivityBroadcaster((entry) => broadcast('activity:entry', { entry }))
-  setDatabaseAlertBroadcaster((alert) => broadcast('app:database-alert', alert))
 
   // Lines of the diagnostic log from the page: its errors, and what it told the user went wrong.
   ipcMain.on('opengit:log', (event, level: unknown, scope: unknown, message: unknown, context: unknown) => {

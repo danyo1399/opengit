@@ -54,6 +54,7 @@ import {
   type OpenManagedDatabaseOptions,
 } from './db/recovery'
 import { logger } from './log'
+import type { EventPublisher } from './events'
 import { broadcast } from './rpc'
 
 const log = logger('cli-agents')
@@ -97,6 +98,8 @@ export interface CreateCliAgentsServiceOptions {
   dataDir: () => string
   /** Optional shared `opengit.sqlite` holder owned by `startApi()` so services share one connection. */
   sharedDb?: SharedOpengitDb
+  /** Optional main-process event bus receiving `cliAgent.events` batches. */
+  eventBus?: EventPublisher
   /** Broadcaster override for unit tests outside Electron. */
   emitEvent?: (event: 'events:batch', payload: EventBatch) => void
   /** Pre-migration backup options for `opengit.sqlite`. */
@@ -227,7 +230,8 @@ function buildMetadataDiff(
  */
 export function createCliAgentsService(options: CreateCliAgentsServiceOptions): CliAgentsService {
   const now = options.now ?? Date.now
-  const emitEvent = options.emitEvent ?? broadcast
+  const emitEvent = options.emitEvent
+  const eventBus = options.eventBus
   const watchDebounceMs = Math.max(0, options.transcriptWatchDebounceMs ?? DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS)
 
   let recordingFlag = true
@@ -381,7 +385,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       createdAt,
     })
     if (batch.events.length > 0) {
-      emitEvent('events:batch', batch)
+      if (eventBus) eventBus.publish('cliAgent.events', batch)
+      if (emitEvent) emitEvent('events:batch', batch)
+      else if (!eventBus) broadcast('events:batch', batch)
     }
   }
 

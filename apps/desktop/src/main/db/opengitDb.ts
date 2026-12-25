@@ -25,7 +25,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 4
+export const OPENGIT_SCHEMA_VERSION = 5
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -193,6 +193,24 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_mutex_running
           ON jobs(mutex_key)
           WHERE mutex_key IS NOT NULL AND state = 'running';
+      `)
+    },
+  },
+  {
+    version: 5,
+    description: 'Create event_cursors table, event_streams pruned_through_seq column, and event bus indexes',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS event_cursors (
+          subscriber_id TEXT NOT NULL,
+          stream_id     TEXT NOT NULL,
+          last_seq      INTEGER NOT NULL,
+          updated_at    INTEGER NOT NULL,
+          PRIMARY KEY (subscriber_id, stream_id)
+        );
+        ALTER TABLE event_streams ADD COLUMN pruned_through_seq INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX IF NOT EXISTS idx_events_type_seq ON events(type, seq);
+        CREATE INDEX IF NOT EXISTS idx_events_stream_at ON events(stream_id, at);
       `)
     },
   },

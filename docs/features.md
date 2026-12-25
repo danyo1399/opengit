@@ -72,6 +72,7 @@ touches your own.
 | Open, clone, initialize | **Tested** | `repository` (3 tests), from the welcome screen. |
 | Activity log | **Tested** | `activity`: opened from the status bar; each operation on the repository is listed as it happens with the time, what it was on and how long it took; a call that fails is listed with what went wrong; the application's own doings in their own log; the filter, the copy and the clearing; with the extended setting on, the calls that only read are listed too. What a call is called: `apps/desktop/tests/activity.unit.ts` (6). |
 | Background jobs | **Tested** | `jobs` (2 tests): durable SQLite-backed background jobs service (`opengit.sqlite` schema v4 `jobs` table) built on the shared durable queue core (`apps/desktop/tests/jobs.unit.ts`), plus the live **Background jobs** tab opened from the View menu next to Activity log (`Running`, `Queued`, and `Recent` sections, `All · Queued · Running · Failed` filter chips, waiting reasons for scheduled/mutex jobs, and live Cancel/Retry actions over `jobs:changed`), with cross-restart queued survival, orphaned running job recovery, and graceful shutdown requeue. |
+| Main-process event bus | **Tested** | `events` (2 tests): typed dot-namespaced main-process publish/subscribe event bus with wildcard patterns, per-topic ordered async delivery, subscriber error isolation with secret redaction, `once`/`waitFor`, bounded `recent()` inspection, opt-in SQLite durable topics and persistent `event_cursors` (`opengit.sqlite` schema v5) with restart catch-up, at-least-once cursor advancement, retention pruning, and a single explicit whitelist renderer bridge preserving existing `AppEvents` payloads (`repo:changed`, `bots:list`, `events:batch`, `jobs:changed`, etc.). Unit and bridge coverage: `apps/desktop/tests/events.unit.ts` (16 tests). |
 | Status bar | **Tested** | `status-bar` (2 tests): the activity log, the keyboard shortcuts and the about box opened from it, and the version shown; the zoom picked from its menu, which rises above the bar with the current zoom checked, stepped with `⌘=` and `⌘-`, reset from the View menu, and kept for the next start. |
 | Diagnostic log | **Tested** | `logging`: a call, the git command it ran and its answer, a call that fails with git's own words, and a line from the page are written to the day's file in the profile's data folder, a secret in it kept out. The files, their days, parts and the week they are kept, and what is kept out of a line: `apps/desktop/tests/log.unit.ts`. |
 | Favorite repositories | **Tested** | `favorites`: starred above the recents, opened by click and by `⌃⌘1`…`⌃⌘9`, kept for next time, removed again. |
@@ -302,7 +303,7 @@ stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test), `apps/deskt
 
 | | Count |
 | --- | --- |
-| Tested | 68 |
+| Tested | 69 |
 | Built, unverified | 0 |
 
 ### Nothing is built but unverified

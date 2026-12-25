@@ -121,6 +121,7 @@ import {
 import { registerAttachmentBotTools } from './botAttachmentTools'
 import { logger } from './log'
 import type { McpService } from './mcp'
+import type { EventPublisher } from './events'
 import { broadcast } from './rpc'
 
 const log = logger('bots')
@@ -228,6 +229,8 @@ export interface CreateBotsApiOptions {
   maxSubBotDepth?: number
   /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
   communicationGuard?: BotCommunicationGuardConfig
+  /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
+  eventBus?: EventPublisher
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
@@ -327,7 +330,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
-  const emitAppEvent = options.emitEvent ?? broadcast
+  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge'>(
+    event: K,
+    payload: AppEvents[K],
+  ) => void = (event, payload) => {
+    if (options.eventBus) {
+      if (event === 'bots:event') {
+        options.eventBus.publish('bot.event', payload as AppEvents['bots:event'])
+      } else if (event === 'bots:list') {
+        options.eventBus.publish('bot.list', payload as AppEvents['bots:list'])
+      } else if (event === 'bots:attachments') {
+        options.eventBus.publish('bot.attachments', payload as AppEvents['bots:attachments'])
+      } else if (event === 'bots:knowledge') {
+        options.eventBus.publish('bot.knowledge', payload as AppEvents['bots:knowledge'])
+      }
+    }
+    if (options.emitEvent) {
+      options.emitEvent(event, payload)
+    } else if (!options.eventBus) {
+      broadcast(event, payload)
+    }
+  }
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
   const moveSession = options.moveSessionFile ?? ((from: string, to: string) => fs.rename(from, to))
   const maxSubBotDepth =
@@ -784,6 +807,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     try {
       const items = db.listKnowledge(botId)
       emitAppEvent('bots:knowledge', { botId, items })
+      options.eventBus?.publish('rule.changed', { botId, items })
     } catch (error) {
       log.warn('failed to broadcast bot knowledge', { botId, error })
     }
@@ -1156,6 +1180,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (copied && copied.records.length > 0) {
       broadcastAttachments(botId)
       for (const attRecord of copied.records) {
+        options.eventBus?.publish('attachment.added', { botId, attachment: toAttachmentSummary(attRecord) })
         if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
           runBackgroundExtraction(botId, attRecord)
         }
@@ -1752,6 +1777,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         updatedAt: at,
       })
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      options.eventBus?.publish('bot.message', {
+        botId: session.botId,
+        role: 'user',
+        text: stamped.text,
+        at,
+      })
       broadcastList()
       return messageId
     }
@@ -1789,6 +1820,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.lastActivityAt = at
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      if (item?.kind === 'assistant') {
+        options.eventBus?.publish('bot.message', {
+          botId: session.botId,
+          role: 'assistant',
+          text: item.text,
+          at,
+        })
+      }
       return
     }
 
@@ -1897,6 +1936,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
       }
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      options.eventBus?.publish('bot.settled', {
+        botId: session.botId,
+        aborted: Boolean(stamped.aborted),
+        ...(record?.parentBotId ? { parentBotId: record.parentBotId } : {}),
+        at,
+      })
       broadcastList()
       return
     }
@@ -2891,6 +2936,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             : undefined
           const imageIds: string[] = []
           for (const rec of addedRecords) {
+            options.eventBus?.publish('attachment.added', { botId, attachment: toAttachmentSummary(rec) })
             if (rec.kind === 'image') {
               imageIds.push(rec.id)
             } else {

@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
+import type { EventMap, EventPattern, EventTopic } from '../shared/events'
 import type { AppSettings, GitStatus } from '../shared/types'
 import { MIN_GIT_VERSION } from '../shared/gitStatus'
 import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
@@ -29,7 +30,7 @@ import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
 import { createLiveServerApi } from './liveServer'
-import { setAgentStatusListener } from './agentStatus'
+import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
 import { createDatabaseService } from './database/service'
 import { createTerminalApi } from './terminal'
@@ -41,9 +42,10 @@ import { createMcpService, type McpService } from './mcp'
 import { createSecretsStore } from './secrets'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
-import { recordActivity, recordActivityError, setExtendedActivityLog } from './activity'
-import { recordDatabaseAlert } from './db/alerts'
+import { recordActivity, recordActivityError, setActivityBroadcaster, setExtendedActivityLog } from './activity'
+import { recordDatabaseAlert, setDatabaseAlertBroadcaster } from './db/alerts'
 import { createSharedOpengitDb } from './db/opengitDb'
+import { attachRendererBridge, createEventBus, type EventBus } from './events'
 import { createQueuesService, type QueuesService } from './queues'
 import { createJobsService, NonRetryableJobError, type JobsService } from './jobs'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
@@ -57,6 +59,8 @@ const log = logger('app')
 
 export interface ApiHandle {
   repos: RepoManager
+  /** Typed main-process publish/subscribe event bus with optional durable topics. */
+  events: EventBus
   /** Durable message queues service backed by `opengit.sqlite`. */
   queues: QueuesService
   /** Durable background jobs service backed by `opengit.sqlite`. */
@@ -75,13 +79,39 @@ export interface StartApiOptions {
  * start answering the renderer's calls.
  */
 export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle> {
+  const sharedOpengitDb = createSharedOpengitDb({
+    filePath: () => path.join(activeProfileDataDir(), 'opengit.sqlite'),
+    log: (message) => log.info(message),
+    afterMigrate: (from, to) => {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: Date.now(),
+        label: 'Database migration',
+        detail: `opengit v${from} → v${to}`,
+        durationMs: 0,
+        ok: true,
+        error: '',
+      })
+    },
+    onAlert: (alert) => recordDatabaseAlert(alert),
+  })
+
+  // Initialize the typed main-process event bus and its single explicit renderer bridge
+  // before feature services so every domain fact flows through the bus from startup onward.
+  const events = createEventBus({ sharedDb: sharedOpengitDb })
+  const detachRendererBridge = attachRendererBridge(events, broadcast)
+  setActivityBroadcaster((entry) => events.publish('activity.entry', { entry }))
+  setDatabaseAlertBroadcaster((alert) => events.publish('database.alert', alert))
+  setAgentStatusEventBus(events)
+
   const checkoutCache = new CheckoutCache({
     ttlMs: DEFAULT_CHECKOUT_CACHE_TTL_MS,
-    onUpdated: (commonDir, checkouts) => broadcast('git:checkouts', { commonDir, checkouts }),
+    onUpdated: (commonDir, checkouts) => events.publish('git.checkouts', { commonDir, checkouts }),
   })
   const repos = new RepoManager((repoPath, reason, commonDir) => {
     checkoutCache.invalidate(commonDir ?? repoPath)
-    broadcast('repo:changed', { repoPath, reason, ...(commonDir ? { commonDir } : {}) })
+    events.publish('repo.changed', { repoPath, reason, ...(commonDir ? { commonDir } : {}) })
   })
   let gitStatus: GitStatus = { status: 'missing', path: '', version: '', minVersion: MIN_GIT_VERSION }
 
@@ -110,7 +140,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     } else {
       log.warn('git unavailable or unsupported', { preferred, status: next.status, path: next.path, version: next.version, detail: next.detail, PATH: effectivePath })
     }
-    if (opts.broadcast !== false) broadcast('git:status', next)
+    if (opts.broadcast !== false) events.publish('git.status', next)
     return next
   }
   const initialSettings = await loadSettings()
@@ -131,45 +161,68 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const jiraAccounts = createJiraAccountStore()
   const prompts = createPromptStore(
     () => activeProfileDataDir(),
-    (library) => broadcast('prompts:changed', library),
+    (library) => events.publish('prompts.changed', library),
   )
   let mcpRef: McpService | null = null
   const secrets = createSecretsStore(() => activeProfileDataDir(), {
     onChanged: (state) => {
-      broadcast('secrets:changed', state)
+      events.publish('secrets.changed', state)
       void mcpRef?.notifySecretsChanged()
     },
   })
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
-  const sharedOpengitDb = createSharedOpengitDb({
-    filePath: () => path.join(activeProfileDataDir(), 'opengit.sqlite'),
-    log: (message) => log.info(message),
-    afterMigrate: (from, to) => {
-      recordActivity({
-        scope: 'application',
-        repoPath: null,
-        at: Date.now(),
-        label: 'Database migration',
-        detail: `opengit v${from} → v${to}`,
-        durationMs: 0,
-        ok: true,
-        error: '',
-      })
-    },
-    onAlert: (alert) => recordDatabaseAlert(alert),
-  })
   sharedOpengitDb.open()
+  events.start()
+
+  const testEventsLog = process.env.OPENGIT_TEST_EVENTS_LOG
+  if (testEventsLog) {
+    const subscriberId = process.env.OPENGIT_TEST_EVENTS_SUBSCRIBER?.trim() || 'test.e2e'
+    const pattern = (process.env.OPENGIT_TEST_EVENTS_TOPIC?.trim() || 'bot.settled') as EventPattern
+    events.subscribeDurable(subscriberId, pattern, (payload, envelope) => {
+      mkdirSync(path.dirname(testEventsLog), { recursive: true })
+      appendFileSync(
+        testEventsLog,
+        `${JSON.stringify({
+          subscriberId,
+          topic: envelope.topic,
+          seq: envelope.seq,
+          durable: envelope.durable,
+          at: envelope.at,
+          payload,
+        })}\n`,
+        'utf8',
+      )
+    })
+  }
+  const testEventsPublish = process.env.OPENGIT_TEST_EVENTS_PUBLISH
+  if (testEventsPublish) {
+    try {
+      const parsed = JSON.parse(testEventsPublish) as
+        | { topic: EventTopic; payload: EventMap[EventTopic]; durable?: boolean }
+        | Array<{ topic: EventTopic; payload: EventMap[EventTopic]; durable?: boolean }>
+      const items = Array.isArray(parsed) ? parsed : [parsed]
+      for (const item of items) {
+        if (item && typeof item.topic === 'string') {
+          events.publish(item.topic, item.payload, { durable: item.durable ?? true })
+        }
+      }
+    } catch (error) {
+      log.warn('failed to process OPENGIT_TEST_EVENTS_PUBLISH fixture', { error })
+    }
+  }
 
   // Initialize durable queues before feature services so they can register consumers
   // in phase 1 before `queues.start()` launches recovery and worker loops in phase 2.
   const queues = createQueuesService({
     sharedDb: sharedOpengitDb,
+    eventBus: events,
   })
   const jobs = createJobsService({
     sharedDb: sharedOpengitDb,
-    onChanged: (payload) => broadcast('jobs:changed', payload),
+    eventBus: events,
+    onChanged: (payload) => events.publish('job.list', payload),
   })
   const testJobsLog = process.env.OPENGIT_TEST_JOBS_LOG
   if (testJobsLog || process.env.OPENGIT_TEST_JOBS_FIXTURE === '1') {
@@ -280,7 +333,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const cliAgentsService = createCliAgentsService({
     dataDir: () => activeProfileDataDir(),
     sharedDb: sharedOpengitDb,
-    emitEvent: broadcast,
+    eventBus: events,
   })
   cliAgentsService.setRecordingEnabled(initialSettings.agents.recordConversations)
   cliAgentsService.open()
@@ -299,15 +352,15 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   )
   const terminal = createTerminalApi({ cliAgents: cliAgentsService.terminalHooks })
   const liveServer = createLiveServerApi({
-    onChange: (servers) => broadcast('liveServer:changed', { servers }),
+    onChange: (servers) => events.publish('liveServer.changed', { servers }),
     preferredPort: initialSettings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined,
   })
   const github = createGitHubApi({
-    onHosts: (hosts) => broadcast('github:hosts', { hosts }),
+    onHosts: (hosts) => events.publish('github.hosts', { hosts }),
     accounts: githubAccounts,
     issueFilters: githubIssueFilters,
-    onIssueFiltersChanged: (repoKey, filters) => broadcast('github:issueFilters', { repoKey, filters }),
-    onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
+    onIssueFiltersChanged: (repoKey, filters) => events.publish('github.issueFilters', { repoKey, filters }),
+    onIssueCreateProgress: (progress) => events.publish('issue.createProgress', progress),
   })
   const aiBackend = createPiBackend({
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
@@ -320,7 +373,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     initialSettings: initialSettings.ai,
     storageDir: () => path.join(activeProfileDataDir(), 'chat-sessions'),
     resolveMainCheckout: (cwd) => repos.resolveMainCheckout(cwd),
-    emitEvent: broadcast,
+    eventBus: events,
   })
   // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
   const signIn: SignInRecovery = {
@@ -335,17 +388,17 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const gitApi = createGitApi({
     repos,
     signIn,
-    onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
+    onProgress: (repoPath, progress) => events.publish('git.progress', { repoPath, progress }),
     getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
     checkoutCache,
   })
   const gitlab = createGitLabApi({
-    onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
+    onIssueCreateProgress: (progress) => events.publish('issue.createProgress', progress),
   })
   const azure = createAzureApi({ accounts: azureAccounts })
   const jira = createJiraApi({
     accounts: jiraAccounts,
-    onAccountChanged: (account) => broadcast('jira:account', { account }),
+    onAccountChanged: (account) => events.publish('jira.account', { account }),
   })
 
   let updaterRef: UpdaterHandle | null = null
@@ -367,7 +420,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         lastIgnoredPatternsKey = nextIgnoredPatternsKey
         checkoutCache.invalidateAll()
       }
-      broadcast('settings:changed', settings)
+      events.publish('settings.changed', settings)
     },
     updater: {
       getState: () => updaterRef!.getState(),
@@ -392,10 +445,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
     secrets,
     openExternal: (url) => app.openExternal(url),
-    onChanged: (state) => broadcast('mcp:changed', state),
+    onChanged: (state) => events.publish('mcp.changed', state),
     onConfigChanged: (reason) => {
       void botsRef?.reloadMcpForBots(reason)
-      void secrets.list().then((state) => broadcast('secrets:changed', state)).catch(() => undefined)
+      void secrets.list().then((state) => events.publish('secrets.changed', state)).catch(() => undefined)
     },
   })
   mcpRef = mcp
@@ -425,11 +478,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         azure,
         jira,
       }),
-    emitEvent: broadcast,
+    eventBus: events,
   })
   botsRef = bots
   updaterRef = createDefaultUpdater({
-    broadcast: (state) => broadcast('update:state', state),
+    broadcast: (state) => events.publish('update.state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
     openExternal: (url) => app.openExternal(url),
     oneClickUpdates: initialSettings.previewFeatures.oneClickUpdates,
@@ -442,7 +495,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     unwatch: async (repoPath) => repos.unwatch(repoPath),
     init: (dir, options) => repos.init(dir, options),
     clone: (url, dir, options) =>
-      retryingSignIn(signIn, () => repos.clone(url, dir, options, (progress) => broadcast('git:progress', { repoPath: dir, progress }))),
+      retryingSignIn(signIn, () => repos.clone(url, dir, options, (progress) => events.publish('git.progress', { repoPath: dir, progress }))),
     lsRemote: (url, options) => retryingSignIn(signIn, () => core.lsRemote(url, options)),
   }
 
@@ -514,6 +567,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   return {
     repos,
+    events,
     queues,
     jobs,
     // Shells outlive nothing: ending them here ends the shells the panel started.
@@ -523,10 +577,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopAzureTokenRefreshTimer()
       terminal.shutdown()
       setAgentStatusListener(null)
+      setAgentStatusEventBus(null)
+      setActivityBroadcaster(null)
+      setDatabaseAlertBroadcaster(null)
       jobs.shutdown()
       queues.shutdown()
       cliAgentsService.shutdown()
-      sharedOpengitDb.close()
       databaseService.shutdown()
       liveServer.shutdown()
       chat.shutdown()
@@ -535,6 +591,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       aiBackend.shutdown()
       checkoutCache.clear()
       repos.close()
+      detachRendererBridge()
+      events.dispose()
+      sharedOpengitDb.close()
     },
   }
 }

@@ -12,6 +12,7 @@ import {
   type StoredEvent,
 } from '../src/shared/cliAgents'
 import { isUuidV7 } from '../src/shared/uuid'
+import { OPENGIT_SCHEMA_VERSION } from '../src/main/db/opengitDb'
 import { getUserVersion, openSqliteConnection } from '../src/main/db/sqlite'
 import { cleanupFixtures, createFixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -141,7 +142,7 @@ describe('opengit.sqlite CLI agent event persistence E2E', () => {
     const check = openSqliteConnection(dbPath)
     let maxSeq = 0
     try {
-      expect(getUserVersion(check)).toBe(3)
+      expect(getUserVersion(check)).toBe(OPENGIT_SCHEMA_VERSION)
       const streamRow = check.prepare('SELECT stream_id, kind FROM event_streams WHERE stream_id = ?').get(exitedAgent!.id)
       expect(streamRow).toEqual({ stream_id: exitedAgent!.id, kind: 'cli_agent' })
 
