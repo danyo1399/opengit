@@ -44,6 +44,9 @@ const botsApiMock = {
   deleteKnowledge: vi.fn(),
   listRules: vi.fn(),
   deleteRule: vi.fn(),
+  listPinnedMessages: vi.fn(),
+  setMessagePinned: vi.fn(),
+  searchMessages: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({

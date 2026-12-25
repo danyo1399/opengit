@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   BookOpen,
   BotMessageSquare,
+  ChevronDown,
   Clock,
   CornerDownRight,
   EllipsisVertical,
@@ -25,6 +26,7 @@ import {
   PinOff,
   Plus,
   Reply,
+  Search,
   Send,
   Settings,
   Square,
@@ -44,7 +46,10 @@ import {
   botAvatarColor,
   botInitials,
   formatBotMessageTime,
+  formatPinAttributionLabel,
   makeQuoteExcerpt,
+  type BotMessagePin,
+  type BotMessageSearchHit,
   type BotSummary,
 } from '@shared/bots'
 import {
@@ -55,7 +60,7 @@ import {
   parseModelRefKey,
   validReasoningEffort,
 } from '@shared/settings'
-import { api } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
@@ -78,11 +83,57 @@ import {
 } from '@renderer/components/chat/ChatTranscriptItems'
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
+import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotKnowledgeView } from './BotKnowledgeView'
 import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
+
+const SEARCH_DEBOUNCE_MS = 200
+const EMPTY_PINS: BotMessagePin[] = []
+
+function parseNumericMessageId(id: string | undefined): number | null {
+  if (!id) return null
+  const num = Number(id)
+  return Number.isInteger(num) && num > 0 ? num : null
+}
+
+/** Split an excerpt into plain and matched segments for case-insensitive search term highlighting. */
+export function highlightSearchExcerpt(
+  excerpt: string,
+  query: string,
+): Array<{ text: string; match: boolean }> {
+  if (!excerpt) return []
+  const tokens: string[] = []
+  const tokenPattern = /"([^"]+)"|(\S+)/g
+  let m: RegExpExecArray | null
+  while ((m = tokenPattern.exec(query)) !== null) {
+    const raw = (m[1] ?? m[2] ?? '').trim()
+    if (!raw || !/[\p{L}\p{N}]/u.test(raw)) continue
+    tokens.push(raw)
+  }
+  if (tokens.length === 0) return [{ text: excerpt, match: false }]
+  const unique = [...new Set(tokens)].sort((a, b) => b.length - a.length)
+  const escaped = unique.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const regex = new RegExp(`(${escaped.join('|')})`, 'gi')
+  const parts: Array<{ text: string; match: boolean }> = []
+  let lastIndex = 0
+  let hit: RegExpExecArray | null
+  while ((hit = regex.exec(excerpt)) !== null) {
+    if (hit.index > lastIndex) {
+      parts.push({ text: excerpt.slice(lastIndex, hit.index), match: false })
+    }
+    if (hit[0]) {
+      parts.push({ text: hit[0], match: true })
+    }
+    lastIndex = regex.lastIndex
+  }
+  if (lastIndex < excerpt.length) {
+    parts.push({ text: excerpt.slice(lastIndex), match: false })
+  }
+  return parts.length > 0 ? parts : [{ text: excerpt, match: false }]
+}
 
 /** Circular initials avatar for a bot, with an optional busy/approval indicator badge. */
 function BotAvatar({
@@ -143,6 +194,8 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   botName,
   botHomeDir,
   originBotName,
+  pin,
+  onTogglePin,
   onQuote,
   onJumpToMessage,
   onAnswerApproval,
@@ -158,6 +211,8 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   botName: string
   botHomeDir: string
   originBotName?: string
+  pin?: BotMessagePin
+  onTogglePin?: (messageId: number, pinned: boolean) => void
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
   onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
@@ -167,6 +222,8 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   onInspectAttachment?: (attachmentId: string) => void
   highlighted: boolean
 }) {
+  const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
+  const isPinned = Boolean(pin)
   switch (item.kind) {
     case 'user': {
       const origin = item.origin
@@ -213,6 +270,8 @@ export const BotBubbleItem = memo(function BotBubbleItem({
       if (origin?.kind === 'bot') {
         const senderName = originBotName ?? origin.botName ?? origin.botId
         const canQuote = Boolean(item.id && item.text.trim())
+        const numericId = parseNumericMessageId(item.id)
+        const canPin = Boolean(numericId && onTogglePin)
         return (
           <div
             className={cx('og-bots__row og-bots__row--origin-bot', highlighted && 'og-bots__row--highlight')}
@@ -220,12 +279,13 @@ export const BotBubbleItem = memo(function BotBubbleItem({
             data-origin="bot"
             data-origin-bot-id={origin.botId}
             data-message-id={item.id ?? ''}
+            data-pinned={isPinned ? 'true' : 'false'}
           >
             <span className="og-bots__origin-avatar" data-testid="bot-origin-avatar">
               <BotAvatar bot={{ id: origin.botId, name: senderName, busy: false, waitingApproval: false }} size="sm" />
             </span>
             <div
-              className="og-bots__bubble og-bots__bubble--origin-bot selectable"
+              className={cx('og-bots__bubble og-bots__bubble--origin-bot selectable', isPinned && 'og-bots__bubble--pinned')}
               style={{ '--og-origin-color': botAvatarColor(origin.botId) } as React.CSSProperties}
             >
               <div className="og-bots__origin-header" data-testid="bot-message-origin">
@@ -242,14 +302,126 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                 />
               ) : null}
               {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
-              {item.at !== undefined && (
+              {(item.at !== undefined || pinLabel) && (
                 <div className="og-bots__bubble-meta">
+                  {pinLabel && pin && (
+                    <span
+                      className="og-bots__msg-pin-badge"
+                      title={pinLabel}
+                      data-tip={pinLabel}
+                      aria-label={pinLabel}
+                      data-testid="bot-message-pinned-indicator"
+                      data-pinned-by-kind={pin.pinnedBy.kind}
+                    >
+                      <Pin className="og-bots__msg-pin-icon" aria-hidden />
+                    </span>
+                  )}
+                  {item.at !== undefined && (
+                    <time className="og-bots__timestamp" data-testid="bot-message-time">
+                      {formatBotMessageTime(item.at)}
+                    </time>
+                  )}
+                </div>
+              )}
+              {(canPin || canQuote || item.text.trim()) && (
+                <div className="og-bots__bubble-actions">
+                  {canPin && numericId !== null && (
+                    <button
+                      type="button"
+                      className={cx('og-bots__action-btn', isPinned && 'og-bots__action-btn--active')}
+                      aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                      data-tip={isPinned ? 'Unpin message' : 'Pin message'}
+                      data-testid="bot-pin-btn"
+                      data-pinned={isPinned ? 'true' : 'false'}
+                      onClick={() => onTogglePin!(numericId, !isPinned)}
+                    >
+                      {isPinned ? <PinOff className="og-btn__icon" aria-hidden /> : <Pin className="og-btn__icon" aria-hidden />}
+                    </button>
+                  )}
+                  {canQuote && (
+                    <button
+                      type="button"
+                      className="og-bots__action-btn"
+                      aria-label="Quote message"
+                      data-tip="Quote message"
+                      data-testid="bot-quote-btn"
+                      onClick={() =>
+                        onQuote({
+                          messageId: item.id!,
+                          author: 'user',
+                          excerpt: makeQuoteExcerpt(item.text),
+                        })
+                      }
+                    >
+                      <Reply className="og-btn__icon" aria-hidden />
+                    </button>
+                  )}
+                  {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      }
+
+      const canQuote = Boolean(item.id && item.text.trim())
+      const numericId = parseNumericMessageId(item.id)
+      const canPin = Boolean(numericId && onTogglePin)
+      return (
+        <div
+          className={cx('og-bots__row og-bots__row--user', highlighted && 'og-bots__row--highlight')}
+          data-testid="bot-message-user"
+          data-origin="user"
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <div className={cx('og-bots__bubble og-bots__bubble--user selectable', isPinned && 'og-bots__bubble--pinned')}>
+            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
+            {item.attachments?.length ? (
+              <Attachments
+                items={item.attachments}
+                onPreviewImage={onPreviewImage}
+                liveAttachmentIds={liveAttachmentIds}
+                onInspectAttachment={onInspectAttachment}
+              />
+            ) : null}
+            {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+            {(item.at !== undefined || pinLabel) && (
+              <div className="og-bots__bubble-meta">
+                {pinLabel && pin && (
+                  <span
+                    className="og-bots__msg-pin-badge"
+                    title={pinLabel}
+                    data-tip={pinLabel}
+                    aria-label={pinLabel}
+                    data-testid="bot-message-pinned-indicator"
+                    data-pinned-by-kind={pin.pinnedBy.kind}
+                  >
+                    <Pin className="og-bots__msg-pin-icon" aria-hidden />
+                  </span>
+                )}
+                {item.at !== undefined && (
                   <time className="og-bots__timestamp" data-testid="bot-message-time">
                     {formatBotMessageTime(item.at)}
                   </time>
-                </div>
-              )}
+                )}
+              </div>
+            )}
+            {(canPin || canQuote || item.text.trim()) && (
               <div className="og-bots__bubble-actions">
+                {canPin && numericId !== null && (
+                  <button
+                    type="button"
+                    className={cx('og-bots__action-btn', isPinned && 'og-bots__action-btn--active')}
+                    aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-tip={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-testid="bot-pin-btn"
+                    data-pinned={isPinned ? 'true' : 'false'}
+                    onClick={() => onTogglePin!(numericId, !isPinned)}
+                  >
+                    {isPinned ? <PinOff className="og-btn__icon" aria-hidden /> : <Pin className="og-btn__icon" aria-hidden />}
+                  </button>
+                )}
                 {canQuote && (
                   <button
                     type="button"
@@ -270,72 +442,25 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                 )}
                 {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
               </div>
-            </div>
-          </div>
-        )
-      }
-
-      const canQuote = Boolean(item.id && item.text.trim())
-      return (
-        <div
-          className={cx('og-bots__row og-bots__row--user', highlighted && 'og-bots__row--highlight')}
-          data-testid="bot-message-user"
-          data-origin="user"
-          data-message-id={item.id ?? ''}
-        >
-          <div className="og-bots__bubble og-bots__bubble--user selectable">
-            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
-            {item.attachments?.length ? (
-              <Attachments
-                items={item.attachments}
-                onPreviewImage={onPreviewImage}
-                liveAttachmentIds={liveAttachmentIds}
-                onInspectAttachment={onInspectAttachment}
-              />
-            ) : null}
-            {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
-            {item.at !== undefined && (
-              <div className="og-bots__bubble-meta">
-                <time className="og-bots__timestamp" data-testid="bot-message-time">
-                  {formatBotMessageTime(item.at)}
-                </time>
-              </div>
             )}
-            <div className="og-bots__bubble-actions">
-              {canQuote && (
-                <button
-                  type="button"
-                  className="og-bots__action-btn"
-                  aria-label="Quote message"
-                  data-tip="Quote message"
-                  data-testid="bot-quote-btn"
-                  onClick={() =>
-                    onQuote({
-                      messageId: item.id!,
-                      author: 'user',
-                      excerpt: makeQuoteExcerpt(item.text),
-                    })
-                  }
-                >
-                  <Reply className="og-btn__icon" aria-hidden />
-                </button>
-              )}
-              {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
-            </div>
           </div>
         </div>
       )
     }
     case 'assistant': {
       const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
+      const numericId = !item.streaming ? parseNumericMessageId(item.id) : null
+      const isTextAssistant = Boolean(item.text.trim() || item.error)
+      const canPin = Boolean(!item.streaming && numericId && isTextAssistant && onTogglePin)
       return (
         <div
           className={cx('og-bots__row og-bots__row--bot', highlighted && 'og-bots__row--highlight')}
           data-testid="bot-message-assistant"
           data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
         >
           <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
-          <div className="og-bots__bubble og-bots__bubble--bot selectable">
+          <div className={cx('og-bots__bubble og-bots__bubble--bot selectable', isPinned && 'og-bots__bubble--pinned')}>
             {showThinking && <ThinkingBlock item={item} testIdPrefix="bot" />}
             {item.text && (
               <MarkdownView
@@ -347,15 +472,42 @@ export const BotBubbleItem = memo(function BotBubbleItem({
               />
             )}
             {item.error && <div className="og-chat__error selectable">{item.error}</div>}
-            {item.at !== undefined && !item.streaming && (
+            {!item.streaming && (item.at !== undefined || pinLabel) && (
               <div className="og-bots__bubble-meta">
-                <time className="og-bots__timestamp" data-testid="bot-message-time">
-                  {formatBotMessageTime(item.at)}
-                </time>
+                {pinLabel && pin && (
+                  <span
+                    className="og-bots__msg-pin-badge"
+                    title={pinLabel}
+                    data-tip={pinLabel}
+                    aria-label={pinLabel}
+                    data-testid="bot-message-pinned-indicator"
+                    data-pinned-by-kind={pin.pinnedBy.kind}
+                  >
+                    <Pin className="og-bots__msg-pin-icon" aria-hidden />
+                  </span>
+                )}
+                {item.at !== undefined && (
+                  <time className="og-bots__timestamp" data-testid="bot-message-time">
+                    {formatBotMessageTime(item.at)}
+                  </time>
+                )}
               </div>
             )}
-            {!item.streaming && (canQuote || item.text.trim()) && (
+            {!item.streaming && (canPin || canQuote || item.text.trim()) && (
               <div className="og-bots__bubble-actions">
+                {canPin && numericId !== null && (
+                  <button
+                    type="button"
+                    className={cx('og-bots__action-btn', isPinned && 'og-bots__action-btn--active')}
+                    aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-tip={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-testid="bot-pin-btn"
+                    data-pinned={isPinned ? 'true' : 'false'}
+                    onClick={() => onTogglePin!(numericId, !isPinned)}
+                  >
+                    {isPinned ? <PinOff className="og-btn__icon" aria-hidden /> : <Pin className="og-btn__icon" aria-hidden />}
+                  </button>
+                )}
                 {canQuote && (
                   <button
                     type="button"
@@ -625,6 +777,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const storedKnowledgeCount = useBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
+  const pinnedMessages = useBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
+  const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const {
     showList,
     sendPrompt,
@@ -637,20 +791,34 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     answerApproval,
     setPendingQuote,
     setDraft,
+    loadBotPins,
+    setMessagePinned,
   } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
+  const [pinsPopoverOpen, setPinsPopoverOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchCommittedQuery, setSearchCommittedQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<BotMessageSearchHit[]>([])
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0)
   const [imagePreview, setImagePreview] = useState<
     | { kind: 'pending'; key: number }
     | { kind: 'message'; items: ImagePreviewItem[]; index: number }
     | null
   >(null)
+  const paneRef = useRef<HTMLDivElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const queuedListRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const pinsAnchorRef = useRef<HTMLDivElement>(null)
+  const searchSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
   const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge'>('chat')
   activeSubViewRef.current = activeSubView
@@ -720,7 +888,91 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setActiveSubView('chat')
     setImagePreview(null)
     setPendingJumpMessageId(null)
+    setPinsPopoverOpen(false)
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchCommittedQuery('')
+    setSearchResults([])
+    setSearchLoading(false)
+    setSearchError(null)
+    setSearchActiveIndex(0)
   }, [bot.id])
+
+  useEffect(() => {
+    if (!pinsLoaded && loadingBotId !== bot.id) {
+      void loadBotPins(bot.id)
+    }
+  }, [bot.id, pinsLoaded, loadingBotId, loadBotPins])
+
+  useEffect(() => {
+    if (activeSubView !== 'chat') {
+      setPinsPopoverOpen(false)
+      setSearchOpen(false)
+    }
+  }, [activeSubView])
+
+  useEffect(() => {
+    if (!pinsPopoverOpen) return
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target
+      if (target instanceof Node && pinsAnchorRef.current?.contains(target)) return
+      setPinsPopoverOpen(false)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setPinsPopoverOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [pinsPopoverOpen])
+
+  useEffect(() => {
+    if (!searchOpen) {
+      searchSeqRef.current++
+      setSearchLoading(false)
+      return
+    }
+    const trimmed = searchQuery.trim()
+    if (!trimmed) {
+      searchSeqRef.current++
+      setSearchLoading(false)
+      setSearchCommittedQuery('')
+      setSearchResults([])
+      setSearchError(null)
+      setSearchActiveIndex(0)
+      return
+    }
+    const seq = ++searchSeqRef.current
+    setSearchLoading(true)
+    setSearchError(null)
+    const timer = window.setTimeout(() => {
+      void api.bots
+        .searchMessages(bot.id, { query: trimmed, limit: 50 })
+        .then((hits) => {
+          if (searchSeqRef.current !== seq) return
+          setSearchResults(hits)
+          setSearchCommittedQuery(trimmed)
+          setSearchLoading(false)
+          setSearchError(null)
+          setSearchActiveIndex(0)
+        })
+        .catch((cause) => {
+          if (searchSeqRef.current !== seq) return
+          setSearchResults([])
+          setSearchCommittedQuery(trimmed)
+          setSearchLoading(false)
+          setSearchError(errorMessage(cause))
+          setSearchActiveIndex(0)
+        })
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [bot.id, searchOpen, searchQuery])
 
   useEffect(
     () => () => {
@@ -735,6 +987,66 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [transcript?.items, showThinkingAndTools],
   )
   const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
+  const pinByMessageId = useMemo(
+    () => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])),
+    [pinnedMessages],
+  )
+  const transcriptItemById = useMemo(() => {
+    const map = new Map<string, AgentTranscriptItem>()
+    for (const item of transcript?.items ?? []) {
+      if ((item.kind === 'user' || item.kind === 'assistant') && item.id) {
+        map.set(item.id, item)
+      }
+    }
+    return map
+  }, [transcript?.items])
+
+  const resolveMessageAuthor = useCallback(
+    (messageId: number, role: 'user' | 'assistant' | 'system'): string => {
+      if (role === 'assistant') return bot.name
+      const item = transcriptItemById.get(String(messageId))
+      if (item?.kind === 'user' && item.origin?.kind === 'bot') {
+        return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
+      }
+      return 'You'
+    },
+    [bot.name, botNameById, transcriptItemById],
+  )
+
+  const handleTogglePin = useCallback(
+    (messageId: number, pinned: boolean) => {
+      void setMessagePinned(bot.id, messageId, pinned)
+    },
+    [bot.id, setMessagePinned],
+  )
+
+  const openChatSearch = useCallback(() => {
+    switchSubView('chat')
+    setPinsPopoverOpen(false)
+    setSearchOpen(true)
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [switchSubView])
+
+  const closeChatSearch = useCallback(() => {
+    setSearchOpen(false)
+  }, [])
+
+  const toggleChatSearch = useCallback(() => {
+    if (searchOpen) {
+      closeChatSearch()
+    } else {
+      openChatSearch()
+    }
+  }, [searchOpen, closeChatSearch, openChatSearch])
+
+  const openPinnedPopover = useCallback(() => {
+    switchSubView('chat')
+    setSearchOpen(false)
+    setPinsPopoverOpen(true)
+  }, [switchSubView])
 
   useEffect(() => {
     scheduleScroll()
@@ -809,6 +1121,22 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
   }, [])
 
+  const jumpToMessageFromOverlay = useCallback(
+    (messageId: number) => {
+      const targetId = String(messageId)
+      setPinsPopoverOpen(false)
+      setSearchOpen(false)
+      if (activeSubViewRef.current !== 'chat') {
+        savedScrollRef.current = null
+        switchSubView('chat')
+        setPendingJumpMessageId(targetId)
+      } else {
+        jumpToMessage(targetId)
+      }
+    },
+    [jumpToMessage, switchSubView],
+  )
+
   const openMessageImagePreview = useCallback(
     (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index }),
     [],
@@ -837,7 +1165,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           )
         : undefined
     const messageText = matchedItem?.text.trim() ?? ''
-    if (!selected && !messageText) return
+    const numericId = parseNumericMessageId(messageId)
+    const isPinnable = Boolean(
+      numericId &&
+        matchedItem &&
+        ((isUser && matchedItem.kind === 'user' && matchedItem.origin?.kind !== 'system') ||
+          (isBot && matchedItem.kind === 'assistant' && !matchedItem.streaming && (matchedItem.text.trim() || matchedItem.error))),
+    )
+    if (!selected && !messageText && !isPinnable) return
     const items: MenuItem[] = [{ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) }]
     if (messageText) {
       items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
@@ -853,6 +1188,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             }),
         })
       }
+    }
+    if (isPinnable && numericId !== null) {
+      const currentlyPinned = pinByMessageId.has(numericId)
+      items.push({
+        label: currentlyPinned ? 'Unpin message' : 'Pin message',
+        icon: currentlyPinned ? <PinOff /> : <Pin />,
+        onSelect: () => handleTogglePin(numericId, !currentlyPinned),
+      })
     }
     openContextMenu(event, items)
   }
@@ -891,6 +1234,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const items: MenuItem[] = [
+      {
+        label: `Pinned messages (${pinnedMessages.length})`,
+        icon: <Pin />,
+        onSelect: () => openPinnedPopover(),
+      },
       {
         label: storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments',
         icon: <Paperclip />,
@@ -953,8 +1301,43 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     })
   }
 
+  const handlePaneKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return
+    if (
+      activeSubView === 'chat' &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'f'
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      openChatSearch()
+      return
+    }
+    if (event.key === 'Escape') {
+      if (searchOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        closeChatSearch()
+        return
+      }
+      if (pinsPopoverOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        setPinsPopoverOpen(false)
+      }
+    }
+  }
+
   return (
-    <div className="og-side og-side--right og-bots" data-testid="bots-pane">
+    <div
+      ref={paneRef}
+      className="og-side og-side--right og-bots"
+      data-testid="bots-pane"
+      tabIndex={-1}
+      onKeyDown={handlePaneKeyDown}
+    >
       <header className="og-bots__header">
         <IconButton
           icon={ArrowLeft}
@@ -969,6 +1352,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           {bot.name}
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={Search}
+            label="Search messages"
+            tip={platform() === 'darwin' ? 'Search messages (⌘F)' : 'Search messages (Ctrl+F)'}
+            size="sm"
+            active={searchOpen}
+            aria-pressed={searchOpen}
+            onClick={toggleChatSearch}
+            data-testid="bot-search-toggle"
+          />
           <IconButton
             icon={Paperclip}
             label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
@@ -1117,6 +1510,235 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         />
       ) : (
       <div className="og-chat__body">
+        {searchOpen && (
+          <section className="og-bots__search-panel" aria-label="Search messages" data-testid="bot-search-panel">
+            <div className="og-bots__search-bar">
+              <Search className="og-bots__search-icon" aria-hidden />
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="og-bots__search-input"
+                placeholder={`Search messages with ${bot.name}…`}
+                aria-label="Search chat messages"
+                data-testid="bot-search-input"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    closeChatSearch()
+                    return
+                  }
+                  if (event.key === 'ArrowDown' && searchResults.length > 0) {
+                    event.preventDefault()
+                    setSearchActiveIndex((prev) => (prev + 1) % searchResults.length)
+                    return
+                  }
+                  if (event.key === 'ArrowUp' && searchResults.length > 0) {
+                    event.preventDefault()
+                    setSearchActiveIndex((prev) => (prev - 1 + searchResults.length) % searchResults.length)
+                    return
+                  }
+                  if (event.key === 'Enter' && searchResults.length > 0) {
+                    event.preventDefault()
+                    const target = searchResults[searchActiveIndex] ?? searchResults[0]
+                    if (target) jumpToMessageFromOverlay(target.id)
+                  }
+                }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="og-bots__search-clear"
+                  aria-label="Clear search"
+                  data-testid="bot-search-clear"
+                  onClick={() => {
+                    setSearchQuery('')
+                    searchInputRef.current?.focus()
+                  }}
+                >
+                  <X aria-hidden />
+                </button>
+              )}
+              <IconButton
+                icon={X}
+                label="Close search"
+                tip="Close search (Esc)"
+                size="sm"
+                onClick={closeChatSearch}
+                data-testid="bot-search-close"
+              />
+            </div>
+
+            <div className="og-bots__search-body">
+              {!searchQuery.trim() ? (
+                <div className="og-bots__search-status" data-testid="bot-search-idle">
+                  Type keywords to search persisted messages in this chat.
+                </div>
+              ) : searchLoading ? (
+                <div className="og-bots__search-status" data-testid="bot-search-loading">
+                  <LoaderCircle className="og-chat__spin og-bots__search-spinner" aria-hidden />
+                  <span>Searching…</span>
+                </div>
+              ) : searchError ? (
+                <div className="og-bots__search-status og-bots__search-status--error" data-testid="bot-search-error">
+                  {searchError}
+                </div>
+              ) : searchCommittedQuery && searchResults.length === 0 ? (
+                <div className="og-bots__search-status" data-testid="bot-search-empty">
+                  No messages match &ldquo;{searchCommittedQuery}&rdquo;
+                </div>
+              ) : searchResults.length > 0 ? (
+                <ul className="og-bots__search-results" role="listbox" data-testid="bot-search-results">
+                  {searchResults.map((hit, index) => {
+                    const authorLabel = resolveMessageAuthor(hit.id, hit.role)
+                    const hitPin = pinByMessageId.get(hit.id)
+                    const active = index === searchActiveIndex
+                    const parts = highlightSearchExcerpt(hit.excerpt, searchCommittedQuery || searchQuery)
+                    return (
+                      <li key={hit.id} role="option" aria-selected={active}>
+                        <button
+                          type="button"
+                          className={cx('og-bots__search-result', active && 'og-bots__search-result--active')}
+                          data-testid="bot-search-result"
+                          data-message-id={String(hit.id)}
+                          data-active={active ? 'true' : 'false'}
+                          onMouseEnter={() => setSearchActiveIndex(index)}
+                          onClick={() => jumpToMessageFromOverlay(hit.id)}
+                        >
+                          <span className="og-bots__search-result-meta">
+                            <span className="og-bots__search-result-author">{authorLabel}</span>
+                            <span className="og-bots__search-result-right">
+                              {hitPin && (
+                                <Pin
+                                  className="og-bots__search-result-pin"
+                                  aria-label={formatPinAttributionLabel(hitPin.pinnedBy)}
+                                  data-testid="bot-search-result-pin"
+                                />
+                              )}
+                              <time className="og-bots__search-result-time">{formatBotMessageTime(hit.at)}</time>
+                            </span>
+                          </span>
+                          <span className="og-bots__search-result-excerpt">
+                            {parts.map((part, partIdx) =>
+                              part.match ? (
+                                <mark key={partIdx} className="og-bots__search-mark">
+                                  {part.text}
+                                </mark>
+                              ) : (
+                                <span key={partIdx}>{part.text}</span>
+                              ),
+                            )}
+                          </span>
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              ) : null}
+            </div>
+          </section>
+        )}
+
+        {(pinnedMessages.length > 0 || pinsPopoverOpen) && (
+          <div ref={pinsAnchorRef} className="og-bots__pinned-anchor">
+            {pinnedMessages.length > 0 && (
+              <button
+                type="button"
+                className={cx('og-bots__pinned-bar', pinsPopoverOpen && 'og-bots__pinned-bar--open')}
+                aria-expanded={pinsPopoverOpen}
+                data-testid="bot-pinned-bar"
+                onClick={() => setPinsPopoverOpen((prev) => !prev)}
+              >
+                <Pin className="og-bots__pinned-bar-icon" aria-hidden />
+                <span className="og-bots__pinned-bar-count" data-testid="bot-pinned-count">
+                  {pinnedMessages.length}
+                </span>
+                <span className="og-bots__pinned-bar-excerpt" data-testid="bot-pinned-bar-excerpt">
+                  {pinnedMessages[0].excerpt || 'Pinned message'}
+                </span>
+                <ChevronDown
+                  className={cx('og-bots__pinned-bar-chevron', pinsPopoverOpen && 'og-bots__pinned-bar-chevron--open')}
+                  aria-hidden
+                />
+              </button>
+            )}
+
+            {pinsPopoverOpen && (
+              <div
+                className="og-bots__pinned-popover"
+                role="dialog"
+                aria-label="Pinned messages"
+                data-testid="bot-pinned-popover"
+              >
+                <div className="og-bots__pinned-popover-head">
+                  <span className="og-bots__pinned-popover-title">
+                    <Pin className="og-bots__pinned-bar-icon" aria-hidden />
+                    Pinned messages ({pinnedMessages.length})
+                  </span>
+                  <IconButton
+                    icon={X}
+                    label="Close pinned messages"
+                    tip="Close (Esc)"
+                    size="sm"
+                    onClick={() => setPinsPopoverOpen(false)}
+                    data-testid="bot-pinned-popover-close"
+                  />
+                </div>
+                {pinnedMessages.length === 0 ? (
+                  <div className="og-bots__pinned-empty" data-testid="bot-pinned-empty">
+                    No pinned messages yet.
+                  </div>
+                ) : (
+                  <ul className="og-bots__pinned-list" data-testid="bot-pinned-list">
+                    {pinnedMessages.map((pin) => {
+                      const authorLabel = resolveMessageAuthor(pin.messageId, pin.role)
+                      const attributionLabel = formatPinAttributionLabel(pin.pinnedBy)
+                      return (
+                        <li
+                          key={pin.messageId}
+                          className="og-bots__pinned-item"
+                          data-testid="bot-pinned-item"
+                          data-message-id={String(pin.messageId)}
+                        >
+                          <button
+                            type="button"
+                            className="og-bots__pinned-item-main"
+                            data-testid="bot-pinned-item-jump"
+                            onClick={() => jumpToMessageFromOverlay(pin.messageId)}
+                          >
+                            <span className="og-bots__pinned-item-top">
+                              <span className="og-bots__pinned-item-author">{authorLabel}</span>
+                              <time className="og-bots__pinned-item-time">{formatBotMessageTime(pin.at)}</time>
+                            </span>
+                            <span className="og-bots__pinned-item-excerpt">{pin.excerpt || '(no text)'}</span>
+                            <span
+                              className="og-bots__pinned-item-attribution"
+                              data-testid="bot-pinned-item-attribution"
+                            >
+                              {attributionLabel}
+                            </span>
+                          </button>
+                          <IconButton
+                            icon={PinOff}
+                            label="Unpin message"
+                            tip="Unpin message"
+                            size="sm"
+                            onClick={() => handleTogglePin(pin.messageId, false)}
+                            data-testid="bot-pinned-item-unpin"
+                          />
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="og-chat__transcript-wrap">
           <div
             ref={scrollerRef}
@@ -1166,6 +1788,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               const highlighted = Boolean(
                 (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
               )
+              const numericMessageId =
+                item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+              const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
               return (
                 <BotBubbleItem
                   key={`${bot.id}:${transcriptItemKey(item, index)}`}
@@ -1175,6 +1800,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                   botName={bot.name}
                   botHomeDir={bot.homeDir}
                   originBotName={originBotName}
+                  pin={pin}
+                  onTogglePin={handleTogglePin}
                   onQuote={handleQuote}
                   onJumpToMessage={jumpToMessage}
                   onAnswerApproval={answerApproval}

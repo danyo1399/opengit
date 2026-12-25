@@ -113,6 +113,7 @@ export interface EventMap {
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']
+  'bot.pins': AppEvents['bots:pins']
   'bot.settled': BotSettledEvent
   'bot.message': BotMessageEvent
   'attachment.added': AttachmentAddedEvent

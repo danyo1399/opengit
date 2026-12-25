@@ -251,13 +251,27 @@ sub-bot messaging, inspection, and termination (preserving peer messaging
 between top-level bots). Top-level bots can also be pinned and unpinned to the
 top of the Bots sidebar list via row context menu or hover pin action (with
 pinned rows displaying a pin indicator and preserving recency order within
-pinned and unpinned groups, while sub-bots remain non-pinnable). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
+pinned and unpinned groups, while sub-bots remain non-pinnable). Within each bot
+conversation, persisted user and assistant text messages can be pinned and
+unpinned via inline bubble actions, the transcript context menu, or the bot
+retrieval tools (`list_pinned_messages`, `pin_message`, and `unpin_message`,
+persisted in schema v14 `bot_message_pins` with user/bot attribution, idempotent
+pinner preservation, server-enforced user-pin protection requiring explicit
+`unpinUserPin: true`, `bot`-scoped activity auditing, and live `bots:pins`
+broadcasts); pinned messages surface via bubble attribution indicators, a
+compact transcript pinned bar and scrollable popover with jump/highlight and
+unpin actions, and a header-menu **Pinned messages (N)** entry, alongside
+in-chat FTS5/BM25 keyword search (header trigger and `Cmd/Ctrl+F`, debounced,
+restricted to visible persisted user/assistant text including pre-compaction
+history, with keyboard `↑`/`↓`/`Enter` jump and `Esc` close). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
 stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
 rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
-stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test), `apps/desktop/tests/bots.unit.ts`,
+stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
+`apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
+`apps/desktop/tests/bot-message-pins.unit.ts`, `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,

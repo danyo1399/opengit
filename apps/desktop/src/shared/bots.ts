@@ -26,6 +26,49 @@ export type BotAttachmentExtractionStatus =
   | 'skipped'
   | 'unavailable'
 
+export type BotMessageRole = 'user' | 'assistant' | 'system'
+export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice'
+export type BotMessageSearchKind = Exclude<BotMessageKind, 'thinking'>
+
+/** Attribution recorded on a pinned bot chat message. */
+export type BotMessagePinAttribution =
+  | { kind: 'user' }
+  | { kind: 'bot'; botId: string; name: string }
+
+/** Persisted pinned message entry returned over IPC, tools, and UI. */
+export interface BotMessagePin {
+  messageId: number
+  botId: string
+  role: 'user' | 'assistant'
+  kind: 'text'
+  at: number
+  pinnedAt: number
+  pinnedBy: BotMessagePinAttribution
+  excerpt: string
+}
+
+/** Format a concise human-readable label for pin attribution ("Pinned by You" / "Pinned by <BotName>"). */
+export function formatPinAttributionLabel(pinnedBy: BotMessagePinAttribution): string {
+  return pinnedBy.kind === 'user' ? 'Pinned by You' : `Pinned by ${pinnedBy.name || pinnedBy.botId}`
+}
+
+/** Search match returned by FTS5/BM25 bot message search. */
+export interface BotMessageSearchHit {
+  id: number
+  role: BotMessageRole
+  kind: BotMessageKind
+  toolName?: string
+  at: number
+  excerpt: string
+  rank: number
+}
+
+/** Options for in-chat UI search over a bot's persisted user/assistant text messages. */
+export interface BotMessageSearchQuery {
+  query: string
+  limit?: number
+}
+
 export interface BotAttachmentRecord {
   id: string
   botId: string
@@ -618,6 +661,8 @@ export interface BotDetail {
   knowledge?: BotKnowledgeItem[]
   /** Saved rules for this bot (ordered most-recently-used / updated first; compatibility view). */
   rules?: BotRuleItem[]
+  /** Pinned chat messages for this bot ordered newest-pinned first. */
+  pins?: BotMessagePin[]
 }
 
 export interface CreateBotInput {

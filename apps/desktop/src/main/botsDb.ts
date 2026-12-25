@@ -23,6 +23,7 @@ import {
 } from '../shared/agentChat'
 import {
   BOT_RULE_MAX_PER_BOT,
+  botMessagePreview,
   isValidBotKnowledgeKind,
   normalizeSkillNameKey,
   parseBotSettingsJson,
@@ -39,6 +40,12 @@ import {
   type BotAttachmentSearchHit,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
+  type BotMessageKind,
+  type BotMessagePin,
+  type BotMessagePinAttribution,
+  type BotMessageRole,
+  type BotMessageSearchHit,
+  type BotMessageSearchKind,
   type BotRuleItem,
   type BotSettings,
 } from '../shared/bots'
@@ -54,9 +61,18 @@ import {
   type SqliteDatabase,
 } from './db/sqlite'
 
-export type BotMessageRole = 'user' | 'assistant' | 'system'
-export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice'
-export type BotMessageSearchKind = Exclude<BotMessageKind, 'thinking'>
+export type { BotMessageKind, BotMessagePin, BotMessagePinAttribution, BotMessageRole, BotMessageSearchHit, BotMessageSearchKind }
+
+export interface BotMessagePinResult {
+  pin: BotMessagePin
+  alreadyPinned: boolean
+}
+
+export interface BotMessageUnpinResult {
+  removed: boolean
+  reason?: 'not_pinned' | 'user_pin_protected'
+  pin?: BotMessagePin
+}
 
 export interface BotRecord {
   id: string
@@ -88,26 +104,20 @@ export interface BotMessageRow {
   at: number
 }
 
-export interface BotMessageSearchHit {
-  id: number
-  role: BotMessageRole
-  kind: BotMessageKind
-  toolName?: string
-  at: number
-  excerpt: string
-  rank: number
-}
-
 export interface BotMessageSearchOptions {
   query?: string
   limit?: number
   beforeMessageId?: number
   afterMessageId?: number
   role?: BotMessageRole
+  /** Optional whitelist of message roles (e.g. `['user', 'assistant']` for visible chat search). */
+  roles?: readonly BotMessageRole[]
   kind?: BotMessageSearchKind
   toolName?: string
   from?: number
   to?: number
+  /** Optional FTS5 snippet highlight markers `[start, end]`; defaults to `['[', ']']`. */
+  snippetMarkers?: readonly [string, string]
 }
 
 export interface BotAttachmentSearchOptions {
@@ -177,7 +187,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 13
+export const BOTS_SCHEMA_VERSION = 14
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -246,6 +256,51 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
     payload: String(row.payload ?? '{}'),
     searchText: typeof row.search_text === 'string' ? row.search_text : '',
     at: Number(row.at),
+  }
+}
+
+function rowToMessagePin(row: Record<string, unknown>): BotMessagePin {
+  const botId = String(row.bot_id)
+  const messageId = Number(row.message_id)
+  const at = Number(row.at)
+  const pinnedAt = Number(row.pinned_at)
+  const role: 'user' | 'assistant' = row.role === 'assistant' ? 'assistant' : 'user'
+  const pinnedBy: BotMessagePinAttribution =
+    row.pinned_by_kind === 'bot'
+      ? {
+          kind: 'bot',
+          botId:
+            typeof row.pinned_by_bot_id === 'string' && row.pinned_by_bot_id.trim()
+              ? row.pinned_by_bot_id.trim()
+              : botId,
+          name:
+            (typeof row.resolved_pinner_name === 'string' && row.resolved_pinner_name.trim()) ||
+            (typeof row.pinned_by_name === 'string' && row.pinned_by_name.trim()) ||
+            (typeof row.pinned_by_bot_id === 'string' && row.pinned_by_bot_id.trim()) ||
+            botId,
+        }
+      : { kind: 'user' }
+
+  let rawExcerpt = typeof row.search_text === 'string' ? row.search_text.trim() : ''
+  if (!rawExcerpt && typeof row.payload === 'string') {
+    const parsed = parsePersistedItem({ id: messageId, payload: row.payload, at })
+    if (parsed?.kind === 'user') {
+      rawExcerpt = parsed.text.trim() || (parsed.attachments ?? []).map((att) => att.name.trim()).filter(Boolean).join(', ')
+    } else if (parsed?.kind === 'assistant') {
+      rawExcerpt = parsed.text.trim() || parsed.error?.trim() || ''
+    }
+  }
+  const excerpt = botMessagePreview(rawExcerpt, 200)
+
+  return {
+    messageId,
+    botId,
+    role,
+    kind: 'text',
+    at,
+    pinnedAt,
+    pinnedBy,
+    excerpt,
   }
 }
 
@@ -552,6 +607,10 @@ export interface BotsDb {
   listMessages(botId: string): BotMessageRow[]
   searchMessages(botId: string, options: BotMessageSearchOptions): BotMessageSearchHit[]
   readMessage(botId: string, messageId: number): BotReadableMessage | null
+  pinMessage(botId: string, messageId: number, by: BotMessagePinAttribution, now?: number): BotMessagePinResult
+  unpinMessage(botId: string, messageId: number, options?: { unpinUserPin?: boolean }): BotMessageUnpinResult
+  listPinnedMessages(botId: string, options?: { limit?: number }): BotMessagePin[]
+  getMessagePin(botId: string, messageId: number): BotMessagePin | null
   listKnowledge(
     botId: string,
     options?: { kind?: BotKnowledgeKind; query?: string; limit?: number },
@@ -955,6 +1014,24 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 14,
+    description: 'Add bot_message_pins table and index for pinned bot chat messages with attribution',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_message_pins (
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          message_id        INTEGER NOT NULL REFERENCES bot_messages(id) ON DELETE CASCADE,
+          pinned_at         INTEGER NOT NULL,
+          pinned_by_kind    TEXT NOT NULL,
+          pinned_by_bot_id  TEXT,
+          pinned_by_name    TEXT NOT NULL,
+          PRIMARY KEY (bot_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_message_pins_bot ON bot_message_pins(bot_id, pinned_at DESC);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1050,6 +1127,71 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetMessageForBot = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
   )
+  const stmtInsertMessagePin = db.prepare(`
+    INSERT INTO bot_message_pins (bot_id, message_id, pinned_at, pinned_by_kind, pinned_by_bot_id, pinned_by_name)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `)
+  const stmtDeleteMessagePin = db.prepare('DELETE FROM bot_message_pins WHERE bot_id = ? AND message_id = ?')
+  const stmtGetMessagePin = db.prepare(`
+    SELECT
+      p.bot_id,
+      p.message_id,
+      p.pinned_at,
+      p.pinned_by_kind,
+      p.pinned_by_bot_id,
+      p.pinned_by_name,
+      pb.name AS resolved_pinner_name,
+      m.role,
+      m.kind,
+      m.at,
+      m.search_text,
+      m.payload
+    FROM bot_message_pins p
+    JOIN bot_messages m ON m.id = p.message_id AND m.bot_id = p.bot_id
+    LEFT JOIN bots pb ON pb.id = p.pinned_by_bot_id
+    WHERE p.bot_id = ? AND p.message_id = ?
+  `)
+  const stmtListMessagePins = db.prepare(`
+    SELECT
+      p.bot_id,
+      p.message_id,
+      p.pinned_at,
+      p.pinned_by_kind,
+      p.pinned_by_bot_id,
+      p.pinned_by_name,
+      pb.name AS resolved_pinner_name,
+      m.role,
+      m.kind,
+      m.at,
+      m.search_text,
+      m.payload
+    FROM bot_message_pins p
+    JOIN bot_messages m ON m.id = p.message_id AND m.bot_id = p.bot_id
+    LEFT JOIN bots pb ON pb.id = p.pinned_by_bot_id
+    WHERE p.bot_id = ?
+    ORDER BY p.pinned_at DESC, p.message_id DESC
+  `)
+  const stmtListMessagePinsLimit = db.prepare(`
+    SELECT
+      p.bot_id,
+      p.message_id,
+      p.pinned_at,
+      p.pinned_by_kind,
+      p.pinned_by_bot_id,
+      p.pinned_by_name,
+      pb.name AS resolved_pinner_name,
+      m.role,
+      m.kind,
+      m.at,
+      m.search_text,
+      m.payload
+    FROM bot_message_pins p
+    JOIN bot_messages m ON m.id = p.message_id AND m.bot_id = p.bot_id
+    LEFT JOIN bots pb ON pb.id = p.pinned_by_bot_id
+    WHERE p.bot_id = ?
+    ORDER BY p.pinned_at DESC, p.message_id DESC
+    LIMIT ?
+  `)
   const stmtFtsInsertMessage = db.prepare('INSERT INTO bot_messages_fts(rowid, search_text) VALUES (?, ?)')
   const stmtFtsDeleteMessage = db.prepare(
     "INSERT INTO bot_messages_fts(bot_messages_fts, rowid, search_text) VALUES ('delete', ?, ?)",
@@ -1407,6 +1549,15 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         filterParams.push(options.role)
         hasFilterOrBound = true
       }
+      if (options.roles !== undefined) {
+        const validRoles = options.roles.filter(
+          (r): r is BotMessageRole => r === 'user' || r === 'assistant' || r === 'system',
+        )
+        if (validRoles.length === 0) return []
+        filterClauses.push(`m.role IN (${validRoles.map(() => '?').join(', ')})`)
+        filterParams.push(...validRoles)
+        hasFilterOrBound = true
+      }
       if (options.kind !== undefined) {
         if (
           options.kind !== 'text' &&
@@ -1505,6 +1656,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         const queries = buildFtsQueries(trimmedQuery)
         if (!queries) return []
 
+        const markerStart = options.snippetMarkers?.[0] ?? '['
+        const markerEnd = options.snippetMarkers?.[1] ?? ']'
         const clauses = ['bot_messages_fts MATCH ?', 'm.bot_id = ?', ...filterClauses]
         const sql = `
           SELECT
@@ -1515,7 +1668,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             m.at,
             m.search_text,
             bm25(bot_messages_fts) AS rank,
-            snippet(bot_messages_fts, 0, '[', ']', '…', 24) AS excerpt
+            snippet(bot_messages_fts, 0, ?, ?, '…', 24) AS excerpt
           FROM bot_messages_fts
           JOIN bot_messages m ON m.id = bot_messages_fts.rowid
           WHERE ${clauses.join(' AND ')}
@@ -1523,9 +1676,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           LIMIT ?
         `
         const stmt = db.prepare(sql)
-        let rows = stmt.all(queries.strict, botId, ...filterParams, limit)
+        let rows = stmt.all(markerStart, markerEnd, queries.strict, botId, ...filterParams, limit)
         if (rows.length === 0 && queries.fallback) {
-          rows = stmt.all(queries.fallback, botId, ...filterParams, limit)
+          rows = stmt.all(markerStart, markerEnd, queries.fallback, botId, ...filterParams, limit)
         }
         return rows.map((row) => mapHitRow(row, false))
       }
@@ -1614,6 +1767,80 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             text: item.text,
           }
       }
+    },
+    pinMessage(botId, messageId, by, now = Date.now()) {
+      const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0
+      if (id <= 0) {
+        throw new Error('Provide a valid positive numeric messageId.')
+      }
+      return withTransaction(db, () => {
+        const rawMsg = stmtGetMessageForBot.get(id, botId)
+        if (!rawMsg) {
+          throw new Error(`Message #${id} was not found in this bot’s history.`)
+        }
+        const msg = rowToMessageRow(rawMsg)
+        if ((msg.role !== 'user' && msg.role !== 'assistant') || msg.kind !== 'text') {
+          if (msg.role === 'system') {
+            throw new Error(`Message #${id} cannot be pinned because system messages are not pinnable.`)
+          }
+          if (msg.kind === 'thinking') {
+            throw new Error(`Message #${id} cannot be pinned because thinking-only messages are not pinnable.`)
+          }
+          throw new Error(
+            `Message #${id} cannot be pinned because only user and assistant text messages can be pinned (got ${msg.role}/${msg.kind}).`,
+          )
+        }
+
+        const existing = stmtGetMessagePin.get(botId, id)
+        if (existing) {
+          return { pin: rowToMessagePin(existing), alreadyPinned: true }
+        }
+
+        if (by.kind === 'bot') {
+          const pinnerBotId = by.botId.trim() || botId
+          const resolvedBot = stmtGetBot.get(pinnerBotId)
+          const snapshotName =
+            by.name.trim() ||
+            (resolvedBot && typeof resolvedBot.name === 'string' ? resolvedBot.name.trim() : '') ||
+            pinnerBotId
+          stmtInsertMessagePin.run(botId, id, now, 'bot', pinnerBotId, snapshotName)
+        } else {
+          stmtInsertMessagePin.run(botId, id, now, 'user', null, '')
+        }
+
+        const created = stmtGetMessagePin.get(botId, id)
+        if (!created) {
+          throw new Error(`Failed to persist pin for message #${id}.`)
+        }
+        return { pin: rowToMessagePin(created), alreadyPinned: false }
+      })
+    },
+    unpinMessage(botId, messageId, options = {}) {
+      const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0
+      if (id <= 0) return { removed: false, reason: 'not_pinned' }
+      return withTransaction(db, () => {
+        const existing = stmtGetMessagePin.get(botId, id)
+        if (!existing) return { removed: false, reason: 'not_pinned' }
+        const pin = rowToMessagePin(existing)
+        if (pin.pinnedBy.kind === 'user' && options.unpinUserPin !== true) {
+          return { removed: false, reason: 'user_pin_protected', pin }
+        }
+        stmtDeleteMessagePin.run(botId, id)
+        return { removed: true, pin }
+      })
+    },
+    listPinnedMessages(botId, options = {}) {
+      if (options.limit !== undefined && Number.isFinite(options.limit)) {
+        const limit = Math.max(1, Math.min(100, Math.floor(options.limit)))
+        return stmtListMessagePinsLimit.all(botId, limit).map(rowToMessagePin)
+      }
+      return stmtListMessagePins.all(botId).map(rowToMessagePin)
+    },
+    getMessagePin(botId, messageId) {
+      const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0
+      if (id <= 0) return null
+      const row = stmtGetMessagePin.get(botId, id)
+      return row ? rowToMessagePin(row) : null
     },
     listKnowledge(botId, options = {}) {
       const kind = options.kind

@@ -18,6 +18,7 @@ import {
   type BotAttachmentRecord,
   type BotDetail,
   type BotKnowledgeItem,
+  type BotMessagePin,
   type BotSummary,
   type BotsDatabaseDegradedInfo,
   type CreateBotInput,
@@ -61,6 +62,10 @@ export interface BotStoreState {
   knowledgeByBot: Record<string, BotKnowledgeItem[]>
   /** Tracks which bots have loaded knowledge at least once. */
   knowledgeLoadedByBot: Record<string, boolean>
+  /** Pinned chat messages keyed by `botId` (ordered newest-pinned first). */
+  pinsByBot: Record<string, BotMessagePin[]>
+  /** Tracks which bots have loaded pinned messages at least once. */
+  pinsLoadedByBot: Record<string, boolean>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -88,6 +93,9 @@ export interface BotStoreState {
   syncBotKnowledge: (payload: { botId: string; items: BotKnowledgeItem[] }) => void
   saveBotSkill: (botId: string, input: SaveBotSkillInput) => Promise<BotKnowledgeItem>
   deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
+  loadBotPins: (botId: string) => Promise<BotMessagePin[]>
+  syncBotPins: (payload: { botId: string; pins: BotMessagePin[] }) => void
+  setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -120,6 +128,8 @@ const INITIAL_STATE = {
   attachmentsLoadedByBot: {} as Record<string, boolean>,
   knowledgeByBot: {} as Record<string, BotKnowledgeItem[]>,
   knowledgeLoadedByBot: {} as Record<string, boolean>,
+  pinsByBot: {} as Record<string, BotMessagePin[]>,
+  pinsLoadedByBot: {} as Record<string, boolean>,
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
@@ -172,6 +182,12 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
               }
             : {}),
+        ...(detail.pins !== undefined
+          ? {
+              pinsByBot: { ...state.pinsByBot, [detail.bot.id]: detail.pins },
+              pinsLoadedByBot: { ...state.pinsLoadedByBot, [detail.bot.id]: true },
+            }
+          : {}),
         error: null,
       }
     })
@@ -325,6 +341,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
         const knowledgeByBot = { ...state.knowledgeByBot }
         const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
+        const pinsByBot = { ...state.pinsByBot }
+        const pinsLoadedByBot = { ...state.pinsLoadedByBot }
         delete transcripts[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
@@ -334,6 +352,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete attachmentsLoadedByBot[botId]
         delete knowledgeByBot[botId]
         delete knowledgeLoadedByBot[botId]
+        delete pinsByBot[botId]
+        delete pinsLoadedByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -345,6 +365,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           attachmentsLoadedByBot,
           knowledgeByBot,
           knowledgeLoadedByBot,
+          pinsByBot,
+          pinsLoadedByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -484,6 +506,41 @@ export const useBots = create<BotStoreState>()((set, get) => {
       } catch (cause) {
         toast('error', 'Could not remove knowledge item', errorMessage(cause))
         return false
+      }
+    },
+
+    loadBotPins: async (botId) => {
+      try {
+        const pins = await api.bots.listPinnedMessages(botId)
+        set((state) => ({
+          pinsByBot: { ...state.pinsByBot, [botId]: pins },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+        }))
+        return pins
+      } catch (cause) {
+        toast('error', 'Could not load pinned messages', errorMessage(cause))
+        return get().pinsByBot[botId] ?? []
+      }
+    },
+
+    syncBotPins: ({ botId, pins }) => {
+      set((state) => ({
+        pinsByBot: { ...state.pinsByBot, [botId]: pins },
+        pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+      }))
+    },
+
+    setMessagePinned: async (botId, messageId, pinned) => {
+      try {
+        const pins = await api.bots.setMessagePinned(botId, messageId, pinned)
+        set((state) => ({
+          pinsByBot: { ...state.pinsByBot, [botId]: pins },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+        }))
+        return pins
+      } catch (cause) {
+        toast('error', pinned ? 'Could not pin message' : 'Could not unpin message', errorMessage(cause))
+        return null
       }
     },
 

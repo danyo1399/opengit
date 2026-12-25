@@ -21,6 +21,7 @@ import {
   skillNameError,
   type BotAttachmentRecord,
   type BotKnowledgeKind,
+  type BotMessagePinAttribution,
 } from '../shared/bots'
 import type { AgentCustomTool } from './aiBackend'
 import { hardDeleteBotKnowledge } from './botAttachmentStore'
@@ -30,6 +31,9 @@ import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolReg
 export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'bot_search_history',
   'bot_read_message',
+  'list_pinned_messages',
+  'pin_message',
+  'unpin_message',
   'add_rule',
   'list_rules',
   'remove_rule',
@@ -142,11 +146,18 @@ export interface CreateRetrievalBotToolsOptions {
   onKnowledgeChanged?: (botId: string, kind: BotKnowledgeKind) => void | Promise<void>
   /** Optional callback fired when deleting a knowledge entry cascades stored attachments. */
   onAttachmentsRemoved?: (botId: string, attachments: BotAttachmentRecord[]) => void
+  /** Optional callback fired after pinned messages change so UI panes update live. */
+  onPinsChanged?: (botId: string) => void | Promise<void>
 }
 
-/** Build the SQLite-backed retrieval, rule, and skill `BotTool` definitions. */
+function formatPinAttributionForTool(pinnedBy: BotMessagePinAttribution): string {
+  if (pinnedBy.kind === 'user') return 'user'
+  return `bot "${pinnedBy.name}" (${pinnedBy.botId})`
+}
+
+/** Build the SQLite-backed retrieval, pin, rule, and skill `BotTool` definitions. */
 export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions): BotTool[] {
-  const { getDb, getLatestMessageId, onRulesChanged, onKnowledgeChanged, onAttachmentsRemoved } = options
+  const { getDb, getLatestMessageId, onRulesChanged, onKnowledgeChanged, onAttachmentsRemoved, onPinsChanged } = options
 
   const searchHistoryTool: BotTool = {
     name: 'bot_search_history',
@@ -448,6 +459,204 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       return {
         text: sections.join('\n\n'),
         details: { found: true, message },
+      }
+    },
+  }
+
+  const listPinnedMessagesTool: BotTool = {
+    name: 'list_pinned_messages',
+    label: 'List pinned messages',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List pinned messages in this conversation with attribution and excerpts',
+    description:
+      'List pinned messages in this bot’s own conversation ordered newest-pinned first. Returns each pin’s numeric messageId, role, message timestamp (at), pinnedAt, pinnedBy attribution (user vs bot name/id), and a short excerpt. Call bot_read_message(messageId) when you need the full message content, and inspect pinnedBy before calling unpin_message (user-pinned messages are protected).',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of pinned messages to return (1–100, default 50).',
+          minimum: 1,
+          maximum: 100,
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const limit = optionalInt(params.limit)
+      return limit !== undefined ? `limit ${Math.max(1, Math.min(100, limit))}` : 'recent'
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const rawLimit = optionalInt(params.limit)
+      const limit = rawLimit === undefined ? 50 : Math.max(1, Math.min(100, rawLimit))
+      const pins = getDb().listPinnedMessages(ctx.botId, { limit })
+
+      if (pins.length === 0) {
+        return {
+          text: 'No pinned messages in this conversation.',
+          details: { count: 0, pins: [] },
+        }
+      }
+
+      const lines = pins.map((pin) => {
+        const msgTs = new Date(pin.at).toISOString()
+        const pinTs = new Date(pin.pinnedAt).toISOString()
+        const byLabel = formatPinAttributionForTool(pin.pinnedBy)
+        const excerpt = pin.excerpt.replace(/\s+/g, ' ').trim()
+        return `- id: ${pin.messageId} | ${msgTs} | ${pin.role} | pinned ${pinTs} by ${byLabel}: ${excerpt}`
+      })
+      return {
+        text: `Found ${pins.length} pinned ${pins.length === 1 ? 'message' : 'messages'} (use bot_read_message for full content):\n${lines.join('\n')}`,
+        details: { count: pins.length, pins },
+      }
+    },
+  }
+
+  const pinMessageTool: BotTool = {
+    name: 'pin_message',
+    label: 'Pin message',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Pin an important user or assistant text message in this conversation by messageId',
+    description:
+      'Pin a persisted user or assistant text message in this bot’s own conversation by its numeric messageId, recording this bot as the pinner. System, thinking-only, tool, approval, and notice messages cannot be pinned. Idempotent: if the message is already pinned, leaves the original pinner intact and returns the existing pin.',
+    parameters: {
+      type: 'object',
+      properties: {
+        messageId: {
+          type: 'integer',
+          description: 'The numeric ID of the user or assistant text message to pin.',
+        },
+      },
+      required: ['messageId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return params.messageId !== undefined ? `#${String(params.messageId)}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const messageId = optionalInt(params.messageId)
+      if (messageId === undefined || messageId <= 0) {
+        return { text: 'Provide a valid positive numeric messageId.', details: { pinned: false }, isError: true }
+      }
+
+      const db = getDb()
+      const botName = ctx.botName?.trim() || db.getBot(ctx.botId)?.name?.trim() || ctx.botId
+      try {
+        const result = db.pinMessage(ctx.botId, messageId, {
+          kind: 'bot',
+          botId: ctx.botId,
+          name: botName,
+        })
+        const byLabel = formatPinAttributionForTool(result.pin.pinnedBy)
+        if (!result.alreadyPinned) {
+          await onPinsChanged?.(ctx.botId)
+        }
+        return {
+          text: result.alreadyPinned
+            ? `Message #${result.pin.messageId} is already pinned (pinned by ${byLabel}).`
+            : `Pinned message #${result.pin.messageId} (pinned by ${byLabel}): ${result.pin.excerpt}`,
+          activityDetail: result.alreadyPinned
+            ? `Message #${result.pin.messageId} already pinned (${byLabel})`
+            : `Pinned message #${result.pin.messageId}`,
+          details: {
+            pinned: true,
+            alreadyPinned: result.alreadyPinned,
+            pin: result.pin,
+            pinnedBy: result.pin.pinnedBy,
+          },
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return {
+          text: message,
+          details: { pinned: false, messageId },
+          isError: true,
+        }
+      }
+    },
+  }
+
+  const unpinMessageTool: BotTool = {
+    name: 'unpin_message',
+    label: 'Unpin message',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Unpin a pinned message in this conversation by messageId',
+    description:
+      'Unpin a pinned message in this bot’s own conversation by its numeric messageId. Bot-created pins can be unpinned normally. User-pinned messages are protected and will be refused unless unpinUserPin: true is explicitly passed — only set unpinUserPin: true when the user explicitly asked you to unpin that message.',
+    parameters: {
+      type: 'object',
+      properties: {
+        messageId: {
+          type: 'integer',
+          description: 'The numeric ID of the pinned message to unpin.',
+        },
+        unpinUserPin: {
+          type: 'boolean',
+          description:
+            'Must be set to true to unpin a message that was pinned by the user. Only set this when the user explicitly asked to unpin it.',
+        },
+      },
+      required: ['messageId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return params.messageId !== undefined ? `#${String(params.messageId)}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const messageId = optionalInt(params.messageId)
+      if (messageId === undefined || messageId <= 0) {
+        return { text: 'Provide a valid positive numeric messageId.', details: { removed: false }, isError: true }
+      }
+      const unpinUserPin = params.unpinUserPin === true
+      const result = getDb().unpinMessage(ctx.botId, messageId, { unpinUserPin })
+      if (!result.removed) {
+        if (result.reason === 'user_pin_protected') {
+          return {
+            text: `Cannot unpin message #${messageId} because it was pinned by the user. Only call unpin_message with unpinUserPin: true when the user explicitly asked you to unpin it.`,
+            activityDetail: `Refused to unpin user-pinned message #${messageId}`,
+            details: {
+              removed: false,
+              reason: 'user_pin_protected',
+              pin: result.pin,
+              pinnedBy: result.pin?.pinnedBy,
+            },
+            isError: true,
+          }
+        }
+        return {
+          text: `Message #${messageId} is not currently pinned in this conversation.`,
+          details: { removed: false, reason: 'not_pinned', messageId },
+          isError: true,
+        }
+      }
+      await onPinsChanged?.(ctx.botId)
+      const byLabel = result.pin ? formatPinAttributionForTool(result.pin.pinnedBy) : 'unknown'
+      return {
+        text: `Unpinned message #${messageId} (previously pinned by ${byLabel}).`,
+        activityDetail: `Unpinned message #${messageId}`,
+        details: {
+          removed: true,
+          pin: result.pin,
+          pinnedBy: result.pin?.pinnedBy,
+        },
       }
     },
   }
@@ -950,6 +1159,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
   return [
     searchHistoryTool,
     readMessageTool,
+    listPinnedMessagesTool,
+    pinMessageTool,
+    unpinMessageTool,
     addRuleTool,
     listRulesTool,
     removeRuleTool,

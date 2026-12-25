@@ -154,6 +154,9 @@ import type {
   BotKnowledgeItem,
   BotKnowledgeListOptions,
   BotListInfo,
+  BotMessagePin,
+  BotMessageSearchHit,
+  BotMessageSearchQuery,
   BotPromptOptions,
   BotRuleItem,
   BotSummary,
@@ -1010,6 +1013,12 @@ export interface BotsApi {
   listRules(botId: string): Promise<BotRuleItem[]>
   /** Permanently delete a saved rule for a bot (thin compatibility wrapper over `deleteKnowledge`). */
   deleteRule(botId: string, ruleId: number): Promise<boolean>
+  /** List pinned chat messages for a bot ordered newest-pinned first. */
+  listPinnedMessages(botId: string): Promise<BotMessagePin[]>
+  /** Pin or unpin a persisted user/assistant text message in a bot's chat (UI user action; unpin always allowed). */
+  setMessagePinned(botId: string, messageId: number, pinned: boolean): Promise<BotMessagePin[]>
+  /** Search a bot's persisted visible user/assistant text messages via FTS5/BM25 (max 50). */
+  searchMessages(botId: string, options: BotMessageSearchQuery): Promise<BotMessageSearchHit[]>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

@@ -1526,6 +1526,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'bot.list': 'bots:list',
   'bot.attachments': 'bots:attachments',
   'bot.knowledge': 'bots:knowledge',
+  'bot.pins': 'bots:pins',
   'github.hosts': 'github:hosts',
   'github.issueFilters': 'github:issueFilters',
   'issue.createProgress': 'issue:createProgress',

@@ -45,6 +45,7 @@ import {
   type BotDetail,
   type BotKnowledgeListOptions,
   type BotListInfo,
+  type BotMessageSearchQuery,
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
@@ -234,7 +235,7 @@ export interface CreateBotsApiOptions {
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
   /** Optional broadcaster override for unit tests outside Electron. */
-  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -334,7 +335,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
-  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge'>(
+  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
@@ -347,6 +348,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.attachments', payload as AppEvents['bots:attachments'])
       } else if (event === 'bots:knowledge') {
         options.eventBus.publish('bot.knowledge', payload as AppEvents['bots:knowledge'])
+      } else if (event === 'bots:pins') {
+        options.eventBus.publish('bot.pins', payload as AppEvents['bots:pins'])
       }
     }
     if (options.emitEvent) {
@@ -814,6 +817,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       options.eventBus?.publish('rule.changed', { botId, items })
     } catch (error) {
       log.warn('failed to broadcast bot knowledge', { botId, error })
+    }
+  }
+
+  function broadcastPins(botId: string): void {
+    if (closed || !db) return
+    try {
+      const pins = db.listPinnedMessages(botId)
+      emitAppEvent('bots:pins', { botId, pins })
+    } catch (error) {
+      log.warn('failed to broadcast bot message pins', { botId, error })
     }
   }
 
@@ -2155,6 +2168,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           for (const att of removed) abortExtraction(att.id)
           broadcastAttachments(id)
         },
+        onPinsChanged: (id) => {
+          broadcastPins(id)
+        },
       })
       const liveHandlePrepareImage = (targetBotId?: string) => {
         const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
@@ -2443,6 +2459,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       attachments: store.listAttachments(botId).map(toAttachmentSummary),
       knowledge: store.listKnowledge(botId),
       rules: store.listRules(botId),
+      pins: store.listPinnedMessages(botId),
     }
   }
 
@@ -2538,6 +2555,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (closed || !db) break
           await syncBotAgentsMd(child, store)
         }
+        broadcastPins(updated.id)
       }
 
       const live = resolvedLive.get(botId)
@@ -3041,6 +3059,72 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       await syncBotAgentsMd(botRecord, store)
       return true
     },
+
+    async listPinnedMessages(botId: string) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      return store.listPinnedMessages(botId)
+    },
+
+    async setMessagePinned(botId: string, messageId: number, pinned: boolean) {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      if (pinned) {
+        const result = store.pinMessage(botId, messageId, { kind: 'user' }, startedAt)
+        if (!result.alreadyPinned) {
+          recordActivity({
+            scope: 'bot',
+            botId,
+            repoPath: null,
+            at: startedAt,
+            label: 'User: Pin message',
+            detail: `Pinned message #${result.pin.messageId} in ${botRecord.name}`,
+            durationMs: Math.max(0, now() - startedAt),
+            ok: true,
+            error: '',
+          })
+          broadcastPins(botId)
+        }
+      } else {
+        const result = store.unpinMessage(botId, messageId, { unpinUserPin: true })
+        if (result.removed) {
+          recordActivity({
+            scope: 'bot',
+            botId,
+            repoPath: null,
+            at: startedAt,
+            label: 'User: Unpin message',
+            detail: `Unpinned message #${messageId} in ${botRecord.name}`,
+            durationMs: Math.max(0, now() - startedAt),
+            ok: true,
+            error: '',
+          })
+          broadcastPins(botId)
+        }
+      }
+      return store.listPinnedMessages(botId)
+    },
+
+    async searchMessages(botId: string, queryOptions: BotMessageSearchQuery) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      const query = typeof queryOptions?.query === 'string' ? queryOptions.query.trim() : ''
+      if (!query) return []
+      const rawLimit = queryOptions?.limit
+      const limit =
+        typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(50, Math.floor(rawLimit)))
+          : 50
+      return store.searchMessages(botId, {
+        query,
+        limit,
+        roles: ['user', 'assistant'],
+        kind: 'text',
+        snippetMarkers: ['', ''],
+      })
+    },
   }
 
   if (options.toolCatalog) {
@@ -3077,6 +3161,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (removed.length === 0) return
         for (const att of removed) abortExtraction(att.id)
         broadcastAttachments(id)
+      },
+      onPinsChanged: (id) => {
+        broadcastPins(id)
       },
     })
     registerAttachmentBotTools(sharedCatalog, {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '@shared/agentChat'
-import { defaultBotSettings, type BotDetail, type BotListInfo, type BotSummary, type MessageQuote } from '@shared/bots'
+import { defaultBotSettings, type BotDetail, type BotListInfo, type BotMessagePin, type BotSummary, type MessageQuote } from '@shared/bots'
 
 const botsApiMock = {
   list: vi.fn<() => Promise<BotListInfo>>(),
@@ -26,6 +26,9 @@ const botsApiMock = {
   deleteKnowledge: vi.fn(),
   listRules: vi.fn(),
   deleteRule: vi.fn(),
+  listPinnedMessages: vi.fn(),
+  setMessagePinned: vi.fn(),
+  searchMessages: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -404,5 +407,64 @@ describe('botStore', () => {
     botsApiMock.setPinned.mockRejectedValueOnce(new Error('Sub-bots cannot be pinned.'))
     expect(await useBots.getState().setBotPinned('child-1', true)).toBeNull()
     expect(toastMock).toHaveBeenCalledWith('error', 'Could not pin bot', 'Sub-bots cannot be pinned.')
+  })
+
+  it('hydrates pinned messages on openBot, syncs live bots:pins events, toggles pins, and cleans up on delete', async () => {
+    const bot = makeBot({ id: 'bot-pin-sync', name: 'PinBot' })
+    const initialPin: BotMessagePin = {
+      messageId: 10,
+      botId: bot.id,
+      role: 'assistant',
+      kind: 'text',
+      at: 2000,
+      pinnedAt: 3000,
+      pinnedBy: { kind: 'user' },
+      excerpt: 'Remember WAL mode',
+    }
+    const botPin: BotMessagePin = {
+      messageId: 12,
+      botId: bot.id,
+      role: 'user',
+      kind: 'text',
+      at: 2500,
+      pinnedAt: 4000,
+      pinnedBy: { kind: 'bot', botId: bot.id, name: 'PinBot' },
+      excerpt: 'Ship on Friday',
+    }
+
+    botsApiMock.open.mockResolvedValueOnce({
+      bot,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+      pins: [initialPin],
+    })
+
+    await useBots.getState().openBot(bot.id)
+    expect(useBots.getState().pinsLoadedByBot[bot.id]).toBe(true)
+    expect(useBots.getState().pinsByBot[bot.id]).toEqual([initialPin])
+
+    // Live bots:pins event updates store immediately.
+    useBots.getState().syncBotPins({ botId: bot.id, pins: [botPin, initialPin] })
+    expect(useBots.getState().pinsByBot[bot.id]).toEqual([botPin, initialPin])
+
+    // UI pin/unpin calls api.bots.setMessagePinned and stores returned list.
+    botsApiMock.setMessagePinned.mockResolvedValueOnce([initialPin])
+    const afterUnpin = await useBots.getState().setMessagePinned(bot.id, 12, false)
+    expect(botsApiMock.setMessagePinned).toHaveBeenCalledWith(bot.id, 12, false)
+    expect(afterUnpin).toEqual([initialPin])
+    expect(useBots.getState().pinsByBot[bot.id]).toEqual([initialPin])
+
+    // Failure surfaces an error toast.
+    botsApiMock.setMessagePinned.mockRejectedValueOnce(new Error('Message #99 cannot be pinned.'))
+    expect(await useBots.getState().setMessagePinned(bot.id, 99, true)).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not pin message', 'Message #99 cannot be pinned.')
+
+    // Deleting bot clears pinned message state.
+    botsApiMock.delete.mockResolvedValueOnce(undefined)
+    await useBots.getState().deleteBot(bot.id)
+    expect(useBots.getState().pinsByBot[bot.id]).toBeUndefined()
+    expect(useBots.getState().pinsLoadedByBot[bot.id]).toBeUndefined()
   })
 })

@@ -456,6 +456,7 @@ function App() {
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
+  useAppEvent('bots:pins', (payload) => useBots.getState().syncBotPins(payload))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('mcp:changed', (state) => useMcp.getState().receive(state))

@@ -357,6 +357,9 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(registry.names({ category: 'retrieval' })).toEqual([
       'bot_search_history',
       'bot_read_message',
+      'list_pinned_messages',
+      'pin_message',
+      'unpin_message',
       'add_rule',
       'list_rules',
       'remove_rule',
@@ -901,7 +904,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(13)
+    expect(BOTS_SCHEMA_VERSION).toBe(14)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }
