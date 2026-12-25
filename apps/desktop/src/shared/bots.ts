@@ -460,7 +460,7 @@ export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
 export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = true
 export const DEFAULT_BOT_SHOW_THINKING_AND_TOOLS = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
-  'Preserve durable rules — user preferences, standing instructions, decisions, constraints, and recurring names or entities — in the summary so the resumed conversation retains key context without re-sending older turns.'
+  'Preserve only stable cross-session context — user preferences, standing instructions, enduring constraints or conventions, recurring entities, and reference facts — in the summary so the resumed conversation retains key context without re-sending older turns. Do not preserve feature/issue specs, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details as rules.'
 export const BOT_RULE_MAX_PER_BOT = 500
 export const BOT_RULE_PROMPT_MAX_ITEMS = 50
 export const BOT_RULE_PROMPT_MAX_TOKENS = 4_000
@@ -737,7 +737,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '## Conversation history and rules',
       '',
       '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
-      '- Rules are how you remember durable context across sessions (preferences, standing instructions, decisions, entities, and reference facts). Save them with `add_rule` as concise, standalone statements — do not save open questions, deliberation notes, or issue-design logs. Current rules are listed under `## Rules`; keep them clean with `list_rules` and `remove_rule`.',
+      '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; clean with `list_rules`/`remove_rule`.',
       '- Skills are reusable, on-demand instructions (and optional attached reference files or scripts) stored separately from rules and never listed in this file; search them with `list_skills`, load with `get_skill`, save taught repeatable procedures with `add_skill`, and remove obsolete ones with `remove_skill`.',
     ].join('\n'),
   )

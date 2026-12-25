@@ -838,7 +838,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     expect(resumePhaseOrder).toEqual(['compaction', 'large_prompt'])
     expect(resumeCompactionReq).not.toBeNull()
-    expect(resumeCompactionReq!.lastUser).toContain('Preserve durable rules — user preferences')
+    expect(resumeCompactionReq!.lastUser).toContain('Preserve only stable cross-session context — user preferences')
     expect(largeResumePromptReq).not.toBeNull()
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('Compacted idle summary preserved.'))).toBe(true)
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('COLD-CACHE-SECRET-8821'))).toBe(false)

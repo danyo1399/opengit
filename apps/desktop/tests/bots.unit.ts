@@ -361,11 +361,22 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('add_rule')
     expect(rendered).toContain('list_rules')
     expect(rendered).toContain('remove_rule')
-    expect(rendered).toContain('remember durable context across sessions')
-    expect(rendered).toContain('preferences, standing instructions, decisions, entities, and reference facts')
+    expect(rendered).toContain('stable cross-session context only')
+    expect(rendered).toContain('preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts')
     expect(rendered).toContain('concise, standalone statements')
-    expect(rendered).toContain('do not save open questions, deliberation notes, or issue-design logs')
-    expect(rendered).toContain('Current rules are listed under `## Rules`; keep them clean with `list_rules` and `remove_rule`.')
+    expect(rendered).toContain('future unrelated sessions')
+    expect(rendered).toContain('issues/docs/attachments')
+    expect(rendered).toContain('never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure)')
+    expect(rendered).toContain('Listed under `## Rules`; clean with `list_rules`/`remove_rule`.')
+    expect(rendered).not.toContain('remember durable context')
+    expect(rendered).not.toContain('project decisions')
+
+    // Resume compaction instructions align with the same rule policy.
+    expect(BOT_RESUME_COMPACTION_INSTRUCTIONS).toContain('stable cross-session context')
+    expect(BOT_RESUME_COMPACTION_INSTRUCTIONS).toContain('user preferences, standing instructions, enduring constraints or conventions, recurring entities, and reference facts')
+    expect(BOT_RESUME_COMPACTION_INSTRUCTIONS).toContain('Do not preserve feature/issue specs, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details as rules.')
+    expect(BOT_RESUME_COMPACTION_INSTRUCTIONS).not.toContain('decisions')
+    expect(BOT_RESUME_COMPACTION_INSTRUCTIONS).not.toContain('durable rules')
     expect(rendered).toContain('\n\n## Attachments\n\n')
     expect(rendered).toContain('`attachments/` in your home folder')
     expect(rendered).toContain('<attachments-manifest>')
@@ -2623,7 +2634,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     await t3
 
     expect(requestOrder).toEqual(['compaction', 'resumed_prompt'])
-    expect(compactionPromptText).toContain('Preserve durable rules — user preferences')
+    expect(compactionPromptText).toContain('Preserve only stable cross-session context — user preferences')
     expect(resumedTurnPayload).toContain('Durable preferences preserved.')
     expect(resumedTurnPayload).not.toContain('NEBULA-7711')
 

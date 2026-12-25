@@ -460,16 +460,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Save or update a concise, standalone durable rule (user preference, standing instruction, decision, entity, or reference fact)',
+      'Save or update a concise, standalone rule for stable cross-session context only (user preference, standing instruction, enduring constraint/convention, recurring entity, or reference fact — not specs, plans, or task details)',
     description:
-      'Save a durable rule for this bot as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use to remember user preferences, standing instructions, project decisions, recurring names or entities, and reference facts (repo paths, project keys, procedures) across sessions. Do not save open questions, deliberation notes, or issue-design logs; use list_rules and remove_rule to clean up outdated or obsolete rules.',
+      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules and remove_rule to clean up outdated or obsolete rules.',
     parameters: {
       type: 'object',
       properties: {
         content: {
           type: 'string',
           description:
-            'Concise, standalone statement (one or two sentences) of the durable rule to save — not open questions, deliberation notes, or issue-design logs.',
+            'Concise, standalone statement (one or two sentences) of stable cross-session context only (user preference, standing instruction, enduring constraint/convention, recurring entity, or reference fact) — never feature/issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or duplicates of issues/docs/attachments.',
         },
         sourceMessageId: {
           type: 'integer',

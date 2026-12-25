@@ -1423,23 +1423,31 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
 
     const addB = registry.buildSessionToolSet({ botId: 'bot-b', homeDir: dir }).customTools.find((t) => t.name === 'add_rule')!
 
-    // Parameter schemas omit kind, and add_rule metadata enforces concise standalone durable statements.
+    // Parameter schemas omit kind, and add_rule metadata enforces concise standalone stable cross-session rules.
     const addRuleMeta = (registry.get('add_rule') as { tool: BotTool }).tool
     expect(addRuleMeta.parameters).not.toHaveProperty('properties.kind')
     expect((registry.get('list_rules') as { tool: BotTool }).tool.parameters).not.toHaveProperty('properties.kind')
-    expect(addRuleMeta.promptSnippet).toContain('concise, standalone durable rule')
+    expect(addRuleMeta.promptSnippet).toContain('concise, standalone rule for stable cross-session context only')
     expect(addRuleMeta.promptSnippet).toContain('user preference')
+    expect(addRuleMeta.promptSnippet).toContain('enduring constraint/convention')
     expect(addRuleMeta.promptSnippet).toContain('reference fact')
+    expect(addRuleMeta.promptSnippet).toContain('not specs, plans, or task details')
+    expect(addRuleMeta.promptSnippet).not.toContain('decision')
+    expect(addRuleMeta.description).toContain('stable cross-session context only')
     expect(addRuleMeta.description).toContain('concise, standalone statement (one or two sentences)')
     expect(addRuleMeta.description).toContain('upserting matching rules instead of duplicating')
-    expect(addRuleMeta.description).toContain('user preferences')
-    expect(addRuleMeta.description).toContain('reference facts')
-    expect(addRuleMeta.description).toContain('Do not save open questions, deliberation notes, or issue-design logs')
+    expect(addRuleMeta.description).toContain('user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts')
+    expect(addRuleMeta.description).toContain('future sessions unrelated to the current task')
+    expect(addRuleMeta.description).toContain('not already recorded in a GitHub issue, doc, or attachment')
+    expect(addRuleMeta.description).toContain('not a feature spec, design, or narrative')
+    expect(addRuleMeta.description).toContain('Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details')
+    expect(addRuleMeta.description).toContain('when unsure, skip adding a rule')
+    expect(addRuleMeta.description).not.toContain('project decisions')
     const contentParam = (
       addRuleMeta.parameters as { properties?: { content?: { description?: string } } }
     ).properties?.content?.description
-    expect(contentParam).toContain('Concise, standalone statement (one or two sentences)')
-    expect(contentParam).toContain('not open questions, deliberation notes, or issue-design logs')
+    expect(contentParam).toContain('Concise, standalone statement (one or two sentences) of stable cross-session context only')
+    expect(contentParam).toContain('never feature/issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or duplicates of issues/docs/attachments')
 
     const added1 = await addA.execute({ content: 'Prefer pnpm' })
     expect(added1.text).toMatch(/^Saved rule #\d+: Prefer pnpm$/)
