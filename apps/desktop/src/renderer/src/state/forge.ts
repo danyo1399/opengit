@@ -82,6 +82,8 @@ export interface ForgeApi extends Proposals {
   moveIssueTo?(path: string, number: number, state: string): Promise<IssueDetails>
   /** Update an issue's title, description, labels, or assignees. */
   updateIssue?(path: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Permanently delete an issue (or move to the recycle bin on Azure DevOps). */
+  deleteIssue?(path: string, number: number): Promise<IssueDetails>
   /** Available labels and assignees for editing an issue. */
   issueEditOptions?(path: string, number: number): Promise<IssueEditOptions>
   createIssue(path: string, input: CreateIssueInput): Promise<IssueDetails>
@@ -143,6 +145,7 @@ const GITHUB: ForgeApi = {
   commentOnIssue: (path, number, body) => api.github.commentOnIssue(path, number, body),
   setIssueState: (path, number, state) => api.github.setIssueState(path, number, state),
   updateIssue: (path, number, input) => api.github.updateIssue(path, number, input),
+  deleteIssue: (path, number) => api.github.deleteIssue(path, number),
   issueEditOptions: (path, number) => api.github.issueEditOptions(path, number),
   createIssue: (path, input) => api.github.createIssue(path, input),
   issueMetadata: (path) => api.github.issueMetadata(path),
@@ -218,6 +221,7 @@ const GITLAB: ForgeApi = {
   // GitLab says "opened" for what the app, and GitHub, call open.
   setIssueState: (path, number, state) => api.gitlab.setIssueState(path, number, state === 'open' ? 'opened' : 'closed'),
   updateIssue: (path, number, input) => api.gitlab.updateIssue(path, number, input),
+  deleteIssue: (path, number) => api.gitlab.deleteIssue(path, number),
   issueEditOptions: (path, number) => api.gitlab.issueEditOptions(path, number),
   createIssue: (path, input) => api.gitlab.createIssue(path, input),
   supportsIssueLabels: true,
@@ -272,6 +276,7 @@ const AZURE: ForgeApi = {
   // Where each project names its own states, a work item is moved to one of them rather than closed or reopened.
   moveIssueTo: (path, number, state) => api.azure.moveWorkItem(path, number, state),
   updateIssue: (path, number, input) => api.azure.updateIssue(path, number, input),
+  deleteIssue: (path, number) => api.azure.deleteIssue(path, number),
   issueEditOptions: (path, number) => api.azure.issueEditOptions(path, number),
   createIssue: (path, input) => api.azure.createIssue(path, input),
 }
@@ -342,6 +347,8 @@ export interface IssueSource {
   moveIssueTo?(ref: string, name: string): Promise<IssueDetails>
   /** Update the issue's title, description, labels, or assignees. */
   updateIssue?(ref: string, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Permanently delete the issue (or move to the recycle bin on Azure DevOps). Absent when deletion is unsupported (e.g. Trello). */
+  deleteIssue?(ref: string, options?: { deleteSubtasks?: boolean }): Promise<IssueDetails>
   /** Available labels and assignees for editing the issue. */
   issueEditOptions?(ref: string): Promise<IssueEditOptions>
 }
@@ -358,6 +365,7 @@ export function issueSource(forge: ForgeApi, path: string): IssueSource {
     ...(forge.setIssueState ? { setIssueState: (ref, state) => forge.setIssueState!(path, Number(ref), state) } : {}),
     ...(forge.moveIssueTo ? { moveIssueTo: (ref, name) => forge.moveIssueTo!(path, Number(ref), name) } : {}),
     ...(forge.updateIssue ? { updateIssue: (ref, input) => forge.updateIssue!(path, Number(ref), input) } : {}),
+    ...(forge.deleteIssue ? { deleteIssue: (ref) => forge.deleteIssue!(path, Number(ref)) } : {}),
     ...(forge.issueEditOptions ? { issueEditOptions: (ref) => forge.issueEditOptions!(path, Number(ref)) } : {}),
   }
 }
@@ -371,6 +379,7 @@ const JIRA: IssueSource = {
   commentOnIssue: (ref, body) => api.jira.commentOnWorkItem(ref, body),
   moveIssueTo: (ref, state) => api.jira.transitionWorkItem(ref, state),
   updateIssue: (ref, input) => api.jira.updateWorkItem(ref, input),
+  deleteIssue: (ref, options) => api.jira.deleteIssue(ref, options),
   issueEditOptions: (ref) => api.jira.workItemEditOptions(ref),
 }
 

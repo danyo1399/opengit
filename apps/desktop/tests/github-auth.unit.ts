@@ -50,6 +50,7 @@ import {
   hasGitHubAttachmentUrl,
   resolveGitHubAttachmentUrls,
   updateIssue,
+  deleteIssue,
   listIssueEditOptions,
 } from '../src/main/githubClient'
 import {
@@ -686,6 +687,37 @@ describe('the GitHub API, asked with a token', () => {
     }))
     await expect(markPullRequestReadyForReview(tokenRequester(credential), 'octocat/demo', 4, 'PR_kwDO123')).rejects.toSatisfy(
       (error: unknown) => error instanceof GitHubRequestError && error.message.includes('Viewer does not have permission.'),
+    )
+  })
+
+  it('deletes an issue via GraphQL by looking up its node ID and invoking deleteIssue', async () => {
+    answers.set('graphql', (body) => {
+      if (String(body.query).includes('mutation($issueId: ID!)')) {
+        return { json: { data: { deleteIssue: { repository: { nameWithOwner: 'octocat/demo' } } } } }
+      }
+      return { json: { data: { repository: { issue: { id: 'I_kwDOissue7' } } } } }
+    })
+    await deleteIssue(tokenRequester(credential), 'octocat/demo', 7)
+    expect(asked).toHaveLength(2)
+    expect(asked[0].path).toBe('/graphql')
+    expect(asked[0].body.variables).toEqual({ owner: 'octocat', name: 'demo', number: 7 })
+    expect(String(asked[1].body.query)).toContain('deleteIssue(input: { issueId: $issueId })')
+    expect(asked[1].body.variables).toEqual({ issueId: 'I_kwDOissue7' })
+  })
+
+  it('throws a 404 GitHubRequestError when deleting a missing issue and propagates GraphQL permission errors', async () => {
+    answers.set('graphql', () => ({
+      json: { data: { repository: { issue: null } } },
+    }))
+    await expect(deleteIssue(tokenRequester(credential), 'octocat/demo', 404)).rejects.toSatisfy(
+      (error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+    )
+
+    answers.set('graphql', () => ({
+      json: { errors: [{ message: 'Viewer does not have permission to delete issue.' }] },
+    }))
+    await expect(deleteIssue(tokenRequester(credential), 'octocat/demo', 7, 'I_kwDOissue7')).rejects.toSatisfy(
+      (error: unknown) => error instanceof GitHubRequestError && error.message.includes('Viewer does not have permission to delete issue.'),
     )
   })
 

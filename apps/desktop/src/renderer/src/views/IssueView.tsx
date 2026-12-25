@@ -5,7 +5,7 @@
  * each calls it.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Bot, Check, ExternalLink, GitBranch, Link2, Pencil, RefreshCw, X } from 'lucide-react'
+import { Bot, Check, ExternalLink, GitBranch, Link2, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
 import type { IssueDetails, IssueEditOptions, UpdateIssueInput } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
@@ -13,6 +13,7 @@ import { AssigneeAvatar, AssigneePicker, LabelPicker, ProviderIcon } from '@rend
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { checkout } from '@renderer/state/actions/branch'
 import { createBranchForIssue } from '@renderer/state/actions/github'
+import { deleteIssueWithConfirm, isDeletableIssueProvider } from '@renderer/state/actions/issues'
 import { copyText } from '@renderer/state/actions/repository'
 import { useIssueSource, type IssueSource } from '@renderer/state/forge'
 import { issueObserved, issuesChanged, issueScopeKey } from '@renderer/state/issueSync'
@@ -325,6 +326,35 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
 
   const state = issue ? stateOf(issue) : null
   const canEdit = Boolean(source?.updateIssue)
+  const canDelete = Boolean(source?.deleteIssue && isDeletableIssueProvider(source.kind))
+
+  const handleDelete = async () => {
+    if (!issue || !source?.deleteIssue || !isDeletableIssueProvider(source.kind)) return
+    const provider = source.kind
+    await deleteIssueWithConfirm(store, {
+      issue,
+      provider,
+      repoPath: provider === 'jira' ? undefined : repoPath,
+      runDelete: () => source.deleteIssue!(ref),
+      onStart: () => {
+        busyRef.current = true
+        setBusy(true)
+        clearTimer()
+      },
+      onFinish: (deleted) => {
+        busyRef.current = false
+        if (deleted) {
+          requestIdRef.current += 1
+          clearTimer()
+          return
+        }
+        if (mountedRef.current) {
+          setBusy(false)
+          scheduleNext(issueRef.current)
+        }
+      },
+    })
+  }
 
   return (
     <ViewFrame
@@ -795,12 +825,27 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
                 size="sm"
                 block
                 icon={Bot}
-                disabled={!source}
+                disabled={!source || busy}
                 onClick={() => source && void assignIssueToAgent(store, { issue, details: issue, provider: source.kind })}
                 data-testid="issue-assign-agent"
               >
                 Assign to agent
               </Button>
+              {canDelete && source && (
+                <div className="og-issue__danger-zone">
+                  <Button
+                    size="sm"
+                    block
+                    variant="danger"
+                    icon={Trash2}
+                    disabled={busy}
+                    onClick={() => void handleDelete()}
+                    data-testid="issue-delete"
+                  >
+                    Delete {source.one}
+                  </Button>
+                </div>
+              )}
             </div>
           </aside>
         </div>

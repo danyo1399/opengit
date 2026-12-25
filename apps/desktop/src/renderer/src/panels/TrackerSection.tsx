@@ -6,16 +6,18 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Search } from 'lucide-react'
+import type { StoreApi } from 'zustand'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { deleteIssueMenuLabel, deleteIssueWithConfirm } from '@renderer/state/actions/issues'
 import { useApp } from '@renderer/state/appStore'
 import { useTracker } from '@renderer/state/forge'
 import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
-import { useRepoStore } from '@renderer/state/repoStore'
-import { openContextMenu } from '@renderer/state/uiStore'
-import type { Tracker } from '@renderer/state/trackers'
+import { useRepoStore, type RepoState } from '@renderer/state/repoStore'
+import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
+import type { Tracker, TrackerKind } from '@renderer/state/trackers'
 import { IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { serializeTooltipPills } from '@renderer/ui/Tooltip'
@@ -26,6 +28,30 @@ type Load = { status: 'loading' } | { status: 'unavailable'; reason: string } | 
 
 /** How many are listed before pointing to the service for the rest. */
 const SHOWN = 10
+
+/** Build the context menu for a tracker item (Jira or Trello) in the left panel. */
+export function buildTrackerContextMenu(
+  store: StoreApi<RepoState>,
+  { issue, kind }: { issue: Issue; kind: TrackerKind },
+): MenuItem[] {
+  return [
+    { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider: kind }) },
+    { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider: kind }) },
+    { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
+    { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
+    { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
+    ...(kind === 'jira'
+      ? [
+          { type: 'separator' as const },
+          {
+            label: deleteIssueMenuLabel('jira'),
+            danger: true,
+            onSelect: () => void deleteIssueWithConfirm(store, { issue, provider: 'jira' }),
+          },
+        ]
+      : []),
+  ]
+}
 
 export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; refreshKey?: number }) {
   const store = useRepoStore()
@@ -108,13 +134,7 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
 
   // Opened by what the service calls it: its id, where that is not its name.
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id ?? issue.key, tracker: kind })
-  const menu = (issue: Issue) => [
-    { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider: kind }) },
-    { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider: kind }) },
-    { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
-    { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
-    { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
-  ]
+  const menu = (issue: Issue) => buildTrackerContextMenu(store, { issue, kind })
   const more = load.status === 'ready' ? tracker.more(paused, load.items) : null
 
   return (

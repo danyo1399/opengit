@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { gitlabHostOf, gitlabPage, gitlabRepo, mergeRequestListArgs, mergeRequestQuery, type GitLabQuery } from '../src/shared/gitlab'
-import { gitlabUploadArgs, issueUpdateCalls, parseGitLabUploadUrl, parseGlabHosts, resolveGitLabUploadUrls, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
+import { gitlabIssueDeleteArgs, gitlabUploadArgs, issueUpdateCalls, parseGitLabUploadUrl, parseGlabHosts, resolveGitLabUploadUrls, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
 
 describe('gitlabRepo', () => {
   it('names a repository anywhere on GitLab by its full address, from the HTTPS, SSH or git form of it', () => {
@@ -401,5 +401,22 @@ describe('what glab answers', () => {
       'ada',
     )
     expect(details.body).toBe('![shot](https://gitlab.com/acme/widget/uploads/hash/shot.png)')
+  })
+
+  it('builds glab api DELETE arguments for deleting project issues on gitlab.com and self-hosted hosts', () => {
+    expect(gitlabIssueDeleteArgs('https://gitlab.com/acme/widget', 7)).toEqual([
+      'api',
+      '--method',
+      'DELETE',
+      'projects/acme%2Fwidget/issues/7',
+    ])
+    expect(gitlabIssueDeleteArgs('https://gitlab.example.com/group/sub/widget', 42)).toEqual([
+      'api',
+      '--hostname',
+      'gitlab.example.com',
+      '--method',
+      'DELETE',
+      'projects/group%2Fsub%2Fwidget/issues/42',
+    ])
   })
 })

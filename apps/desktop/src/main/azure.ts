@@ -283,6 +283,11 @@ export function workItemUpdateArgs(org: string, number: number, input: UpdateIss
   return args
 }
 
+/** Build the `az boards work-item delete` CLI arguments (moves to recycle bin; never passes `--destroy`). Pure. */
+export function workItemDeleteArgs(org: string, number: number): string[] {
+  return ['boards', 'work-item', 'delete', '--id', String(number), '--org', org, '--yes', '--output', 'none']
+}
+
 /** Who is signed in, from what the service says of the connection. Nobody, where it says nobody does. Pure. */
 export function parseSignedIn(json: string): { id: string; name: string } | null {
   let parsed: unknown
@@ -904,6 +909,18 @@ export function createAzureApi(context: AzureContext = {}): AzureApi {
         if (args.length > 0) await az(args)
       }
       return view(repoPath, number)
+    },
+
+    async deleteIssue(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of a work item.`)
+      const { repo, credential } = await connected(repoPath)
+      const snapshot = await view(repoPath, number)
+      if (credential) {
+        await azureClient.deleteWorkItem(credential, repo, number)
+      } else {
+        await az(workItemDeleteArgs(repo.organization, number))
+      }
+      return snapshot
     },
 
     async issueEditOptions(repoPath, number) {

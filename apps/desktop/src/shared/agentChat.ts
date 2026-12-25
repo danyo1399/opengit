@@ -918,6 +918,28 @@ export function toolSummary(tool: string, args: unknown): string {
       if (scope === 'children') return 'children'
       return input.includeDescendants ? 'all descendants' : 'children'
     }
+    case 'delete_issue': {
+      const rawIssue = input.issue
+      const issueStr =
+        typeof rawIssue === 'number' && Number.isInteger(rawIssue) && rawIssue > 0
+          ? String(rawIssue)
+          : typeof rawIssue === 'string'
+            ? rawIssue.trim()
+            : ''
+      const provider = text('provider').trim().toLowerCase()
+      const ref =
+        !issueStr
+          ? ''
+          : provider === 'jira'
+            ? issueStr
+            : /^\d+$/.test(issueStr)
+              ? `#${issueStr}`
+              : issueStr
+      const extras: string[] = []
+      if (provider) extras.push(provider)
+      if (input.deleteSubtasks === true) extras.push('deleteSubtasks')
+      return [ref, extras.length > 0 ? `(${extras.join(', ')})` : ''].filter(Boolean).join(' ')
+    }
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)

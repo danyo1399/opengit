@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { azurePullRequestPage, azureRepo, azureSlug, azureWorkItemPage, parseAzureIssueFilter, pullRequestListArgs, pullRequestQuery, workItemQuery } from '../src/shared/azure'
 import { decodeEntities, htmlToMarkdown } from '../src/shared/html'
-import { parseSignedIn, parseWorkItemComments, statesOf, statesToMoveTo, toIssue, toIssueDetails, toPullRequest, azureFailure, workItemUpdateArgs } from '../src/main/azure'
+import { parseSignedIn, parseWorkItemComments, statesOf, statesToMoveTo, toIssue, toIssueDetails, toPullRequest, azureFailure, workItemDeleteArgs, workItemUpdateArgs } from '../src/main/azure'
 
 describe('azureRepo', () => {
   it('names a repository by its organization, its project and its name, from each of the forms it is cloned by', () => {
@@ -417,5 +417,11 @@ describe('what az answers', () => {
       '--output',
       'none',
     ])
+  })
+
+  it('builds az boards work-item delete CLI arguments without --destroy (recycle bin)', () => {
+    const args = workItemDeleteArgs('https://dev.azure.com/acme', 21)
+    expect(args).toEqual(['boards', 'work-item', 'delete', '--id', '21', '--org', 'https://dev.azure.com/acme', '--yes', '--output', 'none'])
+    expect(args).not.toContain('--destroy')
   })
 })

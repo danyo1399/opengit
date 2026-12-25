@@ -1328,6 +1328,58 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(toolSet.readOnlyTools).not.toContain('update_issue')
   })
 
+  it('registers delete_issue in BotToolRegistry with opengit-action category, approval none, strict schema, and destructive warning', () => {
+    const registry = new BotToolRegistry()
+    const stubOptions: CreateOpenGitBotToolsOptions = {
+      repos: {} as CreateOpenGitBotToolsOptions['repos'],
+      git: {} as CreateOpenGitBotToolsOptions['git'],
+      app: {} as CreateOpenGitBotToolsOptions['app'],
+    }
+    registerOpenGitBotTools(registry, stubOptions)
+
+    const entry = registry.get('delete_issue')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'delete_issue',
+      label: 'Delete issue',
+      category: 'opengit-action',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+
+    if (entry?.kind === 'custom') {
+      expect(entry.tool.description).toMatch(/permanent/i)
+      expect(entry.tool.description).toMatch(/recycle bin/i)
+      expect(entry.tool.description).toContain('update_issue')
+      const schema = entry.tool.parameters as {
+        properties?: Record<string, unknown>
+        required?: string[]
+        additionalProperties?: boolean
+      }
+      expect(Object.keys(schema.properties ?? {}).sort()).toEqual([
+        'deleteSubtasks',
+        'issue',
+        'provider',
+        'repoPath',
+      ])
+      expect(schema.required).toEqual(['issue'])
+      expect(schema.additionalProperties).toBe(false)
+    }
+
+    expect(registry.evaluatePolicy('delete_issue', {}, { botId: 'bot-1' })).toMatchObject({
+      decision: 'allow',
+      category: 'opengit-action',
+      effectiveApproval: 'none',
+      mutating: true,
+    })
+
+    const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('delete_issue')
+    expect(toolSet.readOnlyTools).not.toContain('delete_issue')
+    expect(toolSet.summarizeTool?.('delete_issue', { issue: 7, provider: 'github' })).toBe('#7 (github)')
+  })
+
   it('handles add_rule, list_rules (retaining #id without kind), and bot-scoped remove_rule', async () => {
     const dir = await makeTempDir()
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))

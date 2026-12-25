@@ -7,6 +7,7 @@ import {
   commentCreateArgs,
   commentListArgs,
   createArgs,
+  deleteArgs,
   editArgs,
   normalizeJiraBaseUrl,
   numberOf,
@@ -15,7 +16,7 @@ import {
   workItemQuery,
 } from '../src/shared/jira'
 import type { JiraAccountStore, StoredJiraAccount } from '../src/main/jiraAccounts'
-import { createJiraApi, createdKey, failure, isWorkItemKey, parseComments, parseItems, siteOf, toIssue, toIssueDetails } from '../src/main/jira'
+import { createJiraApi, createdKey, failure, isWorkItemIdOrKey, isWorkItemKey, parseComments, parseItems, siteOf, toIssue, toIssueDetails } from '../src/main/jira'
 import type { JiraAccount } from '../src/shared/types'
 
 describe('workItemQuery', () => {
@@ -68,6 +69,10 @@ describe('what is asked of acli, as its reference documents it', () => {
     expect(isWorkItemKey('TEAM-123')).toBe(true)
     expect(isWorkItemKey('team 1')).toBe(false)
     expect(isWorkItemKey('TEAM-')).toBe(false)
+    expect(isWorkItemIdOrKey('TEAM-123')).toBe(true)
+    expect(isWorkItemIdOrKey('10042')).toBe(true)
+    expect(isWorkItemIdOrKey('0')).toBe(false)
+    expect(deleteArgs('TEAM-123')).toEqual(['jira', 'workitem', 'delete', '--key', 'TEAM-123', '--yes'])
   })
 })
 
@@ -619,5 +624,64 @@ describe('Jira REST client via PAT / API token', () => {
     await api.signOut()
     expect(await api.account()).toBeNull()
     expect(events.at(-1)).toBeNull()
+  })
+
+  it('deletes Jira work items via REST with deleteSubtasks default false, opt-in true, subtask error, and numeric ID support', async () => {
+    const deletedKeys = new Set<string>()
+    let hasSubtasks = true
+    const requests: { method: string; url: string }[] = []
+    const rootUrl = await startServer((req, res) => {
+      requests.push({ method: req.method, url: req.url })
+      if (req.url === '/rest/api/3/myself') {
+        return res.json(200, { accountId: 'acc-1', displayName: 'Ada Cloud', emailAddress: 'ada@acme.com' })
+      }
+      if ((req.url === '/rest/api/3/issue/TEAM-7' || req.url === '/rest/api/3/issue/10042') && req.method === 'GET') {
+        if (deletedKeys.has('TEAM-7')) {
+          return res.json(404, { errorMessages: ['Issue does not exist or you do not have permission to see it.'] })
+        }
+        return res.json(200, {
+          key: 'TEAM-7',
+          id: '10042',
+          self: `${rootUrl}/rest/api/3/issue/10042`,
+          fields: {
+            summary: 'Fix auth redirect',
+            status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+            description: textToAdf('Redirect fails.'),
+          },
+        })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7/comment?maxResults=200') return res.json(200, { comments: [] })
+      if (req.url === '/rest/api/3/issue/TEAM-7/transitions') return res.json(200, { transitions: [] })
+      if (req.url.startsWith('/rest/api/3/issue/TEAM-7?deleteSubtasks=') && req.method === 'DELETE') {
+        const allowSubtasks = req.url.endsWith('deleteSubtasks=true')
+        if (hasSubtasks && !allowSubtasks) {
+          return res.json(400, {
+            errorMessages: ['The issue TEAM-7 has subtasks. You must specify the deleteSubtasks parameter to delete this issue.'],
+          })
+        }
+        deletedKeys.add('TEAM-7')
+        return res.json(204, {})
+      }
+      return res.json(404, { errorMessages: ['Issue does not exist.'] })
+    })
+
+    const api = createJiraApi({ accounts: memoryStore() })
+    await api.signInWithToken({ baseUrl: rootUrl, email: 'ada@acme.com', token: 'api-token' })
+
+    // Invalid key fails before hitting Jira.
+    await expect(api.deleteIssue('not a key')).rejects.toThrow(/not the key of a work item/i)
+
+    // Default deleteSubtasks=false fails cleanly with actionable guidance when subtasks exist.
+    await expect(api.deleteIssue('TEAM-7')).rejects.toThrow(/deleteSubtasks: true|delete the subtasks first/i)
+    expect(requests.some((r) => r.method === 'DELETE' && r.url === '/rest/api/3/issue/TEAM-7?deleteSubtasks=false')).toBe(true)
+
+    // Opt-in deleteSubtasks=true deletes and returns pre-delete snapshot (also works via numeric Jira ID).
+    const snapshot = await api.deleteIssue('10042', { deleteSubtasks: true })
+    expect(snapshot).toMatchObject({ key: 'TEAM-7', number: 7, title: 'Fix auth redirect', body: 'Redirect fails.' })
+    expect(requests.some((r) => r.method === 'DELETE' && r.url === '/rest/api/3/issue/TEAM-7?deleteSubtasks=true')).toBe(true)
+
+    // Subsequent delete/view on already-deleted item surfaces 404 clearly.
+    hasSubtasks = false
+    await expect(api.deleteIssue('TEAM-7')).rejects.toThrow(/404|does not exist/i)
   })
 })

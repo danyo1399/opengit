@@ -1295,6 +1295,15 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       return viewForSlug(slug, number)
     },
 
+    async deleteIssue(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const snapshot = await viewForSlug(slug, number)
+      await client.deleteIssue(await requesterFor(hostOf(slug)), slug, number)
+      return snapshot
+    },
+
     async issueEditOptions(repoPath, number) {
       if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
       const slug = await repoSlug(repoPath)

@@ -329,6 +329,12 @@
   padding-top: 2px;
 }
 
+.og-issue__danger-zone {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
 .og-issue__status-bar {
   display: flex;
   align-items: center;

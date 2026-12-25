@@ -263,6 +263,19 @@ export function issueUpdateCalls(
   return calls
 }
 
+/** Build `glab api` arguments to delete a GitLab project issue via `DELETE projects/:id/issues/:iid`. Pure. */
+export function gitlabIssueDeleteArgs(repo: string, number: number): string[] {
+  const host = gitlabHostOf(repo)
+  const projectPath = repo.replace(/^https?:\/\/[^/]+\//, '')
+  return [
+    'api',
+    ...(host && host !== 'gitlab.com' ? ['--hostname', host] : []),
+    '--method',
+    'DELETE',
+    `projects/${encodeURIComponent(projectPath)}/issues/${number}`,
+  ]
+}
+
 /** Build `glab api` arguments to upload a file to a GitLab project's Markdown uploads endpoint. Pure. */
 export function gitlabUploadArgs(repo: string, filePath: string): string[] {
   const host = gitlabHostOf(repo)
@@ -567,6 +580,14 @@ export function createGitLabApi(context: GitLabContext = {}): GitLabApi {
         await glab(args)
       }
       return view(repoPath, number)
+    },
+
+    async deleteIssue(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const { repo } = await connected(repoPath)
+      const snapshot = await view(repoPath, number)
+      await glab(gitlabIssueDeleteArgs(repo, number))
+      return snapshot
     },
 
     async issueEditOptions(repoPath, number) {

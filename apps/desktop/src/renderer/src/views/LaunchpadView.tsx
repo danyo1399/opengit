@@ -4,14 +4,16 @@ import { AlertTriangle, ArrowDownToLine, ArrowUpToLine, CircleDot, FolderGit2, G
 import type { Issue, PullRequest, RecentRepo } from '@shared/types'
 import { resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
-import { MyIssuesTab } from '@renderer/components/launchpad/MyIssuesTab'
+import { MyIssuesTab, buildLaunchpadIssueDeleteMenuItems } from '@renderer/components/launchpad/MyIssuesTab'
 import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { checkoutPullRequest, createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { deleteIssueWithConfirm } from '@renderer/state/actions/issues'
 import { openRepositoryContextMenu } from '@renderer/state/actions/repoContextMenu'
 import { copyText, openRepository } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
 import { forgeInfoOf, forgeKind, hasIssues, type ForgeApi, type Proposals } from '@renderer/state/forge'
+import { onIssuesChanged } from '@renderer/state/issueSync'
 import { TRACKERS, type Tracker } from '@renderer/state/trackers'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -531,6 +533,12 @@ export function LaunchpadView() {
   }, [load, attempt, jiraRevision])
 
   useEffect(() => {
+    return onIssuesChanged(() => {
+      void load(true)
+    })
+  }, [load])
+
+  useEffect(() => {
     const onFocus = () => {
       if (lastLoadedAtRef.current > 0 && Date.now() - lastLoadedAtRef.current >= 15_000) {
         void load(true)
@@ -634,6 +642,10 @@ export function LaunchpadView() {
     { type: 'separator' },
     { label: 'Open in browser', onSelect: () => openOnGitHub(item.issue.url) },
     { label: 'Copy link', onSelect: () => void copyText(item.issue.url, 'Link') },
+    ...buildLaunchpadIssueDeleteMenuItems(item, recentRepos, (provider, repoPath) => {
+      const store = repoPath ? (useApp.getState().repoStores[repoPath] ?? null) : null
+      void deleteIssueWithConfirm(store, { issue: item.issue, provider, repoPath })
+    }),
   ]
 
   /** A pull request section, with its loading and empty states. With no service to ask it says nothing: the reason is given once, above. */

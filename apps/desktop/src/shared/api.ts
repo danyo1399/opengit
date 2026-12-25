@@ -578,6 +578,8 @@ export interface GitHubApi {
   setIssueState(repoPath: string, number: number, state: 'open' | 'closed'): Promise<IssueDetails>
   /** Update an issue's title, description, labels, or assignees. Resolves with the issue as it stands afterwards. */
   updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Permanently delete an issue. Verifies the issue first and returns its pre-delete snapshot. */
+  deleteIssue(repoPath: string, number: number): Promise<IssueDetails>
   /** Available labels and assignees for editing an issue. */
   issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   /** Saved issue filters scoped to the GitHub repository (shared across worktrees and profiles). */
@@ -656,6 +658,8 @@ export interface GitLabApi {
   setIssueState(repoPath: string, number: number, state: 'opened' | 'closed'): Promise<IssueDetails>
   /** Update an issue's title, description, labels, or assignees. */
   updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Permanently delete an issue. Verifies the issue first and returns its pre-delete snapshot. */
+  deleteIssue(repoPath: string, number: number): Promise<IssueDetails>
   /** Available labels and assignees for editing an issue. */
   issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   /** The open merge requests of several repositories, each asked of on its own; for the Launchpad. */
@@ -683,6 +687,8 @@ export interface AzureApi {
   moveWorkItem(repoPath: string, number: number, state: string): Promise<IssueDetails>
   /** Update a work item's title, description, tags, or assignee. */
   updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Delete a work item (moves it to the recycle bin). Verifies the work item first and returns its pre-delete snapshot. */
+  deleteIssue(repoPath: string, number: number): Promise<IssueDetails>
   /** Available tags and assignee options for editing a work item. */
   issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   /** The active pull requests of several repositories, each asked of on its own; for the Launchpad. */
@@ -748,6 +754,8 @@ export interface JiraApi {
   createWorkItem(input: { project: string; type: string; title: string; body: string }): Promise<IssueDetails>
   /** Update a work item's summary, description, labels, or assignee. */
   updateWorkItem(key: string, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Permanently delete a work item (optional `deleteSubtasks`, default `false`). Verifies the item first and returns its pre-delete snapshot. */
+  deleteIssue(issueKey: string, options?: { deleteSubtasks?: boolean }): Promise<IssueDetails>
   /** Available labels and assignable users for editing a work item. */
   workItemEditOptions(key: string): Promise<IssueEditOptions>
 }

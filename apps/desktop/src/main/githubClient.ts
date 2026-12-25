@@ -990,6 +990,25 @@ export async function updateIssue(requester: Requester, slug: string, number: nu
   await requester.rest('PATCH', `${repoPath(slug)}/issues/${number}`, payload)
 }
 
+/** Permanently delete an issue via GitHub's GraphQL `deleteIssue` mutation (REST has no delete issue endpoint). */
+export async function deleteIssue(requester: Requester, slug: string, number: number, issueId?: string): Promise<void> {
+  let id = issueId?.trim() ?? ''
+  if (!id) {
+    const data = await requester.graphql<{ repository: { issue: { id?: string | null } | null } | null }>(
+      'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { id } } }',
+      { ...ownerAndName(slug), number },
+    )
+    const issue = data.repository?.issue
+    if (!issue) throw new GitHubRequestError(`There is no issue #${number} on ${slug}.`, 404)
+    id = typeof issue.id === 'string' ? issue.id.trim() : ''
+    if (!id) throw new GitHubRequestError(`Could not determine the node ID for issue #${number} on ${slug}.`, 200)
+  }
+  await requester.graphql<{ deleteIssue: { repository?: { nameWithOwner?: string | null } | null } | null }>(
+    'mutation($issueId: ID!) { deleteIssue(input: { issueId: $issueId }) { repository { nameWithOwner } } }',
+    { issueId: id },
+  )
+}
+
 /** List labels and assignable users available on `slug` for editing an issue. */
 export async function listIssueEditOptions(requester: Requester, slug: string): Promise<IssueEditOptions> {
   const [rawLabels, rawAssignees] = await Promise.all([

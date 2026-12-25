@@ -17,6 +17,7 @@
  * - `comment_on_issue`: post a comment on an issue/work item.
  * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
  * - `update_issue`: update an existing issue's title, body, open/closed state, or assignees.
+ * - `delete_issue`: permanently delete an issue/work item (Azure moves to recycle bin).
  * - `merge_pull_request`: merge a GitHub pull request.
  * - `git_stage`: stage specific paths or all changes in a repository.
  * - `git_commit`: commit staged changes using the active profile's git identity.
@@ -26,6 +27,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { Branch, Commit, FileDiff, Tag, WorkingTreeStatus } from '@opengit/core'
 import type { AppApi, AzureApi, GitApi, GitHubApi, GitLabApi, JiraApi } from '../shared/api'
+import { toolSummary } from '../shared/agentChat'
 import { WORD_BREAK, fuzzyMatch, fuzzyScore } from '../shared/fuzzy'
 import { mergeRequestQuery } from '../shared/gitlab'
 import { OWN_OPEN_WORK_ITEMS, workItemQuery } from '../shared/jira'
@@ -51,6 +53,7 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
   'comment_on_issue',
   'label_issue',
   'update_issue',
+  'delete_issue',
   'merge_pull_request',
   'git_stage',
   'git_commit',
@@ -95,12 +98,16 @@ export interface CreateOpenGitBotToolsOptions {
     | 'commentOnIssue'
     | 'setIssueState'
     | 'updateIssue'
+    | 'deleteIssue'
     | 'viewPullRequest'
     | 'mergePullRequest'
   >
-  gitlab?: Pick<GitLabApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'setIssueState' | 'updateIssue'>
-  azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue'>
-  jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem'>
+  gitlab?: Pick<
+    GitLabApi,
+    'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'setIssueState' | 'updateIssue' | 'deleteIssue'
+  >
+  azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue' | 'deleteIssue'>
+  jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem' | 'deleteIssue'>
 }
 
 function asRecord(args: unknown): Record<string, unknown> {
@@ -349,11 +356,12 @@ function truncateText(text: string, maxLines = MAX_OUTPUT_LINES, maxBytes = MAX_
   return truncated ? { text: `${output}\n\n[truncated]`, truncated: true } : { text: output, truncated: false }
 }
 
-function errorResult(message: string, details: Record<string, unknown> = {}): BotToolResult {
+function errorResult(message: string, details: Record<string, unknown> = {}, repoPath?: string | null): BotToolResult {
   return {
     text: message,
     details: { error: true, ...details },
     isError: true,
+    ...(repoPath !== undefined ? { repoPath } : {}),
   }
 }
 
@@ -1437,7 +1445,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
   ]
 }
 
-/** Build the 8 mutating OpenGit tools (`category: 'opengit-action'`). */
+/** Build the 9 mutating OpenGit tools (`category: 'opengit-action'`). */
 export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const createIssueTool: BotTool = {
     name: 'create_issue',
@@ -1900,6 +1908,146 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     },
   }
 
+  const deleteIssueTool: BotTool = {
+    name: 'delete_issue',
+    label: 'Delete issue',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Permanently delete an issue or work item (Azure moves to recycle bin); use update_issue to close instead',
+    description:
+      'Permanently delete an issue or work item on GitHub, GitLab, Azure DevOps, or Jira. Deletion is destructive and irreversible (except Azure DevOps, which moves work items to the recycle bin). To close or reopen an issue instead of deleting it, use update_issue. Requires repoPath for GitHub, GitLab, and Azure DevOps; Jira keys (e.g. "TEAM-7") auto-detect Jira without repoPath, while numeric Jira IDs require explicit provider: "jira". Jira’s deleteSubtasks option defaults to false and is rejected for non-Jira providers.',
+    parameters: {
+      type: 'object',
+      properties: {
+        issue: {
+          description: 'Issue number (e.g. 7 or "#7") or Jira work item key (e.g. "TEAM-7"). Numeric Jira IDs require explicit provider: "jira".',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        repoPath: {
+          type: 'string',
+          description: 'Absolute path to the repository (required for GitHub, GitLab, and Azure DevOps; optional/omitted for Jira).',
+        },
+        provider: {
+          type: 'string',
+          enum: [...OPENGIT_ISSUE_PROVIDERS],
+          description: 'Optional explicit forge provider (github, gitlab, azure, or jira). Auto-detected from Jira key or repository remote when omitted.',
+        },
+        deleteSubtasks: {
+          type: 'boolean',
+          description: 'Jira only: also delete subtasks of this work item (default false; rejected for non-Jira providers).',
+        },
+      },
+      required: ['issue'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('delete_issue', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const rawIssue = params.issue
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number or Jira key.')
+      }
+
+      const hasDeleteSubtasks = 'deleteSubtasks' in params && params.deleteSubtasks !== undefined
+      if (hasDeleteSubtasks && typeof params.deleteSubtasks !== 'boolean') {
+        return errorResult('deleteSubtasks must be a boolean.')
+      }
+      const deleteSubtasks = params.deleteSubtasks === true
+
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error, {}, repoPath ?? null)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        mode: 'issue',
+      })
+      if (ctx.signal?.aborted) return abortedResult()
+      if (!resolved.ok) return errorResult(resolved.error, {}, repoPath ?? null)
+
+      if (hasDeleteSubtasks && resolved.provider !== 'jira') {
+        return errorResult(
+          'The deleteSubtasks option is only supported for Jira work items.',
+          { provider: resolved.provider, repoPath: repoPath ?? null },
+          repoPath ?? null,
+        )
+      }
+
+      try {
+        let snapshot: IssueDetails
+        if (resolved.provider === 'jira') {
+          const rawKey = String(rawIssue).trim()
+          const normalizedKey = JIRA_KEY_RE.test(rawKey)
+            ? rawKey.toUpperCase()
+            : /^[1-9]\d*$/.test(rawKey)
+              ? rawKey
+              : null
+          if (!normalizedKey) {
+            return errorResult(
+              `Provide a valid Jira issue key (e.g. TEAM-7) or positive numeric Jira issue ID (got "${rawKey}").`,
+              { provider: 'jira', repoPath: null },
+              null,
+            )
+          }
+          const current = await viewIssueWithProvider(options, 'jira', undefined, normalizedKey)
+          if (ctx.signal?.aborted) return abortedResult()
+          if (!current.ok) return errorResult(current.error, { provider: 'jira', repoPath: null }, null)
+          const deleted = await options.jira!.deleteIssue(
+            current.details.key || normalizedKey,
+            hasDeleteSubtasks ? { deleteSubtasks } : undefined,
+          )
+          snapshot = deleted ?? current.details
+        } else {
+          const num = parsePositiveInt(rawIssue)
+          if (num === null) {
+            return errorResult(
+              `Provide a valid positive numeric issue number (got "${String(rawIssue)}").`,
+              { provider: resolved.provider, repoPath: repoPath ?? null },
+              repoPath ?? null,
+            )
+          }
+          if (!repoPath) {
+            return errorResult(
+              `Provide repoPath for ${resolved.provider} issue #${num}.`,
+              { provider: resolved.provider, repoPath: null },
+              null,
+            )
+          }
+          const current = await viewIssueWithProvider(options, resolved.provider, repoPath, num)
+          if (ctx.signal?.aborted) return abortedResult()
+          if (!current.ok) return errorResult(current.error, { provider: resolved.provider, repoPath }, repoPath)
+          const deleted = await options[resolved.provider]!.deleteIssue(repoPath, num)
+          snapshot = deleted ?? current.details
+        }
+
+        const ref = formatIssueRef(snapshot)
+        const effectiveRepoPath = resolved.provider === 'jira' ? null : (repoPath ?? null)
+        return {
+          text: `Deleted ${resolved.provider} issue ${ref}: ${snapshot.title}${snapshot.url ? `\n${snapshot.url}` : ''}`,
+          details: {
+            deleted: true,
+            provider: resolved.provider,
+            repoPath: effectiveRepoPath,
+            issue: snapshot,
+          },
+          repoPath: effectiveRepoPath,
+          activityDetail: `${ref} (${resolved.provider}): ${truncateAuditValue(snapshot.title)}`,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const effectiveRepoPath = resolved.provider === 'jira' ? null : (repoPath ?? null)
+        return errorResult(message, { provider: resolved.provider, repoPath: effectiveRepoPath }, effectiveRepoPath)
+      }
+    },
+  }
+
   const mergePullRequestTool: BotTool = {
     name: 'merge_pull_request',
     label: 'Merge pull request',
@@ -2143,6 +2291,7 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     commentOnIssueTool,
     labelIssueTool,
     updateIssueTool,
+    deleteIssueTool,
     mergePullRequestTool,
     gitStageTool,
     gitCommitTool,

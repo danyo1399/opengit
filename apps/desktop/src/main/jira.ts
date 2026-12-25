@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { logProcess } from './log'
 import { adfToMarkdown } from '../shared/adf'
 import type { JiraApi } from '../shared/api'
-import { commentCreateArgs, commentListArgs, createArgs, editArgs, normalizeJiraBaseUrl, numberOf, searchArgs, viewArgs } from '../shared/jira'
+import { commentCreateArgs, commentListArgs, createArgs, deleteArgs, editArgs, normalizeJiraBaseUrl, numberOf, searchArgs, viewArgs } from '../shared/jira'
 import type { Issue, IssueComment, IssueDetails, JiraAccount } from '../shared/types'
 import type { JiraAccountStore, StoredJiraAccount } from './jiraAccounts'
 import * as jiraClient from './jiraClient'
@@ -180,7 +180,13 @@ export function createdKey(output: string): string {
 }
 
 export function isWorkItemKey(key: string): boolean {
-  return /^[A-Z][A-Z0-9]+-\d+$/.test(key.trim())
+  return /^[A-Z][A-Z0-9_]+-\d+$/.test(key.trim())
+}
+
+/** True when `ref` is either a Jira issue key (e.g. `TEAM-7`) or a positive numeric Jira issue ID. */
+export function isWorkItemIdOrKey(ref: string): boolean {
+  const trimmed = ref.trim()
+  return isWorkItemKey(trimmed) || /^[1-9]\d*$/.test(trimmed)
 }
 
 /** Why the tool could not do as asked, from what it wrote: its own first lines. */
@@ -260,10 +266,11 @@ export function createJiraApi(options?: {
     }
   }
 
-  /** One work item read by its key via acli, as the REST API has it. */
+  /** One work item read by its key or ID via acli, as the REST API has it. */
   const readCli = async (key: string): Promise<JiraItem> => {
-    if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
-    const item = (await acli(viewArgs(key))).stdout
+    const trimmed = key.trim()
+    if (!isWorkItemIdOrKey(trimmed)) throw new Error(`"${key}" is not the key of a work item.`)
+    const item = (await acli(viewArgs(trimmed))).stdout
     const parsed = jsonOf(item) as JiraItem | null
     if (typeof parsed?.key !== 'string') throw new Error(UNREAD_LIST.replace('the list', 'the work item'))
     site = siteOf(parsed.self) || site
@@ -271,16 +278,18 @@ export function createJiraApi(options?: {
   }
 
   const view = async (key: string): Promise<IssueDetails> => {
-    if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+    const trimmed = key.trim()
+    if (!isWorkItemIdOrKey(trimmed)) throw new Error(`"${key}" is not the key of a work item.`)
     const stored = await activeAccount()
     if (stored) {
-      const item = await runWithToken(stored, (cred) => jiraClient.getWorkItem(cred, key))
+      const item = await runWithToken(stored, (cred) => jiraClient.getWorkItem(cred, trimmed))
+      const resolvedKey = item.key ?? trimmed
       const [said, transitions] = await Promise.all([
-        jiraClient.listComments(toCredential(stored), key).then(
+        jiraClient.listComments(toCredential(stored), resolvedKey).then(
           (comments) => ({ comments, failure: '' }),
           (error: Error) => ({ comments: null, failure: error.message }),
         ),
-        jiraClient.listTransitions(toCredential(stored), key).catch(() => []),
+        jiraClient.listTransitions(toCredential(stored), resolvedKey).catch(() => []),
       ])
       const currentStatus = text((item.fields?.status as { name?: unknown } | null)?.name).trim().toLowerCase()
       const states = [...new Set(transitions.map((t) => t.name).filter((name) => name && name.toLowerCase() !== currentStatus))]
@@ -291,9 +300,10 @@ export function createJiraApi(options?: {
       })
       return said.failure ? { ...details, commentsUnavailable: said.failure } : details
     }
-    const item = await readCli(key)
+    const item = await readCli(trimmed)
+    const resolvedKey = item.key ?? trimmed
     // What was said about it; where that could not be read, said so, as the item still reads.
-    const said = await acli(commentListArgs(key)).then(
+    const said = await acli(commentListArgs(resolvedKey)).then(
       (output) => ({ comments: jsonOf(output.stdout), failure: '' }),
       (error: Error) => ({ comments: null, failure: error.message }),
     )
@@ -403,6 +413,36 @@ export function createJiraApi(options?: {
       const args = editArgs(key, input)
       if (args.length > 0) await acli(args)
       return view(key)
+    },
+
+    async deleteIssue(issueKey, deleteOptions) {
+      const trimmed = issueKey.trim()
+      if (!isWorkItemIdOrKey(trimmed)) throw new Error(`"${issueKey}" is not the key of a work item.`)
+      const deleteSubtasks = deleteOptions?.deleteSubtasks === true
+      const snapshot = await view(trimmed)
+      const targetKey = snapshot.key || trimmed
+      const stored = await activeAccount()
+      if (stored) {
+        await runWithToken(stored, (cred) => jiraClient.deleteWorkItem(cred, targetKey, { deleteSubtasks }))
+        return snapshot
+      }
+      if (deleteSubtasks) {
+        throw new Error(
+          'Deleting a Jira work item together with its subtasks requires signing in to Jira with a token in Preferences › Jira.',
+        )
+      }
+      try {
+        await acli(deleteArgs(targetKey))
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (/sub-?task/i.test(message)) {
+          throw new Error(
+            `Cannot delete ${targetKey} because it has subtasks (${message}). Sign in to Jira with a token and pass deleteSubtasks: true, or delete the subtasks first.`,
+          )
+        }
+        throw error
+      }
+      return snapshot
     },
 
     async workItemEditOptions(key) {

@@ -544,6 +544,13 @@ export async function updateWorkItem(credential: AzureCredential, repo: AzureRep
   })
 }
 
+/** Delete a work item into the Azure Boards recycle bin (omits `destroy=true`). */
+export async function deleteWorkItem(credential: AzureCredential, repo: AzureRepo, id: number): Promise<void> {
+  await rest(credential, orgRoot(repo.organization), `/${enc(repo.project)}/_apis/wit/workitems/${id}?api-version=7.1`, {
+    method: 'DELETE',
+  })
+}
+
 /** List tags defined in the Azure DevOps project for suggesting work item tags. */
 export async function listWorkItemTags(credential: AzureCredential, repo: AzureRepo): Promise<IssueLabelOption[]> {
   const payload = await rest<{ value?: { name?: unknown }[] }>(

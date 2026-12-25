@@ -469,6 +469,13 @@ describe('tool calls of agent chat', () => {
       'Bug title\n\nFull issue description.',
     )
     expect(toolInput('create_issue', { title: 'Bug title', body: '' }, 'Bug title')).toBeUndefined()
+    expect(toolSummary('delete_issue', { issue: 7 })).toBe('#7')
+    expect(toolSummary('delete_issue', { issue: '#7', provider: 'github' })).toBe('#7 (github)')
+    expect(toolSummary('delete_issue', { issue: 'TEAM-7' })).toBe('TEAM-7')
+    expect(toolSummary('delete_issue', { issue: 'TEAM-7', provider: 'jira', deleteSubtasks: true })).toBe(
+      'TEAM-7 (jira, deleteSubtasks)',
+    )
+    expect(toolSummary('delete_issue', { issue: 10042, provider: 'jira' })).toBe('10042 (jira)')
 
     expect(toolInput('git_commit', { message: 'Subject\n\nDetailed body.' }, 'Subject')).toBe('Subject\n\nDetailed body.')
     expect(toolInput('git_commit', { message: 'Short subject' }, 'Short subject')).toBeUndefined()

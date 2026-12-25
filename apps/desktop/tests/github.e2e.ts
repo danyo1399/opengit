@@ -123,6 +123,10 @@ D='${f.root}'
 NODE='${process.execPath}'
 echo "gh $*" >> '${f.path('gh.log')}'
 issue() {
+  if [ -f "$D/deleted-$1" ]; then
+    echo "GraphQL: Could not resolve to an Issue with the number of $1." >&2
+    exit 1
+  fi
   if [ -f "$D/issue-$1.json" ]; then
     cat "$D/issue-$1.json"
     return
@@ -148,11 +152,47 @@ EOF
 case "$1 $2" in
   'api user') case "$*" in *ghe.example.com*) echo ada-at-work ;; *) echo ada ;; esac ;;
   'api graphql')
-    if [ -f "$D/graphql-issue.json" ]; then
-      cat "$D/graphql-issue.json"
-    else
-      echo '{"data":{"repository":{"issue":{"bodyHTML":"","comments":{"nodes":[]}}}}}'
-    fi ;;
+    "$NODE" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const dir = process.argv[1];
+      const raw = fs.readFileSync(0, "utf8").trim();
+      const payload = raw ? JSON.parse(raw) : {};
+      const query = String(payload.query ?? "");
+      const vars = payload.variables ?? {};
+      if (query.includes("deleteIssue(")) {
+        const match = /^I_issue_(\d+)$/.exec(String(vars.issueId ?? ""));
+        const num = match ? Number(match[1]) : Number.NaN;
+        if (!Number.isInteger(num) || fs.existsSync(path.join(dir, "deleted-" + num))) {
+          console.log(JSON.stringify({ errors: [{ message: "Could not resolve issue to delete." }] }));
+          process.exit(0);
+        }
+        fs.writeFileSync(path.join(dir, "deleted-" + num), "1");
+        for (const file of ["issues.json", "all-issues.json"]) {
+          const filePath = path.join(dir, file);
+          if (!fs.existsSync(filePath)) continue;
+          const items = JSON.parse(fs.readFileSync(filePath, "utf8"));
+          fs.writeFileSync(filePath, JSON.stringify(items.filter((item) => item.number !== num)));
+        }
+        console.log(JSON.stringify({ data: { deleteIssue: { repository: { nameWithOwner: "octocat/demo" } } } }));
+        process.exit(0);
+      }
+      if (query.includes("issue(number:") && query.includes("{ id }")) {
+        const num = Number(vars.number ?? 0);
+        if (fs.existsSync(path.join(dir, "deleted-" + num))) {
+          console.log(JSON.stringify({ data: { repository: { issue: null } } }));
+        } else {
+          console.log(JSON.stringify({ data: { repository: { issue: { id: "I_issue_" + num } } } }));
+        }
+        process.exit(0);
+      }
+      const fallback = path.join(dir, "graphql-issue.json");
+      if (fs.existsSync(fallback)) {
+        process.stdout.write(fs.readFileSync(fallback, "utf8"));
+      } else {
+        console.log("{\"data\":{\"repository\":{\"issue\":{\"bodyHTML\":\"\",\"comments\":{\"nodes\":[]}}}}}");
+      }
+    ' "$D" ;;
   'api --method')
     case "$*" in
       *labels*) echo '[{"name":"bug","color":"d73a4a","description":"Something is broken"},{"name":"enhancement","color":"a2eeef","description":"New feature"}]' ;;
@@ -1443,6 +1483,48 @@ describe('forking on GitHub', () => {
     // Both are listed, where the remote was.
     await page.locator('.og-remote__header', { hasText: 'upstream' }).waitFor()
     expect(await page.locator('.og-remote__header').count()).toBe(2)
+  })
+
+  test('deletes issues from the issue view and context menu via gh api graphql fallback with confirmation and list refresh', async () => {
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+    await page.getByRole('radio', { name: 'All', exact: true }).click()
+    await page.getByTestId('issue-7').waitFor()
+    await page.getByTestId('issue-12').waitFor()
+
+    // Open #7 in IssueView, cancel deletion -> view stays open and #7 remains in list.
+    await page.getByTestId('issue-7').click()
+    await page.getByTestId('issue-view').waitFor()
+    await page.getByTestId('issue-delete').click()
+    const cancelDialog = page.getByRole('dialog')
+    await cancelDialog.getByRole('heading', { name: 'Delete issue #7?' }).waitFor()
+    expect(await cancelDialog.innerText()).toContain('Permanently delete')
+    await cancelDialog.getByRole('button', { name: 'Cancel' }).click()
+    await cancelDialog.waitFor({ state: 'detached' })
+    expect(await page.getByTestId('issue-view').isVisible()).toBe(true)
+
+    // Confirm deletion from IssueView -> toast, IssueView closes, and #7 is removed from the list.
+    await page.getByTestId('issue-delete').click()
+    const confirmDialog = page.getByRole('dialog')
+    await confirmDialog.getByRole('button', { name: 'Delete issue' }).click()
+    await page.getByText('Issue #7 deleted').waitFor()
+    await page.getByTestId('issue-view').waitFor({ state: 'detached' })
+    await page.getByTestId('issue-7').waitFor({ state: 'detached' })
+
+    // Delete #12 from the Issues sidebar context menu -> toast and removed from the list.
+    await page.getByTestId('issue-12').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Delete issue…' }).click()
+    const menuDialog = page.getByRole('dialog')
+    await menuDialog.getByRole('heading', { name: 'Delete issue #12?' }).waitFor()
+    await menuDialog.getByRole('button', { name: 'Delete issue' }).click()
+    await page.getByText('Issue #12 deleted').waitFor()
+    await page.getByTestId('issue-12').waitFor({ state: 'detached' })
+
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh api graphql --input -')
   })
 
   test('is not offered for a remote that is not on GitHub', async () => {

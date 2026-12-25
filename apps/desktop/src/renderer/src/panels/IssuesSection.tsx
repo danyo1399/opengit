@@ -11,6 +11,7 @@ import { ManageGitHubIssueFiltersDialog } from '@renderer/components/github/Mana
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { addIssueToChat } from '@renderer/state/actions/chatContext'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { deleteIssueMenuLabel, deleteIssueWithConfirm, isDeletableIssueProvider } from '@renderer/state/actions/issues'
 import { useApp } from '@renderer/state/appStore'
 import { forgeKind, hasIssues, isGitHub, listWords, useForge, type ForgeApi, type ForgeKind } from '@renderer/state/forge'
 import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
@@ -362,6 +363,16 @@ export function buildIssueContextMenu(
     { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
     { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
     { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
+    ...(isDeletableIssueProvider(provider)
+      ? [
+          { type: 'separator' as const },
+          {
+            label: deleteIssueMenuLabel(provider),
+            danger: true,
+            onSelect: () => void deleteIssueWithConfirm(store, { issue, provider }),
+          },
+        ]
+      : []),
   ]
 }
 

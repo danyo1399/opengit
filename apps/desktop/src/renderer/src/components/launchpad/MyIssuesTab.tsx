@@ -18,6 +18,7 @@ import type { RecentRepo } from '@shared/types'
 import { checkout } from '@renderer/state/actions/branch'
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { deleteIssueMenuLabel, deleteIssueWithConfirm, isDeletableIssueProvider, type DeletableIssueProvider } from '@renderer/state/actions/issues'
 import { copyText } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
@@ -93,6 +94,27 @@ function statusDescriptor(item: LaunchpadIssueItem): { tone: 'open' | 'closed' |
   if (item.issue.state === 'open') return { tone: 'open', label: 'Open' }
   if (item.issue.stateReason === 'not planned') return { tone: 'not-planned', label: 'Closed as not planned' }
   return { tone: 'closed', label: 'Closed' }
+}
+
+/** Build the separator + danger Delete menu entries for a Launchpad issue (omitted for Trello). Pure. */
+export function buildLaunchpadIssueDeleteMenuItems(
+  item: LaunchpadIssueItem,
+  recentRepos: readonly RecentRepo[],
+  onDelete: (provider: DeletableIssueProvider, repoPath: string | undefined) => void,
+): MenuItem[] {
+  const kind = item.provider.kind
+  if (!isDeletableIssueProvider(kind)) return []
+  const targetRepoPath = kind === 'jira' ? undefined : (item.localRepo?.path ?? recentRepos[0]?.path)
+  const disabled = kind !== 'jira' && !targetRepoPath
+  return [
+    { type: 'separator' },
+    {
+      label: deleteIssueMenuLabel(kind),
+      danger: true,
+      disabled,
+      onSelect: () => onDelete(kind, targetRepoPath),
+    },
+  ]
 }
 
 export function MyIssuesTab({
@@ -195,6 +217,11 @@ export function MyIssuesTab({
     if (!store) return
     const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
     await assignIssueToAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+  }
+
+  const deleteFromLaunchpad = async (item: LaunchpadIssueItem, provider: DeletableIssueProvider, repoPath: string | undefined) => {
+    const store = repoPath ? (useApp.getState().repoStores[repoPath] ?? null) : null
+    await deleteIssueWithConfirm(store, { issue: item.issue, provider, repoPath })
   }
 
   const checkoutMatchedBranch = async (item: LaunchpadIssueItem) => {
@@ -312,6 +339,9 @@ export function MyIssuesTab({
         label: item.issue.key ? 'Copy key' : 'Copy issue number',
         onSelect: () => void copyText(item.issue.key ?? `#${item.issue.number}`, item.issue.key ? 'Key' : 'Issue number'),
       },
+      ...buildLaunchpadIssueDeleteMenuItems(item, recentRepos, (provider, repoPath) => {
+        void deleteFromLaunchpad(item, provider, repoPath)
+      }),
     )
     return menu
   }

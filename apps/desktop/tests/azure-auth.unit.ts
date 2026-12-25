@@ -14,6 +14,7 @@ import {
   connectionData,
   createPullRequest,
   createWorkItem,
+  deleteWorkItem,
   getWorkItem,
   getWorkItemType,
   gitCredentialUrls,
@@ -400,6 +401,7 @@ describe('the Azure DevOps REST API and Entra ID client', () => {
     answers.set('POST /acme/Fabrikam/_apis/wit/workitems/$Task', () => ({ body: { id: 15, fields: { 'System.Title': 'New task' } } }))
     answers.set('POST /acme/Fabrikam/_apis/wit/workitems/7/comments', () => ({ body: { commentId: 1 } }))
     answers.set('PATCH /acme/Fabrikam/_apis/wit/workitems/7', () => ({ body: { id: 7 } }))
+    answers.set('DELETE /acme/Fabrikam/_apis/wit/workitems/7', () => ({ body: { id: 7 } }))
 
     const prs = await listPullRequests(patCred, repo, pullRequestQuery('source=feat target=main creator=ada reviewer=linus'))
     expect(prs.map((pr) => pr.pullRequestId)).toEqual([1])
@@ -413,6 +415,20 @@ describe('the Azure DevOps REST API and Entra ID client', () => {
     // WIQL order [12, 7] is preserved even though batch returns [7, 12]
     const items = await listWorkItems(patCred, repo, 'SELECT [System.Id] FROM WorkItems')
     expect(items.map((item) => item.id)).toEqual([12, 7])
+
+    // Delete work item sends DELETE without destroy=true (recycle bin) and surfaces 403 permission errors
+    await deleteWorkItem(patCred, repo, 7)
+    const deleteReq = asked.find((req) => req.method === 'DELETE' && req.path.startsWith('/acme/Fabrikam/_apis/wit/workitems/7'))
+    expect(deleteReq).toBeDefined()
+    const deleteQuery = new URL(deleteReq!.path, 'http://x').searchParams
+    expect(deleteQuery.get('api-version')).toBe('7.1')
+    expect(deleteQuery.get('destroy')).toBeNull()
+
+    answers.set('DELETE /acme/Fabrikam/_apis/wit/workitems/7', () => ({
+      status: 403,
+      body: { message: 'TF401232: You do not have permission to delete work items.' },
+    }))
+    await expect(deleteWorkItem(patCred, repo, 7)).rejects.toThrow(/TF401232|permission/i)
 
     await getWorkItem(patCred, repo, 7)
     await listWorkItemComments(patCred, repo, 7)

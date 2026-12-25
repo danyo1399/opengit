@@ -333,6 +333,31 @@ export async function updateWorkItem(credential: JiraCredential, key: string, in
   assertOk(res)
 }
 
+/** Delete a Jira work item via REST API (`deleteSubtasks` defaults to `false`). */
+export async function deleteWorkItem(
+  credential: JiraCredential,
+  key: string,
+  options?: { deleteSubtasks?: boolean },
+): Promise<void> {
+  const deleteSubtasks = options?.deleteSubtasks === true
+  const auth = authHeader(credential)
+  const res = await request(
+    credential.baseUrl,
+    auth,
+    `/rest/api/${credential.apiVersion}/issue/${encodeURIComponent(key)}?deleteSubtasks=${deleteSubtasks ? 'true' : 'false'}`,
+    { method: 'DELETE' },
+  )
+  if (res.ok) return
+  if (res.status === 401) throw new JiraAuthError(401, 'Jira refused your token.')
+  const message = jiraErrorMessage(res.status, res.body, res.statusText)
+  if (!deleteSubtasks && res.status === 400 && /sub-?task/i.test(message)) {
+    throw new Error(
+      `Cannot delete ${key} because it has subtasks (${message}). Pass deleteSubtasks: true to delete subtasks as well, or delete the subtasks first.`,
+    )
+  }
+  throw new Error(`Jira answered ${res.status}: ${message}`)
+}
+
 /** List users assignable to `key`. */
 export async function listAssignableUsers(credential: JiraCredential, key: string): Promise<IssueAssigneeOption[]> {
   const auth = authHeader(credential)

@@ -35,6 +35,7 @@ export function workItemQuery(filter: string): string {
 
 export const searchArgs = (jql: string): string[] => ['jira', 'workitem', 'search', '--jql', jql, '--limit', String(WORK_ITEM_LIMIT), '--json']
 export const viewArgs = (key: string): string[] => ['jira', 'workitem', 'view', key, '--json']
+export const deleteArgs = (key: string): string[] => ['jira', 'workitem', 'delete', '--key', key, '--yes']
 export const commentListArgs = (key: string): string[] => ['jira', 'workitem', 'comment', 'list', '--key', key, '--json']
 export const commentCreateArgs = (key: string, body: string): string[] => ['jira', 'workitem', 'comment', 'create', '--key', key, '--body', body, '--json']
 /** A work item is made in a project and of a type; every project of Jira's has Task, where it has others. */

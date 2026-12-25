@@ -153,6 +153,7 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
     const issue = state.issues.get(number)
     if (!issue) return null
     return {
+      id: `I_kwDOissue${issue.number}`,
       number: issue.number,
       title: issue.title,
       state: issue.state,
@@ -248,6 +249,16 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
               },
             },
           })
+        }
+        if (query.includes('deleteIssue(')) {
+          const issueId = String(parsed.variables?.issueId ?? '')
+          const match = /^I_kwDOissue(\d+)$/.exec(issueId)
+          const targetNum = match ? Number(match[1]) : Number.NaN
+          if (!Number.isInteger(targetNum) || !state.issues.has(targetNum)) {
+            return json(200, { errors: [{ message: `Could not resolve to a node with the global id of '${issueId}'.` }] })
+          }
+          state.issues.delete(targetNum)
+          return json(200, { data: { deleteIssue: { repository: { nameWithOwner: 'octocat/demo' } } } })
         }
         if (query.includes('issue(number:')) {
           return json(200, { data: { repository: { issue: issueGraphql(num) } } })
@@ -454,6 +465,14 @@ describe('Bots OpenGit read and action tools E2E', () => {
           args: { repoPath: fixture.dir, title: req.lastUser.slice('CREATE:'.length), body: 'Opened by bot.' },
         }
       }
+      if (req.lastUser.startsWith('DELETE:')) {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'delete_issue',
+          args: { repoPath: fixture.dir, issue: Number(req.lastUser.slice('DELETE:'.length)) },
+        }
+      }
       if (req.lastUser === 'MERGE_PR') {
         return {
           type: 'tool_call',
@@ -512,12 +531,18 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('priority')
 
-    // 3. Create issue, merge PR, and open file in editor (all unprompted).
+    // 3. Create issue, delete issue, merge PR, and open file in editor (all unprompted).
     await page.getByTestId('bot-input').fill('CREATE:Bot follow-up')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE:Bot follow-up' }).waitFor()
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(8)?.title).toBe('Bot follow-up')
+
+    await page.getByTestId('bot-input').fill('DELETE:8')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Deleted github issue #8: Bot follow-up' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.issues.has(8)).toBe(false)
 
     await page.getByTestId('bot-input').fill('MERGE_PR')
     await page.getByTestId('bot-input').press('Enter')
@@ -536,11 +561,12 @@ describe('Bots OpenGit read and action tools E2E', () => {
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
-    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(5)
+    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(6)
     const activityText = (await page.getByTestId('activity-entry').allInnerTexts()).join('\n')
     expect(activityText).toContain('Bot (Release Bot): Comment on issue')
     expect(activityText).toContain('Bot (Release Bot): Label issue')
     expect(activityText).toContain('Bot (Release Bot): Create issue')
+    expect(activityText).toContain('Bot (Release Bot): Delete issue')
     expect(activityText).toContain('Bot (Release Bot): Merge pull request')
     expect(activityText).toContain('Bot (Release Bot): Open file in editor')
 

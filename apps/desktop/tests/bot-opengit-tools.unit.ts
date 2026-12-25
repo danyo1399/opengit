@@ -185,6 +185,7 @@ function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOpti
       }
       return state.issue
     }),
+    deleteIssue: vi.fn(async (_repo, number) => ({ ...state.issue, number })),
     viewPullRequest: vi.fn(async () => state.pr),
     mergePullRequest: vi.fn(async (_repo, _number, _input) => {
       state.pr = { ...state.pr, state: 'merged' }
@@ -216,6 +217,7 @@ function makeGitLabStub(slug: string | null = 'https://gitlab.com/acme/demo', re
       }
       return issue
     }),
+    deleteIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
   }
 }
 
@@ -238,6 +240,7 @@ function makeAzureStub(slug: string | null = 'dev.azure.com/acme/Proj/_git/demo'
       }
       return issue
     }),
+    deleteIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
   }
 }
 
@@ -250,6 +253,7 @@ function makeJiraStub(ready = true): NonNullable<CreateOpenGitBotToolsOptions['j
     createWorkItem: vi.fn(async (input) => makeIssue({ number: 43, key: `${input.project}-43`, title: input.title, body: input.body })),
     commentOnWorkItem: vi.fn(async (key, body) => ({ ...issue, key, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
     updateWorkItem: vi.fn(async (key, input) => ({ ...issue, key, labels: input.labels ?? [] })),
+    deleteIssue: vi.fn(async (key) => ({ ...issue, key })),
   }
 }
 
@@ -1025,5 +1029,111 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     expect(last.ok).toBe(false)
     expect(last.repoPath).toBe(path.normalize(dir))
     expect(last.error).toContain('GitHub 500')
+  })
+
+  it('delete_issue deletes issues across GitHub, GitLab, Azure, and Jira with validation, snapshot return, abort, and auditing', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const gitlab = makeGitLabStub('https://gitlab.com/acme/demo', true)
+    const azure = makeAzureStub('dev.azure.com/acme/Proj/_git/demo', true)
+    const jira = makeJiraStub(true)
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, gitlab, azure, jira })
+    const ctx = makeCtx()
+
+    // GitHub delete (#7 string form) returns pre-delete snapshot + details + bot audit log entry.
+    const ghRes = await registry.executeTool('delete_issue', { repoPath: dir, issue: '#7' }, ctx)
+    expect(ghRes.isError).toBeFalsy()
+    expect(github.viewIssue).toHaveBeenCalledWith(dir, 7)
+    expect(github.deleteIssue).toHaveBeenCalledWith(dir, 7)
+    expect(ghRes.text).toContain('Deleted github issue #7: Sample issue')
+    expect(ghRes.text).toContain('https://example.test/issues/7')
+    expect(ghRes.details).toMatchObject({
+      deleted: true,
+      provider: 'github',
+      repoPath: dir,
+      issue: expect.objectContaining({ number: 7, title: 'Sample issue' }),
+    })
+    const ghAudit = activityLog('bot').at(-1)!
+    expect(ghAudit.ok).toBe(true)
+    expect(ghAudit.label).toBe('Bot (Helper Bot): Delete issue')
+    expect(ghAudit.repoPath).toBe(path.normalize(dir))
+    expect(ghAudit.detail).toContain('#7')
+    expect(ghAudit.detail).toContain('github')
+    expect(ghAudit.detail).toContain('Sample issue')
+
+    // GitLab and Azure explicit providers.
+    const glRes = await registry.executeTool('delete_issue', { repoPath: dir, provider: 'gitlab', issue: 4 }, ctx)
+    expect(glRes.isError).toBeFalsy()
+    expect(gitlab.deleteIssue).toHaveBeenCalledWith(dir, 4)
+    expect(glRes.text).toContain('Deleted gitlab issue #4: GitLab issue')
+
+    const azRes = await registry.executeTool('delete_issue', { repoPath: dir, provider: 'azure', issue: 21 }, ctx)
+    expect(azRes.isError).toBeFalsy()
+    expect(azure.deleteIssue).toHaveBeenCalledWith(dir, 21)
+    expect(azRes.text).toContain('Deleted azure issue #21: Azure work item')
+
+    // Jira auto-detects key without repoPath or explicit provider; deleteSubtasks defaults omitted/false and passes true when requested.
+    const jiraAuto = await registry.executeTool('delete_issue', { issue: 'team-42' }, ctx)
+    expect(jiraAuto.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenCalledWith('TEAM-42')
+    expect(jira.deleteIssue).toHaveBeenCalledWith('TEAM-42', undefined)
+    expect(jiraAuto.text).toContain('Deleted jira issue TEAM-42: Jira ticket')
+    expect(jiraAuto.details).toMatchObject({ deleted: true, provider: 'jira', repoPath: null })
+
+    const jiraSubtasks = await registry.executeTool('delete_issue', { issue: 'TEAM-42', deleteSubtasks: true }, ctx)
+    expect(jiraSubtasks.isError).toBeFalsy()
+    expect(jira.deleteIssue).toHaveBeenLastCalledWith('TEAM-42', { deleteSubtasks: true })
+
+    // Numeric Jira ID works with explicit provider: 'jira', and fails without provider/repoPath.
+    vi.mocked(jira.viewWorkItem).mockResolvedValueOnce(makeIssue({ number: 42, key: 'TEAM-42', title: 'Numeric Jira item' }))
+    const jiraNumeric = await registry.executeTool('delete_issue', { issue: 10042, provider: 'jira' }, ctx)
+    expect(jiraNumeric.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenLastCalledWith('10042')
+    expect(jira.deleteIssue).toHaveBeenLastCalledWith('TEAM-42', undefined)
+
+    const numericWithoutProvider = await registry.executeTool('delete_issue', { issue: 10042 }, ctx)
+    expect(numericWithoutProvider.isError).toBe(true)
+    expect(numericWithoutProvider.text).toContain('repoPath')
+
+    // deleteSubtasks rejected for non-Jira providers (both true and false).
+    const ghSubtasksTrue = await registry.executeTool('delete_issue', { repoPath: dir, issue: 7, deleteSubtasks: true }, ctx)
+    expect(ghSubtasksTrue.isError).toBe(true)
+    expect(ghSubtasksTrue.text).toContain('Jira')
+    const ghSubtasksFalse = await registry.executeTool('delete_issue', { repoPath: dir, issue: 7, deleteSubtasks: false }, ctx)
+    expect(ghSubtasksFalse.isError).toBe(true)
+    expect(ghSubtasksFalse.text).toContain('Jira')
+
+    // Validation errors.
+    expect((await registry.executeTool('delete_issue', { repoPath: dir, issue: '' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('delete_issue', { repoPath: dir, issue: 0 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('delete_issue', { repoPath: dir, issue: 7, provider: 'trello' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('delete_issue', { issue: 'TEAM-42', deleteSubtasks: 'yes' }, ctx)).isError).toBe(true)
+
+    // Missing issue / provider failure returns errorResult and audits ok:false without crashing.
+    vi.mocked(github.viewIssue).mockRejectedValueOnce(new Error('There is no issue #999 on octocat/demo.'))
+    const missing = await registry.executeTool('delete_issue', { repoPath: dir, issue: 999 }, ctx)
+    expect(missing.isError).toBe(true)
+    expect(missing.text).toContain('There is no issue #999')
+    expect(activityLog('bot').at(-1)?.ok).toBe(false)
+
+    // Aborted signal before call and after view skips deleteIssue.
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const abortBefore = await registry.executeTool('delete_issue', { repoPath: dir, issue: 7 }, makeCtx({ signal: preAborted.signal }))
+    expect(abortBefore.details).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const deleteCallsBefore = vi.mocked(github.deleteIssue).mock.calls.length
+    vi.mocked(github.viewIssue).mockImplementationOnce(async (_repo, number) => {
+      midAbort.abort()
+      return makeIssue({ number })
+    })
+    const abortMid = await registry.executeTool('delete_issue', { repoPath: dir, issue: 7 }, makeCtx({ signal: midAbort.signal }))
+    expect(abortMid.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(github.deleteIssue).mock.calls.length).toBe(deleteCallsBefore)
   })
 })
