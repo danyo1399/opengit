@@ -73,6 +73,8 @@ export interface BotAttachmentRecord {
   id: string
   botId: string
   messageId: number | null
+  /** All message IDs referencing this attachment via `bot_message_attachments`. */
+  messageIds?: number[]
   knowledgeId?: number | null
   storedName: string
   storedPath: string
@@ -85,11 +87,38 @@ export interface BotAttachmentRecord {
   extractionError: string | null
   extractedText: string
   imageDescription: string
+  /** Nullable SHA-256 hex digest of the stored file content for per-bot deduplication. */
+  contentHash?: string | null
+  /** Optional persisted thumbnail file path under `<botHome>/attachments/thumbnails/`. */
+  thumbnailPath?: string | null
+  /** Optional media duration in milliseconds (video/audio). */
+  mediaDurationMs?: number | null
+  /** Optional natural media width in pixels (image/video). */
+  mediaWidth?: number | null
+  /** Optional natural media height in pixels (image/video). */
+  mediaHeight?: number | null
   /** True when non-empty extracted text exists in SQLite (populated even when list responses omit full text). */
   hasExtractedText?: boolean
   /** True when a non-empty image description exists in SQLite (populated even when list responses omit full text). */
   hasImageDescription?: boolean
   createdAt: number
+}
+
+/** Input item accepted by `bot_attach_files` and `message_bot` `attachments[]`. */
+export interface BotMessageAttachmentInput {
+  attachmentId?: string
+  path?: string
+  name?: string
+  store?: boolean
+}
+
+/** Payload for persisting a renderer-captured thumbnail and/or media metadata for a stored attachment. */
+export interface SaveBotAttachmentThumbnailInput {
+  /** Base64 image data URL (`data:image/webp;base64,...`, `image/jpeg`, or `image/png`). */
+  dataUrl?: string
+  mediaDurationMs?: number | null
+  mediaWidth?: number | null
+  mediaHeight?: number | null
 }
 
 export interface BotAttachmentSearchHit {
@@ -110,9 +139,51 @@ export interface BotAttachmentsListResult {
 }
 
 export const BOT_ATTACHMENTS_DIR_NAME = 'attachments'
+export const BOT_ATTACHMENT_THUMBNAILS_DIR_NAME = 'thumbnails'
+export const BOT_MEDIA_PROTOCOL = 'opengit-media'
 export const BOT_ATTACHMENT_MAX_FILENAME_CHARS = 80
 export const BOT_ATTACHMENT_MAX_EXTRACTED_CHARS = 512_000
 export const BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS = 24_000
+
+/** Build the opaque local Electron media streaming URL for a stored bot attachment. */
+export function botAttachmentMediaUrl(botId: string, attachmentId: string): string {
+  return `${BOT_MEDIA_PROTOCOL}://attachment/${encodeURIComponent(botId)}/${encodeURIComponent(attachmentId)}`
+}
+
+/** Build the opaque local Electron thumbnail URL for a stored bot attachment. */
+export function botAttachmentThumbnailUrl(botId: string, attachmentId: string): string {
+  return `${BOT_MEDIA_PROTOCOL}://thumbnail/${encodeURIComponent(botId)}/${encodeURIComponent(attachmentId)}`
+}
+
+/** Format media duration in milliseconds as `m:ss` or `h:mm:ss`. */
+export function formatMediaDuration(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return ''
+  const totalSeconds = Math.max(0, Math.round(ms / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  }
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+/** Build a concise single-line preview for attachment-only messages and notifications. */
+export function formatAttachmentSummaryPreview(
+  attachments: readonly { name: string; attachmentKind?: BotAttachmentKind }[] | undefined,
+  maxChars = 120,
+): string {
+  if (!attachments || attachments.length === 0) return ''
+  const names = attachments.map((att) => att.name.trim()).filter(Boolean)
+  if (names.length === 0) {
+    return attachments.length === 1 ? 'Attached 1 file' : `Attached ${attachments.length} files`
+  }
+  const summary =
+    names.length === 1
+      ? `Attached ${names[0]}`
+      : `Attached ${names.length} files (${names.slice(0, 2).join(', ')}${names.length > 2 ? `, +${names.length - 2} more` : ''})`
+  return botMessagePreview(summary, maxChars)
+}
 
 const ATTACHMENT_MIME_BY_EXT: Readonly<Record<string, string>> = {
   // Images

@@ -282,8 +282,25 @@ transcript tool results, usage, stop reason, and errors, complete untruncated
 Raw JSON views, in-viewer search, copy, and JSON download), and are controlled
 by the **Record full AI requests and responses** toggle in **Preferences › Bots**
 (enabled by default; disabling suppresses new captures while preserving existing
-exchanges). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
-against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
+exchanges). Bots can also attach 1–20 files to their own final assistant replies
+via `bot_attach_files` (including attachment-only replies, atomic validation,
+and run-abort rollback of newly imported files) and to bot-to-bot `message_bot`
+messages (per-recipient resolution with `store: true` durable import or
+`store: false` path-only delivery, non-vision image fallback, busy-queue
+cleanup, communication-guard token accounting, and bot-scoped auditing). Durable
+attachment records (`bot_attachments`, schema v16) are separated from
+multi-message links (`bot_message_attachments` with cascade deletes),
+deduplicated per bot by SHA-256 `content_hash` (skipping skill-owned records,
+with non-blocking lazy backfill), persist image and lazily captured video poster
+thumbnails under `attachments/thumbnails/` alongside media duration/dimensions,
+and stream local audio/video/images via a scoped HTTP-range `opengit-media://`
+protocol without base64 A/V payloads. Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
+against stand-in AI endpoints), `apps/desktop/tests/bots-attachments.e2e.ts`
+(3 tests), `apps/desktop/tests/bots-message-attachments.e2e.ts` (1 test,
+covering `bot_attach_files`, `attachmentId` reuse, image/video/audio thumbnails
+and `opengit-media://` range streaming, hash deduplication, `store: false`
+path-only references, `message_bot` attachments, and hard-delete-everywhere),
+`apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI branch/worktree pinning persisted in main-process `repo-pins.json`, default branch override across all 4 repository/Git tools, aliases, favorites/workspaces, repo settings, and sanitized remotes across restart without an open repo tab), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
 stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
@@ -292,6 +309,8 @@ stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn, inspector views, preferences toggle, restart persistence, and log clear),
+`apps/desktop/tests/bot-attachments.unit.ts`,
+`apps/desktop/tests/bot-message-attachments.unit.ts`,
 `apps/desktop/tests/bot-ai-exchanges.unit.ts`,
 `apps/desktop/tests/repo-metadata.unit.ts`,
 `apps/desktop/tests/bot-message-pins.unit.ts`, `apps/desktop/tests/bots.unit.ts`,

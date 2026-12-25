@@ -3,7 +3,7 @@ status: implemented
 tags: ["#ai", "#agents", "#attachments", "#bots", "#chat", "#compaction", "#knowledge", "#mcp", "#rules", "#secrets", "#skills", "#toolbar", "#tools", "#ux"]
 created: 2026-12-20
 updated: 2026-12-26
-related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md, docs/specs/bots/repository-search.md, docs/specs/bots/repository-metadata.md, docs/specs/app/sqlite-migrations.md, docs/specs/agent-shell-tool.md, docs/specs/transcript-streaming-render-performance.md, docs/specs/secrets.md, docs/specs/issue-deletion.md]
+related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md, docs/specs/bots/repository-search.md, docs/specs/bots/repository-metadata.md, docs/specs/bots/message-attachments.md, docs/specs/app/sqlite-migrations.md, docs/specs/agent-shell-tool.md, docs/specs/transcript-streaming-render-performance.md, docs/specs/secrets.md, docs/specs/issue-deletion.md]
 ---
 
 # Persistent profile-scoped AI bots
@@ -29,8 +29,7 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 ## Non-goals
 
 - Attaching repository-specific Git context chips (commits, diffs, worktrees, issues) to bot messages.
-- Bot-to-bot message attachments in v1 (bots have full filesystem access and may pass file paths in message text).
-- Native video understanding (frame extraction or audio transcription) in v1; video and audio attachments are metadata-only.
+- Native video understanding (frame extraction or audio transcription); video and audio attachments remain metadata-only in model prompts (bot-authored attachments, thumbnails, local media playback, and deduplication are specified in `docs/specs/bots/message-attachments.md`).
 - Attachment trash bin, undo-delete, or per-bot store quotas in v1 (total stored size is displayed in the interface).
 - Auto-inlining extracted text from binary documents into prompt turns (document text is fetched on demand via tool calls).
 - Purging resized inline image base64 blocks from the append-only session history file (compaction drops them from active model context automatically).

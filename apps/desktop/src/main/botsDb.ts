@@ -33,6 +33,7 @@ import {
 import {
   BOT_RULE_MAX_PER_BOT,
   botMessagePreview,
+  formatAttachmentSummaryPreview,
   isValidBotKnowledgeKind,
   normalizeSkillNameKey,
   parseBotSettingsJson,
@@ -147,6 +148,13 @@ export interface BotReadableMessage {
   origin?: MessageOrigin
   chain?: MessageChainMeta
   attachments?: string[]
+  attachmentDetails?: Array<{
+    name: string
+    attachmentId?: string
+    kind?: BotAttachmentKind
+    stored?: boolean
+    path?: string
+  }>
   tool?: {
     name: string
     summary: string
@@ -223,7 +231,7 @@ export interface InsertBotAiExchangeInput {
   responseEstTokens: number
 }
 
-export const BOTS_SCHEMA_VERSION = 15
+export const BOTS_SCHEMA_VERSION = 16
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -321,9 +329,12 @@ function rowToMessagePin(row: Record<string, unknown>): BotMessagePin {
   if (!rawExcerpt && typeof row.payload === 'string') {
     const parsed = parsePersistedItem({ id: messageId, payload: row.payload, at })
     if (parsed?.kind === 'user') {
-      rawExcerpt = parsed.text.trim() || (parsed.attachments ?? []).map((att) => att.name.trim()).filter(Boolean).join(', ')
+      rawExcerpt = parsed.text.trim() || formatAttachmentSummaryPreview(parsed.attachments)
     } else if (parsed?.kind === 'assistant') {
-      rawExcerpt = parsed.text.trim() || parsed.error?.trim() || ''
+      rawExcerpt =
+        parsed.text.trim() ||
+        parsed.error?.trim() ||
+        formatAttachmentSummaryPreview(parsed.attachments)
     }
   }
   const excerpt = botMessagePreview(rawExcerpt, 200)
@@ -478,11 +489,21 @@ function validExtractionStatus(value: unknown): BotAttachmentExtractionStatus {
   return 'pending'
 }
 
-function rowToAttachmentRecord(row: Record<string, unknown>): BotAttachmentRecord {
+function optionalIntCol(value: unknown): number | null {
+  if (value === null || value === undefined) return null
+  const num = Number(value)
+  return Number.isFinite(num) ? Math.floor(num) : null
+}
+
+function rowToAttachmentRecord(row: Record<string, unknown>, messageIds?: number[]): BotAttachmentRecord {
+  const rowMsgId = row.message_id === null || row.message_id === undefined ? null : Number(row.message_id)
+  const resolvedMessageIds = messageIds !== undefined ? messageIds : rowMsgId !== null ? [rowMsgId] : []
+  const primaryMessageId = rowMsgId ?? (resolvedMessageIds.length > 0 ? resolvedMessageIds[0] : null)
   return {
     id: String(row.id),
     botId: String(row.bot_id),
-    messageId: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+    messageId: primaryMessageId,
+    ...(resolvedMessageIds.length > 0 ? { messageIds: resolvedMessageIds } : {}),
     knowledgeId: row.knowledge_id === null || row.knowledge_id === undefined ? null : Number(row.knowledge_id),
     storedName: String(row.stored_name ?? ''),
     storedPath: String(row.stored_path ?? ''),
@@ -495,6 +516,11 @@ function rowToAttachmentRecord(row: Record<string, unknown>): BotAttachmentRecor
     extractionError: typeof row.extraction_error === 'string' && row.extraction_error.trim() ? row.extraction_error : null,
     extractedText: typeof row.extracted_text === 'string' ? row.extracted_text : '',
     imageDescription: typeof row.image_description === 'string' ? row.image_description : '',
+    contentHash: typeof row.content_hash === 'string' && row.content_hash.trim() ? row.content_hash.trim() : null,
+    thumbnailPath: typeof row.thumbnail_path === 'string' && row.thumbnail_path.trim() ? row.thumbnail_path.trim() : null,
+    mediaDurationMs: optionalIntCol(row.media_duration_ms),
+    mediaWidth: optionalIntCol(row.media_width),
+    mediaHeight: optionalIntCol(row.media_height),
     createdAt: Number(row.created_at ?? 0),
   }
 }
@@ -511,7 +537,7 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): {
     case 'assistant':
       return {
         role: 'assistant',
-        kind: item.thinking && !item.text && !item.error ? 'thinking' : 'text',
+        kind: item.thinking && !item.text && !item.error && !item.attachments?.length ? 'thinking' : 'text',
         toolName: null,
       }
     case 'tool': {
@@ -527,21 +553,35 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): {
 
 /**
  * Extract plain searchable text for FTS5 indexing from a transcript item.
- * Indexes user text, assistant text (excluding thinking), and tool summaries —
- * never raw JSON payloads, thinking text, or compaction/system notices.
+ * Indexes user text, assistant text (excluding thinking), attachment names/IDs,
+ * and tool summaries — never raw JSON payloads, thinking text, or compaction/system notices.
  */
 export function extractMessageSearchText(item: AgentTranscriptItem): string {
   switch (item.kind) {
     case 'user': {
+      const parts: string[] = []
       const text = item.text.trim()
-      if (text) return text
-      const names = (item.attachments ?? []).map((att) => att.name.trim()).filter(Boolean)
-      return names.join(' ')
+      if (text) parts.push(text)
+      for (const att of item.attachments ?? []) {
+        const name = att.name.trim()
+        if (name) parts.push(name)
+        const id = att.attachmentId?.trim()
+        if (id) parts.push(id)
+      }
+      return parts.join(' ')
     }
     case 'assistant': {
+      const parts: string[] = []
       const text = item.text.trim()
-      if (text) return text
-      return item.error?.trim() ?? ''
+      if (text) parts.push(text)
+      else if (item.error?.trim()) parts.push(item.error.trim())
+      for (const att of item.attachments ?? []) {
+        const name = att.name.trim()
+        if (name) parts.push(name)
+        const id = att.attachmentId?.trim()
+        if (id) parts.push(id)
+      }
+      return parts.join(' ')
     }
     case 'tool': {
       const name = item.name.trim()
@@ -613,10 +653,12 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
     }
   }
   if (kind === 'assistant') {
+    const attachments = Array.isArray(obj.attachments) ? (obj.attachments as AgentAttachmentInfo[]) : undefined
     return {
       kind: 'assistant',
       text: typeof obj.text === 'string' ? obj.text : '',
       thinking: typeof obj.thinking === 'string' ? obj.thinking : '',
+      ...(attachments?.length ? { attachments } : {}),
       ...(typeof obj.error === 'string' && obj.error ? { error: obj.error } : {}),
       streaming: false,
       id: String(row.id),
@@ -751,9 +793,24 @@ export interface BotsDb {
   clearToolApprovals(botId: string): number
   nextAttachmentSeq(botId: string): number
   insertAttachment(input: BotAttachmentRecord): BotAttachmentRecord
-  linkAttachmentsToMessage(botId: string, attachmentIds: readonly string[], messageId: number): void
+  linkAttachmentsToMessage(botId: string, attachmentIds: readonly string[], messageId: number, createdAt?: number): void
   linkAttachmentsToKnowledge(botId: string, attachmentIds: readonly string[], knowledgeId: number): void
   listAttachmentsByKnowledge(botId: string, knowledgeId: number): BotAttachmentRecord[]
+  findAttachmentByHash(botId: string, contentHash: string): BotAttachmentRecord | null
+  listAttachmentsMissingHash(botId: string, limit?: number): BotAttachmentRecord[]
+  updateAttachmentHash(botId: string, attachmentId: string, contentHash: string): BotAttachmentRecord | null
+  updateAttachmentThumbnailAndMedia(
+    botId: string,
+    attachmentId: string,
+    patch: {
+      thumbnailPath?: string | null
+      mediaDurationMs?: number | null
+      mediaWidth?: number | null
+      mediaHeight?: number | null
+    },
+  ): BotAttachmentRecord | null
+  listAttachmentMessageIds(botId: string, attachmentId: string): number[]
+  countAttachmentMessageRefs(botId: string, attachmentId: string): number
   updateAttachmentExtraction(
     botId: string,
     attachmentId: string,
@@ -1184,6 +1241,48 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 16,
+    description:
+      'Add content_hash, thumbnail_path, and media metadata columns to bot_attachments and create bot_message_attachments association table with backfill',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_attachments', 'content_hash')) {
+        db.exec('ALTER TABLE bot_attachments ADD COLUMN content_hash TEXT;')
+      }
+      if (!hasColumn(db, 'bot_attachments', 'thumbnail_path')) {
+        db.exec('ALTER TABLE bot_attachments ADD COLUMN thumbnail_path TEXT;')
+      }
+      if (!hasColumn(db, 'bot_attachments', 'media_duration_ms')) {
+        db.exec('ALTER TABLE bot_attachments ADD COLUMN media_duration_ms INTEGER;')
+      }
+      if (!hasColumn(db, 'bot_attachments', 'media_width')) {
+        db.exec('ALTER TABLE bot_attachments ADD COLUMN media_width INTEGER;')
+      }
+      if (!hasColumn(db, 'bot_attachments', 'media_height')) {
+        db.exec('ALTER TABLE bot_attachments ADD COLUMN media_height INTEGER;')
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_attachments_bot_hash
+          ON bot_attachments(bot_id, content_hash) WHERE content_hash IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS bot_message_attachments (
+          bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          message_id    INTEGER NOT NULL REFERENCES bot_messages(id) ON DELETE CASCADE,
+          attachment_id TEXT NOT NULL REFERENCES bot_attachments(id) ON DELETE CASCADE,
+          created_at    INTEGER NOT NULL,
+          PRIMARY KEY (message_id, attachment_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_message_attachments_bot_att
+          ON bot_message_attachments(bot_id, attachment_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_message_attachments_bot_msg
+          ON bot_message_attachments(bot_id, message_id);
+        INSERT OR IGNORE INTO bot_message_attachments (bot_id, message_id, attachment_id, created_at)
+        SELECT a.bot_id, a.message_id, a.id, a.created_at
+        FROM bot_attachments a
+        JOIN bot_messages m ON m.id = a.message_id
+        WHERE a.message_id IS NOT NULL;
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1416,10 +1515,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     INSERT INTO bot_attachments (
       id, bot_id, message_id, knowledge_id, stored_name, stored_path, original_path, original_name,
       mime_type, size_bytes, kind, extraction_status, extraction_error, extracted_text,
-      image_description, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      image_description, content_hash, thumbnail_path, media_duration_ms, media_width, media_height,
+      created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetAttachment = db.prepare('SELECT * FROM bot_attachments WHERE bot_id = ? AND id = ?')
+  const stmtFindAttachmentByHash = db.prepare(
+    'SELECT * FROM bot_attachments WHERE bot_id = ? AND content_hash = ? AND knowledge_id IS NULL ORDER BY created_at ASC, seq ASC LIMIT 1',
+  )
+  const stmtListAttachmentsMissingHash = db.prepare(
+    'SELECT * FROM bot_attachments WHERE bot_id = ? AND content_hash IS NULL AND knowledge_id IS NULL ORDER BY created_at DESC, seq DESC LIMIT ?',
+  )
   const stmtListAttachments = db.prepare(
     'SELECT * FROM bot_attachments WHERE bot_id = ? ORDER BY created_at DESC, seq DESC',
   )
@@ -1432,12 +1538,35 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListAttachmentsForKnowledgeDelete = db.prepare(
     'SELECT seq, original_name, extracted_text, image_description FROM bot_attachments WHERE bot_id = ? AND knowledge_id = ?',
   )
+  const stmtInsertMessageAttachment = db.prepare(
+    'INSERT OR IGNORE INTO bot_message_attachments (bot_id, message_id, attachment_id, created_at) VALUES (?, ?, ?, ?)',
+  )
+  const stmtListMessageIdsForAttachment = db.prepare(
+    'SELECT message_id FROM bot_message_attachments WHERE bot_id = ? AND attachment_id = ? ORDER BY created_at ASC, message_id ASC',
+  )
+  const stmtListAllMessageRefsForBot = db.prepare(
+    'SELECT attachment_id, message_id FROM bot_message_attachments WHERE bot_id = ? ORDER BY created_at ASC, message_id ASC',
+  )
+  const stmtCountMessageRefsForAttachment = db.prepare(
+    'SELECT COUNT(*) AS count FROM bot_message_attachments WHERE bot_id = ? AND attachment_id = ?',
+  )
   const stmtLinkAttachmentMessage = db.prepare(
-    'UPDATE bot_attachments SET message_id = ? WHERE bot_id = ? AND id = ?',
+    'UPDATE bot_attachments SET message_id = COALESCE(message_id, ?) WHERE bot_id = ? AND id = ?',
   )
   const stmtLinkAttachmentKnowledge = db.prepare(
     'UPDATE bot_attachments SET knowledge_id = ? WHERE bot_id = ? AND id = ?',
   )
+  const stmtUpdateAttachmentHash = db.prepare(
+    'UPDATE bot_attachments SET content_hash = ? WHERE bot_id = ? AND id = ?',
+  )
+  const stmtUpdateAttachmentMedia = db.prepare(`
+    UPDATE bot_attachments SET
+      thumbnail_path = ?,
+      media_duration_ms = ?,
+      media_width = ?,
+      media_height = ?
+    WHERE bot_id = ? AND id = ?
+  `)
   const stmtUpdateAttachmentExtraction = db.prepare(`
     UPDATE bot_attachments SET
       extraction_status = ?,
@@ -1870,10 +1999,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
                 excerptRaw = parsed.summary ? `${parsed.name}: ${parsed.summary}` : parsed.name
                 break
               case 'user':
-                excerptRaw = parsed.text
+                excerptRaw = parsed.text || formatAttachmentSummaryPreview(parsed.attachments)
                 break
               case 'assistant':
-                excerptRaw = parsed.text || parsed.error || ''
+                excerptRaw = parsed.text || parsed.error || formatAttachmentSummaryPreview(parsed.attachments)
                 break
             }
           }
@@ -1950,6 +2079,21 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const item = parsePersistedItem(row)
       if (!item) return null
 
+      const formatAttachmentDetails = (items: readonly AgentAttachmentInfo[] | undefined) => {
+        if (!items?.length) return {}
+        const attachments = items.map((att) =>
+          att.attachmentId ? `${att.name} (${att.attachmentId})` : att.name,
+        )
+        const attachmentDetails = items.map((att) => ({
+          name: att.name,
+          ...(att.attachmentId ? { attachmentId: att.attachmentId } : {}),
+          ...(att.attachmentKind ? { kind: att.attachmentKind } : {}),
+          ...(att.stored !== undefined ? { stored: att.stored } : {}),
+          ...(att.path ? { path: att.path } : {}),
+        }))
+        return { attachments, attachmentDetails }
+      }
+
       switch (item.kind) {
         case 'user':
           return {
@@ -1961,7 +2105,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             ...(item.quote ? { quote: item.quote } : {}),
             ...(item.origin ? { origin: item.origin } : {}),
             ...(item.chain ? { chain: item.chain } : {}),
-            ...(item.attachments?.length ? { attachments: item.attachments.map((att) => att.name) } : {}),
+            ...formatAttachmentDetails(item.attachments),
           }
         case 'assistant':
           // Explicitly excludes model thinking text.
@@ -1972,6 +2116,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             at: row.at,
             text: item.text,
             ...(item.error ? { error: item.error } : {}),
+            ...formatAttachmentDetails(item.attachments),
           }
         case 'tool':
           return {
@@ -2453,6 +2598,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           input.extractionError ?? null,
           input.extractedText ?? '',
           input.imageDescription ?? '',
+          input.contentHash ?? null,
+          input.thumbnailPath ?? null,
+          input.mediaDurationMs ?? null,
+          input.mediaWidth ?? null,
+          input.mediaHeight ?? null,
           input.createdAt,
         )
         const seq = Number(res.lastInsertRowid)
@@ -2462,21 +2612,33 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           input.extractedText ?? '',
           input.imageDescription ?? '',
         )
+        if (input.messageId !== null && input.messageId !== undefined) {
+          stmtInsertMessageAttachment.run(input.botId, input.messageId, input.id, input.createdAt)
+        }
         return {
           ...input,
           messageId: input.messageId ?? null,
+          ...(input.messageId !== null && input.messageId !== undefined ? { messageIds: [input.messageId] } : {}),
           knowledgeId: input.knowledgeId ?? null,
           originalPath: input.originalPath ?? null,
           extractionError: input.extractionError ?? null,
           extractedText: input.extractedText ?? '',
           imageDescription: input.imageDescription ?? '',
+          contentHash: input.contentHash ?? null,
+          thumbnailPath: input.thumbnailPath ?? null,
+          mediaDurationMs: input.mediaDurationMs ?? null,
+          mediaWidth: input.mediaWidth ?? null,
+          mediaHeight: input.mediaHeight ?? null,
         }
       })
     },
-    linkAttachmentsToMessage(botId, attachmentIds, messageId) {
+    linkAttachmentsToMessage(botId, attachmentIds, messageId, createdAt = Date.now()) {
       if (attachmentIds.length === 0) return
       withTransaction(db, () => {
         for (const attachmentId of attachmentIds) {
+          const existing = stmtGetAttachment.get(botId, attachmentId)
+          if (!existing) continue
+          stmtInsertMessageAttachment.run(botId, messageId, attachmentId, createdAt)
           stmtLinkAttachmentMessage.run(messageId, botId, attachmentId)
         }
       })
@@ -2490,7 +2652,81 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       })
     },
     listAttachmentsByKnowledge(botId, knowledgeId) {
-      return stmtListAttachmentsByKnowledge.all(botId, knowledgeId).map(rowToAttachmentRecord)
+      return stmtListAttachmentsByKnowledge.all(botId, knowledgeId).map((row) => rowToAttachmentRecord(row))
+    },
+    findAttachmentByHash(botId, contentHash) {
+      const normalized = contentHash.trim().toLowerCase()
+      if (!normalized) return null
+      const row = stmtFindAttachmentByHash.get(botId, normalized)
+      if (!row) return null
+      const msgIds = stmtListMessageIdsForAttachment
+        .all(botId, String(row.id))
+        .map((r) => Number(r.message_id))
+      return rowToAttachmentRecord(row, msgIds)
+    },
+    listAttachmentsMissingHash(botId, limit = 50) {
+      const cap = Math.max(1, Math.min(500, Math.floor(limit)))
+      return stmtListAttachmentsMissingHash.all(botId, cap).map((row) => rowToAttachmentRecord(row))
+    },
+    updateAttachmentHash(botId, attachmentId, contentHash) {
+      const normalized = contentHash.trim().toLowerCase()
+      if (!normalized) return null
+      return withTransaction(db, () => {
+        const existing = stmtGetAttachment.get(botId, attachmentId)
+        if (!existing) return null
+        stmtUpdateAttachmentHash.run(normalized, botId, attachmentId)
+        const updated = stmtGetAttachment.get(botId, attachmentId)
+        if (!updated) return null
+        const msgIds = stmtListMessageIdsForAttachment
+          .all(botId, attachmentId)
+          .map((r) => Number(r.message_id))
+        return rowToAttachmentRecord(updated, msgIds)
+      })
+    },
+    updateAttachmentThumbnailAndMedia(botId, attachmentId, patch) {
+      return withTransaction(db, () => {
+        const existing = stmtGetAttachment.get(botId, attachmentId)
+        if (!existing) return null
+        const nextThumb =
+          patch.thumbnailPath !== undefined
+            ? patch.thumbnailPath
+            : (existing.thumbnail_path as string | null) ?? null
+        const nextDuration =
+          patch.mediaDurationMs !== undefined
+            ? patch.mediaDurationMs
+            : optionalIntCol(existing.media_duration_ms)
+        const nextWidth =
+          patch.mediaWidth !== undefined
+            ? patch.mediaWidth
+            : optionalIntCol(existing.media_width)
+        const nextHeight =
+          patch.mediaHeight !== undefined
+            ? patch.mediaHeight
+            : optionalIntCol(existing.media_height)
+        stmtUpdateAttachmentMedia.run(
+          nextThumb,
+          nextDuration,
+          nextWidth,
+          nextHeight,
+          botId,
+          attachmentId,
+        )
+        const updated = stmtGetAttachment.get(botId, attachmentId)
+        if (!updated) return null
+        const msgIds = stmtListMessageIdsForAttachment
+          .all(botId, attachmentId)
+          .map((r) => Number(r.message_id))
+        return rowToAttachmentRecord(updated, msgIds)
+      })
+    },
+    listAttachmentMessageIds(botId, attachmentId) {
+      return stmtListMessageIdsForAttachment
+        .all(botId, attachmentId)
+        .map((r) => Number(r.message_id))
+    },
+    countAttachmentMessageRefs(botId, attachmentId) {
+      const row = stmtCountMessageRefsForAttachment.get(botId, attachmentId)
+      return Number(row?.count ?? 0)
     },
     updateAttachmentExtraction(botId, attachmentId, patch) {
       return withTransaction(db, () => {
@@ -2520,21 +2756,42 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           stmtFtsInsertAttachment.run(seq, prevOriginalName, nextExtracted, nextDescription)
         }
         const updated = stmtGetAttachment.get(botId, attachmentId)
-        return updated ? rowToAttachmentRecord(updated) : null
+        if (!updated) return null
+        const msgIds = stmtListMessageIdsForAttachment
+          .all(botId, attachmentId)
+          .map((r) => Number(r.message_id))
+        return rowToAttachmentRecord(updated, msgIds)
       })
     },
     getAttachment(botId, attachmentId) {
       const row = stmtGetAttachment.get(botId, attachmentId)
-      return row ? rowToAttachmentRecord(row) : null
+      if (!row) return null
+      const msgIds = stmtListMessageIdsForAttachment
+        .all(botId, attachmentId)
+        .map((r) => Number(r.message_id))
+      return rowToAttachmentRecord(row, msgIds)
     },
     listAttachments(botId) {
-      return stmtListAttachments.all(botId).map(rowToAttachmentRecord)
+      const refRows = stmtListAllMessageRefsForBot.all(botId)
+      const refsByAttId = new Map<string, number[]>()
+      for (const ref of refRows) {
+        const attId = String(ref.attachment_id)
+        const list = refsByAttId.get(attId) ?? []
+        list.push(Number(ref.message_id))
+        refsByAttId.set(attId, list)
+      }
+      return stmtListAttachments
+        .all(botId)
+        .map((row) => rowToAttachmentRecord(row, refsByAttId.get(String(row.id)) ?? []))
     },
     deleteAttachment(botId, attachmentId) {
       return withTransaction(db, () => {
         const existing = stmtGetAttachment.get(botId, attachmentId)
         if (!existing) return null
         const seq = Number(existing.seq)
+        const msgIds = stmtListMessageIdsForAttachment
+          .all(botId, attachmentId)
+          .map((r) => Number(r.message_id))
         stmtFtsDeleteAttachment.run(
           seq,
           String(existing.original_name ?? ''),
@@ -2542,7 +2799,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           String(existing.image_description ?? ''),
         )
         stmtDeleteAttachment.run(botId, attachmentId)
-        return rowToAttachmentRecord(existing)
+        return rowToAttachmentRecord(existing, msgIds)
       })
     },
     searchAttachments(botId, options) {

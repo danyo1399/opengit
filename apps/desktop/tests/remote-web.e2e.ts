@@ -535,6 +535,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
         getAttachment: async () => null,
         deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
         listKnowledge: async () => [],
         saveSkill: async () => {
           throw new Error('not used')

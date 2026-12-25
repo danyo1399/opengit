@@ -111,7 +111,7 @@ export type RemoteWebBotSummary = Omit<BotSummary, 'homeDir' | 'piSessionFile'> 
 }
 
 /** Sanitized attachment record returned over the remote HTTP/SSE API (no local filesystem paths). */
-export type RemoteWebAttachmentRecord = Omit<BotAttachmentRecord, 'storedPath' | 'originalPath'>
+export type RemoteWebAttachmentRecord = Omit<BotAttachmentRecord, 'storedPath' | 'originalPath' | 'thumbnailPath'>
 
 /** Sanitized degraded database info (strips local quarantine path). */
 export type RemoteWebDegradedInfo = Omit<BotsDatabaseDegradedInfo, 'quarantinePath'>
@@ -234,9 +234,9 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   }
 }
 
-/** Strip local filesystem paths (`storedPath`, `originalPath`) from a `BotAttachmentRecord`. */
+/** Strip local filesystem paths (`storedPath`, `originalPath`, `thumbnailPath`) from a `BotAttachmentRecord`. */
 export function sanitizeAttachmentForWeb(record: BotAttachmentRecord): RemoteWebAttachmentRecord {
-  const { storedPath: _storedPath, originalPath: _originalPath, ...rest } = record
+  const { storedPath: _storedPath, originalPath: _originalPath, thumbnailPath: _thumbnailPath, ...rest } = record
   return rest
 }
 
@@ -264,7 +264,7 @@ export function sanitizeMcpServersForWeb(servers: readonly McpServerRecord[]): R
 
 /** Strip local filesystem paths from an `AgentAttachmentInfo` chip and rewrite image URLs to authenticated endpoints. */
 export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: string): AgentAttachmentInfo {
-  const { path: _localPath, detail: _localDetail, image, ...rest } = info
+  const { path: _localPath, detail: _localDetail, image, thumbnailUrl: _thumbnailUrl, ...rest } = info
   const safeDetail =
     typeof info.sizeBytes === 'number'
       ? `${info.name} (${formatAttachmentBytes(info.sizeBytes)})`
@@ -283,7 +283,7 @@ export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: s
 }
 
 function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string): AgentTranscriptItem {
-  if (item.kind === 'user' && item.attachments?.length) {
+  if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
     return {
       ...item,
       attachments: item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
@@ -313,13 +313,7 @@ export function sanitizeTranscriptForWeb(transcript: AgentTranscript, botId: str
 
 /** Sanitize a streaming `AgentChatEvent` before relaying over SSE. */
 export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): AgentChatEvent {
-  if (event.type === 'user' && event.attachments?.length) {
-    return {
-      ...event,
-      attachments: event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
-    }
-  }
-  if (event.type === 'queued' && event.attachments?.length) {
+  if ((event.type === 'user' || event.type === 'queued' || event.type === 'message_end') && event.attachments?.length) {
     return {
       ...event,
       attachments: event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),

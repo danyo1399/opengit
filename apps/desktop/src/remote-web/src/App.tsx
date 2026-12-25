@@ -1159,7 +1159,8 @@ function BotChatPanel({
               ) : null}
 
               {visibleItems.map(({ item, index, showThinking }) => {
-                const hasAttachments = item.kind === 'user' && Boolean(item.attachments?.length)
+                const hasAttachments =
+                  (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
                 const originBotName =
                   item.kind === 'user' && item.origin?.kind === 'bot'
                     ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)

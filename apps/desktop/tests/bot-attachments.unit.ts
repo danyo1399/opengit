@@ -289,7 +289,7 @@ describe('schema v7 -> v8 migration and bot_attachments FTS5', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(15)
+    expect(BOTS_SCHEMA_VERSION).toBe(16)
 
     const msgId = db.insertMessage('bot-a', { kind: 'user', text: 'See attached', at: 1100 }, 1100)
     const rec: BotAttachmentRecord = {
@@ -480,7 +480,8 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     expect(fake.prompts[0].images).toHaveLength(1)
 
     const attDir = path.join(bot.homeDir, 'attachments')
-    const diskFiles = await fs.readdir(attDir)
+    const diskEntries = await fs.readdir(attDir, { withFileTypes: true })
+    const diskFiles = diskEntries.filter((entry) => entry.isFile()).map((entry) => entry.name)
     expect(diskFiles).toHaveLength(4)
 
     // Wait for async PDF extraction + post-turn image description.

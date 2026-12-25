@@ -46,7 +46,14 @@ export type AgentChatEvent =
   | { type: 'thinking_end'; at?: number }
   | { type: 'toolcall_start'; at?: number }
   /** The assistant's message ended; with `error` when it ended because the model failed. */
-  | { type: 'message_end'; error?: string; at?: number; messageId?: string; timestamp?: number }
+  | {
+      type: 'message_end'
+      error?: string
+      attachments?: AgentAttachmentInfo[]
+      at?: number
+      messageId?: string
+      timestamp?: number
+    }
   | { type: 'tool_start'; id: string; name: string; summary: string; input?: string; at?: number; timestamp?: number }
   | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; at?: number }
   /** A tool call waits for the user to allow it. */
@@ -85,6 +92,7 @@ export type AgentTranscriptItem =
       kind: 'assistant'
       text: string
       thinking: string
+      attachments?: AgentAttachmentInfo[]
       error?: string
       streaming: boolean
       /** Optional stable message identifier (e.g. SQLite row id for bot messages). */
@@ -573,6 +581,16 @@ export interface AgentAttachmentInfo {
   sizeBytes?: number
   /** Broad media category for durable bot attachments. */
   attachmentKind?: AgentAttachmentKind
+  /** Opaque local or remote thumbnail URL (preferred over inline base64 data URLs for bot attachments). */
+  thumbnailUrl?: string
+  /** Optional media duration in milliseconds (for video/audio attachments). */
+  mediaDurationMs?: number
+  /** Optional natural pixel width (for image/video attachments). */
+  mediaWidth?: number
+  /** Optional natural pixel height (for image/video attachments). */
+  mediaHeight?: number
+  /** Explicitly `false` for path-only (`store: false`) references not written to `bot_attachments`. */
+  stored?: boolean
 }
 
 /** The longest text file put into a message whole. A longer one is named, for the agent to read itself. */
@@ -913,6 +931,26 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('attachmentId')
     case 'bot_attachment_add':
       return text('name') || text('path')
+    case 'bot_attach_files': {
+      const list = Array.isArray(input.attachments) ? input.attachments : []
+      if (list.length === 0) return ''
+      const names = list
+        .map((entry) => {
+          if (!entry || typeof entry !== 'object') return ''
+          const rec = entry as Record<string, unknown>
+          const n = typeof rec.name === 'string' ? rec.name.trim() : ''
+          if (n) return n
+          const p = typeof rec.path === 'string' ? rec.path.trim() : ''
+          if (p) return p.split(/[\\/]/).pop() || p
+          const id = typeof rec.attachmentId === 'string' ? rec.attachmentId.trim() : ''
+          return id ? id.slice(0, 8) : ''
+        })
+        .filter(Boolean)
+      if (list.length === 1) return names[0] ?? '1 file'
+      const preview = names.slice(0, 3).join(', ')
+      const suffix = names.length > 3 ? `, +${names.length - 3} more` : ''
+      return preview ? `${list.length} files (${preview}${suffix})` : `${list.length} files`
+    }
     case 'bot_attachment_delete':
       return text('attachmentId')
     case 'add_rule': {
@@ -938,9 +976,12 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'message_bot': {
       const target = text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
+      const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
+      const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
       const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
-      if (target && snippet) return `to ${target}: ${snippet}`
-      return target ? `to ${target}` : snippet
+      if (target && snippet) return `to ${target}: ${snippet}${attSuffix}`
+      if (target && attSuffix) return `to ${target}${attSuffix}`
+      return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
     }
     case 'create_bot':
       return text('name')
@@ -1034,7 +1075,21 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'message_bot': {
       const target = text('botId').trim()
       const body = text('text').trim()
-      const full =
+      const atts = Array.isArray(input.attachments) ? input.attachments : []
+      const attLines = atts
+        .map((entry) => {
+          if (!entry || typeof entry !== 'object') return ''
+          const rec = entry as Record<string, unknown>
+          const label =
+            (typeof rec.name === 'string' && rec.name.trim()) ||
+            (typeof rec.path === 'string' && rec.path.trim()) ||
+            (typeof rec.attachmentId === 'string' && rec.attachmentId.trim()) ||
+            ''
+          if (!label) return ''
+          return rec.store === false ? `- ${label} (path-only)` : `- ${label}`
+        })
+        .filter(Boolean)
+      const head =
         target && body
           ? body.includes('\n')
             ? `to ${target}:\n${body}`
@@ -1042,6 +1097,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
           : target
             ? `to ${target}`
             : body
+      const full = attLines.length > 0 ? [head, `Attachments:\n${attLines.join('\n')}`].filter(Boolean).join('\n\n') : head
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'comment_on_issue': {
@@ -1069,6 +1125,25 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const filePath = text('path').trim()
       const name = text('name').trim()
       return name && filePath && name !== filePath ? `${name}\n${filePath}` : undefined
+    }
+    case 'bot_attach_files': {
+      const list = Array.isArray(input.attachments) ? input.attachments : []
+      if (list.length === 0) return undefined
+      const lines = list
+        .map((entry) => {
+          if (!entry || typeof entry !== 'object') return ''
+          const rec = entry as Record<string, unknown>
+          const id = typeof rec.attachmentId === 'string' ? rec.attachmentId.trim() : ''
+          const filePath = typeof rec.path === 'string' ? rec.path.trim() : ''
+          const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+          const storeFlag = rec.store === false ? ' [store: false]' : ''
+          if (id) return name ? `${name} (attachmentId: ${id})` : `attachmentId: ${id}`
+          if (filePath) return name ? `${name} (${filePath})${storeFlag}` : `${filePath}${storeFlag}`
+          return ''
+        })
+        .filter(Boolean)
+      const full = lines.join('\n')
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'create_bot': {
       const name = text('name').trim()
@@ -1261,14 +1336,28 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           ...closed,
           streaming: false,
           error: event.error,
+          ...(event.attachments?.length ? { attachments: event.attachments } : {}),
           ...(event.messageId ? { id: event.messageId } : {}),
           ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
         }
         const updated = { ...transcript, items: replaceLast(next) }
         return wasThinking ? withActivity(updated, event.at ?? transcript.activityStartedAt) : updated
       }
-      // A message that failed before it said anything still says why.
-      if (event.error) {
+      // Updating an already-finalized assistant message with its committed attachments.
+      if (event.attachments?.length && event.messageId) {
+        const existingIdx = items.findIndex((item) => item.kind === 'assistant' && item.id === event.messageId)
+        if (existingIdx >= 0) {
+          const target = items[existingIdx] as AssistantItem
+          const next: AssistantItem = {
+            ...target,
+            attachments: event.attachments,
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          }
+          return { ...transcript, items: items.map((entry, i) => (i === existingIdx ? next : entry)) }
+        }
+      }
+      // A message that failed before it said anything, or an attachment-only reply, still appears in the transcript.
+      if (event.error || event.attachments?.length) {
         return {
           ...transcript,
           items: [
@@ -1277,7 +1366,8 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
               kind: 'assistant',
               text: '',
               thinking: '',
-              error: event.error,
+              ...(event.error ? { error: event.error } : {}),
+              ...(event.attachments?.length ? { attachments: event.attachments } : {}),
               streaming: false,
               ...(event.messageId ? { id: event.messageId } : {}),
               ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
@@ -1459,7 +1549,9 @@ export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], mi
         break
       case 'assistant': {
         const showThinking = Boolean(item.thinkingActive)
-        if (showThinking || item.text || item.error) entries.push({ item, index, showThinking })
+        if (showThinking || item.text || item.error || item.attachments?.length) {
+          entries.push({ item, index, showThinking })
+        }
         break
       }
       case 'tool': {
@@ -1511,7 +1603,9 @@ export function visibleBotTranscriptItems(
         break
       case 'assistant': {
         if (item.thinking || item.thinkingActive) hiddenCount++
-        if (item.text.trim() || item.error) entries.push({ item, index, showThinking: false })
+        if (item.text.trim() || item.error || item.attachments?.length) {
+          entries.push({ item, index, showThinking: false })
+        }
         break
       }
       case 'tool': {

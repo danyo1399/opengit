@@ -1,6 +1,7 @@
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, protocol, shell } from 'electron'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
+import { BOT_MEDIA_PROTOCOL } from '../shared/bots'
 import { startApi, type ApiHandle } from './api'
 import { installMenu } from './menu'
 import { applyZoom, loadSettings } from './settings'
@@ -23,6 +24,21 @@ installFetchLogging()
 // The product name, before anything derives names from it: the application menu,
 // the user data folder and the process list all show the configured app name.
 app.setName(appName())
+
+// Register the renderer-scoped local media streaming protocol before `app.whenReady()`
+// so HTML5 <video>/<audio>/<img> elements support streaming and HTTP Range requests.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: BOT_MEDIA_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+])
 
 // Tests point HOME at a scratch directory (with no macOS login keychain) and must never
 // read, write, or prompt the user's OS keychain.
@@ -200,6 +216,9 @@ async function main(): Promise<void> {
       }
     },
   })
+  protocol.handle(BOT_MEDIA_PROTOCOL, (request) =>
+    handle ? handle.handleBotMediaRequest(request) : new Response('Service Unavailable', { status: 503 }),
+  )
   installMenu()
   const initialSettings = await loadSettings()
   createWindow(themeBackgroundColor(initialSettings.theme), initialSettings.zoom)

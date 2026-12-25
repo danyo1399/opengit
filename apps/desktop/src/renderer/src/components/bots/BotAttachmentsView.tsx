@@ -1,7 +1,8 @@
 /**
  * Per-bot durable attachment store management panel inside the Bots pane.
- * Lists stored attachments with total size, extraction status, image thumbnails,
- * inline extracted text / image description inspection, jump-to-message,
+ * Lists stored attachments with total size, extraction status, image and video
+ * thumbnails, inline audio/video playback, inline extracted text / image
+ * description inspection, jump-to-message (including multi-message references),
  * reveal/open actions, and confirmed hard delete.
  */
 import { useEffect, useState } from 'react'
@@ -17,11 +18,16 @@ import {
   MessageSquare,
   Music,
   Paperclip,
+  Play,
+  Square,
   Trash2,
 } from 'lucide-react'
 import {
+  botAttachmentMediaUrl,
+  botAttachmentThumbnailUrl,
   formatAttachmentBytes,
   formatBotMessageTime,
+  formatMediaDuration,
   type BotAttachmentRecord,
   type BotSummary,
 } from '@shared/bots'
@@ -30,6 +36,11 @@ import { useBots } from '@renderer/state/botStore'
 import { IconButton } from '@renderer/ui/Button'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState } from '@renderer/ui/Misc'
+import {
+  captureVideoPosterFrame,
+  hasAttemptedPosterCapture,
+  markAttemptedPosterCapture,
+} from '@renderer/components/chat/videoThumbnailCapture'
 import { cx } from '@renderer/util/cx'
 import { confirmDeleteAttachment } from './botDialogs'
 
@@ -65,7 +76,7 @@ function AttachmentKindIcon({ kind }: { kind: BotAttachmentRecord['kind'] }) {
 
 const EMPTY_ATTACHMENTS: BotAttachmentRecord[] = []
 
-function AttachmentRow({
+export function AttachmentRow({
   botId,
   record,
   skillName,
@@ -78,29 +89,45 @@ function AttachmentRow({
   onJumpToMessage: (messageId: number) => void
   onPreviewImage: (item: ImagePreviewItem) => void
 }) {
-  const [thumb, setThumb] = useState<string | null>(null)
+  const mediaUrl = botAttachmentMediaUrl(botId, record.id)
+  const protocolThumbUrl = botAttachmentThumbnailUrl(botId, record.id)
+  const [thumbFailed, setThumbFailed] = useState(false)
+  const [capturedPoster, setCapturedPoster] = useState<string | null>(null)
+  const [playingMedia, setPlayingMedia] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [loadedText, setLoadedText] = useState<string | null>(null)
   const [loadingText, setLoadingText] = useState(false)
 
   useEffect(() => {
-    if (record.kind !== 'image') {
-      setThumb(null)
-      return
-    }
+    setThumbFailed(false)
+    setCapturedPoster(null)
+    setPlayingMedia(false)
+  }, [botId, record.id, record.thumbnailPath])
+
+  // Lazily capture and persist a poster frame for videos missing a persisted thumbnail.
+  useEffect(() => {
+    if (record.kind !== 'video') return
+    if (record.thumbnailPath || capturedPoster) return
+    const key = `${botId}:${record.id}`
+    if (hasAttemptedPosterCapture(key)) return
+    markAttemptedPosterCapture(key)
     let active = true
-    void api.app
-      .readImage(record.storedPath)
-      .then((src) => {
-        if (active) setThumb(src)
-      })
-      .catch(() => {
-        if (active) setThumb(null)
-      })
+    void captureVideoPosterFrame(mediaUrl).then((captured) => {
+      if (!active || !captured) return
+      setCapturedPoster(captured.dataUrl)
+      void api.bots
+        .saveAttachmentThumbnail(botId, record.id, {
+          dataUrl: captured.dataUrl,
+          mediaDurationMs: captured.mediaDurationMs,
+          mediaWidth: captured.mediaWidth,
+          mediaHeight: captured.mediaHeight,
+        })
+        .catch(() => undefined)
+    })
     return () => {
       active = false
     }
-  }, [record.kind, record.storedPath])
+  }, [botId, record.id, record.kind, record.thumbnailPath, capturedPoster, mediaUrl])
 
   const inlineText = record.kind === 'image' ? record.imageDescription : record.extractedText
   const inspectedText = loadedText ?? inlineText
@@ -142,6 +169,16 @@ function AttachmentRow({
     setExpanded((prev) => !prev)
   }
 
+  const durationLabel = formatMediaDuration(record.mediaDurationMs)
+  const messageIds =
+    record.messageIds && record.messageIds.length > 0
+      ? record.messageIds
+      : record.messageId !== null
+        ? [record.messageId]
+        : []
+  const videoPosterSrc = !thumbFailed ? (capturedPoster ?? (record.thumbnailPath ? protocolThumbUrl : null)) : null
+  const isPlayableMedia = record.kind === 'video' || record.kind === 'audio'
+
   return (
     <li
       className="og-bots__att-item"
@@ -150,7 +187,7 @@ function AttachmentRow({
       data-kind={record.kind}
     >
       <div className="og-bots__att-main">
-        {record.kind === 'image' && thumb ? (
+        {record.kind === 'image' && !thumbFailed ? (
           <button
             type="button"
             className="og-bots__att-thumb-btn"
@@ -161,12 +198,36 @@ function AttachmentRow({
               onPreviewImage({
                 key: record.id,
                 name: record.originalName,
-                src: thumb,
+                src: mediaUrl,
                 detail: `${record.storedName} · ${formatAttachmentBytes(record.sizeBytes)}`,
               })
             }
           >
-            <img className="og-bots__att-thumb" src={thumb} alt={record.originalName} />
+            <img
+              className="og-bots__att-thumb"
+              src={protocolThumbUrl}
+              alt={record.originalName}
+              onError={() => setThumbFailed(true)}
+            />
+          </button>
+        ) : record.kind === 'video' && videoPosterSrc ? (
+          <button
+            type="button"
+            className="og-bots__att-thumb-btn og-bots__att-thumb-btn--video"
+            aria-label={playingMedia ? `Stop ${record.originalName}` : `Play ${record.originalName}`}
+            data-tip={playingMedia ? 'Hide video player' : `Play ${record.originalName}`}
+            data-testid="bot-attachment-video-thumb"
+            onClick={() => setPlayingMedia((prev) => !prev)}
+          >
+            <img
+              className="og-bots__att-thumb"
+              src={videoPosterSrc}
+              alt={record.originalName}
+              onError={() => setThumbFailed(true)}
+            />
+            <span className="og-bots__att-thumb-play" aria-hidden>
+              <Play className="og-btn__icon" />
+            </span>
           </button>
         ) : (
           <span className="og-bots__att-icon" aria-hidden>
@@ -205,11 +266,56 @@ function AttachmentRow({
             <span>{record.mimeType}</span>
             <span aria-hidden>·</span>
             <span>{formatAttachmentBytes(record.sizeBytes)}</span>
+            {durationLabel && (
+              <>
+                <span aria-hidden>·</span>
+                <span data-testid="bot-attachment-duration">{durationLabel}</span>
+              </>
+            )}
+            {record.mediaWidth != null && record.mediaHeight != null && (
+              <>
+                <span aria-hidden>·</span>
+                <span>
+                  {record.mediaWidth}×{record.mediaHeight}
+                </span>
+              </>
+            )}
             <span aria-hidden>·</span>
             <span>{formatBotMessageTime(record.createdAt)}</span>
           </div>
         </div>
       </div>
+
+      {playingMedia && record.kind === 'video' && (
+        <video
+          className="og-bots__att-video-player"
+          controls
+          autoPlay
+          preload="metadata"
+          src={mediaUrl}
+          poster={videoPosterSrc ?? undefined}
+          data-testid="bot-attachment-video-player"
+        />
+      )}
+
+      {playingMedia && record.kind === 'audio' && (
+        <audio
+          className="og-bots__att-audio-player"
+          controls
+          autoPlay
+          preload="metadata"
+          src={mediaUrl}
+          data-testid="bot-attachment-audio-player"
+          onLoadedMetadata={(event) => {
+            const dur = event.currentTarget.duration
+            if (record.mediaDurationMs == null && Number.isFinite(dur) && dur > 0) {
+              void api.bots
+                .saveAttachmentThumbnail(botId, record.id, { mediaDurationMs: Math.round(dur * 1000) })
+                .catch(() => undefined)
+            }
+          }}
+        />
+      )}
 
       <div className="og-bots__att-actions">
         {hasInspectable && (
@@ -224,15 +330,45 @@ function AttachmentRow({
             <span>{record.kind === 'image' ? 'Description' : 'Extracted text'}</span>
           </button>
         )}
-        {record.messageId !== null && (
+        {isPlayableMedia && (
+          <button
+            type="button"
+            className="og-bots__att-action"
+            data-testid="bot-attachment-media-toggle"
+            aria-pressed={playingMedia}
+            onClick={() => setPlayingMedia((prev) => !prev)}
+          >
+            {playingMedia ? <Square className="og-btn__icon" aria-hidden /> : <Play className="og-btn__icon" aria-hidden />}
+            <span>{playingMedia ? 'Hide player' : 'Play'}</span>
+          </button>
+        )}
+        {messageIds.length === 1 && (
           <IconButton
             icon={MessageSquare}
             label="Jump to message"
-            tip={`Jump to message #${record.messageId}`}
+            tip={`Jump to message #${messageIds[0]}`}
             size="sm"
             data-testid="bot-attachment-jump"
-            onClick={() => onJumpToMessage(record.messageId!)}
+            onClick={() => onJumpToMessage(messageIds[0])}
           />
+        )}
+        {messageIds.length > 1 && (
+          <div className="og-bots__att-jumps" data-testid="bot-attachment-jumps">
+            {messageIds.map((msgId, idx) => (
+              <button
+                key={msgId}
+                type="button"
+                className="og-bots__att-jump-pill"
+                title={`Jump to message #${msgId}`}
+                data-testid={idx === 0 ? 'bot-attachment-jump' : 'bot-attachment-jump-extra'}
+                data-message-id={String(msgId)}
+                onClick={() => onJumpToMessage(msgId)}
+              >
+                <MessageSquare className="og-btn__icon" aria-hidden />
+                <span>#{msgId}</span>
+              </button>
+            ))}
+          </div>
         )}
         <IconButton
           icon={FolderOpen}
@@ -318,7 +454,7 @@ export function BotAttachmentsView({
           <EmptyState title="Loading attachments…" />
         ) : attachments.length === 0 ? (
           <EmptyState title="No attachments yet">
-            Images, videos, and documents sent to {bot.name} (or saved with its tools) appear here.
+            Images, videos, audio, and documents sent to or by {bot.name} (or saved with its tools) appear here.
           </EmptyState>
         ) : (
           <ul className="og-bots__att-list" data-testid="bot-attachments-list">

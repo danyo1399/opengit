@@ -74,6 +74,8 @@ export interface ApiHandle {
   jobs: JobsService
   /** Durable code-mode workflows service backed by `opengit.sqlite`. */
   workflows: WorkflowsService
+  /** Handle an `opengit-media://` protocol request for bot attachments, thumbnails, and scoped path-only media. */
+  handleBotMediaRequest: (request: Request) => Promise<Response>
   /** Stop watching every repository and shut down background services cleanly. */
   shutdown: () => void
 }
@@ -647,6 +649,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     queues,
     jobs,
     workflows,
+    handleBotMediaRequest: (request) => bots.handleMediaRequest(request),
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
       updaterRef?.stop()

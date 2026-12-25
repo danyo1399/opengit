@@ -5,13 +5,14 @@
  * `'communication'` category.
  */
 import { randomUUID } from 'node:crypto'
-import type { MessageChainMeta } from '../shared/agentChat'
+import { toolSummary, type MessageChainMeta } from '../shared/agentChat'
 import {
   DEFAULT_BOT_BUDGET_WINDOW_MS,
   DEFAULT_BOT_HOURLY_CALL_BUDGET,
   DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
 } from '../shared/bots'
+import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { BotToolRegistry, BotTool, BotToolContext } from './botToolRegistry'
 
 export type BotCommunicationRefusalCode =
@@ -377,6 +378,8 @@ export type DispatchBotMessageResult =
       chain: MessageChainMeta
       queued: boolean
       messageId?: string
+      attachmentCount?: number
+      attachmentNames?: string[]
     }
   | {
       ok: false
@@ -389,12 +392,13 @@ export interface CreateCommunicationBotToolsOptions {
     senderBotId: string
     targetBotId: string
     text: string
+    attachments?: readonly unknown[]
   }) => Promise<DispatchBotMessageResult>
 }
 
 export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot']
 
-/** Build the `message_bot(botId, text)` tool registered under category `'communication'`. */
+/** Build the `message_bot(botId, text, attachments?)` tool registered under category `'communication'`. */
 export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
   return {
     name: 'message_bot',
@@ -403,9 +407,9 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Send a message to another bot and wake it to run headless',
+    promptSnippet: 'Send a message (with optional file attachments) to another bot and wake it to run headless',
     description:
-      'Send a message to another bot by its botId when collaboration is needed, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Use list_bots (scope: "peers" or "all") to discover bots you can message; sub-bots may only message their own descendants. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a message (and optionally 1–20 file attachments) to another bot by its botId when collaboration is needed, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Each attachment specifies exactly one of attachmentId (from your own store) or path (absolute or relative to your home folder), optional name override, and store boolean (default true copies into the recipient’s durable Attachments store with dedupe; false delivers a path-only reference). Use list_bots (scope: "peers" or "all") to discover bots you can message; sub-bots may only message their own descendants. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
@@ -415,19 +419,44 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         },
         text: {
           type: 'string',
-          description: 'The message text to send to the target bot.',
+          description: 'The message text to send to the target bot (may be empty only when attachments are provided).',
+        },
+        attachments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ATTACHMENTS,
+          description:
+            'Optional 1–20 attachments resolved on the recipient side (each with attachmentId XOR path, optional name, and store default true).',
+          items: {
+            type: 'object',
+            properties: {
+              attachmentId: {
+                type: 'string',
+                description: 'UUID of an existing attachment in the sender bot’s store.',
+              },
+              path: {
+                type: 'string',
+                description: 'Absolute or sender-home-relative path to a local file.',
+              },
+              name: {
+                type: 'string',
+                description: 'Optional display filename override for the recipient message.',
+              },
+              store: {
+                type: 'boolean',
+                description:
+                  'True (default) copies into the recipient bot’s durable Attachments store (deduped); false delivers a path-only reference without adding a recipient list row.',
+              },
+            },
+            additionalProperties: false,
+          },
         },
       },
       required: ['botId', 'text'],
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      const target = typeof params.botId === 'string' ? params.botId.trim() : ''
-      const body = typeof params.text === 'string' ? params.text.replace(/\s+/g, ' ').trim() : ''
-      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
-      if (target && snippet) return `to ${target}: ${snippet}`
-      return target ? `to ${target}` : snippet
+      return toolSummary('message_bot', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -436,9 +465,25 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       const params = asRecord(args)
       const targetBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
       const text = typeof params.text === 'string' ? params.text.trim() : ''
-      if (!targetBotId || !text) {
+      const hasAttachmentsParam = params.attachments !== undefined
+      if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
         return {
-          text: 'Provide both a non-empty target botId and message text.',
+          text: 'Invalid attachments parameter: expected an array of attachment objects.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const attachments = Array.isArray(params.attachments) ? params.attachments : undefined
+      if (hasAttachmentsParam && attachments && attachments.length === 0) {
+        return {
+          text: 'Provide at least one attachment when passing the attachments array, or omit it.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (!targetBotId || (!text && (!attachments || attachments.length === 0))) {
+        return {
+          text: 'Provide a non-empty target botId and message text (or attachments).',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
@@ -448,6 +493,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         senderBotId: ctx.botId,
         targetBotId,
         text,
+        ...(attachments?.length ? { attachments } : {}),
       })
 
       if (!result.ok) {
@@ -459,8 +505,12 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       }
 
       const deliveryMode = result.queued ? 'queued behind its active run' : 'delivered and woke the target bot'
+      const attNote =
+        result.attachmentCount && result.attachmentCount > 0
+          ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
+          : ''
       return {
-        text: `Message ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
         details: {
           delivered: true,
           targetBotId: result.targetBotId,
@@ -468,6 +518,8 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           chain: result.chain,
           queued: result.queued,
           ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
+          ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
         },
       }
     },

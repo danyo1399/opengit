@@ -3,12 +3,32 @@
  * (`AgentChatView`) and persistent profile-scoped Bots (`BotsPane`).
  */
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { Check, ChevronRight, CircleAlert, CircleHelp, Copy, FileText, LoaderCircle, Maximize2, Wrench, X } from 'lucide-react'
-import { errorMessage } from '@renderer/api/client'
+import {
+  Check,
+  ChevronRight,
+  CircleAlert,
+  CircleHelp,
+  Copy,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  LoaderCircle,
+  Maximize2,
+  Music,
+  Play,
+  Wrench,
+  X,
+} from 'lucide-react'
+import { api, errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
 import { Button } from '@renderer/ui/Button'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { gitContextIcon } from '@renderer/components/chat/ChatContextBar'
+import {
+  captureVideoPosterFrame,
+  hasAttemptedPosterCapture,
+  markAttemptedPosterCapture,
+} from '@renderer/components/chat/videoThumbnailCapture'
 import { cx } from '@renderer/util/cx'
 import {
   formatElapsed,
@@ -22,35 +42,387 @@ import {
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
+import {
+  botAttachmentMediaUrl,
+  botAttachmentThumbnailUrl,
+  formatMediaDuration,
+  type BotAttachmentRecord,
+} from '@shared/bots'
 
-/** The files, images, and git context labels a message was sent with. */
+function useResolvedMediaUrl(
+  item: AgentAttachmentInfo,
+  botId: string | undefined,
+): string | null {
+  const directUrl =
+    item.attachmentId && botId
+      ? botAttachmentMediaUrl(botId, item.attachmentId)
+      : item.thumbnailUrl?.startsWith('opengit-media://path/')
+        ? item.thumbnailUrl
+        : null
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(directUrl)
+
+  useEffect(() => {
+    if (directUrl) {
+      setResolvedUrl(directUrl)
+      return
+    }
+    if (!botId || item.attachmentId || !item.path) {
+      setResolvedUrl(null)
+      return
+    }
+    let active = true
+    void api.bots
+      .getAttachmentMediaUrl(botId, { path: item.path })
+      .then((url) => {
+        if (active) setResolvedUrl(url)
+      })
+      .catch(() => {
+        if (active) setResolvedUrl(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [directUrl, botId, item.attachmentId, item.path])
+
+  return directUrl ?? resolvedUrl
+}
+
+function ImageAttachmentTile({
+  item,
+  botId,
+  previewItems,
+  previewIndex,
+  onPreviewImage,
+}: {
+  item: AgentAttachmentInfo
+  botId?: string
+  previewItems: ImagePreviewItem[]
+  previewIndex?: number
+  onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
+}) {
+  const resolvedMediaUrl = useResolvedMediaUrl(item, botId)
+  const thumbSrc =
+    item.thumbnailUrl ??
+    (botId && item.attachmentId ? botAttachmentThumbnailUrl(botId, item.attachmentId) : undefined) ??
+    item.image ??
+    resolvedMediaUrl ??
+    undefined
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+  }, [thumbSrc])
+
+  if (!thumbSrc || failed) {
+    return (
+      <span
+        className="og-chat__chip og-chat__chip--unavailable"
+        data-testid="chat-attachment-unavailable"
+        data-attachment-id={item.attachmentId ?? ''}
+        data-stored={item.stored === false ? 'false' : 'true'}
+        title={item.detail ?? item.path ?? item.name}
+      >
+        <ImageIcon className="og-btn__icon" aria-hidden />
+        <span className="og-chat__chip-name">{item.name}</span>
+      </span>
+    )
+  }
+
+  if (onPreviewImage) {
+    return (
+      <button
+        type="button"
+        className="og-chat__attachment-image-btn"
+        aria-label={`Preview ${item.name}`}
+        data-tip={`Preview ${item.name}`}
+        data-testid="chat-message-image-preview"
+        data-attachment-id={item.attachmentId ?? ''}
+        data-stored={item.stored === false ? 'false' : 'true'}
+        onClick={() => {
+          if (previewIndex !== undefined) {
+            onPreviewImage(previewItems, previewIndex)
+          } else {
+            onPreviewImage(
+              [{ key: item.path ?? item.name, name: item.name, src: thumbSrc, detail: item.path ?? item.detail }],
+              0,
+            )
+          }
+        }}
+      >
+        <img
+          className="og-chat__attachment-image"
+          src={thumbSrc}
+          alt={item.name}
+          onError={() => setFailed(true)}
+        />
+        <span className="og-chat__attachment-image-badge" aria-hidden>
+          <Maximize2 className="og-btn__icon" />
+        </span>
+      </button>
+    )
+  }
+
+  return (
+    <img
+      className="og-chat__attachment-image"
+      src={thumbSrc}
+      alt={item.name}
+      title={item.path ?? item.name}
+      onError={() => setFailed(true)}
+    />
+  )
+}
+
+function VideoAttachmentCard({
+  item,
+  botId,
+  record,
+  onInspectAttachment,
+  onOpenFilePath,
+}: {
+  item: AgentAttachmentInfo
+  botId?: string
+  record?: BotAttachmentRecord
+  onInspectAttachment?: (attachmentId: string) => void
+  onOpenFilePath?: (filePath: string) => void
+}) {
+  const mediaUrl = useResolvedMediaUrl(item, botId)
+  const storedThumbUrl =
+    botId && item.attachmentId && (record?.thumbnailPath || item.thumbnailUrl)
+      ? botAttachmentThumbnailUrl(botId, item.attachmentId)
+      : null
+  const [capturedPoster, setCapturedPoster] = useState<string | null>(null)
+  const [posterFailed, setPosterFailed] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [playbackFailed, setPlaybackFailed] = useState(false)
+
+  const posterSrc = !posterFailed ? (capturedPoster ?? storedThumbUrl) : null
+  const durationLabel = formatMediaDuration(record?.mediaDurationMs ?? item.mediaDurationMs)
+
+  // Lazily capture and persist a poster thumbnail for stored videos missing one.
+  useEffect(() => {
+    if (!botId || !item.attachmentId || !mediaUrl) return
+    if (record?.thumbnailPath || capturedPoster) return
+    const key = `${botId}:${item.attachmentId}`
+    if (hasAttemptedPosterCapture(key)) return
+    markAttemptedPosterCapture(key)
+    let active = true
+    void captureVideoPosterFrame(mediaUrl).then((captured) => {
+      if (!active || !captured) return
+      setCapturedPoster(captured.dataUrl)
+      void api.bots
+        .saveAttachmentThumbnail(botId, item.attachmentId!, {
+          dataUrl: captured.dataUrl,
+          mediaDurationMs: captured.mediaDurationMs,
+          mediaWidth: captured.mediaWidth,
+          mediaHeight: captured.mediaHeight,
+        })
+        .catch(() => undefined)
+    })
+    return () => {
+      active = false
+    }
+  }, [botId, item.attachmentId, mediaUrl, record?.thumbnailPath, capturedPoster])
+
+  const handleOpenMeta = () => {
+    if (item.attachmentId && onInspectAttachment) onInspectAttachment(item.attachmentId)
+    else if (item.path && onOpenFilePath) onOpenFilePath(item.path)
+  }
+
+  return (
+    <div
+      className="og-chat__media-card og-chat__media-card--video"
+      data-testid="chat-attachment-video"
+      data-attachment-id={item.attachmentId ?? ''}
+      data-stored={item.stored === false ? 'false' : 'true'}
+      title={item.detail ?? item.path ?? item.name}
+    >
+      {playing && mediaUrl && !playbackFailed ? (
+        <video
+          className="og-chat__video-player"
+          controls
+          autoPlay
+          preload="metadata"
+          src={mediaUrl}
+          poster={posterSrc ?? undefined}
+          data-testid="chat-attachment-video-player"
+          onError={() => setPlaybackFailed(true)}
+        />
+      ) : (
+        <button
+          type="button"
+          className="og-chat__video-poster-btn"
+          aria-label={`Play ${item.name}`}
+          data-testid="chat-attachment-video-play"
+          disabled={!mediaUrl || playbackFailed}
+          onClick={() => setPlaying(true)}
+        >
+          {posterSrc ? (
+            <img
+              className="og-chat__video-poster"
+              src={posterSrc}
+              alt={item.name}
+              data-testid="chat-attachment-video-thumb"
+              onError={() => setPosterFailed(true)}
+            />
+          ) : (
+            <span className="og-chat__video-placeholder" aria-hidden>
+              <Film className="og-btn__icon" />
+            </span>
+          )}
+          <span className="og-chat__video-play-badge" aria-hidden>
+            <Play className="og-btn__icon" />
+          </span>
+          {durationLabel && (
+            <span className="og-chat__media-duration" data-testid="chat-attachment-duration">
+              {durationLabel}
+            </span>
+          )}
+        </button>
+      )}
+      <div className="og-chat__media-footer">
+        <button
+          type="button"
+          className="og-chat__media-name"
+          onClick={handleOpenMeta}
+          title={item.detail ?? item.path ?? item.name}
+        >
+          <Film className="og-btn__icon" aria-hidden />
+          <span className="og-chat__chip-name">{item.name}</span>
+        </button>
+        {playbackFailed && <span className="og-chat__media-unavailable">Unavailable</span>}
+      </div>
+    </div>
+  )
+}
+
+function AudioAttachmentCard({
+  item,
+  botId,
+  record,
+  onInspectAttachment,
+  onOpenFilePath,
+}: {
+  item: AgentAttachmentInfo
+  botId?: string
+  record?: BotAttachmentRecord
+  onInspectAttachment?: (attachmentId: string) => void
+  onOpenFilePath?: (filePath: string) => void
+}) {
+  const mediaUrl = useResolvedMediaUrl(item, botId)
+  const [playbackFailed, setPlaybackFailed] = useState(false)
+  const durationSavedRef = useRef(false)
+  const durationLabel = formatMediaDuration(record?.mediaDurationMs ?? item.mediaDurationMs)
+
+  const handleLoadedMetadata = (event: React.SyntheticEvent<HTMLAudioElement>) => {
+    const dur = event.currentTarget.duration
+    if (
+      !durationSavedRef.current &&
+      botId &&
+      item.attachmentId &&
+      record?.mediaDurationMs == null &&
+      Number.isFinite(dur) &&
+      dur > 0
+    ) {
+      durationSavedRef.current = true
+      void api.bots
+        .saveAttachmentThumbnail(botId, item.attachmentId, { mediaDurationMs: Math.round(dur * 1000) })
+        .catch(() => undefined)
+    }
+  }
+
+  const handleOpenMeta = () => {
+    if (item.attachmentId && onInspectAttachment) onInspectAttachment(item.attachmentId)
+    else if (item.path && onOpenFilePath) onOpenFilePath(item.path)
+  }
+
+  return (
+    <div
+      className="og-chat__media-card og-chat__media-card--audio"
+      data-testid="chat-attachment-audio"
+      data-attachment-id={item.attachmentId ?? ''}
+      data-stored={item.stored === false ? 'false' : 'true'}
+      title={item.detail ?? item.path ?? item.name}
+    >
+      <div className="og-chat__media-footer">
+        <button
+          type="button"
+          className="og-chat__media-name"
+          onClick={handleOpenMeta}
+          title={item.detail ?? item.path ?? item.name}
+        >
+          <Music className="og-btn__icon" aria-hidden />
+          <span className="og-chat__chip-name">{item.name}</span>
+        </button>
+        {durationLabel && (
+          <span className="og-chat__media-duration-inline" data-testid="chat-attachment-duration">
+            {durationLabel}
+          </span>
+        )}
+      </div>
+      {mediaUrl && !playbackFailed ? (
+        <audio
+          className="og-chat__audio-player"
+          controls
+          preload="metadata"
+          src={mediaUrl}
+          data-testid="chat-attachment-audio-player"
+          onLoadedMetadata={handleLoadedMetadata}
+          onError={() => setPlaybackFailed(true)}
+        />
+      ) : (
+        <span className="og-chat__media-unavailable">Audio unavailable</span>
+      )}
+    </div>
+  )
+}
+
+/** The files, images, audio/video media, and git context labels a message was sent with. */
 export function Attachments({
   items,
+  botId,
   onPreviewImage,
   liveAttachmentIds,
+  attachmentRecordsById,
   onInspectAttachment,
+  onOpenFilePath,
 }: {
   items: AgentAttachmentInfo[]
+  /** Present in bot transcripts so stored attachments stream media/thumbnails over `opengit-media://`. */
+  botId?: string
   onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
   /** When supplied, attachments carrying `attachmentId` absent from this set render as deleted. */
   liveAttachmentIds?: ReadonlySet<string>
+  /** Optional map of stored bot attachment records for media metadata & thumbnail status. */
+  attachmentRecordsById?: ReadonlyMap<string, BotAttachmentRecord>
   /** When supplied, clicking a live non-image attachment chip opens its inspector. */
   onInspectAttachment?: (attachmentId: string) => void
+  /** When supplied, clicking a path-only (`store: false`) chip opens the file on disk. */
+  onOpenFilePath?: (filePath: string) => void
 }) {
   const isDeleted = (item: AgentAttachmentInfo) =>
     Boolean(item.attachmentId && liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId))
 
+  const isImageItem = (item: AgentAttachmentInfo) =>
+    !item.kind && (Boolean(item.image) || item.attachmentKind === 'image')
+
   const previewItems: ImagePreviewItem[] = []
   const previewIndexByItemIndex = new Map<number, number>()
   items.forEach((item, index) => {
-    if (!item.kind && item.image && !isDeleted(item)) {
-      previewIndexByItemIndex.set(index, previewItems.length)
-      previewItems.push({
-        key: `${index}:${item.name}`,
-        name: item.name,
-        src: item.image,
-        detail: item.path ?? item.detail,
-      })
+    if (isImageItem(item) && !isDeleted(item)) {
+      const fullSrc =
+        (botId && item.attachmentId ? botAttachmentMediaUrl(botId, item.attachmentId) : undefined) ??
+        item.image ??
+        item.thumbnailUrl
+      if (fullSrc) {
+        previewIndexByItemIndex.set(index, previewItems.length)
+        previewItems.push({
+          key: `${index}:${item.attachmentId ?? item.name}`,
+          name: item.name,
+          src: fullSrc,
+          detail: item.path ?? item.detail,
+        })
+      }
     }
   })
 
@@ -87,27 +459,42 @@ export function Attachments({
             </span>
           )
         }
-        if (item.image) {
-          const previewIndex = previewIndexByItemIndex.get(index)
-          if (onPreviewImage && previewIndex !== undefined) {
-            return (
-              <button
-                key={index}
-                type="button"
-                className="og-chat__attachment-image-btn"
-                aria-label={`Preview ${item.name}`}
-                data-tip={`Preview ${item.name}`}
-                data-testid="chat-message-image-preview"
-                onClick={() => onPreviewImage(previewItems, previewIndex)}
-              >
-                <img className="og-chat__attachment-image" src={item.image} alt={item.name} />
-                <span className="og-chat__attachment-image-badge" aria-hidden>
-                  <Maximize2 className="og-btn__icon" />
-                </span>
-              </button>
-            )
-          }
-          return <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
+        const record = item.attachmentId ? attachmentRecordsById?.get(item.attachmentId) : undefined
+        if (isImageItem(item)) {
+          return (
+            <ImageAttachmentTile
+              key={index}
+              item={item}
+              botId={botId}
+              previewItems={previewItems}
+              previewIndex={previewIndexByItemIndex.get(index)}
+              onPreviewImage={onPreviewImage}
+            />
+          )
+        }
+        if (item.attachmentKind === 'video' && botId) {
+          return (
+            <VideoAttachmentCard
+              key={index}
+              item={item}
+              botId={botId}
+              record={record}
+              onInspectAttachment={onInspectAttachment}
+              onOpenFilePath={onOpenFilePath}
+            />
+          )
+        }
+        if (item.attachmentKind === 'audio' && botId) {
+          return (
+            <AudioAttachmentCard
+              key={index}
+              item={item}
+              botId={botId}
+              record={record}
+              onInspectAttachment={onInspectAttachment}
+              onOpenFilePath={onOpenFilePath}
+            />
+          )
         }
         if (item.attachmentId && onInspectAttachment) {
           return (
@@ -117,6 +504,7 @@ export function Attachments({
               className="og-chat__chip og-chat__chip--previewable og-chat__chip--button"
               data-testid="chat-attachment-chip"
               data-attachment-id={item.attachmentId}
+              data-stored="true"
               title={item.detail ?? item.path ?? item.name}
               onClick={() => onInspectAttachment(item.attachmentId!)}
             >
@@ -125,8 +513,30 @@ export function Attachments({
             </button>
           )
         }
+        if (item.path && onOpenFilePath) {
+          return (
+            <button
+              key={index}
+              type="button"
+              className="og-chat__chip og-chat__chip--previewable og-chat__chip--button"
+              data-testid="chat-attachment-chip"
+              data-stored={item.stored === false ? 'false' : 'true'}
+              title={item.detail ?? item.path ?? item.name}
+              onClick={() => onOpenFilePath(item.path!)}
+            >
+              <FileText className="og-btn__icon" aria-hidden />
+              <span className="og-chat__chip-name">{item.name}</span>
+            </button>
+          )
+        }
         return (
-          <span key={index} className="og-chat__chip" title={item.detail ?? item.path ?? item.name}>
+          <span
+            key={index}
+            className="og-chat__chip"
+            data-testid="chat-attachment-chip"
+            data-stored={item.stored === false ? 'false' : 'true'}
+            title={item.detail ?? item.path ?? item.name}
+          >
             <FileText className="og-btn__icon" aria-hidden />
             <span className="og-chat__chip-name">{item.name}</span>
           </span>

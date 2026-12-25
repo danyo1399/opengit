@@ -48,6 +48,7 @@ import {
   formatBotMessageTime,
   formatPinAttributionLabel,
   makeQuoteExcerpt,
+  type BotAttachmentRecord,
   type BotMessagePin,
   type BotMessageSearchHit,
   type BotSummary,
@@ -201,7 +202,9 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   onAnswerApproval,
   onPreviewImage,
   onOpenFile,
+  onOpenFilePath,
   liveAttachmentIds,
+  attachmentRecordsById,
   onInspectAttachment,
   highlighted,
 }: {
@@ -218,7 +221,9 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
   onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
   onOpenFile: (rel: string) => void
+  onOpenFilePath?: (filePath: string) => void
   liveAttachmentIds?: ReadonlySet<string>
+  attachmentRecordsById?: ReadonlyMap<string, BotAttachmentRecord>
   onInspectAttachment?: (attachmentId: string) => void
   highlighted: boolean
 }) {
@@ -244,9 +249,12 @@ export const BotBubbleItem = memo(function BotBubbleItem({
               {item.attachments?.length ? (
                 <Attachments
                   items={item.attachments}
+                  botId={botId}
                   onPreviewImage={onPreviewImage}
                   liveAttachmentIds={liveAttachmentIds}
+                  attachmentRecordsById={attachmentRecordsById}
                   onInspectAttachment={onInspectAttachment}
+                  onOpenFilePath={onOpenFilePath}
                 />
               ) : null}
               {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
@@ -296,9 +304,12 @@ export const BotBubbleItem = memo(function BotBubbleItem({
               {item.attachments?.length ? (
                 <Attachments
                   items={item.attachments}
+                  botId={botId}
                   onPreviewImage={onPreviewImage}
                   liveAttachmentIds={liveAttachmentIds}
+                  attachmentRecordsById={attachmentRecordsById}
                   onInspectAttachment={onInspectAttachment}
+                  onOpenFilePath={onOpenFilePath}
                 />
               ) : null}
               {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
@@ -380,9 +391,12 @@ export const BotBubbleItem = memo(function BotBubbleItem({
             {item.attachments?.length ? (
               <Attachments
                 items={item.attachments}
+                botId={botId}
                 onPreviewImage={onPreviewImage}
                 liveAttachmentIds={liveAttachmentIds}
+                attachmentRecordsById={attachmentRecordsById}
                 onInspectAttachment={onInspectAttachment}
+                onOpenFilePath={onOpenFilePath}
               />
             ) : null}
             {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
@@ -450,7 +464,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
     case 'assistant': {
       const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
       const numericId = !item.streaming ? parseNumericMessageId(item.id) : null
-      const isTextAssistant = Boolean(item.text.trim() || item.error)
+      const isTextAssistant = Boolean(item.text.trim() || item.error || item.attachments?.length)
       const canPin = Boolean(!item.streaming && numericId && isTextAssistant && onTogglePin)
       return (
         <div
@@ -462,6 +476,17 @@ export const BotBubbleItem = memo(function BotBubbleItem({
           <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
           <div className={cx('og-bots__bubble og-bots__bubble--bot selectable', isPinned && 'og-bots__bubble--pinned')}>
             {showThinking && <ThinkingBlock item={item} testIdPrefix="bot" />}
+            {item.attachments?.length ? (
+              <Attachments
+                items={item.attachments}
+                botId={botId}
+                onPreviewImage={onPreviewImage}
+                liveAttachmentIds={liveAttachmentIds}
+                attachmentRecordsById={attachmentRecordsById}
+                onInspectAttachment={onInspectAttachment}
+                onOpenFilePath={onOpenFilePath}
+              />
+            ) : null}
             {item.text && (
               <MarkdownView
                 source={item.text}
@@ -880,6 +905,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     if (!attachmentsLoaded) return undefined
     return new Set((storedAttachments ?? []).map((item) => item.id))
   }, [attachmentsLoaded, storedAttachments])
+  const attachmentRecordsById = useMemo(() => {
+    if (!attachmentsLoaded || !storedAttachments) return undefined
+    return new Map(storedAttachments.map((item) => [item.id, item]))
+  }, [attachmentsLoaded, storedAttachments])
   const storedAttachmentCount = storedAttachments?.length ?? 0
 
   useEffect(() => {
@@ -1150,6 +1179,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     },
     [bot.homeDir],
   )
+
+  const handleOpenAbsolutePath = useCallback((filePath: string) => {
+    void api.app.openPath(filePath)
+  }, [])
 
   const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     const selected = window.getSelection()?.toString() ?? ''
@@ -1780,7 +1813,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             ) : null}
 
             {visibleItems.map(({ item, index, showThinking }) => {
-              const hasAttachments = item.kind === 'user' && Boolean(item.attachments?.length)
+              const hasAttachments =
+                (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
               const originBotName =
                 item.kind === 'user' && item.origin?.kind === 'bot'
                   ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
@@ -1807,7 +1841,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                   onAnswerApproval={answerApproval}
                   onPreviewImage={openMessageImagePreview}
                   onOpenFile={handleOpenBotFile}
+                  onOpenFilePath={handleOpenAbsolutePath}
                   liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                  attachmentRecordsById={hasAttachments ? attachmentRecordsById : undefined}
                   onInspectAttachment={hasAttachments ? handleInspectAttachment : undefined}
                   highlighted={highlighted}
                 />
@@ -1856,9 +1892,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                     {item.attachments?.length ? (
                       <Attachments
                         items={item.attachments}
+                        botId={bot.id}
                         onPreviewImage={openMessageImagePreview}
                         liveAttachmentIds={liveAttachmentIds}
+                        attachmentRecordsById={attachmentRecordsById}
                         onInspectAttachment={handleInspectAttachment}
+                        onOpenFilePath={handleOpenAbsolutePath}
                       />
                     ) : null}
                     {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}

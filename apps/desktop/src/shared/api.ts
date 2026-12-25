@@ -167,6 +167,7 @@ import type {
   BotRuleItem,
   BotSummary,
   CreateBotInput,
+  SaveBotAttachmentThumbnailInput,
   SaveBotSkillInput,
   UpdateBotInput,
 } from './bots'
@@ -1021,6 +1022,16 @@ export interface BotsApi {
   getAttachment(botId: string, attachmentId: string): Promise<BotAttachmentRecord | null>
   /** Permanently delete a bot attachment (DB row, FTS row, and stored file). Message history stays intact. */
   deleteAttachment(botId: string, attachmentId: string): Promise<boolean>
+  /** Read (and lazily generate for images) a stored attachment's persisted thumbnail as a data URL, or `null` if unavailable. */
+  getAttachmentThumbnail(botId: string, attachmentId: string): Promise<string | null>
+  /** Persist a renderer-captured thumbnail (e.g. video poster frame) and/or media metadata (duration/dimensions) for a stored attachment. */
+  saveAttachmentThumbnail(
+    botId: string,
+    attachmentId: string,
+    input: SaveBotAttachmentThumbnailInput,
+  ): Promise<BotAttachmentRecord | null>
+  /** Resolve an opaque local `opengit-media://` URL for a stored attachment or a known path-only attachment belonging to this bot. */
+  getAttachmentMediaUrl(botId: string, ref: { attachmentId?: string; path?: string }): Promise<string | null>
   /** List saved knowledge entries (rules and/or skills) for a bot, optionally filtered by kind and/or FTS query (does not touch `last_used_at`). */
   listKnowledge(botId: string, options?: BotKnowledgeListOptions): Promise<BotKnowledgeItem[]>
   /** Create or update a user-authored or bot-authored skill (and optionally add/remove its linked attachments). */

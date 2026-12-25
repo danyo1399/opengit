@@ -32,14 +32,17 @@ import {
 import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
+  botAttachmentMediaUrl,
   botMessagePreview,
   botNameError,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   estimatePromptTokens,
   evaluateResumeCompaction,
   formatAttachmentBytes,
+  formatAttachmentSummaryPreview,
   formatOriginPrompt,
   formatQuotedPrompt,
+  inferMimeTypeFromName,
   isValidBotId,
   normalizeBotSettings,
   parseMessageOrigin,
@@ -57,6 +60,7 @@ import {
   type BotSummary,
   type CreateBotInput,
   type MessageQuote,
+  type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
   type UpdateBotInput,
 } from '../shared/bots'
@@ -123,10 +127,22 @@ import { describeImageAttachment, extractAttachmentContent } from './botAttachme
 import {
   addAttachmentsToKnowledge,
   copyAttachmentsToBotStore,
+  estimateValidatedAttachmentsPromptText,
   hardDeleteBotAttachment,
   hardDeleteBotKnowledge,
+  prepareAttachmentsForRecipient,
+  validateAndResolveBotAttachmentInputs,
 } from './botAttachmentStore'
-import { registerAttachmentBotTools } from './botAttachmentTools'
+import { registerAttachmentBotTools, type StagedBotAttachment } from './botAttachmentTools'
+import {
+  backfillAttachmentHashes,
+  BotMediaRegistry,
+  ensureImageThumbnail,
+  handleBotMediaRequest,
+  readThumbnailAsDataUrl,
+  saveBotAttachmentThumbnail,
+  type ImageThumbnailGenerator,
+} from './botMedia'
 import { logger } from './log'
 import type { McpService } from './mcp'
 import type { EventPublisher } from './events'
@@ -140,8 +156,10 @@ interface QueuedBotPrompt {
   id: string
   text: string
   attachments?: AgentAttachmentInfo[]
-  /** Durable attachment IDs created for this prompt, linked to `message_id` on dispatch. */
+  /** Durable attachment IDs referenced by this prompt, linked to `message_id` on dispatch. */
   attachmentIds?: string[]
+  /** Subset of `attachmentIds` newly created for this prompt (safe to delete if queued prompt is removed/aborted). */
+  newlyCreatedAttachmentIds?: string[]
   /** Image attachment IDs awaiting post-turn LLM description after this turn settles. */
   imageAttachmentIds?: string[]
   quote?: MessageQuote
@@ -186,6 +204,10 @@ interface LiveBotSession {
   pendingSteers: QueuedBotPrompt[]
   /** Image attachment IDs from the active turn awaiting async description after settle. */
   pendingImageDescriptions: string[]
+  /** Attachments staged by `bot_attach_files` during the active turn, committed on final assistant reply or rolled back on abort/error. */
+  stagedAttachments: StagedBotAttachment[]
+  /** Transcript item index at the start of the active turn (used to locate the final assistant message for this turn). */
+  turnStartItemIndex: number
   /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
   runToken: number
   /** Active mutating built-in sandbox tool executions awaiting `tool_end` for activity logging. */
@@ -247,6 +269,8 @@ export interface CreateBotsApiOptions {
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
   extractorTimeoutMs?: number
+  /** Optional image thumbnail generator override (used in unit tests). */
+  thumbnailGenerator?: ImageThumbnailGenerator
   /** Optional atomic `AGENTS.md` writer override (used in unit tests to simulate write failures). */
   writeAgentsMd?: (target: string, content: string) => Promise<void>
   /** Optional session file move override (used in unit tests to simulate migration failures). */
@@ -313,11 +337,13 @@ function resolveInside(root: string, relativePath: string): string | null {
 function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt: number): { text: string; at: number } | null {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
-    if (item.kind === 'assistant' && item.text.trim()) {
-      return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
+    if (item.kind === 'assistant') {
+      if (item.text.trim()) return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
+      if (item.attachments?.length) return { text: formatAttachmentSummaryPreview(item.attachments), at: item.at ?? fallbackAt }
     }
-    if (item.kind === 'user' && item.text.trim()) {
-      return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
+    if (item.kind === 'user') {
+      if (item.text.trim()) return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
+      if (item.attachments?.length) return { text: formatAttachmentSummaryPreview(item.attachments), at: item.at ?? fallbackAt }
     }
   }
   return null
@@ -333,6 +359,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
   /** Resolve bot metadata and home folder for workflow `runAsBotId` execution. */
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
+  /** Handle an `opengit-media://` protocol request for stored attachments, thumbnails, and scoped path-only media. */
+  handleMediaRequest: (request: Request) => Promise<Response>
   /** Read persisted AI exchange summaries for Bots activity-log hydration (degrades safely to `[]`). */
   listPersistedAiExchangeSummaries: (botId?: string) => BotAiExchangeSummary[]
   /** Delete persisted AI exchanges when clearing the Bots activity log (scoped to `botId` or all bots). */
@@ -387,6 +415,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const activeExtractions = new Map<string, AbortController>()
   const agentsMdLocks = new Map<string, Promise<void>>()
+  const mediaRegistry = new BotMediaRegistry()
+  const activeHashBackfills = new Set<string>()
+
+  function scheduleHashBackfill(botId: string): void {
+    if (closed || !db || activeHashBackfills.has(botId)) return
+    const store = db
+    activeHashBackfills.add(botId)
+    queueMicrotask(() => {
+      if (closed || !db) {
+        activeHashBackfills.delete(botId)
+        return
+      }
+      void backfillAttachmentHashes(store, botId, { isAborted: () => closed || !db })
+        .catch(() => undefined)
+        .finally(() => {
+          activeHashBackfills.delete(botId)
+        })
+    })
+  }
 
   async function withAgentsMdLock<T>(botId: string, fn: () => Promise<T>): Promise<T> {
     const prev = agentsMdLocks.get(botId) ?? Promise.resolve()
@@ -902,7 +949,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     for (const attachmentId of attachmentIds) {
       abortExtraction(attachmentId)
       const existing = store.getAttachment(botId, attachmentId)
-      if (existing && existing.messageId === null && (existing.knowledgeId ?? null) === null) {
+      if (
+        existing &&
+        existing.messageId === null &&
+        (existing.knowledgeId ?? null) === null &&
+        store.countAttachmentMessageRefs(botId, attachmentId) === 0
+      ) {
         deletedAny = true
         void hardDeleteBotAttachment(store, botId, attachmentId).then(() => {
           broadcastAttachments(botId)
@@ -910,6 +962,116 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
     if (deletedAny) broadcastAttachments(botId)
+  }
+
+  function rollbackStagedAttachments(session: LiveBotSession): void {
+    if (session.stagedAttachments.length === 0) return
+    const staged = session.stagedAttachments.splice(0)
+    const newlyCreatedIds = staged
+      .filter((entry) => entry.newlyCreated && entry.attachmentId)
+      .map((entry) => entry.attachmentId!)
+    if (newlyCreatedIds.length > 0) {
+      cleanupUnlinkedAttachments(session.botId, newlyCreatedIds)
+    }
+  }
+
+  function commitStagedAttachments(
+    session: LiveBotSession,
+    settledImageIds: string[],
+    at: number,
+  ): void {
+    if (session.stagedAttachments.length === 0) return
+    const staged = session.stagedAttachments.splice(0)
+    if (closed || session.disposed || !db) return
+
+    const items = session.transcript.items
+    // If the turn ended in an error with no text reply, treat as failure and roll back newly created records.
+    const lastTurnItem = items.length > session.turnStartItemIndex ? items[items.length - 1] : undefined
+    if (lastTurnItem?.kind === 'assistant' && Boolean(lastTurnItem.error) && !lastTurnItem.text.trim()) {
+      const newlyCreatedIds = staged
+        .filter((entry) => entry.newlyCreated && entry.attachmentId)
+        .map((entry) => entry.attachmentId!)
+      if (newlyCreatedIds.length > 0) {
+        cleanupUnlinkedAttachments(session.botId, newlyCreatedIds)
+      }
+      return
+    }
+
+    const shownAttachments = staged.map((entry) => entry.info)
+    const storedIds = [...new Set(staged.map((entry) => entry.attachmentId).filter((id): id is string => Boolean(id)))]
+    const store = ensureDb()
+
+    let finalMessageRowId: number | null = null
+    if (
+      lastTurnItem?.kind === 'assistant' &&
+      !lastTurnItem.error &&
+      items.length - 1 >= session.turnStartItemIndex
+    ) {
+      const idx = items.length - 1
+      const mergedAttachments = [...(lastTurnItem.attachments ?? []), ...shownAttachments]
+      const updatedItem: AgentTranscriptItem = { ...lastTurnItem, attachments: mergedAttachments }
+      session.transcript = {
+        ...session.transcript,
+        items: items.map((entry, i) => (i === idx ? updatedItem : entry)),
+      }
+      const rowId = persistItemAt(session, idx, updatedItem.at ?? at)
+      if (rowId !== null) {
+        finalMessageRowId = rowId
+        const messageId = String(rowId)
+        if (!updatedItem.id) {
+          const withId: AgentTranscriptItem = { ...updatedItem, id: messageId, at: updatedItem.at ?? at }
+          session.transcript = {
+            ...session.transcript,
+            items: session.transcript.items.map((entry, i) => (i === idx ? withId : entry)),
+          }
+          store.updateMessage(rowId, withId, updatedItem.at ?? at)
+        }
+        emitAppEvent('bots:event', {
+          botId: session.botId,
+          event: {
+            type: 'message_end',
+            messageId,
+            timestamp: updatedItem.at ?? at,
+            attachments: mergedAttachments,
+            at,
+          },
+        })
+      }
+    } else {
+      // Attachment-only final assistant reply (empty text + staged attachments).
+      const messageId = emit(session, {
+        type: 'message_end',
+        attachments: shownAttachments,
+        at,
+      })
+      if (messageId) {
+        const numericId = Number(messageId)
+        if (Number.isFinite(numericId) && numericId > 0) {
+          finalMessageRowId = numericId
+        }
+      }
+    }
+
+    if (finalMessageRowId !== null && storedIds.length > 0) {
+      store.linkAttachmentsToMessage(session.botId, storedIds, finalMessageRowId, at)
+    }
+
+    for (const entry of staged) {
+      if (!entry.newlyCreated || !entry.record) continue
+      options.eventBus?.publish('attachment.added', {
+        botId: session.botId,
+        attachment: toAttachmentSummary(entry.record),
+      })
+      if (entry.record.kind === 'image') {
+        settledImageIds.push(entry.record.id)
+      } else if (entry.record.kind === 'document' || entry.record.kind === 'text' || entry.record.kind === 'file') {
+        runBackgroundExtraction(session.botId, entry.record)
+      }
+    }
+
+    if (storedIds.length > 0) {
+      broadcastAttachments(session.botId)
+    }
   }
 
   function runBackgroundExtraction(botId: string, record: BotAttachmentRecord): void {
@@ -1020,7 +1182,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.handle.clearQueue?.()
     for (const entry of removed) {
       emit(session, { type: 'queued_removed', id: entry.id })
-      cleanupUnlinkedAttachments(session.botId, entry.attachmentIds)
+      cleanupUnlinkedAttachments(session.botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
     }
   }
 
@@ -1191,18 +1353,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeChain = entry.chain
     session.activeTurnPromptText = entry.text
     session.activeTurnReplyText = ''
+    rollbackStagedAttachments(session)
 
     session.handle.setPersonaPrompt?.(
       buildPersonaPromptForRecord(activePromptContextFor(entry.origin, entry.chain)),
     )
 
     const userMessageId = emitUserPromptEntry(session, entry)
+    session.turnStartItemIndex = session.transcript.items.length
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
       session.runToken++
       session.pendingImageDescriptions.length = 0
+      rollbackStagedAttachments(session)
       clearActiveTurn(session)
       clearQueuedPrompts(session)
       emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
@@ -1211,98 +1376,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return userMessageId
   }
 
-  async function enqueueOrDispatchPrompt(
+  async function enqueueOrDispatchPreparedEntry(
     botId: string,
-    params: {
-      text: string
-      promptOptions?: BotPromptOptions
-      origin?: MessageOrigin
-      chain?: MessageChainMeta
-      allowQueueWhenBusy?: boolean
-    },
+    live: LiveBotSession,
+    record: BotRecord,
+    dbLastMessageAt: number | null,
+    entry: QueuedBotPrompt,
+    allowQueueWhenBusy: boolean,
   ): Promise<{ queued: boolean; messageId?: string }> {
     const store = ensureDb()
-    const record = store.getBot(botId)
-    if (!record) throw new Error('That bot no longer exists.')
-
-    const trimmed = params.text.trim()
-    const attachments = params.promptOptions?.attachments ?? []
-    if (!trimmed && attachments.length === 0) return { queued: false }
-
-    const origin = params.origin ?? parseMessageOrigin(params.promptOptions?.origin)
-    const chain = params.chain
-    // Queue user, bot, and system prompts while the bot is busy instead of rejecting.
-    const allowQueueWhenBusy = params.allowQueueWhenBusy ?? true
-
-    clearIdleTimer(botId)
-    const dbLastMessageAt = record.lastMessageAt
-    const live = await ensureLiveSession(botId)
-    if (!live.handle.model) {
-      throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
-    }
-    if (live.transcript.busy && !allowQueueWhenBusy) {
-      throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
-    }
-
-    const copied =
-      attachments.length > 0
-        ? await copyAttachmentsToBotStore({
-            botId,
-            homeDir: live.homeDir,
-            attachments,
-            store,
-            prepareAttachments: (atts) => live.handle.prepareAttachments(atts),
-            now,
-          })
-        : null
-    if (closed || live.disposed || !store.getBot(botId)) {
-      if (copied?.records.length) {
-        cleanupUnlinkedAttachments(botId, copied.records.map((r) => r.id))
-      }
-      if (!closed && !store.getBot(botId)) {
-        throw new Error('That bot no longer exists.')
-      }
-      return { queued: false }
-    }
-    if (copied && copied.records.length > 0) {
-      broadcastAttachments(botId)
-      for (const attRecord of copied.records) {
-        options.eventBus?.publish('attachment.added', { botId, attachment: toAttachmentSummary(attRecord) })
-        if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
-          runBackgroundExtraction(botId, attRecord)
-        }
-      }
-    }
-    const quote = parseMessageQuote(params.promptOptions?.quote)
-    const shownAttachments = copied && copied.shown.length > 0 ? copied.shown : undefined
-    const attachmentIds = copied && copied.records.length > 0 ? copied.records.map((r) => r.id) : undefined
-    const imageAttachmentIds =
-      copied && copied.records.length > 0
-        ? copied.records.filter((r) => r.kind === 'image').map((r) => r.id)
-        : undefined
-    const quotedText = formatQuotedPrompt(trimmed, quote)
-    const withOrigin = formatOriginPrompt(quotedText, origin, chain, communicationGuard.maxHops)
-    const attachmentPrefix = [copied?.manifestText ?? '', copied?.inlineText ?? ''].filter(Boolean).join('\n')
-    const modelMessage = attachmentPrefix
-      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
-      : withOrigin
-    const images = copied?.images.length ? copied.images : undefined
-    const entry: QueuedBotPrompt = {
-      id: randomUUID(),
-      text: trimmed,
-      ...(shownAttachments ? { attachments: shownAttachments } : {}),
-      ...(attachmentIds ? { attachmentIds } : {}),
-      ...(imageAttachmentIds?.length ? { imageAttachmentIds } : {}),
-      ...(quote ? { quote } : {}),
-      ...(origin ? { origin } : {}),
-      ...(chain ? { chain } : {}),
-      modelMessage,
-      ...(images ? { images } : {}),
-    }
-
     if (live.transcript.busy) {
       if (!allowQueueWhenBusy) {
-        cleanupUnlinkedAttachments(botId, attachmentIds)
+        cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
         throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
       }
       live.queuedPrompts.push(entry)
@@ -1356,10 +1441,110 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { queued: false, ...(messageId ? { messageId } : {}) }
   }
 
+  async function enqueueOrDispatchPrompt(
+    botId: string,
+    params: {
+      text: string
+      promptOptions?: BotPromptOptions
+      origin?: MessageOrigin
+      chain?: MessageChainMeta
+      allowQueueWhenBusy?: boolean
+    },
+  ): Promise<{ queued: boolean; messageId?: string }> {
+    const store = ensureDb()
+    const record = store.getBot(botId)
+    if (!record) throw new Error('That bot no longer exists.')
+
+    const trimmed = params.text.trim()
+    const attachments = params.promptOptions?.attachments ?? []
+    if (!trimmed && attachments.length === 0) return { queued: false }
+
+    const origin = params.origin ?? parseMessageOrigin(params.promptOptions?.origin)
+    const chain = params.chain
+    // Queue user, bot, and system prompts while the bot is busy instead of rejecting.
+    const allowQueueWhenBusy = params.allowQueueWhenBusy ?? true
+
+    clearIdleTimer(botId)
+    const dbLastMessageAt = record.lastMessageAt
+    const live = await ensureLiveSession(botId)
+    if (!live.handle.model) {
+      throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+    }
+    if (live.transcript.busy && !allowQueueWhenBusy) {
+      throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+    }
+
+    const copied =
+      attachments.length > 0
+        ? await copyAttachmentsToBotStore({
+            botId,
+            homeDir: live.homeDir,
+            attachments,
+            store,
+            prepareAttachments: (atts) => live.handle.prepareAttachments(atts),
+            modelSupportsImages: Boolean(live.handle.model?.images),
+            thumbnailGenerator: options.thumbnailGenerator,
+            now,
+          })
+        : null
+    if (closed || live.disposed || !store.getBot(botId)) {
+      if (copied?.newlyCreatedIds.length) {
+        cleanupUnlinkedAttachments(botId, copied.newlyCreatedIds)
+      }
+      if (!closed && !store.getBot(botId)) {
+        throw new Error('That bot no longer exists.')
+      }
+      return { queued: false }
+    }
+    const newlyCreatedIdSet = new Set(copied?.newlyCreatedIds ?? [])
+    if (copied && copied.records.length > 0) {
+      broadcastAttachments(botId)
+      for (const attRecord of copied.records) {
+        if (!newlyCreatedIdSet.has(attRecord.id)) continue
+        options.eventBus?.publish('attachment.added', { botId, attachment: toAttachmentSummary(attRecord) })
+        if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
+          runBackgroundExtraction(botId, attRecord)
+        }
+      }
+    }
+    const quote = parseMessageQuote(params.promptOptions?.quote)
+    const shownAttachments = copied && copied.shown.length > 0 ? copied.shown : undefined
+    const attachmentIds = copied && copied.records.length > 0 ? copied.records.map((r) => r.id) : undefined
+    const newlyCreatedAttachmentIds =
+      copied && copied.newlyCreatedIds.length > 0 ? copied.newlyCreatedIds : undefined
+    const imageAttachmentIds =
+      copied && copied.records.length > 0
+        ? copied.records.filter((r) => r.kind === 'image' && newlyCreatedIdSet.has(r.id)).map((r) => r.id)
+        : undefined
+    const quotedText = formatQuotedPrompt(trimmed, quote)
+    const withOrigin = formatOriginPrompt(quotedText, origin, chain, communicationGuard.maxHops)
+    const attachmentPrefix = [copied?.manifestText ?? '', copied?.inlineText ?? ''].filter(Boolean).join('\n')
+    const modelMessage = attachmentPrefix
+      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
+      : withOrigin
+    const images = copied?.images.length ? copied.images : undefined
+    const entry: QueuedBotPrompt = {
+      id: randomUUID(),
+      text: trimmed,
+      ...(shownAttachments ? { attachments: shownAttachments } : {}),
+      ...(attachmentIds ? { attachmentIds } : {}),
+      ...(newlyCreatedAttachmentIds ? { newlyCreatedAttachmentIds } : {}),
+      ...(imageAttachmentIds?.length ? { imageAttachmentIds } : {}),
+      ...(quote ? { quote } : {}),
+      ...(origin ? { origin } : {}),
+      ...(chain ? { chain } : {}),
+      modelMessage,
+      ...(images ? { images } : {}),
+    }
+
+    return enqueueOrDispatchPreparedEntry(botId, live, record, dbLastMessageAt, entry, allowQueueWhenBusy)
+  }
+
   async function dispatchBotMessage(input: {
     senderBotId: string
     targetBotId: string
     text: string
+    attachments?: readonly unknown[]
   }): Promise<DispatchBotMessageResult> {
     const store = ensureDb()
     const allBots = store.listBots()
@@ -1385,14 +1570,38 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const senderName = senderRecord?.name ?? input.senderBotId
     const senderLive = resolvedLive.get(input.senderBotId)
     const activeChain = senderLive?.activeChain ?? null
-    const estimatedTokens = estimatePromptTokens(input.text)
+    const senderHomeDir = senderLive?.homeDir ?? botHomeDir(input.senderBotId)
+
+    let validatedAttachments: Awaited<ReturnType<typeof validateAndResolveBotAttachmentInputs>> | null = null
+    let estimatedAttachmentText = ''
+    if (input.attachments && input.attachments.length > 0) {
+      validatedAttachments = await validateAndResolveBotAttachmentInputs({
+        callerBotId: input.senderBotId,
+        callerHomeDir: senderHomeDir,
+        store,
+        items: input.attachments,
+        requireFileOnDiskForId: true,
+      })
+      if (!validatedAttachments.ok) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: validatedAttachments.error,
+        }
+      }
+      estimatedAttachmentText = await estimateValidatedAttachmentsPromptText(validatedAttachments.items)
+    }
+
+    const dryRunTokens = estimatePromptTokens(
+      estimatedAttachmentText ? `${estimatedAttachmentText}\n${input.text}` : input.text,
+    )
 
     // Dry-run guard checks before hydrating target so refused messages never wake it or consume budget.
     const dryRun = communicationGuard.evaluate({
       senderBotId: input.senderBotId,
       targetBotId: input.targetBotId,
       activeChain,
-      estimatedTokens,
+      estimatedTokens: dryRunTokens,
       originKind: 'bot',
     })
     if (!dryRun.allowed) {
@@ -1412,14 +1621,52 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    const startedAt = now()
+    let prepared: Awaited<ReturnType<typeof prepareAttachmentsForRecipient>> | null = null
+    if (validatedAttachments?.ok && validatedAttachments.items.length > 0) {
+      try {
+        prepared = await prepareAttachmentsForRecipient({
+          recipientBotId: input.targetBotId,
+          recipientHomeDir: targetLive.homeDir,
+          store,
+          items: validatedAttachments.items,
+          modelSupportsImages: Boolean(targetLive.handle.model.images),
+          prepareImageForModel: targetLive.handle.prepareImageForModel
+            ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
+            : undefined,
+          prepareAttachments: (atts) => targetLive.handle.prepareAttachments(atts),
+          mediaRegistry,
+          thumbnailGenerator: options.thumbnailGenerator,
+          now,
+        })
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
+
+    const attachmentPrefix = [prepared?.manifestText ?? '', prepared?.inlineText ?? ''].filter(Boolean).join('\n')
+    const finalEstimatedTokens = estimatePromptTokens(
+      attachmentPrefix ? `${attachmentPrefix}\n${input.text}` : input.text,
+    )
+
     const committed = communicationGuard.checkAndRecordCall({
       senderBotId: input.senderBotId,
       targetBotId: input.targetBotId,
       activeChain,
-      estimatedTokens,
+      estimatedTokens: finalEstimatedTokens,
       originKind: 'bot',
     })
     if (!committed.allowed) {
+      if (prepared?.newlyCreatedRecords.length) {
+        cleanupUnlinkedAttachments(
+          input.targetBotId,
+          prepared.newlyCreatedRecords.map((r) => r.id),
+        )
+      }
       return {
         ok: false,
         code: committed.code,
@@ -1427,12 +1674,69 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const delivery = await enqueueOrDispatchPrompt(input.targetBotId, {
-      text: input.text,
-      origin: { kind: 'bot', botId: input.senderBotId, botName: senderName },
+    const origin: MessageOrigin = { kind: 'bot', botId: input.senderBotId, botName: senderName }
+    const trimmed = input.text.trim()
+    const withOrigin = formatOriginPrompt(trimmed, origin, committed.nextChain, communicationGuard.maxHops)
+    const modelMessage = attachmentPrefix
+      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
+      : withOrigin
+
+    const newlyCreatedIds = prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : []
+    const storedIds = prepared ? prepared.storedRecords.map((r) => r.id) : []
+    const imageAttachmentIds = prepared
+      ? prepared.newlyCreatedRecords.filter((r) => r.kind === 'image').map((r) => r.id)
+      : []
+
+    if (prepared && prepared.newlyCreatedRecords.length > 0) {
+      broadcastAttachments(input.targetBotId)
+      for (const attRecord of prepared.newlyCreatedRecords) {
+        options.eventBus?.publish('attachment.added', {
+          botId: input.targetBotId,
+          attachment: toAttachmentSummary(attRecord),
+        })
+        if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
+          runBackgroundExtraction(input.targetBotId, attRecord)
+        }
+      }
+    }
+
+    const entry: QueuedBotPrompt = {
+      id: randomUUID(),
+      text: trimmed,
+      ...(prepared?.shown.length ? { attachments: prepared.shown } : {}),
+      ...(storedIds.length > 0 ? { attachmentIds: storedIds } : {}),
+      ...(newlyCreatedIds.length > 0 ? { newlyCreatedAttachmentIds: newlyCreatedIds } : {}),
+      ...(imageAttachmentIds.length > 0 ? { imageAttachmentIds } : {}),
+      origin,
       chain: committed.nextChain,
-      allowQueueWhenBusy: true,
-    })
+      modelMessage,
+      ...(prepared?.images.length ? { images: prepared.images } : {}),
+    }
+
+    clearIdleTimer(input.targetBotId)
+    const delivery = await enqueueOrDispatchPreparedEntry(
+      input.targetBotId,
+      targetLive,
+      target,
+      target.lastMessageAt,
+      entry,
+      true,
+    )
+
+    const attachmentNames = prepared?.shown.map((a) => a.name) ?? []
+    if (attachmentNames.length > 0) {
+      recordActivity({
+        scope: 'bot',
+        botId: input.senderBotId,
+        repoPath: null,
+        at: startedAt,
+        label: `Bot (${senderName}): Message bot attachments`,
+        detail: `to ${target.name} (${target.id}): ${attachmentNames.length} ${attachmentNames.length === 1 ? 'attachment' : 'attachments'} (${attachmentNames.join(', ')})`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+    }
 
     return {
       ok: true,
@@ -1441,6 +1745,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: committed.nextChain,
       queued: delivery.queued,
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+      ...(attachmentNames.length > 0 ? { attachmentCount: attachmentNames.length, attachmentNames } : {}),
     }
   }
 
@@ -1716,7 +2021,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     emit(session, { type: 'queued_removed', id: next.id })
     const record = ensureDb().getBot(session.botId)
     if (!record || session.disposed || closed) {
-      cleanupUnlinkedAttachments(session.botId, next.attachmentIds)
+      cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
       return false
     }
     dispatchBotPrompt(session, record.name, next)
@@ -1851,12 +2156,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       session.lastActivityAt = at
       const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
+      const userTextPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
       const preview =
         stamped.origin?.kind === 'bot'
-          ? botMessagePreview(`from ${stamped.origin.botName || stamped.origin.botId}: ${stamped.text}`)
+          ? botMessagePreview(`from ${stamped.origin.botName || stamped.origin.botId}: ${userTextPreview}`)
           : stamped.origin?.kind === 'system'
-            ? botMessagePreview(`${stamped.origin.label || 'System'}: ${stamped.text}`)
-            : botMessagePreview(stamped.text)
+            ? botMessagePreview(`${stamped.origin.label || 'System'}: ${userTextPreview}`)
+            : botMessagePreview(userTextPreview)
       store.updateBot(session.botId, {
         ...(preview ? { lastMessage: preview } : {}),
         lastMessageAt: at,
@@ -1883,10 +2189,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'message_end') {
       const idx = items.length - 1
       const item = items[idx]
+      let messageId: string | undefined
       if (item?.kind === 'assistant') {
         const rowId = persistItemAt(session, idx, at)
         if (rowId !== null) {
-          const messageId = String(rowId)
+          messageId = String(rowId)
           const nextItem: AgentTranscriptItem = { ...item, id: messageId, at }
           session.transcript = {
             ...session.transcript,
@@ -1895,7 +2202,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           store.updateMessage(rowId, nextItem, at)
           stamped = { ...stamped, messageId, timestamp: at }
         }
-        const preview = botMessagePreview(item.text)
+        const preview = botMessagePreview(item.text) || formatAttachmentSummaryPreview(item.attachments)
         if (preview) {
           store.updateBot(session.botId, {
             lastMessage: preview,
@@ -1911,11 +2218,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus?.publish('bot.message', {
           botId: session.botId,
           role: 'assistant',
-          text: item.text,
+          text: item.text || formatAttachmentSummaryPreview(item.attachments),
           at,
         })
       }
-      return
+      return messageId
     }
 
     if (stamped.type === 'tool_start') {
@@ -2112,6 +2419,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (event.aborted) {
         session.runToken++
         session.pendingImageDescriptions.length = 0
+        rollbackStagedAttachments(session)
         clearQueuedPrompts(session)
         emit(session, event)
         applyPendingMcpReload(session)
@@ -2120,6 +2428,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return
       }
       const settledImageIds = session.pendingImageDescriptions.splice(0)
+      commitStagedAttachments(session, settledImageIds, event.at ?? now())
       if (settledImageIds.length > 0) {
         runBackgroundImageDescriptions(
           session.botId,
@@ -2146,14 +2455,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (record) {
           queueMicrotask(() => {
             if (session.disposed || closed || session.runToken !== token) {
-              cleanupUnlinkedAttachments(session.botId, next.attachmentIds)
+              cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
               return
             }
             dispatchBotPrompt(session, record.name, next)
           })
           return
         }
-        cleanupUnlinkedAttachments(session.botId, next.attachmentIds)
+        cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
       }
       emit(session, event)
       applyPendingMcpReload(session)
@@ -2166,6 +2475,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const item = session.transcript.items[i]
             if (item.kind === 'assistant') {
               if (item.text.trim()) replyText = item.text.trim()
+              else if (item.attachments?.length) replyText = formatAttachmentSummaryPreview(item.attachments)
               if (item.error?.trim()) errorText = item.error.trim()
               break
             }
@@ -2256,6 +2566,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           return Boolean(target?.handle.model?.images)
         },
         getPrepareImageForModel: liveHandlePrepareImage,
+        getStagedAttachmentCount: (targetBotId) => {
+          const target = resolvedLive.get(targetBotId) ?? (targetBotId === record.id ? session : null)
+          return target?.stagedAttachments.length ?? 0
+        },
+        stageAttachments: (targetBotId, staged) => {
+          const target = resolvedLive.get(targetBotId) ?? (targetBotId === record.id ? session : null)
+          if (target && !target.disposed) {
+            target.stagedAttachments.push(...staged)
+          }
+        },
+        registerPathMedia: (targetBotId, filePath, mimeType) =>
+          mediaRegistry.registerPath(targetBotId, filePath, mimeType),
+        thumbnailGenerator: options.thumbnailGenerator,
         onAttachmentAdded: (attRecord) => {
           broadcastAttachments(attRecord.botId)
           const target = resolvedLive.get(attRecord.botId) ?? (attRecord.botId === record.id ? session : null)
@@ -2442,6 +2765,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       queuedPrompts: [],
       pendingSteers: [],
       pendingImageDescriptions: [],
+      stagedAttachments: [],
+      turnStartItemIndex: transcript.items.length,
       runToken: 0,
       pendingBuiltinAudit: new Map(),
       compacting: false,
@@ -2460,6 +2785,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     created.unsubscribe = handle.subscribe((event) => handleBackendEvent(created, event))
     resolvedLive.set(record.id, created)
     syncPiSessionFile(record.id, homeDir, handle)
+    scheduleHashBackfill(record.id)
     return created
   }
 
@@ -2489,6 +2815,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (resolved) {
       resolved.runToken++
       resolved.pendingImageDescriptions.length = 0
+      rollbackStagedAttachments(resolved)
       clearQueuedPrompts(resolved)
       resolved.disposed = true
       resolved.unsubscribe()
@@ -2501,6 +2828,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (started && !started.disposed) {
         started.runToken++
         started.pendingImageDescriptions.length = 0
+        rollbackStagedAttachments(started)
         clearQueuedPrompts(started)
         started.disposed = true
         started.unsubscribe()
@@ -2694,6 +3022,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const homeDir = botHomeDir(botId)
       const childIds = store.listChildBots(botId).map((child) => child.id)
       abortAllExtractionsForBot(botId)
+      mediaRegistry.clearBot(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)
       await withAgentsMdLock(botId, async () => {
@@ -2716,6 +3045,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
       await ensureBotHomeLayout(record)
+      scheduleHashBackfill(botId)
       if (store.clearUnread(botId)) broadcastList()
       return buildBotDetail(botId)
     },
@@ -2790,14 +3120,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
           const record = ensureDb().getBot(botId)
           if (record) dispatchBotPrompt(live, record.name, entry)
-          else cleanupUnlinkedAttachments(botId, entry.attachmentIds)
+          else cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
         }
         return
       }
       emit(live, { type: 'queued_removed', id: entry.id })
       const record = ensureDb().getBot(botId)
       if (record) dispatchBotPrompt(live, record.name, entry)
-      else cleanupUnlinkedAttachments(botId, entry.attachmentIds)
+      else cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
     },
 
     async removeQueued(botId: string, queueId: string) {
@@ -2807,7 +3137,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (idx < 0) return
       const [removed] = live.queuedPrompts.splice(idx, 1)
       emit(live, { type: 'queued_removed', id: queueId })
-      cleanupUnlinkedAttachments(botId, removed.attachmentIds)
+      cleanupUnlinkedAttachments(botId, removed.newlyCreatedAttachmentIds ?? removed.attachmentIds)
     },
 
     async abort(botId: string) {
@@ -2978,6 +3308,86 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       broadcastAttachments(botId)
       return true
+    },
+
+    async getAttachmentThumbnail(botId: string, attachmentId: string) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      const existing = store.getAttachment(botId, attachmentId)
+      if (!existing) return null
+      let record = existing
+      if ((!record.thumbnailPath || !existsSync(record.thumbnailPath)) && record.kind === 'image') {
+        const prevThumb = record.thumbnailPath
+        const ensured = await ensureImageThumbnail({
+          store,
+          botId,
+          homeDir: botHomeDir(botId),
+          attachmentId,
+          generator: options.thumbnailGenerator,
+        })
+        if (ensured) {
+          record = ensured
+          if (ensured.thumbnailPath && ensured.thumbnailPath !== prevThumb) {
+            broadcastAttachments(botId)
+          }
+        }
+      }
+      if (record.thumbnailPath && existsSync(record.thumbnailPath)) {
+        return readThumbnailAsDataUrl(record.thumbnailPath)
+      }
+      return null
+    },
+
+    async saveAttachmentThumbnail(
+      botId: string,
+      attachmentId: string,
+      input: SaveBotAttachmentThumbnailInput,
+    ) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      const updated = await saveBotAttachmentThumbnail({
+        store,
+        botId,
+        homeDir: botHomeDir(botId),
+        attachmentId,
+        input,
+      })
+      if (!updated) return null
+      broadcastAttachments(botId)
+      return toAttachmentSummary(updated)
+    },
+
+    async getAttachmentMediaUrl(botId: string, ref: { attachmentId?: string; path?: string }) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId.trim() : ''
+      if (attachmentId) {
+        const record = store.getAttachment(botId, attachmentId)
+        if (!record) return null
+        return botAttachmentMediaUrl(botId, record.id)
+      }
+      const rawPath = typeof ref?.path === 'string' ? ref.path.trim() : ''
+      if (!rawPath) return null
+      const resolved = path.resolve(rawPath)
+      // Security: only mint an opaque path token if this exact path is attached to a message in this bot's transcript.
+      const live = resolvedLive.get(botId)
+      const items = live && !live.disposed ? live.transcript.items : store.hydrateTranscript(botId).transcript.items
+      let matchedMime: string | undefined
+      let found = false
+      for (const item of items) {
+        if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+          for (const att of item.attachments) {
+            if (!att.attachmentId && att.path && path.resolve(att.path) === resolved) {
+              found = true
+              matchedMime = att.mimeType
+              break
+            }
+          }
+        }
+        if (found) break
+      }
+      if (!found) return null
+      return mediaRegistry.registerPath(botId, resolved, matchedMime || inferMimeTypeFromName(resolved))
     },
 
     async listKnowledge(botId: string, options?: BotKnowledgeListOptions) {
@@ -3267,6 +3677,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return Boolean(resolvedLive.get(botId)?.handle.model?.images)
       },
       getPrepareImageForModel: prepareImageForBot,
+      getStagedAttachmentCount: (botId) => resolvedLive.get(botId)?.stagedAttachments.length ?? 0,
+      stageAttachments: (botId, staged) => {
+        const target = resolvedLive.get(botId)
+        if (target && !target.disposed) {
+          target.stagedAttachments.push(...staged)
+        }
+      },
+      registerPathMedia: (botId, filePath, mimeType) =>
+        mediaRegistry.registerPath(botId, filePath, mimeType),
+      thumbnailGenerator: options.thumbnailGenerator,
       onAttachmentAdded: (attRecord) => {
         broadcastAttachments(attRecord.botId)
         const target = resolvedLive.get(attRecord.botId)
@@ -3322,6 +3742,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } catch {
         return null
       }
+    },
+    handleMediaRequest(request: Request): Promise<Response> {
+      return handleBotMediaRequest(request, {
+        getDb: () => tryEnsureDb(),
+        getHomeDir: (botId) => botHomeDir(botId),
+        mediaRegistry,
+        thumbnailGenerator: options.thumbnailGenerator,
+        onThumbnailGenerated: (botId) => broadcastAttachments(botId),
+      })
     },
     listPersistedAiExchangeSummaries(botId?: string): BotAiExchangeSummary[] {
       const store = tryEnsureDb()
@@ -3393,6 +3822,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         live.runToken++
         live.queuedPrompts.length = 0
         live.pendingSteers.length = 0
+        live.stagedAttachments.length = 0
         live.handle.clearQueue?.()
         live.disposed = true
         live.unsubscribe()
@@ -3401,6 +3831,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       resolvedLive.clear()
       liveSessions.clear()
+      mediaRegistry.clearAll()
+      activeHashBackfills.clear()
       communicationGuard.reset()
       try {
         db?.close()

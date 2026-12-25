@@ -1,12 +1,15 @@
 /**
- * Durable copy-on-attach storage for Bots: copies every attached file (or
- * pasted image blob) into `<botHome>/attachments/` under a unique storage name
- * (`<seq>-<shortid>-<sanitized-original>`), inserts `bot_attachments` metadata
- * + FTS rows, builds the plain-text `<attachments-manifest>` prompt block, and
- * preserves inline `<file>` content solely for small plain-text files.
+ * Durable copy-on-attach storage for Bots: copies attached files (or pasted
+ * image blobs) into `<botHome>/attachments/` under a unique storage name
+ * (`<seq>-<shortid>-<sanitized-original>`), computes SHA-256 content hashes for
+ * per-bot deduplication (skipping skill-owned records), generates persisted
+ * image thumbnails under `<botHome>/attachments/thumbnails/`, inserts
+ * `bot_attachments` metadata + FTS rows, builds the plain-text
+ * `<attachments-manifest>` prompt block, and preserves inline `<file>` content
+ * solely for small plain-text files.
  */
 import { randomBytes, randomUUID } from 'node:crypto'
-import { constants as fsConstants, promises as fs } from 'node:fs'
+import { constants as fsConstants, existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import {
   fileBlock,
@@ -18,20 +21,31 @@ import {
 } from '../shared/agentChat'
 import {
   BOT_ATTACHMENTS_DIR_NAME,
+  botAttachmentThumbnailUrl,
   classifyAttachmentKind,
   formatAttachmentBytes,
   formatAttachmentStorageName,
+  formatMediaDuration,
   inferMimeTypeFromName,
   type BotAttachmentExtractionStatus,
+  type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { PreparedAttachments } from './aiBackend'
+import {
+  computeBufferSha256,
+  computeFileSha256,
+  ensureImageThumbnail,
+  generateAndSaveImageThumbnail,
+  type BotMediaRegistry,
+  type ImageThumbnailGenerator,
+} from './botMedia'
 import type { BotsDb } from './botsDb'
 
-const MAX_IMAGE_BYTES = 50 * 1024 * 1024
+export const MAX_IMAGE_BYTES = 50 * 1024 * 1024
 
 export interface CopyAttachmentsResult {
   manifestText: string
@@ -39,7 +53,23 @@ export interface CopyAttachmentsResult {
   images: PreparedAttachments['images']
   shown: AgentAttachmentInfo[]
   records: BotAttachmentRecord[]
+  /** IDs of newly created rows (excluding reused deduped records) so queue/abort rollback never deletes pre-existing attachments. */
+  newlyCreatedIds: string[]
 }
+
+export interface PathOnlyAttachmentDescriptor {
+  name: string
+  path: string
+  mimeType: string
+  sizeBytes: number
+  kind: BotAttachmentKind
+  /** Optional existing image description carried from sender when recipient model lacks vision. */
+  imageDescription?: string
+}
+
+export type ManifestEntry =
+  | { kind: 'stored'; record: BotAttachmentRecord; displayName?: string; nonVisionFallback?: boolean }
+  | { kind: 'path-only'; descriptor: PathOnlyAttachmentDescriptor; nonVisionFallback?: boolean }
 
 function initialExtractionStatus(kind: BotAttachmentRecord['kind']): BotAttachmentExtractionStatus {
   if (kind === 'video' || kind === 'audio') return 'skipped'
@@ -51,14 +81,123 @@ function escapeAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+/** Build a lightweight `AgentAttachmentInfo` chip for a stored bot attachment (never inlines raw A/V or full image bytes). */
+export function buildAttachmentInfoForRecord(
+  record: BotAttachmentRecord,
+  options: { displayName?: string; botId?: string } = {},
+): AgentAttachmentInfo {
+  const botId = options.botId ?? record.botId
+  const name = options.displayName?.trim() || record.originalName
+  const metaParts: string[] = [formatAttachmentBytes(record.sizeBytes)]
+  const dur = formatMediaDuration(record.mediaDurationMs)
+  if (dur) metaParts.push(dur)
+  if (record.mediaWidth && record.mediaHeight) {
+    metaParts.push(`${record.mediaWidth}×${record.mediaHeight}`)
+  }
+  const header = `${name} (${metaParts.join(' · ')})`
+  const detail = record.originalPath
+    ? `${header}\nOriginal: ${record.originalPath}\nStored: ${record.storedPath}`
+    : `${header}\nStored: ${record.storedPath}`
+
+  const hasThumbnail =
+    record.kind === 'image' || Boolean(record.thumbnailPath)
+
+  return {
+    attachmentId: record.id,
+    name,
+    path: record.storedPath,
+    mimeType: record.mimeType,
+    sizeBytes: record.sizeBytes,
+    attachmentKind: record.kind,
+    stored: true,
+    ...(hasThumbnail ? { thumbnailUrl: botAttachmentThumbnailUrl(botId, record.id) } : {}),
+    ...(record.mediaDurationMs != null ? { mediaDurationMs: record.mediaDurationMs } : {}),
+    ...(record.mediaWidth != null ? { mediaWidth: record.mediaWidth } : {}),
+    ...(record.mediaHeight != null ? { mediaHeight: record.mediaHeight } : {}),
+    detail,
+  }
+}
+
+/** Build a lightweight `AgentAttachmentInfo` chip for a path-only (`store: false`) attachment reference. */
+export function buildPathOnlyAttachmentInfo(
+  descriptor: PathOnlyAttachmentDescriptor,
+  options: { mediaUrl?: string } = {},
+): AgentAttachmentInfo {
+  return {
+    name: descriptor.name,
+    path: descriptor.path,
+    mimeType: descriptor.mimeType,
+    sizeBytes: descriptor.sizeBytes,
+    attachmentKind: descriptor.kind,
+    stored: false,
+    ...(descriptor.kind === 'image' && options.mediaUrl ? { thumbnailUrl: options.mediaUrl } : {}),
+    detail: `${descriptor.name} (${formatAttachmentBytes(descriptor.sizeBytes)})\nPath: ${descriptor.path} (not added to Attachments store)`,
+  }
+}
+
 /** Build the durable plain-text manifest block included in the model prompt for every attachment. */
 export function buildAttachmentsManifest(
-  records: readonly BotAttachmentRecord[],
+  recordsOrEntries: readonly (BotAttachmentRecord | ManifestEntry)[],
   omittedInlineImageIds?: ReadonlySet<string>,
 ): string {
-  if (records.length === 0) return ''
+  if (recordsOrEntries.length === 0) return ''
   const lines: string[] = ['<attachments-manifest>']
-  for (const record of records) {
+
+  for (const item of recordsOrEntries) {
+    if ('kind' in item && (item.kind === 'stored' || item.kind === 'path-only')) {
+      if (item.kind === 'path-only') {
+        const d = item.descriptor
+        const attrs = [
+          `stored="false"`,
+          `name="${escapeAttr(d.name)}"`,
+          `kind="${d.kind}"`,
+          `mime="${escapeAttr(d.mimeType)}"`,
+          `size="${d.sizeBytes}"`,
+          `sizeLabel="${escapeAttr(formatAttachmentBytes(d.sizeBytes))}"`,
+          `path="${escapeAttr(d.path)}"`,
+        ]
+        let hint: string
+        if (d.kind === 'image') {
+          if (item.nonVisionFallback) {
+            const desc = d.imageDescription?.trim()
+            hint = desc
+              ? `Path-only image (inline image omitted because active model lacks vision). Description: ${desc} Path: ${d.path}.`
+              : `Path-only image (inline image omitted because active model lacks vision). File path: ${d.path}.`
+          } else {
+            hint = `Path-only attached image (also sent inline when vision is supported; not added to Attachments store).`
+          }
+        } else if (d.kind === 'video' || d.kind === 'audio') {
+          hint = `Metadata-only path-only ${d.kind} attachment (not added to Attachments store); access the file at path.`
+        } else {
+          hint = `Path-only attachment (not added to Attachments store); read directly from path if needed.`
+        }
+        lines.push(`- <attachment ${attrs.join(' ')}>${hint}</attachment>`)
+        continue
+      }
+
+      const record = item.record
+      const name = item.displayName?.trim() || record.originalName
+      const attrs = [
+        `id="${escapeAttr(record.id)}"`,
+        `name="${escapeAttr(name)}"`,
+        `kind="${record.kind}"`,
+        `mime="${escapeAttr(record.mimeType)}"`,
+        `size="${record.sizeBytes}"`,
+        `sizeLabel="${escapeAttr(formatAttachmentBytes(record.sizeBytes))}"`,
+        `storedPath="${escapeAttr(record.storedPath)}"`,
+        ...(record.originalPath ? [`originalPath="${escapeAttr(record.originalPath)}"`] : []),
+        ...(record.mediaDurationMs != null ? [`duration="${escapeAttr(formatMediaDuration(record.mediaDurationMs))}"`] : []),
+        ...(record.mediaWidth != null && record.mediaHeight != null
+          ? [`dimensions="${record.mediaWidth}x${record.mediaHeight}"`]
+          : []),
+      ]
+      const inlineOmitted = item.nonVisionFallback || (omittedInlineImageIds?.has(record.id) ?? false)
+      const hint = formatStoredAttachmentHint(record, inlineOmitted, Boolean(item.nonVisionFallback))
+      lines.push(`- <attachment ${attrs.join(' ')}>${hint}</attachment>`)
+      continue
+    }
+
+    const record = item as BotAttachmentRecord
     const attrs = [
       `id="${escapeAttr(record.id)}"`,
       `name="${escapeAttr(record.originalName)}"`,
@@ -68,22 +207,44 @@ export function buildAttachmentsManifest(
       `sizeLabel="${escapeAttr(formatAttachmentBytes(record.sizeBytes))}"`,
       `storedPath="${escapeAttr(record.storedPath)}"`,
       ...(record.originalPath ? [`originalPath="${escapeAttr(record.originalPath)}"`] : []),
+      ...(record.mediaDurationMs != null ? [`duration="${escapeAttr(formatMediaDuration(record.mediaDurationMs))}"`] : []),
+      ...(record.mediaWidth != null && record.mediaHeight != null
+        ? [`dimensions="${record.mediaWidth}x${record.mediaHeight}"`]
+        : []),
     ]
     const inlineOmitted = omittedInlineImageIds?.has(record.id) ?? false
-    const hint =
-      record.kind === 'image'
-        ? inlineOmitted
-          ? `Image could not be prepared inline; stored at storedPath (inspect metadata or retry with bot_read_attachment(attachmentId="${record.id}")).`
-          : `Attached image (also sent inline when vision is supported; re-view anytime with bot_read_attachment(attachmentId="${record.id}")).`
-        : record.kind === 'video' || record.kind === 'audio'
-          ? `Metadata-only ${record.kind} attachment; inspect metadata with bot_read_attachment(attachmentId="${record.id}") or access the file at storedPath.`
-          : record.kind === 'text'
-            ? `Stored attachment; extracted content available via bot_read_attachment(attachmentId="${record.id}").`
-            : `Extracted content available via bot_read_attachment(attachmentId="${record.id}").`
+    const hint = formatStoredAttachmentHint(record, inlineOmitted, false)
     lines.push(`- <attachment ${attrs.join(' ')}>${hint}</attachment>`)
   }
+
   lines.push('</attachments-manifest>')
   return `${lines.join('\n')}\n`
+}
+
+function formatStoredAttachmentHint(
+  record: BotAttachmentRecord,
+  inlineOmitted: boolean,
+  nonVisionFallback: boolean,
+): string {
+  if (record.kind === 'image') {
+    if (nonVisionFallback) {
+      const desc = record.imageDescription.trim()
+      return desc
+        ? `Attached image (inline image omitted because active model lacks vision). Description: ${desc} Stored at storedPath (inspect metadata with bot_read_attachment(attachmentId="${record.id}")).`
+        : `Attached image (inline image omitted because active model lacks vision); stored at storedPath (inspect metadata with bot_read_attachment(attachmentId="${record.id}")).`
+    }
+    if (inlineOmitted) {
+      return `Image could not be prepared inline; stored at storedPath (inspect metadata or retry with bot_read_attachment(attachmentId="${record.id}")).`
+    }
+    return `Attached image (also sent inline when vision is supported; re-view anytime with bot_read_attachment(attachmentId="${record.id}")).`
+  }
+  if (record.kind === 'video' || record.kind === 'audio') {
+    return `Metadata-only ${record.kind} attachment; inspect metadata with bot_read_attachment(attachmentId="${record.id}") or access the file at storedPath.`
+  }
+  if (record.kind === 'text') {
+    return `Stored attachment; extracted content available via bot_read_attachment(attachmentId="${record.id}").`
+  }
+  return `Extracted content available via bot_read_attachment(attachmentId="${record.id}").`
 }
 
 async function copyFileExclusively(
@@ -140,11 +301,28 @@ export interface AddFileToBotStoreOptions {
   messageId?: number | null
   knowledgeId?: number | null
   store: BotsDb
+  /** Enable per-bot SHA-256 content-hash deduplication (defaults to `true` when `knowledgeId == null`). */
+  dedupe?: boolean
+  thumbnailGenerator?: ImageThumbnailGenerator
   now?: () => number
 }
 
-/** Copy a single file from disk into `<botHome>/attachments/` and insert its DB + FTS row. */
-export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOptions): Promise<BotAttachmentRecord> {
+export interface ImportFileToBotStoreResult {
+  record: BotAttachmentRecord
+  /** True when an existing non-skill attachment with matching SHA-256 hash was reused. */
+  reused: boolean
+  /** Files created on disk by this call (stored file and/or thumbnail) for rollback if needed. */
+  createdFiles: string[]
+}
+
+/**
+ * Copy/import a single file from disk into `<botHome>/attachments/`, hashing
+ * its content for per-bot deduplication (skipping skill-owned records) and
+ * generating a persisted thumbnail for images.
+ */
+export async function importFileToBotAttachmentStore(
+  options: AddFileToBotStoreOptions,
+): Promise<ImportFileToBotStoreResult> {
   const { botId, homeDir, store } = options
   const resolved = path.isAbsolute(options.sourcePath)
     ? path.resolve(options.sourcePath)
@@ -157,13 +335,39 @@ export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOpti
     throw new Error(`${resolved} is not a file.`)
   }
 
-  const originalName = (options.displayName?.trim() || path.basename(resolved)).replace(/[\\/]+/g, ' ').trim() || 'file'
+  const originalName =
+    (options.displayName?.trim() || path.basename(resolved)).replace(/[\\/]+/g, ' ').trim() || 'file'
   const resolvedMime = inferMimeTypeFromName(resolved)
   const mimeType = inferMimeTypeFromName(originalName, resolvedMime)
   const kindFromName = classifyAttachmentKind(mimeType, originalName)
   const kind = kindFromName === 'file' ? classifyAttachmentKind(resolvedMime, resolved) : kindFromName
   if (kind === 'image' && info.size > MAX_IMAGE_BYTES) {
     throw new Error(`${originalName} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
+  }
+
+  const contentHash = await computeFileSha256(resolved)
+  const allowDedupe = (options.dedupe ?? true) && (options.knowledgeId ?? null) === null
+
+  if (allowDedupe) {
+    const existing = store.findAttachmentByHash(botId, contentHash)
+    if (existing && existing.storedPath && existsSync(existing.storedPath)) {
+      let reusedRecord = existing
+      if (reusedRecord.kind === 'image' && (!reusedRecord.thumbnailPath || !existsSync(reusedRecord.thumbnailPath))) {
+        reusedRecord =
+          (await ensureImageThumbnail({
+            store,
+            botId,
+            homeDir,
+            attachmentId: reusedRecord.id,
+            generator: options.thumbnailGenerator,
+          })) ?? reusedRecord
+      }
+      if (options.messageId !== null && options.messageId !== undefined) {
+        store.linkAttachmentsToMessage(botId, [reusedRecord.id], options.messageId, (options.now ?? Date.now)())
+        reusedRecord = store.getAttachment(botId, reusedRecord.id) ?? reusedRecord
+      }
+      return { record: reusedRecord, reused: true, createdFiles: [] }
+    }
   }
 
   const attachmentsDir = path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME)
@@ -175,9 +379,30 @@ export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOpti
     originalName,
     resolved,
   )
+  const createdFiles: string[] = [storedPath]
+
+  const id = randomUUID()
+  let thumbnailPath: string | null = null
+  let mediaWidth: number | null = null
+  let mediaHeight: number | null = null
+
+  if (kind === 'image') {
+    const thumb = await generateAndSaveImageThumbnail({
+      homeDir,
+      attachmentId: id,
+      sourcePath: storedPath,
+      generator: options.thumbnailGenerator,
+    })
+    if (thumb) {
+      thumbnailPath = thumb.thumbnailPath
+      mediaWidth = thumb.width
+      mediaHeight = thumb.height
+      createdFiles.push(thumb.thumbnailPath)
+    }
+  }
 
   const record: BotAttachmentRecord = {
-    id: randomUUID(),
+    id,
     botId,
     messageId: options.messageId ?? null,
     knowledgeId: options.knowledgeId ?? null,
@@ -192,14 +417,28 @@ export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOpti
     extractionError: null,
     extractedText: '',
     imageDescription: '',
+    contentHash,
+    thumbnailPath,
+    mediaDurationMs: null,
+    mediaWidth,
+    mediaHeight,
     createdAt: (options.now ?? Date.now)(),
   }
   try {
-    return store.insertAttachment(record)
+    const inserted = store.insertAttachment(record)
+    return { record: inserted, reused: false, createdFiles }
   } catch (error) {
-    await fs.rm(storedPath, { force: true }).catch(() => undefined)
+    for (const file of createdFiles) {
+      await fs.rm(file, { force: true }).catch(() => undefined)
+    }
     throw error
   }
+}
+
+/** Copy a single file from disk into `<botHome>/attachments/` and insert its DB + FTS row (deduped by SHA-256 unless skill-owned). */
+export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOptions): Promise<BotAttachmentRecord> {
+  const result = await importFileToBotAttachmentStore(options)
+  return result.record
 }
 
 export interface CopyAttachmentsOptions {
@@ -208,17 +447,22 @@ export interface CopyAttachmentsOptions {
   attachments: AgentAttachment[]
   store: BotsDb
   prepareAttachments: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
+  /** When false, skips inline image preparation and adds a non-vision fallback note in the manifest. Defaults to true. */
+  modelSupportsImages?: boolean
+  thumbnailGenerator?: ImageThumbnailGenerator
   now?: () => number
 }
 
 /**
- * Copy all user-supplied attachments for a bot prompt into `<botHome>/attachments/`,
- * record them in SQLite, prepare inline text (small plain-text only) and resized
- * vision images, and return the plain-text `<attachments-manifest>` block.
+ * Copy all user-supplied attachments for a bot prompt into `<botHome>/attachments/`
+ * (with SHA-256 content-hash dedupe and persisted image thumbnails), record them
+ * in SQLite, prepare inline text (small plain-text only) and resized vision
+ * images, and return the plain-text `<attachments-manifest>` block.
  */
 export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions): Promise<CopyAttachmentsResult> {
   const { botId, homeDir, attachments, store, prepareAttachments } = options
   const nowFn = options.now ?? Date.now
+  const modelSupportsImages = options.modelSupportsImages ?? true
   if (attachments.length > MAX_ATTACHMENTS) {
     throw new Error(`A message can take at most ${MAX_ATTACHMENTS} files.`)
   }
@@ -232,6 +476,7 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
   await fs.mkdir(attachmentsDir, { recursive: true })
 
   const records: BotAttachmentRecord[] = []
+  const manifestEntries: ManifestEntry[] = []
   const omittedInlineImageIds = new Set<string>()
   const shown: AgentAttachmentInfo[] = []
   const images: PreparedAttachments['images'] = []
@@ -244,7 +489,7 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
       if ('kind' in attachment) continue
 
       let record: BotAttachmentRecord
-      let displayImageDataUrl: string | undefined
+      let displayName: string
 
       if ('path' in attachment) {
         const resolved = path.resolve(attachment.path)
@@ -253,108 +498,130 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
         if (!info.isFile()) {
           throw new Error(`${resolved} is a folder; attach individual files instead.`)
         }
-        const originalName = path.basename(resolved) || 'file'
-        const mimeType = inferMimeTypeFromName(originalName)
-        const kind = classifyAttachmentKind(mimeType, originalName)
+        displayName = path.basename(resolved) || 'file'
+        const mimeType = inferMimeTypeFromName(displayName)
+        const kind = classifyAttachmentKind(mimeType, displayName)
         if (kind === 'image' && info.size > MAX_IMAGE_BYTES) {
-          throw new Error(`${originalName} is too large to send.`)
+          throw new Error(`${displayName} is too large to send.`)
         }
 
-        const { storedName, storedPath } = await copyFileExclusively(
-          attachmentsDir,
+        const imported = await importFileToBotAttachmentStore({
+          botId,
+          homeDir,
+          sourcePath: resolved,
+          displayName,
           store,
-          botId,
-          originalName,
-          resolved,
-        )
-        createdFiles.push(storedPath)
-
-        record = store.insertAttachment({
-          id: randomUUID(),
-          botId,
-          messageId: null,
-          storedName,
-          storedPath,
-          originalPath: resolved,
-          originalName,
-          mimeType,
-          sizeBytes: info.size,
-          kind,
-          extractionStatus: initialExtractionStatus(kind),
-          extractionError: null,
-          extractedText: '',
-          imageDescription: '',
-          createdAt: nowFn(),
+          dedupe: true,
+          thumbnailGenerator: options.thumbnailGenerator,
+          now: nowFn,
         })
-        createdIds.push(record.id)
+        record = imported.record
+        if (!imported.reused) {
+          createdIds.push(record.id)
+          createdFiles.push(...imported.createdFiles)
+        }
       } else {
         const bytes = Buffer.from(attachment.data, 'base64')
         if (bytes.length > MAX_IMAGE_BYTES) {
           throw new Error(`${attachment.name} is too large to send.`)
         }
-        const originalName = attachment.name.trim() || 'image.png'
-        const mimeType = attachment.mimeType.trim() || inferMimeTypeFromName(originalName, 'image/png')
-        const kind = classifyAttachmentKind(mimeType, originalName)
+        displayName = attachment.name.trim() || 'image.png'
+        const mimeType = attachment.mimeType.trim() || inferMimeTypeFromName(displayName, 'image/png')
+        const kind = classifyAttachmentKind(mimeType, displayName)
+        const contentHash = computeBufferSha256(bytes)
 
-        const { storedName, storedPath } = await writeBufferExclusively(
-          attachmentsDir,
-          store,
-          botId,
-          originalName,
-          bytes,
-        )
-        createdFiles.push(storedPath)
-
-        record = store.insertAttachment({
-          id: randomUUID(),
-          botId,
-          messageId: null,
-          storedName,
-          storedPath,
-          originalPath: null,
-          originalName,
-          mimeType,
-          sizeBytes: bytes.length,
-          kind,
-          extractionStatus: initialExtractionStatus(kind),
-          extractionError: null,
-          extractedText: '',
-          imageDescription: '',
-          createdAt: nowFn(),
-        })
-        createdIds.push(record.id)
-      }
-
-      if (record.kind === 'image') {
-        const preparedImg = await prepareAttachments([{ path: record.storedPath }]).catch(() => null)
-        if (preparedImg && preparedImg.images.length > 0) {
-          images.push(...preparedImg.images)
-          if (preparedImg.shown[0]?.image) {
-            displayImageDataUrl = preparedImg.shown[0].image
+        const existing = store.findAttachmentByHash(botId, contentHash)
+        if (existing && existing.storedPath && existsSync(existing.storedPath)) {
+          record = existing
+          if (record.kind === 'image' && (!record.thumbnailPath || !existsSync(record.thumbnailPath))) {
+            record =
+              (await ensureImageThumbnail({
+                store,
+                botId,
+                homeDir,
+                attachmentId: record.id,
+                generator: options.thumbnailGenerator,
+              })) ?? record
           }
         } else {
+          const { storedName, storedPath } = await writeBufferExclusively(
+            attachmentsDir,
+            store,
+            botId,
+            displayName,
+            bytes,
+          )
+          createdFiles.push(storedPath)
+
+          const id = randomUUID()
+          let thumbnailPath: string | null = null
+          let mediaWidth: number | null = null
+          let mediaHeight: number | null = null
+
+          if (kind === 'image') {
+            const thumb = await generateAndSaveImageThumbnail({
+              homeDir,
+              attachmentId: id,
+              sourcePath: storedPath,
+              generator: options.thumbnailGenerator,
+            })
+            if (thumb) {
+              thumbnailPath = thumb.thumbnailPath
+              mediaWidth = thumb.width
+              mediaHeight = thumb.height
+              createdFiles.push(thumb.thumbnailPath)
+            }
+          }
+
+          record = store.insertAttachment({
+            id,
+            botId,
+            messageId: null,
+            storedName,
+            storedPath,
+            originalPath: null,
+            originalName: displayName,
+            mimeType,
+            sizeBytes: bytes.length,
+            kind,
+            extractionStatus: initialExtractionStatus(kind),
+            extractionError: null,
+            extractedText: '',
+            imageDescription: '',
+            contentHash,
+            thumbnailPath,
+            mediaDurationMs: null,
+            mediaWidth,
+            mediaHeight,
+            createdAt: nowFn(),
+          })
+          createdIds.push(record.id)
+        }
+      }
+
+      let nonVisionFallback = false
+      if (record.kind === 'image') {
+        if (!modelSupportsImages) {
+          nonVisionFallback = true
           omittedInlineImageIds.add(record.id)
+        } else {
+          const preparedImg = await prepareAttachments([{ path: record.storedPath }]).catch(() => null)
+          if (preparedImg && preparedImg.images.length > 0) {
+            images.push(...preparedImg.images)
+          } else {
+            omittedInlineImageIds.add(record.id)
+          }
         }
       } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
         const bytes = await fs.readFile(record.storedPath).catch(() => null)
         if (bytes && !looksBinary(bytes)) {
-          inlineText += fileBlock(record.originalName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+          inlineText += fileBlock(displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
         }
       }
 
       records.push(record)
-      shown.push({
-        attachmentId: record.id,
-        name: record.originalName,
-        path: record.storedPath,
-        mimeType: record.mimeType,
-        sizeBytes: record.sizeBytes,
-        attachmentKind: record.kind,
-        ...(displayImageDataUrl ? { image: displayImageDataUrl } : {}),
-        detail: record.originalPath
-          ? `${record.originalName} (${formatAttachmentBytes(record.sizeBytes)})\nOriginal: ${record.originalPath}\nStored: ${record.storedPath}`
-          : `${record.originalName} (${formatAttachmentBytes(record.sizeBytes)})\nStored: ${record.storedPath}`,
-      })
+      manifestEntries.push({ kind: 'stored', record, displayName, nonVisionFallback })
+      shown.push(buildAttachmentInfoForRecord(record, { displayName, botId }))
     }
   } catch (error) {
     // Roll back any files/rows written for this failed prompt dispatch.
@@ -372,15 +639,364 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
   }
 
   return {
-    manifestText: buildAttachmentsManifest(records, omittedInlineImageIds),
+    manifestText: buildAttachmentsManifest(manifestEntries, omittedInlineImageIds),
     inlineText,
     images,
     shown,
     records,
+    newlyCreatedIds: createdIds,
   }
 }
 
-/** Delete a stored attachment's DB row, FTS entry, and file on disk. Never touches `bot_messages` or `chat-history.jsonl`. */
+export interface ValidatedAttachmentItem {
+  mode: 'attachmentId' | 'path'
+  /** For `attachmentId`, the resolved source record (from the calling bot's store). */
+  sourceRecord?: BotAttachmentRecord
+  /** Absolute file path on disk (for both `path` and `attachmentId` lookups). */
+  sourcePath: string
+  displayName: string
+  mimeType: string
+  sizeBytes: number
+  kind: BotAttachmentKind
+  store: boolean
+}
+
+/**
+ * Atomically validate an array of `BotMessageAttachmentInput` items from
+ * `bot_attach_files` or `message_bot` without modifying any files or DB rows.
+ */
+export async function validateAndResolveBotAttachmentInputs(options: {
+  callerBotId: string
+  callerHomeDir: string
+  store: BotsDb
+  items: readonly unknown[]
+  existingStagedCount?: number
+  requireFileOnDiskForId?: boolean
+}): Promise<{ ok: true; items: ValidatedAttachmentItem[] } | { ok: false; error: string }> {
+  const { callerBotId, callerHomeDir, store, items } = options
+  const existingStagedCount = options.existingStagedCount ?? 0
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: false, error: 'Provide a non-empty attachments array (1–20 items).' }
+  }
+  if (items.length > MAX_ATTACHMENTS || existingStagedCount + items.length > MAX_ATTACHMENTS) {
+    const remaining = Math.max(0, MAX_ATTACHMENTS - existingStagedCount)
+    return {
+      ok: false,
+      error:
+        existingStagedCount > 0
+          ? `A message can carry at most ${MAX_ATTACHMENTS} attachments (${existingStagedCount} already staged; at most ${remaining} more allowed).`
+          : `A message can carry at most ${MAX_ATTACHMENTS} attachments (received ${items.length}).`,
+    }
+  }
+
+  const resolved: ValidatedAttachmentItem[] = []
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i]
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: `Attachment item #${i + 1} must be an object.` }
+    }
+    const obj = raw as Record<string, unknown>
+    const hasIdField = obj.attachmentId !== undefined && obj.attachmentId !== null
+    const hasPathField = obj.path !== undefined && obj.path !== null
+    const attachmentId = typeof obj.attachmentId === 'string' ? obj.attachmentId.trim() : ''
+    const rawPath = typeof obj.path === 'string' ? obj.path.trim() : ''
+
+    if ((hasIdField && hasPathField) || (!hasIdField && !hasPathField)) {
+      return {
+        ok: false,
+        error: `Attachment item #${i + 1} must specify exactly one of "attachmentId" or "path".`,
+      }
+    }
+    if (obj.name !== undefined && typeof obj.name !== 'string') {
+      return { ok: false, error: `Attachment item #${i + 1} has an invalid "name" (expected string).` }
+    }
+    if (obj.store !== undefined && typeof obj.store !== 'boolean') {
+      return { ok: false, error: `Attachment item #${i + 1} has an invalid "store" flag (expected boolean).` }
+    }
+    const nameOverride = typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim().replace(/[\\/]+/g, ' ').trim()
+      : undefined
+    const storeFlag = obj.store !== false
+
+    if (hasIdField) {
+      if (!attachmentId) {
+        return { ok: false, error: `Attachment item #${i + 1} has an empty "attachmentId".` }
+      }
+      const record = store.getAttachment(callerBotId, attachmentId)
+      if (!record) {
+        return {
+          ok: false,
+          error: `Attachment "${attachmentId}" (item #${i + 1}) was not found in this bot’s attachment store.`,
+        }
+      }
+      if (options.requireFileOnDiskForId) {
+        const info = await fs.stat(record.storedPath).catch(() => null)
+        if (!info || !info.isFile()) {
+          return {
+            ok: false,
+            error: `Stored file for attachment "${attachmentId}" (${record.originalName}) is missing on disk.`,
+          }
+        }
+      }
+      resolved.push({
+        mode: 'attachmentId',
+        sourceRecord: record,
+        sourcePath: record.storedPath,
+        displayName: nameOverride || record.originalName,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+        kind: record.kind,
+        store: storeFlag,
+      })
+      continue
+    }
+
+    if (!rawPath) {
+      return { ok: false, error: `Attachment item #${i + 1} has an empty "path".` }
+    }
+    const absPath = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(callerHomeDir, rawPath)
+    const info = await fs.stat(absPath).catch(() => null)
+    if (!info) {
+      return { ok: false, error: `Attachment item #${i + 1}: "${absPath}" could not be found.` }
+    }
+    if (!info.isFile()) {
+      return {
+        ok: false,
+        error: `Attachment item #${i + 1}: "${absPath}" is a folder; attach individual files instead.`,
+      }
+    }
+    const displayName = nameOverride || path.basename(absPath) || 'file'
+    const resolvedMime = inferMimeTypeFromName(absPath)
+    const mimeType = inferMimeTypeFromName(displayName, resolvedMime)
+    const kindFromName = classifyAttachmentKind(mimeType, displayName)
+    const kind = kindFromName === 'file' ? classifyAttachmentKind(resolvedMime, absPath) : kindFromName
+    if (kind === 'image' && info.size > MAX_IMAGE_BYTES) {
+      return {
+        ok: false,
+        error: `Attachment item #${i + 1} (${displayName}) is too large (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`,
+      }
+    }
+
+    resolved.push({
+      mode: 'path',
+      sourcePath: absPath,
+      displayName,
+      mimeType,
+      sizeBytes: info.size,
+      kind,
+      store: storeFlag,
+    })
+  }
+
+  return { ok: true, items: resolved }
+}
+
+/**
+ * Estimate inline text + manifest prompt tokens for validated attachments
+ * BEFORE writing any files into the recipient's store (used for dry-run
+ * communication-guard checks).
+ */
+export async function estimateValidatedAttachmentsPromptText(
+  items: readonly ValidatedAttachmentItem[],
+): Promise<string> {
+  const parts: string[] = []
+  for (const item of items) {
+    parts.push(
+      `- <attachment name="${item.displayName}" kind="${item.kind}" mime="${item.mimeType}" size="${item.sizeBytes}" path="${item.sourcePath}">attachment</attachment>`,
+    )
+    if (item.kind === 'text' && item.sizeBytes > 0 && item.sizeBytes <= MAX_INLINE_FILE_BYTES) {
+      const bytes = await fs.readFile(item.sourcePath).catch(() => null)
+      if (bytes && !looksBinary(bytes)) {
+        parts.push(fileBlock(item.displayName, bytes.toString('utf8').replace(/^\uFEFF/, '')))
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+export interface PreparedRecipientAttachments {
+  manifestText: string
+  inlineText: string
+  images: PreparedAttachments['images']
+  shown: AgentAttachmentInfo[]
+  /** All stored recipient attachment records (both newly imported and deduped-reused). */
+  storedRecords: BotAttachmentRecord[]
+  /** Subset of `storedRecords` that were newly created by this call (safe to rollback on cancel/abort). */
+  newlyCreatedRecords: BotAttachmentRecord[]
+  /** Newly created files on disk (stored files + thumbnails) for atomic rollback. */
+  createdFiles: string[]
+}
+
+/**
+ * Materialize validated `message_bot` attachments on the recipient bot's side:
+ * - `store: true` imports into recipient's store with recipient-side SHA-256 dedupe
+ *   and image thumbnail generation.
+ * - `store: false` produces a path-only reference without adding a recipient DB row.
+ * - Derives manifest, small-text inline `<file>` blocks, and vision-gated image blocks
+ *   (degrading to metadata/description/path fallback when the recipient model lacks vision).
+ */
+export async function prepareAttachmentsForRecipient(options: {
+  recipientBotId: string
+  recipientHomeDir: string
+  store: BotsDb
+  items: readonly ValidatedAttachmentItem[]
+  modelSupportsImages: boolean
+  prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
+  prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
+  mediaRegistry?: BotMediaRegistry
+  thumbnailGenerator?: ImageThumbnailGenerator
+  now?: () => number
+}): Promise<PreparedRecipientAttachments> {
+  const { recipientBotId, recipientHomeDir, store, items, modelSupportsImages } = options
+  const nowFn = options.now ?? Date.now
+
+  const storedRecords: BotAttachmentRecord[] = []
+  const newlyCreatedRecords: BotAttachmentRecord[] = []
+  const createdFiles: string[] = []
+  const createdIds: string[] = []
+  const manifestEntries: ManifestEntry[] = []
+  const omittedInlineImageIds = new Set<string>()
+  const shown: AgentAttachmentInfo[] = []
+  const images: PreparedAttachments['images'] = []
+  let inlineText = ''
+
+  const loadInlineImage = async (filePath: string): Promise<{ type: 'image'; data: string; mimeType: string } | null> => {
+    if (options.prepareImageForModel) {
+      const prepared = await options.prepareImageForModel(filePath).catch(() => null)
+      if (prepared) return { type: 'image', data: prepared.data, mimeType: prepared.mimeType }
+    }
+    if (options.prepareAttachments) {
+      const prepared = await options.prepareAttachments([{ path: filePath }]).catch(() => null)
+      if (prepared?.images[0]) return prepared.images[0]
+    }
+    return null
+  }
+
+  try {
+    for (const item of items) {
+      if (item.store) {
+        const imported = await importFileToBotAttachmentStore({
+          botId: recipientBotId,
+          homeDir: recipientHomeDir,
+          sourcePath: item.sourcePath,
+          displayName: item.displayName,
+          store,
+          dedupe: true,
+          thumbnailGenerator: options.thumbnailGenerator,
+          now: nowFn,
+        })
+        let record = imported.record
+        // Carry sender's existing image description as fallback context if recipient record lacks one yet.
+        const fallbackDesc =
+          !record.imageDescription.trim() && item.sourceRecord?.imageDescription.trim()
+            ? item.sourceRecord.imageDescription.trim()
+            : ''
+        if (!imported.reused) {
+          createdIds.push(record.id)
+          createdFiles.push(...imported.createdFiles)
+          newlyCreatedRecords.push(record)
+        }
+        storedRecords.push(record)
+
+        let nonVisionFallback = false
+        if (record.kind === 'image') {
+          if (!modelSupportsImages) {
+            nonVisionFallback = true
+            omittedInlineImageIds.add(record.id)
+            if (fallbackDesc) {
+              record = { ...record, imageDescription: fallbackDesc }
+            }
+          } else {
+            const imgBlock = await loadInlineImage(record.storedPath)
+            if (imgBlock) images.push(imgBlock)
+            else omittedInlineImageIds.add(record.id)
+          }
+        } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
+          const bytes = await fs.readFile(record.storedPath).catch(() => null)
+          if (bytes && !looksBinary(bytes)) {
+            inlineText += fileBlock(item.displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+          }
+        }
+
+        manifestEntries.push({
+          kind: 'stored',
+          record,
+          displayName: item.displayName,
+          nonVisionFallback,
+        })
+        shown.push(buildAttachmentInfoForRecord(record, { displayName: item.displayName, botId: recipientBotId }))
+      } else {
+        const descriptor: PathOnlyAttachmentDescriptor = {
+          name: item.displayName,
+          path: item.sourcePath,
+          mimeType: item.mimeType,
+          sizeBytes: item.sizeBytes,
+          kind: item.kind,
+          ...(item.sourceRecord?.imageDescription.trim()
+            ? { imageDescription: item.sourceRecord.imageDescription.trim() }
+            : {}),
+        }
+
+        let nonVisionFallback = false
+        if (descriptor.kind === 'image') {
+          if (!modelSupportsImages) {
+            nonVisionFallback = true
+          } else {
+            const imgBlock = await loadInlineImage(descriptor.path)
+            if (imgBlock) images.push(imgBlock)
+            else nonVisionFallback = true
+          }
+        } else if (
+          descriptor.kind === 'text' &&
+          descriptor.sizeBytes > 0 &&
+          descriptor.sizeBytes <= MAX_INLINE_FILE_BYTES
+        ) {
+          const bytes = await fs.readFile(descriptor.path).catch(() => null)
+          if (bytes && !looksBinary(bytes)) {
+            inlineText += fileBlock(descriptor.name, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+          }
+        }
+
+        const mediaUrl =
+          options.mediaRegistry && (descriptor.kind === 'image' || descriptor.kind === 'video' || descriptor.kind === 'audio')
+            ? options.mediaRegistry.registerPath(recipientBotId, descriptor.path, descriptor.mimeType)
+            : undefined
+
+        manifestEntries.push({
+          kind: 'path-only',
+          descriptor,
+          nonVisionFallback,
+        })
+        shown.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
+      }
+    }
+  } catch (error) {
+    for (const id of createdIds) {
+      try {
+        store.deleteAttachment(recipientBotId, id)
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    for (const file of createdFiles) {
+      await fs.rm(file, { force: true }).catch(() => undefined)
+    }
+    throw error
+  }
+
+  return {
+    manifestText: buildAttachmentsManifest(manifestEntries, omittedInlineImageIds),
+    inlineText,
+    images,
+    shown,
+    storedRecords,
+    newlyCreatedRecords,
+    createdFiles,
+  }
+}
+
+/** Delete a stored attachment's DB row, FTS entry, stored file, and thumbnail on disk. Never touches `bot_messages` or `chat-history.jsonl`. */
 export async function hardDeleteBotAttachment(
   store: BotsDb,
   botId: string,
@@ -391,6 +1007,9 @@ export async function hardDeleteBotAttachment(
   if (deleted.storedPath) {
     await fs.rm(deleted.storedPath, { force: true }).catch(() => undefined)
   }
+  if (deleted.thumbnailPath) {
+    await fs.rm(deleted.thumbnailPath, { force: true }).catch(() => undefined)
+  }
   return deleted
 }
 
@@ -400,12 +1019,14 @@ export interface AddAttachmentsToKnowledgeOptions {
   knowledgeId: number
   attachments: AgentAttachment[]
   store: BotsDb
+  thumbnailGenerator?: ImageThumbnailGenerator
   now?: () => number
 }
 
 /**
  * Copy files or pasted blobs into `<botHome>/attachments/` and link them to a
  * `bot_knowledge` row (`knowledge_id = knowledgeId`, `message_id = null`).
+ * Skill-owned attachments intentionally skip automatic content-hash deduplication.
  */
 export async function addAttachmentsToKnowledge(
   options: AddAttachmentsToKnowledgeOptions,
@@ -431,45 +1052,19 @@ export async function addAttachmentsToKnowledge(
 
       let record: BotAttachmentRecord
       if ('path' in attachment) {
-        const resolved = path.resolve(attachment.path)
-        const info = await fs.stat(resolved).catch(() => null)
-        if (!info) throw new Error(`${resolved} could not be found.`)
-        if (!info.isFile()) {
-          throw new Error(`${resolved} is a folder; attach individual files instead.`)
-        }
-        const originalName = path.basename(resolved) || 'file'
-        const mimeType = inferMimeTypeFromName(originalName)
-        const kind = classifyAttachmentKind(mimeType, originalName)
-        if (kind === 'image' && info.size > MAX_IMAGE_BYTES) {
-          throw new Error(`${originalName} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
-        }
-        const { storedName, storedPath } = await copyFileExclusively(
-          attachmentsDir,
-          store,
+        const imported = await importFileToBotAttachmentStore({
           botId,
-          originalName,
-          resolved,
-        )
-        createdFiles.push(storedPath)
-        record = store.insertAttachment({
-          id: randomUUID(),
-          botId,
-          messageId: null,
+          homeDir,
+          sourcePath: attachment.path,
           knowledgeId,
-          storedName,
-          storedPath,
-          originalPath: resolved,
-          originalName,
-          mimeType,
-          sizeBytes: info.size,
-          kind,
-          extractionStatus: initialExtractionStatus(kind),
-          extractionError: null,
-          extractedText: '',
-          imageDescription: '',
-          createdAt: nowFn(),
+          store,
+          dedupe: false,
+          thumbnailGenerator: options.thumbnailGenerator,
+          now: nowFn,
         })
+        record = imported.record
         createdIds.push(record.id)
+        createdFiles.push(...imported.createdFiles)
       } else {
         const bytes = Buffer.from(attachment.data, 'base64')
         if (bytes.length > MAX_IMAGE_BYTES) {
@@ -478,6 +1073,7 @@ export async function addAttachmentsToKnowledge(
         const originalName = attachment.name.trim() || 'file'
         const mimeType = attachment.mimeType.trim() || inferMimeTypeFromName(originalName)
         const kind = classifyAttachmentKind(mimeType, originalName)
+        const contentHash = computeBufferSha256(bytes)
         const { storedName, storedPath } = await writeBufferExclusively(
           attachmentsDir,
           store,
@@ -486,8 +1082,26 @@ export async function addAttachmentsToKnowledge(
           bytes,
         )
         createdFiles.push(storedPath)
+        const id = randomUUID()
+        let thumbnailPath: string | null = null
+        let mediaWidth: number | null = null
+        let mediaHeight: number | null = null
+        if (kind === 'image') {
+          const thumb = await generateAndSaveImageThumbnail({
+            homeDir,
+            attachmentId: id,
+            sourcePath: storedPath,
+            generator: options.thumbnailGenerator,
+          })
+          if (thumb) {
+            thumbnailPath = thumb.thumbnailPath
+            mediaWidth = thumb.width
+            mediaHeight = thumb.height
+            createdFiles.push(thumb.thumbnailPath)
+          }
+        }
         record = store.insertAttachment({
-          id: randomUUID(),
+          id,
           botId,
           messageId: null,
           knowledgeId,
@@ -502,6 +1116,11 @@ export async function addAttachmentsToKnowledge(
           extractionError: null,
           extractedText: '',
           imageDescription: '',
+          contentHash,
+          thumbnailPath,
+          mediaDurationMs: null,
+          mediaWidth,
+          mediaHeight,
           createdAt: nowFn(),
         })
         createdIds.push(record.id)
@@ -527,7 +1146,7 @@ export async function addAttachmentsToKnowledge(
 
 /**
  * Permanently delete a knowledge entry along with its FTS row, cascaded
- * `bot_attachments` rows (and their FTS entries), and stored files on disk.
+ * `bot_attachments` rows (and their FTS entries), and stored files + thumbnails on disk.
  */
 export async function hardDeleteBotKnowledge(
   store: BotsDb,
@@ -541,6 +1160,9 @@ export async function hardDeleteBotKnowledge(
   for (const att of linked) {
     if (att.storedPath) {
       await fs.rm(att.storedPath, { force: true }).catch(() => undefined)
+    }
+    if (att.thumbnailPath) {
+      await fs.rm(att.thumbnailPath, { force: true }).catch(() => undefined)
     }
   }
   return { item: deleted, removedAttachments: linked }

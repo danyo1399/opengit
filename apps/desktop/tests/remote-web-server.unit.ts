@@ -231,6 +231,9 @@ function makeMockBots(homeDir: string) {
     listAttachments: vi.fn(async () => ({ attachments, totalSizeBytes: 146 })),
     getAttachment: vi.fn(async (_botId, id) => attachments.find((a) => a.id === id) ?? null),
     deleteAttachment: vi.fn(async () => true),
+    getAttachmentThumbnail: vi.fn(async () => null),
+    saveAttachmentThumbnail: vi.fn(async () => null),
+    getAttachmentMediaUrl: vi.fn(async () => null),
     listKnowledge: vi.fn(async () => knowledge),
     saveSkill: vi.fn(async (_botId, input) => ({
       id: input.id ?? 2,

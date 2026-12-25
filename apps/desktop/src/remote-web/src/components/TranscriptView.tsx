@@ -679,6 +679,15 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
           <div className={cx('rw-bubble rw-bubble--bot selectable', isPinned && 'rw-bubble--pinned')}>
             {showThinking && <ThinkingBlock item={item} />}
+            {item.attachments?.length ? (
+              <MessageAttachments
+                botId={botId}
+                items={item.attachments}
+                liveAttachmentIds={liveAttachmentIds}
+                onPreviewImage={onPreviewImage}
+                onInspectAttachment={onInspectAttachment}
+              />
+            ) : null}
             {item.text && <MarkdownContent source={item.text} />}
             {item.error && <div className="rw-bubble__error selectable">{item.error}</div>}
             {!item.streaming && (
