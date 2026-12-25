@@ -5,6 +5,7 @@
  */
 import path from 'node:path'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
+import { aiExchangeSummaryToActivityEntry, type BotAiExchangeSummary } from '../shared/botAiExchanges'
 import { redact } from './logFile'
 
 /** How many lines are kept of each log. */
@@ -48,11 +49,14 @@ function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
   if (entry.scope === 'bot') {
     const normalizedRepo = normalizeRepo(entry.repoPath)
     const botId = typeof entry.botId === 'string' && entry.botId.trim() ? entry.botId.trim() : null
+    const aiExchangeId =
+      typeof entry.aiExchangeId === 'string' && entry.aiExchangeId.trim() ? entry.aiExchangeId.trim() : null
     const line: ActivityEntry = {
       ...entry,
       scope: 'bot',
       repoPath: normalizedRepo,
       ...(botId ? { botId } : {}),
+      ...(aiExchangeId ? { aiExchangeId } : {}),
       error: entry.error ? redact(entry.error) : '',
       id: nextId++,
     }
@@ -139,6 +143,43 @@ export function clearActivity(scope: ActivityScope, repoPath?: string): void {
   }
   const normalizedRepo = normalizeRepo(repoPath)
   if (normalizedRepo) repositories.delete(normalizedRepo)
+}
+
+/** Deterministic negative synthetic id for a hydrated persisted exchange summary (never collides with live positive ids). */
+function syntheticHydratedEntryId(exchangeId: string): number {
+  let hash = 2166136261
+  for (let i = 0; i < exchangeId.length; i++) {
+    hash ^= exchangeId.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return -((hash >>> 0) % 2_000_000_000) - 1
+}
+
+/**
+ * Merge live in-memory bot activity entries with persisted `bot_ai_exchanges`
+ * summaries, deduplicating by `aiExchangeId` (live entry wins) and returning
+ * oldest-first chronological order bounded to `MAX`.
+ */
+export function hydrateBotActivityEntries(
+  liveEntries: readonly ActivityEntry[],
+  persistedSummaries: readonly BotAiExchangeSummary[],
+): ActivityEntry[] {
+  if (persistedSummaries.length === 0) return [...liveEntries]
+  const liveExchangeIds = new Set<string>()
+  for (const entry of liveEntries) {
+    if (entry.aiExchangeId) liveExchangeIds.add(entry.aiExchangeId)
+  }
+  const seenHydratedIds = new Set<string>()
+  const hydrated: ActivityEntry[] = []
+  for (const summary of persistedSummaries) {
+    if (!summary.id || liveExchangeIds.has(summary.id) || seenHydratedIds.has(summary.id)) continue
+    seenHydratedIds.add(summary.id)
+    hydrated.push(aiExchangeSummaryToActivityEntry(summary, syntheticHydratedEntryId(summary.id)))
+  }
+  if (hydrated.length === 0) return [...liveEntries]
+  return [...hydrated, ...liveEntries]
+    .sort((a, b) => a.at - b.at || a.id - b.id)
+    .slice(-MAX)
 }
 
 export { push as recordActivity }

@@ -263,7 +263,25 @@ compact transcript pinned bar and scrollable popover with jump/highlight and
 unpin actions, and a header-menu **Pinned messages (N)** entry, alongside
 in-chat FTS5/BM25 keyword search (header trigger and `Cmd/Ctrl+F`, debounced,
 restricted to visible persisted user/assistant text including pre-compaction
-history, with keyboard `↑`/`↓`/`Enter` jump and `Esc` close). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
+history, with keyboard `↑`/`↓`/`Enter` jump and `Esc` close). Every bot-scoped
+AI provider exchange (chat turns, multi-step tool-loop follow-ups, multi-attempt
+retries, errors/aborts, compaction summaries, and helper `image_description`
+completions) is also captured read-only and persisted locally in schema v15
+`bot_ai_exchanges` (bounded per bot to the newest 200 exchanges or 7 days,
+eliding base64 images to `{ mimeType, bytes, sha256, label? }`, excluding HTTP
+headers/auth/cookies, redacting error strings, and degrading silently if
+`bots.sqlite` is unavailable); lightweight summary rows surface in the Activity
+log's **Bots** scope (hydrating across restarts deduplicated by `aiExchangeId`
+and clearing persisted rows when the Bots log is cleared), click to open the
+lazy-loaded **AI Request Inspector** (overview, structured Request view grouped
+by system prompt / `AGENTS.md` / persona & origin / rules & skills / tool
+declarations / messages & user prompt additions with per-section character and
+estimated-token counts, structured Response view with thinking, tool calls,
+transcript tool results, usage, stop reason, and errors, complete untruncated
+Raw JSON views, in-viewer search, copy, and JSON download), and are controlled
+by the **Record full AI requests and responses** toggle in **Preferences › Bots**
+(enabled by default; disabling suppresses new captures while preserving existing
+exchanges). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
@@ -271,6 +289,9 @@ stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
 rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
 stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
+`apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
+turn, inspector views, preferences toggle, restart persistence, and log clear),
+`apps/desktop/tests/bot-ai-exchanges.unit.ts`,
 `apps/desktop/tests/bot-message-pins.unit.ts`, `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,

@@ -8,6 +8,7 @@ import type { AppSettings, GitStatus } from '../shared/types'
 import { MIN_GIT_VERSION } from '../shared/gitStatus'
 import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
 import { createAiApi } from './ai'
+import { hydrateBotActivityEntries } from './activity'
 import { createAppApi } from './appApi'
 import { CheckoutCache, DEFAULT_CHECKOUT_CACHE_TTL_MS } from './checkoutCache'
 import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
@@ -541,6 +542,17 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const api: OpenGitApi = {
     app: {
       ...app,
+      activityLog: async (scope, repoPath) => {
+        const live = await app.activityLog(scope, repoPath)
+        if (scope !== 'bot') return live
+        return hydrateBotActivityEntries(live, bots.listPersistedAiExchangeSummaries(repoPath))
+      },
+      clearActivity: async (scope, repoPath) => {
+        await app.clearActivity(scope, repoPath)
+        if (scope === 'bot') {
+          bots.clearPersistedAiExchanges(repoPath)
+        }
+      },
       updateSettings: async (patch) => {
         const settings = await app.updateSettings(patch)
         if (patch.gitPath !== undefined) await configureGit(settings.gitPath, { refreshPath: true, broadcast: true })

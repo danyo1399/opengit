@@ -43,13 +43,34 @@ const logOf = (state: ActivityState, scope: ActivityScope, repoPath?: string): A
   return state.repositories[key] ?? NONE
 }
 
-function mergeEntries(existing: readonly ActivityEntry[], incoming: readonly ActivityEntry[]): ActivityEntry[] {
+function mergeEntries(
+  existing: readonly ActivityEntry[],
+  incoming: readonly ActivityEntry[],
+  scope: ActivityScope,
+): ActivityEntry[] {
   if (existing.length === 0) return incoming.slice(-1000)
   if (incoming.length === 0) return existing.slice(-1000)
   const byId = new Map<number, ActivityEntry>()
-  for (const entry of existing) byId.set(entry.id, entry)
-  for (const entry of incoming) byId.set(entry.id, entry)
-  return [...byId.values()].sort((a, b) => a.id - b.id).slice(-1000)
+  const byExchangeId = new Map<string, ActivityEntry>()
+
+  const putEntry = (entry: ActivityEntry) => {
+    if (entry.aiExchangeId) {
+      const prev = byExchangeId.get(entry.aiExchangeId)
+      if (prev) {
+        // Prefer the live positive-id entry over a hydrated negative-id placeholder.
+        if (prev.id > 0 && entry.id < 0) return
+        byId.delete(prev.id)
+      }
+      byExchangeId.set(entry.aiExchangeId, entry)
+    }
+    byId.set(entry.id, entry)
+  }
+
+  for (const entry of existing) putEntry(entry)
+  for (const entry of incoming) putEntry(entry)
+  return [...byId.values()]
+    .sort((a, b) => (scope === 'bot' ? a.at - b.at || a.id - b.id : a.id - b.id))
+    .slice(-1000)
 }
 
 function mergeRepoPaths(existing: readonly string[], incoming: readonly string[]): string[] {
@@ -75,7 +96,7 @@ export const useActivity = create<ActivityState>()((set, get) => ({
     try {
       const entries = await api.app.activityLog(scope, repoPath)
       if ((clearGen.get(key) ?? 0) !== gen) return
-      const merged = mergeEntries(logOf(get(), scope, repoPath), entries)
+      const merged = mergeEntries(logOf(get(), scope, repoPath), entries, scope)
       put(set, scope, repoPath, merged)
       if (scope === 'repository' && repoPath && entries.length > 0) {
         set((state) => ({ repoPaths: mergeRepoPaths(state.repoPaths, [repoPath]) }))
@@ -101,7 +122,12 @@ export const useActivity = create<ActivityState>()((set, get) => ({
     const log = logOf(get(), entry.scope, repoPath)
     // The line is already there when the whole log arrived after it was recorded.
     if (log.some((line) => line.id === entry.id)) return
-    put(set, entry.scope, repoPath, [...log, entry].slice(-1000))
+    const nextLog = entry.aiExchangeId
+      ? [...log.filter((line) => line.aiExchangeId !== entry.aiExchangeId), entry]
+          .sort((a, b) => (entry.scope === 'bot' ? a.at - b.at || a.id - b.id : a.id - b.id))
+          .slice(-1000)
+      : [...log, entry].slice(-1000)
+    put(set, entry.scope, repoPath, nextLog)
     set((state) => ({
       ...(entry.scope === 'repository' && repoPath ? { repoPaths: mergeRepoPaths(state.repoPaths, [repoPath]) } : {}),
       ...(!entry.ok && !state.viewing ? { unseenErrors: state.unseenErrors + 1 } : {}),

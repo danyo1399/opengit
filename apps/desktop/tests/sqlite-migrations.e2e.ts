@@ -66,7 +66,7 @@ describe('SQLite migration framework & recovery E2E', () => {
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(14)
+      expect(BOTS_SCHEMA_VERSION).toBe(15)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
       expect(hasColumn(check, 'bots', 'profile')).toBe(true)

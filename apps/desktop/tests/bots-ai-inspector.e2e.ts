@@ -1,0 +1,321 @@
+import { promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const cleanup of cleanups.splice(0)) await cleanup()
+})
+
+interface StandInTurn {
+  messages: Array<{ role?: string; content?: unknown }>
+  stream?: boolean
+}
+
+async function startInspectorStandInAi() {
+  let requestCount = 0
+  const longResponseTail = `E2E_LONG_BODY_${'Z'.repeat(2400)}_E2E_FULL_RESPONSE_END`
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += String(chunk)
+    })
+    req.on('end', () => {
+      if (req.method === 'GET' && req.url?.endsWith('/models')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'stand-in', object: 'model' }] }))
+        return
+      }
+      requestCount++
+      const body = JSON.parse(raw) as StandInTurn
+      const messages = body.messages ?? []
+      const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+      const lastUserText = JSON.stringify(lastUser?.content ?? '')
+      const hasToolResult = messages.some((m) => m.role === 'tool')
+
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+
+      if (lastUserText.includes('MULTI_STEP_INSPECTOR_TURN') && !hasToolResult) {
+        res.end(
+          [
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-e2e-step1',
+              model: 'stand-in',
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: 'assistant', reasoning_content: 'E2E_THINKING_STEP1: checking rules first.' },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-e2e-step1',
+              model: 'stand-in',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_e2e_rules_1',
+                        type: 'function',
+                        function: { name: 'list_rules', arguments: JSON.stringify({ query: 'architecture' }) },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-e2e-step1',
+              model: 'stand-in',
+              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 320, completion_tokens: 48, total_tokens: 368 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+        return
+      }
+
+      const replyText = lastUserText.includes('MULTI_STEP_INSPECTOR_TURN')
+        ? `Multi-step answer ready: ${longResponseTail}`
+        : `Simple reply #${requestCount}`
+
+      res.end(
+        [
+          `data: ${JSON.stringify({
+            id: `chatcmpl-e2e-${requestCount}`,
+            model: 'stand-in',
+            choices: [
+              {
+                index: 0,
+                delta: { role: 'assistant', reasoning_content: 'E2E_THINKING_STEP2: synthesizing final answer.' },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            id: `chatcmpl-e2e-${requestCount}`,
+            model: 'stand-in',
+            choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            id: `chatcmpl-e2e-${requestCount}`,
+            model: 'stand-in',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 410, completion_tokens: 180, total_tokens: 590 },
+          })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join(''),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const { port } = server.address() as { port: number }
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    longResponseTail,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+describe('Bots AI request/response recording and activity-log inspector E2E', () => {
+  test('records multi-step bot turn untruncated, opens inspector with structured/raw views, respects preference toggle, survives restart, and clears on log clear', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-ai-inspector-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const attachmentFile = path.join(userDataDir, 'context-note.txt')
+    await fs.writeFile(attachmentFile, 'E2E_ATTACHMENT_BODY_TOKEN: keep modules cohesive.')
+
+    const ai = await startInspectorStandInAi()
+    cleanups.push(() => ai.close())
+
+    app = await launchApp({ userDataDir })
+    let { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    await configureAi(page, ai.url, 'stand-in', 'openai', '', { reasoning: true })
+
+    // Create a bot with a unique profile marker
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-panel').waitFor()
+    await page.getByTestId('bots-new').click()
+    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    await dialog.waitFor()
+    await dialog.getByLabel('Name').fill('Trace Bot')
+    await dialog.getByLabel('Profile').fill('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
+    await dialog.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
+
+    const botListRes = (await page.evaluate(() => window.opengit.invoke('bots.list', []))) as {
+      ok: boolean
+      value?: { bots: Array<{ id: string; name: string }> }
+    }
+    const botId = botListRes.ok ? botListRes.value?.bots.find((b) => b.name === 'Trace Bot')?.id : undefined
+    expect(botId).toBeTruthy()
+
+    // Send a multi-step prompt with a text attachment (creates <attachments-manifest> + inline <file>)
+    await page.evaluate(
+      ([id, filePath]) =>
+        window.opengit.invoke('bots.prompt', [
+          id,
+          'MULTI_STEP_INSPECTOR_TURN please check rules and summarize',
+          { attachments: [{ path: filePath }] },
+        ]),
+      [botId!, attachmentFile] as const,
+    )
+
+    // Wait for the multi-step turn's final response to appear in the transcript
+    await page.getByTestId('bot-transcript').getByText('E2E_FULL_RESPONSE_END').waitFor({ timeout: 20_000 })
+
+    // Open Activity log -> Bots scope
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+
+    const aiRows = page.locator('[data-testid="activity-entry"][data-ai-exchange-id]')
+    await expect.poll(() => aiRows.count()).toBe(2)
+    expect(await aiRows.first().innerText()).toContain('Trace Bot')
+    expect(await aiRows.first().innerText()).toContain('Chat')
+    expect(await aiRows.first().innerText()).toContain('HTTP 200')
+
+    // Click first exchange row -> opens inspector showing Request (system, AGENTS.md, tools, user additions) + Response (thinking, tool call)
+    await aiRows.first().click()
+    await page.getByTestId('ai-exchange-inspector').waitFor()
+
+    const overviewText = await page.getByTestId('ai-inspector-overview').innerText()
+    expect(overviewText).toContain('Trace Bot')
+    expect(overviewText).toContain('stand-in')
+    expect(overviewText).toContain('#1: 200')
+
+    const requestText = await page.getByTestId('ai-inspector-request').innerText()
+    expect(requestText).toContain('AGENTS.md')
+    expect(requestText).toContain('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
+    expect(requestText).toContain('list_rules')
+    expect(requestText).toContain('Attachments manifest')
+    expect(requestText).toContain('E2E_ATTACHMENT_BODY_TOKEN: keep modules cohesive.')
+
+    // Search inside inspector highlights matches
+    await page.getByTestId('ai-inspector-search').fill('E2E_PROFILE_MARKER')
+    await expect.poll(() => page.getByTestId('ai-inspector-match-count').innerText()).toContain('match')
+    await page.getByTestId('ai-inspector-search').fill('')
+
+    // Response tab: thinking, tool call with arguments, usage, stop reason
+    await page.getByRole('radio', { name: 'Response', exact: true }).click()
+    const responseStep1 = await page.getByTestId('ai-inspector-response').innerText()
+    expect(responseStep1).toContain('E2E_THINKING_STEP1: checking rules first.')
+    expect(responseStep1).toContain('list_rules')
+    expect(responseStep1).toContain('"query": "architecture"')
+    expect(responseStep1).toContain('toolUse')
+
+    // Raw JSON tab + Copy JSON
+    await page.getByRole('radio', { name: 'Raw JSON', exact: true }).click()
+    const rawStep1 = await page.getByTestId('ai-inspector-raw').innerText()
+    expect(rawStep1).toContain('Exact provider request payload (before_provider_request)')
+    expect(rawStep1).toContain('Canonical full request context (context_with_system)')
+    expect(rawStep1).toContain('E2E_PROFILE_MARKER')
+
+    await page.getByTestId('ai-inspector-copy-json').click()
+    await page.getByText('Exchange JSON copied').waitFor()
+    await expect
+      .poll(async () => {
+        const res = (await page.evaluate(() => window.opengit.invoke('app.readClipboardText', []))) as {
+          ok: boolean
+          value?: string
+        }
+        return res.ok ? (res.value ?? '') : ''
+      })
+      .toContain('E2E_PROFILE_MARKER')
+
+    // Close inspector with Escape and open step 2 to confirm untruncated long response + transcript tool results
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.getByTestId('ai-exchange-inspector').count()).toBe(0)
+
+    await aiRows.nth(1).click()
+    await page.getByTestId('ai-exchange-inspector').waitFor()
+    await page.getByRole('radio', { name: 'Response', exact: true }).click()
+    const responseStep2 = await page.getByTestId('ai-inspector-response').innerText()
+    expect(responseStep2).toContain('E2E_THINKING_STEP2: synthesizing final answer.')
+    expect(responseStep2).toContain(ai.longResponseTail)
+    expect(responseStep2.toLowerCase()).toContain('tool results visible in transcript')
+    expect(responseStep2).toContain('No saved rules matched "architecture".')
+    await page.keyboard.press('Escape')
+
+    // Toggle preference off in Preferences › Bots -> new turn does NOT record a 3rd exchange
+    await page.getByRole('button', { name: 'Preferences' }).first().click()
+    await page.getByRole('button', { name: 'Bots', exact: true }).click()
+    const toggle = page.getByTestId('bots-record-ai-exchanges')
+    await toggle.waitFor()
+    expect(await toggle.getAttribute('aria-checked')).toBe('true')
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+
+    await page.evaluate(
+      (id) => window.opengit.invoke('bots.prompt', [id, 'Prompt while recording is off']),
+      botId!,
+    )
+    // Wait until bot settles
+    await expect
+      .poll(async () => {
+        const res = (await page.evaluate(
+          (id) => window.opengit.invoke('bots.open', [id]),
+          botId!,
+        )) as { ok: boolean; value?: { transcript: { items: Array<{ text?: string }>; busy: boolean } } }
+        return Boolean(
+          res.ok &&
+            res.value &&
+            !res.value.transcript.busy &&
+            res.value.transcript.items.some((i) => i.text?.includes('Simple reply')),
+        )
+      })
+      .toBe(true)
+
+    await page.getByRole('tab', { name: 'Activity log' }).click()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+    expect(await aiRows.count()).toBe(2)
+
+    // Restart the Electron app and confirm persisted exchanges survive restart and remain inspectable
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    app = await launchApp({ userDataDir })
+    page = app.page
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+
+    const persistedRows = page.locator('[data-testid="activity-entry"][data-ai-exchange-id]')
+    await expect.poll(() => persistedRows.count()).toBe(2)
+
+    await persistedRows.nth(1).click()
+    await page.getByTestId('ai-exchange-inspector').waitFor()
+    await page.getByRole('radio', { name: 'Response', exact: true }).click()
+    expect(await page.getByTestId('ai-inspector-response').innerText()).toContain('E2E_FULL_RESPONSE_END')
+    await page.keyboard.press('Escape')
+
+    // Clearing the Bots activity log deletes persisted exchanges too
+    await page.getByTestId('activity-clear').click()
+    await page.getByText('Nothing in the log yet').waitFor()
+    expect(await persistedRows.count()).toBe(0)
+
+    const remainingPersisted = (await page.evaluate(() => window.opengit.invoke('bots.listAiExchanges', []))) as {
+      ok: boolean
+      value?: unknown[]
+    }
+    expect(remainingPersisted.ok).toBe(true)
+    expect(remainingPersisted.value).toEqual([])
+  }, 90_000)
+})

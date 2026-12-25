@@ -239,6 +239,7 @@ describe('profile-level bots idle compaction settings', () => {
       resumeCompactIdleMs: 60 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: true,
+      recordAiExchanges: true,
     })
     expect(DEFAULT_SETTINGS.bots).toEqual(DEFAULT_BOTS_SETTINGS)
   })
@@ -259,6 +260,7 @@ describe('profile-level bots idle compaction settings', () => {
       resumeCompactIdleMs: 0,
       resumeCompactMinTokens: 0,
       proactiveIdleCompact: false,
+      recordAiExchanges: true,
     })
 
     expect(
@@ -266,17 +268,20 @@ describe('profile-level bots idle compaction settings', () => {
         resumeCompactIdleMs: 90_000.9,
         resumeCompactMinTokens: 12_345.7,
         proactiveIdleCompact: true,
+        recordAiExchanges: false,
       }),
     ).toEqual({
       resumeCompactIdleMs: 90_000,
       resumeCompactMinTokens: 12_345,
       proactiveIdleCompact: true,
+      recordAiExchanges: false,
     })
 
     const customBase = {
       resumeCompactIdleMs: 45 * 60 * 1_000,
       resumeCompactMinTokens: 50_000,
       proactiveIdleCompact: false,
+      recordAiExchanges: false,
     }
     expect(
       normalizeBotsSettings(
@@ -284,6 +289,7 @@ describe('profile-level bots idle compaction settings', () => {
           resumeCompactIdleMs: -1,
           resumeCompactMinTokens: Number.NaN,
           proactiveIdleCompact: 'yes',
+          recordAiExchanges: 'yes',
         },
         customBase,
       ),
@@ -308,6 +314,7 @@ describe('profile-level bots idle compaction settings', () => {
       resumeCompactIdleMs: 60 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      recordAiExchanges: true,
     })
 
     const adjustedThreshold = mergeSettings(disabledProactive, {
@@ -317,6 +324,7 @@ describe('profile-level bots idle compaction settings', () => {
       resumeCompactIdleMs: 15 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      recordAiExchanges: true,
     })
 
     const unrelated = mergeSettings(adjustedThreshold, { wordDiff: false })

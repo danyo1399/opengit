@@ -1,9 +1,11 @@
 /** The activity log: what the app did, and what it had git do, as it happened. */
-import { Fragment, useEffect, useRef, useState } from 'react'
-import { Eraser, Search } from 'lucide-react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Eraser, FileCode2, Search } from 'lucide-react'
 import type { ActivityEntry, ActivityScope } from '@shared/activity'
 import { activityRepoOptions, activityText } from '@shared/activity'
 import { toolTooltipPreview } from '@shared/agentChat'
+import { BotAiExchangeInspectorModal } from '@renderer/components/BotAiExchangeInspector'
+import { api } from '@renderer/api/client'
 import { copyText } from '@renderer/state/actions/repository'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp, type Tab } from '@renderer/state/appStore'
@@ -48,6 +50,31 @@ export function ActivityView() {
   const [filter, setFilter] = useState('')
   const [errorsOnly, setErrorsOnly] = useState(false)
   const [expandedId, setExpandedId] = useState<number | null>(null)
+  const [selectedBotId, setSelectedBotId] = useState<string>('')
+  const [inspectExchangeId, setInspectExchangeId] = useState<string | null>(null)
+
+  const botOptions = useMemo(() => {
+    if (scope !== 'bot') return []
+    const seen = new Map<string, string>()
+    for (const entry of entries) {
+      if (!entry.botId) continue
+      if (!seen.has(entry.botId)) {
+        const prefix = entry.detail.split(' · ')[0]?.trim()
+        seen.set(entry.botId, prefix && entry.aiExchangeId ? prefix : entry.botId)
+      }
+    }
+    return [...seen.entries()].map(([id, label]) => ({ id, label }))
+  }, [scope, entries])
+
+  useEffect(() => {
+    if (scope !== 'bot') setInspectExchangeId(null)
+  }, [scope])
+
+  useEffect(() => {
+    if (selectedBotId && !botOptions.some((b) => b.id === selectedBotId)) {
+      setSelectedBotId('')
+    }
+  }, [botOptions, selectedBotId])
 
   useEffect(() => {
     setViewing(true)
@@ -71,7 +98,9 @@ export function ActivityView() {
   }
 
   const words = filter.trim().toLowerCase()
-  const shown = entries.filter((entry) => {
+  const scopedEntries =
+    scope === 'bot' && selectedBotId ? entries.filter((entry) => entry.botId === selectedBotId) : entries
+  const shown = scopedEntries.filter((entry) => {
     if (errorsOnly && entry.ok) return false
     if (!words) return true
     return `${entry.label} ${entry.detail} ${entry.error}`.toLowerCase().includes(words)
@@ -106,6 +135,22 @@ export function ActivityView() {
             ))}
           </select>
         )}
+        {scope === 'bot' && botOptions.length > 0 && (
+          <select
+            className="og-select og-activity__repo"
+            aria-label="Bot"
+            data-testid="activity-bot-select"
+            value={selectedBotId}
+            onChange={(event) => setSelectedBotId(event.target.value)}
+          >
+            <option value="">All bots</option>
+            {botOptions.map((option) => (
+              <option key={option.id} value={option.id} title={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        )}
         <div className="og-activity__search-wrap">
           <Search className="og-activity__search-icon" aria-hidden />
           <input
@@ -126,15 +171,25 @@ export function ActivityView() {
           Errors only
         </Button>
         <span className="og-faint og-truncate" data-testid="activity-summary">
-          {words || errorsOnly ? `${shown.length} of ${entries.length} lines` : `${entries.length} lines`}
+          {words || errorsOnly || (scope === 'bot' && selectedBotId)
+            ? `${shown.length} of ${entries.length} lines`
+            : `${entries.length} lines`}
           {failed > 0 ? `, ${failed} failed` : ''}
         </span>
         <IconButton
           icon={Eraser}
           label="Clear the log"
-          tip="Clear this log"
+          tip={scope === 'bot' && selectedBotId ? 'Clear this bot’s log' : 'Clear this log'}
           size="sm"
-          onClick={() => void clear(scope, scope === 'repository' ? repoPath : undefined)}
+          onClick={() => {
+            setInspectExchangeId(null)
+            void clear(
+              scope,
+              scope === 'repository' ? repoPath : scope === 'bot' && selectedBotId ? selectedBotId : undefined,
+            ).then(() => {
+              if (scope === 'bot' && selectedBotId) void load('bot')
+            })
+          }}
           data-testid="activity-clear"
         />
         <Button size="sm" onClick={() => void copyText(activityText(shown), 'Log')} data-testid="activity-copy">
@@ -145,21 +200,39 @@ export function ActivityView() {
         {entries.length === 0 && <EmptyState title="Nothing in the log yet">What the app does from now on is listed here as it happens.</EmptyState>}
         {entries.length > 0 && shown.length === 0 && <EmptyState title={errorsOnly && !words ? 'No errors in this log' : 'Nothing matches the filter'} />}
         {shown.map((entry) => {
-          const expandable = entry.detail !== '' || entry.error !== ''
+          const isAiExchange = scope === 'bot' && Boolean(entry.aiExchangeId)
+          const expandable = !isAiExchange && (entry.detail !== '' || entry.error !== '')
           const expanded = expandedId === entry.id && expandable
           return (
             <Fragment key={entry.id}>
               <div
-                className={cx('og-activity__row', !entry.ok && 'og-activity__row--failed', expandable && 'og-activity__row--expandable')}
+                className={cx(
+                  'og-activity__row',
+                  !entry.ok && 'og-activity__row--failed',
+                  (expandable || isAiExchange) && 'og-activity__row--expandable',
+                  isAiExchange && 'og-activity__row--exchange',
+                )}
                 data-testid="activity-entry"
                 data-ok={entry.ok ? 'true' : 'false'}
+                data-ai-exchange-id={entry.aiExchangeId ?? undefined}
                 data-tip={fullDateTime(entry.at)}
                 onClick={() => {
-                  if (expandable) setExpandedId((current) => (current === entry.id ? null : entry.id))
+                  if (isAiExchange && entry.aiExchangeId) {
+                    setInspectExchangeId(entry.aiExchangeId)
+                  } else if (expandable) {
+                    setExpandedId((current) => (current === entry.id ? null : entry.id))
+                  }
                 }}
               >
                 <span className="og-activity__time mono">{clock(entry.at)}</span>
-                <span className="og-activity__label">{entry.label}</span>
+                <span className="og-activity__label">
+                  {entry.label}
+                  {isAiExchange && (
+                    <span className="og-activity__inspect-badge" data-testid="activity-inspect-badge">
+                      <FileCode2 size={11} aria-hidden /> Inspect
+                    </span>
+                  )}
+                </span>
                 <span className="og-activity__detail og-truncate" data-tip={entry.detail ? toolTooltipPreview(entry.detail) : undefined}>
                   {entry.detail}
                 </span>
@@ -186,6 +259,14 @@ export function ActivityView() {
           )
         })}
       </div>
+      {inspectExchangeId && (
+        <BotAiExchangeInspectorModal
+          exchangeId={inspectExchangeId}
+          loadExchange={api.bots.getAiExchange}
+          onCopyText={(text, label) => void copyText(text, label)}
+          onClose={() => setInspectExchangeId(null)}
+        />
+      )}
     </div>
   )
 }

@@ -147,6 +147,10 @@ import type {
   AgentSessionSummary,
 } from './agentChat'
 import type {
+  BotAiExchangeDetail,
+  BotAiExchangeSummary,
+} from './botAiExchanges'
+import type {
   BotAttachmentRecord,
   BotAttachmentsListResult,
   BotCompactionResult,
@@ -1019,6 +1023,10 @@ export interface BotsApi {
   setMessagePinned(botId: string, messageId: number, pinned: boolean): Promise<BotMessagePin[]>
   /** Search a bot's persisted visible user/assistant text messages via FTS5/BM25 (max 50). */
   searchMessages(botId: string, options: BotMessageSearchQuery): Promise<BotMessageSearchHit[]>
+  /** Fetch one persisted full AI request/response exchange by opaque id for the activity-log inspector. */
+  getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null>
+  /** List persisted AI exchange summaries (newest first, lightweight without payloads), optionally filtered to one bot. */
+  listAiExchanges(botId?: string): Promise<BotAiExchangeSummary[]>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

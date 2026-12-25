@@ -10,9 +10,42 @@ import type {
   AgentChatEvent,
   AgentModelInfo,
 } from '../shared/agentChat'
+import type {
+  BotAiExchangeAttempt,
+  BotAiExchangeSource,
+  BotAiExchangeStatus,
+} from '../shared/botAiExchanges'
 import type { BotCompactionResult } from '../shared/bots'
 import type { McpServerConfig } from '../shared/mcp'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
+
+/** Read-only captured record of one logical AI provider exchange (bot sessions and bot helper calls). */
+export interface AiExchangeCaptureRecord {
+  source: BotAiExchangeSource
+  sessionId?: string | null
+  provider?: string | null
+  model?: string | null
+  api?: string | null
+  reasoningLevel?: string | null
+  status: BotAiExchangeStatus
+  createdAt: number
+  completedAt: number
+  durationMs: number
+  httpStatuses: BotAiExchangeAttempt[]
+  canonicalContext: unknown | null
+  providerPayload: unknown | null
+  response: unknown | null
+  error?: string | null
+  imageLabels?: readonly string[]
+}
+
+/** Optional read-only sink observing bot AI provider exchanges without altering requests or responses. */
+export interface AiExchangeTraceSink {
+  /** Return false to skip capturing new exchanges (e.g. when disabled in preferences). */
+  isEnabled?: () => boolean
+  /** Persist/record one completed logical exchange. Must never throw. */
+  recordExchange: (record: AiExchangeCaptureRecord) => void | Promise<void>
+}
 
 /** A single-turn text (or vision) completion request (commit messages, stash messages, connection test, session naming, image descriptions). */
 export interface AiCompleteOptions {
@@ -28,6 +61,12 @@ export interface AiCompleteOptions {
   temperature?: number
   /** Optional request timeout in milliseconds. */
   timeoutMs?: number
+  /** Optional read-only exchange trace wiring (used exclusively for bot helper completions such as image descriptions). */
+  trace?: {
+    source: BotAiExchangeSource
+    sink: AiExchangeTraceSink
+    imageLabels?: readonly string[]
+  }
 }
 
 /** A codebase-aware, read-only agent task rooted in `cwd`. */
@@ -243,6 +282,8 @@ export interface CreateChatSessionOptions {
   readOnly?: boolean
   /** Optional bot-session MCP configuration (omitted for Agent Chat so MCP stays off there). */
   mcp?: CreateChatSessionMcpOptions
+  /** Optional read-only AI exchange trace sink (wired only for bot sessions; omitted for Agent Chat). */
+  traceSink?: AiExchangeTraceSink
 }
 
 /** Black-box AI and agent chat engine. */

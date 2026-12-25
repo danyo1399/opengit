@@ -2629,6 +2629,15 @@ function BotsSection() {
           onChange={(proactiveIdleCompact) => void update({ bots: { proactiveIdleCompact } })}
         />
       </Group>
+      <Group title="Diagnostics">
+        <SwitchRow
+          label="Record full AI requests and responses"
+          hint="Enabled by default: full AI provider requests and responses are recorded locally in the bot activity log for diagnostics (newest 200 or 7 days per bot; image bytes elided, headers excluded). Turning this off stops new captures without deleting existing exchanges."
+          value={bots.recordAiExchanges}
+          testId="bots-record-ai-exchanges"
+          onChange={(recordAiExchanges) => void update({ bots: { recordAiExchanges } })}
+        />
+      </Group>
     </Page>
   )
 }

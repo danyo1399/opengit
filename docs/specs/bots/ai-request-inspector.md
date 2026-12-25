@@ -1,0 +1,90 @@
+---
+status: implemented
+tags: ["#bots", "#ai", "#sqlite", "#migrations", "#retention", "#settings", "#ux"]
+created: 2026-12-26
+updated: 2026-12-26
+related: [docs/specs/bots/bots.md, docs/specs/app/sqlite-migrations.md]
+---
+
+# Bot AI request and response capture with activity-log inspector
+
+## Context
+
+The Bots activity log records mutating tool actions and errors, but not the exact requests sent to AI providers or the complete responses returned. Bot authors and users cannot inspect which system prompt sections, `AGENTS.md` / context files, persona/origin prompt additions, rules/skills guidance, tool declarations, messages, or user-prompt additions (quotes, origin wrappers, attachment manifests, inline text) were sent on a given model call, nor can they see the complete assistant response (text, thinking/reasoning, tool calls with full arguments, usage, stop reason, HTTP response attempts, and errors) or size breakdowns across restarts.
+
+This spec defines read-only capture of every bot-scoped AI provider exchange, bounded local persistence in `bots.sqlite` with retention and privacy rules, activity-log summary entries and post-restart hydration, a Bots preference toggle, and an interactive request/response inspector opened from the Bots activity log (see [issue #112](https://github.com/danyo1399/opengit/issues/112)).
+
+## Goals
+
+- Capture every AI provider exchange made on behalf of a bot—including multi-step tool-loop follow-ups, retries/multiple HTTP attempts, errors/aborts, compaction summary requests, and bot-scoped helper completions such as image descriptions—without altering or failing bot runs.
+- Preserve both the exact provider request payload and the full canonical request context (so continuation transports that omit earlier turns still record complete context) alongside the full assistant response without truncating text, system prompts, tools, tool arguments, or tool results.
+- Persist captured exchanges locally in `bots.sqlite` with bounded per-bot retention, cascade deletion on bot removal, and activity-log clear support, surfacing lightweight summary entries in the Bots activity log across restarts.
+- Provide an activity-log inspector showing structured request/response views grouped by source with per-section, per-message, and per-tool character counts and estimated token counts, raw JSON views, in-viewer search, copy actions, and JSON download.
+- Give users a Bots preferences toggle (enabled by default) to disable new capture without deleting existing exchanges.
+
+## Non-goals
+
+- Automatic redundant-text detection, duplicate highlighting, or previous-request diffing (deferred to a follow-up).
+- Recording Agent Chat, durable workflows, CLI agents, or non-bot AI calls (commit messages, stash messages, connection tests, session naming).
+- Capturing request or response HTTP headers, authorization values, API keys, cookies, raw provider stream chunk events, or base64 image payloads.
+- Exposing the inspector over remote web access.
+
+## Functional requirements
+
+- **FR-1** — Every bot-scoped AI model call must be recorded as one logical exchange capturing:
+  - the exact provider request payload as prepared immediately before dispatch;
+  - the full canonical request context (complete system prompt sections, context files/`AGENTS.md`, persona/origin prompt additions, rules/skills guidance, tool declarations, and full conversation history), even when the provider transport sends only an incremental continuation payload;
+  - every HTTP response attempt status received for that logical exchange (including error responses and retried attempts) without any request or response headers;
+  - the complete assistant response (text, thinking/reasoning, tool calls with full arguments, usage, stop reason, response model/id, and error/abort status);
+  - diagnostic metadata: bot identifier/name, session identifier, source/purpose, model, provider, API protocol, reasoning level, start/completion timestamps, duration, message count, tool count, request/response character counts, and estimated token counts.
+- **FR-2** — Exchanges must be labeled by source/purpose so callers and the UI distinguish normal bot chat turns (`chat`), compaction summary requests (`compaction`), and bot-scoped helper completions such as attachment image descriptions (`image_description`).
+- **FR-3** — Multi-step tool-loop follow-ups within a single bot turn must each be recorded as their own logical exchange, while retries and multiple HTTP attempts for the same logical model request must be recorded on that single exchange with every attempt status/error visible.
+- **FR-4** — Exact final user prompt content sent to the model must be preserved verbatim, including `<attachments-manifest>` blocks, inline attachment text, quoted-message wrappers, and bot-origin/system-notification wrappers.
+- **FR-5** — Captured request and response text, system prompts, tool declarations, tool call arguments, and tool results must never be truncated.
+- **FR-6** — Base64 image payloads in captured requests and responses must be elided and replaced with structured metadata recording MIME type, decoded byte size, SHA-256 hex digest, and an attachment/source label when available.
+- **FR-7** — Each captured exchange must emit a lightweight `bot`-scoped activity-log entry referencing the exchange by opaque identifier (`aiExchangeId`) with bot attribution, concise label (`AI request` / `AI request failed`, or source-specific qualifier), summary detail (bot name, source, model, status, size/token estimate, duration), and redacted error message when failed. Full request/response payloads must never be embedded in activity-log entries or broadcast over live IPC events.
+- **FR-8** — Retained exchange summary entries must hydrate into the Bots activity log after an application restart even though non-AI activity lines are in-memory only, ordered chronologically and deduplicated against live in-memory entries by `aiExchangeId`.
+- **FR-9** — Clearing the Bots activity log must delete persisted exchanges for the cleared scope (all bots when clearing the all-bots log, or only the selected bot when a bot scope filter is passed). Deleting a bot must cascade-delete all of its persisted exchanges.
+- **FR-10** — Clicking an AI exchange entry in the Activity log's **Bots** scope must open an inspector (drawer or modal) that lazily fetches only that exchange's full payload by identifier without loading full payloads for other rows.
+- **FR-11** — The inspector Overview must display bot, timestamp, source/purpose, model, provider, API protocol, reasoning level, status and HTTP attempt list, duration, message count, tool count, and total request/response character counts and estimated token counts.
+- **FR-12** — The inspector **Request** view must present collapsible structured sections with per-section, per-message, and per-tool character counts and estimated token counts: system prompt sections, `AGENTS.md`/context files, persona/origin prompt additions, rules/skills guidance, tool declarations (name, description, and parameter schema size), and messages grouped by role with user-prompt additions (attachments manifest, inline file blocks, quote wrapper, origin wrapper) broken out clearly.
+- **FR-13** — The inspector **Response** view must present assistant text, thinking/reasoning, tool calls with complete arguments, tool results visible in the transcript, usage breakdown, stop reason, response model/id, and error/abort details.
+- **FR-14** — The inspector **Raw JSON** view and actions must provide the complete untruncated provider payload, canonical request context, and response, alongside in-viewer search, collapse/expand controls, per-section/block copy, raw JSON copy, and JSON download.
+- **FR-15** — Profile-level Bots preferences must include a boolean toggle (`Record full AI requests and responses`, defaulting to `true`) under **Preferences › Bots** explaining that full AI requests and responses are recorded locally in the bot activity log for diagnostics. Disabling the setting must suppress new exchange rows and AI-request activity entries immediately without deleting existing stored exchanges; re-enabling must resume capture.
+
+## Technical requirements
+
+- **TR-1** — Capture for bot chat sessions must observe provider calls strictly read-only without mutating payloads, headers, context, or responses, and without altering Agent Chat or other non-bot AI sessions. Any failure during capture, image elision, or persistence must be swallowed safely and must never block, alter, or fail the provider request or bot run.
+- **TR-2** — `bots.sqlite` must advance via a forward migration from v14 to v15 creating a `bot_ai_exchanges` table with: opaque primary key `id`, `bot_id` foreign key with `ON DELETE CASCADE`, timestamps (`created_at`, `completed_at`), `source`, `provider`, `model`, `api`, `reasoning_level`, `status` (`ok` | `error` | `aborted`), `duration_ms`, `http_statuses_json`, `canonical_context_json`, `provider_payload_json`, `response_json`, `error`, `message_count`, `tool_count`, `request_chars`, `response_chars`, `request_est_tokens`, `response_est_tokens`, and an index on `(bot_id, created_at DESC)`.
+- **TR-3** — Stored exchanges must be bounded per bot to at most 200 exchanges and at most 7 days old (whichever limit is hit first), pruned on insert and on database startup.
+- **TR-4** — When `bots.sqlite` is degraded or unavailable, capture persistence and activity hydration/clearing must degrade silently without throwing or affecting bot execution, while preserving existing in-memory activity logging.
+- **TR-5** — Typed IPC APIs must expose lazy single-exchange retrieval by identifier (returning the full detail record or `null`), summary listing/hydration for the Bots activity log, and scoped deletion when clearing the Bots activity log.
+- **TR-6** — Request/response HTTP headers, authorization values, API keys, and cookies must never be stored in `bot_ai_exchanges`. Error and status strings written to activity entries and stored error fields must pass through the application's credential redaction.
+- **TR-7** — Automated unit, UI, and Electron E2E tests must verify:
+  - chat-session capture hooks (`context_with_system`, `before_provider_request`, `after_provider_response`, `message_end`), exact untruncated content, tool-loop follow-ups, multi-attempt retries, error/abort paths, continuation-transport canonical context preservation, compaction labeling, helper image-description labeling, and base64 image elision;
+  - `bots.sqlite` v15 migration, cascade deletion, 200-row and 7-day retention pruning, scoped clearing, restart hydration deduplication, degraded-DB resilience, and preference toggle normalization/suppression;
+  - activity-log summaries, inspector structured views, raw JSON copy/download, in-viewer search, size/token breakdowns, and reload persistence;
+  - an Electron E2E test against a stand-in AI endpoint verifying a multi-step bot turn captures full untruncated request/response exchanges (including system prompt, `AGENTS.md`, tools, messages, prompt additions, thinking, and tool calls), persists across app restart, and clears when the Bots activity log is cleared.
+
+## Constraints
+
+### Functional constraints
+
+- **C-1** — Captured AI exchanges must be stored strictly locally inside the active profile's `bots.sqlite` database; no captured exchange content may be transmitted over the network.
+- **C-2** — Non-bot AI callers (Agent Chat, workflows, CLI agents, commit/stash/merge helpers) must remain unaffected and must not be captured into `bot_ai_exchanges`.
+
+### Technical constraints
+
+- **C-3** — Persistence must use the existing per-profile `bots.sqlite` migrator and WAL/foreign-keys configuration with no additional external runtime dependencies.
+- **C-4** — Live IPC event broadcasts (`activity:entry`) must stay lightweight and must not carry raw request or response payloads.
+
+## Acceptance criteria
+
+| Requirement | How it is shown |
+| --- | --- |
+| FR-1, FR-2, FR-3, FR-4, FR-5, TR-1 | Unit tests exercising bot chat turns, tool loops, retries, errors/aborts, continuation payloads, compaction, and image descriptions verify untruncated canonical context, provider payload, attempt statuses, response blocks, and non-blocking error handling; Electron E2E verifies a real multi-step bot turn against a stand-in AI endpoint. |
+| FR-6, TR-6 | Unit tests verify base64 images across provider formats are replaced with `{ mimeType, bytes, sha256, label? }`, HTTP headers/auth/cookies are absent, and error strings are redacted. |
+| FR-7, FR-8, FR-9, TR-5 | Unit tests and Electron E2E verify lightweight activity entries with `aiExchangeId`, post-restart hydration deduplicated against live entries, bot cascade delete, and scoped activity-log clearing. |
+| FR-10, FR-11, FR-12, FR-13, FR-14 | UI unit tests and Electron E2E verify lazy detail loading, overview metadata, structured request/response sections with char and estimated-token breakdowns, search, copy, and JSON download. |
+| FR-15 | Unit tests verify `BotsSettings` default/normalization and live suppression/resumption without deleting existing rows; UI/E2E tests verify the Preferences › Bots control. |
+| TR-2, TR-3, TR-4 | Unit tests verify v14 → v15 migration, index creation, 200-entry count pruning, 7-day age pruning on insert and startup, and silent degradation when `bots.sqlite` is unavailable. |

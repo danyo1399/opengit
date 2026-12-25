@@ -253,6 +253,11 @@ export interface BotsSettings {
    * (defaults to `true`). When disabled, falls back to lazy compact-on-resume on the next prompt.
    */
   proactiveIdleCompact: boolean
+  /**
+   * Whether full AI provider requests and responses made on behalf of bots are recorded locally
+   * in `bots.sqlite` and surfaced in the Bots activity log for diagnostics (defaults to `true`).
+   */
+  recordAiExchanges: boolean
 }
 
 /** Opt-in experimental feature toggles; every toggle defaults to off. */

@@ -22,6 +22,15 @@ import {
   type MessageQuote,
 } from '../shared/agentChat'
 import {
+  BOT_AI_EXCHANGE_MAX_AGE_MS,
+  BOT_AI_EXCHANGE_MAX_PER_BOT,
+  type BotAiExchangeAttempt,
+  type BotAiExchangeDetail,
+  type BotAiExchangeSource,
+  type BotAiExchangeStatus,
+  type BotAiExchangeSummary,
+} from '../shared/botAiExchanges'
+import {
   BOT_RULE_MAX_PER_BOT,
   botMessagePreview,
   isValidBotKnowledgeKind,
@@ -187,7 +196,34 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 14
+export interface InsertBotAiExchangeInput {
+  id: string
+  botId: string
+  botName: string
+  sessionId: string | null
+  source: BotAiExchangeSource
+  provider: string | null
+  model: string | null
+  api: string | null
+  reasoningLevel: string | null
+  status: BotAiExchangeStatus
+  createdAt: number
+  completedAt: number
+  durationMs: number
+  httpStatuses: readonly BotAiExchangeAttempt[]
+  canonicalContextJson: string | null
+  providerPayloadJson: string | null
+  responseJson: string | null
+  error: string | null
+  messageCount: number
+  toolCount: number
+  requestChars: number
+  responseChars: number
+  requestEstTokens: number
+  responseEstTokens: number
+}
+
+export const BOTS_SCHEMA_VERSION = 15
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -339,6 +375,78 @@ function rowToToolApprovalRecord(row: Record<string, unknown>): BotToolApprovalR
     toolName: String(row.tool_name),
     policy: 'always',
     updatedAt: Number(row.updated_at),
+  }
+}
+
+function parseHttpStatusesJson(raw: unknown): BotAiExchangeAttempt[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+      .map((item, idx) => ({
+        attempt: typeof item.attempt === 'number' && item.attempt > 0 ? Math.floor(item.attempt) : idx + 1,
+        status: typeof item.status === 'number' && Number.isFinite(item.status) ? Math.floor(item.status) : null,
+        at: typeof item.at === 'number' && Number.isFinite(item.at) ? Math.floor(item.at) : 0,
+        ...(typeof item.error === 'string' && item.error.trim() ? { error: item.error } : {}),
+      }))
+  } catch {
+    return []
+  }
+}
+
+function parseNullableJson(raw: unknown): unknown | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function normalizeExchangeStatus(raw: unknown): BotAiExchangeStatus {
+  if (raw === 'error' || raw === 'aborted') return raw
+  return 'ok'
+}
+
+function rowToAiExchangeSummary(row: Record<string, unknown>): BotAiExchangeSummary {
+  const botId = String(row.bot_id)
+  const resolvedName =
+    (typeof row.resolved_bot_name === 'string' && row.resolved_bot_name.trim()) ||
+    (typeof row.bot_name === 'string' && row.bot_name.trim()) ||
+    botId
+  return {
+    id: String(row.id),
+    botId,
+    botName: resolvedName,
+    sessionId: typeof row.session_id === 'string' && row.session_id.trim() ? row.session_id : null,
+    source: (typeof row.source === 'string' && row.source.trim() ? row.source.trim() : 'chat') as BotAiExchangeSource,
+    provider: typeof row.provider === 'string' && row.provider.trim() ? row.provider : null,
+    model: typeof row.model === 'string' && row.model.trim() ? row.model : null,
+    api: typeof row.api === 'string' && row.api.trim() ? row.api : null,
+    reasoningLevel: typeof row.reasoning_level === 'string' && row.reasoning_level.trim() ? row.reasoning_level : null,
+    status: normalizeExchangeStatus(row.status),
+    createdAt: Number(row.created_at),
+    completedAt: Number(row.completed_at),
+    durationMs: Math.max(0, Number(row.duration_ms ?? 0) || 0),
+    httpStatuses: parseHttpStatusesJson(row.http_statuses_json),
+    error: typeof row.error === 'string' && row.error.length > 0 ? row.error : null,
+    messageCount: Math.max(0, Number(row.message_count ?? 0) || 0),
+    toolCount: Math.max(0, Number(row.tool_count ?? 0) || 0),
+    requestChars: Math.max(0, Number(row.request_chars ?? 0) || 0),
+    responseChars: Math.max(0, Number(row.response_chars ?? 0) || 0),
+    requestEstTokens: Math.max(0, Number(row.request_est_tokens ?? 0) || 0),
+    responseEstTokens: Math.max(0, Number(row.response_est_tokens ?? 0) || 0),
+  }
+}
+
+function rowToAiExchangeDetail(row: Record<string, unknown>): BotAiExchangeDetail {
+  return {
+    ...rowToAiExchangeSummary(row),
+    canonicalContext: parseNullableJson(row.canonical_context_json),
+    providerPayload: parseNullableJson(row.provider_payload_json),
+    response: parseNullableJson(row.response_json),
   }
 }
 
@@ -661,6 +769,14 @@ export interface BotsDb {
   deleteAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
   searchAttachments(botId: string, options: BotAttachmentSearchOptions): BotAttachmentSearchHit[]
   verifyFtsIntegrity(): void
+  insertAiExchange(
+    input: InsertBotAiExchangeInput,
+    retention?: { maxPerBot?: number; maxAgeMs?: number; now?: number },
+  ): BotAiExchangeSummary
+  getAiExchange(exchangeId: string): BotAiExchangeDetail | null
+  listAiExchangeSummaries(options?: { botId?: string; limit?: number }): BotAiExchangeSummary[]
+  pruneAiExchanges(options?: { botId?: string; maxPerBot?: number; maxAgeMs?: number; now?: number }): number
+  clearAiExchanges(botId?: string): number
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
 }
@@ -1032,6 +1148,42 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 15,
+    description: 'Add bot_ai_exchanges table and index for recorded bot AI requests and responses',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_ai_exchanges (
+          id                     TEXT PRIMARY KEY,
+          bot_id                 TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          bot_name               TEXT NOT NULL DEFAULT '',
+          session_id             TEXT,
+          source                 TEXT NOT NULL,
+          provider               TEXT,
+          model                  TEXT,
+          api                    TEXT,
+          reasoning_level        TEXT,
+          status                 TEXT NOT NULL,
+          created_at             INTEGER NOT NULL,
+          completed_at           INTEGER NOT NULL,
+          duration_ms            INTEGER NOT NULL DEFAULT 0,
+          http_statuses_json     TEXT NOT NULL DEFAULT '[]',
+          canonical_context_json TEXT,
+          provider_payload_json  TEXT,
+          response_json          TEXT,
+          error                  TEXT,
+          message_count          INTEGER NOT NULL DEFAULT 0,
+          tool_count             INTEGER NOT NULL DEFAULT 0,
+          request_chars          INTEGER NOT NULL DEFAULT 0,
+          response_chars         INTEGER NOT NULL DEFAULT 0,
+          request_est_tokens     INTEGER NOT NULL DEFAULT 0,
+          response_est_tokens    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_ai_exchanges_bot_created
+          ON bot_ai_exchanges(bot_id, created_at DESC);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1301,6 +1453,92 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtFtsDeleteAttachment = db.prepare(
     "INSERT INTO bot_attachments_fts(bot_attachments_fts, rowid, original_name, extracted_text, image_description) VALUES ('delete', ?, ?, ?, ?)",
   )
+
+  const stmtInsertAiExchange = db.prepare(`
+    INSERT INTO bot_ai_exchanges (
+      id, bot_id, bot_name, session_id, source, provider, model, api, reasoning_level,
+      status, created_at, completed_at, duration_ms, http_statuses_json,
+      canonical_context_json, provider_payload_json, response_json, error,
+      message_count, tool_count, request_chars, response_chars,
+      request_est_tokens, response_est_tokens
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtGetAiExchange = db.prepare(`
+    SELECT
+      e.*,
+      b.name AS resolved_bot_name
+    FROM bot_ai_exchanges e
+    LEFT JOIN bots b ON b.id = e.bot_id
+    WHERE e.id = ?
+  `)
+  const stmtListAiExchangeSummariesAll = db.prepare(`
+    SELECT
+      e.id, e.bot_id, e.bot_name, e.session_id, e.source, e.provider, e.model, e.api, e.reasoning_level,
+      e.status, e.created_at, e.completed_at, e.duration_ms, e.http_statuses_json, e.error,
+      e.message_count, e.tool_count, e.request_chars, e.response_chars,
+      e.request_est_tokens, e.response_est_tokens,
+      b.name AS resolved_bot_name
+    FROM bot_ai_exchanges e
+    LEFT JOIN bots b ON b.id = e.bot_id
+    ORDER BY e.created_at DESC, e.rowid DESC
+    LIMIT ?
+  `)
+  const stmtListAiExchangeSummariesByBot = db.prepare(`
+    SELECT
+      e.id, e.bot_id, e.bot_name, e.session_id, e.source, e.provider, e.model, e.api, e.reasoning_level,
+      e.status, e.created_at, e.completed_at, e.duration_ms, e.http_statuses_json, e.error,
+      e.message_count, e.tool_count, e.request_chars, e.response_chars,
+      e.request_est_tokens, e.response_est_tokens,
+      b.name AS resolved_bot_name
+    FROM bot_ai_exchanges e
+    LEFT JOIN bots b ON b.id = e.bot_id
+    WHERE e.bot_id = ?
+    ORDER BY e.created_at DESC, e.rowid DESC
+    LIMIT ?
+  `)
+  const stmtPruneAiExchangesByAgeAll = db.prepare('DELETE FROM bot_ai_exchanges WHERE created_at < ?')
+  const stmtPruneAiExchangesByAgeForBot = db.prepare('DELETE FROM bot_ai_exchanges WHERE bot_id = ? AND created_at < ?')
+  const stmtPruneAiExchangesOverflowForBot = db.prepare(`
+    DELETE FROM bot_ai_exchanges
+    WHERE bot_id = ?
+      AND rowid NOT IN (
+        SELECT rowid
+        FROM bot_ai_exchanges
+        WHERE bot_id = ?
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ?
+      )
+  `)
+  const stmtDistinctAiExchangeBots = db.prepare('SELECT DISTINCT bot_id FROM bot_ai_exchanges')
+  const stmtClearAiExchangesAll = db.prepare('DELETE FROM bot_ai_exchanges')
+  const stmtClearAiExchangesByBot = db.prepare('DELETE FROM bot_ai_exchanges WHERE bot_id = ?')
+
+  const pruneAiExchangesInTx = (options: {
+    botId?: string
+    maxPerBot?: number
+    maxAgeMs?: number
+    now?: number
+  } = {}): number => {
+    const maxPerBot = Math.max(0, Math.floor(options.maxPerBot ?? BOT_AI_EXCHANGE_MAX_PER_BOT))
+    const maxAgeMs = Math.max(0, Math.floor(options.maxAgeMs ?? BOT_AI_EXCHANGE_MAX_AGE_MS))
+    const currentNow = Math.floor(options.now ?? Date.now())
+    const cutoff = currentNow - maxAgeMs
+    let deleted = 0
+
+    if (options.botId) {
+      deleted += Number(stmtPruneAiExchangesByAgeForBot.run(options.botId, cutoff).changes)
+      deleted += Number(stmtPruneAiExchangesOverflowForBot.run(options.botId, options.botId, maxPerBot).changes)
+      return deleted
+    }
+
+    deleted += Number(stmtPruneAiExchangesByAgeAll.run(cutoff).changes)
+    const botRows = stmtDistinctAiExchangeBots.all()
+    for (const row of botRows) {
+      const botId = String(row.bot_id)
+      deleted += Number(stmtPruneAiExchangesOverflowForBot.run(botId, botId, maxPerBot).changes)
+    }
+    return deleted
+  }
 
   function cleanAttachmentFtsForKnowledge(botId: string, knowledgeId: number): void {
     const linked = stmtListAttachmentsForKnowledgeDelete.all(botId, knowledgeId)
@@ -2398,6 +2636,89 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     },
     verifyFtsIntegrity() {
       verifyBotsFtsIntegrity(db)
+    },
+    insertAiExchange(input, retention = {}) {
+      return withTransaction(db, () => {
+        stmtInsertAiExchange.run(
+          input.id,
+          input.botId,
+          input.botName,
+          input.sessionId,
+          input.source,
+          input.provider,
+          input.model,
+          input.api,
+          input.reasoningLevel,
+          input.status,
+          Math.floor(input.createdAt),
+          Math.floor(input.completedAt),
+          Math.max(0, Math.round(input.durationMs)),
+          JSON.stringify(input.httpStatuses),
+          input.canonicalContextJson,
+          input.providerPayloadJson,
+          input.responseJson,
+          input.error,
+          Math.max(0, Math.floor(input.messageCount)),
+          Math.max(0, Math.floor(input.toolCount)),
+          Math.max(0, Math.floor(input.requestChars)),
+          Math.max(0, Math.floor(input.responseChars)),
+          Math.max(0, Math.floor(input.requestEstTokens)),
+          Math.max(0, Math.floor(input.responseEstTokens)),
+        )
+        pruneAiExchangesInTx({
+          botId: input.botId,
+          maxPerBot: retention.maxPerBot,
+          maxAgeMs: retention.maxAgeMs,
+          now: retention.now ?? input.completedAt,
+        })
+        const row = stmtGetAiExchange.get(input.id)
+        if (row) return rowToAiExchangeSummary(row)
+        return {
+          id: input.id,
+          botId: input.botId,
+          botName: input.botName || input.botId,
+          sessionId: input.sessionId,
+          source: input.source,
+          provider: input.provider,
+          model: input.model,
+          api: input.api,
+          reasoningLevel: input.reasoningLevel,
+          status: input.status,
+          createdAt: Math.floor(input.createdAt),
+          completedAt: Math.floor(input.completedAt),
+          durationMs: Math.max(0, Math.round(input.durationMs)),
+          httpStatuses: [...input.httpStatuses],
+          error: input.error,
+          messageCount: Math.max(0, Math.floor(input.messageCount)),
+          toolCount: Math.max(0, Math.floor(input.toolCount)),
+          requestChars: Math.max(0, Math.floor(input.requestChars)),
+          responseChars: Math.max(0, Math.floor(input.responseChars)),
+          requestEstTokens: Math.max(0, Math.floor(input.requestEstTokens)),
+          responseEstTokens: Math.max(0, Math.floor(input.responseEstTokens)),
+        }
+      })
+    },
+    getAiExchange(exchangeId) {
+      const id = exchangeId.trim()
+      if (!id) return null
+      const row = stmtGetAiExchange.get(id)
+      return row ? rowToAiExchangeDetail(row) : null
+    },
+    listAiExchangeSummaries(options = {}) {
+      const limit = Math.max(1, Math.min(1000, Math.floor(options.limit ?? 1000)))
+      const filterBotId = typeof options.botId === 'string' && options.botId.trim() ? options.botId.trim() : null
+      const rows = filterBotId
+        ? stmtListAiExchangeSummariesByBot.all(filterBotId, limit)
+        : stmtListAiExchangeSummariesAll.all(limit)
+      return rows.map(rowToAiExchangeSummary)
+    },
+    pruneAiExchanges(options = {}) {
+      return withTransaction(db, () => pruneAiExchangesInTx(options))
+    },
+    clearAiExchanges(botId) {
+      const filterBotId = typeof botId === 'string' && botId.trim() ? botId.trim() : null
+      const res = filterBotId ? stmtClearAiExchangesByBot.run(filterBotId) : stmtClearAiExchangesAll.run()
+      return Number(res.changes)
     },
     hydrateTranscript(botId) {
       const rows = stmtListMessages.all(botId).map(rowToMessageRow)

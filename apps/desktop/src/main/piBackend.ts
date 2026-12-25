@@ -31,10 +31,13 @@ import type {
   AiBackend,
   AiCompleteOptions,
   AiCompleteResult,
+  AiExchangeCaptureRecord,
+  AiExchangeTraceSink,
   AiReadOnlyTaskOptions,
   CreateChatSessionOptions,
   SessionMcpConfig,
 } from './aiBackend'
+import type { BotAiExchangeAttempt, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createMcpCliAdapter } from './mcpCli'
@@ -288,6 +291,65 @@ function builtinModelToConfig(model: RawModelLike, baseUrl?: string): NonNullabl
     maxTokens: model.maxTokens ?? 16_384,
     cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
+}
+
+function safeTraceClone(value: unknown): unknown {
+  if (value === null || value === undefined) return value
+  try {
+    return structuredClone(value)
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value))
+    } catch {
+      return value
+    }
+  }
+}
+
+function emitTraceRecordSafely(sink: AiExchangeTraceSink, record: AiExchangeCaptureRecord): void {
+  try {
+    const res = sink.recordExchange(record)
+    if (res && typeof (res as Promise<unknown>).catch === 'function') {
+      void (res as Promise<unknown>).catch((error) => {
+        log.debug('bot AI trace sink rejected', { error })
+      })
+    }
+  } catch (error) {
+    log.debug('bot AI trace sink threw', { error })
+  }
+}
+
+function statusFromAssistantMessage(
+  message: { stopReason?: string; errorMessage?: string } | null | undefined,
+  fallbackError?: unknown,
+): { status: BotAiExchangeStatus; error: string | null } {
+  if (message?.stopReason === 'aborted') {
+    return {
+      status: 'aborted',
+      error: typeof message.errorMessage === 'string' && message.errorMessage.trim() ? message.errorMessage.trim() : null,
+    }
+  }
+  if (message?.stopReason === 'error') {
+    return {
+      status: 'error',
+      error:
+        typeof message.errorMessage === 'string' && message.errorMessage.trim()
+          ? message.errorMessage.trim()
+          : fallbackError instanceof Error
+            ? fallbackError.message
+            : fallbackError
+              ? String(fallbackError)
+              : 'The AI request failed.',
+    }
+  }
+  if (fallbackError) {
+    const msg = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+    const isAbort =
+      (fallbackError instanceof Error && (fallbackError.name === 'AbortError' || fallbackError.name === 'TimeoutError')) ||
+      /aborted|timed out/i.test(msg)
+    return { status: isAbort ? 'aborted' : 'error', error: msg }
+  }
+  return { status: 'ok', error: null }
 }
 
 function formatCompletionError(error: unknown): Error {
@@ -792,29 +854,136 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const effectiveReasoning = resolveReasoningForModel(rawModel, req.reasoningEffort)
     const reasoning = effectiveReasoning === 'off' ? undefined : effectiveReasoning
+    const startedAt = Date.now()
     const userContent = req.images?.length
       ? [{ type: 'text' as const, text: req.prompt }, ...req.images]
       : req.prompt
-    let assistant
+    const trace = req.trace && req.trace.sink.isEnabled?.() !== false ? req.trace : undefined
+    const canonicalContext = trace
+      ? safeTraceClone({
+          systemPrompt: req.system,
+          messages: [{ role: 'user', content: userContent, timestamp: startedAt }],
+        })
+      : null
+    let providerPayload: unknown | null = null
+    const httpStatuses: BotAiExchangeAttempt[] = []
+    let assistant: unknown = null
+    let thrownError: unknown = null
+
     try {
       assistant = await runtime.completeSimple(
         rawModel as never,
         {
           systemPrompt: req.system,
-          messages: [{ role: 'user', content: userContent, timestamp: Date.now() }],
+          messages: [{ role: 'user', content: userContent, timestamp: startedAt }],
         },
         {
           signal: AbortSignal.timeout(timeoutMs),
           maxRetries: 0,
           ...(reasoning ? { reasoning } : {}),
           ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
+          ...(trace
+            ? {
+                onPayload: (payload: unknown) => {
+                  try {
+                    providerPayload = safeTraceClone(payload)
+                  } catch {
+                    // Read-only capture must never interfere with the request.
+                  }
+                  return undefined
+                },
+                onResponse: (response: { status?: unknown }) => {
+                  try {
+                    httpStatuses.push({
+                      attempt: httpStatuses.length + 1,
+                      status: typeof response?.status === 'number' ? response.status : null,
+                      at: Date.now(),
+                    })
+                  } catch {
+                    // Read-only capture must never interfere with the response.
+                  }
+                },
+              }
+            : {}),
         },
       )
     } catch (error) {
-      throw formatCompletionError(error)
+      thrownError = formatCompletionError(error)
+      if (trace) {
+        const completedAt = Date.now()
+        const { status, error: errMsg } = statusFromAssistantMessage(null, thrownError)
+        emitTraceRecordSafely(trace.sink, {
+          source: trace.source,
+          provider: rawModel.provider,
+          model: rawModel.id,
+          api: rawModel.api ?? null,
+          reasoningLevel: effectiveReasoning,
+          status,
+          createdAt: startedAt,
+          completedAt,
+          durationMs: Math.max(0, completedAt - startedAt),
+          httpStatuses,
+          canonicalContext,
+          providerPayload,
+          response: null,
+          error: errMsg,
+          ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
+        })
+      }
+      throw thrownError
     }
 
-    return extractAssistantResult(assistant as unknown as AssistantMessageLike, rawModel, providerNames)
+    let extractedError: unknown = null
+    try {
+      const result = extractAssistantResult(assistant as unknown as AssistantMessageLike, rawModel, providerNames)
+      if (trace) {
+        const completedAt = Date.now()
+        const msg = assistant as Record<string, unknown> | null
+        emitTraceRecordSafely(trace.sink, {
+          source: trace.source,
+          provider: typeof msg?.provider === 'string' ? msg.provider : rawModel.provider,
+          model: typeof msg?.model === 'string' ? msg.model : rawModel.id,
+          api: typeof msg?.api === 'string' ? msg.api : (rawModel.api ?? null),
+          reasoningLevel: effectiveReasoning,
+          status: 'ok',
+          createdAt: startedAt,
+          completedAt,
+          durationMs: Math.max(0, completedAt - startedAt),
+          httpStatuses,
+          canonicalContext,
+          providerPayload,
+          response: safeTraceClone(assistant),
+          error: null,
+          ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
+        })
+      }
+      return result
+    } catch (error) {
+      extractedError = error
+      if (trace) {
+        const completedAt = Date.now()
+        const msg = assistant as (AssistantMessageLike & Record<string, unknown>) | null
+        const { status, error: errMsg } = statusFromAssistantMessage(msg, extractedError)
+        emitTraceRecordSafely(trace.sink, {
+          source: trace.source,
+          provider: typeof msg?.provider === 'string' ? msg.provider : rawModel.provider,
+          model: typeof msg?.model === 'string' ? msg.model : rawModel.id,
+          api: typeof msg?.api === 'string' ? msg.api : (rawModel.api ?? null),
+          reasoningLevel: effectiveReasoning,
+          status,
+          createdAt: startedAt,
+          completedAt,
+          durationMs: Math.max(0, completedAt - startedAt),
+          httpStatuses,
+          canonicalContext,
+          providerPayload,
+          response: safeTraceClone(assistant),
+          error: errMsg,
+          ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
+        })
+      }
+      throw error
+    }
   }
 
   async function runReadOnlyTask(req: AiReadOnlyTaskOptions): Promise<AiCompleteResult> {
@@ -1035,6 +1204,192 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         ...(sessionOptions.mcp.startupWaitMs !== undefined ? { startupWaitMs: sessionOptions.mcp.startupWaitMs } : {}),
       })
     }
+    const traceSink = sessionOptions.traceSink
+    interface PendingTraceExchange {
+      source: BotAiExchangeSource
+      startedAt: number
+      canonicalContext: unknown | null
+      providerPayload: unknown | null
+      httpStatuses: BotAiExchangeAttempt[]
+      provider: string | null
+      model: string | null
+      api: string | null
+      reasoningLevel: string | null
+      promptFingerprint?: string
+    }
+    interface HeldTraceCandidate {
+      exchange: PendingTraceExchange
+      response: unknown | null
+      completedAt: number
+      status: BotAiExchangeStatus
+      error: string | null
+    }
+
+    let pendingChatExchange: PendingTraceExchange | null = null
+    let chatRetryCandidate: HeldTraceCandidate | null = null
+    let activeChatRetryExchange: PendingTraceExchange | null = null
+    let pendingCompactionCandidate: HeldTraceCandidate | null = null
+    let readCurrentModelMeta: () => {
+      provider: string | null
+      model: string | null
+      api: string | null
+      reasoningLevel: string | null
+      sessionId: string | null
+    } = () => ({ provider: null, model: null, api: null, reasoningLevel: null, sessionId: sessionOptions.sessionId ?? null })
+
+    const traceEnabled = (): boolean => Boolean(traceSink && traceSink.isEnabled?.() !== false)
+
+    const flushExchange = (
+      exchange: PendingTraceExchange,
+      response: unknown | null,
+      status: BotAiExchangeStatus,
+      error: string | null,
+      completedAt: number = Date.now(),
+    ): void => {
+      if (!traceSink) return
+      const respRec = response && typeof response === 'object' && !Array.isArray(response)
+        ? (response as Record<string, unknown>)
+        : null
+      const meta = readCurrentModelMeta()
+      emitTraceRecordSafely(traceSink, {
+        source: exchange.source,
+        sessionId: meta.sessionId,
+        provider: (typeof respRec?.provider === 'string' && respRec.provider) || exchange.provider || meta.provider,
+        model: (typeof respRec?.model === 'string' && respRec.model) || exchange.model || meta.model,
+        api: (typeof respRec?.api === 'string' && respRec.api) || exchange.api || meta.api,
+        reasoningLevel:
+          (typeof respRec?.thinkingLevel === 'string' && respRec.thinkingLevel) ||
+          exchange.reasoningLevel ||
+          meta.reasoningLevel,
+        status,
+        createdAt: exchange.startedAt,
+        completedAt,
+        durationMs: Math.max(0, completedAt - exchange.startedAt),
+        httpStatuses: exchange.httpStatuses.map((item) => ({ ...item })),
+        canonicalContext: exchange.canonicalContext,
+        providerPayload: exchange.providerPayload,
+        response,
+        error,
+      })
+    }
+
+    const flushHeldChatCandidate = (): void => {
+      if (!chatRetryCandidate) return
+      const held = chatRetryCandidate
+      chatRetryCandidate = null
+      flushExchange(held.exchange, held.response, held.status, held.error, held.completedAt)
+    }
+
+    const flushHeldCompactionCandidate = (): void => {
+      if (!pendingCompactionCandidate) return
+      const held = pendingCompactionCandidate
+      pendingCompactionCandidate = null
+      flushExchange(held.exchange, held.response, held.status, held.error, held.completedAt)
+    }
+
+    const startPendingChatExchange = (canonicalContext: unknown | null): PendingTraceExchange => {
+      if (activeChatRetryExchange) {
+        const reused = activeChatRetryExchange
+        activeChatRetryExchange = null
+        if (canonicalContext !== null) reused.canonicalContext = canonicalContext
+        pendingChatExchange = reused
+        return reused
+      }
+      flushHeldChatCandidate()
+      if (pendingChatExchange) {
+        const orphaned = pendingChatExchange
+        pendingChatExchange = null
+        flushExchange(orphaned, null, 'error', 'Previous AI request did not finish cleanly.')
+      }
+      const meta = readCurrentModelMeta()
+      const created: PendingTraceExchange = {
+        source: 'chat',
+        startedAt: Date.now(),
+        canonicalContext,
+        providerPayload: null,
+        httpStatuses: [],
+        provider: meta.provider,
+        model: meta.model,
+        api: meta.api,
+        reasoningLevel: meta.reasoningLevel,
+      }
+      pendingChatExchange = created
+      return created
+    }
+
+    const botTraceExtension: ExtensionFactory | null = traceSink
+      ? (agentExt) => {
+          agentExt.on('context_with_system', (event) => {
+            if (!traceEnabled()) return undefined
+            try {
+              startPendingChatExchange({
+                messages: safeTraceClone(event.messages),
+              })
+            } catch (error) {
+              log.debug('bot trace context_with_system capture failed', { error })
+            }
+            return undefined
+          })
+          agentExt.on('before_provider_request', (event) => {
+            if (!traceEnabled()) return undefined
+            try {
+              const target = pendingChatExchange ?? startPendingChatExchange(null)
+              target.providerPayload = safeTraceClone(event.payload)
+            } catch (error) {
+              log.debug('bot trace before_provider_request capture failed', { error })
+            }
+            return undefined
+          })
+          agentExt.on('after_provider_response', (event) => {
+            if (!traceEnabled()) return undefined
+            try {
+              const target = pendingChatExchange
+              if (!target) return undefined
+              // Strictly record HTTP status only; never inspect or store response headers.
+              target.httpStatuses.push({
+                attempt: target.httpStatuses.length + 1,
+                status: typeof event.status === 'number' ? event.status : null,
+                at: Date.now(),
+              })
+            } catch (error) {
+              log.debug('bot trace after_provider_response capture failed', { error })
+            }
+            return undefined
+          })
+          agentExt.on('message_end', (event) => {
+            try {
+              const message = event.message as (AssistantMessageLike & Record<string, unknown>) | undefined
+              if (!message || message.role !== 'assistant') return undefined
+              const target = pendingChatExchange
+              if (!target) return undefined
+              pendingChatExchange = null
+              const clonedResponse = safeTraceClone(message)
+              const completedAt = Date.now()
+              const { status, error } = statusFromAssistantMessage(message)
+              if (status === 'error') {
+                // Hold briefly in case AgentSession immediately initiates auto-retry for this logical request.
+                if (error && target.httpStatuses.length > 0) {
+                  const last = target.httpStatuses[target.httpStatuses.length - 1]
+                  if (last && !last.error) last.error = error
+                }
+                chatRetryCandidate = {
+                  exchange: target,
+                  response: clonedResponse,
+                  completedAt,
+                  status,
+                  error,
+                }
+              } else {
+                flushExchange(target, clonedResponse, status, error, completedAt)
+              }
+            } catch (error) {
+              log.debug('bot trace message_end capture failed', { error })
+            }
+            return undefined
+          })
+        }
+      : null
+
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sessionOptions.cwd,
       agentDir,
@@ -1042,6 +1397,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       extensionFactories: [
         { name: 'opengit-approvals', factory: approvalsExtension, hidden: true },
         ...(mcpExtensionFactory ? [{ name: 'opengit-mcp', factory: mcpExtensionFactory, hidden: true }] : []),
+        ...(botTraceExtension ? [{ name: 'opengit-bot-trace', factory: botTraceExtension, hidden: true }] : []),
       ],
       // Strictly app-only: never discover external ~/.pi/agent extensions, skills, prompts, or themes.
       noExtensions: true,
@@ -1149,6 +1505,203 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     if (!sessionOptions.reasoningEffort && hasExistingHistory && initialModel?.reasoning && agent.thinkingLevel) {
       desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
+    }
+
+    let unsubscribeInternalTrace: (() => void) | null = null
+    if (traceSink) {
+      readCurrentModelMeta = () => {
+        const m = agent.model as unknown as RawModelLike | undefined
+        return {
+          provider: m?.provider ?? null,
+          model: m?.id ?? null,
+          api: m?.api ?? null,
+          reasoningLevel: (agent.thinkingLevel as string | undefined) ?? null,
+          sessionId: sessionManager.getSessionId() ?? sessionOptions.sessionId ?? null,
+        }
+      }
+
+      // Observe session-level retry, settle, and compaction completion events to keep retries
+      // grouped onto one logical exchange and ensure aborted/errored calls always flush.
+      unsubscribeInternalTrace = agent.subscribe((event) => {
+        try {
+          if (event.type === 'auto_retry_start') {
+            if (chatRetryCandidate) {
+              const held = chatRetryCandidate
+              chatRetryCandidate = null
+              if (event.errorMessage) {
+                const last = held.exchange.httpStatuses[held.exchange.httpStatuses.length - 1]
+                if (last && !last.error) {
+                  last.error = event.errorMessage
+                } else if (!last) {
+                  held.exchange.httpStatuses.push({
+                    attempt: 1,
+                    status: null,
+                    at: held.completedAt,
+                    error: event.errorMessage,
+                  })
+                }
+              }
+              activeChatRetryExchange = held.exchange
+            }
+          } else if (event.type === 'agent_settled') {
+            if (activeChatRetryExchange) {
+              const abandoned = activeChatRetryExchange
+              activeChatRetryExchange = null
+              flushExchange(abandoned, null, event.aborted ? 'aborted' : 'error', event.aborted ? 'Request aborted during retry.' : 'Retry did not complete.')
+            }
+            flushHeldChatCandidate()
+            if (pendingChatExchange) {
+              const unfinished = pendingChatExchange
+              pendingChatExchange = null
+              flushExchange(
+                unfinished,
+                null,
+                event.aborted ? 'aborted' : 'error',
+                event.aborted ? 'Request aborted before assistant response completed.' : 'Request ended without assistant response.',
+              )
+            }
+          } else if (event.type === 'compaction_end') {
+            flushHeldCompactionCandidate()
+          }
+        } catch (error) {
+          log.debug('bot trace lifecycle observer failed', { error })
+        }
+      })
+
+      // Wrap agent.agent.streamFunction read-only to capture compaction summarization calls
+      // (which call streamFunction directly without running Agent's context_with_system / onPayload hooks).
+      const baseStreamFn = agent.agent.streamFunction
+      agent.agent.streamFunction = (model, context, streamOptions) => {
+        const isCompactionCall =
+          agent.isCompacting ||
+          (streamOptions?.cacheRetention === 'none' && !streamOptions?.onPayload)
+        if (!isCompactionCall || !traceEnabled()) {
+          return baseStreamFn(model, context, streamOptions)
+        }
+
+        const modelLike = model as unknown as RawModelLike | undefined
+        const clonedContext = safeTraceClone(context)
+        const promptFingerprint = (() => {
+          try {
+            return JSON.stringify(clonedContext)
+          } catch {
+            return ''
+          }
+        })()
+
+        let exchange: PendingTraceExchange
+        if (
+          pendingCompactionCandidate &&
+          pendingCompactionCandidate.exchange.promptFingerprint &&
+          pendingCompactionCandidate.exchange.promptFingerprint === promptFingerprint
+        ) {
+          exchange = pendingCompactionCandidate.exchange
+          pendingCompactionCandidate = null
+        } else {
+          flushHeldCompactionCandidate()
+          exchange = {
+            source: 'compaction',
+            startedAt: Date.now(),
+            canonicalContext: clonedContext,
+            providerPayload: null,
+            httpStatuses: [],
+            provider: modelLike?.provider ?? null,
+            model: modelLike?.id ?? null,
+            api: modelLike?.api ?? null,
+            reasoningLevel:
+              (typeof streamOptions?.reasoning === 'string' ? streamOptions.reasoning : null) ??
+              ((agent.thinkingLevel as string | undefined) ?? null),
+            promptFingerprint,
+          }
+        }
+
+        const origOnPayload = streamOptions?.onPayload
+        const origOnResponse = streamOptions?.onResponse
+        const wrappedOptions = {
+          ...streamOptions,
+          onPayload: async (payload: unknown, m: never) => {
+            try {
+              exchange.providerPayload = safeTraceClone(payload)
+            } catch {
+              // Read-only capture must never interfere.
+            }
+            return origOnPayload ? await origOnPayload(payload, m) : undefined
+          },
+          onResponse: async (response: { status?: unknown; headers?: unknown }, m: never) => {
+            try {
+              exchange.httpStatuses.push({
+                attempt: exchange.httpStatuses.length + 1,
+                status: typeof response?.status === 'number' ? response.status : null,
+                at: Date.now(),
+              })
+            } catch {
+              // Read-only capture must never interfere.
+            }
+            if (origOnResponse) await origOnResponse(response as never, m)
+          },
+        }
+
+        const observeStream = (stream: Awaited<ReturnType<typeof baseStreamFn>>) => {
+          try {
+            void stream
+              .result()
+              .then((finalMsg) => {
+                try {
+                  const completedAt = Date.now()
+                  const msgLike = finalMsg as unknown as (AssistantMessageLike & Record<string, unknown>) | null
+                  const { status, error } = statusFromAssistantMessage(msgLike)
+                  if (status === 'error' && agent.isCompacting) {
+                    if (error && exchange.httpStatuses.length > 0) {
+                      const last = exchange.httpStatuses[exchange.httpStatuses.length - 1]
+                      if (last && !last.error) last.error = error
+                    }
+                    pendingCompactionCandidate = {
+                      exchange,
+                      response: safeTraceClone(finalMsg),
+                      completedAt,
+                      status,
+                      error,
+                    }
+                  } else {
+                    flushExchange(exchange, safeTraceClone(finalMsg), status, error, completedAt)
+                  }
+                } catch (err) {
+                  log.debug('bot trace compaction result capture failed', { error: err })
+                }
+              })
+              .catch((err) => {
+                try {
+                  const completedAt = Date.now()
+                  const { status, error } = statusFromAssistantMessage(null, err)
+                  flushExchange(exchange, null, status, error, completedAt)
+                } catch {
+                  // Ignore capture failures.
+                }
+              })
+          } catch {
+            // Ignore capture failures.
+          }
+          return stream
+        }
+
+        const maybePromise = baseStreamFn(model, context, wrappedOptions as never)
+        if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+          return (maybePromise as Promise<Awaited<ReturnType<typeof baseStreamFn>>>).then(
+            (stream) => observeStream(stream),
+            (err) => {
+              try {
+                const completedAt = Date.now()
+                const { status, error } = statusFromAssistantMessage(null, err)
+                flushExchange(exchange, null, status, error, completedAt)
+              } catch {
+                // Ignore capture failures.
+              }
+              throw err
+            },
+          ) as ReturnType<typeof baseStreamFn>
+        }
+        return observeStream(maybePromise as Awaited<ReturnType<typeof baseStreamFn>>)
+      }
     }
 
     const readToolMetadata = (toolName: string): AgentToolMetadata | undefined => {
@@ -1440,6 +1993,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         return readToolMetadata(toolName)
       },
       dispose() {
+        try {
+          flushHeldChatCandidate()
+          flushHeldCompactionCandidate()
+          unsubscribeInternalTrace?.()
+          unsubscribeInternalTrace = null
+        } catch {
+          // Ignore trace teardown errors.
+        }
         if (mcpBound) {
           mcpBound = false
           void agent.extensionRunner

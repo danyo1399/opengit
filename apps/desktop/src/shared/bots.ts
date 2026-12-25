@@ -501,6 +501,7 @@ export const BOT_CHAT_HISTORY_FILENAME = 'chat-history.jsonl'
 export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
 export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
 export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = true
+export const DEFAULT_BOT_RECORD_AI_EXCHANGES = true
 export const DEFAULT_BOT_SHOW_THINKING_AND_TOOLS = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
   'Preserve only stable cross-session context — user preferences, standing instructions, enduring constraints or conventions, recurring entities, and reference facts — in the summary so the resumed conversation retains key context without re-sending older turns. Do not preserve feature/issue specs, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details as rules.'

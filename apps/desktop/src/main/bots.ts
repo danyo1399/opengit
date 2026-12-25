@@ -24,6 +24,12 @@ import {
 } from '../shared/agentChat'
 import type { BotsApi } from '../shared/api'
 import {
+  formatAiExchangeActivityDetail,
+  formatAiExchangeActivityLabel,
+  type BotAiExchangeDetail,
+  type BotAiExchangeSummary,
+} from '../shared/botAiExchanges'
+import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botMessagePreview,
@@ -67,7 +73,8 @@ import {
 } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents, BotsSettings } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
-import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiExchangeTraceSink, PreparedAttachments } from './aiBackend'
+import { prepareBotAiExchangeInsert } from './botAiTrace'
 import {
   BOTS_MIGRATIONS,
   BOTS_SCHEMA_VERSION,
@@ -326,6 +333,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
   /** Resolve bot metadata and home folder for workflow `runAsBotId` execution. */
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
+  /** Read persisted AI exchange summaries for Bots activity-log hydration (degrades safely to `[]`). */
+  listPersistedAiExchangeSummaries: (botId?: string) => BotAiExchangeSummary[]
+  /** Delete persisted AI exchanges when clearing the Bots activity log (scoped to `botId` or all bots). */
+  clearPersistedAiExchanges: (botId?: string) => number
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   shutdown: () => void
@@ -486,7 +497,61 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     db = managed.value
+    try {
+      db.pruneAiExchanges({ now: now() })
+    } catch (error) {
+      log.warn('startup pruning of bot_ai_exchanges failed', { error })
+    }
     return db
+  }
+
+  function createBotTraceSink(botId: string, getBotName: () => string, sessionId?: string | null): AiExchangeTraceSink {
+    return {
+      isEnabled: () => !closed && botsSettings.recordAiExchanges,
+      recordExchange(capture) {
+        if (closed || !botsSettings.recordAiExchanges) return
+        try {
+          const store = tryEnsureDb()
+          if (!store) return
+          const botName = getBotName().trim() || store.getBot(botId)?.name || botId
+          const prepared = prepareBotAiExchangeInsert({
+            botId,
+            botName,
+            sessionId: capture.sessionId ?? sessionId ?? null,
+            source: capture.source,
+            provider: capture.provider,
+            model: capture.model,
+            api: capture.api,
+            reasoningLevel: capture.reasoningLevel,
+            status: capture.status,
+            createdAt: capture.createdAt,
+            completedAt: capture.completedAt,
+            durationMs: capture.durationMs,
+            httpStatuses: capture.httpStatuses,
+            canonicalContext: capture.canonicalContext,
+            providerPayload: capture.providerPayload,
+            response: capture.response,
+            error: capture.error,
+            imageLabels: capture.imageLabels,
+          })
+          const summary = store.insertAiExchange(prepared, { now: now() })
+          recordActivity({
+            scope: 'bot',
+            botId,
+            aiExchangeId: summary.id,
+            repoPath: null,
+            at: summary.createdAt,
+            label: formatAiExchangeActivityLabel(summary.status),
+            detail: formatAiExchangeActivityDetail(summary),
+            durationMs: summary.durationMs,
+            ok: summary.status === 'ok',
+            error: summary.error ?? '',
+          })
+        } catch (error) {
+          log.warn('failed to persist bot AI exchange trace', { botId, source: capture.source, error })
+        }
+      },
+    }
   }
 
   function ensureDb(): BotsDb {
@@ -917,6 +982,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         backend: options.backend,
         preferredModel,
         prepareImageForModel,
+        traceSink: createBotTraceSink(
+          botId,
+          () => resolvedLive.get(botId)?.botName ?? db?.getBot(botId)?.name ?? botId,
+          botId,
+        ),
       })
         .then((result) => {
           if (closed || !db) return
@@ -2248,6 +2318,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sessionId: record.id,
       sessionFile: layout.sessionFile,
       readOnly: false,
+      traceSink: createBotTraceSink(record.id, () => session?.botName ?? record.name, record.id),
       ...(resolvedMcp
         ? {
             mcp: {
@@ -3125,6 +3196,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         snippetMarkers: ['', ''],
       })
     },
+
+    async getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null> {
+      const store = tryEnsureDb()
+      if (!store) return null
+      try {
+        return store.getAiExchange(exchangeId)
+      } catch (error) {
+        log.warn('failed to read bot AI exchange', { exchangeId, error })
+        return null
+      }
+    },
+
+    async listAiExchanges(botId?: string): Promise<BotAiExchangeSummary[]> {
+      const store = tryEnsureDb()
+      if (!store) return []
+      try {
+        return store.listAiExchangeSummaries({ botId })
+      } catch (error) {
+        log.warn('failed to list bot AI exchanges', { botId, error })
+        return []
+      }
+    },
   }
 
   if (options.toolCatalog) {
@@ -3228,6 +3321,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return { botId: record.id, botName: record.name, homeDir: botHomeDir(record.id) }
       } catch {
         return null
+      }
+    },
+    listPersistedAiExchangeSummaries(botId?: string): BotAiExchangeSummary[] {
+      const store = tryEnsureDb()
+      if (!store) return []
+      try {
+        return store.listAiExchangeSummaries({ botId })
+      } catch (error) {
+        log.warn('failed to list persisted bot AI exchange summaries', { botId, error })
+        return []
+      }
+    },
+    clearPersistedAiExchanges(botId?: string): number {
+      const store = tryEnsureDb()
+      if (!store) return 0
+      try {
+        return store.clearAiExchanges(botId)
+      } catch (error) {
+        log.warn('failed to clear persisted bot AI exchanges', { botId, error })
+        return 0
       }
     },
     async syncSettings(ai: AiSettings) {

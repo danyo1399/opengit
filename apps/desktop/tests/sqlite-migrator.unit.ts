@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v14 matching BOTS_SCHEMA_VERSION = 14 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(14)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+  it('exports BOTS_MIGRATIONS v1..v15 matching BOTS_SCHEMA_VERSION = 15 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(15)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -666,6 +666,7 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(BOTS_MIGRATIONS.find((m) => m.version === 12)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 13)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 14)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 15)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -688,7 +689,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(14)
+    expect(db.getSchemaVersion()).toBe(15)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -703,6 +704,7 @@ describe('bots.sqlite integration with migration framework', () => {
       '11->12',
       '12->13',
       '13->14',
+      '14->15',
     ])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')

@@ -17,6 +17,8 @@ export interface ActivityEntry {
   repoPath: string | null
   /** Bot identifier when `scope === 'bot'`. */
   botId?: string | null
+  /** Opaque exchange identifier when this entry summarizes a persisted bot AI request/response exchange. */
+  aiExchangeId?: string | null
   /** Epoch milliseconds. */
   at: number
   label: string

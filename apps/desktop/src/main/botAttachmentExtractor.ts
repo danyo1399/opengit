@@ -18,7 +18,7 @@ import {
   type BotAttachmentExtractionStatus,
   type BotAttachmentRecord,
 } from '../shared/bots'
-import type { AiBackend } from './aiBackend'
+import type { AiBackend, AiExchangeTraceSink } from './aiBackend'
 
 export const DEFAULT_EXTRACTOR_TIMEOUT_MS = 30_000
 export const DEFAULT_EXTRACTOR_MAX_BUFFER = 16 * 1024 * 1024
@@ -254,6 +254,8 @@ export interface DescribeImageDeps {
   preferredModel?: AgentModelInfo | null
   prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
   timeoutMs?: number
+  /** Optional read-only trace sink to record bot image-description `complete` exchanges. */
+  traceSink?: AiExchangeTraceSink
 }
 
 async function resolveVisionModel(
@@ -311,6 +313,15 @@ export async function describeImageAttachment(
         images: [{ type: 'image', data: imagePayload.data, mimeType: imagePayload.mimeType }],
         model: { provider: visionModel.provider, id: visionModel.id },
         timeoutMs,
+        ...(deps.traceSink
+          ? {
+              trace: {
+                source: 'image_description',
+                sink: deps.traceSink,
+                imageLabels: [record.originalName],
+              },
+            }
+          : {}),
       })
       const description = result.text.trim()
       if (description) {
