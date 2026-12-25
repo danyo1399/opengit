@@ -89,14 +89,14 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, cli_agents, cli_agent_messages, cli_agent_sync_state, and required indexes via migrateDatabase() v2', async () => {
+  it('creates event_streams, events, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, and required indexes via migrateDatabase() v3', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(2)
-    expect(handle.getSchemaVersion()).toBe(2)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(3)
+    expect(handle.getSchemaVersion()).toBe(3)
     expect(handle.getJournalMode()).toBe('wal')
 
     const inspect = openSqliteConnection(dbPath)
@@ -105,7 +105,7 @@ describe('main/db/opengitDb schema & migration integration', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
       .all()
       .map((row) => String(row.name))
-    expect(tables).toEqual(['cli_agent_messages', 'cli_agent_sync_state', 'cli_agents', 'event_streams', 'events'])
+    expect(tables).toEqual(['cli_agent_messages', 'cli_agent_sync_state', 'cli_agents', 'event_streams', 'events', 'queue_messages'])
 
     const indexes = inspect
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name ASC")
@@ -117,6 +117,10 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'idx_cli_agents_repo',
       'idx_cli_agents_status',
       'idx_events_stream_seq',
+      'idx_queue_claim',
+      'idx_queue_dedupe_active',
+      'idx_queue_mutex_claimed',
+      'idx_queue_partition',
     ])
 
     // Verify CHECK (status IN ('idle', 'working')) constraint at the SQLite level.

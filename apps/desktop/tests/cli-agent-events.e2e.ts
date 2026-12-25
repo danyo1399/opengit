@@ -141,7 +141,7 @@ describe('opengit.sqlite CLI agent event persistence E2E', () => {
     const check = openSqliteConnection(dbPath)
     let maxSeq = 0
     try {
-      expect(getUserVersion(check)).toBe(2)
+      expect(getUserVersion(check)).toBe(3)
       const streamRow = check.prepare('SELECT stream_id, kind FROM event_streams WHERE stream_id = ?').get(exitedAgent!.id)
       expect(streamRow).toEqual({ stream_id: exitedAgent!.id, kind: 'cli_agent' })
 

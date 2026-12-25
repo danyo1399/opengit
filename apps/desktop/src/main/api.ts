@@ -1,4 +1,5 @@
 import { app as electronApp, BrowserWindow } from 'electron'
+import { appendFileSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
@@ -40,7 +41,10 @@ import { createMcpService, type McpService } from './mcp'
 import { createSecretsStore } from './secrets'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
-import { recordActivityError, setExtendedActivityLog } from './activity'
+import { recordActivity, recordActivityError, setExtendedActivityLog } from './activity'
+import { recordDatabaseAlert } from './db/alerts'
+import { createSharedOpengitDb } from './db/opengitDb'
+import { createQueuesService, type QueuesService } from './queues'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit } from './tooling'
@@ -52,7 +56,9 @@ const log = logger('app')
 
 export interface ApiHandle {
   repos: RepoManager
-  /** Stop watching every repository, e.g. when the app quits. */
+  /** Durable message queues service backed by `opengit.sqlite`. */
+  queues: QueuesService
+  /** Stop watching every repository and shut down background services cleanly. */
   shutdown: () => void
 }
 
@@ -134,8 +140,76 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
+  const sharedOpengitDb = createSharedOpengitDb({
+    filePath: () => path.join(activeProfileDataDir(), 'opengit.sqlite'),
+    log: (message) => log.info(message),
+    afterMigrate: (from, to) => {
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: Date.now(),
+        label: 'Database migration',
+        detail: `opengit v${from} → v${to}`,
+        durationMs: 0,
+        ok: true,
+        error: '',
+      })
+    },
+    onAlert: (alert) => recordDatabaseAlert(alert),
+  })
+  sharedOpengitDb.open()
+
+  // Initialize durable queues before feature services so they can register consumers
+  // in phase 1 before `queues.start()` launches recovery and worker loops in phase 2.
+  const queues = createQueuesService({
+    sharedDb: sharedOpengitDb,
+  })
+  const testQueueConsumerLog = process.env.OPENGIT_TEST_QUEUE_CONSUMER_LOG
+  if (testQueueConsumerLog) {
+    const testQueueName = process.env.OPENGIT_TEST_QUEUE_NAME?.trim() || 'test.e2e'
+    queues.consume<{ holdMs?: number; [key: string]: unknown }>(
+      testQueueName,
+      async (message, ctx) => {
+        const holdMs =
+          message.payload && typeof message.payload === 'object' && typeof message.payload.holdMs === 'number'
+            ? message.payload.holdMs
+            : 0
+        if (holdMs > 0) {
+          await new Promise<void>((resolve) => {
+            const onAbort = (): void => {
+              clearTimeout(timer)
+              resolve()
+            }
+            const timer = setTimeout(() => {
+              ctx.signal.removeEventListener('abort', onAbort)
+              resolve()
+            }, holdMs)
+            ctx.signal.addEventListener('abort', onAbort, { once: true })
+          })
+          if (ctx.signal.aborted) return
+        }
+        mkdirSync(path.dirname(testQueueConsumerLog), { recursive: true })
+        appendFileSync(
+          testQueueConsumerLog,
+          `${JSON.stringify({
+            id: message.id,
+            queue: message.queue,
+            partitionKey: message.partitionKey,
+            payload: message.payload,
+            attempts: message.attempts,
+            maxAttempts: message.maxAttempts,
+            at: Date.now(),
+          })}\n`,
+          'utf8',
+        )
+      },
+      { concurrency: 2, leaseMs: 30_000, maxAttempts: 3 },
+    )
+  }
+
   const cliAgentsService = createCliAgentsService({
     dataDir: () => activeProfileDataDir(),
+    sharedDb: sharedOpengitDb,
     emitEvent: broadcast,
   })
   cliAgentsService.setRecordingEnabled(initialSettings.agents.recordConversations)
@@ -348,11 +422,14 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     events: cliAgentsService.eventsApi,
     cliAgents: cliAgentsService.cliAgentsApi,
     database: databaseService.api,
+    queues: queues.api,
   }
 
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
+  // Phase 2 startup: recover prior claims, prune expired terminal rows, and start registered consumers.
+  queues.start()
   updaterRef.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
@@ -365,6 +442,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   return {
     repos,
+    queues,
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
       updaterRef?.stop()
@@ -372,7 +450,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopAzureTokenRefreshTimer()
       terminal.shutdown()
       setAgentStatusListener(null)
+      queues.shutdown()
       cliAgentsService.shutdown()
+      sharedOpengitDb.close()
       databaseService.shutdown()
       liveServer.shutdown()
       chat.shutdown()

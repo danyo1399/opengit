@@ -212,6 +212,7 @@ import type {
   McpSignOutResult,
   McpTestConnectionResult,
 } from './mcp'
+import type { QueuesApi } from './queues'
 
 export interface OpenTerminalOptions {
   /** Shell command to execute once the terminal opens in `repoPath` (e.g. starting an AI coding agent). */
@@ -1149,6 +1150,7 @@ export interface OpenGitApi {
   events: EventStreamApi
   cliAgents: CliAgentsApi
   database: DatabaseApi
+  queues: QueuesApi
 }
 
 /**

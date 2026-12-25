@@ -22,9 +22,10 @@ import {
   type StoredEvent,
 } from '../../shared/cliAgents'
 import { migrateDatabase, type Migration, type MigratorOptions } from './migrator'
+import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 2
+export const OPENGIT_SCHEMA_VERSION = 3
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -115,6 +116,43 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
 
         ALTER TABLE cli_agents ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE cli_agents ADD COLUMN last_message_at INTEGER;
+      `)
+    },
+  },
+  {
+    version: 3,
+    description: 'Create queue_messages durable queue table and indexes',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS queue_messages (
+          id            TEXT PRIMARY KEY,
+          queue         TEXT NOT NULL,
+          partition_key TEXT,
+          payload       TEXT NOT NULL,
+          dedupe_key    TEXT,
+          mutex_key     TEXT,
+          priority      INTEGER NOT NULL DEFAULT 0,
+          available_at  INTEGER NOT NULL,
+          state         TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'acked', 'dead')),
+          attempts      INTEGER NOT NULL DEFAULT 0,
+          max_attempts  INTEGER NOT NULL DEFAULT 5,
+          lease_until   INTEGER,
+          claimed_by    TEXT,
+          last_error    TEXT,
+          created_at    INTEGER NOT NULL,
+          updated_at    INTEGER NOT NULL,
+          acked_at      INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_queue_claim
+          ON queue_messages(queue, state, available_at, priority, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedupe_active
+          ON queue_messages(queue, dedupe_key)
+          WHERE dedupe_key IS NOT NULL AND state IN ('queued', 'claimed');
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_mutex_claimed
+          ON queue_messages(queue, mutex_key)
+          WHERE mutex_key IS NOT NULL AND state = 'claimed';
+        CREATE INDEX IF NOT EXISTS idx_queue_partition
+          ON queue_messages(queue, partition_key, id);
       `)
     },
   },
@@ -690,6 +728,8 @@ export const cliAgentProjector: StreamProjector = {
 
 export interface OpengitDb {
   readonly filePath: string
+  /** Underlying SQLite connection shared by co-located `opengit.sqlite` services. */
+  readonly rawDb: SqliteDatabase
   getJournalMode(): string
   getSchemaVersion(): number
   registerProjector(projector: StreamProjector): void
@@ -831,6 +871,7 @@ export function createOpengitDbHandle(
 
   return {
     filePath,
+    rawDb: db,
     getJournalMode() {
       const row = db.prepare('PRAGMA journal_mode').get()
       return String(row?.journal_mode ?? '').toLowerCase()
@@ -1157,5 +1198,102 @@ export function openOpengitDb(filePath: string, options: OpenOpengitDbOptions = 
       // Ignore close failures after open/migrate error.
     }
     throw error
+  }
+}
+
+export interface SharedOpengitDb {
+  /** Open (if not already open) and return the managed `OpengitDb` handle, or `null` when degraded or closed. */
+  open(): OpengitDb | null
+  /** Return the current handle (opening lazily if needed), or `null` when degraded or closed. */
+  get(): OpengitDb | null
+  /** Return the underlying `SqliteDatabase` (opening lazily if needed), or `null` when degraded or closed. */
+  getRawDb(): SqliteDatabase | null
+  /** Return the latched degraded state if `opengit.sqlite` failed to open/migrate. */
+  getDegraded(): ManagedDatabaseDegradedState | null
+  /** Whether the shared handle has been closed. */
+  isClosed(): boolean
+  /** Close the shared `opengit.sqlite` connection cleanly. */
+  close(): void
+}
+
+export interface CreateSharedOpengitDbOptions {
+  /** Function returning the full path to `opengit.sqlite` (e.g. `path.join(activeProfileDataDir(), 'opengit.sqlite')`). */
+  filePath: () => string
+  backup?: OpenManagedDatabaseOptions<OpengitDb>['backup']
+  afterMigrate?: OpenManagedDatabaseOptions<OpengitDb>['afterMigrate']
+  onAlert?: OpenManagedDatabaseOptions<OpengitDb>['onAlert']
+  log?: OpenManagedDatabaseOptions<OpengitDb>['log']
+  now?: () => number
+}
+
+/**
+ * Create a single shared, managed `opengit.sqlite` lifecycle holder so multiple
+ * main-process services (queues, CLI agents, future events/jobs/workflows) share
+ * one connection, one migration pass, and one degraded-mode latch.
+ */
+export function createSharedOpengitDb(options: CreateSharedOpengitDbOptions): SharedOpengitDb {
+  const now = options.now ?? Date.now
+  const log = options.log ?? (() => undefined)
+  let handle: OpengitDb | null = null
+  let degraded: ManagedDatabaseDegradedState | null = null
+  let closed = false
+
+  function ensureOpen(): OpengitDb | null {
+    if (closed) return null
+    if (handle) return handle
+    if (degraded) return null
+
+    const managed = openManagedDatabase<OpengitDb>(options.filePath(), {
+      name: 'opengit',
+      migrations: OPENGIT_MIGRATIONS,
+      maxKnownVersion: OPENGIT_SCHEMA_VERSION,
+      createHandle: (conn, fp) => createOpengitDbHandle(conn, fp, { now }),
+      backup: options.backup ?? { mode: 'destructive-only' },
+      now,
+      log,
+      afterMigrate: options.afterMigrate,
+      onAlert: options.onAlert,
+    })
+
+    if (!managed.ok) {
+      degraded = managed.degraded
+      return null
+    }
+
+    handle = managed.value
+    try {
+      const recovered = handle.recoverProjections()
+      if (recovered.replayed > 0) {
+        log(`recovered opengit.sqlite projections from event log (replayed=${recovered.replayed})`)
+      }
+    } catch (error) {
+      log(`failed to replay lagging opengit.sqlite projections: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return handle
+  }
+
+  return {
+    open: ensureOpen,
+    get: ensureOpen,
+    getRawDb() {
+      return ensureOpen()?.rawDb ?? null
+    },
+    getDegraded() {
+      return degraded
+    },
+    isClosed() {
+      return closed
+    },
+    close() {
+      closed = true
+      if (handle) {
+        try {
+          handle.close()
+        } catch {
+          // Ignore close failures during shutdown.
+        }
+        handle = null
+      }
+    },
   }
 }

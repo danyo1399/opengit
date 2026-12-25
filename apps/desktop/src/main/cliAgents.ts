@@ -46,6 +46,7 @@ import {
   createOpengitDbHandle,
   type AppendEventInput,
   type OpengitDb,
+  type SharedOpengitDb,
 } from './db/opengitDb'
 import {
   openManagedDatabase,
@@ -94,6 +95,8 @@ export interface CliAgentTerminalHooks {
 export interface CreateCliAgentsServiceOptions {
   /** Active profile data directory holding `opengit.sqlite`. */
   dataDir: () => string
+  /** Optional shared `opengit.sqlite` holder owned by `startApi()` so services share one connection. */
+  sharedDb?: SharedOpengitDb
   /** Broadcaster override for unit tests outside Electron. */
   emitEvent?: (event: 'events:batch', payload: EventBatch) => void
   /** Pre-migration backup options for `opengit.sqlite`. */
@@ -298,8 +301,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     })
   }
 
+  function currentDegradedState(): ManagedDatabaseDegradedState | null {
+    return options.sharedDb ? options.sharedDb.getDegraded() : degradedState
+  }
+
   function tryEnsureDb(): OpengitDb | null {
     if (closed) return null
+    if (options.sharedDb) {
+      return options.sharedDb.get()
+    }
     if (db) return db
     if (degradedState) return null
 
@@ -356,7 +366,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (closed) throw new Error('CLI agents service has shut down.')
     const store = tryEnsureDb()
     if (!store) {
-      throw new Error(degradedErrorMessage(degradedState!))
+      const degraded = currentDegradedState()
+      throw new Error(degraded ? degradedErrorMessage(degraded) : 'opengit database is unavailable.')
     }
     return store
   }
@@ -1033,10 +1044,11 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     async snapshot(filter?: CliAgentListFilter) {
       const store = tryEnsureDb()
       if (!store) {
+        const degraded = currentDegradedState()
         return {
           watermark: 0,
           agents: [],
-          ...(degradedState ? { degraded: degradedInfoOf(degradedState) } : {}),
+          ...(degraded ? { degraded: degradedInfoOf(degraded) } : {}),
         }
       }
       return { ...store.getCliAgentsSnapshot(filter), degraded: null }

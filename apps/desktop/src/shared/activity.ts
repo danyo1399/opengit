@@ -81,6 +81,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   events: 'Events',
   cliAgents: 'CLI Agents',
   database: 'Database',
+  queues: 'Queues',
 }
 
 const PATH_FIRST_ARG_METHODS: ReadonlySet<string> = new Set([
