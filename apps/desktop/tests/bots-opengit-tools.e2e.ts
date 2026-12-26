@@ -305,6 +305,94 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
         return json(200, { merged: true, sha: '9'.repeat(40) })
       }
 
+      const parsedUrl = new URL(url, 'http://127.0.0.1')
+      const workflowRuns = [
+        {
+          id: 9001,
+          run_number: 48,
+          run_attempt: 1,
+          name: 'CI',
+          display_title: 'Add alpha feature',
+          status: 'completed',
+          conclusion: 'failure',
+          event: 'push',
+          head_branch: 'feature/alpha',
+          head_sha: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+          actor: { login: 'ada', avatar_url: '' },
+          run_started_at: '2026-12-26T10:00:00Z',
+          created_at: '2026-12-26T09:59:55Z',
+          updated_at: '2026-12-26T10:02:15Z',
+          html_url: 'https://github.com/octocat/demo/actions/runs/9001',
+        },
+        {
+          id: 9000,
+          run_number: 47,
+          run_attempt: 1,
+          name: 'CI',
+          display_title: 'Initial demo commit',
+          status: 'completed',
+          conclusion: 'success',
+          event: 'push',
+          head_branch: 'main',
+          head_sha: '1111111222222233333334444444555555566666',
+          actor: { login: 'linus', avatar_url: '' },
+          run_started_at: '2026-12-26T09:00:00Z',
+          created_at: '2026-12-26T08:59:55Z',
+          updated_at: '2026-12-26T09:01:00Z',
+          html_url: 'https://github.com/octocat/demo/actions/runs/9000',
+        },
+      ]
+
+      if (parsedUrl.pathname === '/repos/octocat/demo/actions/runs' && method === 'GET') {
+        const branchFilter = parsedUrl.searchParams.get('branch')
+        const runs = branchFilter ? workflowRuns.filter((run) => run.head_branch === branchFilter) : workflowRuns
+        return json(200, { workflow_runs: runs })
+      }
+
+      const runMatch = /^\/repos\/octocat\/demo\/actions\/runs\/(\d+)$/.exec(parsedUrl.pathname)
+      if (runMatch && method === 'GET') {
+        const run = workflowRuns.find((entry) => entry.id === Number(runMatch[1]))
+        if (!run) return json(404, { message: 'Not found' })
+        return json(200, run)
+      }
+
+      const jobsMatch = /^\/repos\/octocat\/demo\/actions\/runs\/(\d+)\/jobs$/.exec(parsedUrl.pathname)
+      if (jobsMatch && method === 'GET') {
+        if (Number(jobsMatch[1]) !== 9001) return json(200, { jobs: [] })
+        return json(200, {
+          jobs: [
+            {
+              id: 501,
+              name: 'unit-tests',
+              status: 'completed',
+              conclusion: 'failure',
+              started_at: '2026-12-26T10:00:05Z',
+              completed_at: '2026-12-26T10:02:10Z',
+              runner_name: 'ubuntu-latest-4',
+              html_url: 'https://github.com/octocat/demo/actions/runs/9001/job/501',
+              steps: [
+                {
+                  name: 'Checkout',
+                  number: 1,
+                  status: 'completed',
+                  conclusion: 'success',
+                  started_at: '2026-12-26T10:00:05Z',
+                  completed_at: '2026-12-26T10:00:12Z',
+                },
+                {
+                  name: 'Run vitest',
+                  number: 2,
+                  status: 'completed',
+                  conclusion: 'failure',
+                  started_at: '2026-12-26T10:00:12Z',
+                  completed_at: '2026-12-26T10:02:10Z',
+                },
+              ],
+            },
+          ],
+        })
+      }
+
       return json(404, { message: `Unhandled fake GitHub route: ${method} ${url}` })
     })().catch((error: unknown) => {
       res.writeHead(500, { 'Content-Type': 'application/json' })
@@ -366,6 +454,8 @@ describe('Bots OpenGit read and action tools E2E', () => {
       { name: 'git_search_history', args: { repoPath: fixture.dir, rev: 'feature/alpha', query: 'alpha' } },
       { name: 'git_show_commit', args: { repoPath: fixture.dir, rev: 'feature/alpha' } },
       { name: 'view_issue', args: { repoPath: fixture.dir, issue: 7 } },
+      { name: 'list_workflow_runs', args: { repoPath: fixture.dir, branch: 'feature/alpha' } },
+      { name: 'view_workflow_run', args: { repoPath: fixture.dir, runId: 9001 } },
     ]
     let lastCalled = ''
 
@@ -413,6 +503,14 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(toolOutputs.git_show_commit).toContain('+alpha value')
     expect(toolOutputs.view_issue).toContain('Broken login button')
     expect(toolOutputs.view_issue).toContain('Reproduced locally.')
+    expect(toolOutputs.list_workflow_runs).toContain('CI #48')
+    expect(toolOutputs.list_workflow_runs).toContain('id: 9001')
+    expect(toolOutputs.list_workflow_runs).toContain('feature/alpha')
+    expect(toolOutputs.list_workflow_runs).not.toContain('id: 9000')
+    expect(toolOutputs.view_workflow_run).toContain('unit-tests')
+    expect(toolOutputs.view_workflow_run).toContain('ubuntu-latest-4')
+    expect(toolOutputs.view_workflow_run).toContain('Run vitest')
+    expect(toolOutputs.view_workflow_run).toContain('completed (failure)')
 
     // Tool-call chips are hidden by default until revealed, and then visibly attribute each call to the bot.
     expect(await page.getByTestId('bot-tool').count()).toBe(0)

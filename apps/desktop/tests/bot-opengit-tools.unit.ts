@@ -5,7 +5,16 @@ import path from 'node:path'
 import * as core from '@opengit/core/git'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
-import type { Issue, IssueDetails, PullRequestDetails, RecentRepo } from '../src/shared/types'
+import type {
+  Issue,
+  IssueDetails,
+  PullRequestDetails,
+  RecentRepo,
+  WorkflowJob,
+  WorkflowRun,
+  WorkflowRunDetails,
+} from '../src/shared/types'
+import { isToolAllowedByPermissions, WORKFLOW_DEFAULT_PERMISSIONS } from '../src/shared/workflows'
 import { activityLog, clearActivity } from '../src/main/activity'
 import {
   OPENGIT_ACTION_TOOL_NAMES,
@@ -99,6 +108,72 @@ function makePullRequest(overrides: Partial<PullRequestDetails> = {}): PullReque
   }
 }
 
+function makeWorkflowRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
+  const startedAt = Date.parse('2026-12-26T10:00:00.000Z')
+  const updatedAt = Date.parse('2026-12-26T10:02:15.000Z')
+  return {
+    id: 9001,
+    runNumber: 48,
+    attempt: 1,
+    name: 'CI',
+    title: 'Fix login retry',
+    status: 'completed',
+    conclusion: 'success',
+    event: 'push',
+    branch: 'main',
+    sha: 'abcdef1234567890abcdef1234567890abcdef12',
+    actor: 'ada',
+    actorAvatarUrl: '',
+    startedAt,
+    createdAt: startedAt - 5_000,
+    updatedAt,
+    url: 'https://github.com/octocat/demo/actions/runs/9001',
+    ...overrides,
+  }
+}
+
+function makeWorkflowJob(overrides: Partial<WorkflowJob> = {}): WorkflowJob {
+  const startedAt = Date.parse('2026-12-26T10:00:05.000Z')
+  const completedAt = Date.parse('2026-12-26T10:01:20.000Z')
+  return {
+    id: 501,
+    name: 'test',
+    status: 'completed',
+    conclusion: 'success',
+    startedAt,
+    completedAt,
+    runnerName: 'GitHub Actions 4',
+    url: 'https://github.com/octocat/demo/actions/runs/9001/job/501',
+    steps: [
+      {
+        name: 'Checkout',
+        number: 1,
+        status: 'completed',
+        conclusion: 'success',
+        startedAt,
+        completedAt: startedAt + 4_000,
+      },
+      {
+        name: 'Run tests',
+        number: 2,
+        status: 'completed',
+        conclusion: 'success',
+        startedAt: startedAt + 4_000,
+        completedAt,
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function makeWorkflowRunDetails(overrides: Partial<WorkflowRunDetails> = {}): WorkflowRunDetails {
+  const base = makeWorkflowRun(overrides)
+  return {
+    ...base,
+    jobs: overrides.jobs ?? [makeWorkflowJob()],
+  }
+}
+
 async function createTestRepo(profileGitconfigPath?: string): Promise<{ dir: string; secondSha: string }> {
   const dir = await makeTempDir('opengit-bot-tools-repo-')
   const baseEnv: Record<string, string> = {
@@ -156,8 +231,15 @@ function makeStubApp(overrides: Partial<CreateOpenGitBotToolsOptions['app']> = {
   }
 }
 
-function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOptions['github']> & { state: { issue: IssueDetails; pr: PullRequestDetails } } {
-  const state = { issue: makeIssue({ number: 7, labels: ['bug'] }), pr: makePullRequest({ number: 12 }) }
+function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOptions['github']> & {
+  state: { issue: IssueDetails; pr: PullRequestDetails; workflowRuns: WorkflowRun[]; workflowRunDetails: WorkflowRunDetails }
+} {
+  const state = {
+    issue: makeIssue({ number: 7, labels: ['bug'] }),
+    pr: makePullRequest({ number: 12 }),
+    workflowRuns: [makeWorkflowRun()],
+    workflowRunDetails: makeWorkflowRunDetails(),
+  }
   return {
     state,
     connection: vi.fn(async () => ({ ready: connected, reason: connected ? '' : 'Not signed in to GitHub.', slug: 'octocat/demo', login: connected ? 'ada' : '' })),
@@ -192,6 +274,10 @@ function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOpti
       state.pr = { ...state.pr, state: 'merged' }
       return state.pr
     }),
+    listWorkflowRuns: vi.fn(async (_repo, branch) =>
+      branch ? state.workflowRuns.filter((run) => run.branch === branch) : state.workflowRuns,
+    ),
+    viewWorkflowRun: vi.fn(async (_repo, runId) => ({ ...state.workflowRunDetails, id: runId })),
   }
 }
 
@@ -288,6 +374,9 @@ describe('OpenGit bot tool policy and registration', () => {
     expect(registry.get('search_repositories')).toBeUndefined()
     expect(OPENGIT_READ_TOOL_NAMES).not.toContain('search_repositories')
     expect(OPENGIT_READ_TOOL_NAMES).toContain('get_repository_info')
+    expect(OPENGIT_READ_TOOL_NAMES).toContain('list_workflow_runs')
+    expect(OPENGIT_READ_TOOL_NAMES).toContain('view_workflow_run')
+    expect(OPENGIT_READ_TOOL_NAMES).toHaveLength(12)
 
     for (const name of OPENGIT_READ_TOOL_NAMES) {
       const entry = registry.get(name)
@@ -295,6 +384,7 @@ describe('OpenGit bot tool policy and registration', () => {
       expect(entry?.approval).toBe('none')
       expect(entry?.mutating).toBe(false)
       expect(entry?.readOnlySafe).toBe(true)
+      expect(isToolAllowedByPermissions(WORKFLOW_DEFAULT_PERMISSIONS, name, 'opengit-read')).toBe(true)
       const policy = registry.evaluatePolicy(name, {}, { botId: 'b1' })
       expect(policy).toMatchObject({
         decision: 'allow',
@@ -303,6 +393,12 @@ describe('OpenGit bot tool policy and registration', () => {
         mutating: false,
       })
     }
+
+    const toolSet = registry.buildSessionToolSet({ botId: 'b1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('list_workflow_runs')
+    expect(toolSet.activeTools).toContain('view_workflow_run')
+    expect(toolSet.readOnlyTools).toContain('list_workflow_runs')
+    expect(toolSet.readOnlyTools).toContain('view_workflow_run')
 
     for (const name of OPENGIT_ACTION_TOOL_NAMES) {
       const entry = registry.get(name)
@@ -980,6 +1076,429 @@ describe('opengit-read tools', () => {
     const res = await registry.executeTool('view_issue', { repoPath: dir, issue: 7 }, makeCtx())
     expect(res.isError).toBe(true)
     expect(res.text).toContain('Not signed in to GitHub.')
+  })
+
+  it('list_workflow_runs lists runs across statuses and conclusions, supports branch filtering, empty states, truncation, errors, and abort', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx()
+
+    // Tool metadata and summary formatting.
+    const entry = registry.get('list_workflow_runs')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'list_workflow_runs',
+      label: 'List workflow runs',
+      category: 'opengit-read',
+      approval: 'none',
+      readOnlySafe: true,
+      mutating: false,
+    })
+    if (entry?.kind === 'custom') {
+      expect(entry.tool.promptSnippet).toBeTruthy()
+      expect(entry.tool.promptSnippet).not.toContain('\n')
+      expect(entry.tool.description).toMatch(/workflow runs/i)
+      expect(entry.tool.summarize?.({ repoPath: dir })).toBe(path.basename(dir))
+      expect(entry.tool.summarize?.({ repoPath: dir, branch: 'feat/ci' })).toBe(`${path.basename(dir)} feat/ci`)
+    }
+
+    // Populate runs covering queued, in_progress, and all completed conclusions.
+    const started = Date.parse('2026-12-26T10:00:00.000Z')
+    github.state.workflowRuns = [
+      makeWorkflowRun({
+        id: 1001,
+        runNumber: 50,
+        attempt: 1,
+        name: 'CI',
+        title: 'Queued build',
+        status: 'queued',
+        conclusion: null,
+        event: 'push',
+        branch: 'main',
+        sha: '1111111abcdef',
+        actor: 'ada',
+        startedAt: 0,
+        createdAt: started,
+        updatedAt: started + 10_000,
+        url: 'https://github.com/octocat/demo/actions/runs/1001',
+      }),
+      makeWorkflowRun({
+        id: 1002,
+        runNumber: 49,
+        attempt: 2,
+        name: 'CI',
+        title: 'Running tests',
+        status: 'in_progress',
+        conclusion: null,
+        event: 'pull_request',
+        branch: 'feat/ci',
+        sha: '2222222abcdef',
+        actor: 'grace',
+        startedAt: started,
+        updatedAt: started + 45_000,
+        url: 'https://github.com/octocat/demo/actions/runs/1002',
+      }),
+      makeWorkflowRun({
+        id: 1003,
+        runNumber: 48,
+        attempt: 1,
+        name: 'CI',
+        title: 'Passing build',
+        status: 'completed',
+        conclusion: 'success',
+        branch: 'main',
+        sha: '3333333abcdef',
+        startedAt: started,
+        updatedAt: started + 135_000,
+        url: 'https://github.com/octocat/demo/actions/runs/1003',
+      }),
+      makeWorkflowRun({ id: 1004, runNumber: 47, status: 'completed', conclusion: 'failure', branch: 'main', title: 'Failed build' }),
+      makeWorkflowRun({ id: 1005, runNumber: 46, status: 'completed', conclusion: 'cancelled', branch: 'main', title: 'Cancelled build' }),
+      makeWorkflowRun({ id: 1006, runNumber: 45, status: 'completed', conclusion: 'skipped', branch: 'main', title: 'Skipped build' }),
+      makeWorkflowRun({ id: 1007, runNumber: 44, status: 'completed', conclusion: 'neutral', branch: 'main', title: 'Neutral build' }),
+      makeWorkflowRun({ id: 1008, runNumber: 43, status: 'completed', conclusion: 'timed_out', branch: 'main', title: 'Timed out build' }),
+      makeWorkflowRun({ id: 1009, runNumber: 42, status: 'completed', conclusion: 'other', branch: 'main', title: 'Other conclusion' }),
+    ]
+
+    // Unfiltered call.
+    const allRes = await registry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(allRes.isError).toBeFalsy()
+    expect(github.connection).toHaveBeenCalledWith(dir)
+    expect(github.listWorkflowRuns).toHaveBeenCalledWith(dir, undefined)
+    expect(allRes.text).toContain('Workflow runs (9):')
+    expect(allRes.text).toContain('[queued] CI #50 (id: 1001, attempt 1) — Queued build')
+    expect(allRes.text).toContain('created: 2026-12-26T10:00:00.000Z')
+    expect(allRes.text).toContain('[in_progress] CI #49 (id: 1002, attempt 2) — Running tests')
+    expect(allRes.text).toContain('branch: feat/ci | sha: 2222222 | event: pull_request | actor: grace')
+    expect(allRes.text).toContain('[completed (success)] CI #48 (id: 1003, attempt 1) — Passing build')
+    expect(allRes.text).toContain('duration: 2m 15s')
+    expect(allRes.text).toContain('url: https://github.com/octocat/demo/actions/runs/1003')
+    expect(allRes.text).toContain('[completed (failure)]')
+    expect(allRes.text).toContain('[completed (cancelled)]')
+    expect(allRes.text).toContain('[completed (skipped)]')
+    expect(allRes.text).toContain('[completed (neutral)]')
+    expect(allRes.text).toContain('[completed (timed_out)]')
+    expect(allRes.text).toContain('[completed (other)]')
+    expect(allRes.details).toEqual({
+      repoPath: dir,
+      branch: null,
+      count: 9,
+      runs: github.state.workflowRuns,
+    })
+
+    // Branch-filtered call.
+    const branchRes = await registry.executeTool('list_workflow_runs', { repoPath: dir, branch: 'feat/ci' }, ctx)
+    expect(branchRes.isError).toBeFalsy()
+    expect(github.listWorkflowRuns).toHaveBeenLastCalledWith(dir, 'feat/ci')
+    expect(branchRes.text).toContain('Workflow runs (1, branch: feat/ci):')
+    expect(branchRes.text).toContain('id: 1002')
+    expect(branchRes.details).toEqual({
+      repoPath: dir,
+      branch: 'feat/ci',
+      count: 1,
+      runs: [github.state.workflowRuns[1]],
+    })
+
+    // Empty result with branch and without branch.
+    const emptyBranch = await registry.executeTool('list_workflow_runs', { repoPath: dir, branch: 'nonexistent' }, ctx)
+    expect(emptyBranch.isError).toBeFalsy()
+    expect(emptyBranch.text).toContain('No workflow runs found for branch "nonexistent"')
+    expect(emptyBranch.details).toEqual({ repoPath: dir, branch: 'nonexistent', count: 0, runs: [] })
+
+    github.state.workflowRuns = []
+    const emptyAll = await registry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(emptyAll.isError).toBeFalsy()
+    expect(emptyAll.text).toContain('No workflow runs found in')
+    expect(emptyAll.details).toEqual({ repoPath: dir, branch: null, count: 0, runs: [] })
+
+    // Output truncation on large lists.
+    github.state.workflowRuns = Array.from({ length: 130 }, (_, idx) =>
+      makeWorkflowRun({ id: 2000 + idx, runNumber: idx + 1, title: `Run ${idx + 1}` }),
+    )
+    const truncatedRes = await registry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(truncatedRes.isError).toBeFalsy()
+    expect(truncatedRes.text).toContain('[truncated]')
+    expect((truncatedRes.details as { count: number; runs: WorkflowRun[] }).count).toBe(130)
+
+    // Validation errors.
+    expect((await registry.executeTool('list_workflow_runs', {}, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_workflow_runs', { repoPath: '   ' }, ctx)).isError).toBe(true)
+
+    // Disconnected GitHub with custom reason and fallback reason.
+    vi.mocked(github.connection).mockResolvedValueOnce({
+      ready: false,
+      reason: 'Sign in to GitHub (github.enterprise.local).',
+      slug: 'acme/demo',
+      login: '',
+    })
+    const disconnectedReason = await registry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(disconnectedReason.isError).toBe(true)
+    expect(disconnectedReason.text).toContain('Sign in to GitHub (github.enterprise.local).')
+
+    vi.mocked(github.connection).mockResolvedValueOnce({ ready: false, reason: '', slug: null, login: '' })
+    const disconnectedFallback = await registry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(disconnectedFallback.isError).toBe(true)
+    expect(disconnectedFallback.text).toContain(`GitHub is not connected for ${dir}.`)
+
+    // Missing GitHub integration on options.
+    const noGhRegistry = new BotToolRegistry()
+    registerOpenGitBotTools(noGhRegistry, { repos, git, app: makeStubApp() })
+    const noGhRes = await noGhRegistry.executeTool('list_workflow_runs', { repoPath: dir }, ctx)
+    expect(noGhRes.isError).toBe(true)
+    expect(noGhRes.text).toContain('GitHub integration is not available.')
+
+    // Abort handling (before call and mid-call after connection check).
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const abortBefore = await registry.executeTool('list_workflow_runs', { repoPath: dir }, makeCtx({ signal: preAborted.signal }))
+    expect(abortBefore.details).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const listCallsBefore = vi.mocked(github.listWorkflowRuns).mock.calls.length
+    vi.mocked(github.connection).mockImplementationOnce(async () => {
+      midAbort.abort()
+      return { ready: true, reason: '', slug: 'octocat/demo', login: 'ada' }
+    })
+    const abortMid = await registry.executeTool('list_workflow_runs', { repoPath: dir }, makeCtx({ signal: midAbort.signal }))
+    expect(abortMid.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(github.listWorkflowRuns).mock.calls.length).toBe(listCallsBefore)
+
+    // Workflow catalog execution under default `opengit-read:*` permissions succeeds.
+    github.state.workflowRuns = [makeWorkflowRun({ id: 3001 })]
+    const wfRes = await registry.executeCatalogTool(
+      'list_workflow_runs',
+      { repoPath: dir },
+      {
+        actor: {
+          kind: 'workflow',
+          workflowId: 'wf-actions',
+          workflowName: 'Actions Inspector',
+          runId: 'wf-run-1',
+          authorKind: 'user',
+          authorBotId: null,
+          runAsBotId: null,
+        },
+        profileIdentity: ctx.profileIdentity,
+      },
+      { allowedPermissions: [...WORKFLOW_DEFAULT_PERMISSIONS], enforceWorkflowEligible: true },
+    )
+    expect(wfRes.isError).toBeFalsy()
+    expect(wfRes.text).toContain('id: 3001')
+
+    // Zero mutating activity-log entries emitted.
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('view_workflow_run formats run metadata, jobs, steps, edge fields, errors, abort, and workflow permissions', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx()
+
+    // Tool metadata and summarize.
+    const entry = registry.get('view_workflow_run')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'view_workflow_run',
+      label: 'View workflow run',
+      category: 'opengit-read',
+      approval: 'none',
+      readOnlySafe: true,
+      mutating: false,
+    })
+    if (entry?.kind === 'custom') {
+      expect(entry.tool.promptSnippet).toBeTruthy()
+      expect(entry.tool.promptSnippet).not.toContain('\n')
+      expect(entry.tool.description).toMatch(/jobs/i)
+      expect(entry.tool.summarize?.({ repoPath: dir, runId: 9001 })).toBe(`${path.basename(dir)} run 9001`)
+    }
+
+    // Run with multiple jobs in order: one with completed/failed/skipped steps, one with empty steps, one in-progress with edge fields.
+    const t0 = Date.parse('2026-12-26T11:00:00.000Z')
+    github.state.workflowRunDetails = makeWorkflowRunDetails({
+      id: 9001,
+      runNumber: 55,
+      attempt: 2,
+      name: 'Release CI',
+      title: 'Publish desktop build',
+      status: 'completed',
+      conclusion: 'failure',
+      event: 'workflow_dispatch',
+      branch: 'release/1.2',
+      sha: 'deadbeef1234567890abcdef1234567890abcdef',
+      actor: 'linus',
+      createdAt: t0 - 10_000,
+      startedAt: t0,
+      updatedAt: t0 + 185_000,
+      url: 'https://github.com/octocat/demo/actions/runs/9001',
+      jobs: [
+        makeWorkflowJob({
+          id: 701,
+          name: 'build-macos',
+          status: 'completed',
+          conclusion: 'failure',
+          startedAt: t0 + 5_000,
+          completedAt: t0 + 95_000,
+          runnerName: 'macos-15-arm64',
+          url: 'https://github.com/octocat/demo/actions/runs/9001/job/701',
+          steps: [
+            {
+              name: 'Checkout',
+              number: 1,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: t0 + 5_000,
+              completedAt: t0 + 10_000,
+            },
+            {
+              name: 'Run vitest',
+              number: 2,
+              status: 'completed',
+              conclusion: 'failure',
+              startedAt: t0 + 10_000,
+              completedAt: t0 + 95_000,
+            },
+            {
+              name: 'Upload artifacts',
+              number: 3,
+              status: 'completed',
+              conclusion: 'skipped',
+              startedAt: 0,
+              completedAt: 0,
+            },
+          ],
+        }),
+        makeWorkflowJob({
+          id: 702,
+          name: 'deploy-preview',
+          status: 'queued',
+          conclusion: null,
+          startedAt: 0,
+          completedAt: 0,
+          runnerName: '',
+          url: '',
+          steps: [],
+        }),
+      ],
+    })
+
+    const res = await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 9001 }, ctx)
+    expect(res.isError).toBeFalsy()
+    expect(github.connection).toHaveBeenCalledWith(dir)
+    expect(github.viewWorkflowRun).toHaveBeenCalledWith(dir, 9001)
+    expect(res.text).toContain('GitHub Actions run: Release CI #55 (id: 9001, attempt 2) — Publish desktop build')
+    expect(res.text).toContain('Status: completed (failure)')
+    expect(res.text).toContain('Branch: release/1.2')
+    expect(res.text).toContain('Commit: deadbee (deadbeef1234567890abcdef1234567890abcdef)')
+    expect(res.text).toContain('Event: workflow_dispatch')
+    expect(res.text).toContain('Actor: linus')
+    expect(res.text).toContain('Duration: 3m 5s')
+    expect(res.text).toContain('URL: https://github.com/octocat/demo/actions/runs/9001')
+    expect(res.text).toContain('Jobs (2):')
+    expect(res.text).toContain('- build-macos (id: 701) [completed (failure)]')
+    expect(res.text).toContain('runner: macos-15-arm64')
+    expect(res.text).toContain('duration: 1m 30s')
+    expect(res.text).toContain('url: https://github.com/octocat/demo/actions/runs/9001/job/701')
+    expect(res.text).toContain('1. Checkout [completed (success)] (5s,')
+    expect(res.text).toContain('2. Run vitest [completed (failure)] (1m 25s,')
+    expect(res.text).toContain('3. Upload artifacts [completed (skipped)]')
+    expect(res.text).toContain('- deploy-preview (id: 702) [queued]')
+    expect(res.text).toContain('Steps: none')
+    expect(res.text.indexOf('build-macos')).toBeLessThan(res.text.indexOf('deploy-preview'))
+    expect(res.details).toEqual({
+      repoPath: dir,
+      run: github.state.workflowRunDetails,
+    })
+
+    // Non-GitHub-style / sparse edge fields (runNumber 0, empty title/sha/actor/url, no jobs, unfinished status).
+    github.state.workflowRunDetails = makeWorkflowRunDetails({
+      id: 9002,
+      runNumber: 0,
+      attempt: 1,
+      name: '',
+      title: '',
+      status: 'in_progress',
+      conclusion: null,
+      event: '',
+      branch: '',
+      sha: '',
+      actor: '',
+      createdAt: 0,
+      startedAt: t0,
+      updatedAt: 0,
+      url: '',
+      jobs: [],
+    })
+    const sparse = await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 9002 }, ctx)
+    expect(sparse.isError).toBeFalsy()
+    expect(sparse.text).toContain('GitHub Actions run: Workflow (id: 9002, attempt 1)')
+    expect(sparse.text).toContain('Status: in_progress')
+    expect(sparse.text).toContain('Jobs: none')
+
+    // Validation errors for missing repoPath and invalid runId.
+    expect((await registry.executeTool('view_workflow_run', { runId: 9001 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('view_workflow_run', { repoPath: dir }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 0 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('view_workflow_run', { repoPath: dir, runId: -10 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 12.5 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 'not-a-number' }, ctx)).isError).toBe(true)
+
+    // Disconnected GitHub and missing run errors.
+    vi.mocked(github.connection).mockResolvedValueOnce({
+      ready: false,
+      reason: 'Not signed in to GitHub.',
+      slug: 'octocat/demo',
+      login: '',
+    })
+    const disconnected = await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 9001 }, ctx)
+    expect(disconnected.isError).toBe(true)
+    expect(disconnected.text).toContain('Not signed in to GitHub.')
+
+    vi.mocked(github.viewWorkflowRun).mockRejectedValueOnce(new Error('GitHub returned 404: Workflow run not found.'))
+    const missingRun = await registry.executeTool('view_workflow_run', { repoPath: dir, runId: 999999 }, ctx)
+    expect(missingRun.isError).toBe(true)
+    expect(missingRun.text).toContain('Workflow run not found')
+
+    // Abort handling.
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const abortBefore = await registry.executeTool(
+      'view_workflow_run',
+      { repoPath: dir, runId: 9001 },
+      makeCtx({ signal: preAborted.signal }),
+    )
+    expect(abortBefore.details).toMatchObject({ aborted: true })
+
+    // Workflow catalog execution under default `opengit-read:*` permissions succeeds.
+    const wfRes = await registry.executeCatalogTool(
+      'view_workflow_run',
+      { repoPath: dir, runId: 9002 },
+      {
+        actor: {
+          kind: 'workflow',
+          workflowId: 'wf-actions',
+          workflowName: 'Actions Inspector',
+          runId: 'wf-run-2',
+          authorKind: 'user',
+          authorBotId: null,
+          runAsBotId: null,
+        },
+        profileIdentity: ctx.profileIdentity,
+      },
+      { allowedPermissions: [...WORKFLOW_DEFAULT_PERMISSIONS], enforceWorkflowEligible: true },
+    )
+    expect(wfRes.isError).toBeFalsy()
+    expect(wfRes.text).toContain('id: 9002')
+
+    // Zero mutating activity-log entries emitted.
+    expect(activityLog('bot')).toHaveLength(0)
   })
 })
 

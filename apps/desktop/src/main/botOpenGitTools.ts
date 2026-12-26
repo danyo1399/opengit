@@ -12,6 +12,8 @@
  * - `view_issue`: view an issue/work item via GitHub, GitLab, Azure DevOps, or Jira.
  * - `list_issues`: list/search issues/work items via the connected forge integration.
  * - `view_pull_request`: view a GitHub pull request with checks, reviews, and merge methods.
+ * - `list_workflow_runs`: list recent GitHub Actions workflow runs for a repository, optionally filtered by branch.
+ * - `view_workflow_run`: view one GitHub Actions workflow run with its jobs and steps.
  *
  * Action tools (`category: 'opengit-action'`, allowed by default in full access mode, mutating):
  * - `create_issue`: create an issue/work item on GitHub, GitLab, Azure DevOps, or Jira.
@@ -40,7 +42,18 @@ import {
   type RepositoryMetadata,
 } from '../shared/repoMetadata'
 import { findRepoAlias } from '../shared/settings'
-import type { Issue, IssueDetails, MergeMethod, PullRequestDetails, RepoInfo, UpdateIssueInput } from '../shared/types'
+import type {
+  Issue,
+  IssueDetails,
+  MergeMethod,
+  PullRequestDetails,
+  RepoInfo,
+  UpdateIssueInput,
+  WorkflowJob,
+  WorkflowRun,
+  WorkflowRunDetails,
+  WorkflowStep,
+} from '../shared/types'
 import { BotToolRegistry, type BotTool, type BotToolContext, type BotToolResult } from './botToolRegistry'
 import {
   buildRepositoryMetadata,
@@ -63,6 +76,8 @@ export const OPENGIT_READ_TOOL_NAMES: readonly string[] = [
   'view_issue',
   'list_issues',
   'view_pull_request',
+  'list_workflow_runs',
+  'view_workflow_run',
 ]
 
 export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
@@ -120,6 +135,8 @@ export interface CreateOpenGitBotToolsOptions {
     | 'deleteIssue'
     | 'viewPullRequest'
     | 'mergePullRequest'
+    | 'listWorkflowRuns'
+    | 'viewWorkflowRun'
   >
   gitlab?: Pick<
     GitLabApi,
@@ -455,6 +472,138 @@ function formatPullRequestDetails(pr: PullRequestDetails): string {
     lines.push('', `Comments (${pr.comments.length}):`)
     for (const comment of pr.comments.slice(-10)) {
       lines.push(`- ${comment.author}: ${comment.body.trim()}`)
+    }
+  }
+
+  return truncateText(lines.join('\n')).text
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const totalSeconds = Math.round(ms / 1000)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (totalMinutes < 60) return seconds > 0 ? `${totalMinutes}m ${seconds}s` : `${totalMinutes}m`
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+}
+
+function formatWorkflowState(status: WorkflowRun['status'], conclusion: WorkflowRun['conclusion']): string {
+  if (status === 'completed') {
+    return conclusion ? `completed (${conclusion})` : 'completed'
+  }
+  return status
+}
+
+function formatWorkflowRunHeading(run: Pick<WorkflowRun, 'id' | 'name' | 'runNumber' | 'attempt' | 'title'>): string {
+  const workflowName = run.name.trim() || 'Workflow'
+  const runNumPart = run.runNumber > 0 ? ` #${run.runNumber}` : ''
+  const attempt = Number.isFinite(run.attempt) && run.attempt > 0 ? run.attempt : 1
+  const titlePart = run.title.trim() ? ` — ${run.title.trim()}` : ''
+  return `${workflowName}${runNumPart} (id: ${run.id}, attempt ${attempt})${titlePart}`
+}
+
+function formatWorkflowRunSummaryLine(run: WorkflowRun): string {
+  const state = formatWorkflowState(run.status, run.conclusion)
+  const heading = formatWorkflowRunHeading(run)
+  const metaParts: string[] = []
+  if (run.branch) metaParts.push(`branch: ${run.branch}`)
+  if (run.sha) metaParts.push(`sha: ${run.sha.slice(0, 7)}`)
+  if (run.event) metaParts.push(`event: ${run.event}`)
+  if (run.actor) metaParts.push(`actor: ${run.actor}`)
+  const started = formatDateIso(run.startedAt)
+  const updated = formatDateIso(run.updatedAt)
+  const created = formatDateIso(run.createdAt)
+  if (started) metaParts.push(`started: ${started}`)
+  else if (created) metaParts.push(`created: ${created}`)
+  if (updated) metaParts.push(`updated: ${updated}`)
+  if (run.status === 'completed' && run.startedAt > 0 && run.updatedAt >= run.startedAt) {
+    const dur = formatDurationMs(run.updatedAt - run.startedAt)
+    if (dur) metaParts.push(`duration: ${dur}`)
+  }
+
+  const lines: string[] = [`- [${state}] ${heading}`]
+  if (metaParts.length > 0) lines.push(`  ${metaParts.join(' | ')}`)
+  if (run.url) lines.push(`  url: ${run.url}`)
+  return lines.join('\n')
+}
+
+function formatWorkflowStepLine(step: WorkflowStep): string {
+  const state = formatWorkflowState(step.status, step.conclusion)
+  const timingParts: string[] = []
+  if (step.startedAt > 0 && step.completedAt > 0 && step.completedAt >= step.startedAt) {
+    const dur = formatDurationMs(step.completedAt - step.startedAt)
+    if (dur) timingParts.push(dur)
+  }
+  const started = formatDateIso(step.startedAt)
+  const completed = formatDateIso(step.completedAt)
+  if (started && completed) timingParts.push(`${started}..${completed}`)
+  else if (started) timingParts.push(`started ${started}`)
+  else if (completed) timingParts.push(`completed ${completed}`)
+  const timingSuffix = timingParts.length > 0 ? ` (${timingParts.join(', ')})` : ''
+  return `    ${step.number}. ${step.name} [${state}]${timingSuffix}`
+}
+
+function formatWorkflowJobLines(job: WorkflowJob): string[] {
+  const state = formatWorkflowState(job.status, job.conclusion)
+  const name = job.name.trim() || `Job #${job.id}`
+  const lines: string[] = [`- ${name} (id: ${job.id}) [${state}]`]
+  const metaParts: string[] = []
+  if (job.runnerName) metaParts.push(`runner: ${job.runnerName}`)
+  const started = formatDateIso(job.startedAt)
+  const completed = formatDateIso(job.completedAt)
+  if (started) metaParts.push(`started: ${started}`)
+  if (completed) metaParts.push(`completed: ${completed}`)
+  if (job.startedAt > 0 && job.completedAt > 0 && job.completedAt >= job.startedAt) {
+    const dur = formatDurationMs(job.completedAt - job.startedAt)
+    if (dur) metaParts.push(`duration: ${dur}`)
+  }
+  if (job.url) metaParts.push(`url: ${job.url}`)
+  if (metaParts.length > 0) lines.push(`  ${metaParts.join(' | ')}`)
+
+  if (job.steps.length === 0) {
+    lines.push('  Steps: none')
+  } else {
+    lines.push(`  Steps (${job.steps.length}):`)
+    for (const step of job.steps) {
+      lines.push(formatWorkflowStepLine(step))
+    }
+  }
+  return lines
+}
+
+function formatWorkflowRunDetails(run: WorkflowRunDetails): string {
+  const lines: string[] = [
+    `GitHub Actions run: ${formatWorkflowRunHeading(run)}`,
+    `Status: ${formatWorkflowState(run.status, run.conclusion)}`,
+  ]
+  if (run.branch) lines.push(`Branch: ${run.branch}`)
+  if (run.sha) {
+    const shortSha = run.sha.slice(0, 7)
+    lines.push(run.sha.length > 7 ? `Commit: ${shortSha} (${run.sha})` : `Commit: ${shortSha}`)
+  }
+  if (run.event) lines.push(`Event: ${run.event}`)
+  if (run.actor) lines.push(`Actor: ${run.actor}`)
+  const created = formatDateIso(run.createdAt)
+  const started = formatDateIso(run.startedAt)
+  const updated = formatDateIso(run.updatedAt)
+  if (created) lines.push(`Created: ${created}`)
+  if (started) lines.push(`Started: ${started}`)
+  if (updated) lines.push(`Updated: ${updated}`)
+  if (run.status === 'completed' && run.startedAt > 0 && run.updatedAt >= run.startedAt) {
+    const dur = formatDurationMs(run.updatedAt - run.startedAt)
+    if (dur) lines.push(`Duration: ${dur}`)
+  }
+  if (run.url) lines.push(`URL: ${run.url}`)
+
+  if (run.jobs.length === 0) {
+    lines.push('', 'Jobs: none')
+  } else {
+    lines.push('', `Jobs (${run.jobs.length}):`)
+    for (const job of run.jobs) {
+      lines.push(...formatWorkflowJobLines(job))
     }
   }
 
@@ -824,7 +973,7 @@ function summarizeRepoArg(args: unknown): string {
   return repoPath ? path.basename(repoPath) : ''
 }
 
-/** Build the 10 read-only OpenGit tools (`category: 'opengit-read'`). */
+/** Build the 12 read-only OpenGit tools (`category: 'opengit-read'`). */
 export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const listRepositoriesTool: BotTool = {
     name: 'list_repositories',
@@ -1656,6 +1805,117 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     },
   }
 
+  const listWorkflowRunsTool: BotTool = {
+    name: 'list_workflow_runs',
+    label: 'List workflow runs',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List recent GitHub Actions workflow runs for a repository, optionally filtered by branch',
+    description:
+      'List recent GitHub Actions workflow runs for a GitHub repository, optionally filtered to one branch, returning workflow name, run ID, run number, attempt, status, conclusion, display title, commit SHA, trigger event, branch, actor, timestamps/duration, and URL.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        branch: { type: 'string', description: 'Optional branch name filter (matches Actions sidebar "This branch" mode).' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const repo = stringParam(params.repoPath)
+      const branch = stringParam(params.branch)
+      return [repo ? path.basename(repo) : '', branch ?? ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const branch = stringParam(params.branch)
+      if (!options.github) return errorResult('GitHub integration is not available.')
+      const conn = await options.github.connection(repoPath)
+      if (ctx.signal?.aborted) return abortedResult()
+      if (!conn.ready) return errorResult(conn.reason || `GitHub is not connected for ${repoPath}.`, { repoPath }, repoPath)
+
+      const runs = await options.github.listWorkflowRuns(repoPath, branch)
+      if (ctx.signal?.aborted) return abortedResult()
+      if (runs.length === 0) {
+        return {
+          text: branch
+            ? `No workflow runs found for branch "${branch}" in ${repoPath}.`
+            : `No workflow runs found in ${repoPath}.`,
+          details: { repoPath, branch: branch ?? null, count: 0, runs: [] },
+          repoPath,
+        }
+      }
+
+      const header = branch
+        ? `Workflow runs (${runs.length}, branch: ${branch}):`
+        : `Workflow runs (${runs.length}):`
+      const lines = runs.map(formatWorkflowRunSummaryLine)
+      return {
+        text: truncateText(`${header}\n${lines.join('\n')}`).text,
+        details: { repoPath, branch: branch ?? null, count: runs.length, runs },
+        repoPath,
+      }
+    },
+  }
+
+  const viewWorkflowRunTool: BotTool = {
+    name: 'view_workflow_run',
+    label: 'View workflow run',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'View one GitHub Actions workflow run with its jobs, steps, status, timing, runner, and URLs',
+    description:
+      'Fetch details of one GitHub Actions workflow run by runId, including run metadata, jobs in order, runner names, step numbers/names/statuses/conclusions, timing, and URLs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        runId: {
+          type: 'integer',
+          description: 'Positive GitHub Actions workflow run database ID (from list_workflow_runs or a run URL).',
+          minimum: 1,
+        },
+      },
+      required: ['repoPath', 'runId'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const repo = stringParam(params.repoPath)
+      const runId = parsePositiveInt(params.runId)
+      return [repo ? path.basename(repo) : '', runId !== null ? `run ${runId}` : ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const runId = parsePositiveInt(params.runId)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (runId === null) return errorResult('Provide a valid positive workflow runId.')
+      if (!options.github) return errorResult('GitHub integration is not available.')
+      const conn = await options.github.connection(repoPath)
+      if (ctx.signal?.aborted) return abortedResult()
+      if (!conn.ready) return errorResult(conn.reason || `GitHub is not connected for ${repoPath}.`, { repoPath }, repoPath)
+
+      const run = await options.github.viewWorkflowRun(repoPath, runId)
+      if (ctx.signal?.aborted) return abortedResult()
+      return {
+        text: formatWorkflowRunDetails(run),
+        details: { repoPath, run },
+        repoPath,
+      }
+    },
+  }
+
   return [
     listRepositoriesTool,
     getRepositoryInfoTool,
@@ -1667,6 +1927,8 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     viewIssueTool,
     listIssuesTool,
     viewPullRequestTool,
+    listWorkflowRunsTool,
+    viewWorkflowRunTool,
   ]
 }
 

@@ -224,10 +224,10 @@ with sender avatars and distinct system-origin cards, surfacing unread badges
 and notifications, and enforcing mandatory loop guards (5-hop depth cap,
 directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
 reply-discipline system-prompt guidance). Built on top of the tool platform,
-OpenGit registers 10 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters, and enriched with effective default branch and bounded pinned-ref labels,
+OpenGit registers 12 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters, and enriched with effective default branch and bounded pinned-ref labels,
 `get_repository_info` — returning full OpenGit and Git repository metadata including identity/layout, effective default branch honoring `opengit.defaultBranch` with source and stale-override state, profile-scoped main-store pinned refs and worktrees, membership flags, workspaces, conflict-prevention and Live Server settings, Gitflow configuration, and credential-redacted remotes,
 `git_status` — enriched with effective default branch resolution, `git_show_commit`, `git_list_branches` — enriched with `[default]` and `[pinned]` markers using full ref names, `git_list_tags`,
-`git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 9
+`git_search_history`, `view_issue`, `list_issues`, `view_pull_request`, `list_workflow_runs` — listing recent GitHub Actions workflow runs with optional branch filtering, and `view_workflow_run` — inspecting one GitHub Actions workflow run with its jobs, steps, timing, runner, and URLs, both reusing OpenGit's existing GitHub API and auth/host handling) and 9
 mutating `opengit-action` tools (`create_issue`, `comment_on_issue`,
 `label_issue`, `update_issue`, `delete_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
 `open_file_in_editor`) reusing the main-process repository, git, app, and forge

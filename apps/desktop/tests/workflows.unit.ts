@@ -175,6 +175,8 @@ describe('shared workflow helpers, permissions, and context mapping', () => {
     expect(toWorkflowToolIdentifier('123bad')).toBe('_23bad')
 
     expect(isToolAllowedByPermissions(['opengit-read:*'], 'view_issue', 'opengit-read')).toBe(true)
+    expect(isToolAllowedByPermissions(['opengit-read:*'], 'list_workflow_runs', 'opengit-read')).toBe(true)
+    expect(isToolAllowedByPermissions(['opengit-read:*'], 'view_workflow_run', 'opengit-read')).toBe(true)
     expect(isToolAllowedByPermissions(['opengit-read:*'], 'comment_on_issue', 'opengit-action')).toBe(false)
     expect(isToolAllowedByPermissions(['opengit-read:*', 'comment_on_issue'], 'comment_on_issue', 'opengit-action')).toBe(true)
     expect(isToolAllowedByPermissions(['git_*'], 'git_status', 'opengit-read')).toBe(true)
