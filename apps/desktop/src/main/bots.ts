@@ -109,6 +109,11 @@ import {
   type OpenManagedDatabaseOptions,
 } from './db/recovery'
 import {
+  formatBackgroundJobWakeMessage,
+  type BotBackgroundWakeItem,
+  type DeliverBackgroundWakeOutcome,
+} from './botBackgroundJobs'
+import {
   BotCommunicationGuard,
   registerCommunicationBotTools,
   type BotCommunicationGuardConfig,
@@ -187,6 +192,8 @@ interface QueuedBotPrompt {
   quote?: MessageQuote
   origin?: MessageOrigin
   chain?: MessageChainMeta
+  /** Coalesced background-job completions carried by this queued system wake prompt. */
+  backgroundJobCompletions?: BotBackgroundWakeItem[]
   modelMessage: string
   images?: PreparedAttachments['images']
 }
@@ -311,6 +318,8 @@ export interface CreateBotsApiOptions {
   platform?: NodeJS.Platform
   /** Optional profile-scoped MCP service wiring bots to configured MCP servers. */
   mcp?: McpService
+  /** Optional lifecycle callback fired when a bot session ends (e.g. bot deleted or live session disposed). */
+  onBotSessionEnded?: (botId: string) => void
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -406,6 +415,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
   /** Resolve bot metadata and home folder for workflow `runAsBotId` execution. */
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
+  /** Deliver one or more coalesced background-job completion wakes to `botId` using the headless bot-wake path. */
+  deliverBackgroundJobWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
+  /** Return the currently resolved shell tool (`'bash'` or `'powershell'`) for bot command parity. */
+  getActiveShellTool: () => AiWindowsShellTool
   /** Handle an `opengit-media://` protocol request for stored attachments, thumbnails, and scoped path-only media. */
   handleMediaRequest: (request: Request) => Promise<Response>
   /** Read persisted AI exchange summaries for Bots activity-log hydration (degrades safely to `[]`). */
@@ -1889,6 +1902,107 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
+  function tryCoalesceBackgroundWakeOnSession(
+    session: LiveBotSession,
+    items: readonly BotBackgroundWakeItem[],
+  ): boolean {
+    if (session.disposed || !(session.transcript.busy || session.compacting)) return false
+    const existing = session.queuedPrompts.find(
+      (entry) =>
+        entry.origin?.kind === 'system' &&
+        entry.origin.source === 'background-job' &&
+        Array.isArray(entry.backgroundJobCompletions),
+    )
+    if (!existing || !existing.backgroundJobCompletions) return false
+
+    const seen = new Set(existing.backgroundJobCompletions.map((item) => `${item.jobId}:${item.finishedAt}:${item.state}`))
+    for (const item of items) {
+      const key = `${item.jobId}:${item.finishedAt}:${item.state}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        existing.backgroundJobCompletions.push(item)
+      }
+    }
+
+    const merged = existing.backgroundJobCompletions
+    const origin: MessageOrigin = {
+      kind: 'system',
+      source: 'background-job',
+      label: merged.length === 1 ? 'Background job' : 'Background jobs',
+    }
+    const text = formatBackgroundJobWakeMessage(merged)
+    existing.origin = origin
+    existing.text = text
+    existing.modelMessage = formatOriginPrompt(text, origin, undefined, communicationGuard.maxHops)
+
+    // Refresh the queued prompt preview in open views without creating a second queued turn.
+    emit(session, { type: 'queued_removed', id: existing.id })
+    emit(session, { type: 'queued', id: existing.id, text: existing.text })
+    return true
+  }
+
+  /**
+   * Deliver one or more coalesced background-command completion wakes to `botId`.
+   * Reuses the existing headless bot-wake path: starts a run when idle, queues
+   * (or coalesces into an existing queued background wake) when mid-run, and
+   * drops cleanly when the target bot no longer exists or has no model configured.
+   */
+  async function deliverBackgroundJobWake(
+    botId: string,
+    items: readonly BotBackgroundWakeItem[],
+  ): Promise<DeliverBackgroundWakeOutcome> {
+    if (closed) {
+      return { status: 'dropped_unavailable', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { status: 'dropped_unavailable', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const record = store.getBot(botId)
+    if (!record) {
+      return { status: 'dropped_unknown_bot', reason: `Bot "${botId}" does not exist.` }
+    }
+    if (items.length === 0) {
+      return { status: 'delivered' }
+    }
+
+    const existingLive = resolvedLive.get(botId)
+    if (existingLive && tryCoalesceBackgroundWakeOnSession(existingLive, items)) {
+      return { status: 'coalesced' }
+    }
+
+    clearIdleTimer(botId)
+    const live = await ensureLiveSession(botId)
+    if (closed || live.disposed || !store.getBot(botId)) {
+      return { status: 'dropped_unknown_bot', reason: `Bot "${botId}" ended before wake delivery.` }
+    }
+    if (!live.handle.model) {
+      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+    }
+
+    if (tryCoalesceBackgroundWakeOnSession(live, items)) {
+      return { status: 'coalesced' }
+    }
+
+    const origin: MessageOrigin = {
+      kind: 'system',
+      source: 'background-job',
+      label: items.length === 1 ? 'Background job' : 'Background jobs',
+    }
+    const text = formatBackgroundJobWakeMessage(items)
+    const modelMessage = formatOriginPrompt(text, origin, undefined, communicationGuard.maxHops)
+    const entry: QueuedBotPrompt = {
+      id: randomUUID(),
+      text,
+      origin,
+      backgroundJobCompletions: [...items],
+      modelMessage,
+    }
+
+    const delivery = await enqueueOrDispatchPreparedEntry(botId, live, record, record.lastMessageAt, entry, true)
+    return { status: delivery.queued ? 'queued' : 'delivered' }
+  }
+
   async function resolveOptionalSubBotModel(model: AiModelRef | null | undefined): Promise<
     { ok: true; model: AiModelRef | null } | { ok: false; reason: string }
   > {
@@ -2954,6 +3068,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolved.unsubscribe()
       await abortHandle(resolved.handle)
       resolved.handle.dispose()
+      try {
+        options.onBotSessionEnded?.(botId)
+      } catch {
+        // Best-effort cleanup when a bot session ends.
+      }
       return
     }
     if (livePromise) {
@@ -2968,6 +3087,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         await abortHandle(started.handle)
         started.handle.dispose()
       }
+    }
+    try {
+      options.onBotSessionEnded?.(botId)
+    } catch {
+      // Best-effort cleanup when a bot session ends.
     }
   }
 
@@ -4151,6 +4275,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return null
       }
     },
+    deliverBackgroundJobWake,
+    getActiveShellTool: activeShellTool,
     handleMediaRequest(request: Request): Promise<Response> {
       return handleBotMediaRequest(request, {
         getDb: () => tryEnsureDb(),

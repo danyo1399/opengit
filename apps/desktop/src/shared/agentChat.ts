@@ -961,7 +961,10 @@ export function toolSummary(tool: string, args: unknown): string {
   switch (tool) {
     case 'bash':
     case 'powershell':
+    case 'run_in_background':
       return text('command')
+    case 'cancel_background':
+      return text('jobId')
     case 'read':
     case 'write':
     case 'edit':
@@ -1211,6 +1214,28 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const full = id ? `${id}:\n${body}` : body
       return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
+    case 'run_in_background': {
+      const command = text('command').trim()
+      const cwd = text('cwd').trim()
+      const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) ? Math.floor(input.timeoutMs) : undefined
+      const meta: string[] = []
+      if (cwd) meta.push(`cwd: ${cwd}`)
+      if (timeoutMs !== undefined) meta.push(`timeoutMs: ${timeoutMs}`)
+      if (meta.length === 0) return undefined
+      const full = command ? `${command}\n\n${meta.join('\n')}` : meta.join('\n')
+      return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'run_in_background': {
+      const command = text('command').trim()
+      const cwd = text('cwd').trim()
+      const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) ? Math.floor(input.timeoutMs) : undefined
+      const meta: string[] = []
+      if (cwd) meta.push(`cwd: ${cwd}`)
+      if (timeoutMs !== undefined) meta.push(`timeoutMs: ${timeoutMs}`)
+      if (meta.length === 0) return undefined
+      const full = command ? `${command}\n\n${meta.join('\n')}` : meta.join('\n')
+      return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
     case 'add_rule': {
       const content = text('content').trim()
       return content && content !== summary ? capToolText(content, MAX_TOOL_INPUT_CHARS) : undefined
@@ -1327,7 +1352,9 @@ export function toolSummaryPreview(summary: string): string {
 
 /** Label for the expanded tool call input section. */
 export function toolCallSectionLabel(toolName: string): 'Command' | 'Input' {
-  return toolName === 'bash' || toolName === 'powershell' || toolName === 'git' ? 'Command' : 'Input'
+  return toolName === 'bash' || toolName === 'powershell' || toolName === 'git' || toolName === 'run_in_background'
+    ? 'Command'
+    : 'Input'
 }
 
 /** Bounded tooltip preview for truncated tool calls and Activity Log details. */

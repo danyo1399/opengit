@@ -46,9 +46,12 @@ export function isTerminalJobState(state: JobState): state is TerminalJobState {
  */
 export class NonRetryableJobError extends Error {
   override readonly name = 'NonRetryableJobError'
+  /** Optional small structured result persisted alongside `last_error` when the job transitions to `failed`. */
+  readonly result?: unknown
 
-  constructor(message: string, options?: ErrorOptions) {
+  constructor(message: string, options?: ErrorOptions & { result?: unknown }) {
     super(message, options)
+    this.result = options?.result
   }
 }
 
@@ -86,6 +89,7 @@ export type JobWaitingReason =
   | { type: 'scheduled'; runAt: number }
   | { type: 'mutex'; mutexKey: string }
   | { type: 'scheduler'; schedulerKey: string }
+  | { type: 'concurrency'; key: string; limit: number }
   | { type: 'unknown-kind'; kind: string }
 
 /** Renderer-safe summary of a background job (never exposes raw payloads or secrets). */

@@ -39,6 +39,8 @@ export interface GitApiContext {
   getIgnoredArtifactPatterns?: () => Promise<readonly string[]>
   /** Shared cache and in-flight deduplicator for checkout scans across worktrees and windows. */
   checkoutCache?: CheckoutCache
+  /** Optional hook notified right before a linked worktree is removed (e.g. to cancel background bot jobs in it). */
+  onBeforeRemoveWorktree?: (worktreePath: string) => void
 }
 
 /** What can be done when git could not sign in to a remote with a token opengit gave it. */
@@ -1035,7 +1037,14 @@ export function createGitApi(context: GitApiContext): GitApi {
     },
     pushTags: async (p, names, options) => remote(async () => core.pushTags(await repo(p), names, { ...options, onProgress: progress(p) })),
     addWorktree: async (p, options) => core.addWorktree(await repo(p), options),
-    removeWorktree: async (p, path, options) => core.removeWorktree(await repo(p), path, options),
+    removeWorktree: async (p, targetPath, options) => {
+      try {
+        context.onBeforeRemoveWorktree?.(targetPath)
+      } catch {
+        // Best-effort cleanup before worktree removal.
+      }
+      await core.removeWorktree(await repo(p), targetPath, options)
+    },
     pruneWorktrees: async (p) => core.pruneWorktrees(await repo(p)),
     isWorktreeClean: async (p, worktreePath) => core.isWorktreeClean(await repo(p), worktreePath),
     setWorktreeLocked: async (p, path, locked) => core.setWorktreeLocked(await repo(p), path, locked),

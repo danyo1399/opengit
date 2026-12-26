@@ -89,6 +89,10 @@ export interface JobKindDefinition<TPayload = unknown, TResult = unknown> {
   description?: string
   /** Per-kind concurrency cap (default: 1). */
   concurrency?: number
+  /** Optional per-key concurrency grouping (e.g. per-bot cap) allowing up to `concurrencyPerKey` running jobs per key. */
+  concurrencyKey?: (payload: TPayload) => string | null | undefined
+  /** Maximum concurrent running jobs per `concurrencyKey` (ignored unless `concurrencyKey` is set). */
+  concurrencyPerKey?: number
   /** Optional per-attempt execution timeout in milliseconds. */
   timeoutMs?: number
   /** Default max attempts for jobs of this kind (default: 3). */
@@ -274,6 +278,8 @@ interface NormalizedHandler {
   label: string
   description: string | null
   concurrency: number
+  concurrencyKey?: (payload: unknown) => string | null | undefined
+  concurrencyPerKey: number | null
   timeoutMs: number | null
   maxAttempts: number
   leaseMs: number
@@ -289,6 +295,7 @@ interface RunningExecution {
   claimedBy: string
   mutexKey: string | null
   schedulerKey: string | null
+  concurrencyKey: string | null
   execController: AbortController
   timeoutTimer: QueueTimerHandle | null
   heartbeat: LeaseHeartbeat | null
@@ -544,29 +551,57 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
     return normalizeOptionalKey(def.mutexKey, 'mutexKey')
   }
 
+  function resolveHandlerConcurrencyKey(def: NormalizedHandler | undefined, payload: unknown): string | null {
+    if (!def?.concurrencyKey || def.concurrencyPerKey === null) return null
+    try {
+      const raw = def.concurrencyKey(payload)
+      if (typeof raw !== 'string') return null
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : null
+    } catch {
+      return null
+    }
+  }
+
   function getRunningCoordinationKeys(db: SqliteDatabase): {
     mutexKeys: Set<string>
     schedulerKeys: Set<string>
+    concurrencyCounts: Map<string, number>
   } {
     const mutexKeys = new Set<string>()
     const schedulerKeys = new Set<string>()
+    const concurrencyCounts = new Map<string, number>()
+    const countedIds = new Set<string>()
     const rows = db
-      .prepare("SELECT mutex_key, scheduler_key FROM jobs WHERE state = 'running'")
+      .prepare("SELECT id, kind, payload, mutex_key, scheduler_key FROM jobs WHERE state = 'running'")
       .all()
     for (const row of rows) {
+      const id = String(row.id)
+      const kind = String(row.kind)
+      countedIds.add(id)
       if (typeof row.mutex_key === 'string' && row.mutex_key) mutexKeys.add(row.mutex_key)
       if (typeof row.scheduler_key === 'string' && row.scheduler_key) schedulerKeys.add(row.scheduler_key)
+      const def = handlers.get(kind)
+      const cKey = resolveHandlerConcurrencyKey(def, parseJson(row.payload))
+      if (cKey) {
+        const scoped = `${kind}\0${cKey}`
+        concurrencyCounts.set(scoped, (concurrencyCounts.get(scoped) ?? 0) + 1)
+      }
     }
     for (const exec of runningExecutions.values()) {
       if (exec.mutexKey) mutexKeys.add(exec.mutexKey)
       if (exec.schedulerKey) schedulerKeys.add(exec.schedulerKey)
+      if (!countedIds.has(exec.jobId) && exec.concurrencyKey) {
+        const scoped = `${exec.kind}\0${exec.concurrencyKey}`
+        concurrencyCounts.set(scoped, (concurrencyCounts.get(scoped) ?? 0) + 1)
+      }
     }
-    return { mutexKeys, schedulerKeys }
+    return { mutexKeys, schedulerKeys, concurrencyCounts }
   }
 
   function toJobSummary(
     job: JobRecord,
-    runningKeys: { mutexKeys: Set<string>; schedulerKeys: Set<string> },
+    runningKeys: { mutexKeys: Set<string>; schedulerKeys: Set<string>; concurrencyCounts: Map<string, number> },
     currentNow: number,
   ): JobSummary {
     const def = handlers.get(job.kind)
@@ -606,6 +641,14 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         waitingReason = { type: 'mutex', mutexKey: job.mutexKey }
       } else if (job.schedulerKey && runningKeys.schedulerKeys.has(job.schedulerKey)) {
         waitingReason = { type: 'scheduler', schedulerKey: job.schedulerKey }
+      } else if (def.concurrencyPerKey !== null) {
+        const cKey = resolveHandlerConcurrencyKey(def, job.payload)
+        if (cKey) {
+          const activeCount = runningKeys.concurrencyCounts.get(`${job.kind}\0${cKey}`) ?? 0
+          if (activeCount >= def.concurrencyPerKey) {
+            waitingReason = { type: 'concurrency', key: cKey, limit: def.concurrencyPerKey }
+          }
+        }
       }
     }
 
@@ -719,7 +762,9 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
     if (transitions.length === 0 && !forceBroadcast) return
 
     const currentNow = now()
-    const runningKeys = db ? getRunningCoordinationKeys(db) : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>() }
+    const runningKeys = db
+      ? getRunningCoordinationKeys(db)
+      : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>(), concurrencyCounts: new Map<string, number>() }
     let lastEvent: JobChangeEvent | undefined
 
     for (const item of transitions) {
@@ -955,22 +1000,36 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
 
       // Count currently running jobs by kind and collect active coordination keys.
       const runningByKind = new Map<string, number>()
+      const runningByConcurrencyKey = new Map<string, number>()
       const runningMutexKeys = new Set<string>()
       const runningSchedulerKeys = new Set<string>()
+      const countedRunningIds = new Set<string>()
 
       const runningRows = db
-        .prepare("SELECT kind, mutex_key, scheduler_key FROM jobs WHERE state = 'running'")
+        .prepare("SELECT id, kind, payload, mutex_key, scheduler_key FROM jobs WHERE state = 'running'")
         .all()
       for (const row of runningRows) {
+        const id = String(row.id)
         const kind = String(row.kind)
+        countedRunningIds.add(id)
         runningByKind.set(kind, (runningByKind.get(kind) ?? 0) + 1)
         if (typeof row.mutex_key === 'string' && row.mutex_key) runningMutexKeys.add(row.mutex_key)
         if (typeof row.scheduler_key === 'string' && row.scheduler_key) runningSchedulerKeys.add(row.scheduler_key)
+        const def = handlers.get(kind)
+        const cKey = resolveHandlerConcurrencyKey(def, parseJson(row.payload))
+        if (cKey) {
+          const scoped = `${kind}\0${cKey}`
+          runningByConcurrencyKey.set(scoped, (runningByConcurrencyKey.get(scoped) ?? 0) + 1)
+        }
       }
       // Also honor in-memory executions still winding down after cancellation.
       for (const exec of runningExecutions.values()) {
         if (exec.mutexKey) runningMutexKeys.add(exec.mutexKey)
         if (exec.schedulerKey) runningSchedulerKeys.add(exec.schedulerKey)
+        if (!countedRunningIds.has(exec.jobId) && exec.concurrencyKey) {
+          const scoped = `${exec.kind}\0${exec.concurrencyKey}`
+          runningByConcurrencyKey.set(scoped, (runningByConcurrencyKey.get(scoped) ?? 0) + 1)
+        }
       }
 
       const candidates = db
@@ -1003,6 +1062,13 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         if (candidate.mutexKey && runningMutexKeys.has(candidate.mutexKey)) continue
         if (candidate.schedulerKey && runningSchedulerKeys.has(candidate.schedulerKey)) continue
 
+        const candidateConcurrencyKey = resolveHandlerConcurrencyKey(def, candidate.payload)
+        const scopedConcurrencyKey = candidateConcurrencyKey ? `${candidate.kind}\0${candidateConcurrencyKey}` : null
+        if (scopedConcurrencyKey && def.concurrencyPerKey !== null) {
+          const activeForKey = runningByConcurrencyKey.get(scopedConcurrencyKey) ?? 0
+          if (activeForKey >= def.concurrencyPerKey) continue
+        }
+
         claimSeq += 1
         const claimedBy = `${instancePrefix}:${claimSeq}`
         const leaseUntil = currentNow + def.leaseMs
@@ -1027,6 +1093,9 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         transitions.push({ type: 'claimed', job: updated, previousState: 'queued' })
 
         runningByKind.set(candidate.kind, activeForKind + 1)
+        if (scopedConcurrencyKey) {
+          runningByConcurrencyKey.set(scopedConcurrencyKey, (runningByConcurrencyKey.get(scopedConcurrencyKey) ?? 0) + 1)
+        }
         if (candidate.mutexKey) runningMutexKeys.add(candidate.mutexKey)
         if (candidate.schedulerKey) runningSchedulerKeys.add(candidate.schedulerKey)
       }
@@ -1133,6 +1202,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       claimedBy,
       mutexKey: job.mutexKey,
       schedulerKey: job.schedulerKey,
+      concurrencyKey: resolveHandlerConcurrencyKey(def, job.payload),
       execController,
       timeoutTimer: null,
       heartbeat: null,
@@ -1275,6 +1345,10 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       })
 
       if (exhausted) {
+        const serializedFailureResult =
+          error instanceof NonRetryableJobError && error.result !== undefined
+            ? serializeJson(error.result, 'result')
+            : null
         const failedJob = withTransaction(db, () => {
           const res = db
             .prepare(`
@@ -1282,12 +1356,13 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
               SET state = 'failed',
                   finished_at = ?,
                   last_error = ?,
+                  result = COALESCE(?, result),
                   lease_until = NULL,
                   claimed_by = NULL,
                   updated_at = ?
               WHERE id = ? AND state = 'running' AND claimed_by = ?
             `)
-            .run(currentNow, formattedError, currentNow, job.id, claimedBy)
+            .run(currentNow, formattedError, serializedFailureResult, currentNow, job.id, claimedBy)
           if (res.changes === 0) return null
           const row = db.prepare('SELECT * FROM jobs WHERE id = ?').get(job.id)
           return row ? rowToJobRecord(row) : null
@@ -1511,6 +1586,13 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         definition.concurrency !== undefined
           ? Math.max(1, Math.floor(definition.concurrency))
           : DEFAULT_JOB_CONCURRENCY
+      const concurrencyPerKey =
+        definition.concurrencyKey &&
+        definition.concurrencyPerKey !== undefined &&
+        Number.isFinite(definition.concurrencyPerKey) &&
+        definition.concurrencyPerKey >= 1
+          ? Math.floor(definition.concurrencyPerKey)
+          : null
       const timeoutMs =
         definition.timeoutMs !== undefined && Number.isFinite(definition.timeoutMs) && definition.timeoutMs > 0
           ? Math.floor(definition.timeoutMs)
@@ -1526,6 +1608,8 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         label,
         description: definition.description?.trim() ? definition.description.trim() : null,
         concurrency,
+        concurrencyKey: definition.concurrencyKey as NormalizedHandler['concurrencyKey'],
+        concurrencyPerKey,
         timeoutMs,
         maxAttempts,
         leaseMs,
@@ -2059,7 +2143,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         const db = tryGetDb()
         const runningKeys = db
           ? getRunningCoordinationKeys(db)
-          : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>() }
+          : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>(), concurrencyCounts: new Map<string, number>() }
         return toJobSummary(cancelled, runningKeys, now())
       },
       async retry(id: string): Promise<JobSummary> {
@@ -2067,7 +2151,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         const db = tryGetDb()
         const runningKeys = db
           ? getRunningCoordinationKeys(db)
-          : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>() }
+          : { mutexKeys: new Set<string>(), schedulerKeys: new Set<string>(), concurrencyCounts: new Map<string, number>() }
         return toJobSummary(retried, runningKeys, now())
       },
     },

@@ -1751,17 +1751,27 @@ export function renderBotPersonaPrompt(
     )
   } else if (bot.activeSystemOrigin) {
     const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
-    const hopSuffix =
-      typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
-        ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
-        : ''
-    sections.push(
-      [
-        '## Active turn: system notification',
-        `This message is a system notification (${label}${hopSuffix}).`,
-        'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.',
-      ].join('\n'),
-    )
+    if (bot.activeSystemOrigin.source === 'background-job') {
+      sections.push(
+        [
+          '## Active turn: background command completion',
+          `This message is a system notification (${label}).`,
+          'Report the result to the user or follow up as needed. Do not start unbounded background polling loops.',
+        ].join('\n'),
+      )
+    } else {
+      const hopSuffix =
+        typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
+          ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
+          : ''
+      sections.push(
+        [
+          '## Active turn: system notification',
+          `This message is a system notification (${label}${hopSuffix}).`,
+          'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.',
+        ].join('\n'),
+      )
+    }
   }
   return sections.join('\n\n')
 }

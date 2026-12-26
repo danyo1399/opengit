@@ -1108,4 +1108,72 @@ describe('jobs service: recovery, shutdown, cancellation, retention, unknown kin
     expect(() => jobs.enqueue('any.kind', {})).toThrow(/degraded mode/i)
     expect(() => jobs.schedule('any.kind', {}, { schedulerKey: 's', runAt: Date.now() })).toThrow(/degraded mode/i)
   })
+
+  it('enforces per-key concurrency limits with waiting reasons and persists structured results on NonRetryableJobError', async () => {
+    const clock = createFakeClock()
+    const { db } = await openTestDb(clock.now)
+    const jobs = createJobsService({
+      db,
+      now: clock.now,
+      timers: clock.timers,
+      globalConcurrency: 5,
+      retention: { enabled: false },
+    })
+    closeables.push(() => jobs.shutdown())
+
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>()
+    jobs.register<{ group: string; id: string; failWithResult?: boolean }>('grouped.work', {
+      label: 'Grouped work',
+      concurrency: 5,
+      concurrencyKey: (payload) => `grp:${payload.group}`,
+      concurrencyPerKey: 2,
+      describeResult: (res) => (res && typeof res === 'object' ? String((res as { summary?: string }).summary ?? '') : null),
+      handler: async (payload) => {
+        if (payload.failWithResult) {
+          throw new NonRetryableJobError('Non-zero exit', { result: { exitCode: 7, summary: 'Exit 7' } })
+        }
+        const gate = deferred<void>()
+        gates.set(payload.id, gate)
+        await gate.promise
+        return { summary: `ok:${payload.id}` }
+      },
+    })
+    jobs.start()
+
+    const a1 = jobs.enqueue('grouped.work', { group: 'A', id: 'a1' }).job
+    const a2 = jobs.enqueue('grouped.work', { group: 'A', id: 'a2' }).job
+    const a3 = jobs.enqueue('grouped.work', { group: 'A', id: 'a3' }).job
+    const b1 = jobs.enqueue('grouped.work', { group: 'B', id: 'b1' }).job
+    clock.flushMicrotasks()
+
+    expect(jobs.get(a1.id)?.state).toBe('running')
+    expect(jobs.get(a2.id)?.state).toBe('running')
+    expect(jobs.get(a3.id)?.state).toBe('queued')
+    expect(jobs.get(b1.id)?.state).toBe('running')
+
+    const a3Summary = jobs.listSummaries().find((item) => item.id === a3.id)
+    expect(a3Summary?.waitingReason).toEqual({ type: 'concurrency', key: 'grp:A', limit: 2 })
+
+    gates.get('a1')!.resolve()
+    await new Promise((r) => setImmediate(r))
+    clock.flushMicrotasks()
+    expect(jobs.get(a1.id)?.state).toBe('done')
+    expect(jobs.get(a3.id)?.state).toBe('running')
+
+    gates.get('a2')!.resolve()
+    gates.get('a3')!.resolve()
+    gates.get('b1')!.resolve()
+    await jobs.waitForIdle()
+
+    const failed = jobs.enqueue('grouped.work', { group: 'A', id: 'f1', failWithResult: true }).job
+    clock.flushMicrotasks()
+    await jobs.waitForIdle()
+    const failedRec = jobs.get(failed.id)!
+    expect(failedRec.state).toBe('failed')
+    expect(failedRec.attempts).toBe(1)
+    expect(failedRec.lastError).toContain('Non-zero exit')
+    expect(failedRec.result).toEqual({ exitCode: 7, summary: 'Exit 7' })
+    const failedSummary = jobs.listSummaries().find((item) => item.id === failed.id)
+    expect(failedSummary?.resultSummary).toBe('Exit 7')
+  })
 })

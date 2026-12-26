@@ -42,6 +42,7 @@ import { createDatabaseService } from './database/service'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
+import { createBotBackgroundJobsService, type BotBackgroundJobsService } from './botBackgroundJobs'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { BotToolRegistry } from './botToolRegistry'
 import { createPromptStore } from './prompts'
@@ -400,12 +401,16 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     accessHint: async (output) => (await repositoryAccessHint(output)) ?? (await azureRepositoryAccessHint(output)),
   }
 
+  let botBackgroundJobsRef: BotBackgroundJobsService | null = null
   const gitApi = createGitApi({
     repos,
     signIn,
     onProgress: (repoPath, progress) => events.publish('git.progress', { repoPath, progress }),
     getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
     checkoutCache,
+    onBeforeRemoveWorktree: (worktreePath) => {
+      botBackgroundJobsRef?.cancelJobsForWorktree(worktreePath)
+    },
   })
   const gitlab = createGitLabApi({
     onIssueCreateProgress: (progress) => events.publish('issue.createProgress', progress),
@@ -539,8 +544,25 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getProfileIdentity,
     toolCatalog,
     eventBus: events,
+    onBotSessionEnded: (botId) => {
+      botBackgroundJobsRef?.cancelJobsForBot(botId)
+    },
   })
   botsRef = bots
+
+  const botBackgroundJobs = createBotBackgroundJobsService({
+    jobs,
+    queues,
+    getBotContext: (botId) => bots.getBotContext(botId),
+    deliverWake: (botId, items) => bots.deliverBackgroundJobWake(botId, items),
+    getShellTool: () => bots.getActiveShellTool(),
+  })
+  botBackgroundJobsRef = botBackgroundJobs
+  botBackgroundJobs.registerTools(toolCatalog)
+  botBackgroundJobs.register()
+  const unsubWorktreeRemovedForBgJobs = events.subscribe('worktree.removed', (payload) => {
+    botBackgroundJobs.cancelJobsForWorktree(payload.worktreePath)
+  })
 
   const remoteWeb = createRemoteWebServer({
     dataDir: () => activeProfileDataDir(),
@@ -693,6 +715,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setActivityBroadcaster(null)
       setDatabaseAlertBroadcaster(null)
       workflows.shutdown()
+      unsubWorktreeRemovedForBgJobs()
+      botBackgroundJobs.shutdown()
       jobs.shutdown()
       queues.shutdown()
       cliAgentRuntime.shutdown()

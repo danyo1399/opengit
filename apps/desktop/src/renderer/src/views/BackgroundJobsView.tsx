@@ -43,6 +43,8 @@ function formatWaitingReason(reason: JobWaitingReason | null): string | null {
       return `waiting on ${reason.mutexKey}`
     case 'scheduler':
       return `waiting on ${reason.schedulerKey}`
+    case 'concurrency':
+      return `waiting on ${reason.key} (${reason.limit} running)`
     case 'unknown-kind':
       return `unregistered kind (${reason.kind})`
   }
