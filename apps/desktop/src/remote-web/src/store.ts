@@ -31,7 +31,14 @@ import type {
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort, ThemeId } from '@shared/types'
 import { createStreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
-import { openRemoteEventStream, remoteApi, remoteErrorMessage, setUnauthorizedHandler } from './api'
+import {
+  RemoteApiError,
+  isRemoteNetworkError,
+  openRemoteEventStream,
+  remoteApi,
+  remoteErrorMessage,
+  setUnauthorizedHandler,
+} from './api'
 import {
   applyDocumentZoom,
   readStoredZoomPercent,
@@ -40,7 +47,7 @@ import {
   writeStoredZoomPercent,
 } from './displayZoom'
 
-export type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated'
+export type AuthStatus = 'checking' | 'offline' | 'unauthenticated' | 'authenticated'
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 export type ThemePreference = 'system' | ThemeId
 
@@ -100,6 +107,8 @@ export interface RemoteBotsStore {
   zoomPercent: number
   connectionStatus: ConnectionStatus
   sessionNotice: string | null
+  offlineReason: string | null
+  retryingBootstrap: boolean
 
   bots: RemoteWebBotSummary[]
   mcpServers: RemoteWebMcpServerSummary[]
@@ -128,6 +137,7 @@ export interface RemoteBotsStore {
   toasts: RemoteToast[]
 
   bootstrap: () => Promise<void>
+  retryBootstrap: () => Promise<void>
   login: (apiKey: string) => Promise<{ ok: boolean; error?: string; retryAfterSeconds?: number }>
   logout: () => Promise<void>
   handleUnauthorized: (notice?: string) => void
@@ -211,6 +221,7 @@ let nextToastId = 1
 export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   let closeSse: (() => void) | null = null
   let verifyingSessionOnSseError = false
+  let inflightBootstrap: Promise<void> | null = null
 
   const eventBatcher = createStreamEventBatcher<string>((botId, events) => {
     set((current) => {
@@ -399,37 +410,81 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     zoomPercent: readStoredZoomPercent(),
     connectionStatus: 'disconnected',
     sessionNotice: null,
+    offlineReason: null,
+    retryingBootstrap: false,
     ...INITIAL_DATA_STATE,
     toasts: [],
 
     bootstrap: async () => {
-      setUnauthorizedHandler(() => {
-        get().handleUnauthorized('Your session expired. Sign in again with your API key.')
-      })
-      const initialPref = loadStoredThemePreference()
-      applyDocumentTheme(resolveEffectiveTheme(initialPref))
-      const initialZoom = applyDocumentZoom(readStoredZoomPercent())
-      if (get().zoomPercent !== initialZoom) {
-        set({ zoomPercent: initialZoom })
+      if (inflightBootstrap) return inflightBootstrap
+
+      const run = async () => {
+        setUnauthorizedHandler(() => {
+          get().handleUnauthorized('Your session expired. Sign in again with your API key.')
+        })
+        const initialPref = loadStoredThemePreference()
+        applyDocumentTheme(resolveEffectiveTheme(initialPref))
+        const initialZoom = applyDocumentZoom(readStoredZoomPercent())
+        if (get().zoomPercent !== initialZoom) {
+          set({ zoomPercent: initialZoom })
+        }
+
+        if (get().authStatus === 'offline') {
+          set({ retryingBootstrap: true })
+        } else {
+          set({ authStatus: 'checking', retryingBootstrap: false })
+        }
+
+        try {
+          const session = await remoteApi.getSession()
+          const serverTheme = session.theme ?? 'dark'
+          applyDocumentTheme(resolveEffectiveTheme(initialPref, serverTheme))
+          set({
+            apiKeyConfigured: session.apiKeyConfigured,
+            profileName: session.profileName ?? 'Default',
+            serverTheme,
+            themePreference: initialPref,
+            authStatus: session.authenticated ? 'authenticated' : 'unauthenticated',
+            offlineReason: null,
+            retryingBootstrap: false,
+          })
+          if (session.authenticated) {
+            await startAuthenticatedSession()
+          }
+        } catch (cause) {
+          if (cause instanceof RemoteApiError && cause.status === 401) {
+            set({
+              authStatus: 'unauthenticated',
+              sessionNotice: 'Your session expired. Sign in again with your API key.',
+              offlineReason: null,
+              retryingBootstrap: false,
+            })
+            return
+          }
+          if (isRemoteNetworkError(cause) || !(cause instanceof RemoteApiError) || cause.status >= 500) {
+            set({
+              authStatus: 'offline',
+              offlineReason: remoteErrorMessage(cause),
+              retryingBootstrap: false,
+            })
+            return
+          }
+          set({
+            authStatus: 'unauthenticated',
+            offlineReason: null,
+            retryingBootstrap: false,
+          })
+        }
       }
 
-      try {
-        const session = await remoteApi.getSession()
-        const serverTheme = session.theme ?? 'dark'
-        applyDocumentTheme(resolveEffectiveTheme(initialPref, serverTheme))
-        set({
-          apiKeyConfigured: session.apiKeyConfigured,
-          profileName: session.profileName ?? 'Default',
-          serverTheme,
-          themePreference: initialPref,
-          authStatus: session.authenticated ? 'authenticated' : 'unauthenticated',
-        })
-        if (session.authenticated) {
-          await startAuthenticatedSession()
-        }
-      } catch {
-        set({ authStatus: 'unauthenticated' })
-      }
+      inflightBootstrap = run().finally(() => {
+        inflightBootstrap = null
+      })
+      return inflightBootstrap
+    },
+
+    retryBootstrap: async () => {
+      await get().bootstrap()
     },
 
     login: async (apiKey) => {

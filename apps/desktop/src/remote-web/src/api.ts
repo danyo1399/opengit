@@ -37,8 +37,29 @@ export class RemoteApiError extends Error {
   }
 }
 
+export class RemoteNetworkError extends Error {
+  override readonly name = 'RemoteNetworkError'
+  readonly status?: number
+
+  constructor(message = "Can't reach OpenGit desktop.", options?: { cause?: unknown; status?: number }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
+    this.status = options?.status
+  }
+}
+
+export function isRemoteNetworkError(error: unknown): boolean {
+  if (error instanceof RemoteNetworkError) return true
+  if (error instanceof TypeError) return true
+  if (error instanceof RemoteApiError && (error.status === 502 || error.status === 504)) {
+    return true
+  }
+  return false
+}
+
 export function remoteErrorMessage(error: unknown): string {
+  if (error instanceof RemoteNetworkError) return error.message
   if (error instanceof RemoteApiError) return error.message
+  if (error instanceof TypeError) return "Can't reach OpenGit desktop."
   if (error instanceof Error) return error.message
   return String(error)
 }
@@ -91,21 +112,34 @@ async function requestJson<T>(
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(options.body)
   }
-  const res = await fetch(url, {
-    method,
-    headers,
-    body,
-    credentials: 'same-origin',
-    cache: 'no-store',
-  })
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+  } catch (cause) {
+    throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+  }
   if (!res.ok) {
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (res.status === 502 || res.status === 504 || (res.status === 503 && !contentType.includes('application/json'))) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { status: res.status })
+    }
     const err = await parseErrorResponse(res)
     if (res.status === 401 && options.notifyUnauthorized !== false) {
       unauthorizedHandler?.()
     }
     throw err
   }
-  return (await res.json()) as T
+  try {
+    return (await res.json()) as T
+  } catch (cause) {
+    throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+  }
 }
 
 export const remoteApi = {
@@ -240,23 +274,36 @@ export const remoteApi = {
   },
 
   async uploadAttachment(botId: string, file: File): Promise<RemoteWebUploadedAttachment> {
-    const res = await fetch(`/api/bots/${encodeURIComponent(botId)}/attachments/upload`, {
-      method: 'POST',
-      headers: {
-        [REMOTE_WEB_CSRF_HEADER]: '1',
-        'X-Filename': encodeURIComponent(file.name || 'file'),
-        'Content-Type': file.type || 'application/octet-stream',
-      },
-      body: file,
-      credentials: 'same-origin',
-      cache: 'no-store',
-    })
+    let res: Response
+    try {
+      res = await fetch(`/api/bots/${encodeURIComponent(botId)}/attachments/upload`, {
+        method: 'POST',
+        headers: {
+          [REMOTE_WEB_CSRF_HEADER]: '1',
+          'X-Filename': encodeURIComponent(file.name || 'file'),
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
     if (!res.ok) {
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (res.status === 502 || res.status === 504 || (res.status === 503 && !contentType.includes('application/json'))) {
+        throw new RemoteNetworkError("Can't reach OpenGit desktop.", { status: res.status })
+      }
       const err = await parseErrorResponse(res)
       if (res.status === 401) unauthorizedHandler?.()
       throw err
     }
-    return (await res.json()) as RemoteWebUploadedAttachment
+    try {
+      return (await res.json()) as RemoteWebUploadedAttachment
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
   },
 
   deleteUploadedAttachment(botId: string, uploadId: string): Promise<{ ok: boolean }> {

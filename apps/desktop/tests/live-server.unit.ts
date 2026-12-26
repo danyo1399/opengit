@@ -59,6 +59,7 @@ describe('liveServer helpers', () => {
     expect(mimeTypeForPath('index.html')).toBe('text/html; charset=utf-8')
     expect(mimeTypeForPath('STYLE.CSS')).toBe('text/css; charset=utf-8')
     expect(mimeTypeForPath('app.mjs')).toBe('text/javascript; charset=utf-8')
+    expect(mimeTypeForPath('manifest.webmanifest')).toBe('application/manifest+json; charset=utf-8')
     expect(mimeTypeForPath('logo.svg')).toBe('image/svg+xml')
     expect(mimeTypeForPath('module.wasm')).toBe('application/wasm')
     expect(mimeTypeForPath('archive.bin')).toBe('application/octet-stream')

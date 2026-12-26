@@ -303,6 +303,19 @@ export function RemoteAccessPreferences() {
             />
           </div>
         </div>
+
+        <div className="og-pref__row og-pref__row--stack" data-testid="remote-web-pwa-guidance">
+          <div className="og-pref__label">
+            <div>Install as an app (PWA)</div>
+            <div className="og-hint">
+              Open your HTTPS tunnel URL in a supported browser to install OpenGit Bots as a standalone app (Chrome or
+              Edge install prompt, macOS Safari <strong>Add to Dock</strong>, or iOS Safari{' '}
+              <strong>Share › Add to Home Screen</strong>). Service worker installation requires HTTPS (or{' '}
+              <code>localhost</code> / <code>127.0.0.1</code>) and caches only the static UI shell — API keys, session
+              cookies, transcripts, and attachments are never cached, and OpenGit desktop must remain running.
+            </div>
+          </div>
+        </div>
       </section>
 
       <section className="og-pref__group">

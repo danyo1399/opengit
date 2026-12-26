@@ -335,11 +335,20 @@ headers, strict CSP and security headers, local-path stripping from all web
 DTOs, authenticated attachment upload/preview/download, full Bots panel feature
 parity (including live SSE updates, approvals, queueing, attachments,
 knowledge, and message pinning/search), mobile-first responsive navigation
-with deep-linkable `/b/:botId` routes, a CSP-safe, keyboard-accessible,
+with deep-linkable `/b/:botId` routes, installable standalone PWA support
+(complete `manifest.webmanifest` served as `application/manifest+json;
+charset=utf-8`, 192×192 / 512×512 / maskable 512×512 / 180×180 Apple touch
+icons, an app-shell-only root service worker with versioned cache cleanup that
+strictly bypasses `/api/*`, SSE streams, attachments, and non-GET/cross-origin
+requests and never caches user data, a retryable "Can't reach OpenGit desktop"
+offline state distinct from HTTP `401` login, an optional `beforeinstallprompt`
+"Install app" affordance hidden in standalone mode, and Preferences PWA setup
+guidance), a CSP-safe, keyboard-accessible,
 browser-persisted resizable Bots sidebar in the desktop split-pane layout, and a
 CSP-safe, browser-persisted global display zoom control (80%–150% in 10% steps
 with reset to 100%) reachable from both the Bots list and bot chat views.
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
+`apps/desktop/tests/remote-web-pwa.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
 `apps/desktop/tests/remote-web-display-zoom.unit.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.

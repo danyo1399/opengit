@@ -888,4 +888,74 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect(stopped.running).toBe(false)
     expect(stopped.error).toBeNull()
   })
+
+  test('serves PWA manifest, service worker, and icons with required MIME, cache, and strict security headers', async () => {
+    const { status, webDistDir } = await setupServer()
+    await fs.mkdir(path.join(webDistDir, 'icons'), { recursive: true })
+    await fs.writeFile(
+      path.join(webDistDir, 'manifest.webmanifest'),
+      JSON.stringify({ id: '/', name: 'OpenGit Bots', start_url: '/', scope: '/', display: 'standalone' }),
+      'utf8',
+    )
+    await fs.writeFile(path.join(webDistDir, 'sw.js'), 'self.addEventListener("fetch", () => {});', 'utf8')
+    await fs.writeFile(
+      path.join(webDistDir, 'icons', 'icon-192.png'),
+      Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'),
+    )
+
+    const assertStrictSecurityHeaders = (res: Response) => {
+      const csp = res.headers.get('content-security-policy') ?? ''
+      expect(csp).toContain("default-src 'self'")
+      expect(csp).toContain("script-src 'self'")
+      expect(csp).toContain("style-src 'self'")
+      expect(csp).not.toContain('unsafe-inline')
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(res.headers.get('x-frame-options')).toBe('DENY')
+      expect(res.headers.get('referrer-policy')).toBe('no-referrer')
+      expect(res.headers.get('access-control-allow-origin')).toBeNull()
+    }
+
+    const manifestRes = await fetch(`${status.url}/manifest.webmanifest`)
+    expect(manifestRes.status).toBe(200)
+    expect(manifestRes.headers.get('content-type')).toBe('application/manifest+json; charset=utf-8')
+    expect(manifestRes.headers.get('cache-control')).toContain('no-cache')
+    assertStrictSecurityHeaders(manifestRes)
+    expect((await manifestRes.json()).display).toBe('standalone')
+
+    const swRes = await fetch(`${status.url}/sw.js`)
+    expect(swRes.status).toBe(200)
+    expect(swRes.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
+    expect(swRes.headers.get('cache-control')).toBe('no-cache, no-store, must-revalidate')
+    assertStrictSecurityHeaders(swRes)
+
+    const iconRes = await fetch(`${status.url}/icons/icon-192.png`)
+    expect(iconRes.status).toBe(200)
+    expect(iconRes.headers.get('content-type')).toBe('image/png')
+    assertStrictSecurityHeaders(iconRes)
+
+    const assetRes = await fetch(`${status.url}/assets/app-123.js`)
+    expect(assetRes.status).toBe(200)
+    expect(assetRes.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
+    expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    assertStrictSecurityHeaders(assetRes)
+
+    // Missing icon file returns 404 rather than SPA index.html
+    const missingIcon = await fetch(`${status.url}/icons/missing.png`)
+    expect(missingIcon.status).toBe(404)
+
+    // Path traversal under /icons/ is rejected
+    const iconTraversal = await new Promise<number>((resolve, reject) => {
+      const target = new URL(status.url!)
+      const req = http.request(
+        { host: target.hostname, port: Number(target.port), path: '/icons/%2e%2e/%2e%2e/profile/remote-access.json', method: 'GET' },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect([403, 404]).toContain(iconTraversal)
+  })
 })

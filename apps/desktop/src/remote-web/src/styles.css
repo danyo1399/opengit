@@ -117,6 +117,18 @@ body,
   justify-content: center;
 }
 
+.rw-offline__logo {
+  background: color-mix(in srgb, var(--warn, #e5a93b) 16%, transparent);
+  color: var(--warn, #e5a93b);
+}
+
+.rw-offline__copy {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
 /* Shell layout: mobile single column, desktop split pane */
 .rw-shell {
   flex: 1;

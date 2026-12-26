@@ -224,6 +224,11 @@ describe('Remote Access: mobile web interface E2E', () => {
       await desktopPage.getByRole('button', { name: 'Remote Access', exact: true }).click()
       await expect.poll(() => desktopPage.getByTestId('preferences-remote-access').isVisible()).toBe(true)
       await expect.poll(() => desktopPage.getByTestId('remote-web-security-warning').isVisible()).toBe(true)
+      await expect.poll(() => desktopPage.getByTestId('remote-web-pwa-guidance').isVisible()).toBe(true)
+      const pwaGuidanceText = (await desktopPage.getByTestId('remote-web-pwa-guidance').textContent()) ?? ''
+      expect(pwaGuidanceText).toContain('PWA')
+      expect(pwaGuidanceText).toContain('Add to Home Screen')
+      expect(pwaGuidanceText).toContain('HTTPS')
       await expect.poll(() => desktopPage.getByTestId('remote-web-status').getAttribute('data-status')).toBe('stopped')
 
       // Configure port and enable server
@@ -2717,6 +2722,521 @@ describe('Remote Access: mobile web interface E2E', () => {
         } finally {
           await context.close()
         }
+      }
+    },
+    90_000,
+  )
+
+  test(
+    'installable PWA: manifest, icons, app-shell service worker cache boundary, offline fallback/retry, and install affordance',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-pwa-'))
+      const botHomeDir = path.join(dataDir, 'bots', 'pwa-bot')
+      const attachmentsDir = path.join(botHomeDir, 'attachments')
+      await fs.mkdir(attachmentsDir, { recursive: true })
+      const storedPngPath = path.join(attachmentsDir, '0001-pwa-photo.png')
+      await fs.writeFile(storedPngPath, TINY_PNG)
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'stand-in',
+        name: 'Stand-in',
+        reasoning: false,
+        images: true,
+      }
+
+      const secretChatText = 'PWA_SECRET_CHAT_TOKEN_NEVER_IN_CACHE'
+      const pwaBot: BotSummary = {
+        id: 'pwa-bot',
+        name: 'PWA Assistant',
+        parentBotId: null,
+        profile: 'Tests PWA shell caching and offline recovery.',
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        model: null,
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: [],
+        homeDir: botHomeDir,
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: secretChatText,
+        lastMessageAt: 1_700_000_001_000,
+        unread: 0,
+        pinned: false,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const attachments = [
+        {
+          id: 'att-pwa-1',
+          botId: pwaBot.id,
+          messageId: 1,
+          knowledgeId: null,
+          storedName: '0001-pwa-photo.png',
+          storedPath: storedPngPath,
+          originalPath: '/tmp/original-photo.png',
+          originalName: 'original-photo.png',
+          mimeType: 'image/png',
+          sizeBytes: TINY_PNG.length,
+          kind: 'image' as const,
+          extractionStatus: 'done' as const,
+          extractionError: null,
+          extractedText: '',
+          imageDescription: 'Tiny PNG',
+          hasImageDescription: true,
+          createdAt: 1_700_000_001_000,
+        },
+      ]
+
+      const transcriptItems: AgentTranscriptItem[] = [
+        {
+          kind: 'user',
+          id: '1',
+          text: 'Hello PWA',
+          at: 1_700_000_000_500,
+          attachments: [
+            {
+              attachmentId: 'att-pwa-1',
+              name: 'original-photo.png',
+              path: storedPngPath,
+              mimeType: 'image/png',
+              sizeBytes: TINY_PNG.length,
+              attachmentKind: 'image',
+              detail: 'original-photo.png',
+            },
+          ],
+        },
+        {
+          kind: 'assistant',
+          id: '2',
+          text: secretChatText,
+          thinking: '',
+          streaming: false,
+          at: 1_700_000_001_000,
+        },
+      ]
+
+      let nextId = 3
+      const promptTexts: string[] = []
+      const steeredQueues: string[] = []
+      const approvalAnswers: Array<{ requestId: string; answer: string }> = []
+      const eventBus = createEventBus({ validatePayloads: false })
+
+      const detail = (): BotDetail => ({
+        bot: pwaBot,
+        transcript: { ...EMPTY_TRANSCRIPT, items: [...transcriptItems] },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments,
+        knowledge: [],
+        pins: [],
+      })
+
+      const bots: BotsApi = {
+        list: async () => ({
+          bots: [pwaBot],
+          defaultModel: model,
+          defaultReasoningEffort: 'medium',
+          models: [model],
+        }),
+        create: async () => pwaBot,
+        update: async () => pwaBot,
+        setPinned: async () => pwaBot,
+        delete: async () => undefined,
+        open: async () => detail(),
+        prompt: async (_botId, text) => {
+          promptTexts.push(text)
+          if (promptTexts.length === 1) {
+            const userId = String(nextId++)
+            const userMsg: AgentTranscriptItem = {
+              kind: 'user',
+              id: userId,
+              text,
+              at: Date.now(),
+            }
+            transcriptItems.push(userMsg)
+            eventBus.publish('bot.event', {
+              botId: pwaBot.id,
+              event: { type: 'user', text, messageId: userId, at: userMsg.at },
+            })
+            eventBus.publish('bot.event', {
+              botId: pwaBot.id,
+              event: {
+                type: 'approval',
+                requestId: 'req-pwa-1',
+                toolCallId: 'tc-pwa-1',
+                tool: 'bash',
+                summary: 'echo pwa_reconnect_ok',
+                allowAlways: true,
+              },
+            })
+            return
+          }
+          eventBus.publish('bot.event', {
+            botId: pwaBot.id,
+            event: { type: 'queued', id: 'q-pwa-1', text, at: Date.now() },
+          })
+        },
+        steerQueued: async (_botId, queueId) => {
+          steeredQueues.push(queueId)
+          eventBus.publish('bot.event', {
+            botId: pwaBot.id,
+            event: { type: 'queued_steering', id: queueId },
+          })
+        },
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        setModel: async () => detail(),
+        setReasoningEffort: async () => detail(),
+        answer: async (requestId, answer) => {
+          approvalAnswers.push({ requestId, answer })
+          eventBus.publish('bot.event', {
+            botId: pwaBot.id,
+            event: { type: 'approval_done', requestId, allowed: answer !== 'deny' },
+          })
+          const replyId = String(nextId++)
+          const replyMsg: AgentTranscriptItem = {
+            kind: 'assistant',
+            id: replyId,
+            text: 'Reconnected reply OK',
+            thinking: '',
+            streaming: false,
+            at: Date.now(),
+          }
+          transcriptItems.push(replyMsg)
+          eventBus.publish('bot.event', { botId: pwaBot.id, event: { type: 'text', delta: replyMsg.text } })
+          eventBus.publish('bot.event', { botId: pwaBot.id, event: { type: 'message_end', messageId: replyId } })
+          eventBus.publish('bot.event', { botId: pwaBot.id, event: { type: 'settled', aborted: false } })
+        },
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments, totalSizeBytes: TINY_PNG.length }),
+        getAttachment: async (_botId, id) => attachments.find((a) => a.id === id) ?? null,
+        deleteAttachment: async () => true,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots,
+        getBotHomeDir: (id) => (id === pwaBot.id ? botHomeDir : null),
+        eventBus,
+        getProfileName: () => 'PWA',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
+      const page = await context.newPage()
+      const cspConsoleErrors: string[] = []
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspConsoleErrors.push(msg.text())
+        }
+      })
+      await page.addInitScript(() => {
+        ;(window as unknown as { __cspViolations?: string[] }).__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          ;(window as unknown as { __cspViolations?: string[] }).__cspViolations?.push(
+            `${event.violatedDirective}:${event.blockedURI}`,
+          )
+        })
+      })
+
+      try {
+        // 1. Load `/` and verify strict CSP header, manifest link/MIME/fields, icons, and sw.js
+        const docRes = await page.goto(baseUrl)
+        const docCsp = docRes?.headers()['content-security-policy'] ?? ''
+        expect(docCsp).toContain("script-src 'self'")
+        expect(docCsp).toContain("style-src 'self'")
+        expect(docCsp).not.toContain('unsafe-inline')
+
+        const pwaMeta = await page.evaluate(async () => {
+          const manifestHref = document.querySelector<HTMLLinkElement>('link[rel="manifest"]')?.getAttribute('href')
+          const appleIconHref = document
+            .querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]')
+            ?.getAttribute('href')
+          const manifestRes = await fetch(manifestHref!)
+          const manifestJson = await manifestRes.json()
+          const swRes = await fetch('/sw.js')
+          const iconChecks = await Promise.all(
+            [...(manifestJson.icons as Array<{ src: string }>).map((i) => i.src), appleIconHref!].map(async (src) => {
+              const r = await fetch(src)
+              return { src, status: r.status, contentType: r.headers.get('content-type') }
+            }),
+          )
+          return {
+            manifestHref,
+            appleIconHref,
+            manifestStatus: manifestRes.status,
+            manifestContentType: manifestRes.headers.get('content-type'),
+            manifestJson,
+            swStatus: swRes.status,
+            swContentType: swRes.headers.get('content-type'),
+            swCacheControl: swRes.headers.get('cache-control'),
+            swCsp: swRes.headers.get('content-security-policy'),
+            iconChecks,
+          }
+        })
+
+        expect(pwaMeta.manifestHref).toBe('/manifest.webmanifest')
+        expect(pwaMeta.appleIconHref).toBe('/icons/apple-touch-icon.png')
+        expect(pwaMeta.manifestStatus).toBe(200)
+        expect(pwaMeta.manifestContentType).toBe('application/manifest+json; charset=utf-8')
+        expect(pwaMeta.manifestJson.id).toBe('/')
+        expect(pwaMeta.manifestJson.start_url).toBe('/')
+        expect(pwaMeta.manifestJson.scope).toBe('/')
+        expect(pwaMeta.manifestJson.display).toBe('standalone')
+        expect(pwaMeta.manifestJson.icons.some((i: { sizes: string; purpose: string }) => i.sizes === '192x192' && i.purpose === 'any')).toBe(true)
+        expect(pwaMeta.manifestJson.icons.some((i: { sizes: string; purpose: string }) => i.sizes === '512x512' && i.purpose === 'any')).toBe(true)
+        expect(pwaMeta.manifestJson.icons.some((i: { sizes: string; purpose: string }) => i.sizes === '512x512' && i.purpose === 'maskable')).toBe(true)
+        expect(pwaMeta.swStatus).toBe(200)
+        expect(pwaMeta.swContentType).toBe('text/javascript; charset=utf-8')
+        expect(pwaMeta.swCacheControl).toContain('no-cache')
+        expect(pwaMeta.swCacheControl).toContain('no-store')
+        expect(pwaMeta.swCsp).toContain("script-src 'self'")
+        for (const icon of pwaMeta.iconChecks) {
+          expect(icon.status, `icon ${icon.src}`).toBe(200)
+          expect(icon.contentType, `icon ${icon.src}`).toBe('image/png')
+        }
+
+        // 2. Service worker registers, installs, activates, and controls the page
+        await expect
+          .poll(async () =>
+            page.evaluate(async () => {
+              const reg = await navigator.serviceWorker.ready
+              return {
+                activeState: reg.active?.state ?? null,
+                scope: reg.scope,
+                controlled: Boolean(navigator.serviceWorker.controller),
+              }
+            }),
+          )
+          .toEqual({
+            activeState: 'activated',
+            scope: `${baseUrl}/`,
+            controlled: true,
+          })
+
+        // 3. Sign in and visit deep link /b/pwa-bot (loading transcript + attachment content)
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+
+        await page.goto(`${baseUrl}/b/pwa-bot`)
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('PWA Assistant')
+        await expect.poll(() => page.getByTestId('bot-transcript').textContent()).toContain(secretChatText)
+
+        // Explicitly fetch attachment content and API endpoints while SW controls the page
+        const apiCheckStatus = await page.evaluate(async () => {
+          const r = await fetch('/api/bots/pwa-bot/attachments/att-pwa-1/content')
+          await r.arrayBuffer()
+          return r.status
+        })
+        expect(apiCheckStatus).toBe(200)
+
+        // 4. Inspect Cache Storage: ONLY static shell/assets; ZERO /api/*, attachment, deep-link URLs, or chat data
+        const cacheAudit = await page.evaluate(
+          async ({ secretToken, key }) => {
+            const cacheNames = await caches.keys()
+            const urls: string[] = []
+            let leakedSecret = false
+            for (const name of cacheNames) {
+              const cache = await caches.open(name)
+              const requests = await cache.keys()
+              for (const req of requests) {
+                urls.push(req.url)
+                const res = await cache.match(req)
+                if (!res) continue
+                const ct = res.headers.get('content-type') ?? ''
+                if (/text|javascript|json|manifest/i.test(ct)) {
+                  const text = await res.text()
+                  if (text.includes(secretToken) || text.includes(key) || text.includes('PWA Assistant')) {
+                    leakedSecret = true
+                  }
+                }
+              }
+            }
+            return { cacheNames, urls, leakedSecret }
+          },
+          { secretToken: secretChatText, key: apiKey },
+        )
+
+        expect(cacheAudit.cacheNames.some((n) => n.startsWith('opengit-remote-shell-'))).toBe(true)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname === '/index.html')).toBe(true)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname === '/manifest.webmanifest')).toBe(true)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname.startsWith('/assets/'))).toBe(true)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname.startsWith('/api'))).toBe(false)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname.includes('/b/pwa-bot'))).toBe(false)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname.includes('attachments'))).toBe(false)
+        expect(cacheAudit.urls.some((u) => new URL(u).pathname === '/sw.js')).toBe(false)
+        expect(cacheAudit.leakedSecret).toBe(false)
+
+        // 5. Go offline: navigation to `/` and `/b/pwa-bot` renders cached shell + unreachable screen (not login/no-key)
+        await context.setOffline(true)
+
+        await page.goto(baseUrl)
+        await expect.poll(() => page.getByTestId('remote-offline-screen').isVisible()).toBe(true)
+        expect(await page.getByTestId('remote-offline-screen').textContent()).toContain("Can't reach OpenGit desktop")
+        expect(await page.getByTestId('remote-login-screen').count()).toBe(0)
+        expect(await page.getByTestId('remote-no-key-banner').count()).toBe(0)
+
+        await page.goto(`${baseUrl}/b/pwa-bot`)
+        await expect.poll(() => page.getByTestId('remote-offline-screen').isVisible()).toBe(true)
+        expect(new URL(page.url()).pathname).toBe('/b/pwa-bot')
+        expect(await page.getByTestId('remote-login-screen').count()).toBe(0)
+        expect(await page.getByTestId('remote-no-key-banner').count()).toBe(0)
+
+        // Restore network but block /api/** first so we explicitly verify the Retry button stays offline then recovers
+        await page.route('**/api/**', (route) => route.abort('connectionrefused'))
+        await context.setOffline(false)
+        await page.getByTestId('remote-offline-retry').click()
+        await expect.poll(() => page.getByTestId('remote-offline-screen').isVisible()).toBe(true)
+
+        // Unblock server and click Retry -> transitions straight back into authenticated deep-linked bot
+        await page.unroute('**/api/**')
+        await page.getByTestId('remote-offline-retry').click()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('PWA Assistant')
+        expect(new URL(page.url()).pathname).toBe('/b/pwa-bot')
+
+        // 6. Verify online chat + queue + approval flow works normally after reconnect (not served from SW cache)
+        await page.getByTestId('bot-input').fill('Check reconnect flow')
+        await page.getByTestId('bot-send').click()
+        await expect.poll(() => page.getByTestId('bot-allow').isVisible()).toBe(true)
+
+        // Queue a follow-up while busy and steer it
+        await page.getByTestId('bot-input').fill('Queued after reconnect')
+        await page.getByTestId('bot-send').click()
+        await expect.poll(() => page.getByTestId('bot-queued-item').count()).toBe(1)
+        await page.getByTestId('bot-queued-steer').click()
+        await expect.poll(() => page.getByTestId('bot-queued-item').getAttribute('data-steering')).toBe('true')
+        expect(steeredQueues).toEqual(['q-pwa-1'])
+
+        await page.getByTestId('bot-allow').click()
+        await expect.poll(() => page.getByTestId('bot-transcript').textContent()).toContain('Reconnected reply OK')
+        expect(promptTexts).toEqual(['Check reconnect flow', 'Queued after reconnect'])
+        expect(approvalAnswers).toEqual([{ requestId: 'req-pwa-1', answer: 'once' }])
+
+        // 7. Install affordance: hidden by default, shown on synthetic beforeinstallprompt, hidden after prompt/appinstalled
+        expect(await page.getByTestId('remote-install-btn').count()).toBe(0)
+        await page.getByTestId('bot-menu').click()
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+        expect(await page.getByTestId('bot-menu-install').count()).toBe(0)
+        await page.keyboard.press('Escape')
+
+        await page.evaluate(() => {
+          ;(window as unknown as { __installPromptCalled?: number }).__installPromptCalled = 0
+          const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+            prompt: () => Promise<void>
+            userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
+          }
+          evt.prompt = async () => {
+            ;(window as unknown as { __installPromptCalled?: number }).__installPromptCalled =
+              ((window as unknown as { __installPromptCalled?: number }).__installPromptCalled ?? 0) + 1
+          }
+          evt.userChoice = Promise.resolve({ outcome: 'accepted', platform: 'web' })
+          window.dispatchEvent(evt)
+        })
+
+        // Available in chat overflow menu AND list topbar
+        await page.getByTestId('bot-menu').click()
+        await expect.poll(() => page.getByTestId('bot-menu-install').isVisible()).toBe(true)
+        await page.keyboard.press('Escape')
+        await page.getByTestId('bot-back').click()
+        await expect.poll(() => page.getByTestId('remote-install-btn').isVisible()).toBe(true)
+
+        // Clicking Install triggers prompt() and hides the button; appinstalled keeps it hidden
+        await page.getByTestId('remote-install-btn').click()
+        await expect.poll(() => page.getByTestId('remote-install-btn').count()).toBe(0)
+        expect(await page.evaluate(() => (window as unknown as { __installPromptCalled?: number }).__installPromptCalled)).toBe(1)
+        await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')))
+        expect(await page.getByTestId('remote-install-btn').count()).toBe(0)
+
+        // 8. Sign-out-all invalidates session and reloads do not serve stale cached API responses
+        await server.api.signOutAll()
+        await expect.poll(() => page.getByTestId('remote-login-screen').isVisible()).toBe(true)
+        await page.reload()
+        await expect.poll(() => page.getByTestId('remote-login-screen').isVisible()).toBe(true)
+
+        // 9. Standalone display mode hides install affordance even if beforeinstallprompt fires
+        const standalonePage = await context.newPage()
+        try {
+          await standalonePage.addInitScript(() => {
+            const origMatchMedia = window.matchMedia.bind(window)
+            window.matchMedia = (query: string) => {
+              if (query.includes('display-mode: standalone')) {
+                return {
+                  matches: true,
+                  media: query,
+                  onchange: null,
+                  addListener: () => {},
+                  removeListener: () => {},
+                  addEventListener: () => {},
+                  removeEventListener: () => {},
+                  dispatchEvent: () => false,
+                } as MediaQueryList
+              }
+              return origMatchMedia(query)
+            }
+          })
+          await standalonePage.goto(baseUrl)
+          await standalonePage.getByTestId('remote-login-key').fill(apiKey)
+          await standalonePage.getByTestId('remote-login-submit').click()
+          await expect.poll(() => standalonePage.getByTestId('remote-app-shell').isVisible()).toBe(true)
+          await standalonePage.evaluate(() => {
+            const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+              prompt: () => Promise<void>
+              userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
+            }
+            evt.prompt = async () => {}
+            evt.userChoice = Promise.resolve({ outcome: 'dismissed', platform: 'web' })
+            window.dispatchEvent(evt)
+          })
+          expect(await standalonePage.getByTestId('remote-install-btn').count()).toBe(0)
+        } finally {
+          await standalonePage.close()
+        }
+
+        // 10. Zero CSP violations across all PWA/SW/offline/install flows
+        const cspViolations = await page.evaluate(
+          () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        )
+        expect(cspViolations).toEqual([])
+        expect(cspConsoleErrors).toEqual([])
+      } finally {
+        await context.close()
       }
     },
     90_000,

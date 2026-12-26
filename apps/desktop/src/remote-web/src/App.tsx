@@ -30,6 +30,7 @@ import {
   ChevronDown,
   Clock,
   CornerDownRight,
+  Download,
   EllipsisVertical,
   Eye,
   EyeOff,
@@ -44,6 +45,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Square,
@@ -103,6 +105,7 @@ import {
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
 import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import { usePwaInstall } from './pwa'
 import {
   applySidebarWidthProperty,
   clampSidebarWidth,
@@ -127,6 +130,75 @@ interface ConfirmState {
   description: string
   confirmLabel: string
   onConfirm: () => Promise<void> | void
+}
+
+function OfflineScreen() {
+  const retryingBootstrap = useRemoteBots((state) => state.retryingBootstrap)
+  const retryBootstrap = useRemoteBots((state) => state.retryBootstrap)
+
+  useEffect(() => {
+    const onOnline = () => {
+      void retryBootstrap()
+    }
+    window.addEventListener('online', onOnline)
+    const timer = window.setInterval(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        void retryBootstrap()
+      }
+    }, 15_000)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.clearInterval(timer)
+    }
+  }, [retryBootstrap])
+
+  return (
+    <main className="rw-login" data-testid="remote-offline-screen">
+      <div className="rw-login__card rw-offline__card">
+        <div className="rw-login__brand">
+          <span className="rw-login__logo rw-offline__logo" aria-hidden>
+            <WifiOff className="rw-icon-lg" />
+          </span>
+          <div>
+            <h1>Can&apos;t reach OpenGit desktop</h1>
+            <p>{retryingBootstrap ? 'Reconnecting…' : 'Desktop server unavailable'}</p>
+          </div>
+        </div>
+
+        <p className="rw-offline__copy">
+          Make sure OpenGit is running on your computer with Remote Access enabled, and check your network or tunnel
+          connection.
+        </p>
+
+        {retryingBootstrap && (
+          <div className="rw-banner rw-banner--info" role="status" data-testid="remote-offline-reconnecting">
+            <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+            <span>Reconnecting…</span>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="rw-btn rw-btn--primary rw-btn--full rw-btn--lg"
+          disabled={retryingBootstrap}
+          data-testid="remote-offline-retry"
+          onClick={() => void retryBootstrap()}
+        >
+          {retryingBootstrap ? (
+            <>
+              <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+              <span>Reconnecting…</span>
+            </>
+          ) : (
+            <>
+              <RefreshCw className="rw-icon" aria-hidden />
+              <span>Retry</span>
+            </>
+          )}
+        </button>
+      </div>
+    </main>
+  )
 }
 
 function LoginScreen() {
@@ -273,6 +345,7 @@ function BotListPanel({
   const markRead = useRemoteBots((state) => state.markRead)
   const setThemePreference = useRemoteBots((state) => state.setThemePreference)
   const logout = useRemoteBots((state) => state.logout)
+  const { canInstall, triggerInstall } = usePwaInstall()
 
   const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
   const zoomLabel = `Display zoom (${formatZoomPercent(zoomPercent)})`
@@ -303,6 +376,18 @@ function BotListPanel({
             <Plus className="rw-icon" aria-hidden />
             <span>New</span>
           </button>
+          {canInstall && (
+            <button
+              type="button"
+              className="rw-icon-btn"
+              aria-label="Install app"
+              title="Install app"
+              data-testid="remote-install-btn"
+              onClick={() => void triggerInstall()}
+            >
+              <Download className="rw-icon" aria-hidden />
+            </button>
+          )}
           <button
             type="button"
             className={cx('rw-icon-btn', (!isDefaultZoom(zoomPercent) || zoomSheetOpen) && 'rw-icon-btn--active')}
@@ -517,6 +602,7 @@ function BotChatPanel({
   const pinnedMessages = useRemoteBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useRemoteBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
+  const { canInstall, triggerInstall } = usePwaInstall()
 
   const {
     showList,
@@ -1569,6 +1655,20 @@ function BotChatPanel({
               </button>
               <hr className="rw-menu-sep" />
               <DisplayZoomControl variant="menu" />
+              {canInstall && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  data-testid="bot-menu-install"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    void triggerInstall()
+                  }}
+                >
+                  <Download className="rw-icon" aria-hidden />
+                  <span>Install app</span>
+                </button>
+              )}
               <hr className="rw-menu-sep" />
               <button
                 type="button"
@@ -1908,6 +2008,8 @@ export function App() {
           <LoaderCircle className="rw-icon-lg rw-spin" aria-hidden />
           <span>Connecting…</span>
         </main>
+      ) : authStatus === 'offline' ? (
+        <OfflineScreen />
       ) : authStatus === 'unauthenticated' ? (
         <LoginScreen />
       ) : (
