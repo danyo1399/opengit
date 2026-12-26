@@ -1155,6 +1155,12 @@ body,
   flex: none;
 }
 
+@media (max-width: 767px) {
+  .rw-bot-row__actions {
+    display: none;
+  }
+}
+
 .rw-unread-badge {
   min-width: 20px;
   height: 20px;
@@ -2458,6 +2464,10 @@ body,
   flex-direction: column;
   overflow: hidden;
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+.rw-sheet:focus {
+  outline: none;
 }
 
 .rw-sheet--sm {

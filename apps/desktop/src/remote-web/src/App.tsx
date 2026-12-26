@@ -128,6 +128,7 @@ import {
   getSidebarWidthBounds,
   readStoredSidebarWidth,
   REMOTE_SIDEBAR_DEFAULT_WIDTH,
+  REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT,
   writeStoredSidebarWidth,
 } from './sidebarWidth'
 
@@ -145,6 +146,137 @@ interface ConfirmState {
   description: string
   confirmLabel: string
   onConfirm: () => Promise<void> | void
+}
+
+function readIsDesktopSplitPane(): boolean {
+  if (typeof window === 'undefined') return true
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(`(min-width: ${REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT}px)`).matches
+  }
+  return window.innerWidth >= REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT
+}
+
+function useIsDesktopSplitPane(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(readIsDesktopSplitPane)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (typeof window.matchMedia === 'function') {
+      const media = window.matchMedia(`(min-width: ${REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT}px)`)
+      const sync = () => setIsDesktop(media.matches)
+      sync()
+      media.addEventListener?.('change', sync)
+      return () => media.removeEventListener?.('change', sync)
+    }
+    const onResize = () => setIsDesktop(window.innerWidth >= REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT)
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  return isDesktop
+}
+
+function MoveBotSectionSheet({
+  bot,
+  groups,
+  degraded,
+  onSelectGroup,
+  onClose,
+}: {
+  bot: RemoteWebBotSummary
+  groups: readonly BotGroup[]
+  degraded: boolean
+  onSelectGroup: (groupId: string | null) => void
+  onClose: () => void
+}) {
+  const sheetRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    sheetRef.current?.focus()
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus()
+      }
+    }
+  }, [onClose])
+
+  return (
+    <div
+      className="rw-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Move ${bot.name} to section`}
+      data-testid="bot-move-section-sheet"
+      onClick={onClose}
+    >
+      <div ref={sheetRef} className="rw-sheet" tabIndex={-1} onClick={(e) => e.stopPropagation()}>
+        <div className="rw-sheet__head">
+          <h2>Move “{bot.name}”</h2>
+          <button type="button" className="rw-icon-btn" aria-label="Close move to section" onClick={onClose}>
+            <X className="rw-icon" aria-hidden />
+          </button>
+        </div>
+        <div className="rw-sheet__body rw-menu-list">
+          {bot.pinned && (
+            <div className="rw-banner rw-banner--info">
+              <span>Pinned bots stay in Pinned until unpinned; moving updates their assigned section.</span>
+            </div>
+          )}
+          {groups.length === 0 && (
+            <div className="rw-banner rw-banner--info">
+              <span>No custom sections yet. Create a section from the Bots list to organize bots.</span>
+            </div>
+          )}
+          {groups.map((group) => {
+            const isCurrent = bot.groupId === group.id
+            return (
+              <button
+                key={group.id}
+                type="button"
+                className="rw-menu-item"
+                disabled={degraded || isCurrent}
+                aria-current={isCurrent ? 'true' : undefined}
+                data-testid="bot-move-section-option"
+                data-target-group-id={group.id}
+                onClick={() => {
+                  onClose()
+                  onSelectGroup(group.id)
+                }}
+              >
+                <Check className={cx('rw-icon', !isCurrent && 'rw-icon--hidden')} aria-hidden />
+                <span>{group.name}</span>
+              </button>
+            )
+          })}
+          {groups.length > 0 && <hr className="rw-menu-sep" />}
+          <button
+            type="button"
+            className="rw-menu-item"
+            disabled={degraded || bot.groupId === null}
+            aria-current={bot.groupId === null ? 'true' : undefined}
+            data-testid="bot-move-section-option"
+            data-target-group-id={BUILTIN_BOT_GROUP_UNGROUPED}
+            onClick={() => {
+              onClose()
+              onSelectGroup(null)
+            }}
+          >
+            <Check className={cx('rw-icon', bot.groupId !== null && 'rw-icon--hidden')} aria-hidden />
+            <span>Ungrouped</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function OfflineScreen() {
@@ -339,19 +471,23 @@ type RemoteActiveDrag =
 
 function BotListPanel({
   sidebarRef,
+  showRowActions,
   zoomSheetOpen,
   onOpenZoom,
   onNewBot,
   onEditBot,
   onDeleteBot,
+  onMoveBotToSection,
   onRequestDeleteGroup,
 }: {
   sidebarRef?: RefObject<HTMLElement | null>
+  showRowActions: boolean
   zoomSheetOpen: boolean
   onOpenZoom: () => void
   onNewBot: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
+  onMoveBotToSection: (bot: RemoteWebBotSummary) => void
   onRequestDeleteGroup: (group: BotGroup, botCount: number) => void
 }) {
   const bots = useRemoteBots((state) => state.bots)
@@ -384,7 +520,6 @@ function BotListPanel({
   const renameInputRef = useRef<HTMLInputElement>(null)
   const renameCommitGuardRef = useRef(false)
   const [groupMenuTargetId, setGroupMenuTargetId] = useState<string | null>(null)
-  const [moveBotTargetId, setMoveBotTargetId] = useState<string | null>(null)
 
   const activeDragRef = useRef<RemoteActiveDrag | null>(null)
   const [dropTargetSectionId, setDropTargetSectionId] = useState<string | null>(null)
@@ -422,22 +557,15 @@ function BotListPanel({
   }, [groups, renamingGroupId, groupMenuTargetId])
 
   useEffect(() => {
-    if (moveBotTargetId && !bots.some((b) => b.id === moveBotTargetId)) {
-      setMoveBotTargetId(null)
-    }
-  }, [bots, moveBotTargetId])
-
-  useEffect(() => {
-    if (!groupMenuTargetId && !moveBotTargetId) return
+    if (!groupMenuTargetId) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
       setGroupMenuTargetId(null)
-      setMoveBotTargetId(null)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [groupMenuTargetId, moveBotTargetId])
+  }, [groupMenuTargetId])
 
   const beginInlineRename = useCallback((group: BotGroup) => {
     setGroupMenuTargetId(null)
@@ -696,68 +824,70 @@ function BotListPanel({
             </span>
           </span>
         </button>
-        <div className="rw-bot-row__actions">
-          {bot.unread > 0 && (
+        {showRowActions && (
+          <div className="rw-bot-row__actions">
+            {bot.unread > 0 && (
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label={`Mark ${bot.name} as read`}
+                title="Mark read"
+                data-testid="bot-row-read-btn"
+                onClick={() => void markRead(bot.id)}
+              >
+                <CheckCheck className="rw-icon" aria-hidden />
+              </button>
+            )}
+            {!isSubBot && (
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label={`Move ${bot.name} to section`}
+                title="Move to section"
+                disabled={Boolean(degraded)}
+                data-testid="bot-row-move-section-btn"
+                onClick={() => onMoveBotToSection(bot)}
+              >
+                <FolderInput className="rw-icon" aria-hidden />
+              </button>
+            )}
+            {!isSubBot && (
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+                title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+                disabled={Boolean(degraded)}
+                data-testid="bot-row-pin-btn"
+                onClick={() => void setBotPinned(bot.id, !bot.pinned)}
+              >
+                {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+              </button>
+            )}
             <button
               type="button"
               className="rw-icon-btn"
-              aria-label={`Mark ${bot.name} as read`}
-              title="Mark read"
-              data-testid="bot-row-read-btn"
-              onClick={() => void markRead(bot.id)}
-            >
-              <CheckCheck className="rw-icon" aria-hidden />
-            </button>
-          )}
-          {!isSubBot && (
-            <button
-              type="button"
-              className="rw-icon-btn"
-              aria-label={`Move ${bot.name} to section`}
-              title="Move to section"
+              aria-label={`Edit ${bot.name}`}
+              title="Edit bot"
               disabled={Boolean(degraded)}
-              data-testid="bot-row-move-section-btn"
-              onClick={() => setMoveBotTargetId(bot.id)}
+              data-testid="bot-row-edit-btn"
+              onClick={() => onEditBot(bot)}
             >
-              <FolderInput className="rw-icon" aria-hidden />
+              <Pencil className="rw-icon" aria-hidden />
             </button>
-          )}
-          {!isSubBot && (
             <button
               type="button"
-              className="rw-icon-btn"
-              aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
-              title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+              className="rw-icon-btn rw-icon-btn--danger"
+              aria-label={`Delete ${bot.name}`}
+              title="Delete bot"
               disabled={Boolean(degraded)}
-              data-testid="bot-row-pin-btn"
-              onClick={() => void setBotPinned(bot.id, !bot.pinned)}
+              data-testid="bot-row-delete-btn"
+              onClick={() => onDeleteBot(bot)}
             >
-              {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+              <Trash2 className="rw-icon" aria-hidden />
             </button>
-          )}
-          <button
-            type="button"
-            className="rw-icon-btn"
-            aria-label={`Edit ${bot.name}`}
-            title="Edit bot"
-            disabled={Boolean(degraded)}
-            data-testid="bot-row-edit-btn"
-            onClick={() => onEditBot(bot)}
-          >
-            <Pencil className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="rw-icon-btn rw-icon-btn--danger"
-            aria-label={`Delete ${bot.name}`}
-            title="Delete bot"
-            disabled={Boolean(degraded)}
-            data-testid="bot-row-delete-btn"
-            onClick={() => onDeleteBot(bot)}
-          >
-            <Trash2 className="rw-icon" aria-hidden />
-          </button>
-        </div>
+          </div>
+        )}
       </li>
     )
   }
@@ -768,7 +898,6 @@ function BotListPanel({
   const groupMenuIndex = groupMenuSection
     ? customSections.findIndex((section) => section.id === groupMenuSection.id)
     : -1
-  const moveBotTarget = moveBotTargetId ? (bots.find((candidate) => candidate.id === moveBotTargetId) ?? null) : null
 
   return (
     <aside ref={sidebarRef} className="rw-sidebar" data-testid="remote-bot-list-view">
@@ -1139,81 +1268,6 @@ function BotListPanel({
           </div>
         </div>
       )}
-
-      {moveBotTarget && (
-        <div
-          className="rw-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Move ${moveBotTarget.name} to section`}
-          data-testid="bot-move-section-sheet"
-          onClick={() => setMoveBotTargetId(null)}
-        >
-          <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="rw-sheet__head">
-              <h2>Move “{moveBotTarget.name}”</h2>
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label="Close move to section"
-                onClick={() => setMoveBotTargetId(null)}
-              >
-                <X className="rw-icon" aria-hidden />
-              </button>
-            </div>
-            <div className="rw-sheet__body rw-menu-list">
-              {moveBotTarget.pinned && (
-                <div className="rw-banner rw-banner--info">
-                  <span>Pinned bots stay in Pinned until unpinned; moving updates their assigned section.</span>
-                </div>
-              )}
-              {groups.map((group) => {
-                const isCurrent = moveBotTarget.groupId === group.id
-                return (
-                  <button
-                    key={group.id}
-                    type="button"
-                    className="rw-menu-item"
-                    disabled={isCurrent}
-                    aria-current={isCurrent ? 'true' : undefined}
-                    data-testid="bot-move-section-option"
-                    data-target-group-id={group.id}
-                    onClick={() => {
-                      setMoveBotTargetId(null)
-                      void setBotGroup(moveBotTarget.id, group.id)
-                    }}
-                  >
-                    <Check
-                      className={cx('rw-icon', !isCurrent && 'rw-icon--hidden')}
-                      aria-hidden
-                    />
-                    <span>{group.name}</span>
-                  </button>
-                )
-              })}
-              {groups.length > 0 && <hr className="rw-menu-sep" />}
-              <button
-                type="button"
-                className="rw-menu-item"
-                disabled={moveBotTarget.groupId === null}
-                aria-current={moveBotTarget.groupId === null ? 'true' : undefined}
-                data-testid="bot-move-section-option"
-                data-target-group-id={BUILTIN_BOT_GROUP_UNGROUPED}
-                onClick={() => {
-                  setMoveBotTargetId(null)
-                  void setBotGroup(moveBotTarget.id, null)
-                }}
-              >
-                <Check
-                  className={cx('rw-icon', moveBotTarget.groupId !== null && 'rw-icon--hidden')}
-                  aria-hidden
-                />
-                <span>Ungrouped</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </aside>
   )
 }
@@ -1221,6 +1275,7 @@ function BotListPanel({
 function BotChatPanel({
   bot,
   onEditBot,
+  onMoveBotToSection,
   onCompactBot,
   onDeleteBot,
   onRequestDeleteAttachment,
@@ -1228,12 +1283,14 @@ function BotChatPanel({
 }: {
   bot: RemoteWebBotSummary
   onEditBot: (bot: RemoteWebBotSummary) => void
+  onMoveBotToSection: (bot: RemoteWebBotSummary) => void
   onCompactBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
   onRequestDeleteAttachment: (botId: string, record: RemoteWebAttachmentRecord) => void
   onRequestDeleteKnowledge: (botId: string, item: BotKnowledgeItem) => void
 }) {
   const allBots = useRemoteBots((state) => state.bots)
+  const degraded = useRemoteBots((state) => state.degraded)
   const models = useRemoteBots((state) => state.models)
   const defaultModel = useRemoteBots((state) => state.defaultModel)
   const defaultReasoningEffort = useRemoteBots((state) => state.defaultReasoningEffort)
@@ -1253,6 +1310,8 @@ function BotChatPanel({
 
   const {
     showList,
+    setBotPinned,
+    markRead,
     sendPrompt,
     steerQueuedMessage,
     removeQueuedMessage,
@@ -1268,6 +1327,8 @@ function BotChatPanel({
     pushToast,
     logout,
   } = useRemoteBots.getState()
+
+  const isSubBot = bot.parentBotId !== null
 
   const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
   const [menuOpen, setMenuOpen] = useState(false)
@@ -2322,10 +2383,55 @@ function BotChatPanel({
                 </button>
               )}
               <hr className="rw-menu-sep" />
+              {bot.unread > 0 && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={Boolean(degraded)}
+                  data-testid="bot-menu-mark-read"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    void markRead(bot.id)
+                  }}
+                >
+                  <CheckCheck className="rw-icon" aria-hidden />
+                  <span>Mark as read</span>
+                </button>
+              )}
+              {!isSubBot && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={Boolean(degraded)}
+                  data-testid="bot-menu-pin"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    void setBotPinned(bot.id, !bot.pinned)
+                  }}
+                >
+                  {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+                  <span>{bot.pinned ? 'Unpin from top' : 'Pin to top'}</span>
+                </button>
+              )}
+              {!isSubBot && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={Boolean(degraded)}
+                  data-testid="bot-menu-move-section"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    onMoveBotToSection(bot)
+                  }}
+                >
+                  <FolderInput className="rw-icon" aria-hidden />
+                  <span>Move to section…</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="rw-menu-item"
-                disabled={!canCompact}
+                disabled={!canCompact || Boolean(degraded)}
                 data-testid="bot-menu-compact"
                 onClick={() => {
                   setMenuOpen(false)
@@ -2338,6 +2444,7 @@ function BotChatPanel({
               <button
                 type="button"
                 className="rw-menu-item"
+                disabled={Boolean(degraded)}
                 data-testid="bot-edit"
                 onClick={() => {
                   setMenuOpen(false)
@@ -2350,6 +2457,7 @@ function BotChatPanel({
               <button
                 type="button"
                 className="rw-menu-item rw-menu-item--danger"
+                disabled={Boolean(degraded)}
                 data-testid="bot-delete"
                 onClick={() => {
                   setMenuOpen(false)
@@ -2457,6 +2565,8 @@ function BotChatPanel({
 export function App() {
   const authStatus = useRemoteBots((state) => state.authStatus)
   const bots = useRemoteBots((state) => state.bots)
+  const groups = useRemoteBots((state) => state.groups)
+  const degraded = useRemoteBots((state) => state.degraded)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const models = useRemoteBots((state) => state.models)
   const defaultModel = useRemoteBots((state) => state.defaultModel)
@@ -2473,6 +2583,7 @@ export function App() {
     updateBot,
     setBotAvatarImage,
     removeBotAvatarImage,
+    setBotGroup,
     deleteBot,
     deleteGroup,
     compactBot,
@@ -2482,9 +2593,11 @@ export function App() {
     dismissToast,
   } = useRemoteBots.getState()
 
+  const isDesktopSplitPane = useIsDesktopSplitPane()
   const [botDialog, setBotDialog] = useState<{ mode: 'create' } | { mode: 'edit'; bot: RemoteWebBotSummary } | null>(
     null,
   )
+  const [moveBotTargetId, setMoveBotTargetId] = useState<string | null>(null)
   const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
   const [zoomSheetOpen, setZoomSheetOpen] = useState(false)
@@ -2524,8 +2637,17 @@ export function App() {
       sidebarDragRef.current = null
       setIsResizingSidebar(false)
       setZoomSheetOpen(false)
+      setMoveBotTargetId(null)
     }
   }, [authStatus])
+
+  useEffect(() => {
+    if (!moveBotTargetId) return
+    const target = bots.find((candidate) => candidate.id === moveBotTargetId)
+    if (!target || target.parentBotId !== null) {
+      setMoveBotTargetId(null)
+    }
+  }, [bots, moveBotTargetId])
 
   const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return
@@ -2620,6 +2742,9 @@ export function App() {
   }, [themePreference, serverTheme])
 
   const activeBot = activeBotId ? (bots.find((bot) => bot.id === activeBotId) ?? null) : null
+  const moveBotTarget = moveBotTargetId
+    ? (bots.find((candidate) => candidate.id === moveBotTargetId && candidate.parentBotId === null) ?? null)
+    : null
 
   const requestDeleteBot = (bot: RemoteWebBotSummary) => {
     setConfirmState({
@@ -2694,11 +2819,13 @@ export function App() {
         >
           <BotListPanel
             sidebarRef={sidebarRef}
+            showRowActions={isDesktopSplitPane}
             zoomSheetOpen={zoomSheetOpen}
             onOpenZoom={() => setZoomSheetOpen(true)}
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
+            onMoveBotToSection={(bot) => setMoveBotTargetId(bot.id)}
             onRequestDeleteGroup={requestDeleteGroup}
           />
           <div
@@ -2726,6 +2853,7 @@ export function App() {
               <BotChatPanel
                 bot={activeBot}
                 onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
+                onMoveBotToSection={(bot) => setMoveBotTargetId(bot.id)}
                 onCompactBot={(bot) => setCompactTarget(bot)}
                 onDeleteBot={requestDeleteBot}
                 onRequestDeleteAttachment={requestDeleteAttachment}
@@ -2785,6 +2913,16 @@ export function App() {
       )}
 
       {zoomSheetOpen && <DisplayZoomSheet onClose={() => setZoomSheetOpen(false)} />}
+
+      {moveBotTarget && (
+        <MoveBotSectionSheet
+          bot={moveBotTarget}
+          groups={groups}
+          degraded={Boolean(degraded)}
+          onSelectGroup={(groupId) => void setBotGroup(moveBotTarget.id, groupId)}
+          onClose={() => setMoveBotTargetId(null)}
+        />
+      )}
 
       {toasts.length > 0 && (
         <div className="rw-toasts" aria-live="polite">

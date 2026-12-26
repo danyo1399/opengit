@@ -370,6 +370,9 @@ parity (including live SSE updates, customizable bot avatars (color palette, cur
 touch-friendly section and move-to-section sheets synchronized live with desktop,
 approvals, queueing, attachments,
 knowledge, and message pinning/search), mobile-first responsive navigation
+(with full-width tappable mobile Bots list rows free of right-side row action
+buttons, Pin/Unpin, Move to section, Edit, Delete, and Mark-as-read parity in
+the open bot's overflow menu, and desktop split-pane row actions preserved)
 with deep-linkable `/b/:botId` routes, installable standalone PWA support
 (complete `manifest.webmanifest` served as `application/manifest+json;
 charset=utf-8`, 192×192 / 512×512 / maskable 512×512 / 180×180 Apple touch
