@@ -1410,4 +1410,475 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     60_000,
   )
+
+  test(
+    'uses 16px form-control font sizes on mobile portrait & landscape without overflow while retaining compact desktop sizing and strict CSP',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-mobile-16px-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const primaryModel: AgentModelInfo = {
+        provider: 'anthropic',
+        providerName: 'Anthropic',
+        id: 'claude-3-7-sonnet-extended-thinking',
+        name: 'Claude 3.7 Sonnet Extended Thinking Preview',
+        reasoning: true,
+        images: true,
+      }
+      const secondaryModel: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: false,
+        images: true,
+      }
+      const now = Date.now()
+      const bot: BotSummary = {
+        id: 'form-bot',
+        name: 'Form Ergonomics Bot',
+        parentBotId: null,
+        profile: 'Verifies form-control typography on mobile and desktop.',
+        createdAt: now - 60_000,
+        updatedAt: now - 1_000,
+        model: null,
+        resolvedModel: primaryModel,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: ['docs-mcp'],
+        homeDir: path.join(dataDir, 'bots', 'form-bot'),
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Previous prompt for history recall',
+        lastMessageAt: now - 1_000,
+        unread: 0,
+        pinned: false,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const eventBus = createEventBus({ validatePayloads: false })
+      const detail: BotDetail = {
+        bot,
+        transcript: {
+          ...EMPTY_TRANSCRIPT,
+          busy: false,
+          items: [
+            { kind: 'user', id: '1', text: 'Previous prompt for history recall', at: now - 5_000 },
+            {
+              kind: 'assistant',
+              id: '2',
+              text: 'Ready to test form controls.',
+              thinking: '',
+              streaming: false,
+              at: now - 4_000,
+            },
+          ],
+        },
+        model: primaryModel,
+        reasoningEffort: 'medium',
+        models: [primaryModel, secondaryModel],
+        attachments: [],
+        knowledge: [],
+        pins: [],
+      }
+
+      const stubBots: BotsApi = {
+        list: async () => ({
+          bots: [bot],
+          defaultModel: primaryModel,
+          defaultReasoningEffort: 'medium',
+          models: [primaryModel, secondaryModel],
+          degraded: null,
+        }),
+        create: async () => bot,
+        update: async () => bot,
+        setPinned: async () => bot,
+        delete: async () => undefined,
+        open: async () => detail,
+        prompt: async () => undefined,
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        setModel: async () => detail,
+        setReasoningEffort: async () => detail,
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: stubBots,
+        mcp: {
+          list: async () => ({
+            servers: [
+              {
+                name: 'docs-mcp',
+                transport: 'stdio',
+                config: { command: 'node', args: ['mcp.js'], description: 'Documentation tools' },
+                enabled: true,
+                defaultForNewBots: true,
+                usesOAuth: false,
+                status: { state: 'connected', tools: ['search_docs'], checkedAt: now },
+              },
+            ],
+            errors: [],
+            cliAvailable: true,
+          }),
+        },
+        eventBus,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+
+      browser = await chromium.launch({ headless: true })
+
+      const scenarios = [
+        {
+          label: 'mobile-portrait',
+          viewport: { width: 390, height: 844 },
+          hasTouch: true,
+          isMobile: true,
+          expectMobile16px: true,
+        },
+        {
+          label: 'mobile-landscape',
+          viewport: { width: 844, height: 390 },
+          hasTouch: true,
+          isMobile: true,
+          expectMobile16px: true,
+        },
+        {
+          label: 'desktop',
+          viewport: { width: 1280, height: 800 },
+          hasTouch: false,
+          isMobile: false,
+          expectMobile16px: false,
+        },
+      ] as const
+
+      for (const scenario of scenarios) {
+        const context = await browser.newContext({
+          viewport: scenario.viewport,
+          hasTouch: scenario.hasTouch,
+          isMobile: scenario.isMobile,
+        })
+        const page = await context.newPage()
+        const cspErrors: string[] = []
+        page.on('console', (msg) => {
+          if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+            cspErrors.push(msg.text())
+          }
+        })
+
+        const auditControls = async (stage: string, expectedDesktopSizes: Record<string, number>) => {
+          const result = await page.evaluate(() => {
+            const excludedInputTypes = new Set([
+              'checkbox',
+              'radio',
+              'file',
+              'hidden',
+              'range',
+              'button',
+              'submit',
+              'reset',
+              'image',
+              'color',
+            ])
+            const root = document.querySelector('.rw-root')
+            if (!root) throw new Error('Missing .rw-root')
+            const controls = Array.from(root.querySelectorAll('input, textarea, select')) as Array<
+              HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+            >
+
+            const audited: Array<{
+              testId: string
+              tag: string
+              type: string
+              fontSize: number
+              leftBefore: number
+              rightBefore: number
+              widthBefore: number
+              heightBefore: number
+              leftAfter: number
+              rightAfter: number
+              widthAfter: number
+              heightAfter: number
+              docOverflowAfter: boolean
+              viewportWidth: number
+            }> = []
+
+            const hiddenFileInputs: Array<{ testId: string; hidden: boolean; display: string }> = []
+
+            for (const el of controls) {
+              const tag = el.tagName.toLowerCase()
+              const type = tag === 'input' ? ((el as HTMLInputElement).type || 'text').toLowerCase() : tag
+              const testId = el.getAttribute('data-testid') ?? `${tag}[type=${type}]`
+              const style = getComputedStyle(el)
+
+              if (tag === 'input' && type === 'file') {
+                hiddenFileInputs.push({
+                  testId,
+                  hidden: Boolean(el.hidden),
+                  display: style.display,
+                })
+                continue
+              }
+              if (tag === 'input' && excludedInputTypes.has(type)) continue
+
+              const before = el.getBoundingClientRect()
+              if (style.display === 'none' || style.visibility === 'hidden' || (before.width === 0 && before.height === 0)) {
+                continue
+              }
+
+              el.focus({ preventScroll: true })
+              const after = el.getBoundingClientRect()
+              const fontSize = parseFloat(getComputedStyle(el).fontSize)
+
+              audited.push({
+                testId,
+                tag,
+                type,
+                fontSize,
+                leftBefore: before.left,
+                rightBefore: before.right,
+                widthBefore: before.width,
+                heightBefore: before.height,
+                leftAfter: after.left,
+                rightAfter: after.right,
+                widthAfter: after.width,
+                heightAfter: after.height,
+                docOverflowAfter: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                viewportWidth: window.innerWidth,
+              })
+            }
+
+            return {
+              audited,
+              hiddenFileInputs,
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              coarsePointer: window.matchMedia('(pointer: coarse)').matches,
+              cspViolations: ((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []).slice(),
+            }
+          })
+
+          const tag = `${scenario.label}/${stage}`
+          expect(result.coarsePointer, `${tag}: pointer: coarse matches scenario`).toBe(scenario.expectMobile16px)
+          expect(result.docScrollWidth, `${tag}: no page horizontal overflow`).toBeLessThanOrEqual(result.docClientWidth)
+          expect(result.cspViolations, `${tag}: zero DOM CSP violations`).toEqual([])
+
+          for (const fileInput of result.hiddenFileInputs) {
+            expect(fileInput.hidden || fileInput.display === 'none', `${tag}: file input ${fileInput.testId} stays hidden`).toBe(
+              true,
+            )
+          }
+
+          const auditedById = new Map(result.audited.map((item) => [item.testId, item]))
+          for (const expectedId of Object.keys(expectedDesktopSizes)) {
+            expect(auditedById.has(expectedId), `${tag}: expected visible control ${expectedId}`).toBe(true)
+          }
+
+          for (const item of result.audited) {
+            if (scenario.expectMobile16px) {
+              expect(item.fontSize, `${tag} ${item.testId}: mobile font-size >= 16px`).toBeGreaterThanOrEqual(16)
+            } else if (expectedDesktopSizes[item.testId] !== undefined) {
+              expect(item.fontSize, `${tag} ${item.testId}: desktop font-size retained`).toBe(
+                expectedDesktopSizes[item.testId],
+              )
+            }
+            expect(item.docOverflowAfter, `${tag} ${item.testId}: no horizontal overflow on focus`).toBe(false)
+            expect(item.leftAfter, `${tag} ${item.testId}: left inside viewport`).toBeGreaterThanOrEqual(-1)
+            expect(item.rightAfter, `${tag} ${item.testId}: right inside viewport`).toBeLessThanOrEqual(
+              item.viewportWidth + 1,
+            )
+            expect(
+              Math.abs(item.widthAfter - item.widthBefore),
+              `${tag} ${item.testId}: no width layout shift on focus`,
+            ).toBeLessThanOrEqual(1)
+            expect(
+              Math.abs(item.heightAfter - item.heightBefore),
+              `${tag} ${item.testId}: no height layout shift on focus`,
+            ).toBeLessThanOrEqual(1)
+          }
+        }
+
+        try {
+          await page.addInitScript(() => {
+            const w = window as unknown as { __cspViolations?: string[] }
+            w.__cspViolations = []
+            document.addEventListener('securitypolicyviolation', (event) => {
+              w.__cspViolations?.push(`${event.violatedDirective}: ${event.blockedURI}`)
+            })
+          })
+
+          const docResponse = await page.goto(status.url!)
+          const cspHeader = docResponse?.headers()['content-security-policy'] ?? ''
+          expect(cspHeader, `${scenario.label}: strict CSP header`).toContain("style-src 'self'")
+          expect(cspHeader, `${scenario.label}: CSP must not allow unsafe-inline`).not.toContain('unsafe-inline')
+
+          // 1. Login screen (password + toggled text input)
+          await expect.poll(() => page.getByTestId('remote-login-key').isVisible()).toBe(true)
+          await auditControls('login-password', { 'remote-login-key': 14 })
+          await page.getByRole('button', { name: 'Show API key' }).click()
+          await auditControls('login-text', { 'remote-login-key': 14 })
+
+          await page.getByTestId('remote-login-key').fill(apiKey)
+          await page.getByTestId('remote-login-submit').click()
+          await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
+
+          // 2. Create bot dialog (text input, textarea, select, and excluded checkbox)
+          await page.getByTestId('bots-new').click()
+          await expect.poll(() => page.getByTestId('bot-form-dialog').isVisible()).toBe(true)
+          await auditControls('create-bot-dialog', {
+            'bot-dialog-name': 14,
+            'bot-dialog-profile': 14,
+            'bot-dialog-model': 14,
+          })
+          const checkboxFontSize = await page.evaluate(() => {
+            const cb = document.querySelector('[data-testid="bot-mcp-server-docs-mcp"]') as HTMLInputElement
+            return parseFloat(getComputedStyle(cb).fontSize)
+          })
+          expect(checkboxFontSize, `${scenario.label}: checkbox excluded from 16px text-entry override`).toBe(13)
+          await page.getByRole('button', { name: 'Cancel' }).click()
+          await expect.poll(() => page.getByTestId('bot-form-dialog').count()).toBe(0)
+
+          // 3. Chat view: model & reasoning compact selects, composer textarea, hidden file inputs
+          await page.locator('[data-testid="bot-row"][data-bot-id="form-bot"] .rw-bot-row__btn').click()
+          await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
+          await expect.poll(() => page.getByTestId('bot-message-user').count()).toBe(1)
+          await auditControls('chat-main', {
+            'bot-model': 13,
+            'bot-reasoning': 13,
+            'bot-input': 15,
+          })
+
+          // 4. Composer ghost overlay alignment on history recall (ArrowUp)
+          await page.getByTestId('bot-input').focus()
+          await page.keyboard.press('ArrowUp')
+          await expect.poll(() => page.getByTestId('bot-input-ghost').isVisible()).toBe(true)
+          const ghostMetrics = await page.evaluate(() => {
+            const input = document.querySelector('[data-testid="bot-input"]') as HTMLTextAreaElement
+            const ghost = document.querySelector('[data-testid="bot-input-ghost"]') as HTMLElement
+            const inputStyle = getComputedStyle(input)
+            const ghostStyle = getComputedStyle(ghost)
+            const inputRect = input.getBoundingClientRect()
+            const ghostRect = ghost.getBoundingClientRect()
+            return {
+              inputFontSize: parseFloat(inputStyle.fontSize),
+              ghostFontSize: parseFloat(ghostStyle.fontSize),
+              inputLineHeight: inputStyle.lineHeight,
+              ghostLineHeight: ghostStyle.lineHeight,
+              inputPaddingTop: inputStyle.paddingTop,
+              ghostPaddingTop: ghostStyle.paddingTop,
+              inputPaddingLeft: inputStyle.paddingLeft,
+              ghostPaddingLeft: ghostStyle.paddingLeft,
+              topDelta: Math.abs(ghostRect.top - inputRect.top),
+              leftDelta: Math.abs(ghostRect.left - inputRect.left),
+              widthDelta: Math.abs(ghostRect.width - inputRect.width),
+            }
+          })
+          expect(ghostMetrics.ghostFontSize, `${scenario.label}: ghost font-size matches composer`).toBe(
+            ghostMetrics.inputFontSize,
+          )
+          expect(ghostMetrics.ghostLineHeight, `${scenario.label}: ghost line-height matches composer`).toBe(
+            ghostMetrics.inputLineHeight,
+          )
+          expect(ghostMetrics.ghostPaddingTop, `${scenario.label}: ghost padding-top matches composer`).toBe(
+            ghostMetrics.inputPaddingTop,
+          )
+          expect(ghostMetrics.ghostPaddingLeft, `${scenario.label}: ghost padding-left matches composer`).toBe(
+            ghostMetrics.inputPaddingLeft,
+          )
+          expect(ghostMetrics.topDelta, `${scenario.label}: ghost top aligned with composer`).toBeLessThanOrEqual(1)
+          expect(ghostMetrics.leftDelta, `${scenario.label}: ghost left aligned with composer`).toBeLessThanOrEqual(1)
+          expect(ghostMetrics.widthDelta, `${scenario.label}: ghost width aligned with composer`).toBeLessThanOrEqual(1)
+          await page.keyboard.press('Escape')
+
+          // 5. Edit bot dialog (opened from bot overflow menu)
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('bot-edit').click()
+          await expect.poll(() => page.getByTestId('bot-form-dialog').isVisible()).toBe(true)
+          await auditControls('edit-bot-dialog', {
+            'bot-dialog-name': 14,
+            'bot-dialog-profile': 14,
+            'bot-dialog-model': 14,
+          })
+          await page.getByRole('button', { name: 'Cancel' }).click()
+          await expect.poll(() => page.getByTestId('bot-form-dialog').count()).toBe(0)
+
+          // 6. Compact conversation dialog
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('bot-menu-compact').click()
+          await expect.poll(() => page.getByTestId('compact-dialog').isVisible()).toBe(true)
+          await auditControls('compact-dialog', { 'compact-instructions': 14 })
+          await page.getByRole('button', { name: 'Cancel' }).click()
+          await expect.poll(() => page.getByTestId('compact-dialog').count()).toBe(0)
+
+          // 7. In-chat message search
+          await page.getByTestId('bot-search-toggle').click()
+          await expect.poll(() => page.getByTestId('bot-search-input').isVisible()).toBe(true)
+          await auditControls('chat-search', {
+            'bot-model': 13,
+            'bot-reasoning': 13,
+            'bot-search-input': 14,
+            'bot-input': 15,
+          })
+          await page.getByTestId('bot-search-close').click()
+
+          // 8. Knowledge search + skill editor
+          await page.getByTestId('bot-knowledge-toggle').click()
+          await expect.poll(() => page.getByTestId('bot-knowledge-search').isVisible()).toBe(true)
+          await auditControls('knowledge-search', {
+            'bot-model': 13,
+            'bot-reasoning': 13,
+            'bot-knowledge-search': 14,
+          })
+
+          await page.getByTestId('bot-knowledge-new-skill').click()
+          await expect.poll(() => page.getByTestId('bot-skill-name').isVisible()).toBe(true)
+          await auditControls('skill-editor', {
+            'bot-model': 13,
+            'bot-reasoning': 13,
+            'bot-skill-name': 14,
+            'bot-skill-description': 14,
+            'bot-skill-content': 14,
+          })
+
+          expect(cspErrors, `${scenario.label}: zero console CSP errors`).toEqual([])
+        } finally {
+          await context.close()
+        }
+      }
+    },
+    60_000,
+  )
 })

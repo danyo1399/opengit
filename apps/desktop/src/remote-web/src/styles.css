@@ -642,6 +642,10 @@ body,
   background: var(--bg-panel);
 }
 
+.rw-controls-bar .rw-select {
+  min-width: 0;
+}
+
 .rw-select--reasoning {
   max-width: 170px;
 }
@@ -2089,4 +2093,25 @@ body,
 .rw-toast__body {
   flex: 1;
   min-width: 0;
+}
+
+/* Prevent iOS Safari automatic focus zoom on mobile/touch form controls (<16px).
+ * Covers narrow viewports, coarse-pointer touch devices (portrait & landscape),
+ * and landscape phone viewports while preserving desktop compact typography. */
+@media (max-width: 767px),
+  (pointer: coarse),
+  (hover: none) and (max-width: 1024px),
+  (max-width: 960px) and (max-height: 500px) {
+  .rw-root input:not([type='checkbox']):not([type='radio']):not([type='file']):not([type='hidden']):not([type='range']):not([type='button']):not([type='submit']):not([type='reset']):not([type='image']):not([type='color']),
+  .rw-root textarea,
+  .rw-root select,
+  .rw-root .rw-input,
+  .rw-root .rw-textarea,
+  .rw-root .rw-select,
+  .rw-root .rw-select--compact,
+  .rw-root .rw-search-box__input,
+  .rw-root .rw-composer__textarea,
+  .rw-root .og-chat__ghost {
+    font-size: 16px;
+  }
 }
