@@ -8,6 +8,7 @@ import type { StoreApi } from 'zustand'
 import {
   buildWorkflowIssueInput,
   defaultSystemAssignAction,
+  isTerminalWorkflowRunStatus,
   SYSTEM_ASSIGN_ACTION_ID,
   type CreateWorkflowActionInput,
   type CreateWorkflowInput,
@@ -27,9 +28,36 @@ import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { forgeInfoOf } from '@renderer/state/forge'
 import type { RepoState } from '@renderer/state/repoStore'
-import { toast } from '@renderer/state/uiStore'
+import { toast, useUi } from '@renderer/state/uiStore'
+import { log } from '@renderer/util/log'
 import { samePath } from '@renderer/util/paths'
 import { startAgentSession } from '@renderer/state/actions/agents'
+
+interface TrackedWorkflowToast {
+  toastId: number
+  sticky: boolean
+}
+
+/** Workflow-owned keyed (and keyless sticky) toasts tracked per `runId` -> (`key` -> `{ toastId, sticky }`). */
+const trackedWorkflowToasts = new Map<string, Map<string, TrackedWorkflowToast>>()
+
+function dismissTrackedRunToasts(runId: string, options?: { stickyOnly?: boolean }): void {
+  const byKey = trackedWorkflowToasts.get(runId)
+  if (!byKey) return
+  const ui = useUi.getState()
+  for (const entry of byKey.values()) {
+    if (!options?.stickyOnly || entry.sticky) {
+      ui.dismissToast(entry.toastId)
+    }
+  }
+  trackedWorkflowToasts.delete(runId)
+}
+
+function dismissAllTrackedWorkflowToasts(options?: { stickyOnly?: boolean }): void {
+  for (const runId of [...trackedWorkflowToasts.keys()]) {
+    dismissTrackedRunToasts(runId, options)
+  }
+}
 
 export interface WorkflowsState {
   workflows: WorkflowRecord[]
@@ -50,6 +78,7 @@ export interface WorkflowsState {
   selectRun: (runId: string | null) => Promise<void>
   receiveChanged: (payload: WorkflowsChangedPayload) => void
   handleHostAction: (event: WorkflowHostActionEvent) => Promise<void>
+  clearWorkflowToasts: (runId?: string, options?: { stickyOnly?: boolean }) => void
   createWorkflow: (input: CreateWorkflowInput) => Promise<WorkflowRecord>
   updateWorkflow: (id: string, patch: UpdateWorkflowInput) => Promise<WorkflowRecord>
   deleteWorkflow: (id: string) => Promise<boolean>
@@ -111,6 +140,11 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
         loading: false,
         error: null,
       })
+      for (const run of runs) {
+        if (isTerminalWorkflowRunStatus(run.status)) {
+          dismissTrackedRunToasts(run.id, { stickyOnly: true })
+        }
+      }
       const activeRunId = get().selectedRunId
       if (activeRunId) {
         const detail = await api.workflows.getRun(activeRunId).catch(() => null)
@@ -138,6 +172,11 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
     try {
       const runs = await api.workflows.listRuns({ ...(workflowId ? { workflowId } : {}), limit: 100 })
       set({ runs })
+      for (const run of runs) {
+        if (isTerminalWorkflowRunStatus(run.status)) {
+          dismissTrackedRunToasts(run.id, { stickyOnly: true })
+        }
+      }
       const activeRunId = get().selectedRunId
       if (activeRunId) {
         const detail = await api.workflows.getRun(activeRunId).catch(() => null)
@@ -180,13 +219,82 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
       return
     }
     if (payload.kind === 'run') {
+      if (payload.runId && payload.status && isTerminalWorkflowRunStatus(payload.status)) {
+        dismissTrackedRunToasts(payload.runId, { stickyOnly: true })
+      }
       void get().refreshRuns()
     }
   },
 
+  clearWorkflowToasts: (runId, options) => {
+    if (runId) {
+      dismissTrackedRunToasts(runId, options)
+    } else {
+      dismissAllTrackedWorkflowToasts(options)
+    }
+  },
+
   handleHostAction: async (event) => {
+    if (event.kind === 'dismiss-toast') {
+      const key = typeof event.key === 'string' ? event.key.trim() : ''
+      if (!key) {
+        dismissTrackedRunToasts(event.runId)
+        return
+      }
+      const byKey = trackedWorkflowToasts.get(event.runId)
+      const tracked = byKey?.get(key)
+      if (!tracked || !byKey) return
+      byKey.delete(key)
+      if (byKey.size === 0) trackedWorkflowToasts.delete(event.runId)
+      useUi.getState().dismissToast(tracked.toastId)
+      return
+    }
     if (event.kind === 'toast') {
-      toast(event.level, event.message, event.detail)
+      const key = typeof event.key === 'string' ? event.key.trim() : ''
+      const sticky = Boolean(event.sticky)
+      const durationMs =
+        typeof event.durationMs === 'number' && Number.isFinite(event.durationMs) && event.durationMs > 0
+          ? event.durationMs
+          : undefined
+      if (key) {
+        let byKey = trackedWorkflowToasts.get(event.runId)
+        const existing = byKey?.get(key)
+        const ui = useUi.getState()
+        const stillOpen = existing !== undefined && ui.toasts.some((item) => item.id === existing.toastId)
+        if (stillOpen && existing) {
+          if (event.level === 'error' || event.level === 'warning') {
+            log[event.level === 'error' ? 'error' : 'warn']('toast', event.message, event.detail ? { detail: event.detail } : undefined)
+          }
+          ui.updateToast(existing.toastId, {
+            kind: event.level,
+            message: event.message,
+            detail: event.detail,
+            sticky,
+            durationMs,
+          })
+          byKey!.set(key, { toastId: existing.toastId, sticky })
+        } else {
+          const toastId = toast(event.level, event.message, event.detail, { sticky, durationMs })
+          if (!byKey) {
+            byKey = new Map<string, TrackedWorkflowToast>()
+            trackedWorkflowToasts.set(event.runId, byKey)
+          }
+          byKey.set(key, { toastId, sticky })
+        }
+        return
+      }
+      const toastId = toast(event.level, event.message, event.detail, {
+        ...(event.sticky !== undefined ? { sticky } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      })
+      if (sticky) {
+        let byKey = trackedWorkflowToasts.get(event.runId)
+        if (!byKey) {
+          byKey = new Map<string, TrackedWorkflowToast>()
+          trackedWorkflowToasts.set(event.runId, byKey)
+        }
+        byKey.set(`\0sticky:${toastId}`, { toastId, sticky: true })
+      }
       return
     }
     if (event.kind === 'open-agent-session-dialog') {

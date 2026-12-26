@@ -1116,6 +1116,9 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       emitChange({ kind: 'run', workflowId: run.workflowId, runId: run.id, status: 'failed' })
       return { status: 'failed' }
     } finally {
+      if (!sliceController.signal.aborted) {
+        sliceController.abort()
+      }
       jobSignal.removeEventListener('abort', onJobAbort)
       activeSlices.delete(run.id)
       resolveSliceDone()

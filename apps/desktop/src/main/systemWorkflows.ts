@@ -20,6 +20,9 @@ import {
 import type { CatalogTool, ToolCatalog, ToolContext } from './toolCatalog'
 import type { SystemWorkflowSeed } from './workflows'
 
+/** Delay before showing a sticky progress toast while AI summarizes an issue (avoids flashing on fast responses). */
+export const DEFAULT_PROGRESS_TOAST_DELAY_MS = 250
+
 export interface RegisterWorkflowCapabilityToolsOptions {
   loadSettings: () => Promise<AppSettings>
   ai: Pick<AiApi, 'summarizeIssue'>
@@ -28,6 +31,8 @@ export interface RegisterWorkflowCapabilityToolsOptions {
   azure?: Pick<AzureApi, 'accounts' | 'connection'>
   jira?: Pick<JiraApi, 'account'>
   emitHostAction: (action: WorkflowHostActionEvent) => void
+  /** Optional override for the progress toast delay during `ai_summarize_issue` (default: 250ms). */
+  progressToastDelayMs?: number
 }
 
 function asRecord(args: unknown): Record<string, unknown> {
@@ -46,6 +51,7 @@ export const WORKFLOW_CAPABILITY_TOOL_NAMES: readonly string[] = [
   'get_provider_auth_hint',
   'ui_open_agent_session_dialog',
   'ui_show_toast',
+  'ui_dismiss_toast',
 ]
 
 /** Build the workspace capability tools used by workflows (AI issue summary, auth hint, host UI dialog/toast). */
@@ -81,6 +87,11 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
             },
           },
         },
+        progressToast: {
+          type: 'boolean',
+          description:
+            'When true (default), shows a delayed sticky progress toast ("Summarizing <ref>…") if summarization takes longer than ~250ms and dismisses it when done.',
+        },
       },
       required: ['provider', 'ref', 'title'],
       additionalProperties: false,
@@ -93,6 +104,7 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { status: 'failed', reason: 'aborted' } }
       const p = asRecord(args)
       const settings = await options.loadSettings()
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { status: 'failed', reason: 'aborted' } }
       if (!isAiConfigured(settings.ai)) {
         return {
           text: 'AI is not configured.',
@@ -100,6 +112,7 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
         }
       }
 
+      const ref = typeof p.ref === 'string' ? p.ref.trim() : ''
       const rawComments = Array.isArray(p.comments) ? p.comments : []
       const comments = rawComments
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
@@ -109,10 +122,54 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
           body: typeof item.body === 'string' ? item.body : '',
         }))
 
+      const showProgressToast = p.progressToast !== false
+      const { runId, workflowId } = actorRunIds(ctx)
+      const progressToastKey = `ai-summarize-issue:${ref || 'issue'}`
+      const progressDelayMs = Math.max(0, options.progressToastDelayMs ?? DEFAULT_PROGRESS_TOAST_DELAY_MS)
+      let progressTimer: ReturnType<typeof setTimeout> | null = null
+      let progressShown = false
+      let progressDismissed = false
+
+      const dismissProgressToast = () => {
+        if (progressTimer !== null) {
+          clearTimeout(progressTimer)
+          progressTimer = null
+        }
+        if (progressShown && !progressDismissed) {
+          progressDismissed = true
+          options.emitHostAction({
+            kind: 'dismiss-toast',
+            runId,
+            workflowId,
+            key: progressToastKey,
+          })
+        }
+      }
+
+      if (showProgressToast) {
+        progressTimer = setTimeout(() => {
+          progressTimer = null
+          if (progressDismissed || ctx.signal?.aborted) return
+          progressShown = true
+          options.emitHostAction({
+            kind: 'toast',
+            runId,
+            workflowId,
+            level: 'info',
+            message: ref ? `Summarizing ${ref}…` : 'Summarizing issue…',
+            key: progressToastKey,
+            sticky: true,
+          })
+        }, progressDelayMs)
+      }
+
+      const onAbort = () => dismissProgressToast()
+      ctx.signal?.addEventListener('abort', onAbort, { once: true })
+
       try {
         const result = await options.ai.summarizeIssue({
           provider: typeof p.provider === 'string' ? p.provider : 'Issue',
-          ref: typeof p.ref === 'string' ? p.ref : '',
+          ref,
           title: typeof p.title === 'string' ? p.title : '',
           labels: Array.isArray(p.labels) ? p.labels.filter((l): l is string => typeof l === 'string') : [],
           body: typeof p.body === 'string' ? p.body : '',
@@ -134,6 +191,9 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
           text: reason,
           details: { status: 'failed', reason },
         }
+      } finally {
+        ctx.signal?.removeEventListener('abort', onAbort)
+        dismissProgressToast()
       }
     },
   }
@@ -314,13 +374,26 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
     mutating: false,
     botEligible: false,
     workflowEligible: true,
-    description: 'Display a non-blocking toast message (info, warning, error, or success) in the OpenGit UI.',
+    description:
+      'Display or update a non-blocking toast message (info, warning, error, or success) in the OpenGit UI. Pass `key` to update an existing toast in place or dismiss it later with `ui_dismiss_toast`; pass `sticky: true` for in-progress toasts that stay until dismissed or run completion.',
     parameters: {
       type: 'object',
       properties: {
         level: { type: 'string', enum: ['info', 'warning', 'error', 'success'] },
         message: { type: 'string' },
         detail: { type: 'string' },
+        key: {
+          type: 'string',
+          description: 'Optional stable key scoped to the workflow run; repeated calls with the same key update the toast in place.',
+        },
+        sticky: {
+          type: 'boolean',
+          description: 'When true, keep the toast visible until dismissed via `ui_dismiss_toast` or when the workflow run finishes.',
+        },
+        durationMs: {
+          type: 'number',
+          description: 'Optional auto-dismiss duration in milliseconds for non-sticky, non-error toasts.',
+        },
       },
       required: ['message'],
       additionalProperties: false,
@@ -330,6 +403,7 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
       return typeof p.message === 'string' ? p.message.slice(0, 80) : ''
     },
     async handler(ctx, args) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { shown: false, aborted: true } }
       const p = asRecord(args)
       const message = typeof p.message === 'string' ? p.message.trim() : ''
       if (!message) return { text: 'Toast message is required.', details: { shown: false }, isError: true }
@@ -337,6 +411,12 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
       const level: 'info' | 'warning' | 'error' | 'success' =
         rawLevel === 'warning' || rawLevel === 'error' || rawLevel === 'success' ? rawLevel : 'info'
       const detail = typeof p.detail === 'string' && p.detail.trim() ? p.detail.trim() : undefined
+      const key = typeof p.key === 'string' && p.key.trim() ? p.key.trim() : undefined
+      const sticky = typeof p.sticky === 'boolean' ? p.sticky : undefined
+      const durationMs =
+        typeof p.durationMs === 'number' && Number.isFinite(p.durationMs) && p.durationMs > 0
+          ? Math.trunc(p.durationMs)
+          : undefined
       const { runId, workflowId } = actorRunIds(ctx)
       options.emitHostAction({
         kind: 'toast',
@@ -345,15 +425,68 @@ export function createWorkflowCapabilityTools(options: RegisterWorkflowCapabilit
         level,
         message,
         ...(detail ? { detail } : {}),
+        ...(key ? { key } : {}),
+        ...(sticky !== undefined ? { sticky } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
       })
       return {
         text: `Displayed ${level} toast: ${message}`,
-        details: { shown: true, level, message },
+        details: {
+          shown: true,
+          level,
+          message,
+          ...(key ? { key } : {}),
+          ...(sticky !== undefined ? { sticky } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        },
       }
     },
   }
 
-  return [aiSummarizeIssueTool, getProviderAuthHintTool, openAgentSessionDialogTool, showToastTool]
+  const dismissToastTool: CatalogTool = {
+    name: 'ui_dismiss_toast',
+    label: 'Dismiss UI toast notification',
+    category: 'opengit-read',
+    scope: 'workspace',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    botEligible: false,
+    workflowEligible: true,
+    description:
+      'Dismiss a keyed toast notification previously displayed by this workflow run (or all keyed toasts for this run when `key` is omitted).',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: {
+          type: 'string',
+          description: 'Key previously passed to `ui_show_toast`. Omit to dismiss all keyed toasts for this run.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const p = asRecord(args)
+      return typeof p.key === 'string' && p.key.trim() ? p.key.trim() : 'all'
+    },
+    async handler(ctx, args) {
+      const p = asRecord(args)
+      const key = typeof p.key === 'string' && p.key.trim() ? p.key.trim() : undefined
+      const { runId, workflowId } = actorRunIds(ctx)
+      options.emitHostAction({
+        kind: 'dismiss-toast',
+        runId,
+        workflowId,
+        ...(key ? { key } : {}),
+      })
+      return {
+        text: key ? `Dismissed toast "${key}".` : 'Dismissed all workflow toasts for this run.',
+        details: { dismissed: true, ...(key ? { key } : {}) },
+      }
+    },
+  }
+
+  return [aiSummarizeIssueTool, getProviderAuthHintTool, openAgentSessionDialogTool, showToastTool, dismissToastTool]
 }
 
 export function registerWorkflowCapabilityTools(

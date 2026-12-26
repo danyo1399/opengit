@@ -261,6 +261,19 @@ export type WorkflowHostActionEvent =
       level: 'info' | 'warning' | 'error' | 'success'
       message: string
       detail?: string
+      /** Optional stable key scoped to `runId` so repeated calls update in place and `dismiss-toast` can clear it. */
+      key?: string
+      /** Keep the toast visible until explicitly dismissed (or until the workflow run finishes). */
+      sticky?: boolean
+      /** Optional auto-dismiss duration in ms for non-sticky, non-error toasts. */
+      durationMs?: number
+    }
+  | {
+      kind: 'dismiss-toast'
+      runId: string
+      workflowId: string
+      /** Stable key previously passed to a `toast` host action for `runId`. When omitted, dismisses all keyed toasts for `runId`. */
+      key?: string
     }
 
 /** Lightweight change notification pushed over `workflows:changed`. */

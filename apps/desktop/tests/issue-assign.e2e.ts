@@ -178,8 +178,9 @@ describe('assign issue to agent', () => {
     expect(menuPrompt).toContain('Issue description:\nInitial **issue** description.')
     expect(menuPrompt).toContain('Comments to consider:\nada:\nReproduced on main.')
     expect(menuPrompt).toContain('gh issue view 7 --repo octocat/demo')
-    // Silent fallback when AI is unconfigured: no warning notice toast.
+    // Silent fallback when AI is unconfigured: no progress toast and no warning notice toast.
     expect(await page.locator('.og-toast--warning').count()).toBe(0)
+    expect(await page.locator('.og-toast').filter({ hasText: 'Summarizing #7…' }).count()).toBe(0)
 
     // Cancelling closes the dialog and creates no worktree or terminal.
     await dialog.getByRole('button', { name: 'Cancel' }).click()
@@ -218,12 +219,18 @@ describe('assign issue to agent', () => {
     await dialog.getByRole('button', { name: 'Cancel' }).click()
   })
 
-  test('summarizes issue with configured AI and falls back with a warning notice when AI fails', async () => {
+  test('summarizes issue with configured AI (showing and dismissing progress toast) and falls back with a warning notice when AI fails', async () => {
     const fixture = await setupGitHubFixture()
-    const endpoint = await standInAi(
-      () => '- Fix broken login flow\n- Acceptance: unit & e2e pass\n- Areas: src/auth.ts',
-      'openai',
-    )
+    let mode: 'ok' | 'fail' = 'ok'
+    let releaseSummary: () => void = () => undefined
+    let holdSummary = new Promise<void>((resolve) => {
+      releaseSummary = resolve
+    })
+    const endpoint = await standInAi(async () => {
+      await holdSummary
+      if (mode === 'fail') return ''
+      return '- Fix broken login flow\n- Acceptance: unit & e2e pass\n- Areas: src/auth.ts'
+    }, 'openai')
     try {
       app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
       const { page } = app
@@ -236,8 +243,15 @@ describe('assign issue to agent', () => {
       await row.click({ button: 'right' })
       await page.getByRole('menuitem', { name: 'Assign to agent…' }).click()
 
+      // Slow summarization (>250ms) displays the sticky progress toast while waiting for the endpoint.
+      const progressToast = page.locator('.og-toast--info').filter({ hasText: 'Summarizing #7…' })
+      await progressToast.waitFor()
+
+      // Release the held AI response: progress toast is dismissed and dialog opens with the AI summary.
+      releaseSummary()
       let dialog = page.getByRole('dialog')
       await dialog.waitFor()
+      await expect.poll(() => progressToast.count()).toBe(0)
       const aiPrompt = await dialog.getByTestId('session-prompt').inputValue()
       expect(aiPrompt).toContain('URL: https://github.com/octocat/demo/issues/7')
       expect(aiPrompt).toContain('Task brief:\n- Fix broken login flow')
@@ -248,13 +262,20 @@ describe('assign issue to agent', () => {
       expect(endpoint.asked[0].prompt).toContain('Reproduced on main.')
       await dialog.getByRole('button', { name: 'Cancel' }).click()
 
-      // Closing the AI endpoint forces summarization failure -> fallback prompt + one warning notice.
-      await endpoint.close()
+      // Slow summarization failure: shows progress toast, dismisses it on failure, shows fallback warning, and uses verbatim issue text.
+      mode = 'fail'
+      holdSummary = new Promise<void>((resolve) => {
+        releaseSummary = resolve
+      })
       await row.click({ button: 'right' })
       await page.getByRole('menuitem', { name: 'Assign to agent…' }).click()
 
+      await progressToast.waitFor()
+      releaseSummary()
+
       dialog = page.getByRole('dialog')
       await dialog.waitFor()
+      await expect.poll(() => progressToast.count()).toBe(0)
       const fallbackPrompt = await dialog.getByTestId('session-prompt').inputValue()
       expect(fallbackPrompt).toContain('Issue description:\nInitial **issue** description.')
       expect(fallbackPrompt).toContain('Comments to consider:\nada:\nReproduced on main.')
@@ -264,6 +285,7 @@ describe('assign issue to agent', () => {
         .waitFor()
       await dialog.getByRole('button', { name: 'Cancel' }).click()
     } finally {
+      releaseSummary()
       await endpoint.close().catch(() => undefined)
     }
   })

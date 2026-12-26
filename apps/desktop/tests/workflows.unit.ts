@@ -946,4 +946,328 @@ describe('Dogfooding: Assign to Agent system workflow parity', () => {
       message: ISSUE_SUMMARY_FALLBACK_NOTICE,
     })
   })
+
+  it('supports keyed/sticky ui_show_toast and ui_dismiss_toast host events in custom workflows', async () => {
+    const hostActions: WorkflowHostActionEvent[] = []
+    const catalog = new BotToolRegistry()
+    registerWorkflowCapabilityTools(catalog, {
+      loadSettings: async () => DEFAULT_SETTINGS,
+      ai: { summarizeIssue: vi.fn(async () => ({ status: 'unconfigured' as const })) },
+      emitHostAction: (action) => hostActions.push(action),
+    })
+
+    const h = await createTestHarness({ catalog })
+    const wf = await h.workflows.api.create({
+      name: 'Toast lifecycle workflow',
+      code: `
+        await ctx.tools.ui_show_toast({ key: 'sync', level: 'info', message: 'Step 1…', sticky: true });
+        await ctx.tools.ui_show_toast({ key: 'sync', level: 'info', message: 'Step 2…', detail: 'Halfway', sticky: true });
+        await ctx.tools.ui_show_toast({ key: 'sync', level: 'success', message: 'Synced', sticky: false, durationMs: 2500 });
+        await ctx.tools.ui_dismiss_toast({ key: 'sync' });
+        await ctx.tools.ui_dismiss_toast({});
+        await ctx.tools.ui_show_toast({ level: 'warning', message: 'Plain warning' });
+        return { ok: true };
+      `,
+    })
+
+    const run = await h.workflows.api.run(wf.id, {})
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('succeeded')
+
+    expect(hostActions).toEqual([
+      {
+        kind: 'toast',
+        runId: run.id,
+        workflowId: wf.id,
+        level: 'info',
+        message: 'Step 1…',
+        key: 'sync',
+        sticky: true,
+      },
+      {
+        kind: 'toast',
+        runId: run.id,
+        workflowId: wf.id,
+        level: 'info',
+        message: 'Step 2…',
+        detail: 'Halfway',
+        key: 'sync',
+        sticky: true,
+      },
+      {
+        kind: 'toast',
+        runId: run.id,
+        workflowId: wf.id,
+        level: 'success',
+        message: 'Synced',
+        key: 'sync',
+        sticky: false,
+        durationMs: 2500,
+      },
+      {
+        kind: 'dismiss-toast',
+        runId: run.id,
+        workflowId: wf.id,
+        key: 'sync',
+      },
+      {
+        kind: 'dismiss-toast',
+        runId: run.id,
+        workflowId: wf.id,
+      },
+      {
+        kind: 'toast',
+        runId: run.id,
+        workflowId: wf.id,
+        level: 'warning',
+        message: 'Plain warning',
+      },
+    ])
+  })
+
+  it('emits delayed sticky progress toast for slow AI summarization, skips it when fast or unconfigured, and dismisses on completion, failure, or abort', async () => {
+    const hostActions: WorkflowHostActionEvent[] = []
+    let aiConfigured = true
+    let summarizeBehavior: () => Promise<{ status: 'ok'; summary: string } | { status: 'failed'; reason: string } | { status: 'unconfigured' }> =
+      async () => ({ status: 'ok', summary: '- Fast summary' })
+
+    const catalog = new BotToolRegistry()
+    catalog.register({
+      name: 'view_issue',
+      category: 'opengit-read',
+      scope: 'workspace',
+      description: 'Mock view_issue',
+      parameters: { type: 'object', properties: {} },
+      async handler() {
+        return {
+          text: 'Issue #7',
+          details: {
+            provider: 'github',
+            issue: {
+              number: 7,
+              title: 'Nothing works',
+              state: 'open',
+              labels: ['bug'],
+              url: 'https://github.com/octocat/demo/issues/7',
+              body: 'Broken flow.',
+              comments: [],
+            },
+          },
+        }
+      },
+    })
+
+    registerWorkflowCapabilityTools(catalog, {
+      progressToastDelayMs: 30,
+      loadSettings: async () => ({
+        ...DEFAULT_SETTINGS,
+        ai: !aiConfigured
+          ? DEFAULT_SETTINGS.ai
+          : {
+              ...DEFAULT_SETTINGS.ai,
+              providers: [
+                {
+                  id: 'p1',
+                  name: 'StandIn',
+                  kind: 'custom',
+                  api: 'openai-completions',
+                  baseUrl: 'http://localhost',
+                  apiKey: 'k',
+                  enabled: true,
+                  models: [{ id: 'm1', name: 'm1' }],
+                },
+              ],
+              defaultModel: { provider: 'p1', id: 'm1' },
+            },
+      }),
+      ai: { summarizeIssue: vi.fn(async () => summarizeBehavior()) },
+      emitHostAction: (action) => hostActions.push(action),
+    })
+
+    const h = await createTestHarness({
+      catalog,
+      systemWorkflows: [createAssignIssueToAgentSeed()],
+    })
+
+    const input = buildWorkflowIssueInput({
+      repoPath: '/repo',
+      repoSlug: 'octocat/demo',
+      provider: 'github',
+      issue: {
+        number: 7,
+        title: 'Nothing works',
+        state: 'open',
+        labels: ['bug'],
+        url: 'https://github.com/octocat/demo/issues/7',
+      },
+    })
+
+    // 1. Fast summary (< delay): no progress toast and no orphaned dismiss-toast
+    hostActions.length = 0
+    summarizeBehavior = async () => ({ status: 'ok', summary: '- Quick brief' })
+    const fastRun = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(fastRun.id))?.run.status).toBe('succeeded')
+    expect(hostActions.map((a) => a.kind)).toEqual(['open-agent-session-dialog'])
+
+    // 2. Slow summary (> delay): emits sticky progress toast, dismisses it, then opens dialog
+    hostActions.length = 0
+    summarizeBehavior = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 75))
+      return { status: 'ok', summary: '- Slow brief' }
+    }
+    const slowRun = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(slowRun.id))?.run.status).toBe('succeeded')
+    expect(hostActions).toEqual([
+      {
+        kind: 'toast',
+        runId: slowRun.id,
+        workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+        level: 'info',
+        message: 'Summarizing #7…',
+        key: 'ai-summarize-issue:#7',
+        sticky: true,
+      },
+      {
+        kind: 'dismiss-toast',
+        runId: slowRun.id,
+        workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+        key: 'ai-summarize-issue:#7',
+      },
+      expect.objectContaining({
+        kind: 'open-agent-session-dialog',
+        runId: slowRun.id,
+      }),
+    ])
+
+    // 3. Slow failure (> delay): emits sticky progress toast, dismisses it, emits warning toast, then opens dialog
+    hostActions.length = 0
+    summarizeBehavior = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 75))
+      return { status: 'failed', reason: 'timeout' }
+    }
+    const failRun = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(failRun.id))?.run.status).toBe('succeeded')
+    expect(hostActions).toEqual([
+      {
+        kind: 'toast',
+        runId: failRun.id,
+        workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+        level: 'info',
+        message: 'Summarizing #7…',
+        key: 'ai-summarize-issue:#7',
+        sticky: true,
+      },
+      {
+        kind: 'dismiss-toast',
+        runId: failRun.id,
+        workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+        key: 'ai-summarize-issue:#7',
+      },
+      {
+        kind: 'toast',
+        runId: failRun.id,
+        workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+        level: 'warning',
+        message: ISSUE_SUMMARY_FALLBACK_NOTICE,
+      },
+      expect.objectContaining({
+        kind: 'open-agent-session-dialog',
+        runId: failRun.id,
+      }),
+    ])
+
+    // 4. AI unconfigured: emits neither progress toast nor dismiss-toast nor warning toast
+    hostActions.length = 0
+    aiConfigured = false
+    const unconfiguredRun = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, input)
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(unconfiguredRun.id))?.run.status).toBe('succeeded')
+    expect(hostActions.map((a) => a.kind)).toEqual(['open-agent-session-dialog'])
+
+    // 5. Direct tool abort after progress toast appears: dismisses immediately once (no duplicate on settle)
+    aiConfigured = true
+    hostActions.length = 0
+    let releaseSlow!: () => void
+    summarizeBehavior = () =>
+      new Promise((resolve) => {
+        releaseSlow = () => resolve({ status: 'ok', summary: '- Late' })
+      })
+    const abortAfterShow = new AbortController()
+    const inFlight = catalog.executeCatalogTool(
+      'ai_summarize_issue',
+      { provider: 'GitHub', ref: '#7', title: 'Nothing works', body: 'Broken' },
+      {
+        actor: {
+          kind: 'workflow',
+          workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+          workflowName: 'Assign to Agent',
+          runId: 'run-abort-after',
+          authorKind: 'system',
+          authorBotId: null,
+          runAsBotId: null,
+        },
+        profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 'test@example.com' },
+        signal: abortAfterShow.signal,
+      },
+      { allowedPermissions: ['opengit-read:*'], enforceWorkflowEligible: true },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(hostActions).toHaveLength(1)
+    expect(hostActions[0]).toMatchObject({ kind: 'toast', key: 'ai-summarize-issue:#7', sticky: true })
+
+    abortAfterShow.abort()
+    expect(hostActions).toHaveLength(2)
+    expect(hostActions[1]).toEqual({
+      kind: 'dismiss-toast',
+      runId: 'run-abort-after',
+      workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+      key: 'ai-summarize-issue:#7',
+    })
+    releaseSlow()
+    await inFlight
+    // Settling after abort does not emit a duplicate dismiss.
+    expect(hostActions).toHaveLength(2)
+
+    // 6. Direct tool abort while in-flight BEFORE progress toast delay elapses: emits neither show nor orphaned dismiss
+    hostActions.length = 0
+    let releaseEarly: () => void = () => undefined
+    let markStarted: () => void = () => undefined
+    const summarizeStarted = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    summarizeBehavior = () => {
+      markStarted()
+      return new Promise((resolve) => {
+        releaseEarly = () => resolve({ status: 'ok', summary: '- Late' })
+      })
+    }
+    const abortBeforeShow = new AbortController()
+    const inFlightEarly = catalog.executeCatalogTool(
+      'ai_summarize_issue',
+      { provider: 'GitHub', ref: '#7', title: 'Nothing works', body: 'Broken' },
+      {
+        actor: {
+          kind: 'workflow',
+          workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+          workflowName: 'Assign to Agent',
+          runId: 'run-abort-before',
+          authorKind: 'system',
+          authorBotId: null,
+          runAsBotId: null,
+        },
+        profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 'test@example.com' },
+        signal: abortBeforeShow.signal,
+      },
+      { allowedPermissions: ['opengit-read:*'], enforceWorkflowEligible: true },
+    )
+    await summarizeStarted
+    abortBeforeShow.abort()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    releaseEarly()
+    await inFlightEarly
+    expect(hostActions).toEqual([])
+  })
 })

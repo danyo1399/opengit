@@ -495,6 +495,7 @@ function App() {
   useAppEvent('jobs:changed', (payload) => useJobs.getState().receive(payload))
   useAppEvent('workflows:changed', (payload) => useWorkflows.getState().receiveChanged(payload))
   useAppEvent('workflow:host-action', (event) => void useWorkflows.getState().handleHostAction(event))
+  useEffect(() => () => useWorkflows.getState().clearWorkflowToasts(), [])
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())

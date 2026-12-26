@@ -59,6 +59,8 @@ export interface Toast {
   detail?: string
   /** Stay until dismissed, e.g. while an operation reports progress. */
   sticky?: boolean
+  /** Optional auto-dismiss duration in ms (ignored for errors and sticky toasts). */
+  durationMs?: number
 }
 
 export type TooltipSide = 'left' | 'right'
@@ -161,6 +163,33 @@ export interface UiState {
 let nextId = 1
 let nextDialogId = 1
 let nextLeftExpandId = 1
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+function clearToastTimer(id: number): void {
+  const timer = toastTimers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    toastTimers.delete(id)
+  }
+}
+
+function scheduleToastAutoDismiss(toast: Toast, get: () => UiState): void {
+  clearToastTimer(toast.id)
+  // Errors and progress stay until dismissed; everything else disappears on its own.
+  if (toast.kind === 'error' || toast.sticky) return
+  const delayMs =
+    typeof toast.durationMs === 'number' && Number.isFinite(toast.durationMs) && toast.durationMs > 0
+      ? toast.durationMs
+      : toast.kind === 'success'
+        ? 3500
+        : 6000
+  const timer = setTimeout(() => {
+    toastTimers.delete(toast.id)
+    const current = get().toasts.find((item) => item.id === toast.id)
+    if (current && !current.sticky && current.kind !== 'error') get().dismissToast(toast.id)
+  }, delayMs)
+  toastTimers.set(toast.id, timer)
+}
 
 export const useUi = create<UiState>()((set, get) => ({
   menu: null,
@@ -210,21 +239,30 @@ export const useUi = create<UiState>()((set, get) => ({
 
   pushToast: (toast) => {
     const id = nextId++
-    set((state) => ({ toasts: [...state.toasts.slice(-3), { ...toast, id }] }))
-    // Errors and progress stay until dismissed; everything else disappears on its own.
-    if (toast.kind !== 'error' && !toast.sticky) {
-      setTimeout(() => {
-        const current = get().toasts.find((item) => item.id === id)
-        if (current && !current.sticky && current.kind !== 'error') get().dismissToast(id)
-      }, toast.kind === 'success' ? 3500 : 6000)
-    }
+    const created: Toast = { ...toast, id }
+    const evicted = get().toasts.slice(0, Math.max(0, get().toasts.length - 3))
+    for (const item of evicted) clearToastTimer(item.id)
+    set((state) => ({ toasts: [...state.toasts.slice(-3), created] }))
+    scheduleToastAutoDismiss(created, get)
     return id
   },
 
-  updateToast: (id, patch) =>
-    set((state) => ({ toasts: state.toasts.map((toast) => (toast.id === id ? { ...toast, ...patch } : toast)) })),
+  updateToast: (id, patch) => {
+    let updated: Toast | null = null
+    set((state) => ({
+      toasts: state.toasts.map((toast) => {
+        if (toast.id !== id) return toast
+        updated = { ...toast, ...patch }
+        return updated
+      }),
+    }))
+    if (updated) scheduleToastAutoDismiss(updated, get)
+  },
 
-  dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
+  dismissToast: (id) => {
+    clearToastTimer(id)
+    set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }))
+  },
 
   showTooltip: (tooltip) => set({ tooltip }),
 
@@ -300,10 +338,21 @@ export function openDropup(anchor: HTMLElement, items: MenuItem[]): void {
   useUi.getState().openMenu({ items, x: rect.left, y: rect.top - 4, anchor, above: true })
 }
 
-export function toast(kind: ToastKind, message: string, detail?: string): number {
+export function toast(
+  kind: ToastKind,
+  message: string,
+  detail?: string,
+  options?: { sticky?: boolean; durationMs?: number },
+): number {
   // What the user was told went wrong, word for word: where a diagnosis starts.
   if (kind === 'error' || kind === 'warning') log[kind === 'error' ? 'error' : 'warn']('toast', message, detail ? { detail } : undefined)
-  return useUi.getState().pushToast({ kind, message, detail })
+  return useUi.getState().pushToast({
+    kind,
+    message,
+    detail,
+    ...(options?.sticky !== undefined ? { sticky: options.sticky } : {}),
+    ...(options?.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+  })
 }
 
 /**

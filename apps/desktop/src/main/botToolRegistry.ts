@@ -184,6 +184,7 @@ function adaptBotToolToCatalogTool(tool: BotTool): CatalogTool {
     handler: (ctx, args) =>
       tool.handler(
         {
+          ...ctx,
           botId: ctx.botId ?? '',
           botName: ctx.botName,
           homeDir: ctx.homeDir,
