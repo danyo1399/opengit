@@ -38,7 +38,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 - **FR-4** — The database must support multiple stream kinds concurrently in the same event spine, sharing a global monotonically increasing sequence watermark while keeping per-stream ordering independent.
 - **FR-5** — Launching a CLI agent in the built-in terminal must open a `'cli_agent'` event stream and emit `agent_created` with the full initial snapshot (and `agent_started` when starting active).
 - **FR-6** — Harness lifecycle hooks and terminal lifecycle transitions must emit the initial event taxonomy (`agent_created`, `agent_started`, `agent_status_changed`, `agent_activity_updated`, `agent_metadata_updated`, and `agent_exited`) through the single main-process writer.
-- **FR-7** — Persisted agent status must be constrained to `'idle'` (turn ended, session still live) or `'working'` (turn active, including waiting for user approval). Session liveness must remain orthogonal via `ended_at` (`NULL` while live, set on `agent_exited`).
+- **FR-7** — Persisted agent status must be constrained to `'idle'` (turn ended or session exited) or `'working'` (live turn active, including waiting for user approval). Session liveness must be tracked via `ended_at` (`NULL` while live, set on `agent_exited`), and projecting `agent_exited` or reading an ended record must normalize `status` to `'idle'` so an ended session is never reported as `'working'`.
 - **FR-8** — `agent_activity_updated` must be appended only when the normalized activity text changes from the stream's current activity value.
 - **FR-9** — "Needs attention" must be derived at query time from snapshot state and live git checkout status rather than stored as a database column.
 - **FR-10** — When a coding agent reports hook notes from a plain terminal that did not start as a managed agent session, the writer must lazily open a `'cli_agent'` stream and persist the resulting lifecycle events.
@@ -81,7 +81,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 | FR-4 | Unit test appending `'cli_agent'` and a second custom stream kind concurrently with shared global `seq` and independent `seq_in_stream` |
 | FR-5 | Unit tests and E2E test verifying `agent_created` and `agent_started` events on agent terminal launch |
 | FR-6 | Unit tests and E2E test verifying the full 6-event taxonomy through the single main-process writer |
-| FR-7 | Unit test verifying SQLite `CHECK` constraint enforcement and hook mapping (`working`/`waiting` → `'working'`, `ready`/`done`/`failed`/`ended` → `'idle'`), with `ended_at` `NULL` until `agent_exited` |
+| FR-7 | Unit test verifying SQLite `CHECK` constraint enforcement, hook mapping (`working`/`waiting` → `'working'`, `ready`/`done`/`failed`/`ended` → `'idle'`), `ended_at` staying `NULL` until `agent_exited`, and `agent_exited` / ended-row reads normalizing `status` to `'idle'` |
 | FR-8 | Unit test and E2E test verifying consecutive identical activity strings append only one `agent_activity_updated` event |
 | FR-9 | Unit test verifying query-time attention derivation against checkout status without any stored attention column |
 | FR-10 | Unit test verifying lazy stream creation and lifecycle recording from hook notes in a plain terminal |

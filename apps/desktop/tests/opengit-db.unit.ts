@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applyCliAgentEvent,
   CLI_AGENT_STREAM_KIND,
+  cliAgentLifecycleState,
   cliAgentNeedsAttention,
   cliAgentStatusFromHookActivity,
   type CliAgentRecord,
   type EventBatch,
   type StoredEvent,
 } from '../src/shared/cliAgents'
+import { filterCliAgents } from '../src/shared/cliSessions'
 import { generateUuidV7, isUuidV7, uuidV7Timestamp } from '../src/shared/uuid'
 import { clearActivity } from '../src/main/activity'
 import { createCliAgentsService } from '../src/main/cliAgents'
@@ -402,6 +404,67 @@ describe('main/db/opengitDb generic event writer', () => {
     expect(b3.events[0].seqInStream).toBe(2)
     expect(db.eventsAfter(0, { kind: CLI_AGENT_STREAM_KIND }).map((e) => e.seq)).toEqual([1, 3])
     expect(db.eventsAfter(0, { kind: 'other_kind' }).map((e) => e.seq)).toEqual([2])
+  })
+
+  it('normalizes status to idle when agent_exited is projected from working and when reading/filtering legacy ended rows', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const db = openOpengitDb(dbPath)
+    closeables.push(() => db.close())
+
+    const agentId = generateUuidV7(1_700_000_010_000)
+    db.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_created',
+          payload: {
+            harnessId: 'claude',
+            repoPath: '/repo',
+            worktreePath: null,
+            cwd: '/repo',
+            branch: 'main',
+            task: 'Run checks',
+            sessionName: null,
+            harnessSessionId: 'sess-working-exit',
+            status: 'idle',
+            activity: null,
+          },
+          at: 10_000,
+        },
+        { type: 'agent_started', payload: {}, at: 10_010 },
+        { type: 'agent_exited', payload: { exitCode: 137, reason: 'stopped' }, at: 10_050 },
+      ],
+    })
+
+    const exited = db.getCliAgent(agentId)!
+    expect(exited.endedAt).toBe(10_050)
+    expect(exited.status).toBe('idle')
+    expect(cliAgentLifecycleState(exited)).toBe('ended')
+    expect(exited.exitCode).toBe(137)
+    expect(exited.exitReason).toBe('stopped')
+
+    // Raw SQLite row also stores normalized status = 'idle'.
+    const rawStatus = db.rawDb.prepare('SELECT status FROM cli_agents WHERE id = ?').get(agentId)
+    expect(rawStatus?.status).toBe('idle')
+
+    // Shared event folding matches SQLite projection 1:1.
+    let folded: CliAgentRecord | undefined
+    for (const ev of db.streamEvents(agentId)) {
+      folded = applyCliAgentEvent(folded, ev)
+    }
+    expect(folded).toEqual(exited)
+
+    // Even if a legacy SQLite row has ended_at != NULL and status = 'working',
+    // reads, snapshots, and status filters consistently normalize it to idle.
+    db.rawDb.prepare("UPDATE cli_agents SET status = 'working' WHERE id = ?").run(agentId)
+    expect(db.getCliAgent(agentId)?.status).toBe('idle')
+    expect(db.getCliAgentsSnapshot().agents.find((a) => a.id === agentId)?.status).toBe('idle')
+    expect(db.listCliAgents({ status: 'working' })).toEqual([])
+    expect(db.listCliAgents({ status: 'idle' }).map((a) => a.id)).toEqual([agentId])
+    expect(filterCliAgents([{ ...exited, status: 'working' }], { status: 'working' })).toEqual([])
+    expect(filterCliAgents([{ ...exited, status: 'working' }], { status: 'idle' }).map((a) => a.id)).toEqual([agentId])
   })
 })
 

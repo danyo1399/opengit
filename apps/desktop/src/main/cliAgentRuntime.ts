@@ -29,6 +29,8 @@ import {
   cliAgentLaunchedByBotIdOf,
   cliAgentLifecycleState,
   cliAgentOriginOf,
+  normalizeCliAgentRecord,
+  normalizeCliAgentStatus,
   type CliAgentLaunchEvent,
   type CliAgentLaunchOrigin,
   type CliAgentLaunchResult,
@@ -191,6 +193,7 @@ export interface CliAgentRuntimeDeps {
     promptSubmitDelayMs?: number
     resumeMessageReadyTimeoutMs?: number
     resumeMessageFallbackDelayMs?: number
+    teardownGraceMs?: number
   }
 }
 
@@ -954,7 +957,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       task: record?.task ?? (rawTask || null),
       sessionName: record?.sessionName ?? sessionName ?? null,
       harnessSessionId: record?.harnessSessionId ?? null,
-      status: record?.status ?? 'working',
+      status: record ? normalizeCliAgentStatus(record) : 'working',
       activity: record?.activity ?? null,
       origin,
       launchedByBotId,
@@ -1044,14 +1047,15 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           live: false,
         })
       }
-      const updated = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? marked ?? record
+      const updated = normalizeCliAgentRecord((await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? marked ?? record)
+      const stillLive = isLiveTerminal(trimmedId) !== null && updated.endedAt === null
       return {
         cliAgentId: trimmedId,
         terminalId: binding.terminalId,
         accepted: true,
         status: updated.status,
         activity: updated.activity,
-        liveActivity: binding.liveActivity,
+        liveActivity: stillLive ? binding.liveActivity : null,
       }
     } finally {
       sendingLocks.delete(trimmedId)
@@ -1284,7 +1288,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       task: record?.task ?? (task || null),
       sessionName: record?.sessionName ?? sessionName ?? null,
       harnessSessionId: record?.harnessSessionId ?? harnessSessionId,
-      status: record?.status ?? 'idle',
+      status: record ? normalizeCliAgentStatus(record) : 'idle',
       activity: record?.activity ?? resumedStatus.detail,
       origin,
       launchedByBotId,
@@ -1365,25 +1369,55 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         ? options.timeoutMs
         : timeoutSeconds * 1000
 
-    const snapshotOf = async () => {
-      const rec = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? initial
-      const binding = isLiveTerminal(trimmedId)
+    type WaitSnapshot = {
+      record: CliAgentRecord
+      status: CliAgentRecord['status']
+      lifecycle: 'working' | 'idle' | 'ended'
+      activity: string | null
+      liveActivity: AgentActivity | null
+      liveDetail: string | null
+      live: boolean
+    }
+
+    const snapshotOf = async (): Promise<WaitSnapshot> => {
+      let rec = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? initial
+      let binding = isLiveTerminal(trimmedId)
+      // If the terminal just disappeared while we were reading SQLite, re-read once
+      // so a synchronous `handleTerminalClosed` -> `agent_exited` commit is reflected immediately.
+      if (!binding && rec.endedAt === null) {
+        const refreshed = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+        if (refreshed) rec = refreshed
+        binding = isLiveTerminal(trimmedId)
+      }
+      const normalizedRec = normalizeCliAgentRecord(rec)
+      const live = Boolean(binding) && normalizedRec.endedAt === null
+      const ended = normalizedRec.endedAt !== null || !live
+      const status: CliAgentRecord['status'] = ended ? 'idle' : normalizedRec.status
+      const lifecycle: 'working' | 'idle' | 'ended' = ended ? 'ended' : cliAgentLifecycleState(normalizedRec)
+      const liveActivity: AgentActivity | null = live ? (binding?.liveActivity ?? null) : null
+      const liveDetail: string | null = live ? (binding?.liveDetail ?? null) : null
+      const activity: string | null = live ? (liveDetail ?? normalizedRec.activity) : normalizedRec.activity
       return {
-        record: rec,
-        live: Boolean(binding) && rec.endedAt === null,
-        liveActivity: binding?.liveActivity ?? null,
-        liveDetail: binding?.liveDetail ?? null,
+        record: normalizedRec,
+        status,
+        lifecycle,
+        activity,
+        liveActivity,
+        liveDetail,
+        live,
       }
     }
 
     const initialState = await snapshotOf()
-    const isIdleOrEnded = (snap: Awaited<ReturnType<typeof snapshotOf>>): boolean => {
+    const isIdleOrEnded = (snap: WaitSnapshot): boolean => {
       if (snap.record.endedAt !== null || !snap.live) return true
-      return snap.record.status === 'idle' && snap.liveActivity !== 'working' && snap.liveActivity !== 'waiting'
+      return snap.status === 'idle' && snap.liveActivity !== 'working' && snap.liveActivity !== 'waiting'
     }
-    const hasStatusChanged = (snap: Awaited<ReturnType<typeof snapshotOf>>): boolean => {
+    const hasStatusChanged = (snap: WaitSnapshot): boolean => {
       return (
-        snap.record.status !== initialState.record.status ||
+        snap.status !== initialState.status ||
+        snap.lifecycle !== initialState.lifecycle ||
+        snap.activity !== initialState.activity ||
         snap.record.activity !== initialState.record.activity ||
         snap.record.endedAt !== initialState.record.endedAt ||
         snap.record.lastMessageAt !== initialState.record.lastMessageAt ||
@@ -1393,25 +1427,44 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       )
     }
 
-    let finalState = initialState
     let timedOut = false
     let changed = false
 
     const alreadySatisfied = until === 'idle_or_ended' && isIdleOrEnded(initialState)
     if (!alreadySatisfied && timeoutMs > 0) {
+      const defaultGraceMs = Math.min(100, Math.max(10, Math.floor(timeoutMs / 2)))
+      const teardownGraceMs = Math.max(0, deps.timings?.teardownGraceMs ?? defaultGraceMs)
+
       await new Promise<void>((resolve) => {
         let settled = false
         let checking = false
         let queued = false
+        let teardownTimer: ReturnType<typeof setTimeout> | null = null
 
         const finish = (didTimeout: boolean) => {
           if (settled) return
           settled = true
           timedOut = didTimeout
           clearTimeout(timer)
+          if (teardownTimer) {
+            clearTimeout(teardownTimer)
+            teardownTimer = null
+          }
           waiters.delete(onNotify)
           options.signal?.removeEventListener('abort', onAbort)
           resolve()
+        }
+
+        const scheduleTeardownGrace = () => {
+          if (teardownTimer) return
+          if (teardownGraceMs === 0) {
+            finish(false)
+            return
+          }
+          teardownTimer = setTimeout(() => {
+            teardownTimer = null
+            finish(false)
+          }, teardownGraceMs)
         }
 
         const check = async () => {
@@ -1425,11 +1478,27 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
             do {
               queued = false
               const snap = await snapshotOf()
-              finalState = snap
+              if (settled) return
               if (hasStatusChanged(snap)) changed = true
-              if (until === 'idle_or_ended' ? isIdleOrEnded(snap) : hasStatusChanged(snap)) {
-                finish(false)
-                return
+              const isTeardownPending = initialState.live && !snap.live && snap.record.endedAt === null
+              if (until === 'idle_or_ended') {
+                if (snap.record.endedAt !== null) {
+                  finish(false)
+                  return
+                }
+                if (isTeardownPending) {
+                  scheduleTeardownGrace()
+                } else if (isIdleOrEnded(snap)) {
+                  finish(false)
+                  return
+                }
+              } else if (hasStatusChanged(snap)) {
+                if (isTeardownPending) {
+                  scheduleTeardownGrace()
+                } else {
+                  finish(false)
+                  return
+                }
               }
             } while (queued && !settled)
           } finally {
@@ -1449,11 +1518,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         waiters.add(onNotify)
         options.signal?.addEventListener('abort', onAbort, { once: true })
         const timer = setTimeout(() => {
-          void snapshotOf().then((snap) => {
-            finalState = snap
-            if (hasStatusChanged(snap)) changed = true
-            finish(true)
-          })
+          finish(true)
         }, timeoutMs)
         // Re-check once after subscribing so no transition between initial read and subscribe is missed.
         void check()
@@ -1463,28 +1528,29 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     await deps.cliAgents.syncAgentTranscript(trimmedId).catch(() => undefined)
-    const refreshedRecord = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? finalState.record
+    const finalSnap = await snapshotOf()
+    if (hasStatusChanged(finalSnap)) changed = true
     const page = await deps.cliAgents.cliAgentsApi.messages(trimmedId, { order: 'desc', limit: 5 }).catch(() => ({
       messages: [],
       hasMore: false,
       nextAfterId: null,
     }))
     const recentMessages = [...page.messages].reverse()
-    const resumableInfo = isResumable(refreshedRecord)
+    const resumableInfo = isResumable(finalSnap.record)
 
     return {
       cliAgentId: trimmedId,
-      status: refreshedRecord.status,
-      lifecycle: cliAgentLifecycleState(refreshedRecord),
-      activity: finalState.liveDetail ?? refreshedRecord.activity,
-      liveActivity: finalState.liveActivity,
-      live: finalState.live,
+      status: finalSnap.status,
+      lifecycle: finalSnap.lifecycle,
+      activity: finalSnap.activity,
+      liveActivity: finalSnap.liveActivity,
+      live: finalSnap.live,
       resumable: resumableInfo.resumable,
       timedOut,
       changed,
-      exitCode: refreshedRecord.exitCode,
-      exitReason: refreshedRecord.exitReason,
-      messageCount: refreshedRecord.messageCount,
+      exitCode: finalSnap.record.exitCode,
+      exitReason: finalSnap.record.exitReason,
+      messageCount: finalSnap.record.messageCount,
       recentMessages,
     }
   }

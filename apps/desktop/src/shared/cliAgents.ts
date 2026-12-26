@@ -305,6 +305,18 @@ export function isCliAgentStatus(value: unknown): value is CliAgentStatus {
   return value === 'idle' || value === 'working'
 }
 
+/** Normalize persisted status so an ended session is never reported as `'working'`. */
+export function normalizeCliAgentStatus(agent: Pick<CliAgentRecord, 'status' | 'endedAt'>): CliAgentStatus {
+  if (agent.endedAt !== null) return 'idle'
+  return isCliAgentStatus(agent.status) ? agent.status : 'idle'
+}
+
+/** Normalize a `CliAgentRecord` so ended sessions always report `status: 'idle'`. */
+export function normalizeCliAgentRecord(record: CliAgentRecord): CliAgentRecord {
+  const status = normalizeCliAgentStatus(record)
+  return status === record.status ? record : { ...record, status }
+}
+
 /** Derive the user-facing lifecycle state (`'working'`, `'idle'`, or `'ended'`) from a `CliAgentRecord`. */
 export function cliAgentLifecycleState(agent: Pick<CliAgentRecord, 'status' | 'endedAt'>): CliAgentLifecycleState {
   if (agent.endedAt !== null) return 'ended'
@@ -998,7 +1010,7 @@ export function applyCliAgentEvent(
       if (!current) return undefined
       return {
         ...current,
-        status: 'working',
+        status: current.endedAt === null ? 'working' : 'idle',
         updatedAt: event.at,
         lastSeq: event.seq,
       }
@@ -1008,7 +1020,7 @@ export function applyCliAgentEvent(
       if (!isCliAgentStatus(payload.status)) return current
       return {
         ...current,
-        status: payload.status,
+        status: current.endedAt === null ? payload.status : 'idle',
         updatedAt: event.at,
         lastSeq: event.seq,
       }
@@ -1040,6 +1052,7 @@ export function applyCliAgentEvent(
       if (!current) return undefined
       return {
         ...current,
+        status: 'idle',
         endedAt: event.at,
         exitCode: nullableInt(payload.exitCode),
         exitReason: nullableTrimmedString(payload.reason),

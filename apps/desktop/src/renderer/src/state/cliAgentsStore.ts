@@ -12,6 +12,7 @@
 import { createStore, useStore, type StoreApi } from 'zustand'
 import {
   applyCliAgentEvent,
+  normalizeCliAgentRecord,
   storedEventToCliAgentMessage,
   storedEventToTurnCompletion,
   type CliAgentListFilter,
@@ -199,7 +200,7 @@ function foldEventsIntoState(
 
 function indexAgents(records: readonly CliAgentRecord[]): Record<string, CliAgentRecord> {
   const indexed: Record<string, CliAgentRecord> = {}
-  for (const record of records) indexed[record.id] = record
+  for (const record of records) indexed[record.id] = normalizeCliAgentRecord(record)
   return indexed
 }
 
@@ -353,12 +354,13 @@ export function createCliAgentsStore(deps: CliAgentsStoreDeps): StoreApi<CliAgen
             state.detail.turnCompletions,
           )
           const storeAgent = state.agents[agentId] ?? null
+          const normalizedFetched = fetchedAgent ? normalizeCliAgentRecord(fetchedAgent) : null
           const resolvedAgent =
-            storeAgent && fetchedAgent
-              ? storeAgent.lastSeq >= fetchedAgent.lastSeq
+            storeAgent && normalizedFetched
+              ? storeAgent.lastSeq >= normalizedFetched.lastSeq
                 ? storeAgent
-                : fetchedAgent
-              : fetchedAgent ?? storeAgent
+                : normalizedFetched
+              : normalizedFetched ?? storeAgent
           const nextAgents =
             resolvedAgent && (!storeAgent || resolvedAgent.lastSeq > storeAgent.lastSeq)
               ? { ...state.agents, [agentId]: resolvedAgent }

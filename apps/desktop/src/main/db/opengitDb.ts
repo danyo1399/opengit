@@ -501,7 +501,8 @@ function rowToStoredEvent(row: Record<string, unknown>): StoredEvent {
 }
 
 function rowToCliAgent(row: Record<string, unknown>): CliAgentRecord {
-  const status: CliAgentStatus = isCliAgentStatus(row.status) ? row.status : 'idle'
+  const endedAt = nullableNumber(row.ended_at)
+  const status: CliAgentStatus = endedAt !== null ? 'idle' : isCliAgentStatus(row.status) ? row.status : 'idle'
   return {
     id: String(row.id),
     harnessId: String(row.harness_id),
@@ -522,7 +523,7 @@ function rowToCliAgent(row: Record<string, unknown>): CliAgentRecord {
     lastSeq: Number(row.last_seq),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
-    endedAt: nullableNumber(row.ended_at),
+    endedAt,
   }
 }
 
@@ -688,11 +689,9 @@ export const cliAgentProjector: StreamProjector = {
       }
       case 'agent_started': {
         assertCliAgentRowExists(db, event.streamId, event.type)
-        db.prepare("UPDATE cli_agents SET status = 'working', updated_at = ?, last_seq = ? WHERE id = ?").run(
-          event.at,
-          event.seq,
-          event.streamId,
-        )
+        db.prepare(
+          "UPDATE cli_agents SET status = CASE WHEN ended_at IS NULL THEN 'working' ELSE 'idle' END, updated_at = ?, last_seq = ? WHERE id = ?",
+        ).run(event.at, event.seq, event.streamId)
         return
       }
       case 'agent_status_changed': {
@@ -702,12 +701,9 @@ export const cliAgentProjector: StreamProjector = {
           )
         }
         assertCliAgentRowExists(db, event.streamId, event.type)
-        db.prepare('UPDATE cli_agents SET status = ?, updated_at = ?, last_seq = ? WHERE id = ?').run(
-          payload.status,
-          event.at,
-          event.seq,
-          event.streamId,
-        )
+        db.prepare(
+          "UPDATE cli_agents SET status = CASE WHEN ended_at IS NULL THEN ? ELSE 'idle' END, updated_at = ?, last_seq = ? WHERE id = ?",
+        ).run(payload.status, event.at, event.seq, event.streamId)
         return
       }
       case 'agent_activity_updated': {
@@ -755,7 +751,7 @@ export const cliAgentProjector: StreamProjector = {
         const exitCode = nullableInt(payload.exitCode)
         const exitReason = nullableTrimmedString(payload.reason)
         db.prepare(
-          'UPDATE cli_agents SET ended_at = ?, exit_code = ?, exit_reason = ?, updated_at = ?, last_seq = ? WHERE id = ?',
+          "UPDATE cli_agents SET status = 'idle', ended_at = ?, exit_code = ?, exit_reason = ?, updated_at = ?, last_seq = ? WHERE id = ?",
         ).run(event.at, exitCode, exitReason, event.at, event.seq, event.streamId)
         return
       }
@@ -1067,8 +1063,11 @@ export function createOpengitDbHandle(
       params.push(filter.harnessId)
     }
     if (filter.status !== undefined) {
-      conditions.push('status = ?')
-      params.push(filter.status)
+      if (filter.status === 'working') {
+        conditions.push("ended_at IS NULL AND status = 'working'")
+      } else {
+        conditions.push("(ended_at IS NOT NULL OR status = 'idle')")
+      }
     }
     if (filter.liveOnly) {
       conditions.push('ended_at IS NULL')

@@ -775,6 +775,233 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     await new Promise((r) => setTimeout(r, 15))
     expect(worktreeRemovedEvents).toHaveLength(1)
   })
+
+  it('waitSession returns a single coherent ended/idle snapshot when a live working session stops during wait, teardown, or timeout', async () => {
+    const h = await createRuntimeHarness()
+
+    // 1. Live working session stopped via stopSession while waitSession(idle_or_ended) waits.
+    const s1 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Long running task',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s1.terminalId, {
+      status: { activity: 'working', detail: 'Editing files', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'sess-stop-1',
+    })
+
+    let stopPromise: Promise<unknown> | null = null
+    setTimeout(() => {
+      stopPromise = h.runtime.stopSession(s1.cliAgentId, { reason: 'stopped' })
+    }, 15)
+
+    const waitedStop = await h.runtime.waitSession(s1.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    await stopPromise
+    await h.savedSessions.list()
+    expect(waitedStop.timedOut).toBe(false)
+    expect(waitedStop.changed).toBe(true)
+    expect(waitedStop.lifecycle).toBe('ended')
+    expect(waitedStop.status).toBe('idle')
+    expect(waitedStop.live).toBe(false)
+    expect(waitedStop.liveActivity).toBeNull()
+    expect(waitedStop.exitReason).toBe('stopped')
+    expect(waitedStop.resumable).toBe(true)
+
+    // 2. Live working session closed via terminal.api.close while waitSession waits.
+    const s2 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Terminal close task',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s2.terminalId, {
+      status: { activity: 'working', detail: 'Running tests', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'sess-close-2',
+    })
+
+    setTimeout(() => {
+      h.terminal.api.close(s2.terminalId)
+    }, 15)
+
+    const waitedClose = await h.runtime.waitSession(s2.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedClose.timedOut).toBe(false)
+    expect(waitedClose.changed).toBe(true)
+    expect(waitedClose.lifecycle).toBe('ended')
+    expect(waitedClose.status).toBe('idle')
+    expect(waitedClose.live).toBe(false)
+    expect(waitedClose.liveActivity).toBeNull()
+
+    // 3. Timeout around stop: session stops during syncAgentTranscript after timeout fires ->
+    // returns post-stop snapshot with timedOut: true and changed: true (never stale working/liveActivity).
+    const s3 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Timeout race task',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s3.terminalId, {
+      status: { activity: 'working', detail: 'Compiling', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'sess-timeout-3',
+    })
+
+    const origSync = h.cliAgents.syncAgentTranscript.bind(h.cliAgents)
+    let stopDuringSync = true
+    const syncSpy = vi.spyOn(h.cliAgents, 'syncAgentTranscript').mockImplementation(async (agentId, opts) => {
+      if (stopDuringSync && agentId === s3.cliAgentId) {
+        stopDuringSync = false
+        await h.runtime.stopSession(s3.cliAgentId, { reason: 'stopped_at_timeout' })
+      }
+      return origSync(agentId, opts)
+    })
+
+    try {
+      const waitedTimeoutStop = await h.runtime.waitSession(s3.cliAgentId, {
+        timeoutMs: 25,
+        until: 'idle_or_ended',
+      })
+      expect(waitedTimeoutStop.timedOut).toBe(true)
+      expect(waitedTimeoutStop.changed).toBe(true)
+      expect(waitedTimeoutStop.lifecycle).toBe('ended')
+      expect(waitedTimeoutStop.status).toBe('idle')
+      expect(waitedTimeoutStop.live).toBe(false)
+      expect(waitedTimeoutStop.liveActivity).toBeNull()
+      expect(waitedTimeoutStop.exitReason).toBe('stopped_at_timeout')
+    } finally {
+      syncSpy.mockRestore()
+    }
+
+    // 4a. Terminal teardown race (!live before agent_exited commits, then exit commits shortly after).
+    const s4 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Teardown race with exit commit',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s4.terminalId, {
+      status: { activity: 'working', detail: 'Step 1', at: Date.now() },
+      agentName: 'Claude Code',
+    })
+
+    setTimeout(() => {
+      // Remove terminal from live map BEFORE handleTerminalClosed commits agent_exited,
+      // and emit a metadata/activity update that wakes waitSession during teardown.
+      h.terminal.sessions.delete(s4.terminalId)
+      h.cliAgents.handleHookNote(s4.terminalId, {
+        status: { activity: 'working', detail: 'Shutting down', at: Date.now() },
+        agentName: 'Claude Code',
+      })
+      setTimeout(() => {
+        h.cliAgents.terminalHooks.handleTerminalClosed(s4.terminalId, 143, 'sigterm')
+      }, 20)
+    }, 15)
+
+    const waitedTeardownCommit = await h.runtime.waitSession(s4.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedTeardownCommit.timedOut).toBe(false)
+    expect(waitedTeardownCommit.changed).toBe(true)
+    expect(waitedTeardownCommit.lifecycle).toBe('ended')
+    expect(waitedTeardownCommit.status).toBe('idle')
+    expect(waitedTeardownCommit.live).toBe(false)
+    expect(waitedTeardownCommit.liveActivity).toBeNull()
+    expect(waitedTeardownCommit.exitCode).toBe(143)
+    expect(waitedTeardownCommit.exitReason).toBe('sigterm')
+
+    // 4b. Terminal teardown where !live happens and agent_exited NEVER commits -> still cannot return working.
+    const s5 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Orphaned teardown without exit commit',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s5.terminalId, {
+      status: { activity: 'working', detail: 'Busy', at: Date.now() },
+      agentName: 'Claude Code',
+    })
+
+    setTimeout(() => {
+      h.terminal.sessions.delete(s5.terminalId)
+      h.cliAgents.handleHookNote(s5.terminalId, {
+        status: { activity: 'working', detail: 'Still busy before vanish', at: Date.now() },
+        agentName: 'Claude Code',
+      })
+    }, 15)
+
+    const waitedTeardownOrphan = await h.runtime.waitSession(s5.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedTeardownOrphan.timedOut).toBe(false)
+    expect(waitedTeardownOrphan.changed).toBe(true)
+    expect(waitedTeardownOrphan.lifecycle).toBe('ended')
+    expect(waitedTeardownOrphan.status).toBe('idle')
+    expect(waitedTeardownOrphan.live).toBe(false)
+    expect(waitedTeardownOrphan.liveActivity).toBeNull()
+
+    // 5. Preserve existing semantics: idle_or_ended waits while live session is waiting for approval,
+    // and status_change wakes on first activity change.
+    const s6 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Preserve semantics',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+    h.cliAgents.handleHookNote(s6.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs approval', at: Date.now() },
+      agentName: 'Claude Code',
+    })
+    const stillWaiting = await h.runtime.waitSession(s6.cliAgentId, {
+      timeoutMs: 30,
+      until: 'idle_or_ended',
+    })
+    expect(stillWaiting.timedOut).toBe(true)
+    expect(stillWaiting.changed).toBe(false)
+    expect(stillWaiting.lifecycle).toBe('working')
+    expect(stillWaiting.status).toBe('working')
+    expect(stillWaiting.live).toBe(true)
+    expect(stillWaiting.liveActivity).toBe('waiting')
+
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(s6.terminalId, {
+        status: { activity: 'working', detail: 'Approved and running', at: Date.now() },
+        agentName: 'Claude Code',
+      })
+    }, 15)
+    const wokeOnChange = await h.runtime.waitSession(s6.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'status_change',
+    })
+    expect(wokeOnChange.timedOut).toBe(false)
+    expect(wokeOnChange.changed).toBe(true)
+    expect(wokeOnChange.lifecycle).toBe('working')
+    expect(wokeOnChange.live).toBe(true)
+    expect(wokeOnChange.liveActivity).toBe('working')
+    expect(wokeOnChange.activity).toBe('Approved and running')
+    await h.savedSessions.list()
+  })
 })
 
 describe('Renderer UI adoption of bot-launched sessions', () => {

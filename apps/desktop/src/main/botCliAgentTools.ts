@@ -21,6 +21,7 @@ import {
   cliAgentLaunchedByBotIdOf,
   cliAgentLifecycleState,
   cliAgentOriginOf,
+  normalizeCliAgentRecord,
   redactCliConfigText,
   type CliAgentLaunchConfig,
   type CliAgentMessageKind,
@@ -233,38 +234,43 @@ function formatTurnCompletionLine(tc: CliAgentTurnCompletionRecord): string {
 }
 
 function summarizeRecord(record: CliAgentRecord, runtime: CliAgentRuntime): Record<string, unknown> {
-  const liveInfo = runtime.getLiveInfo(record.id)
-  const resumableInfo = runtime.isResumable(record)
-  const known = findAgentById(record.harnessId)
-  const lifecycle = cliAgentLifecycleState(record)
-  const live = liveInfo.live && record.endedAt === null
+  const normalized = normalizeCliAgentRecord(record)
+  const liveInfo = runtime.getLiveInfo(normalized.id)
+  const resumableInfo = runtime.isResumable(normalized)
+  const known = findAgentById(normalized.harnessId)
+  const ended = normalized.endedAt !== null
+  const live = liveInfo.live && !ended
+  const lifecycle = cliAgentLifecycleState(normalized)
+  const status = ended ? 'idle' : normalized.status
+  const liveActivity = live ? liveInfo.liveActivity : null
+  const activity = live ? (liveInfo.liveDetail ?? normalized.activity) : normalized.activity
   return {
-    cliAgentId: record.id,
-    harnessId: record.harnessId,
-    agentName: record.config?.agentName || known?.name || record.harnessId,
-    isCustom: record.harnessId === CUSTOM_AGENT,
-    repoPath: record.repoPath,
-    worktreePath: record.worktreePath,
-    branch: record.branch,
-    cwd: record.cwd,
-    task: sanitizeNullableText(record.task),
-    sessionName: record.sessionName,
-    status: record.status,
+    cliAgentId: normalized.id,
+    harnessId: normalized.harnessId,
+    agentName: normalized.config?.agentName || known?.name || normalized.harnessId,
+    isCustom: normalized.harnessId === CUSTOM_AGENT,
+    repoPath: normalized.repoPath,
+    worktreePath: normalized.worktreePath,
+    branch: normalized.branch,
+    cwd: normalized.cwd,
+    task: sanitizeNullableText(normalized.task),
+    sessionName: normalized.sessionName,
+    status,
     lifecycle,
-    activity: sanitizeNullableText(liveInfo.liveDetail ?? record.activity),
-    liveActivity: liveInfo.liveActivity,
+    activity: sanitizeNullableText(activity),
+    liveActivity,
     live,
-    ended: record.endedAt !== null,
+    ended,
     resumable: resumableInfo.resumable,
-    messageCount: record.messageCount,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    lastMessageAt: record.lastMessageAt,
-    endedAt: record.endedAt,
-    exitCode: record.exitCode,
-    exitReason: record.exitReason,
-    origin: cliAgentOriginOf(record),
-    launchedByBotId: cliAgentLaunchedByBotIdOf(record),
+    messageCount: normalized.messageCount,
+    createdAt: normalized.createdAt,
+    updatedAt: normalized.updatedAt,
+    lastMessageAt: normalized.lastMessageAt,
+    endedAt: normalized.endedAt,
+    exitCode: normalized.exitCode,
+    exitReason: normalized.exitReason,
+    origin: cliAgentOriginOf(normalized),
+    launchedByBotId: cliAgentLaunchedByBotIdOf(normalized),
   }
 }
 
@@ -411,8 +417,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const cliAgentId = stringParam(params.cliAgentId)
       if (!cliAgentId) return errorResult('cliAgentId is required.')
 
-      const record = await cliAgents.cliAgentsApi.get(cliAgentId)
-      if (!record) return errorResult(`CLI agent session "${cliAgentId}" was not found.`, { cliAgentId })
+      const rawRecord = await cliAgents.cliAgentsApi.get(cliAgentId)
+      if (!rawRecord) return errorResult(`CLI agent session "${cliAgentId}" was not found.`, { cliAgentId })
+      const record = normalizeCliAgentRecord(rawRecord)
 
       const liveInfo = runtime.getLiveInfo(record.id)
       const resumableInfo = runtime.isResumable(record)
@@ -420,21 +427,25 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const recordingEnabled = cliAgents.isRecordingEnabled()
       const known = findAgentById(record.harnessId)
       const agentName = record.config?.agentName || known?.name || record.harnessId
+      const ended = record.endedAt !== null
       const lifecycle = cliAgentLifecycleState(record)
-      const live = liveInfo.live && record.endedAt === null
+      const status = ended ? 'idle' : record.status
+      const live = liveInfo.live && !ended
+      const liveActivity = live ? liveInfo.liveActivity : null
+      const activity = live ? (liveInfo.liveDetail ?? record.activity) : record.activity
       const sanitizedConfig = sanitizeLaunchConfigForTool(record.config)
       const origin = cliAgentOriginOf(record)
       const launchedByBotId = cliAgentLaunchedByBotIdOf(record)
 
       const lines: string[] = [
         `CLI Agent ${record.id} (${agentName}, harness=${record.harnessId})`,
-        `Lifecycle: ${lifecycle} | Live terminal: ${live ? 'yes' : 'no'}${liveInfo.liveActivity ? ` (${liveInfo.liveActivity})` : ''}`,
+        `Lifecycle: ${lifecycle} | Live terminal: ${live ? 'yes' : 'no'}${liveActivity ? ` (${liveActivity})` : ''}`,
         `Repository: ${record.repoPath}`,
         `Checkout (cwd): ${record.cwd}${record.worktreePath ? ' (linked worktree)' : ' (main checkout)'}`,
         ...(record.branch ? [`Branch: ${record.branch}`] : []),
         ...(record.sessionName ? [`Session name: ${record.sessionName}`] : []),
         ...(record.task ? [`Task: ${sanitizeText(record.task)}`] : []),
-        ...(liveInfo.liveDetail || record.activity ? [`Activity: ${sanitizeText(liveInfo.liveDetail ?? record.activity ?? '')}`] : []),
+        ...(activity ? [`Activity: ${sanitizeText(activity)}`] : []),
         ...(origin ? [`Origin: ${origin}${launchedByBotId ? ` (botId: ${launchedByBotId})` : ''}`] : []),
         `Resumable: ${resumableInfo.resumable ? 'yes' : `no (${resumableInfo.reason ?? 'unavailable'})`}`,
         `Messages: ${record.messageCount} | Recording enabled: ${recordingEnabled ? 'yes' : 'no'}`,
@@ -475,13 +486,13 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           task: sanitizeNullableText(record.task),
           sessionName: record.sessionName,
           harnessSessionId: record.harnessSessionId,
-          status: record.status,
+          status,
           lifecycle,
-          activity: sanitizeNullableText(liveInfo.liveDetail ?? record.activity),
-          liveActivity: liveInfo.liveActivity,
+          activity: sanitizeNullableText(activity),
+          liveActivity,
           live,
           hasLiveTerminal: liveInfo.live,
-          ended: record.endedAt !== null,
+          ended,
           exitCode: record.exitCode,
           exitReason: record.exitReason,
           resumable: resumableInfo.resumable,

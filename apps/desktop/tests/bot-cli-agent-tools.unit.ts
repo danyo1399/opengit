@@ -208,6 +208,7 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
     repoDir: realRepoDir,
     cliAgents,
     runtime,
+    savedSessions,
     registry,
     audits,
     ctx,
@@ -466,5 +467,89 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
 
     const searched = await h.exec('list_cli_agents', { search: 'alpha' })
     expect((searched.details as { agents: Array<{ cliAgentId: string }> }).agents.map((a) => a.cliAgentId)).toEqual([id1])
+  })
+
+  it('never reports working in wait_cli_agent, get_cli_agent, or list_cli_agents text or details for a session stopped while working', async () => {
+    const h = await setupToolPlatform()
+
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Investigate flaky job',
+    })
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId, terminalId } = started.details as { cliAgentId: string; terminalId: string }
+
+    // Put the live session into active working state via hook note.
+    h.cliAgents.handleHookNote(terminalId, {
+      status: { activity: 'working', detail: 'Running build', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-stopped-working',
+    })
+
+    // Stop the session while wait_cli_agent is waiting.
+    let stopPromise: Promise<unknown> | null = null
+    setTimeout(() => {
+      stopPromise = h.exec('stop_cli_agent', { cliAgentId })
+    }, 15)
+
+    const waitRes = await h.exec('wait_cli_agent', {
+      cliAgentId,
+      timeoutSeconds: 5,
+      until: 'idle_or_ended',
+    })
+    await stopPromise
+    await h.savedSessions.list()
+    expect(waitRes.isError).toBeFalsy()
+    expect(waitRes.text).toContain(`CLI agent ${cliAgentId}: ended`)
+    expect(waitRes.text).toContain('timedOut=false')
+    expect(waitRes.text).toContain('changed=true')
+    expect(waitRes.text).not.toMatch(/\bworking\b/i)
+    expect(waitRes.details).toMatchObject({
+      cliAgentId,
+      status: 'idle',
+      lifecycle: 'ended',
+      live: false,
+      liveActivity: null,
+      timedOut: false,
+      changed: true,
+      exitReason: 'stopped',
+    })
+
+    // get_cli_agent text & details must also report ended/idle with live=false, liveActivity=null.
+    const getRes = await h.exec('get_cli_agent', { cliAgentId })
+    expect(getRes.isError).toBeFalsy()
+    expect(getRes.text).toContain('Lifecycle: ended | Live terminal: no')
+    expect(getRes.text).not.toContain('(working)')
+    expect(getRes.details).toMatchObject({
+      cliAgentId,
+      status: 'idle',
+      lifecycle: 'ended',
+      live: false,
+      liveActivity: null,
+      ended: true,
+    })
+
+    // list_cli_agents must report ended/idle and exclude the ended session from status='working'.
+    const listAll = await h.exec('list_cli_agents', {})
+    expect(listAll.isError).toBeFalsy()
+    expect(listAll.text).toContain('ended')
+    expect(listAll.text).not.toMatch(/\|\s*working\b/)
+    const summary = (listAll.details as { agents: Array<Record<string, unknown>> }).agents.find(
+      (a) => a.cliAgentId === cliAgentId,
+    )
+    expect(summary).toMatchObject({
+      cliAgentId,
+      status: 'idle',
+      lifecycle: 'ended',
+      live: false,
+      liveActivity: null,
+      ended: true,
+    })
+
+    const listWorking = await h.exec('list_cli_agents', { status: 'working' })
+    expect(listWorking.isError).toBeFalsy()
+    expect((listWorking.details as { agents: unknown[] }).agents).toEqual([])
   })
 })

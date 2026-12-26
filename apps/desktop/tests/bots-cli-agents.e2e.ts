@@ -216,14 +216,16 @@ if (!isResume && initialPrompt) {
     message: { role: 'user', content: initialPrompt },
   })
   fireHook('UserPromptSubmit', { prompt: initialPrompt })
-  const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
-  appendLine({
-    uuid: 'a-' + (++msgSeq),
-    type: 'assistant',
-    timestamp: new Date().toISOString(),
-    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
-  })
-  fireHook('Stop', { last_assistant_message: reply })
+  if (!initialPrompt.includes('HOLD_UNTIL_STOP')) {
+    const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
+    appendLine({
+      uuid: 'a-' + (++msgSeq),
+      type: 'assistant',
+      timestamp: new Date().toISOString(),
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+    })
+    fireHook('Stop', { last_assistant_message: reply })
+  }
 } else {
   fireHook('Stop', { last_assistant_message: isResume ? 'E2E_RESUMED_READY' : 'E2E_INTERACTIVE_READY' })
 }
@@ -538,5 +540,151 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(preserved.a1?.endedAt).not.toBeNull()
     expect(preserved.a2?.id).toBe(resumedAgentId)
     expect(preserved.a2?.endedAt).not.toBeNull()
+  }, 120_000)
+
+  test('wait_cli_agent, get_cli_agent, and list_cli_agents report ended/idle (never working) when a working CLI agent is stopped during wait', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bot cli-agents wait-stop e2e\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), INTERACTIVE_FAKE_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const realRepoPath = await fs.realpath(fixture.dir)
+    const toolResults: Array<{ step: string; text: string }> = []
+    let stoppedAgentId = ''
+    let step = 0
+    let stopTriggered: Promise<void> | null = null
+
+    const ai = await startMultiTurnAi(async (req) => {
+      const toolMsgs = req.messages.filter((m) => m.role === 'tool')
+      const lastTool = toolMsgs.at(-1)?.text ?? ''
+
+      if (req.lastUser.includes('STOP_DURING_WAIT')) {
+        if (step === 0) {
+          step = 1
+          return {
+            type: 'tool_call',
+            id: 'sw-1',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              worktreePath: realRepoPath,
+              agent: 'claude',
+              task: 'HOLD_UNTIL_STOP',
+            },
+          }
+        }
+        if (step === 1) {
+          toolResults.push({ step: 'start', text: lastTool })
+          const match = /cliAgentId:\s*(\S+)/.exec(lastTool)
+          stoppedAgentId = match?.[1] ?? ''
+          step = 2
+          // Wait until the fake claude process has passed SessionStart and entered live working state
+          // (UserPromptSubmit) BEFORE invoking wait_cli_agent, then stop it while wait_cli_agent blocks.
+          await waitFor(
+            () =>
+              app!.page.evaluate(async (id) => {
+                const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+                  ok: boolean
+                  value?: Array<{ cliAgentId: string; status?: { activity?: string } }>
+                }
+                const item = res.ok && Array.isArray(res.value) ? res.value.find((x) => x.cliAgentId === id) : null
+                return item?.status?.activity ?? null
+              }, stoppedAgentId),
+            (activity) => activity === 'working',
+            'fake claude to enter live working state',
+            15_000,
+          )
+          stopTriggered = new Promise<void>((resolve, reject) => {
+            setTimeout(() => {
+              void app!.page
+                .evaluate(async (id) => {
+                  await window.opengit.invoke('cliAgents.stop', [id, { reason: 'stopped' }])
+                }, stoppedAgentId)
+                .then(resolve, reject)
+            }, 300)
+          })
+          return {
+            type: 'tool_call',
+            id: 'sw-2',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: stoppedAgentId, until: 'idle_or_ended', timeoutSeconds: 20 },
+          }
+        }
+        if (step === 2) {
+          toolResults.push({ step: 'wait', text: lastTool })
+          step = 3
+          return {
+            type: 'tool_call',
+            id: 'sw-3',
+            name: 'get_cli_agent',
+            args: { cliAgentId: stoppedAgentId },
+          }
+        }
+        if (step === 3) {
+          toolResults.push({ step: 'get', text: lastTool })
+          step = 4
+          return {
+            type: 'tool_call',
+            id: 'sw-4',
+            name: 'list_cli_agents',
+            args: { status: 'working' },
+          }
+        }
+        if (step === 4) {
+          toolResults.push({ step: 'list_working', text: lastTool })
+          step = 5
+          return {
+            type: 'tool_call',
+            id: 'sw-5',
+            name: 'list_cli_agents',
+            args: {},
+          }
+        }
+        toolResults.push({ step: 'list_all', text: lastTool })
+        return `STOP_DURING_WAIT_DONE:${stoppedAgentId}`
+      }
+      return 'UNEXPECTED'
+    })
+    cleanups.push(() => ai.close())
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cli-stop-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await configureAi(page, ai.url)
+    await createBot(page, 'Wait Watcher', 'Verifies wait_cli_agent coherent ended status.')
+    await sendBotMessage(page, 'STOP_DURING_WAIT', 'STOP_DURING_WAIT_DONE:')
+    await stopTriggered
+
+    expect(stoppedAgentId).toBeTruthy()
+    const byStep = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep.get('wait')).toContain(`CLI agent ${stoppedAgentId}: ended`)
+    expect(byStep.get('wait')).toContain('timedOut=false')
+    expect(byStep.get('wait')).toContain('changed=true')
+    expect(byStep.get('wait')).not.toMatch(/\bworking\b/i)
+
+    expect(byStep.get('get')).toContain('Lifecycle: ended | Live terminal: no')
+    expect(byStep.get('get')).not.toContain('(working)')
+
+    expect(byStep.get('list_working')).toContain('No matching CLI agent sessions found.')
+    expect(byStep.get('list_all')).toContain(`${stoppedAgentId} | Claude Code | ended`)
+
+    const persisted = await page.evaluate(async (id) => {
+      const res = (await window.opengit.invoke('cliAgents.get', [id])) as {
+        ok: boolean
+        value?: { id: string; status: string; endedAt: number | null }
+      }
+      return res.value ?? null
+    }, stoppedAgentId)
+    expect(persisted?.id).toBe(stoppedAgentId)
+    expect(persisted?.endedAt).not.toBeNull()
+    expect(persisted?.status).toBe('idle')
   }, 120_000)
 })

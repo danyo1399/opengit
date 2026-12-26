@@ -7,6 +7,7 @@
 import { findAgentById } from './agents'
 import {
   cliAgentLifecycleState,
+  normalizeCliAgentStatus,
   redactCliConfigText,
   type CliAgentListFilter,
   type CliAgentMessageRecord,
@@ -86,7 +87,7 @@ export function filterCliAgents(
       }
     }
     if (filter.harnessId !== undefined && agent.harnessId !== filter.harnessId) return false
-    if (filter.status !== undefined && agent.status !== filter.status) return false
+    if (filter.status !== undefined && normalizeCliAgentStatus(agent) !== filter.status) return false
     if (filter.liveOnly && agent.endedAt !== null) return false
     if (filter.lifecycle !== undefined && filter.lifecycle !== 'all') {
       if (cliAgentLifecycleState(agent) !== filter.lifecycle) return false
