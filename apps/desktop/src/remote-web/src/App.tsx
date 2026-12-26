@@ -122,6 +122,12 @@ import {
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
 import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import {
+  applyKeyboardViewportState,
+  evaluateKeyboardViewport,
+  isEditableElement,
+  shouldSubmitComposerKeyDown,
+} from './mobileComposer'
 import { usePwaInstall } from './pwa'
 import {
   applySidebarWidthProperty,
@@ -156,6 +162,83 @@ function readIsDesktopSplitPane(): boolean {
     return window.matchMedia(`(min-width: ${REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT}px)`).matches
   }
   return window.innerWidth >= REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT
+}
+
+function readIsMobileOrTouchViewport(): boolean {
+  if (typeof window === 'undefined') return false
+  if (window.innerWidth < REMOTE_SIDEBAR_DESKTOP_MIN_VIEWPORT) return true
+  if (typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(pointer: coarse)').matches) return true
+    if (window.matchMedia('(hover: none) and (max-width: 1024px)').matches) return true
+    if (window.matchMedia('(max-width: 960px) and (max-height: 500px)').matches) return true
+  }
+  return false
+}
+
+function useKeyboardViewportSync(): void {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+
+    const baseline = { width: window.innerWidth, height: null as number | null }
+    let focusOutFrame: number | null = null
+
+    const sync = () => {
+      const innerWidth = window.innerWidth
+      const innerHeight = window.innerHeight
+      if (baseline.width !== innerWidth) {
+        baseline.width = innerWidth
+        baseline.height = null
+      }
+      const vv = window.visualViewport
+      const visualViewportHeight = vv ? vv.height : innerHeight
+      const visualViewportScale = vv ? vv.scale : 1
+      const decision = evaluateKeyboardViewport({
+        innerWidth,
+        innerHeight,
+        visualViewportHeight,
+        visualViewportScale,
+        hasEditableFocus: isEditableElement(document.activeElement as Element | null),
+        isMobileOrTouch: readIsMobileOrTouchViewport(),
+        baselineHeight: baseline.height,
+      })
+      baseline.height = decision.nextBaselineHeight
+      applyKeyboardViewportState(decision)
+      if (decision.keyboardOpen && decision.viewportHeightPx !== null && window.scrollY !== 0) {
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo(0, 0)
+        }
+      }
+    }
+
+    const onFocusOut = () => {
+      if (focusOutFrame !== null) cancelAnimationFrame(focusOutFrame)
+      focusOutFrame = requestAnimationFrame(() => {
+        focusOutFrame = null
+        sync()
+      })
+    }
+
+    sync()
+
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', sync)
+    vv?.addEventListener('scroll', sync)
+    window.addEventListener('resize', sync)
+    window.addEventListener('orientationchange', sync)
+    document.addEventListener('focusin', sync)
+    document.addEventListener('focusout', onFocusOut)
+
+    return () => {
+      if (focusOutFrame !== null) cancelAnimationFrame(focusOutFrame)
+      vv?.removeEventListener('resize', sync)
+      vv?.removeEventListener('scroll', sync)
+      window.removeEventListener('resize', sync)
+      window.removeEventListener('orientationchange', sync)
+      document.removeEventListener('focusin', sync)
+      document.removeEventListener('focusout', onFocusOut)
+      applyKeyboardViewportState({ keyboardOpen: false, viewportHeightPx: null })
+    }
+  }, [])
 }
 
 function useIsDesktopSplitPane(): boolean {
@@ -1352,6 +1435,7 @@ function BotChatPanel({
 
   const scrollerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const isComposingRef = useRef(false)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const cameraInputRef = useRef<HTMLInputElement>(null)
@@ -1376,6 +1460,7 @@ function BotChatPanel({
   }
 
   useEffect(() => {
+    isComposingRef.current = false
     savedScrollRef.current = null
     setActiveSubView('chat')
     setMenuOpen(false)
@@ -2218,6 +2303,7 @@ function BotChatPanel({
                 ref={inputRef}
                 className="rw-composer__textarea"
                 rows={2}
+                enterKeyHint="send"
                 placeholder={
                   recall.isActive
                     ? ''
@@ -2232,7 +2318,16 @@ function BotChatPanel({
                 disabled={!effectiveModel}
                 value={draft}
                 onChange={(e) => setDraft(bot.id, e.target.value)}
-                onBlur={recall.dismiss}
+                onCompositionStart={() => {
+                  isComposingRef.current = true
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false
+                }}
+                onBlur={() => {
+                  isComposingRef.current = false
+                  recall.dismiss()
+                }}
                 onPaste={handlePaste}
                 onKeyDown={(e) => {
                   if (recall.onKeyDown(e)) return
@@ -2241,7 +2336,18 @@ function BotChatPanel({
                     setPendingQuote(bot.id, null)
                     return
                   }
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (
+                    shouldSubmitComposerKeyDown({
+                      key: e.key,
+                      shiftKey: e.shiftKey,
+                      ctrlKey: e.ctrlKey,
+                      altKey: e.altKey,
+                      metaKey: e.metaKey,
+                      isComposingSession: isComposingRef.current,
+                      keyCode: e.nativeEvent?.keyCode ?? e.keyCode,
+                      which: e.nativeEvent?.which ?? e.which,
+                    })
+                  ) {
                     e.preventDefault()
                     handleSend()
                   }
@@ -2618,6 +2724,7 @@ export function App() {
   } = useRemoteBots.getState()
 
   const isDesktopSplitPane = useIsDesktopSplitPane()
+  useKeyboardViewportSync()
   const [botDialog, setBotDialog] = useState<{ mode: 'create' } | { mode: 'edit'; bot: RemoteWebBotSummary } | null>(
     null,
   )

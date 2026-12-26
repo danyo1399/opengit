@@ -389,13 +389,17 @@ requests and never caches user data, a retryable "Can't reach OpenGit desktop"
 offline state distinct from HTTP `401` login, an optional `beforeinstallprompt`
 "Install app" affordance hidden in standalone mode, and Preferences PWA setup
 guidance), a CSP-safe, keyboard-accessible,
-browser-persisted resizable Bots sidebar in the desktop split-pane layout, and a
+browser-persisted resizable Bots sidebar in the desktop split-pane layout, a
 CSP-safe, browser-persisted global display zoom control (80%–150% in 10% steps
-with reset to 100%) reachable from both the Bots list and bot chat views.
+with reset to 100%) reachable from both the Bots list and bot chat views, and
+mobile-safe composer ergonomics (IME-safe Enter submission with
+`enterKeyHint="send"` and Shift+Enter newlines, plus CSP-safe removal of
+redundant bottom safe-area padding while the on-screen keyboard is open).
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/remote-web-pwa.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
 `apps/desktop/tests/remote-web-display-zoom.unit.ts`,
+`apps/desktop/tests/remote-web-mobile-composer.unit.ts`,
 `apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 

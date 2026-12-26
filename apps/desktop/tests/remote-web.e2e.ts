@@ -4386,4 +4386,491 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     90_000,
   )
+
+  test(
+    'submits mobile composer on Enter (IME-safe with Shift+Enter newline and enterKeyHint=send) and removes extra keyboard-open bottom gap without CSP violations',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-mobile-composer-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: false,
+        images: true,
+      }
+
+      const composerBot: BotSummary = {
+        id: 'composer-bot',
+        name: 'Composer Bot',
+        parentBotId: null,
+        groupId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_001_000,
+        about: 'Tests mobile composer Enter submission and keyboard safe-area behavior',
+        model: { provider: model.provider, id: model.id },
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: [],
+        homeDir: dataDir,
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Ready to chat on mobile.',
+        lastMessageAt: 1_700_000_001_000,
+        unread: 0,
+        pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const noModelBot: BotSummary = {
+        ...composerBot,
+        id: 'nomodel-bot',
+        name: 'No Model Bot',
+        model: null,
+        resolvedModel: null,
+        piSessionFile: null,
+        lastMessage: '',
+        lastMessageAt: null,
+      }
+
+      const transcriptItems: AgentTranscriptItem[] = Array.from({ length: 12 }, (_, idx) => ({
+        kind: idx % 2 === 0 ? 'user' : 'assistant',
+        id: String(idx + 1),
+        text: `Message turn ${idx + 1}: verifying transcript scrolling and composer pinning above the mobile keyboard.`,
+        ...(idx % 2 === 1 ? { thinking: '', streaming: false } : {}),
+        at: 1_700_000_000_000 + idx * 1000,
+      })) as AgentTranscriptItem[]
+
+      let nextId = transcriptItems.length + 1
+      const sentPrompts: Array<{ botId: string; text: string }> = []
+      const eventBus = createEventBus({ validatePayloads: false })
+
+      const detailFor = (botId: string): BotDetail => {
+        if (botId === noModelBot.id) {
+          return {
+            bot: noModelBot,
+            transcript: { ...EMPTY_TRANSCRIPT, items: [] },
+            model: null,
+            reasoningEffort: 'medium',
+            models: [model],
+            attachments: [],
+            knowledge: [],
+            pins: [],
+          }
+        }
+        return {
+          bot: composerBot,
+          transcript: { ...EMPTY_TRANSCRIPT, items: [...transcriptItems] },
+          model,
+          reasoningEffort: 'medium',
+          models: [model],
+          attachments: [],
+          knowledge: [],
+          pins: [],
+        }
+      }
+
+      const bots: BotsApi = {
+        list: async () => ({
+          bots: [composerBot, noModelBot],
+          defaultModel: null,
+          defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+          models: [model],
+        }),
+        create: async () => composerBot,
+        update: async () => composerBot,
+        setAvatarImage: async () => composerBot,
+        removeAvatarImage: async () => composerBot,
+        setPinned: async () => composerBot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => composerBot,
+        delete: async () => undefined,
+        open: async (botId) => detailFor(botId),
+        prompt: async (botId, text) => {
+          sentPrompts.push({ botId, text })
+          const userId = String(nextId++)
+          const userMsg: AgentTranscriptItem = {
+            kind: 'user',
+            id: userId,
+            text,
+            at: Date.now(),
+          }
+          transcriptItems.push(userMsg)
+          eventBus.publish('bot.event', {
+            botId,
+            event: { type: 'user', text, messageId: userId, at: userMsg.at },
+          })
+          eventBus.publish('bot.event', {
+            botId,
+            event: { type: 'settled', aborted: false },
+          })
+        },
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        setModel: async (botId) => detailFor(botId),
+        setReasoningEffort: async (botId) => detailFor(botId),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not used')
+        },
+        updateRoutine: async () => {
+          throw new Error('not used')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not used')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not used')
+        },
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots,
+        getBotHomeDir: () => dataDir,
+        eventBus,
+        getProfileName: () => 'MobileComposerProfile',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
+      const page = await context.newPage()
+      const cspConsoleErrors: string[] = []
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __cspViolations?: string[]
+          __simVv?: { height: number | null; scale: number }
+        }
+        w.__cspViolations = []
+        w.__simVv = { height: null, scale: 1 }
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
+        })
+        if (window.visualViewport) {
+          const vv = window.visualViewport
+          Object.defineProperty(vv, 'height', {
+            configurable: true,
+            get: () => (w.__simVv?.height !== null && w.__simVv?.height !== undefined ? w.__simVv.height : window.innerHeight),
+          })
+          Object.defineProperty(vv, 'scale', {
+            configurable: true,
+            get: () => w.__simVv?.scale ?? 1,
+          })
+        }
+      })
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspConsoleErrors.push(msg.text())
+        }
+      })
+
+      try {
+        const docResponse = await page.goto(baseUrl)
+        const cspHeader = docResponse?.headers()['content-security-policy'] ?? ''
+        expect(cspHeader).toContain("style-src 'self'")
+        expect(cspHeader).not.toContain('unsafe-inline')
+
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(2)
+
+        await page.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
+
+        const input = page.getByTestId('bot-input')
+
+        // 1. Assert enterKeyHint="send" on the composer textarea
+        expect(await input.getAttribute('enterkeyhint')).toBe('send')
+
+        // 2. Enter submits the draft, clears input, and does not insert a newline
+        await input.fill('Hello mobile enter')
+        await input.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(1)
+        expect(sentPrompts[0]).toEqual({ botId: 'composer-bot', text: 'Hello mobile enter' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
+        // 3. iOS Safari quirk: Enter with stuck nativeEvent.isComposing=true (outside compositionstart) still submits
+        await input.fill('iOS stuck isComposing')
+        await input.evaluate((el: HTMLTextAreaElement) => {
+          el.focus()
+          const evt = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            isComposing: true,
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(evt, 'keyCode', { value: 13 })
+          Object.defineProperty(evt, 'which', { value: 13 })
+          el.dispatchEvent(evt)
+        })
+        await expect.poll(() => sentPrompts.length).toBe(2)
+        expect(sentPrompts[1]).toEqual({ botId: 'composer-bot', text: 'iOS stuck isComposing' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
+        // 4. Shift+Enter inserts a newline without submitting; subsequent Enter submits multiline draft
+        await input.focus()
+        await page.keyboard.type('First line')
+        await page.keyboard.press('Shift+Enter')
+        await page.keyboard.type('Second line')
+        expect(sentPrompts.length).toBe(2)
+        expect(await input.inputValue()).toBe('First line\nSecond line')
+        await input.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(3)
+        expect(sentPrompts[2]).toEqual({ botId: 'composer-bot', text: 'First line\nSecond line' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
+        // 5. Enter with empty draft neither submits nor inserts a stray newline
+        await input.focus()
+        await input.press('Enter')
+        expect(sentPrompts.length).toBe(3)
+        expect(await input.inputValue()).toBe('')
+
+        // 6. Active IME composition (compositionstart -> Enter -> compositionend) does not submit during composition
+        await input.fill('にほんご')
+        await input.evaluate((el: HTMLTextAreaElement) => {
+          el.focus()
+          el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'にほんご' }))
+          const composingEnter = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(composingEnter, 'keyCode', { value: 13 })
+          el.dispatchEvent(composingEnter)
+        })
+        expect(sentPrompts.length).toBe(3)
+        expect(await input.inputValue()).toBe('にほんご')
+
+        // 7. keyCode 229 fallback after compositionend also does not submit
+        await input.evaluate((el: HTMLTextAreaElement) => {
+          el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語' }))
+          const ime229Enter = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(ime229Enter, 'keyCode', { value: 229 })
+          Object.defineProperty(ime229Enter, 'which', { value: 229 })
+          el.dispatchEvent(ime229Enter)
+        })
+        expect(sentPrompts.length).toBe(3)
+
+        // Pressing normal Enter after composition has ended submits
+        await input.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(4)
+        expect(sentPrompts[3]).toEqual({ botId: 'composer-bot', text: 'にほんご' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
+        // 8. No-model bot: composer cannot send and Enter neither submits nor inserts a newline
+        await page.getByTestId('bot-back').click()
+        await page.locator('[data-testid="bot-row"][data-bot-id="nomodel-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('No Model Bot')
+        expect(await page.getByTestId('bot-input').isDisabled()).toBe(true)
+        await page.getByTestId('bot-input').evaluate((el: HTMLTextAreaElement) => {
+          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        })
+        expect(sentPrompts.length).toBe(4)
+        expect(await page.getByTestId('bot-input').inputValue()).toBe('')
+
+        // Return to composer-bot for keyboard-open gap checks
+        await page.getByTestId('bot-back').click()
+        await page.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
+
+        // 9. Keyboard-open bottom gap checks with simulated standalone PWA safe-area inset (34px)
+        const setSimulatedViewport = async (height: number | null, scale = 1) => {
+          await page.evaluate(
+            ({ nextHeight, nextScale }) => {
+              const w = window as unknown as { __simVv?: { height: number | null; scale: number } }
+              w.__simVv = { height: nextHeight, scale: nextScale }
+              window.visualViewport?.dispatchEvent(new Event('resize'))
+            },
+            { nextHeight: height, nextScale: scale },
+          )
+        }
+
+        const readLayout = async () =>
+          page.evaluate(() => {
+            const composer = document.querySelector('[data-testid="bot-composer"]') as HTMLElement
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            const cRect = composer.getBoundingClientRect()
+            const tRect = transcript.getBoundingClientRect()
+            return {
+              keyboardOpenAttr: document.documentElement.getAttribute('data-keyboard-open'),
+              composerPaddingBottom: parseFloat(getComputedStyle(composer).paddingBottom),
+              composerTop: cRect.top,
+              composerBottom: cRect.bottom,
+              transcriptBottom: tRect.bottom,
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              vvHeight: window.visualViewport?.height ?? window.innerHeight,
+            }
+          })
+
+        await page.evaluate(() => {
+          document.documentElement.style.setProperty('--rw-safe-area-bottom', '34px')
+        })
+
+        // Keyboard closed: safe-area padding (8px + 34px = 42px) remains applied
+        await setSimulatedViewport(844, 1)
+        const closedMetrics = await readLayout()
+        expect(closedMetrics.keyboardOpenAttr).toBeNull()
+        expect(closedMetrics.composerPaddingBottom).toBe(42)
+        expect(Math.abs(closedMetrics.composerBottom - 844)).toBeLessThanOrEqual(1)
+        expect(closedMetrics.docScrollWidth).toBeLessThanOrEqual(closedMetrics.docClientWidth)
+
+        // Keyboard open via visualViewport shrink (844 -> 500): drop safe-area extra (8px only) & sit directly above vv bottom
+        await page.getByTestId('bot-input').focus()
+        await setSimulatedViewport(500, 1)
+        const openMetrics = await readLayout()
+        expect(openMetrics.keyboardOpenAttr).toBe('true')
+        expect(openMetrics.composerPaddingBottom).toBe(8)
+        expect(Math.abs(openMetrics.composerBottom - 500)).toBeLessThanOrEqual(1)
+        expect(openMetrics.composerTop).toBeGreaterThanOrEqual(openMetrics.transcriptBottom - 1)
+        expect(openMetrics.docScrollWidth).toBeLessThanOrEqual(openMetrics.docClientWidth)
+
+        // Sheet/dialog safe-area padding remains intact while keyboard-open is active
+        await page.getByTestId('bot-menu').click()
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+        const sheetPaddingBottom = await page.evaluate(() => {
+          const sheet = document.querySelector('[data-testid="bot-overflow-sheet"] .rw-sheet') as HTMLElement
+          return parseFloat(getComputedStyle(sheet).paddingBottom)
+        })
+        expect(sheetPaddingBottom).toBe(34)
+        await page.keyboard.press('Escape')
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').count()).toBe(0)
+
+        // Pinch-zoom (scale > 1) must not trigger keyboard-open state
+        await setSimulatedViewport(520, 1.6)
+        const pinchMetrics = await readLayout()
+        expect(pinchMetrics.keyboardOpenAttr).toBeNull()
+        expect(pinchMetrics.composerPaddingBottom).toBe(42)
+
+        // Keyboard closed again: safe-area padding (42px) is restored
+        await setSimulatedViewport(844, 1)
+        const restoredMetrics = await readLayout()
+        expect(restoredMetrics.keyboardOpenAttr).toBeNull()
+        expect(restoredMetrics.composerPaddingBottom).toBe(42)
+        expect(Math.abs(restoredMetrics.composerBottom - 844)).toBeLessThanOrEqual(1)
+
+        // 10. Mobile landscape (844x390): keyboard shrink (125px keyboard -> 265px visible) drops safe-area extra cleanly without overflow
+        await page.setViewportSize({ width: 844, height: 390 })
+        await setSimulatedViewport(390, 1)
+        expect((await readLayout()).keyboardOpenAttr).toBeNull()
+        await page.getByTestId('bot-input').focus()
+        await setSimulatedViewport(265, 1)
+        const landscapeOpen = await readLayout()
+        expect(landscapeOpen.keyboardOpenAttr).toBe('true')
+        expect(landscapeOpen.composerPaddingBottom).toBe(8)
+        expect(Math.abs(landscapeOpen.composerBottom - 265)).toBeLessThanOrEqual(1)
+        expect(landscapeOpen.composerTop).toBeGreaterThanOrEqual(landscapeOpen.transcriptBottom - 1)
+        expect(landscapeOpen.docScrollWidth).toBeLessThanOrEqual(landscapeOpen.docClientWidth)
+        await setSimulatedViewport(390, 1)
+
+        // 10b. Display zoom (120%) + mobile portrait keyboard-open keeps composer inside viewport without overflow
+        await page.setViewportSize({ width: 390, height: 844 })
+        await setSimulatedViewport(844, 1)
+        await page.getByTestId('bot-menu').click()
+        await page.getByTestId('remote-zoom-in').click()
+        await page.getByTestId('remote-zoom-in').click()
+        await page.keyboard.press('Escape')
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').count()).toBe(0)
+        await page.getByTestId('bot-input').focus()
+        await setSimulatedViewport(500, 1)
+        const zoomedOpen = await readLayout()
+        expect(zoomedOpen.keyboardOpenAttr).toBe('true')
+        expect(zoomedOpen.composerPaddingBottom).toBe(8)
+        expect(Math.abs(zoomedOpen.composerBottom - 500)).toBeLessThanOrEqual(1)
+        expect(zoomedOpen.docScrollWidth).toBeLessThanOrEqual(zoomedOpen.docClientWidth)
+        await setSimulatedViewport(844, 1)
+        await page.getByTestId('bot-menu').click()
+        await page.getByTestId('remote-zoom-reset').click()
+        await page.keyboard.press('Escape')
+        await expect.poll(() => page.getByTestId('bot-overflow-sheet').count()).toBe(0)
+
+        // 11. Desktop split pane (1280x800): keyboard-open stays inactive, no overflow, sidebar + chat visible
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await setSimulatedViewport(null, 1)
+        await page.getByTestId('bot-input').focus()
+        const desktopMetrics = await readLayout()
+        expect(desktopMetrics.keyboardOpenAttr).toBeNull()
+        expect(desktopMetrics.docScrollWidth).toBeLessThanOrEqual(desktopMetrics.docClientWidth)
+        expect(await page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
+
+        // 12. Strict CSP verification: zero inline styles inside list/main and zero CSP violations
+        const inlineStyleCount = await page.evaluate(() => {
+          const listStyles =
+            document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? 0
+          const mainStyles = document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0
+          return listStyles + mainStyles
+        })
+        expect(inlineStyleCount).toBe(0)
+        const recordedCsp = await page.evaluate(
+          () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        )
+        expect(recordedCsp).toEqual([])
+        expect(cspConsoleErrors).toEqual([])
+      } finally {
+        await context.close()
+      }
+    },
+    90_000,
+  )
 })
