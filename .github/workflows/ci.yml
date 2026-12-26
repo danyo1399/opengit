@@ -31,7 +31,9 @@ jobs:
           - name: Linux
             os: ubuntu-latest
           - name: macOS
-            os: macos-latest
+            # GitHub's arm64 macOS runners (macos-latest) frequently cancel queued
+            # jobs under capacity pressure; tests are architecture-independent.
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

@@ -620,32 +620,17 @@ describe('opengit-read tools', () => {
   })
 
   it('supports substring, fuzzy, multi-word, and ranked query matching on name, alias, and path', async () => {
-    const root = await makeTempDir('opengit-search-repos-')
-    const makeNamedRepo = async (rel: string): Promise<string> => {
-      const dir = path.join(root, rel)
-      await fs.mkdir(dir, { recursive: true })
-      const baseEnv: Record<string, string> = {
-        GIT_AUTHOR_NAME: 'Seed Author',
-        GIT_AUTHOR_EMAIL: 'seed@example.com',
-        GIT_COMMITTER_NAME: 'Seed Author',
-        GIT_COMMITTER_EMAIL: 'seed@example.com',
-      }
-      runGit(dir, ['init', '-q', '-b', 'main'], baseEnv)
-      runGit(dir, ['config', 'commit.gpgsign', 'false'], baseEnv)
-      await fs.writeFile(path.join(dir, 'README.md'), `# ${rel}\n`, 'utf8')
-      runGit(dir, ['add', '-A'], baseEnv)
-      runGit(dir, ['commit', '-q', '-m', 'Initial'], baseEnv)
-      return dir
-    }
-
-    const billing = await makeNamedRepo('acme/billing-service')
-    const coreAlias = await makeNamedRepo('internal/service-x')
-    const exactApi = await makeNamedRepo('work/api')
-    const prefixApi = await makeNamedRepo('work/api-gateway')
-    const pathApi = await makeNamedRepo('api/worker')
+    // Use fixed synthetic paths on purpose: query matching fuzzy-matches the full
+    // absolute path, so a temp-dir prefix with random characters can form
+    // accidental subsequence matches and make the strict assertions flaky.
+    const billing = '/x/acme/billing-service'
+    const coreAlias = '/x/internal/service-x'
+    const exactApi = '/x/work/api'
+    const prefixApi = '/x/work/api-gateway'
+    const pathApi = '/x/api/worker'
 
     const repos = new RepoManager(() => undefined)
-    const infoCore = (await repos.inspect(coreAlias))!
+    vi.spyOn(repos, 'watchedPaths').mockReturnValue([billing, coreAlias, exactApi, prefixApi, pathApi])
     const git = createGitApi({ repos, onProgress: () => undefined })
 
     const app = makeStubApp({
@@ -657,7 +642,7 @@ describe('opengit-read tools', () => {
         { path: prefixApi, name: 'api-gateway', lastOpened: 200 },
         { path: pathApi, name: 'worker', lastOpened: 100 },
       ]),
-      getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, repoAliases: { [infoCore.commonDir]: 'Core Platform' } })),
+      getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, repoAliases: { [coreAlias]: 'Core Platform' } })),
     })
 
     const registry = new BotToolRegistry()
