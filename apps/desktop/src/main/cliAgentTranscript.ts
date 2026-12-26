@@ -81,6 +81,11 @@ export type CanonicalTimelineItem =
       at: number
     }
 
+export interface PendingTranscriptToolCall {
+  toolCallId: string
+  toolName: string
+}
+
 export interface TranscriptParseContext {
   /** 0-based line index of the first line in `lines`. */
   startLineIndex: number
@@ -88,12 +93,15 @@ export interface TranscriptParseContext {
   initialTurnId: string | null
   /** Fallback epoch ms timestamp when a transcript entry omits one. */
   fallbackTimestamp: number
+  /** Pending tool calls carried over from earlier incremental reads for step-ordered pairing. */
+  pendingToolCalls?: readonly PendingTranscriptToolCall[]
 }
 
 export interface TranscriptParseResult {
   items: CanonicalTimelineItem[]
   nextLineIndex: number
   nextTurnId: string | null
+  nextPendingToolCalls?: PendingTranscriptToolCall[]
   parseErrors: string[]
 }
 
@@ -109,6 +117,7 @@ export interface TranscriptWatermark {
   byteOffset: number
   lineCount: number
   lastTurnId: string | null
+  pendingToolCalls?: readonly PendingTranscriptToolCall[]
 }
 
 export interface TranscriptReadChunkResult {
@@ -118,6 +127,7 @@ export interface TranscriptReadChunkResult {
   nextByteOffset: number
   nextLineCount: number
   nextTurnId: string | null
+  nextPendingToolCalls?: PendingTranscriptToolCall[]
   parseErrors: string[]
   error?: string
 }
@@ -918,6 +928,20 @@ const cursorAdapter: TranscriptAdapter = {
   },
 }
 
+/**
+ * Unwrap Antigravity CLI's `<USER_REQUEST>...</USER_REQUEST>` envelope (and any
+ * trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` tags) so recorded
+ * prompts match the actual user request and deduplicate cleanly against `initial-task`.
+ */
+function unwrapAntigravityUserRequest(raw: string): string {
+  const trimmedStart = raw.trimStart()
+  if (!trimmedStart.startsWith('<USER_REQUEST>')) return raw
+  const afterOpen = trimmedStart.slice('<USER_REQUEST>'.length)
+  const closeIdx = afterOpen.lastIndexOf('</USER_REQUEST>')
+  const inner = closeIdx >= 0 ? afterOpen.slice(0, closeIdx) : afterOpen
+  return inner.replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+}
+
 /** Antigravity CLI transcript JSONL adapter (prefers sibling `transcript_full.jsonl` over compact `transcript.jsonl`). */
 const antigravityAdapter: TranscriptAdapter = {
   harnessId: 'antigravity',
@@ -933,6 +957,9 @@ const antigravityAdapter: TranscriptAdapter = {
     const parseErrors: string[] = []
     let turnId = context.initialTurnId
     let lineIndex = context.startLineIndex
+    const pendingToolCalls: PendingTranscriptToolCall[] = context.pendingToolCalls
+      ? context.pendingToolCalls.map((tc) => ({ ...tc }))
+      : []
 
     for (const rawLine of lines) {
       const idx = lineIndex++
@@ -948,22 +975,193 @@ const antigravityAdapter: TranscriptAdapter = {
       const entry = asRecord(parsed)
       if (!entry) continue
       const entryType = asString(entry.type) ?? asString(entry.kind)
+      const normalizedType = entryType ? entryType.toUpperCase() : null
+      const normalizedSource = asString(entry.source)?.toUpperCase() ?? null
       const role = asString(entry.role) ?? asString(asRecord(entry.message)?.role)
       if (
         isExcludedRole(role) ||
         entryType === 'system' ||
         entryType === 'developer' ||
         entryType === 'metadata' ||
-        entryType === 'session_meta'
+        entryType === 'session_meta' ||
+        normalizedType === 'SYSTEM_MESSAGE' ||
+        normalizedSource === 'SYSTEM'
       ) {
         continue
       }
-      const stepNum = typeof entry.stepIdx === 'number' ? `step:${entry.stepIdx}` : typeof entry.step_index === 'number' ? `step:${entry.step_index}` : null
-      const entryId = asString(entry.id) ?? asString(entry.uuid) ?? stepNum ?? `line:${idx}`
-      const at = parseTimestamp(entry.timestamp ?? entry.at ?? entry.createdAt, context.fallbackTimestamp)
+      const stepNum =
+        typeof entry.step_index === 'number'
+          ? `step:${entry.step_index}`
+          : typeof entry.stepIdx === 'number'
+            ? `step:${entry.stepIdx}`
+            : null
+      const entryId = asString(entry.id) ?? asString(entry.uuid) ?? stepNum ?? asString(entry.response_id) ?? `line:${idx}`
+      const at = parseTimestamp(
+        entry.timestamp ?? entry.at ?? entry.created_at ?? entry.createdAt,
+        context.fallbackTimestamp,
+      )
 
-      // Handle flat Antigravity step/log shapes (toolCall, toolResult, thinking, userInput, response).
-      if (entryType === 'tool_call' || entryType === 'tool_use' || (!role && asRecord(entry.toolCall))) {
+      // Current Antigravity CLI step format: USER_INPUT / USER_EXPLICIT.
+      if (
+        normalizedType === 'USER_INPUT' ||
+        (!role && normalizedSource === 'USER_EXPLICIT' && normalizedType !== 'PLANNER_RESPONSE' && normalizedType !== 'GENERIC') ||
+        (!role && typeof entry.userInput === 'string')
+      ) {
+        const rawUserText =
+          typeof entry.content === 'string'
+            ? entry.content
+            : asString(entry.userInput) ?? asString(entry.text) ?? extractTextFromContent(entry.content)
+        const text = unwrapAntigravityUserRequest(rawUserText)
+        if (text.trim().length > 0) {
+          pendingToolCalls.length = 0
+          turnId = entryId
+          items.push({
+            kind: 'user_message',
+            role: 'user',
+            text,
+            turnId,
+            sourceKey: `antigravity:${entryId}:user`,
+            at,
+          })
+        }
+        continue
+      }
+
+      // Current Antigravity CLI step format: PLANNER_RESPONSE (thinking, assistant content, tool_calls).
+      if (normalizedType === 'PLANNER_RESPONSE') {
+        pendingToolCalls.length = 0
+        const thinking = asString(entry.thinking) ?? asString(entry.thought) ?? ''
+        const rawContent =
+          typeof entry.content === 'string'
+            ? entry.content
+            : asString(entry.text) ?? asString(entry.response) ?? extractTextFromContent(entry.content)
+        const rawToolCalls = Array.isArray(entry.tool_calls)
+          ? entry.tool_calls
+          : Array.isArray(entry.toolCalls)
+            ? entry.toolCalls
+            : []
+
+        if (thinking.trim().length > 0) {
+          items.push({
+            kind: 'thinking',
+            role: 'assistant',
+            text: thinking,
+            turnId,
+            sourceKey: `antigravity:${entryId}:thinking`,
+            at,
+          })
+        }
+        if (rawContent.trim().length > 0) {
+          items.push({
+            kind: 'assistant_message',
+            role: 'assistant',
+            text: rawContent,
+            intermediate: rawToolCalls.length > 0,
+            turnId,
+            sourceKey: `antigravity:${entryId}:assistant`,
+            at,
+          })
+        }
+        for (let i = 0; i < rawToolCalls.length; i++) {
+          const call = asRecord(rawToolCalls[i])
+          if (!call) continue
+          const toolName = asString(call.name) ?? asString(call.toolName) ?? asString(call.tool_name) ?? 'tool'
+          const explicitCallId =
+            asString(call.id) ?? asString(call.call_id) ?? asString(call.tool_call_id) ?? asString(call.toolCallId)
+          const toolCallId = explicitCallId ?? `${entryId}:tc:${i}`
+          const rawInput =
+            call.args !== undefined
+              ? call.args
+              : call.arguments !== undefined
+                ? call.arguments
+                : call.input !== undefined
+                  ? call.input
+                  : {}
+          pendingToolCalls.push({ toolCallId, toolName })
+          items.push({
+            kind: 'tool_call',
+            role: 'assistant',
+            toolName,
+            toolCallId,
+            input: stringifyToolValue(rawInput),
+            turnId,
+            sourceKey: `antigravity:tool_call:${toolCallId}`,
+            at,
+          })
+        }
+        continue
+      }
+
+      // Current Antigravity CLI step format: GENERIC tool outputs (never misclassified as assistant prose).
+      if (normalizedType === 'GENERIC') {
+        const explicitCallId = asString(entry.tool_call_id) ?? asString(entry.toolCallId) ?? asString(entry.call_id)
+        let pairedCall: PendingTranscriptToolCall | undefined
+        if (explicitCallId) {
+          const matchIdx = pendingToolCalls.findIndex((c) => c.toolCallId === explicitCallId)
+          if (matchIdx >= 0) {
+            pairedCall = pendingToolCalls.splice(matchIdx, 1)[0]
+          }
+        } else if (pendingToolCalls.length > 0) {
+          pairedCall = pendingToolCalls.shift()
+        }
+        const toolCallId = explicitCallId ?? pairedCall?.toolCallId ?? entryId
+        const toolName =
+          asString(entry.tool_name) ?? asString(entry.toolName) ?? asString(entry.name) ?? pairedCall?.toolName ?? null
+        const exitCode =
+          typeof entry.exit_code === 'number' && Number.isFinite(entry.exit_code)
+            ? entry.exit_code
+            : typeof entry.exitCode === 'number' && Number.isFinite(entry.exitCode)
+              ? entry.exitCode
+              : null
+        const entryStatus = asString(entry.status)?.toUpperCase() ?? null
+        const errRec = asRecord(entry.error)
+        const explicitError = nonEmptyString(errRec?.message) ?? nonEmptyString(entry.error)
+        const isAborted = entryStatus === 'CANCELLED' || entryStatus === 'CANCELED' || entryStatus === 'ABORTED'
+        const isError = Boolean(
+          entry.is_error === true ||
+            entry.isError === true ||
+            (exitCode !== null && exitCode !== 0) ||
+            entryStatus === 'ERROR' ||
+            entryStatus === 'FAILED' ||
+            explicitError,
+        )
+        const status: CliAgentMessageStatus = isAborted ? 'aborted' : isError ? 'error' : 'done'
+        const rawOutput =
+          entry.content !== undefined
+            ? entry.content
+            : entry.output !== undefined
+              ? entry.output
+              : entry.result !== undefined
+                ? entry.result
+                : entry.response !== undefined
+                  ? entry.response
+                  : ''
+        const output = extractToolResultOutput(rawOutput)
+        const error =
+          explicitError ??
+          (exitCode !== null && exitCode !== 0
+            ? `Command exited with code ${exitCode}`
+            : isError && output
+              ? output
+              : null)
+        items.push({
+          kind: 'tool_result',
+          role: 'tool',
+          toolName,
+          toolCallId,
+          output,
+          isError,
+          status,
+          error,
+          turnId,
+          sourceKey: `antigravity:tool_result:${explicitCallId ?? entryId}`,
+          at,
+        })
+        continue
+      }
+
+      // Handle flat Antigravity step/log shapes (toolCall, toolResult, thinking, response).
+      if (normalizedType === 'TOOL_CALL' || normalizedType === 'TOOL_USE' || (!role && asRecord(entry.toolCall))) {
         const tc = asRecord(entry.toolCall) ?? entry
         const toolCallId = asString(tc.id) ?? asString(tc.toolCallId) ?? asString(entry.toolCallId)
         const toolName = asString(tc.name) ?? asString(tc.toolName) ?? 'tool'
@@ -979,7 +1177,7 @@ const antigravityAdapter: TranscriptAdapter = {
         })
         continue
       }
-      if (entryType === 'tool_result' || entryType === 'tool_response' || (!role && asRecord(entry.toolResult))) {
+      if (normalizedType === 'TOOL_RESULT' || normalizedType === 'TOOL_RESPONSE' || (!role && asRecord(entry.toolResult))) {
         const tr = asRecord(entry.toolResult) ?? entry
         const toolCallId = asString(tr.id) ?? asString(tr.toolCallId) ?? asString(entry.toolCallId)
         const toolName = asString(tr.name) ?? asString(tr.toolName)
@@ -1001,7 +1199,7 @@ const antigravityAdapter: TranscriptAdapter = {
         })
         continue
       }
-      if (entryType === 'thinking' || entryType === 'thought') {
+      if (normalizedType === 'THINKING' || normalizedType === 'THOUGHT') {
         const thought = asString(entry.thinking) ?? asString(entry.thought) ?? asString(entry.text) ?? ''
         if (thought) {
           items.push({
@@ -1010,21 +1208,6 @@ const antigravityAdapter: TranscriptAdapter = {
             text: thought,
             turnId,
             sourceKey: `antigravity:${entryId}:thinking`,
-            at,
-          })
-        }
-        continue
-      }
-      if (entryType === 'user_input' || (!role && typeof entry.userInput === 'string')) {
-        const text = asString(entry.userInput) ?? asString(entry.text) ?? ''
-        if (text) {
-          turnId = entryId
-          items.push({
-            kind: 'user_message',
-            role: 'user',
-            text,
-            turnId,
-            sourceKey: `antigravity:${entryId}:user`,
             at,
           })
         }
@@ -1092,7 +1275,7 @@ const antigravityAdapter: TranscriptAdapter = {
       }
     }
 
-    return { items, nextLineIndex: lineIndex, nextTurnId: turnId, parseErrors }
+    return { items, nextLineIndex: lineIndex, nextTurnId: turnId, nextPendingToolCalls: pendingToolCalls, parseErrors }
   },
 }
 
@@ -1497,12 +1680,14 @@ export async function readTranscriptIncremental(
   let byteOffset = watermark.byteOffset
   let lineCount = watermark.lineCount
   let lastTurnId = watermark.lastTurnId
+  let pendingToolCalls = watermark.pendingToolCalls ? [...watermark.pendingToolCalls] : undefined
 
   // File was truncated or replaced (or switched from compact to full transcript).
   if (size < byteOffset) {
     byteOffset = 0
     lineCount = 0
     lastTurnId = null
+    pendingToolCalls = []
   }
   if (size === byteOffset) {
     return {
@@ -1512,6 +1697,7 @@ export async function readTranscriptIncremental(
       nextByteOffset: byteOffset,
       nextLineCount: lineCount,
       nextTurnId: lastTurnId,
+      ...(pendingToolCalls ? { nextPendingToolCalls: pendingToolCalls } : {}),
       parseErrors: [],
     }
   }
@@ -1576,6 +1762,7 @@ export async function readTranscriptIncremental(
       nextByteOffset: byteOffset,
       nextLineCount: lineCount,
       nextTurnId: lastTurnId,
+      ...(pendingToolCalls ? { nextPendingToolCalls: pendingToolCalls } : {}),
       parseErrors: [],
     }
   }
@@ -1591,6 +1778,7 @@ export async function readTranscriptIncremental(
     startLineIndex: lineCount,
     initialTurnId: lastTurnId,
     fallbackTimestamp: now(),
+    ...(pendingToolCalls ? { pendingToolCalls } : {}),
   })
 
   const nonEmptyLines = rawLines.filter((line) => line.trim().length > 0).length
@@ -1603,6 +1791,7 @@ export async function readTranscriptIncremental(
     nextByteOffset: byteOffset + consumedBytes,
     nextLineCount: parsed.nextLineIndex,
     nextTurnId: parsed.nextTurnId,
+    ...(parsed.nextPendingToolCalls !== undefined ? { nextPendingToolCalls: parsed.nextPendingToolCalls } : {}),
     parseErrors: parsed.parseErrors,
     ...(allUnparseable ? { error: `Failed to parse transcript ${resolvedPath}: ${parsed.parseErrors[0]}` } : {}),
   }

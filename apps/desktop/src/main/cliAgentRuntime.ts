@@ -36,6 +36,7 @@ import {
   type CliAgentLaunchResult,
   type CliAgentMessageRecord,
   type CliAgentRecord,
+  type CliAgentTurnCompletionRecord,
   type RemoveCliWorktreeGuardDetails,
   type RemoveCliWorktreeInput,
   type RemoveCliWorktreeResult,
@@ -138,6 +139,7 @@ export interface WaitCliAgentResult {
   exitReason: string | null
   messageCount: number
   recentMessages: CliAgentMessageRecord[]
+  recentTurnCompletions: CliAgentTurnCompletionRecord[]
 }
 
 export interface CliAgentRuntimeDeps {
@@ -1527,15 +1529,22 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       timedOut = true
     }
 
-    await deps.cliAgents.syncAgentTranscript(trimmedId).catch(() => undefined)
+    const preSyncSnap = await snapshotOf()
+    if (preSyncSnap.record.endedAt !== null) {
+      await deps.cliAgents.syncAgentTranscript(trimmedId, { isFinal: true }).catch(() => undefined)
+    } else {
+      await deps.cliAgents.syncAgentTranscript(trimmedId).catch(() => undefined)
+    }
     const finalSnap = await snapshotOf()
     if (hasStatusChanged(finalSnap)) changed = true
     const page = await deps.cliAgents.cliAgentsApi.messages(trimmedId, { order: 'desc', limit: 5 }).catch(() => ({
       messages: [],
       hasMore: false,
       nextAfterId: null,
+      turnCompletions: [],
     }))
     const recentMessages = [...page.messages].reverse()
+    const recentTurnCompletions = (page.turnCompletions ?? []).slice(-5)
     const resumableInfo = isResumable(finalSnap.record)
 
     return {
@@ -1552,6 +1561,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       exitReason: finalSnap.record.exitReason,
       messageCount: finalSnap.record.messageCount,
       recentMessages,
+      recentTurnCompletions,
     }
   }
 

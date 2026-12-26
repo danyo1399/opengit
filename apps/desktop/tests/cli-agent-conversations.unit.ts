@@ -318,6 +318,285 @@ describe('cliAgentTranscript per-harness adapters', () => {
     expect(readRes.items[4]).toMatchObject({ toolCallId: 'agy-call-1', output: fullOutput })
   })
 
+  it('parses current Antigravity CLI step transcripts (USER_INPUT, PLANNER_RESPONSE, GENERIC, SYSTEM_MESSAGE) with created_at, step-ordered tool pairing, incremental watermarks, and SQLite sync', async () => {
+    const dir = await makeTempDir()
+    const logsDir = path.join(dir, 'brain', 'conv-133', '.system_generated', 'logs')
+    await fs.mkdir(logsDir, { recursive: true })
+    const compactPath = path.join(logsDir, 'transcript.jsonl')
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+
+    const largeArgNote = 'A'.repeat(20_000)
+    const largeErrOutput = `Created At: 2026-12-26T13:33:02+13:00\nCommand exited with code 1.\n\nCommand output:\n${'E'.repeat(25_000)}`
+    const readOutput = 'Created At: 2026-12-26T13:33:03+13:00\nShowing lines 1-10 of 10\nexport const ok = true'
+
+    const step0 = JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-26T00:32:58Z',
+      content:
+        '<USER_REQUEST>\nFix issue #133 for Antigravity transcripts\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T13:32:58+13:00.\n</ADDITIONAL_METADATA>',
+    })
+    const step1 = JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-26T00:33:00Z',
+      response_id: 'resp-1',
+      thinking: 'Inspecting parser and running unit tests first.',
+      content: 'Checking the test suite and transcript adapter.',
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: 'pnpm test', note: largeArgNote } },
+        { name: 'read_file', args: { Path: 'apps/desktop/src/main/cliAgentTranscript.ts' } },
+      ],
+    })
+    const step2 = JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      exit_code: 1,
+      created_at: '2026-12-26T00:33:02Z',
+      content: largeErrOutput,
+    })
+    const step3 = JSON.stringify({
+      step_index: 3,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      exit_code: 0,
+      created_at: '2026-12-26T00:33:03Z',
+      content: readOutput,
+    })
+    const step4 = JSON.stringify({
+      step_index: 4,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-26T00:33:04Z',
+      content: 'Housekeeping system notice that must be ignored.',
+    })
+    const step5 = JSON.stringify({
+      step_index: 5,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-26T00:33:05Z',
+      response_id: 'resp-2',
+      content: 'Implemented the fix and verified all tests pass.',
+    })
+
+    // 1. Direct adapter parse: full ordering, created_at timestamps, <USER_REQUEST> unwrap, tool pairing, error status, system exclusion.
+    const parsed = getTranscriptAdapter('antigravity').parseLines([step0, step1, step2, step3, step4, step5], {
+      startLineIndex: 0,
+      initialTurnId: null,
+      fallbackTimestamp: 1_000,
+    })
+    expect(parsed.parseErrors).toEqual([])
+    expect(parsed.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'thinking',
+      'assistant_message',
+      'tool_call',
+      'tool_call',
+      'tool_result',
+      'tool_result',
+      'assistant_message',
+    ])
+
+    const [u, think, inter, tc0, tc1, tr0, tr1, finalMsg] = parsed.items
+    expect(u).toMatchObject({
+      kind: 'user_message',
+      text: 'Fix issue #133 for Antigravity transcripts',
+      turnId: 'step:0',
+      sourceKey: 'antigravity:step:0:user',
+      at: Date.parse('2026-12-26T00:32:58Z'),
+    })
+    expect(think).toMatchObject({
+      kind: 'thinking',
+      text: 'Inspecting parser and running unit tests first.',
+      turnId: 'step:0',
+      sourceKey: 'antigravity:step:1:thinking',
+      at: Date.parse('2026-12-26T00:33:00Z'),
+    })
+    expect(inter).toMatchObject({
+      kind: 'assistant_message',
+      text: 'Checking the test suite and transcript adapter.',
+      intermediate: true,
+      turnId: 'step:0',
+      sourceKey: 'antigravity:step:1:assistant',
+    })
+    expect(tc0).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'run_command',
+      toolCallId: 'step:1:tc:0',
+      sourceKey: 'antigravity:tool_call:step:1:tc:0',
+    })
+    expect(tc0.kind === 'tool_call' && tc0.input).toContain(largeArgNote)
+    expect(tc1).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'read_file',
+      toolCallId: 'step:1:tc:1',
+      sourceKey: 'antigravity:tool_call:step:1:tc:1',
+    })
+    expect(tr0).toMatchObject({
+      kind: 'tool_result',
+      role: 'tool',
+      toolName: 'run_command',
+      toolCallId: 'step:1:tc:0',
+      output: largeErrOutput,
+      isError: true,
+      status: 'error',
+      error: 'Command exited with code 1',
+      sourceKey: 'antigravity:tool_result:step:2',
+      at: Date.parse('2026-12-26T00:33:02Z'),
+    })
+    expect(tr1).toMatchObject({
+      kind: 'tool_result',
+      role: 'tool',
+      toolName: 'read_file',
+      toolCallId: 'step:1:tc:1',
+      output: readOutput,
+      isError: false,
+      status: 'done',
+      error: null,
+      sourceKey: 'antigravity:tool_result:step:3',
+      at: Date.parse('2026-12-26T00:33:03Z'),
+    })
+    expect(finalMsg).toMatchObject({
+      kind: 'assistant_message',
+      text: 'Implemented the fix and verified all tests pass.',
+      intermediate: false,
+      turnId: 'step:0',
+      sourceKey: 'antigravity:step:5:assistant',
+      at: Date.parse('2026-12-26T00:33:05Z'),
+    })
+    // SYSTEM_MESSAGE was excluded cleanly.
+    expect(parsed.items.some((item) => 'text' in item && item.text.includes('Housekeeping system notice'))).toBe(false)
+
+    // 2. Incremental byte-offset reads carrying watermark + pendingToolCalls across chunks.
+    await fs.writeFile(fullPath, `${step0}\n${step1}\n`)
+    const chunk1 = await readTranscriptIncremental('antigravity', fullPath, {
+      byteOffset: 0,
+      lineCount: 0,
+      lastTurnId: null,
+    })
+    expect(chunk1.status).toBe('ok')
+    expect(chunk1.items.map((i) => i.kind)).toEqual(['user_message', 'thinking', 'assistant_message', 'tool_call', 'tool_call'])
+    expect(chunk1.nextPendingToolCalls).toEqual([
+      { toolCallId: 'step:1:tc:0', toolName: 'run_command' },
+      { toolCallId: 'step:1:tc:1', toolName: 'read_file' },
+    ])
+
+    await fs.appendFile(fullPath, `${step2}\n${step3}\n${step4}\n${step5}\n`)
+    const chunk2 = await readTranscriptIncremental('antigravity', fullPath, {
+      byteOffset: chunk1.nextByteOffset,
+      lineCount: chunk1.nextLineCount,
+      lastTurnId: chunk1.nextTurnId,
+      pendingToolCalls: chunk1.nextPendingToolCalls,
+    })
+    expect(chunk2.status).toBe('ok')
+    expect(chunk2.items.map((i) => i.kind)).toEqual(['tool_result', 'tool_result', 'assistant_message'])
+    expect(chunk2.items[0]).toMatchObject({ toolName: 'run_command', toolCallId: 'step:1:tc:0', isError: true })
+    expect(chunk2.items[1]).toMatchObject({ toolName: 'read_file', toolCallId: 'step:1:tc:1', isError: false })
+    expect(chunk2.items[2]).toMatchObject({ text: 'Implemented the fix and verified all tests pass.' })
+
+    // 3. Full SQLite sync via cliAgentsService: compact transcript -> upgrade to transcript_full.jsonl,
+    // deduplicating initial-task and recording all assistant/thinking/tool rows without duplicates.
+    const dataDir = await makeTempDir('opengit-agy-sync-')
+    const service = createCliAgentsService({ dataDir: () => dataDir, emitEvent: () => undefined })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // Start with only compact transcript.jsonl containing step0 + step1.
+    await fs.rm(fullPath)
+    await fs.writeFile(compactPath, `${step0}\n${step1}\n`)
+
+    const agent = service.terminalHooks.createFromTerminal('term-agy', {
+      harnessId: 'antigravity',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Fix issue #133 for Antigravity transcripts',
+      harnessSessionId: null,
+    })!
+    expect(agent.messageCount).toBe(1)
+
+    service.handleHookNote('term-agy', {
+      status: { activity: 'working', detail: 'On: Fix issue #133', at: Date.parse('2026-12-26T00:32:59Z') },
+      agentName: 'Antigravity CLI',
+      sessionId: 'conv-133',
+      rawNote: {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-133',
+        transcriptPath: compactPath,
+        lastUserInput: 'Fix issue #133 for Antigravity transcripts',
+      },
+    })
+    await service.syncAgentTranscript(agent.id)
+
+    // Initial task deduped against unwrapped <USER_REQUEST>; step1 thinking + commentary + 2 tool calls recorded.
+    const afterCompact = await service.cliAgentsApi.messages(agent.id)
+    expect(afterCompact.messages.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'text'],
+      ['assistant', 'tool_call'],
+      ['assistant', 'tool_call'],
+    ])
+    expect(afterCompact.messages[0]).toMatchObject({ sourceKey: 'initial-task', text: 'Fix issue #133 for Antigravity transcripts' })
+
+    // Now sibling transcript_full.jsonl appears with all steps 0..5 -> upgrades cleanly from byte 0 without duplicating steps 0..1!
+    await fs.writeFile(fullPath, [step0, step1, step2, step3, step4, step5].join('\n') + '\n')
+    service.handleHookNote('term-agy', {
+      status: { activity: 'done', detail: 'Finished', at: Date.parse('2026-12-26T00:33:06Z') },
+      agentName: 'Antigravity CLI',
+      sessionId: 'conv-133',
+      rawNote: {
+        hookEventName: 'Stop',
+        conversationId: 'conv-133',
+        transcriptPath: compactPath,
+        fullyIdle: true,
+      },
+    })
+    await service.syncAgentTranscript(agent.id)
+
+    const afterFull = await service.cliAgentsApi.messages(agent.id)
+    expect(afterFull.messages.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'text'],
+      ['assistant', 'tool_call'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    expect(afterFull.messages[5]).toMatchObject({
+      toolName: 'run_command',
+      toolCallId: 'step:1:tc:0',
+      toolOutput: largeErrOutput,
+      status: 'error',
+      error: 'Command exited with code 1',
+    })
+    expect(afterFull.messages[6]).toMatchObject({
+      toolName: 'read_file',
+      toolCallId: 'step:1:tc:1',
+      toolOutput: readOutput,
+      status: 'done',
+    })
+    expect(afterFull.messages[7]).toMatchObject({
+      role: 'assistant',
+      kind: 'text',
+      text: 'Implemented the fix and verified all tests pass.',
+    })
+    expect(afterFull.turnCompletions).toHaveLength(1)
+    expect(afterFull.turnCompletions?.[0]).toMatchObject({ status: 'done', turnId: 'step:0' })
+  })
+
   it('parses pi session JSONL format including thinking, toolCall, and toolResult', () => {
     const lines = [
       JSON.stringify({ type: 'session', version: 3, id: 'pi-s1', timestamp: '2026-12-25T10:00:00Z', cwd: '/repo' }),

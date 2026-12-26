@@ -1002,6 +1002,59 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(wokeOnChange.activity).toBe('Approved and running')
     await h.savedSessions.list()
   })
+
+  it('waitSession returns final assistant message and recentTurnCompletions after stop/failure sync', async () => {
+    const h = await createRuntimeHarness()
+    const logsDir = path.join(h.dataDir, 'agy-logs')
+    await fs.mkdir(logsDir, { recursive: true })
+    const transcriptFull = path.join(logsDir, 'transcript_full.jsonl')
+
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Check runtime wait results',
+      origin: 'bot',
+      launchedByBotId: 'bot-wait',
+    })
+
+    await fs.writeFile(
+      transcriptFull,
+      [
+        JSON.stringify({ uuid: 'u1', type: 'user', message: { role: 'user', content: 'Check runtime wait results' } }),
+        JSON.stringify({
+          uuid: 'a1',
+          type: 'assistant',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Runtime check complete.' }] },
+        }),
+      ].join('\n') + '\n',
+    )
+
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'sess-wait-final',
+        rawNote: {
+          hook_event_name: 'Stop',
+          session_id: 'sess-wait-final',
+          transcript_path: transcriptFull,
+          last_assistant_message: 'Runtime check complete.',
+        },
+      })
+    }, 15)
+
+    const waited = await h.runtime.waitSession(started.cliAgentId, { timeoutMs: 2_000, until: 'idle_or_ended' })
+    expect(waited.timedOut).toBe(false)
+    expect(waited.lifecycle).toBe('idle')
+    expect(waited.recentMessages.map((m) => [m.role, m.text])).toEqual([
+      ['user', 'Check runtime wait results'],
+      ['assistant', 'Runtime check complete.'],
+    ])
+    expect(waited.recentTurnCompletions).toHaveLength(1)
+    expect(waited.recentTurnCompletions[0]).toMatchObject({ status: 'done', turnId: 'u1', error: null })
+    await h.savedSessions.list()
+  })
 })
 
 describe('Renderer UI adoption of bot-launched sessions', () => {

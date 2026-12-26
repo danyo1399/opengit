@@ -41,6 +41,7 @@ import {
   readTranscriptIncremental,
   type CanonicalTimelineItem,
   type HookFallbackState,
+  type PendingTranscriptToolCall,
 } from './cliAgentTranscript'
 import { recordDatabaseAlert } from './db/alerts'
 import {
@@ -166,12 +167,17 @@ interface AgentCaptureRuntime {
   transcriptPath: string | null
   transcriptVerified: boolean
   fallbackState: HookFallbackState
-  pendingHookPayloads: Array<{ note: Record<string, unknown>; at: number }>
+  pendingHookPayloads: Array<{ note: Record<string, unknown>; at: number; turnCommitted?: boolean }>
+  pendingToolCalls: PendingTranscriptToolCall[]
   emittedTurnKeys: Set<string>
-  pendingTurnCompleted: Extract<CanonicalTimelineItem, { kind: 'turn_completed' }> | null
+  pendingTurnCompleted: {
+    item: Extract<CanonicalTimelineItem, { kind: 'turn_completed' }>
+    hookEntry?: { note: Record<string, unknown>; at: number; turnCommitted?: boolean }
+  } | null
   turnHookSeq: number
   reportedErrors: Set<string>
   initialTaskDeduped: boolean
+  dedupedInitialTaskSourceKeys: Set<string>
   watcher: FSWatcher | null
   watchedTarget: string | null
   watchingParentDir: boolean
@@ -343,11 +349,13 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         transcriptVerified: false,
         fallbackState: createHookFallbackState(),
         pendingHookPayloads: [],
+        pendingToolCalls: [],
         emittedTurnKeys: new Set<string>(),
         pendingTurnCompleted: null,
         turnHookSeq: 0,
         reportedErrors: new Set<string>(),
         initialTaskDeduped: false,
+        dedupedInitialTaskSourceKeys: new Set<string>(),
         watcher: null,
         watchedTarget: null,
         watchingParentDir: false,
@@ -516,7 +524,11 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         continue
       }
 
-      if (knownSourceKeys.has(item.sourceKey) || batchSeenKeys.has(item.sourceKey)) {
+      if (
+        knownSourceKeys.has(item.sourceKey) ||
+        runtime.dedupedInitialTaskSourceKeys.has(item.sourceKey) ||
+        batchSeenKeys.has(item.sourceKey)
+      ) {
         continue
       }
 
@@ -525,6 +537,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         const matched = normalizeComparableText(item.text) === pendingInitialTaskNorm
         pendingInitialTaskNorm = null
         if (matched) {
+          runtime.dedupedInitialTaskSourceKeys.add(item.sourceKey)
           batchSeenKeys.add(item.sourceKey)
           continue
         }
@@ -546,7 +559,11 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const buffered = runtime.pendingHookPayloads.splice(0)
     const items: CanonicalTimelineItem[] = []
     for (const entry of buffered) {
-      items.push(...extractItemsFromHookPayload(runtime.harnessId, entry.note, runtime.fallbackState, entry.at))
+      const extracted = extractItemsFromHookPayload(runtime.harnessId, entry.note, runtime.fallbackState, entry.at)
+      for (const item of extracted) {
+        if (entry.turnCommitted && item.kind === 'turn_completed') continue
+        items.push(item)
+      }
     }
     return buildConversationEvents(store, agent, runtime, items)
   }
@@ -604,13 +621,21 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (!reportedPath) return
     runtime.transcriptPath = reportedPath
 
-    const watermark = syncState
-      ? {
-          byteOffset: syncState.byteOffset,
-          lineCount: syncState.lineCount,
-          lastTurnId: syncState.lastTurnId,
-        }
-      : { byteOffset: 0, lineCount: 0, lastTurnId: null }
+    const adapter = getTranscriptAdapter(runtime.harnessId)
+    const resolvedTarget = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
+    // If the resolved path changed (e.g. Antigravity upgraded from compact transcript.jsonl to
+    // transcript_full.jsonl), reset the byte/line watermark so the new file is read from byte 0
+    // rather than seeking into the middle of a line; sourceKey deduplication prevents duplicate rows.
+    const pathChanged = Boolean(syncState && syncState.transcriptPath !== resolvedTarget)
+    const watermark =
+      syncState && !pathChanged
+        ? {
+            byteOffset: syncState.byteOffset,
+            lineCount: syncState.lineCount,
+            lastTurnId: syncState.lastTurnId,
+            pendingToolCalls: runtime.pendingToolCalls,
+          }
+        : { byteOffset: 0, lineCount: 0, lastTurnId: null, pendingToolCalls: [] }
 
     const result = await readTranscriptIncremental(runtime.harnessId, reportedPath, watermark, {
       isFinal,
@@ -618,8 +643,6 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     })
     if (closed) return
 
-    // If the resolved path changed (e.g. Antigravity upgraded from transcript.jsonl to transcript_full.jsonl),
-    // re-read from byte 0 if we had an offset against a different path.
     if (syncState && syncState.transcriptPath !== result.resolvedPath && result.status === 'unchanged') {
       store.upsertSyncState({
         agentId,
@@ -632,8 +655,26 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       })
     }
 
+    const commitPendingTurnCompleted = (turnIdOverride: string | null): void => {
+      if (!runtime.pendingTurnCompleted) return
+      const pendingTurn = runtime.pendingTurnCompleted
+      runtime.pendingTurnCompleted = null
+      const turnEvents = buildConversationEvents(store, agent, runtime, [
+        { ...pendingTurn.item, turnId: turnIdOverride ?? pendingTurn.item.turnId },
+      ])
+      if (turnEvents.length > 0) {
+        if (pendingTurn.hookEntry) pendingTurn.hookEntry.turnCommitted = true
+        try {
+          commitAndBroadcast(store, agentId, turnEvents)
+        } catch (error) {
+          log.warn('failed to commit hook turn_completed event', { agentId, error })
+        }
+      }
+    }
+
     if (result.status === 'missing') {
       if (isFinal && !runtime.transcriptVerified) {
+        runtime.pendingTurnCompleted = null
         const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
         if (fallbackEvents.length > 0) {
           try {
@@ -642,6 +683,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
             log.warn('failed to flush hook fallback events on missing transcript', { agentId, error })
           }
         }
+      } else {
+        // Surface live turn completions (including failed turns) even before a transcript file exists.
+        commitPendingTurnCompleted(result.nextTurnId)
       }
       return
     }
@@ -649,6 +693,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (result.status === 'error') {
       reportTranscriptErrorOnce(runtime, path.basename(result.resolvedPath) || result.resolvedPath, result.error ?? 'Failed to read transcript')
       if (!runtime.transcriptVerified) {
+        runtime.pendingTurnCompleted = null
         const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
         if (fallbackEvents.length > 0) {
           try {
@@ -657,6 +702,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
             log.warn('failed to flush hook fallback events on transcript error', { agentId, error })
           }
         }
+      } else {
+        commitPendingTurnCompleted(result.nextTurnId)
       }
       return
     }
@@ -675,20 +722,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       if (result.nextByteOffset > 0) {
         runtime.transcriptVerified = true
         runtime.pendingHookPayloads = []
-        if (runtime.pendingTurnCompleted) {
-          const pendingTurn = runtime.pendingTurnCompleted
-          runtime.pendingTurnCompleted = null
-          const turnEvents = buildConversationEvents(store, agent, runtime, [
-            { ...pendingTurn, turnId: result.nextTurnId ?? pendingTurn.turnId },
-          ])
-          if (turnEvents.length > 0) {
-            try {
-              commitAndBroadcast(store, agentId, turnEvents)
-            } catch (error) {
-              log.warn('failed to commit hook turn_completed event', { agentId, error })
-            }
-          }
-        }
+        commitPendingTurnCompleted(result.nextTurnId)
       } else if (isFinal && !runtime.transcriptVerified) {
         // Transcript exists on disk but stayed 0 bytes through session end: fall back to hook payloads.
         runtime.pendingTurnCompleted = null
@@ -700,6 +734,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
             log.warn('failed to flush hook fallback events for empty transcript', { agentId, error })
           }
         }
+      } else {
+        commitPendingTurnCompleted(result.nextTurnId)
       }
       if (!isFinal && agent.endedAt === null) {
         ensureTranscriptWatcher(runtime, result.resolvedPath)
@@ -710,6 +746,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     // status === 'ok'
     runtime.transcriptVerified = true
     runtime.pendingHookPayloads = []
+    runtime.pendingToolCalls = result.nextPendingToolCalls ?? []
 
     // Advance sync watermark even when recording is disabled so disabled-window messages
     // are not retroactively ingested if the user re-enables recording later.
@@ -728,7 +765,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       const pendingTurn = runtime.pendingTurnCompleted
       runtime.pendingTurnCompleted = null
       if (!itemsToCommit.some((item) => item.kind === 'turn_completed')) {
-        itemsToCommit.push({ ...pendingTurn, turnId: result.nextTurnId ?? pendingTurn.turnId })
+        itemsToCommit.push({ ...pendingTurn.item, turnId: result.nextTurnId ?? pendingTurn.item.turnId })
       }
     }
 
@@ -899,18 +936,21 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
     const activeTranscriptPath = runtime.transcriptPath
     if (activeTranscriptPath) {
+      let hookEntry: { note: Record<string, unknown>; at: number; turnCommitted?: boolean } | undefined
       if (!runtime.transcriptVerified) {
-        runtime.pendingHookPayloads.push({ note: rawNote, at })
+        hookEntry = { note: rawNote, at }
+        runtime.pendingHookPayloads.push(hookEntry)
       }
       const turnDone = extractTurnCompletedFromHook(runtime.harnessId, rawNote, null, at, ++runtime.turnHookSeq)
       if (turnDone) {
-        runtime.pendingTurnCompleted = turnDone
+        runtime.pendingTurnCompleted = { item: turnDone, ...(hookEntry ? { hookEntry } : {}) }
       }
       if (isEnded) {
         stopRuntimeWatch(runtime)
         const adapter = getTranscriptAdapter(runtime.harnessId)
         const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activeTranscriptPath) : activeTranscriptPath
         if (!runtime.transcriptVerified && !existsSync(resolved)) {
+          runtime.pendingTurnCompleted = null
           const fallbackEvents = flushPendingHookPayloads(store, agent, runtime)
           if (fallbackEvents.length > 0) {
             try {
@@ -1063,6 +1103,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activePath) : activePath
         if (!runtime.transcriptVerified && !existsSync(resolved)) {
           stopRuntimeWatch(runtime)
+          runtime.pendingTurnCompleted = null
           runtime.pendingHookPayloads.push({ note: note.rawNote, at })
           const fallbackEvents = flushPendingHookPayloads(store, current, runtime)
           events.push(...fallbackEvents)
@@ -1126,6 +1167,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         const adapter = getTranscriptAdapter(runtime.harnessId)
         const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(activePath) : activePath
         if (!runtime.transcriptVerified && !existsSync(resolved)) {
+          runtime.pendingTurnCompleted = null
           events.push(...flushPendingHookPayloads(store, current, runtime))
         } else {
           flushSyncLater = true

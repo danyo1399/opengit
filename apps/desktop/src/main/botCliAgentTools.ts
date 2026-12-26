@@ -671,7 +671,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     mutating: false,
     promptSnippet: 'Long-poll a managed CLI agent until it becomes idle/ended or changes status (bounded timeout)',
     description:
-      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to become idle/ended (default) or to change status/activity. Returns current status, activity, recent message excerpts, and a timedOut flag so you can call again without busy-looping.',
+      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to become idle/ended (default) or to change status/activity. Returns current status, activity, recent message excerpts, recent turn completion statuses, and a timedOut flag so you can call again without busy-looping.',
     parameters: {
       type: 'object',
       properties: {
@@ -715,7 +715,15 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           until: (untilRaw as 'idle_or_ended' | 'status_change' | undefined) ?? 'idle_or_ended',
           signal: ctx.signal,
         })
+        const recordingEnabled = cliAgents.isRecordingEnabled()
         const sanitizedRecent = result.recentMessages.map(sanitizeMessageForTool)
+        const sanitizedTurns = result.recentTurnCompletions.map((tc) => ({
+          eventSeq: tc.eventSeq,
+          turnId: tc.turnId,
+          status: tc.status,
+          error: tc.error ? sanitizeText(tc.error) : null,
+          at: tc.at,
+        }))
         const lines: string[] = [
           `CLI agent ${result.cliAgentId}: ${result.lifecycle}${result.liveActivity ? ` (${result.liveActivity})` : ''} | timedOut=${result.timedOut ? 'true' : 'false'} | changed=${result.changed ? 'true' : 'false'}`,
           ...(result.activity ? [`Activity: ${sanitizeText(result.activity)}`] : []),
@@ -724,8 +732,14 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
             : []),
           `Messages recorded: ${result.messageCount} | Resumable: ${result.resumable ? 'yes' : 'no'}`,
         ]
+        if (!recordingEnabled && result.messageCount === 0) {
+          lines.push('Note: conversation recording is currently disabled in Preferences.')
+        }
         if (result.recentMessages.length > 0) {
           lines.push('', 'Recent messages:', ...result.recentMessages.map(formatMessageLine))
+        }
+        if (result.recentTurnCompletions.length > 0) {
+          lines.push('', 'Recent turn completions:', ...result.recentTurnCompletions.map(formatTurnCompletionLine))
         }
         const { text } = truncateText(lines.join('\n'))
         return {
@@ -734,6 +748,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
             ...result,
             activity: sanitizeNullableText(result.activity),
             recentMessages: sanitizedRecent,
+            recentTurnCompletions: sanitizedTurns,
+            recordingEnabled,
+            ...(!recordingEnabled && result.messageCount === 0 ? { recordingDisabled: true } : {}),
           },
         }
       } catch (error) {

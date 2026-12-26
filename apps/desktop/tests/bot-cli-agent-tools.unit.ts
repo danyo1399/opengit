@@ -158,6 +158,7 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
     },
     listAgents: async () => [
       { id: 'claude', name: 'Claude Code', command: 'claude', available: true },
+      { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', available: true },
       { id: 'codex', name: 'Codex', command: 'codex', available: false },
     ],
     agentPlugins: async () => [],
@@ -295,6 +296,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(initialList.isError).toBeFalsy()
     expect((initialList.details as { availableAgents: Array<{ id: string }> }).availableAgents).toEqual([
       { id: 'claude', name: 'Claude Code' },
+      { id: 'antigravity', name: 'Antigravity CLI' },
     ])
     expect(h.audits).toHaveLength(0)
 
@@ -551,5 +553,180 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     const listWorking = await h.exec('list_cli_agents', { status: 'working' })
     expect(listWorking.isError).toBeFalsy()
     expect((listWorking.details as { agents: unknown[] }).agents).toEqual([])
+  })
+
+  it('returns actual Antigravity step transcript messages and turn completions in wait_cli_agent and read_cli_agent_messages, and surfaces failed turns without assistant prose', async () => {
+    const h = await setupToolPlatform()
+
+    // 1. Antigravity CLI run with step-format transcript_full.jsonl -> wait_cli_agent + read_cli_agent_messages
+    // must contain real assistant/tool messages (not only initial task) after Stop.
+    const artifactDir = await makeTempDir('opengit-agy-artifact-')
+    const logsDir = path.join(artifactDir, '.system_generated', 'logs')
+    await fs.mkdir(logsDir, { recursive: true })
+    const compactPath = path.join(logsDir, 'transcript.jsonl')
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'antigravity',
+      task: 'Fix Antigravity step transcript parsing',
+    })
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId, terminalId } = started.details as { cliAgentId: string; terminalId: string }
+
+    const transcriptLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-26T00:32:58Z',
+        content: '<USER_REQUEST>\nFix Antigravity step transcript parsing\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:33:00Z',
+        thinking: 'Checking transcript adapter tests.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        exit_code: 0,
+        created_at: '2026-12-26T00:33:01Z',
+        content: 'Created At: 2026-12-26T13:33:01+13:00\nCommand exited with code 0.\n\nCommand output:\nAll tests passed.',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: 'Internal housekeeping',
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:33:02Z',
+        content: 'Implemented the Antigravity step parser and verified tests pass.',
+      }),
+    ]
+    await fs.writeFile(compactPath, `${transcriptLines[0]}\n`)
+    await fs.writeFile(fullPath, `${transcriptLines.join('\n')}\n`)
+
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(terminalId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-conv-133',
+        rawNote: {
+          hookEventName: 'Stop',
+          conversationId: 'agy-conv-133',
+          transcriptPath: compactPath,
+          artifactDirectoryPath: artifactDir,
+          fullyIdle: true,
+        },
+      })
+    }, 15)
+
+    const waitRes = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 5 })
+    expect(waitRes.isError).toBeFalsy()
+    expect(waitRes.text).toContain('Implemented the Antigravity step parser and verified tests pass.')
+    expect(waitRes.text).toContain('Recent turn completions:')
+    expect(waitRes.text).toContain('status=done')
+    expect(waitRes.text).not.toContain('Internal housekeeping')
+
+    const waitDetails = waitRes.details as {
+      lifecycle: string
+      messageCount: number
+      recentMessages: Array<{ role: string; kind: string; text: string; toolName?: string; toolOutput?: string }>
+      recentTurnCompletions: Array<{ status: string; turnId: string | null; error: string | null }>
+    }
+    expect(waitDetails.lifecycle).toBe('idle')
+    expect(waitDetails.messageCount).toBe(5)
+    expect(waitDetails.recentMessages.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    expect(waitDetails.recentMessages[4].text).toBe('Implemented the Antigravity step parser and verified tests pass.')
+    expect(waitDetails.recentTurnCompletions).toHaveLength(1)
+    expect(waitDetails.recentTurnCompletions[0]).toMatchObject({ status: 'done', turnId: 'step:0', error: null })
+
+    const readRes = await h.exec('read_cli_agent_messages', { cliAgentId, limit: 20 })
+    expect(readRes.isError).toBeFalsy()
+    expect(readRes.text).toContain('Implemented the Antigravity step parser and verified tests pass.')
+    expect(readRes.text).toContain('tool_call run_command')
+    expect(readRes.text).toContain('tool_result run_command (done)')
+
+    // 2. Failed turn with no assistant message -> wait_cli_agent surfaces failed turn completion (sanitized) in text + details.
+    const failedStart = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'antigravity',
+      task: 'Run failing turn',
+    })
+    const failedSession = failedStart.details as { cliAgentId: string; terminalId: string }
+
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(failedSession.terminalId, {
+        status: { activity: 'failed', detail: 'Quota exceeded', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-conv-failed',
+        rawNote: {
+          hookEventName: 'Stop',
+          conversationId: 'agy-conv-failed',
+          transcriptPath: path.join(artifactDir, 'missing-transcript.jsonl'),
+          terminationReason: 'error',
+          error: 'Quota exceeded for key sk-ant-secret1234567890abcdef',
+          fullyIdle: true,
+        },
+      })
+    }, 15)
+
+    const waitFailed = await h.exec('wait_cli_agent', { cliAgentId: failedSession.cliAgentId, timeoutSeconds: 5 })
+    expect(waitFailed.isError).toBeFalsy()
+    expect(waitFailed.text).toContain('Recent turn completions:')
+    expect(waitFailed.text).toContain('status=failed')
+    expect(waitFailed.text).toContain('[redacted]')
+    expect(waitFailed.text).not.toContain('sk-ant-secret1234567890abcdef')
+    const failedDetails = waitFailed.details as {
+      recentMessages: Array<{ role: string; kind: string; text: string }>
+      recentTurnCompletions: Array<{ status: string; error: string | null }>
+    }
+    expect(failedDetails.recentMessages).toHaveLength(1) // only initial-task; no assistant prose
+    expect(failedDetails.recentTurnCompletions).toHaveLength(1)
+    expect(failedDetails.recentTurnCompletions[0]).toMatchObject({
+      status: 'failed',
+      error: 'Quota exceeded for key [redacted]',
+    })
+
+    // 3. When conversation recording is disabled, wait_cli_agent exposes that limitation clearly.
+    const hDisabled = await setupToolPlatform({ recordConversations: false })
+    const disabledStart = await hDisabled.exec('start_cli_agent', {
+      repoPath: hDisabled.repoDir,
+      worktreePath: hDisabled.repoDir,
+      agent: 'antigravity',
+      task: 'Disabled recording task',
+    })
+    const disabledSession = disabledStart.details as { cliAgentId: string; terminalId: string }
+    hDisabled.cliAgents.handleHookNote(disabledSession.terminalId, {
+      status: { activity: 'done', detail: 'Finished', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-disabled',
+    })
+    const waitDisabled = await hDisabled.exec('wait_cli_agent', { cliAgentId: disabledSession.cliAgentId, timeoutSeconds: 2 })
+    expect(waitDisabled.isError).toBeFalsy()
+    expect(waitDisabled.text).toContain('conversation recording is currently disabled')
+    expect(waitDisabled.details).toMatchObject({ recordingEnabled: false, recordingDisabled: true })
   })
 })

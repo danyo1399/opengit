@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#app", "#agents", "#sqlite", "#migrations", "#terminal", "#profiles", "#preferences"]
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-26
 related: [docs/specs/cli-agent-event-persistence.md, docs/specs/app/sqlite-migrations.md]
 ---
 
@@ -54,7 +54,7 @@ Coverage applies to sessions running inside opengit terminals with hooks/plugins
 | `codex` | Native rollout JSONL (`transcript_path`) | Full | Full | Readable reasoning summary/text (`reasoning` items) | Full (`function_call` / `custom_tool_call` / `local_shell_call`) | Full (`*_output` items) | Encrypted-only reasoning blobs without plaintext summary are skipped. Falls back to spooled hook payloads if rollout file is unavailable. |
 | `copilot` | Native event JSONL (`transcript_path`) | Full | Full | Full when `assistant.reasoning` / `reasoningText` is present | Full | Full | Hook-only fallback (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `ErrorOccurred`) when Copilot does not emit `transcript_path` or transcript file is absent; hook fallback lacks thinking and intermediate assistant text. |
 | `cursor` | Native transcript JSONL (`transcript_path`) | Full | Full | Full when `thinking` / `reasoning` content blocks are present | Full | Full | Hook-only fallback (`beforeSubmitPrompt`, `postToolUse`, `stop`) when transcript is absent; Cursor hooks omit `preToolUse` (by design, to avoid answering tool permissions) and omit assistant response body on `stop`. |
-| `antigravity` | Native JSONL (`transcript_full.jsonl` preferred over compact `transcript.jsonl` via `transcriptPath`) | Full | Full | Full when thought/thinking parts are present | Full | Full | Falls back to spooled hook payloads (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) when transcript is unavailable; hook fallback omits thinking and final assistant text. |
+| `antigravity` | Native JSONL (`transcript_full.jsonl` preferred over compact `transcript.jsonl` via `transcriptPath` or `artifactDirectoryPath`) | Full (step `USER_INPUT` with `<USER_REQUEST>` unwrapping + legacy role/parts) | Full (step `PLANNER_RESPONSE` `content` + legacy role/parts) | Full (step `PLANNER_RESPONSE` `thinking` + legacy thought parts) | Full (step `PLANNER_RESPONSE` `tool_calls` + legacy calls) | Full (step `GENERIC` tool outputs paired in step order with `exit_code` error status + legacy results) | Excludes `SYSTEM_MESSAGE` / `SYSTEM` housekeeping. Falls back to spooled hook payloads (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) when transcript is unavailable; hook fallback omits thinking and final assistant text. |
 | `pi` | Native session JSONL (`transcript_path` from `sessionManager.getSessionFile()`) | Full | Full | Full (`thinking` content blocks) | Full | Full | For ephemeral `--no-session` runs without a session file, falls back to spooled extension events (`before_agent_start`, `tool_execution_start`, `tool_execution_end`, `agent_end` messages, `agent_settled`). |
 | `opencode` | Standalone plugin event stream (spooled via `OPENGIT_AGENT_SPOOL`) + optional transcript JSONL | Full | Full (`session.text.ended` + final `Stop`) | Full when `session.reasoning.ended` / `session.thinking.ended` events are emitted | Full | Full when tool completion/failure events are emitted | Limited to OpenCode sessions started from opengit (`--standalone`); externally started OpenCode instances share a background service outside opengit's terminal environment. |
 
