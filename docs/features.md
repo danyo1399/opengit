@@ -334,9 +334,11 @@ logout and **Sign out all devices**, same-origin CSRF checks with zero CORS
 headers, strict CSP and security headers, local-path stripping from all web
 DTOs, authenticated attachment upload/preview/download, full Bots panel feature
 parity (including live SSE updates, approvals, queueing, attachments,
-knowledge, and message pinning/search), and mobile-first responsive navigation
-with deep-linkable `/b/:botId` routes. Covered by
-`apps/desktop/tests/remote-web-server.unit.ts` and
+knowledge, and message pinning/search), mobile-first responsive navigation
+with deep-linkable `/b/:botId` routes, and a CSP-safe, keyboard-accessible,
+browser-persisted resizable Bots sidebar in the desktop split-pane layout.
+Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
+`apps/desktop/tests/remote-web-sidebar-width.unit.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 
 ## Agent workflows

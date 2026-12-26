@@ -16,6 +16,8 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from 'react'
 import {
   AlertTriangle,
@@ -98,6 +100,15 @@ import {
   type RemoteImagePreviewItem,
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
+import {
+  applySidebarWidthProperty,
+  clampSidebarWidth,
+  computeKeyboardSidebarWidth,
+  getSidebarWidthBounds,
+  readStoredSidebarWidth,
+  REMOTE_SIDEBAR_DEFAULT_WIDTH,
+  writeStoredSidebarWidth,
+} from './sidebarWidth'
 
 const EMPTY_PINS: BotMessagePin[] = []
 const EMPTY_PROJECTION: BotTranscriptProjection = { entries: [], hiddenCount: 0 }
@@ -230,10 +241,12 @@ function LoginScreen() {
 }
 
 function BotListPanel({
+  sidebarRef,
   onNewBot,
   onEditBot,
   onDeleteBot,
 }: {
+  sidebarRef?: RefObject<HTMLElement | null>
   onNewBot: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
@@ -260,7 +273,7 @@ function BotListPanel({
   }
 
   return (
-    <aside className="rw-sidebar" data-testid="remote-bot-list-view">
+    <aside ref={sidebarRef} className="rw-sidebar" data-testid="remote-bot-list-view">
       <header className="rw-topbar">
         <div className="rw-topbar__brand">
           <BotMessageSquare className="rw-icon" aria-hidden />
@@ -373,7 +386,9 @@ function BotListPanel({
                           {bot.pinned && (
                             <Pin className="rw-icon-xs rw-pin-icon" aria-label="Pinned" data-testid="bot-pin-indicator" />
                           )}
-                          <span className="rw-bot-row__name">{bot.name}</span>
+                          <span className="rw-bot-row__name" title={bot.name}>
+                            {bot.name}
+                          </span>
                         </span>
                         <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
                       </span>
@@ -1677,6 +1692,112 @@ export function App() {
   )
   const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
+  const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>(() => readStoredSidebarWidth())
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  )
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false)
+
+  const rootRef = useRef<HTMLDivElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const resizerRef = useRef<HTMLDivElement>(null)
+  const sidebarDragRef = useRef<{
+    pointerId: number
+    startX: number
+    startWidth: number
+    latestWidth: number | null
+  } | null>(null)
+
+  const sidebarBounds = getSidebarWidthBounds(viewportWidth)
+  const renderedSidebarWidth = clampSidebarWidth(preferredSidebarWidth, viewportWidth)
+
+  useLayoutEffect(() => {
+    applySidebarWidthProperty(rootRef.current, renderedSidebarWidth)
+  }, [renderedSidebarWidth])
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') {
+      sidebarDragRef.current = null
+      setIsResizingSidebar(false)
+    }
+  }, [authStatus])
+
+  const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return
+    event.preventDefault()
+    const measured = sidebarRef.current ? Math.round(sidebarRef.current.getBoundingClientRect().width) : 0
+    const startWidth = measured > 0 ? measured : renderedSidebarWidth
+    sidebarDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth,
+      latestWidth: null,
+    }
+    setIsResizingSidebar(true)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // Synthetic pointer events in tests may not have an active pointer to capture.
+    }
+  }
+
+  const handleSidebarResizeMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = sidebarDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const next = clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX), window.innerWidth)
+    if (next !== drag.latestWidth) {
+      drag.latestWidth = next
+      applySidebarWidthProperty(rootRef.current, next)
+      resizerRef.current?.setAttribute('aria-valuenow', String(next))
+    }
+  }
+
+  const finishSidebarResize = (event: ReactPointerEvent<HTMLDivElement>, commit: boolean) => {
+    const drag = sidebarDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    sidebarDragRef.current = null
+    setIsResizingSidebar(false)
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      // Ignore release errors when pointer capture already ended.
+    }
+    if (commit && drag.latestWidth !== null) {
+      const persisted = writeStoredSidebarWidth(drag.latestWidth)
+      setPreferredSidebarWidth(persisted)
+    } else if (!commit) {
+      applySidebarWidthProperty(rootRef.current, renderedSidebarWidth)
+      resizerRef.current?.setAttribute('aria-valuenow', String(renderedSidebarWidth))
+    }
+  }
+
+  const resetSidebarWidth = () => {
+    const persisted = writeStoredSidebarWidth(REMOTE_SIDEBAR_DEFAULT_WIDTH)
+    setPreferredSidebarWidth(persisted)
+    const nextRendered = clampSidebarWidth(persisted, window.innerWidth)
+    applySidebarWidthProperty(rootRef.current, nextRendered)
+    resizerRef.current?.setAttribute('aria-valuenow', String(nextRendered))
+  }
+
+  const handleSidebarResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const next = computeKeyboardSidebarWidth(event.key, {
+      currentWidth: renderedSidebarWidth,
+      viewportWidth,
+      shiftKey: event.shiftKey,
+    })
+    if (next === null) return
+    event.preventDefault()
+    const persisted = writeStoredSidebarWidth(next)
+    setPreferredSidebarWidth(persisted)
+  }
 
   useEffect(() => {
     void bootstrap()
@@ -1735,7 +1856,7 @@ export function App() {
   }
 
   return (
-    <div className="rw-root">
+    <div ref={rootRef} className="rw-root">
       {authStatus === 'checking' ? (
         <main className="rw-loading" data-testid="remote-loading">
           <LoaderCircle className="rw-icon-lg rw-spin" aria-hidden />
@@ -1745,13 +1866,38 @@ export function App() {
         <LoginScreen />
       ) : (
         <div
-          className={cx('rw-shell', activeBot ? 'rw-shell--chat-open' : 'rw-shell--list-open')}
+          className={cx(
+            'rw-shell',
+            activeBot ? 'rw-shell--chat-open' : 'rw-shell--list-open',
+            isResizingSidebar && 'rw-shell--resizing',
+          )}
           data-testid="remote-app-shell"
         >
           <BotListPanel
+            sidebarRef={sidebarRef}
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
+          />
+          <div
+            ref={resizerRef}
+            className={cx('rw-sidebar-resizer', isResizingSidebar && 'rw-sidebar-resizer--dragging')}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize bot list"
+            aria-valuemin={sidebarBounds.min}
+            aria-valuemax={sidebarBounds.max}
+            aria-valuenow={renderedSidebarWidth}
+            title="Drag to resize bot list (double-click to reset)"
+            data-testid="remote-sidebar-resizer"
+            tabIndex={0}
+            onPointerDown={handleSidebarResizeStart}
+            onPointerMove={handleSidebarResizeMove}
+            onPointerUp={(event) => finishSidebarResize(event, true)}
+            onPointerCancel={(event) => finishSidebarResize(event, false)}
+            onLostPointerCapture={(event) => finishSidebarResize(event, true)}
+            onDoubleClick={resetSidebarWidth}
+            onKeyDown={handleSidebarResizeKeyDown}
           />
           <main className="rw-main">
             {activeBot ? (

@@ -1881,4 +1881,356 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     60_000,
   )
+
+  test(
+    'resizes the desktop split-pane Bots sidebar with pointer drag, keyboard controls, double-click reset, clamping, persistence, mobile hiding, and strict CSP',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-sidebar-width-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: true,
+        images: true,
+      }
+      const now = Date.now()
+      const longBotName = 'Production Release Verification Bot'
+      const longBot: BotSummary = {
+        id: 'long-name-bot',
+        name: longBotName,
+        parentBotId: null,
+        profile: 'Handles release checklists',
+        createdAt: now - 30_000,
+        updatedAt: now - 5_000,
+        model: null,
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: [],
+        homeDir: path.join(dataDir, 'bots', 'long-name-bot'),
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'All release checks passed.',
+        lastMessageAt: now - 2_000,
+        unread: 0,
+        pinned: false,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+      const secondBot: BotSummary = {
+        ...longBot,
+        id: 'second-bot',
+        name: 'Triage Helper',
+        homeDir: path.join(dataDir, 'bots', 'second-bot'),
+        lastMessage: 'Waiting for next issue.',
+        lastMessageAt: now - 10_000,
+      }
+
+      const botsById = new Map<string, BotSummary>([
+        [longBot.id, longBot],
+        [secondBot.id, secondBot],
+      ])
+      const eventBus = createEventBus({ validatePayloads: false })
+
+      const makeDetail = (bot: BotSummary): BotDetail => ({
+        bot,
+        transcript: {
+          ...EMPTY_TRANSCRIPT,
+          items: [
+            { kind: 'user', id: '1', text: `Status update for ${bot.name}?`, at: now - 8_000 },
+            { kind: 'assistant', id: '2', text: 'Ready to help.', thinking: '', streaming: false, at: now - 6_000 },
+          ],
+        },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments: [],
+        knowledge: [],
+        pins: [],
+      })
+
+      const stubBots: BotsApi = {
+        list: async () => ({
+          bots: [longBot, secondBot],
+          defaultModel: model,
+          defaultReasoningEffort: 'medium',
+          models: [model],
+          degraded: null,
+        }),
+        create: async () => longBot,
+        update: async () => longBot,
+        setPinned: async () => longBot,
+        delete: async () => undefined,
+        open: async (id) => makeDetail(botsById.get(id) ?? longBot),
+        prompt: async () => undefined,
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        setModel: async (id) => makeDetail(botsById.get(id) ?? longBot),
+        setReasoningEffort: async (id) => makeDetail(botsById.get(id) ?? longBot),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: stubBots,
+        eventBus,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+      const page = await context.newPage()
+      const cspConsoleErrors: string[] = []
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+          cspConsoleErrors.push(msg.text())
+        }
+      })
+      await page.addInitScript(() => {
+        const w = window as unknown as { __cspViolations?: string[] }
+        w.__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}: ${event.blockedURI}`)
+        })
+      })
+
+      const STORAGE_KEY = 'opengit.remote-web.sidebar-width'
+      const getSidebarMetrics = async () =>
+        page.evaluate(() => {
+          const sidebar = document.querySelector('[data-testid="remote-bot-list-view"]') as HTMLElement | null
+          const main = document.querySelector('.rw-main') as HTMLElement | null
+          const resizer = document.querySelector('[data-testid="remote-sidebar-resizer"]') as HTMLElement | null
+          const longNameEl = document.querySelector(
+            '[data-testid="bot-row"][data-bot-id="long-name-bot"] .rw-bot-row__name',
+          ) as HTMLElement | null
+          return {
+            sidebarWidth: sidebar ? Math.round(sidebar.getBoundingClientRect().width) : 0,
+            sidebarHasInlineStyleAttr: sidebar ? sidebar.hasAttribute('style') : false,
+            mainWidth: main ? Math.round(main.getBoundingClientRect().width) : 0,
+            docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            stored: window.localStorage.getItem('opengit.remote-web.sidebar-width'),
+            ariaValueNow: resizer?.getAttribute('aria-valuenow') ?? null,
+            ariaValueMin: resizer?.getAttribute('aria-valuemin') ?? null,
+            ariaValueMax: resizer?.getAttribute('aria-valuemax') ?? null,
+            longNameTitle: longNameEl?.getAttribute('title') ?? null,
+            longNameOverflowing: longNameEl ? longNameEl.scrollWidth > longNameEl.clientWidth + 1 : false,
+            cspViolations: ((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []).slice(),
+          }
+        })
+
+      const dragResizerBy = async (deltaX: number) => {
+        const box = await page.getByTestId('remote-sidebar-resizer').boundingBox()
+        expect(box).not.toBeNull()
+        const startX = box!.x + box!.width / 2
+        const startY = box!.y + box!.height / 2
+        await page.mouse.move(startX, startY)
+        await page.mouse.down()
+        await page.mouse.move(startX + deltaX, startY, { steps: 6 })
+        await page.mouse.up()
+      }
+
+      try {
+        const response = await page.goto(status.url!)
+        const cspHeader = response?.headers()['content-security-policy'] ?? ''
+        expect(cspHeader).toContain("style-src 'self'")
+        expect(cspHeader).not.toContain('unsafe-inline')
+
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(2)
+
+        // Default desktop state: 320px sidebar, accessible separator, tooltip on bot name, long name initially truncated.
+        const resizer = page.getByTestId('remote-sidebar-resizer')
+        expect(await resizer.isVisible()).toBe(true)
+        expect(await resizer.getAttribute('role')).toBe('separator')
+        expect(await resizer.getAttribute('aria-orientation')).toBe('vertical')
+        expect(await resizer.getAttribute('aria-label')).toBe('Resize bot list')
+
+        const initial = await getSidebarMetrics()
+        expect(initial.sidebarWidth).toBe(320)
+        expect(initial.sidebarHasInlineStyleAttr).toBe(false)
+        expect(initial.mainWidth).toBe(960)
+        expect(initial.docOverflow).toBe(false)
+        expect(initial.ariaValueMin).toBe('220')
+        expect(initial.ariaValueMax).toBe('560')
+        expect(initial.ariaValueNow).toBe('320')
+        expect(initial.longNameTitle).toBe(longBotName)
+        expect(initial.longNameOverflowing).toBe(true)
+
+        // Drag right by +240px -> widened to 560px so the long bot name becomes fully visible.
+        await dragResizerBy(240)
+        const widened = await getSidebarMetrics()
+        expect(widened.sidebarWidth).toBe(560)
+        expect(widened.mainWidth).toBe(720)
+        expect(widened.docOverflow).toBe(false)
+        expect(widened.stored).toBe('560')
+        expect(widened.ariaValueNow).toBe('560')
+        expect(widened.longNameOverflowing).toBe(false)
+
+        // Drag slightly left to 460px and verify persistence across bot/route navigation, reload, and logout/login.
+        await dragResizerBy(-100)
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(460)
+        expect((await getSidebarMetrics()).stored).toBe('460')
+
+        await page.locator('[data-testid="bot-row"][data-bot-id="long-name-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe(longBotName)
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(460)
+
+        await page.locator('[data-testid="bot-row"][data-bot-id="second-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Triage Helper')
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(460)
+
+        await page.reload()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Triage Helper')
+        const afterReload = await getSidebarMetrics()
+        expect(afterReload.sidebarWidth).toBe(460)
+        expect(afterReload.ariaValueNow).toBe('460')
+        expect(afterReload.stored).toBe('460')
+
+        // Survives logout and login in the same browser profile.
+        await page.getByTestId('remote-logout').click()
+        await expect.poll(() => page.getByTestId('remote-login-screen').isVisible()).toBe(true)
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(460)
+
+        // Drag clamping: far right clamps to 560px; far left clamps to 220px.
+        await dragResizerBy(400)
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(560)
+        expect((await getSidebarMetrics()).stored).toBe('560')
+
+        await dragResizerBy(-500)
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(220)
+        expect((await getSidebarMetrics()).stored).toBe('220')
+
+        // Viewport resize clamping and restoration of preferred width.
+        await dragResizerBy(320) // 220 + 320 = 540px
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(540)
+        expect((await getSidebarMetrics()).stored).toBe('540')
+
+        await page.setViewportSize({ width: 800, height: 800 })
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(440)
+        const narrowed = await getSidebarMetrics()
+        expect(narrowed.mainWidth).toBeGreaterThanOrEqual(320)
+        expect(narrowed.docOverflow).toBe(false)
+        expect(narrowed.ariaValueMax).toBe('440')
+        expect(narrowed.ariaValueNow).toBe('440')
+        // Preferred width stays preserved in localStorage while clamped to narrower window.
+        expect(narrowed.stored).toBe('540')
+
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(540)
+        const restored = await getSidebarMetrics()
+        expect(restored.ariaValueMax).toBe('560')
+        expect(restored.ariaValueNow).toBe('540')
+
+        // Double-click resets to 320px and updates persisted value.
+        await resizer.dblclick()
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(320)
+        const afterReset = await getSidebarMetrics()
+        expect(afterReset.stored).toBe('320')
+        expect(afterReset.ariaValueNow).toBe('320')
+
+        // Keyboard controls: ArrowRight (+16), Shift+ArrowRight (+48), ArrowLeft (-16), Home (min), End (max), Enter (reset).
+        await resizer.focus()
+        await page.keyboard.press('ArrowRight')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(336)
+        expect((await getSidebarMetrics()).ariaValueNow).toBe('336')
+        expect((await getSidebarMetrics()).stored).toBe('336')
+
+        await page.keyboard.press('Shift+ArrowRight')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(384)
+
+        await page.keyboard.press('ArrowLeft')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(368)
+
+        await page.keyboard.press('Home')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(220)
+        expect((await getSidebarMetrics()).ariaValueNow).toBe('220')
+
+        await page.keyboard.press('End')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(560)
+        expect((await getSidebarMetrics()).ariaValueNow).toBe('560')
+
+        await page.keyboard.press('Enter')
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(320)
+        expect((await getSidebarMetrics()).stored).toBe('320')
+
+        // Invalid / out-of-range stored values fall back cleanly to 320px.
+        for (const badValue of ['not-a-number', '9999', '-40']) {
+          await page.evaluate(
+            ({ key, value }) => window.localStorage.setItem(key, value),
+            { key: STORAGE_KEY, value: badValue },
+          )
+          await page.reload()
+          await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+          const fallback = await getSidebarMetrics()
+          expect(fallback.sidebarWidth, `fallback for ${badValue}`).toBe(320)
+          expect(fallback.ariaValueNow, `aria fallback for ${badValue}`).toBe('320')
+        }
+
+        // Mobile viewport (< 768px): resizer hidden in both chat and list modes; persisted desktop width does not affect mobile layout.
+        await page.evaluate((key) => window.localStorage.setItem(key, '500'), STORAGE_KEY)
+        await page.reload()
+        await expect.poll(async () => (await getSidebarMetrics()).sidebarWidth).toBe(500)
+        await page.locator('[data-testid="bot-row"][data-bot-id="long-name-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe(longBotName)
+
+        await page.setViewportSize({ width: 390, height: 844 })
+        await expect.poll(() => resizer.isVisible()).toBe(false)
+        expect(await page.getByTestId('remote-bot-list-view').isVisible()).toBe(false)
+        expect((await getSidebarMetrics()).mainWidth).toBe(390)
+        expect((await getSidebarMetrics()).docOverflow).toBe(false)
+
+        await page.getByTestId('bot-back').click()
+        await expect.poll(() => page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
+        expect(await resizer.isVisible()).toBe(false)
+        expect((await getSidebarMetrics()).sidebarWidth).toBe(390)
+        expect((await getSidebarMetrics()).docOverflow).toBe(false)
+
+        // Zero CSP violations across all resize, persistence, keyboard, and viewport flows.
+        expect((await getSidebarMetrics()).cspViolations).toEqual([])
+        expect(cspConsoleErrors).toEqual([])
+      } finally {
+        await context.close()
+      }
+    },
+    60_000,
+  )
 })
