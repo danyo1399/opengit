@@ -15,9 +15,11 @@ import type { CliAgentsApi, EventStreamApi } from '../shared/api'
 import {
   CLI_AGENT_STREAM_KIND,
   cliAgentStatusFromHookActivity,
+  mergeCliAgentResumedConfig,
   normalizeCliAgentLaunchConfig,
   type AgentCreatedPayload,
   type AgentMetadataUpdatedPayload,
+  type AgentResumedPayload,
   type AgentUserMessagePayload,
   type CliAgentLaunchConfig,
   type CliAgentLaunchOrigin,
@@ -80,11 +82,29 @@ export interface CreateCliAgentTerminalInput extends TerminalContext {
   sessionName?: string | null
   harnessSessionId?: string | null
   initialStatus?: CliAgentStatus
+  /** Optional initial activity label (e.g. `'Resumed — ready'`). */
+  activity?: string | null
   /** Frozen, secret-redacted launch configuration snapshot captured at terminal creation time. */
   config?: CliAgentLaunchConfig | null
   /** Optional launcher origin (`'user'` or `'bot'`). */
   origin?: CliAgentLaunchOrigin
   /** Optional bot ID that launched this session. */
+  launchedByBotId?: string | null
+}
+
+export interface ResumeCliAgentTerminalInput extends TerminalContext {
+  harnessId: string
+  task?: string | null
+  sessionName?: string | null
+  harnessSessionId?: string | null
+  initialStatus?: CliAgentStatus
+  /** Initial activity label for the reopened session (e.g. `'Resumed — ready'`). */
+  activity?: string | null
+  /** Secret-redacted launch configuration snapshot captured for this resumed launch. */
+  config?: CliAgentLaunchConfig | null
+  /** Optional launcher origin (`'user'` or `'bot'`). */
+  origin?: CliAgentLaunchOrigin
+  /** Optional bot ID that resumed this session. */
   launchedByBotId?: string | null
 }
 
@@ -101,6 +121,7 @@ export interface HookNoteInput {
 export interface CliAgentTerminalHooks {
   registerTerminalContext(terminalId: string, ctx: TerminalContext): void
   createFromTerminal(terminalId: string, input: CreateCliAgentTerminalInput): CliAgentRecord | null
+  resumeFromTerminal(terminalId: string, cliAgentId: string, input: ResumeCliAgentTerminalInput): CliAgentRecord | null
   handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void
 }
 
@@ -146,6 +167,8 @@ export interface CliAgentsService {
   getTerminalIdForAgent(agentId: string): string | null
   /** Return the active cliAgentId bound to `terminalId`, or `null` if none. */
   getAgentIdForTerminal(terminalId: string): string | null
+  /** Look up persisted CLI agent records matching `(harnessId, harnessSessionId)`, preferring latest ended rows first. */
+  findByHarnessSession(harnessId: string, harnessSessionId: string): CliAgentRecord[]
   /** Return stored transcript sync state for `agentId` (without exposing secrets). */
   getSyncStateInfo(
     agentId: string,
@@ -332,6 +355,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   function bindTerminalAgent(terminalId: string, agentId: string): void {
     const prevAgent = terminalToAgentId.get(terminalId)
     if (prevAgent && prevAgent !== agentId) agentIdToTerminal.delete(prevAgent)
+    const prevTerminal = agentIdToTerminal.get(agentId)
+    if (prevTerminal && prevTerminal !== terminalId) terminalToAgentId.delete(prevTerminal)
     terminalToAgentId.set(terminalId, agentId)
     agentIdToTerminal.set(agentId, terminalId)
   }
@@ -812,7 +837,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
     }
 
-    const conversationEvents = buildConversationEvents(store, agent, runtime, itemsToCommit, { fromStart })
+    const conversationEvents = buildConversationEvents(store, agent, runtime, itemsToCommit, {
+      fromStart: fromStart || Boolean(result.readFromStart),
+    })
     if (conversationEvents.length > 0) {
       try {
         commitAndBroadcast(store, agentId, conversationEvents)
@@ -927,7 +954,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       sessionName: normalizeOptionalText(input.sessionName),
       harnessSessionId: normalizedSessionId,
       status: 'idle',
-      activity: startWorking ? null : 'Waiting for a task',
+      activity: normalizeOptionalText(input.activity) ?? (startWorking ? null : 'Waiting for a task'),
       ...(normalizedConfig ? { config: normalizedConfig } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.launchedByBotId !== undefined ? { launchedByBotId: input.launchedByBotId } : {}),
@@ -957,6 +984,79 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     }
   }
 
+  function resumeFromTerminal(
+    terminalId: string,
+    cliAgentId: string,
+    input: ResumeCliAgentTerminalInput,
+  ): CliAgentRecord | null {
+    managedTerminals.add(terminalId)
+    terminalContexts.delete(terminalId)
+
+    const store = tryEnsureDb()
+    if (!store) return null
+
+    const existing = store.getCliAgent(cliAgentId)
+    if (!existing) {
+      log.warn('cannot resume missing cli agent record', { terminalId, cliAgentId })
+      return null
+    }
+
+    const at = now()
+    const nextStatus: CliAgentStatus = input.initialStatus === 'working' ? 'working' : 'idle'
+    const normalizedHarness = input.harnessId.trim() || existing.harnessId
+    const normalizedTask = normalizeOptionalText(input.task) ?? existing.task
+    const normalizedSessionName = normalizeOptionalText(input.sessionName) ?? existing.sessionName
+    const normalizedSessionId = normalizeOptionalText(input.harnessSessionId) ?? existing.harnessSessionId
+    const incomingConfig = input.config
+      ? normalizeCliAgentLaunchConfig({
+          ...input.config,
+          resumed: true,
+          ...(input.origin && !input.config.origin ? { origin: input.origin } : {}),
+          ...(input.launchedByBotId !== undefined && input.config.launchedByBotId === undefined
+            ? { launchedByBotId: input.launchedByBotId }
+            : {}),
+        })
+      : null
+    const mergedConfig = mergeCliAgentResumedConfig(existing.config, incomingConfig)
+
+    const resumedPayload: AgentResumedPayload = {
+      harnessId: normalizedHarness,
+      repoPath: input.repoPath || existing.repoPath,
+      worktreePath: input.worktreePath !== undefined ? normalizeOptionalText(input.worktreePath) : existing.worktreePath,
+      cwd: input.cwd || existing.cwd,
+      branch: input.branch !== undefined ? normalizeOptionalText(input.branch) : existing.branch,
+      task: normalizedTask,
+      sessionName: normalizedSessionName,
+      harnessSessionId: normalizedSessionId,
+      status: nextStatus,
+      activity: normalizeOptionalText(input.activity),
+      ...(mergedConfig ? { config: mergedConfig } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.launchedByBotId !== undefined ? { launchedByBotId: input.launchedByBotId } : {}),
+    }
+
+    try {
+      commitAndBroadcast(store, cliAgentId, [{ type: 'agent_resumed', payload: { ...resumedPayload }, at }], at)
+      bindTerminalAgent(terminalId, cliAgentId)
+
+      // Re-arm capture runtime & watcher on the existing sync state without losing prior messages/watermarks.
+      const existingSync = store.getSyncState(cliAgentId)
+      const runtime = getOrCreateRuntime(cliAgentId, normalizedHarness)
+      runtime.pendingHookPayloads = []
+      runtime.pendingTurnCompleted = null
+      if (existingSync?.transcriptPath) {
+        runtime.transcriptPath = existingSync.transcriptPath
+        runtime.transcriptVerified = existingSync.byteOffset > 0
+        ensureTranscriptWatcher(runtime, existingSync.transcriptPath)
+      }
+
+      return store.getCliAgent(cliAgentId)
+    } catch (error) {
+      log.warn('failed to record cli agent resume', { terminalId, cliAgentId, error })
+      return null
+    }
+  }
+
   function handleConversationCapture(
     store: OpengitDb,
     agent: CliAgentRecord,
@@ -967,6 +1067,16 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const runtime = getOrCreateRuntime(agent.id, agent.harnessId)
     const reportedPath = extractTranscriptPathFromHook(rawNote, runtime.harnessId)
     if (reportedPath) {
+      const adapter = getTranscriptAdapter(runtime.harnessId)
+      const resolvedReported = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
+      const resolvedCurrent = runtime.transcriptPath
+        ? adapter.resolveTranscriptPath
+          ? adapter.resolveTranscriptPath(runtime.transcriptPath)
+          : runtime.transcriptPath
+        : null
+      if (resolvedCurrent && resolvedCurrent !== resolvedReported) {
+        runtime.transcriptVerified = false
+      }
       runtime.transcriptPath = reportedPath
       const existingSync = store.getSyncState(agent.id)
       if (!existingSync) {
@@ -1321,6 +1431,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     terminalHooks: {
       registerTerminalContext,
       createFromTerminal,
+      resumeFromTerminal,
       handleTerminalClosed,
     },
     handleHookNote,
@@ -1333,6 +1444,11 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     },
     getAgentIdForTerminal(terminalId: string) {
       return terminalToAgentId.get(terminalId) ?? null
+    },
+    findByHarnessSession(harnessId: string, harnessSessionId: string) {
+      const store = tryEnsureDb()
+      if (!store) return []
+      return store.findCliAgentsByHarnessSession(harnessId, harnessSessionId)
     },
     getSyncStateInfo(agentId: string) {
       const store = tryEnsureDb()

@@ -85,8 +85,8 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
         const statusSettings = agent?.hooks ? `/tmp/${id}.settings.json` : undefined
         liveTerms.set(id, { cwd, writes: [] })
         const config = agent ? captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin') : null
-        const created = agent
-          ? cliAgents.terminalHooks.createFromTerminal(id, {
+        const registrationInput = agent
+          ? {
               cwd,
               repoPath: agent.repoPath ?? cwd,
               worktreePath: agent.worktreePath ?? null,
@@ -96,17 +96,24 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
               sessionName: agent.sessionName ?? null,
               harnessSessionId: agent.harnessSessionId ?? null,
               initialStatus: agent.initialStatus,
+              ...(agent.initialActivity !== undefined ? { activity: agent.initialActivity } : {}),
               config,
               origin: agent.launch?.origin,
               launchedByBotId: agent.launch?.launchedByBotId,
-            })
+            }
           : null
+        const registered =
+          agent && registrationInput
+            ? agent.resumeCliAgentId
+              ? cliAgents.terminalHooks.resumeFromTerminal(id, agent.resumeCliAgentId, registrationInput)
+              : cliAgents.terminalHooks.createFromTerminal(id, registrationInput)
+            : null
         return {
           id,
           pid: 20_000 + termSeq,
           shell: 'zsh',
           ...(statusSettings ? { agentStatus: { settings: statusSettings } } : {}),
-          ...(created ? { cliAgentId: created.id } : {}),
+          ...(registered ? { cliAgentId: registered.id } : {}),
         }
       },
       write: (id: string, data: string) => {
@@ -409,14 +416,45 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(stopped.isError).toBeFalsy()
     expect((stopped.details as { stopped: boolean; resumable: boolean }).stopped).toBe(true)
 
-    // 8. resume_cli_agent on stopped session.
+    // 8. resume_cli_agent on stopped session -> reopens the SAME cliAgentId with no duplicate row!
     const resumed = await h.exec('resume_cli_agent', {
       cliAgentId: startDetails.cliAgentId,
       message: 'Verify status',
     })
     expect(resumed.isError).toBeFalsy()
-    const resumedId = (resumed.details as { cliAgentId: string }).cliAgentId
-    expect(resumedId).not.toBe(startDetails.cliAgentId)
+    const resumedDetails = resumed.details as { cliAgentId: string; previousCliAgentId: string }
+    expect(resumedDetails.cliAgentId).toBe(startDetails.cliAgentId)
+    expect(resumedDetails.previousCliAgentId).toBe(startDetails.cliAgentId)
+
+    // list_cli_agents, get_cli_agent, and wait_cli_agent all see the single reopened session under the same id.
+    const listedAfterResume = await h.exec('list_cli_agents', {})
+    expect((listedAfterResume.details as { total: number; agents: Array<{ cliAgentId: string; live: boolean }> }).total).toBe(1)
+    expect((listedAfterResume.details as { agents: Array<{ cliAgentId: string; live: boolean }> }).agents[0]).toMatchObject({
+      cliAgentId: startDetails.cliAgentId,
+      live: true,
+    })
+
+    const inspectedAfterResume = await h.exec('get_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    expect(inspectedAfterResume.isError).toBeFalsy()
+    expect(inspectedAfterResume.details).toMatchObject({
+      cliAgentId: startDetails.cliAgentId,
+      live: true,
+      lifecycle: 'idle',
+      exitCode: null,
+      exitReason: null,
+    })
+
+    const waitedAfterResume = await h.exec('wait_cli_agent', {
+      cliAgentId: startDetails.cliAgentId,
+      until: 'idle_or_ended',
+      timeoutSeconds: 2,
+    })
+    expect(waitedAfterResume.isError).toBeFalsy()
+    expect(waitedAfterResume.details).toMatchObject({
+      cliAgentId: startDetails.cliAgentId,
+      live: true,
+      lifecycle: 'idle',
+    })
 
     // 9. remove_cli_worktree refuses while resumed agent is still live, succeeds with force: true.
     const refused = await h.exec('remove_cli_worktree', {

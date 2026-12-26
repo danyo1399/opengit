@@ -929,6 +929,10 @@ export interface TerminalAgentOpenOptions {
   harnessSessionId?: string | null
   /** Initial status when registering the agent (`'working'` by default for launched agents). */
   initialStatus?: CliAgentStatus
+  /** Initial activity label for a newly created or reopened agent record (e.g. `'Resumed — ready'`). */
+  initialActivity?: string | null
+  /** Existing `cli_agents` id to reopen and bind to this terminal instead of inserting a new record. */
+  resumeCliAgentId?: string | null
   /** Frozen launch configuration metadata captured at terminal open time. */
   launch?: TerminalAgentLaunchOptions
   /** Optional command written to the PTY once the login shell prints its first output (or fallback timeout). */

@@ -1635,4 +1635,161 @@ describe('cliAgentsService conversation sync, dedupe, fallback, and preferences 
     expect((await service.cliAgentsApi.messages(truncatedId)).messages.map((m) => m.text)).toEqual(['Keep me', 'Existing reply'])
     expect(service.getSyncStateInfo(truncatedId)?.parserVersion).toBe(TRANSCRIPT_PARSER_VERSIONS.claude)
   })
+
+  it('keeps the same cli_agent_sync_state row across same-record resume when transcript grows, switches path, or rewrites without duplicating history or initial task', async () => {
+    const dir = await makeTempDir('opengit-resume-transcript-')
+    const transcript1 = path.join(dir, 'claude-sess-resume.jsonl')
+    const transcript2 = path.join(dir, 'claude-sess-resume-v2.jsonl')
+    let tick = 10_000
+
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => tick++,
+      transcriptWatchDebounceMs: 20,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // Initial run: create agent, record initial task + first turn, then exit.
+    const agent = service.terminalHooks.createFromTerminal('term-1', {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Build feature X',
+      harnessSessionId: null,
+    })!
+    const u1 = JSON.stringify({ uuid: 'u1', type: 'user', message: { role: 'user', content: 'Build feature X' } })
+    const a1 = JSON.stringify({
+      uuid: 'a1',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Built part 1.' }] },
+    })
+    await fs.writeFile(transcript1, `${u1}\n${a1}\n`)
+    service.handleHookNote('term-1', {
+      status: { activity: 'done', detail: 'Done', at: tick++ },
+      agentName: 'Claude Code',
+      sessionId: 'sess-resume-1',
+      rawNote: { hook_event_name: 'Stop', session_id: 'sess-resume-1', transcript_path: transcript1 },
+    })
+    await service.syncAgentTranscript(agent.id)
+    service.terminalHooks.handleTerminalClosed('term-1', 0, 'stopped')
+    await service.syncAgentTranscript(agent.id, { isFinal: true })
+
+    expect((await service.cliAgentsApi.messages(agent.id)).messages.map((m) => m.text)).toEqual([
+      'Build feature X',
+      'Built part 1.',
+    ])
+    expect(service.getSyncStateInfo(agent.id)).toMatchObject({
+      hasTranscript: true,
+      lineCount: 2,
+      parserVersion: TRANSCRIPT_PARSER_VERSIONS.claude,
+    })
+
+    // Resume #1: same record, same transcript path grows with new turn.
+    const reopened1 = service.terminalHooks.resumeFromTerminal('term-2', agent.id, {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Build feature X',
+      harnessSessionId: 'sess-resume-1',
+      initialStatus: 'idle',
+      activity: 'Resumed — ready',
+    })!
+    expect(reopened1.id).toBe(agent.id)
+    expect(reopened1.endedAt).toBeNull()
+    expect((await service.cliAgentsApi.list())).toHaveLength(1)
+
+    const u2 = JSON.stringify({ uuid: 'u2', type: 'user', message: { role: 'user', content: 'Add edge case handling' } })
+    const a2 = JSON.stringify({
+      uuid: 'a2',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Edge cases handled.' }] },
+    })
+    await fs.appendFile(transcript1, `${u2}\n${a2}\n`)
+    service.handleHookNote('term-2', {
+      status: { activity: 'done', detail: 'Done', at: tick++ },
+      agentName: 'Claude Code',
+      sessionId: 'sess-resume-1',
+      rawNote: { hook_event_name: 'Stop', session_id: 'sess-resume-1', transcript_path: transcript1 },
+    })
+    await service.syncAgentTranscript(agent.id)
+    service.terminalHooks.handleTerminalClosed('term-2', 0, 'stopped')
+
+    expect((await service.cliAgentsApi.messages(agent.id)).messages.map((m) => m.text)).toEqual([
+      'Build feature X',
+      'Built part 1.',
+      'Add edge case handling',
+      'Edge cases handled.',
+    ])
+
+    // Resume #2: harness points at a DIFFERENT transcript path containing copied prior history + new turn.
+    service.terminalHooks.resumeFromTerminal('term-3', agent.id, {
+      harnessId: 'claude',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Build feature X',
+      harnessSessionId: 'sess-resume-1',
+      initialStatus: 'idle',
+    })
+    const u3 = JSON.stringify({ uuid: 'u3', type: 'user', message: { role: 'user', content: 'Write final summary' } })
+    const a3 = JSON.stringify({
+      uuid: 'a3',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Summary complete.' }] },
+    })
+    await fs.writeFile(transcript2, `${u1}\n${a1}\n${u2}\n${a2}\n${u3}\n${a3}\n`)
+    service.handleHookNote('term-3', {
+      status: { activity: 'done', detail: 'Done', at: tick++ },
+      agentName: 'Claude Code',
+      sessionId: 'sess-resume-1',
+      rawNote: { hook_event_name: 'Stop', session_id: 'sess-resume-1', transcript_path: transcript2 },
+    })
+    await service.syncAgentTranscript(agent.id)
+
+    expect((await service.cliAgentsApi.messages(agent.id)).messages.map((m) => m.text)).toEqual([
+      'Build feature X',
+      'Built part 1.',
+      'Add edge case handling',
+      'Edge cases handled.',
+      'Write final summary',
+      'Summary complete.',
+    ])
+
+    // Resume #3: same path rewritten/shrunk (containing only initial task + a brand-new message) -> no duplicate initial task, prior messages intact!
+    const a4 = JSON.stringify({
+      uuid: 'a4',
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Post-rewrite note.' }] },
+    })
+    await fs.writeFile(transcript2, `${u1}\n${a4}\n`)
+    await service.syncAgentTranscript(agent.id)
+
+    expect((await service.cliAgentsApi.messages(agent.id)).messages.map((m) => m.text)).toEqual([
+      'Build feature X',
+      'Built part 1.',
+      'Add edge case handling',
+      'Edge cases handled.',
+      'Write final summary',
+      'Summary complete.',
+      'Post-rewrite note.',
+    ])
+
+    // Exactly one cli_agents row and one cli_agent_sync_state row throughout all resume cycles.
+    const inspectDb = openOpengitDb(path.join(dir, 'opengit.sqlite'))
+    closeables.push(() => inspectDb.close())
+    expect(inspectDb.listCliAgents()).toHaveLength(1)
+    expect(inspectDb.listSyncStates()).toHaveLength(1)
+    expect(inspectDb.getSyncState(agent.id)).toMatchObject({
+      agentId: agent.id,
+      transcriptPath: transcript2,
+      parserVersion: TRANSCRIPT_PARSER_VERSIONS.claude,
+    })
+  })
 })

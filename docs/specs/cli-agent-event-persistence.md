@@ -37,8 +37,8 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 - **FR-3** — Appending events to a stream must validate per-stream sequence continuity, rejecting duplicate, out-of-order, gapped, or non-positive sequence numbers and rejecting stream kind mismatches without persisting any partial state.
 - **FR-4** — The database must support multiple stream kinds concurrently in the same event spine, sharing a global monotonically increasing sequence watermark while keeping per-stream ordering independent.
 - **FR-5** — Launching a CLI agent in the built-in terminal must open a `'cli_agent'` event stream and emit `agent_created` with the full initial snapshot (and `agent_started` when starting active).
-- **FR-6** — Harness lifecycle hooks and terminal lifecycle transitions must emit the initial event taxonomy (`agent_created`, `agent_started`, `agent_status_changed`, `agent_activity_updated`, `agent_metadata_updated`, and `agent_exited`) through the single main-process writer.
-- **FR-7** — Persisted agent status must be constrained to `'idle'` (turn ended or session exited) or `'working'` (live turn active, including waiting for user approval). Session liveness must be tracked via `ended_at` (`NULL` while live, set on `agent_exited`), and projecting `agent_exited` or reading an ended record must normalize `status` to `'idle'` so an ended session is never reported as `'working'`.
+- **FR-6** — Harness lifecycle hooks and terminal lifecycle transitions must emit the lifecycle event taxonomy (`agent_created`, `agent_started`, `agent_resumed`, `agent_status_changed`, `agent_activity_updated`, `agent_metadata_updated`, and `agent_exited`) through the single main-process writer.
+- **FR-7** — Persisted agent status must be constrained to `'idle'` (turn ended or session exited) or `'working'` (live turn active, including waiting for user approval). Session liveness must be tracked via `ended_at` (`NULL` while live, set on `agent_exited`, cleared again on `agent_resumed`), and projecting `agent_exited` or reading an ended record must normalize `status` to `'idle'` so an ended session is never reported as `'working'`.
 - **FR-8** — `agent_activity_updated` must be appended only when the normalized activity text changes from the stream's current activity value.
 - **FR-9** — "Needs attention" must be derived at query time from snapshot state and live git checkout status rather than stored as a database column.
 - **FR-10** — When a coding agent reports hook notes from a plain terminal that did not start as a managed agent session, the writer must lazily open a `'cli_agent'` stream and persist the resulting lifecycle events.
@@ -47,6 +47,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 - **FR-13** — Renderer subscribers must receive committed event batches carrying the pre-batch global watermark (`fromSeq`) and appended events, applying contiguous batches incrementally and reconciling gaps via `eventsAfter(lastSeq)` across reloads and disconnects without polling.
 - **FR-14** — When `opengit.sqlite` enters degraded mode, read requests must return an empty result with degraded metadata, explicit metadata writes must reject with a clear degraded-mode error, and passive terminal/hook notifications must fail safely without breaking terminal operation.
 - **FR-15** — Stale, post-exit, or already-consumed hook notes arriving for an ended managed CLI agent terminal, as well as standalone session-end or already-ended session hook notes arriving for a plain terminal with no live agent, must not lazily create a duplicate `'cli_agent'` stream.
+- **FR-16** — Resuming an ended managed CLI agent session must append `agent_resumed` to the existing `'cli_agent'` stream rather than creating a new stream/row; projecting `agent_resumed` must clear `ended_at`, `exit_code`, and `exit_reason`, update `status`, `activity`, refreshed checkout/session metadata, launch configuration snapshot (when provided), `updated_at`, and `last_seq`, and preserve `created_at`, prior events, `seq_in_stream` continuity, and recorded messages across repeated resume/exit cycles and crash recovery/rebuild replay.
 
 ## Technical requirements
 
@@ -80,8 +81,8 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 | FR-3 | Unit tests verifying atomic rollback and typed rejection of duplicate, out-of-order, invalid `seq_in_stream`, and stream kind mismatches |
 | FR-4 | Unit test appending `'cli_agent'` and a second custom stream kind concurrently with shared global `seq` and independent `seq_in_stream` |
 | FR-5 | Unit tests and E2E test verifying `agent_created` and `agent_started` events on agent terminal launch |
-| FR-6 | Unit tests and E2E test verifying the full 6-event taxonomy through the single main-process writer |
-| FR-7 | Unit test verifying SQLite `CHECK` constraint enforcement, hook mapping (`working`/`waiting` → `'working'`, `ready`/`done`/`failed`/`ended` → `'idle'`), `ended_at` staying `NULL` until `agent_exited`, and `agent_exited` / ended-row reads normalizing `status` to `'idle'` |
+| FR-6 | Unit tests and E2E test verifying the full 7-event lifecycle taxonomy through the single main-process writer |
+| FR-7 | Unit test verifying SQLite `CHECK` constraint enforcement, hook mapping (`working`/`waiting` → `'working'`, `ready`/`done`/`failed`/`ended` → `'idle'`), `ended_at` staying `NULL` while live, setting on `agent_exited`, clearing on `agent_resumed`, and `agent_exited` / ended-row reads normalizing `status` to `'idle'` |
 | FR-8 | Unit test and E2E test verifying consecutive identical activity strings append only one `agent_activity_updated` event |
 | FR-9 | Unit test verifying query-time attention derivation against checkout status without any stored attention column |
 | FR-10 | Unit test verifying lazy stream creation and lifecycle recording from hook notes in a plain terminal |
@@ -90,6 +91,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 | FR-13 | Unit test exercising buffered hydration, contiguous updates, duplicate skipping, and gap reconciliation via `eventsAfter`, plus E2E test covering reload and simulated disconnect |
 | FR-14 | Unit test seeding a corrupt `opengit.sqlite` and confirming degraded snapshot reporting, write rejection, and non-throwing terminal/hook hooks |
 | FR-15 | Unit tests verifying post-exit and stale hook notes on an ended managed CLI agent terminal, plus standalone session-end or already-ended session notes on a plain terminal, do not create duplicate `'cli_agent'` streams while genuine plain-terminal discovery remains intact |
+| FR-16 | Unit tests and E2E tests verifying `agent_resumed` append, projection clearing `ended_at`/`exit_code`/`exit_reason`, updating status/activity/config/`updated_at`/`last_seq`, preserving prior messages and `seq_in_stream`, repeated exit/resume cycles, and exact replay/rebuild convergence |
 | TR-1 | Unit test inspecting SQLite schema tables, indexes, foreign keys, and `CHECK` constraints |
 | TR-2 | Unit test confirming projector errors roll back stream and event writes inside one `BEGIN IMMEDIATE` transaction |
 | TR-3 | Unit test confirming `event_streams` has no cached tail column while `cli_agents` persists `last_seq` |

@@ -1107,3 +1107,200 @@ describe('renderer/state/cliAgentsStore watermark reconciliation', () => {
     expect(store.getState().agents[id2]?.status).toBe('working')
   })
 })
+
+describe('agent_resumed single-record lifecycle projection, rebuild, and recovery', () => {
+  it('projects agent_resumed cleanly, preserves history and seq continuity across repeated resume/exit cycles, and matches pure folder + rebuild/recovery', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const db = openOpengitDb(dbPath)
+    closeables.push(() => db.close())
+
+    const agentId = generateUuidV7(1_000)
+    db.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_created',
+          payload: {
+            harnessId: 'claude',
+            repoPath: '/repo',
+            worktreePath: '/repo.worktrees/feat',
+            cwd: '/repo.worktrees/feat',
+            branch: 'feat',
+            task: 'Implement feature',
+            sessionName: 'Feature work',
+            harnessSessionId: 'claude-sess-1',
+            status: 'idle',
+            activity: null,
+            config: {
+              harnessId: 'claude',
+              agentName: 'Claude Code',
+              customCommand: null,
+              customArgs: [],
+              launchCommand: 'claude "Implement feature"',
+              model: 'claude-sonnet-4-5',
+              usesDefaultModel: false,
+              allowAllTools: true,
+              setupCommands: ['pnpm install'],
+              trustPaths: ['/repo.worktrees/feat'],
+              attachments: [],
+              task: 'Implement feature',
+              sessionName: 'Feature work',
+              harnessSessionId: null,
+              resumed: false,
+              hooksKind: 'claude',
+              hookSettingsCreated: true,
+              origin: 'user',
+            },
+          },
+          at: 1_000,
+        },
+        { type: 'agent_started', payload: {}, at: 1_001 },
+        {
+          type: 'agent_user_message',
+          payload: { text: 'Implement feature', turnId: 'initial-task', sourceKey: 'initial-task' },
+          at: 1_002,
+        },
+        {
+          type: 'agent_assistant_message',
+          payload: { text: 'First pass complete.', turnId: 't1', sourceKey: 'claude:a1' },
+          at: 1_003,
+        },
+        { type: 'agent_exited', payload: { exitCode: 0, reason: 'stopped' }, at: 1_010 },
+      ],
+    })
+
+    const ended = db.getCliAgent(agentId)!
+    expect(ended.endedAt).toBe(1_010)
+    expect(ended.exitCode).toBe(0)
+    expect(ended.exitReason).toBe('stopped')
+    expect(ended.messageCount).toBe(2)
+
+    // Reopen the same stream via agent_resumed.
+    const resumedBatch = db.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_resumed',
+          payload: {
+            harnessId: 'claude',
+            repoPath: '/repo',
+            worktreePath: '/repo.worktrees/feat',
+            cwd: '/repo.worktrees/feat',
+            branch: 'feat',
+            task: 'Implement feature',
+            sessionName: 'Feature work',
+            harnessSessionId: 'claude-sess-1',
+            status: 'idle',
+            activity: 'Resumed — ready',
+            config: {
+              harnessId: 'claude',
+              agentName: 'Claude Code',
+              customCommand: null,
+              customArgs: [],
+              launchCommand: 'claude --resume claude-sess-1',
+              model: 'claude-sonnet-4-5',
+              usesDefaultModel: false,
+              allowAllTools: true,
+              setupCommands: ['pnpm install'],
+              trustPaths: ['/repo.worktrees/feat'],
+              attachments: [],
+              task: 'Implement feature',
+              sessionName: 'Feature work',
+              harnessSessionId: 'claude-sess-1',
+              resumed: true,
+              hooksKind: 'claude',
+              hookSettingsCreated: true,
+              origin: 'user',
+            },
+          },
+          at: 2_000,
+        },
+      ],
+    })
+    expect(resumedBatch.events[0].seqInStream).toBe(6)
+
+    const reopened = db.getCliAgent(agentId)!
+    expect(db.listCliAgents()).toHaveLength(1)
+    expect(reopened.endedAt).toBeNull()
+    expect(reopened.exitCode).toBeNull()
+    expect(reopened.exitReason).toBeNull()
+    expect(reopened.status).toBe('idle')
+    expect(reopened.activity).toBe('Resumed — ready')
+    expect(reopened.createdAt).toBe(1_000)
+    expect(reopened.updatedAt).toBe(2_000)
+    expect(reopened.lastSeq).toBe(resumedBatch.events[0].seq)
+    expect(reopened.messageCount).toBe(2)
+    expect(reopened.config?.resumed).toBe(true)
+    expect(reopened.config?.model).toBe('claude-sonnet-4-5')
+    expect(reopened.config?.launchCommand).toBe('claude --resume claude-sess-1')
+
+    // Continue working, record follow-up messages, exit again, then resume a second time.
+    db.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        { type: 'agent_status_changed', payload: { status: 'working' }, at: 2_100 },
+        {
+          type: 'agent_user_message',
+          payload: { text: 'Add tests too', turnId: 't2', sourceKey: 'claude:u2' },
+          at: 2_101,
+        },
+        {
+          type: 'agent_assistant_message',
+          payload: { text: 'Added tests.', turnId: 't2', sourceKey: 'claude:a2' },
+          at: 2_102,
+        },
+        { type: 'agent_exited', payload: { exitCode: 1, reason: 'terminated' }, at: 2_200 },
+      ],
+    })
+    const endedSecond = db.getCliAgent(agentId)!
+    expect(endedSecond.endedAt).toBe(2_200)
+    expect(endedSecond.exitCode).toBe(1)
+    expect(endedSecond.exitReason).toBe('terminated')
+    expect(endedSecond.status).toBe('idle')
+    expect(endedSecond.messageCount).toBe(4)
+
+    // Verify findCliAgentsByHarnessSession returns the ended record cleanly.
+    const found = db.findCliAgentsByHarnessSession('claude', 'claude-sess-1')
+    expect(found.map((r) => r.id)).toEqual([agentId])
+
+    // Pure event folder must converge 1:1 with SQLite projection across the entire stream.
+    const allEvents = db.streamEvents(agentId)
+    expect(allEvents.map((e) => e.seqInStream)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    let folded: CliAgentRecord | undefined
+    for (const ev of allEvents) {
+      folded = applyCliAgentEvent(folded, ev)
+    }
+    expect(folded).toEqual(endedSecond)
+
+    // Rebuild from events converges identically and preserves sync state & messages.
+    db.upsertSyncState({
+      agentId,
+      harnessId: 'claude',
+      transcriptPath: '/tmp/claude-sess-1.jsonl',
+      byteOffset: 420,
+      lineCount: 4,
+      lastTurnId: 't2',
+      parserVersion: 1,
+      updatedAt: 2_200,
+    })
+    db.rebuildCliAgentProjections()
+    expect(db.getCliAgent(agentId)).toEqual(endedSecond)
+    expect(db.listCliAgentMessages(agentId).messages.map((m) => m.text)).toEqual([
+      'Implement feature',
+      'First pass complete.',
+      'Add tests too',
+      'Added tests.',
+    ])
+    expect(db.getSyncState(agentId)).toMatchObject({ agentId, byteOffset: 420, lineCount: 4 })
+
+    // Crash recovery replay from a lagging watermark (before agent_resumed) converges identically.
+    db.rawDb.prepare('UPDATE cli_agents SET ended_at = 1010, exit_code = 0, exit_reason = ?, last_seq = 5 WHERE id = ?').run('stopped', agentId)
+    const recovered = db.recoverProjections()
+    expect(recovered.replayed).toBe(5)
+    expect(db.getCliAgent(agentId)).toEqual(endedSecond)
+  })
+})

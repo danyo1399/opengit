@@ -946,7 +946,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     mutating: true,
     promptSnippet: 'Resume a paused or ended CLI agent session (optionally sending an initial follow-up message)',
     description:
-      'Resume an ended/paused CLI agent session that has a recorded harnessSessionId and existing checkout folder. Preserves the original session record and starts a new linked session terminal referencing the same harness session.',
+      'Resume an ended/paused CLI agent session that has a recorded harnessSessionId and existing checkout folder. Reopens the existing session record and continues its event stream and transcript timeline in a new terminal.',
     parameters: {
       type: 'object',
       properties: {
@@ -974,8 +974,8 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         })
         const sanitizedConfig = sanitizeLaunchConfigForTool(result.config)
         const lines: string[] = [
-          `Resumed ${result.agentName} (${result.harnessId}) from ${cliAgentId}`,
-          `New cliAgentId: ${result.cliAgentId}`,
+          `Resumed ${result.agentName} (${result.harnessId})`,
+          `cliAgentId: ${result.cliAgentId}`,
           `terminalId: ${result.terminalId}`,
           `Checkout (cwd): ${result.cwd}`,
           ...(result.branch ? [`Branch: ${result.branch}`] : []),
@@ -985,7 +985,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         return {
           text: lines.join('\n'),
           repoPath: result.repoPath,
-          activityDetail: `Resumed ${result.agentName} (${cliAgentId} -> ${result.cliAgentId})`,
+          activityDetail: `Resumed ${result.agentName} (${result.cliAgentId})`,
           details: {
             cliAgentId: result.cliAgentId,
             previousCliAgentId: result.previousCliAgentId ?? cliAgentId,

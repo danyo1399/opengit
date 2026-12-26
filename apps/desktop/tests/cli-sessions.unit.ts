@@ -865,10 +865,57 @@ describe('renderer cliAgentsStore list/detail selectors, pagination, live append
     expect(selectSelectedCliAgent(store.getState())?.exitCode).toBe(0)
     expect(selectSelectedCliAgent(store.getState())?.exitReason).toBe('done')
 
+    // Live agent_resumed batch reopens the SAME session in place (clears exit/ended fields, preserves messages, appends new ones).
+    store.getState().receiveBatch({
+      fromSeq: 13,
+      events: [
+        {
+          seq: 14,
+          streamId: baseAgent.id,
+          seqInStream: 9,
+          type: 'agent_resumed',
+          payload: {
+            status: 'idle',
+            activity: 'Resumed — ready',
+          },
+          at: 6_000,
+        },
+        {
+          seq: 15,
+          streamId: baseAgent.id,
+          seqInStream: 10,
+          type: 'agent_user_message',
+          payload: { text: 'Sixth resumed', turnId: 't3', sourceKey: 'k6' },
+          at: 6_001,
+        },
+      ],
+    })
+    expect(messagesMock).toHaveBeenCalledTimes(1)
+    expect(Object.keys(store.getState().agents)).toEqual([baseAgent.id])
+    const reopenedInStore = selectSelectedCliAgent(store.getState())!
+    expect(reopenedInStore.endedAt).toBeNull()
+    expect(reopenedInStore.exitCode).toBeNull()
+    expect(reopenedInStore.exitReason).toBeNull()
+    expect(reopenedInStore.status).toBe('idle')
+    expect(reopenedInStore.activity).toBe('Resumed — ready')
+    expect(store.getState().detail.messages.map((m) => m.text)).toEqual([
+      'Third',
+      'Fourth',
+      'Fifth live',
+      'Sixth resumed',
+    ])
+
     // Load older messages prepends without dropping live appended message.
     await store.getState().loadOlderMessages({ pageSize: 2 })
     expect(messagesMock).toHaveBeenCalledTimes(2)
-    expect(store.getState().detail.messages.map((m) => m.text)).toEqual(['First', 'Second', 'Third', 'Fourth', 'Fifth live'])
+    expect(store.getState().detail.messages.map((m) => m.text)).toEqual([
+      'First',
+      'Second',
+      'Third',
+      'Fourth',
+      'Fifth live',
+      'Sixth resumed',
+    ])
     expect(store.getState().detail.hasOlder).toBe(false)
 
     // Degraded state handling.

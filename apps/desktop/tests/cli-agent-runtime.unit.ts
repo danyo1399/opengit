@@ -104,7 +104,7 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
         let cliAgentId: string | undefined
         if (agent?.harnessId || agent?.hooks) {
           const config = captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin')
-          const created = cliAgents.terminalHooks.createFromTerminal(id, {
+          const registrationInput = {
             cwd,
             repoPath: agent.repoPath ?? cwd,
             worktreePath: agent.worktreePath ?? null,
@@ -114,11 +114,15 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
             sessionName: agent.sessionName ?? null,
             harnessSessionId: agent.harnessSessionId ?? null,
             initialStatus: agent.initialStatus,
+            ...(agent.initialActivity !== undefined ? { activity: agent.initialActivity } : {}),
             config,
             origin: agent.launch?.origin,
             launchedByBotId: agent.launch?.launchedByBotId,
-          })
-          cliAgentId = created?.id
+          }
+          const registered = agent.resumeCliAgentId
+            ? cliAgents.terminalHooks.resumeFromTerminal(id, agent.resumeCliAgentId, registrationInput)
+            : cliAgents.terminalHooks.createFromTerminal(id, registrationInput)
+          cliAgentId = registered?.id
         }
         return {
           id,
@@ -630,23 +634,38 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
       cwd: h.repo.dir,
     })
 
-    // Resume session with an optional initial message!
+    // Resume session with an optional initial message -> reopens the SAME cli_agents record!
+    const messagesBeforeResume = await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)
+    expect(messagesBeforeResume.messages).toHaveLength(1)
+
     const resumed = await h.runtime.resumeSession({
       cliAgentId: started.cliAgentId,
       message: 'Please summarize what you changed',
       origin: 'bot',
       launchedByBotId: 'bot-flow',
     })
-    expect(resumed.cliAgentId).not.toBe(started.cliAgentId)
+    expect(resumed.cliAgentId).toBe(started.cliAgentId)
     expect(resumed.previousCliAgentId).toBe(started.cliAgentId)
     expect(resumed.resumed).toBe(true)
     expect(resumed.harnessSessionId).toBe('claude-sess-123')
     expect(resumed.messageSent).toBe(true)
+    expect(resumed.terminalId).not.toBe(started.terminalId)
 
-    // Original record preserved untouched as ended!
-    const original = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
-    expect(original?.endedAt).not.toBeNull()
-    expect(original?.exitReason).toBe('stopped')
+    // Still exactly one cli_agents row; original record is now live with exit fields cleared and history intact!
+    const allAfterResume = await h.cliAgents.cliAgentsApi.list()
+    expect(allAfterResume).toHaveLength(1)
+    const reopened = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(reopened?.endedAt).toBeNull()
+    expect(reopened?.exitCode).toBeNull()
+    expect(reopened?.exitReason).toBeNull()
+    expect(reopened?.status).toBe('idle')
+    expect(reopened?.config?.resumed).toBe(true)
+    expect(reopened?.messageCount).toBe(1)
+    expect((await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)).messages).toHaveLength(1)
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({
+      live: true,
+      terminalId: resumed.terminalId,
+    })
 
     // Saved paused list cleared while resumed terminal is active.
     expect(await h.savedSessions.list()).toHaveLength(0)
@@ -655,6 +674,80 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     await expect(
       h.runtime.resumeSession({ cliAgentId: resumed.cliAgentId, origin: 'bot', launchedByBotId: 'bot-flow' }),
     ).rejects.toMatchObject({ code: 'busy' })
+
+    // Stopping again marks the same record ended and re-persists paused session; resuming a second time still keeps one row!
+    const stopped2 = await h.runtime.stopSession(started.cliAgentId)
+    expect(stopped2.stopped).toBe(true)
+    expect(stopped2.resumable).toBe(true)
+    const endedAgain = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(endedAgain?.endedAt).not.toBeNull()
+    expect(endedAgain?.exitReason).toBe('stopped')
+    expect(await h.savedSessions.list()).toHaveLength(1)
+
+    const resumedAgain = await h.runtime.resumeSession({
+      cliAgentId: started.cliAgentId,
+      origin: 'bot',
+      launchedByBotId: 'bot-flow',
+    })
+    expect(resumedAgain.cliAgentId).toBe(started.cliAgentId)
+    expect(await h.cliAgents.cliAgentsApi.list()).toHaveLength(1)
+  })
+
+  it('resolves existing ended record when resuming from a savedSession descriptor and only creates a new record on legacy fallback', async () => {
+    const h = await createRuntimeHarness()
+
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Original task before pause',
+      sessionName: 'Paused work',
+      origin: 'user',
+    })
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-saved-99',
+    })
+    await h.runtime.stopSession(started.cliAgentId)
+
+    const savedList = await h.savedSessions.list()
+    expect(savedList).toHaveLength(1)
+
+    // Resume via savedSession descriptor (no cliAgentId supplied) -> must locate and reopen the existing record!
+    const resumedFromSaved = await h.runtime.resumeSession({
+      savedSession: { ...savedList[0], sessionName: 'Renamed while paused' },
+      origin: 'user',
+    })
+    expect(resumedFromSaved.cliAgentId).toBe(started.cliAgentId)
+    expect(resumedFromSaved.previousCliAgentId).toBe(started.cliAgentId)
+    expect(resumedFromSaved.sessionName).toBe('Renamed while paused')
+    expect(await h.cliAgents.cliAgentsApi.list()).toHaveLength(1)
+    expect(await h.savedSessions.list()).toHaveLength(0)
+
+    // Resuming the same savedSession again while live rejects with busy.
+    await expect(
+      h.runtime.resumeSession({ savedSession: savedList[0], origin: 'user' }),
+    ).rejects.toMatchObject({ code: 'busy' })
+
+    // Legacy savedSession descriptor with no matching cli_agents row creates one new record.
+    const legacyResumed = await h.runtime.resumeSession({
+      savedSession: {
+        id: 'legacy-term-1',
+        repoPath: h.repo.dir,
+        cwd: h.repo.dir,
+        agentId: 'claude',
+        agentName: 'Claude Code',
+        sessionId: 'claude-legacy-untracked',
+        task: 'Legacy session task',
+        sessionName: 'Legacy session',
+      },
+      origin: 'user',
+    })
+    expect(legacyResumed.cliAgentId).not.toBe(started.cliAgentId)
+    expect(legacyResumed.previousCliAgentId).toBeNull()
+    expect(legacyResumed.resumed).toBe(true)
+    expect(await h.cliAgents.cliAgentsApi.list()).toHaveLength(2)
   })
 
   it('enforces removeWorktree safety guards (main checkout, dirty, unmerged, running agents/chats) and cleans up everything with force while preserving history', async () => {

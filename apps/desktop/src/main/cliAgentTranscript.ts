@@ -162,6 +162,8 @@ export interface TranscriptReadChunkResult {
   nextLineCount: number
   nextTurnId: string | null
   nextPendingToolCalls?: PendingTranscriptToolCall[]
+  /** True when this read started from byte 0 (initial read, reset, or file shrink/rewrite). */
+  readFromStart?: boolean
   parseErrors: string[]
   error?: string
 }
@@ -1839,6 +1841,7 @@ export async function readTranscriptIncremental(
     nextLineCount: parsed.nextLineIndex,
     nextTurnId: parsed.nextTurnId,
     ...(parsed.nextPendingToolCalls !== undefined ? { nextPendingToolCalls: parsed.nextPendingToolCalls } : {}),
+    readFromStart: byteOffset === 0,
     parseErrors: parsed.parseErrors,
     ...(allUnparseable ? { error: `Failed to parse transcript ${resolvedPath}: ${parsed.parseErrors[0]}` } : {}),
   }

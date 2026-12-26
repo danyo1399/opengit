@@ -401,7 +401,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       notifyWaiters(agent.id, 'updated')
     },
     onSessionExited(agent: CliAgentRecord, terminalId: string) {
-      liveByAgentId.delete(agent.id)
+      if (liveByAgentId.get(agent.id)?.terminalId === terminalId) {
+        liveByAgentId.delete(agent.id)
+      }
       liveByTerminalId.delete(terminalId)
       persistPausedSessionIfResumable(agent, terminalId)
       suppressedSaveTerminals.delete(terminalId)
@@ -1105,6 +1107,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     let branch: string | null = null
     let task = ''
     let sessionName: string | undefined
+    let targetRecord: CliAgentRecord | null = null
     let previousCliAgentId: string | null = null
     let preferredAgentName: string | undefined
 
@@ -1131,6 +1134,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           { cliAgentId: sourceId, reason: resumableCheck.reason },
         )
       }
+      targetRecord = record
       previousCliAgentId = record.id
       harnessId = record.harnessId
       harnessSessionId = record.harnessSessionId!.trim()
@@ -1150,6 +1154,35 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       task = saved.task ?? ''
       sessionName = saved.sessionName
       preferredAgentName = saved.agentName
+
+      // Resolve an existing persisted record by (cwd, harnessId, harnessSessionId)
+      // (preferring the latest matching ended record) so resuming reopens the same session
+      // instead of creating a duplicate entry. Only fall back to creating a new record when
+      // no matching record exists (legacy / plain-terminal edge case).
+      if (harnessId.trim() && harnessSessionId && cwd.trim()) {
+        const candidates = deps.cliAgents
+          .findByHarnessSession(harnessId.trim(), harnessSessionId)
+          .filter((candidate) => sameCanonicalPath(candidate.cwd, cwd))
+        const liveMatch = candidates.find((candidate) => candidate.endedAt === null && isLiveTerminal(candidate.id))
+        if (liveMatch) {
+          throw new CliAgentRuntimeError(
+            'busy',
+            `CLI agent session "${liveMatch.id}" is already live. Use send_cli_agent_message instead of resume_cli_agent.`,
+            { cliAgentId: liveMatch.id, status: liveMatch.status, live: true },
+          )
+        }
+        const matched = candidates[0] ?? null
+        if (matched) {
+          targetRecord = matched
+          previousCliAgentId = matched.id
+          repoPath = matched.repoPath || repoPath
+          worktreePath = matched.worktreePath
+          branch = matched.branch
+          task = matched.task ?? task
+          sessionName = saved.sessionName?.trim() || matched.sessionName || undefined
+          preferredAgentName = matched.config?.agentName || saved.agentName
+        }
+      }
     } else {
       throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
     }
@@ -1197,6 +1230,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       sessionName: sessionName ?? null,
       harnessSessionId,
       initialStatus: 'idle',
+      initialActivity: resumedStatus.detail,
+      ...(targetRecord ? { resumeCliAgentId: targetRecord.id } : {}),
       launch: {
         agentName: displayName,
         setupCommands: [],
@@ -1233,6 +1268,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
 
     // Remove paused entry now that a live terminal owns (cwd, agentId, sessionId).
     await deps.savedSessions.removeByIdentity(cwd, known.id, harnessSessionId).catch(() => undefined)
+    if (input.savedSession?.cwd && input.savedSession.cwd !== cwd) {
+      await deps.savedSessions.removeByIdentity(input.savedSession.cwd, known.id, harnessSessionId).catch(() => undefined)
+    }
 
     const binding: LiveCliAgentBinding = {
       cliAgentId,
@@ -1255,6 +1293,10 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       liveActivity: resumedStatus.activity,
       liveDetail: resumedStatus.detail,
       liveUpdatedAt: resumedStatus.at,
+    }
+    const priorBinding = liveByAgentId.get(cliAgentId)
+    if (priorBinding && priorBinding.terminalId !== handle.id) {
+      liveByTerminalId.delete(priorBinding.terminalId)
     }
     liveByAgentId.set(cliAgentId, binding)
     liveByTerminalId.set(handle.id, binding)
@@ -1332,7 +1374,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const reason = options?.reason?.trim() || 'stopped'
     if (binding) {
       deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
-      liveByAgentId.delete(trimmedId)
+      if (liveByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
+        liveByAgentId.delete(trimmedId)
+      }
       liveByTerminalId.delete(binding.terminalId)
     }
 

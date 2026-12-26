@@ -363,4 +363,201 @@ fireHook('SessionEnd', { reason: 'completed' })
     expect(await app.page.getByTestId('cli-sessions-degraded-banner').innerText()).toContain('newer-version')
     await app.page.getByText('CLI sessions unavailable').waitFor()
   })
+
+  test('resuming a paused/ended session after restart reuses the same CLI Sessions entry, continues its transcript timeline, and updates saved-session visibility across lifecycle', async () => {
+    const gateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-resume-e2e-gate-'))
+    cleanups.push(() => fs.rm(gateDir, { recursive: true, force: true }))
+    const releaseResumeExit = path.join(gateDir, 'release-resume-exit.flag')
+
+    const resumableClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsAt = args.indexOf('--settings')
+if (settingsAt < 0) { console.error('started without settings'); process.exit(2) }
+const settings = JSON.parse(fs.readFileSync(args[settingsAt + 1], 'utf8'))
+const resumeAt = args.indexOf('--resume')
+const isResume = resumeAt >= 0
+const sessionId = isResume ? args[resumeAt + 1] : 'sess-e2e-resume-1'
+const transcriptDir = path.join(process.env.HOME, '.claude', 'projects', 'cli-resume-e2e')
+fs.mkdirSync(transcriptDir, { recursive: true })
+const transcriptPath = path.join(transcriptDir, sessionId + '.jsonl')
+const releaseFile = ${JSON.stringify(releaseResumeExit)}
+const appendLine = (obj) => fs.appendFileSync(transcriptPath, JSON.stringify(obj) + '\\n')
+const fireHook = (event, fields) => {
+  const hook = settings.hooks[event]?.[0]?.hooks?.[0]
+  if (!hook) return
+  const told = spawnSync(hook.command, hook.args ?? [], {
+    input: JSON.stringify({
+      session_id: sessionId,
+      cwd: process.cwd(),
+      transcript_path: transcriptPath,
+      hook_event_name: event,
+      ...fields,
+    }),
+    encoding: 'utf8',
+  })
+  if (told.status !== 0) {
+    console.error('hook failed for ' + event + ': ' + told.status + ' ' + told.stderr)
+    process.exit(4)
+  }
+}
+
+if (!isResume) {
+  fireHook('SessionStart', { source: 'startup' })
+  appendLine({ uuid: 'u-1', type: 'user', timestamp: '2026-12-26T11:00:00.000Z', message: { role: 'user', content: 'Initial task before restart' } })
+  fireHook('UserPromptSubmit', { prompt: 'Initial task before restart' })
+  spawnSync('sleep', ['0.2'])
+  appendLine({
+    uuid: 'a-1',
+    type: 'assistant',
+    timestamp: '2026-12-26T11:00:01.000Z',
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'FIRST_RUN_REPLY: Initial pass done.' }] },
+  })
+  fireHook('Stop', { last_assistant_message: 'FIRST_RUN_REPLY: Initial pass done.' })
+  spawnSync('sleep', ['0.2'])
+  fireHook('SessionEnd', { reason: 'completed' })
+} else {
+  fireHook('SessionStart', { source: 'resume' })
+  // Wait until E2E inspects the reopened live/Idle state and saved-session disappearance.
+  const deadline = Date.now() + 25000
+  while (!fs.existsSync(releaseFile) && Date.now() < deadline) {
+    spawnSync('sleep', ['0.15'])
+  }
+  appendLine({ uuid: 'u-2', type: 'user', timestamp: '2026-12-26T11:05:00.000Z', message: { role: 'user', content: 'Continue after restart' } })
+  fireHook('UserPromptSubmit', { prompt: 'Continue after restart' })
+  spawnSync('sleep', ['0.2'])
+  appendLine({
+    uuid: 'a-2',
+    type: 'assistant',
+    timestamp: '2026-12-26T11:05:01.000Z',
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'RESUMED_RUN_REPLY: Continued cleanly.' }] },
+  })
+  fireHook('Stop', { last_assistant_message: 'RESUMED_RUN_REPLY: Continued cleanly.' })
+  spawnSync('sleep', ['0.2'])
+  fireHook('SessionEnd', { reason: 'completed' })
+}
+`
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# cli sessions resume e2e\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), resumableClaude)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-cli-resume-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+
+    // Launch initial session in a worktree and let it complete (becoming ended + persisted as a paused saved session).
+    await app.page.getByRole('radio', { name: 'Agents' }).click()
+    await app.page.getByTestId('agents-view').waitFor()
+    await app.page.getByTestId('start-agent-session').click()
+    await app.page.getByTestId('session-prompt').waitFor()
+    await app.page.getByTestId('session-prompt').fill('Initial task before restart')
+    await app.page.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    let originalAgentId = ''
+    await waitFor(
+      async () => {
+        const snap = await app!.page.evaluate(() => window.opengit.invoke<CliAgentsSnapshot>('cliAgents.snapshot', []))
+        if (!snap.ok) return false
+        const ended = snap.value.agents.find((a) => a.endedAt !== null && a.messageCount >= 2 && a.harnessSessionId === 'sess-e2e-resume-1')
+        if (ended) originalAgentId = ended.id
+        return Boolean(ended)
+      },
+      (ok) => ok,
+      'initial session to finish and persist transcript',
+      25_000,
+    )
+
+    // Ensure saved paused session is persisted on disk before restarting.
+    const savedPath = path.join(userDataDir, 'saved-agent-sessions.json')
+    await waitFor(
+      async () => {
+        try {
+          const parsed = JSON.parse(await fs.readFile(savedPath, 'utf8')) as Array<{ sessionId: string }>
+          return parsed.some((s) => s.sessionId === 'sess-e2e-resume-1')
+        } catch {
+          return false
+        }
+      },
+      (ok) => ok,
+      'saved paused session to be persisted',
+      10_000,
+    )
+
+    // Restart app cleanly.
+    await app.close()
+    app = null
+
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+
+    // Paused session appears in Agents panel -> click it to resume!
+    const pausedRow = page.getByTestId('agent-session-paused').first()
+    await pausedRow.waitFor({ timeout: 15_000 })
+    await pausedRow.click()
+
+    // Saved paused session disappears while the resumed terminal is live.
+    await expect.poll(async () => page.getByTestId('agent-session-paused').count(), { timeout: 15_000 }).toBe(0)
+
+    // Open CLI Sessions view: must contain EXACTLY ONE session entry (same id), now live/Idle, with prior transcript intact!
+    await openCliSessionsFromMenu(app)
+    await expect.poll(async () => page.getByTestId('cli-session-row').count(), { timeout: 10_000 }).toBe(1)
+    await page.getByTestId('cli-session-row').first().click()
+    await page.getByTestId('cli-session-header').waitFor()
+    await expect.poll(async () => page.getByTestId('cli-session-detail-status').innerText(), { timeout: 10_000 }).toBe('Idle')
+    await page.getByTestId('cli-session-transcript').getByText('FIRST_RUN_REPLY: Initial pass done.').waitFor({ timeout: 10_000 })
+
+    // Verify DB snapshot still has exactly one record with the original id.
+    const liveSnap = await page.evaluate(() => window.opengit.invoke<CliAgentsSnapshot>('cliAgents.snapshot', []))
+    expect(liveSnap.ok).toBe(true)
+    if (liveSnap.ok) {
+      expect(liveSnap.value.agents.map((a) => a.id)).toEqual([originalAgentId])
+      expect(liveSnap.value.agents[0].endedAt).toBeNull()
+      expect(liveSnap.value.agents[0].config?.resumed).toBe(true)
+    }
+
+    // Release the resumed stand-in claude so it appends follow-up turn messages and exits.
+    await fs.writeFile(releaseResumeExit, 'go\n')
+
+    // Transcript continues seamlessly on the same timeline and transitions back to Ended with full message count!
+    await page.getByTestId('cli-session-transcript').getByText('RESUMED_RUN_REPLY: Continued cleanly.').waitFor({ timeout: 20_000 })
+    await expect.poll(async () => page.getByTestId('cli-session-detail-status').innerText(), { timeout: 15_000 }).toBe('Ended')
+    await expect.poll(async () => page.getByTestId('cli-session-row').count()).toBe(1)
+
+    const finalSnap = await page.evaluate(() => window.opengit.invoke<CliAgentsSnapshot>('cliAgents.snapshot', []))
+    expect(finalSnap.ok).toBe(true)
+    if (finalSnap.ok) {
+      expect(finalSnap.value.agents).toHaveLength(1)
+      expect(finalSnap.value.agents[0].id).toBe(originalAgentId)
+      expect(finalSnap.value.agents[0].endedAt).not.toBeNull()
+      expect(finalSnap.value.agents[0].messageCount).toBe(4)
+    }
+
+    // Saved paused session returns on exit because the session is still resumable!
+    await waitFor(
+      async () => {
+        try {
+          const parsed = JSON.parse(await fs.readFile(savedPath, 'utf8')) as Array<{ sessionId: string }>
+          return parsed.some((s) => s.sessionId === 'sess-e2e-resume-1')
+        } catch {
+          return false
+        }
+      },
+      (ok) => ok,
+      'saved paused session to return after resumed session exited',
+      10_000,
+    )
+  }, 120_000)
 })

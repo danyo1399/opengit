@@ -370,7 +370,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
         }
         if (turnStep === 9) {
           toolResults.push({ step: 'resume_agent', text: lastTool })
-          const match = /New cliAgentId:\s*(\S+)/.exec(lastTool)
+          const match = /cliAgentId:\s*(\S+)/.exec(lastTool)
           resumedAgentId = match?.[1] ?? ''
           turnStep = 10
           return {
@@ -512,7 +512,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     // Phase 2: stop, resume with message, remove_cli_worktree refused -> forced, start in main checkout, reject main removal.
     await sendBotMessage(page, 'PHASE_2_LIFECYCLE_AND_CLEANUP', 'PHASE_2_COMPLETE:')
     expect(resumedAgentId).toBeTruthy()
-    expect(resumedAgentId).not.toBe(worktreeAgentId)
+    expect(resumedAgentId).toBe(worktreeAgentId)
     expect(mainAgentId).toBeTruthy()
 
     const byStep2 = new Map(toolResults.map((r) => [r.step, r.text]))
@@ -526,20 +526,24 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(byStep2.get('start_main')).toContain('(main checkout)')
     expect(byStep2.get('remove_main_rejected')).toContain('Cannot remove the main repository checkout')
 
-    // Confirm worktree folder was removed while historical cli_agents records remain persisted!
+    // Confirm worktree folder was removed while historical cli_agents records remain persisted,
+    // and verify resume_cli_agent reused worktreeAgentId without creating an extra CLI Session row!
     expect(existsSync(worktreePath)).toBe(false)
     const preserved = await page.evaluate(
       async ({ id1, id2 }) => {
-        const a1 = (await window.opengit.invoke('cliAgents.get', [id1])) as { ok: boolean; value?: { id: string; endedAt: number | null } }
+        const a1 = (await window.opengit.invoke('cliAgents.get', [id1])) as { ok: boolean; value?: { id: string; endedAt: number | null; config?: { resumed?: boolean } | null } }
         const a2 = (await window.opengit.invoke('cliAgents.get', [id2])) as { ok: boolean; value?: { id: string; endedAt: number | null } }
-        return { a1: a1.value ?? null, a2: a2.value ?? null }
+        const all = (await window.opengit.invoke('cliAgents.list', [])) as { ok: boolean; value?: Array<{ id: string }> }
+        return { a1: a1.value ?? null, a2: a2.value ?? null, allIds: (all.value ?? []).map((item) => item.id) }
       },
-      { id1: worktreeAgentId, id2: resumedAgentId },
+      { id1: worktreeAgentId, id2: mainAgentId },
     )
     expect(preserved.a1?.id).toBe(worktreeAgentId)
     expect(preserved.a1?.endedAt).not.toBeNull()
-    expect(preserved.a2?.id).toBe(resumedAgentId)
+    expect(preserved.a1?.config?.resumed).toBe(true)
+    expect(preserved.a2?.id).toBe(mainAgentId)
     expect(preserved.a2?.endedAt).not.toBeNull()
+    expect(preserved.allIds.sort()).toEqual([worktreeAgentId, mainAgentId].sort())
   }, 120_000)
 
   test('wait_cli_agent, get_cli_agent, and list_cli_agents report ended/idle (never working) when a working CLI agent is stopped during wait', async () => {

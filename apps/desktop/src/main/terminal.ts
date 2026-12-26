@@ -423,20 +423,24 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
         let cliAgentId: string | undefined
         if (agent?.harnessId || agent?.hooks) {
           const config = captureLaunchConfigForTerminal(cwd, agent, status?.settings)
-          const created = cliAgents?.createFromTerminal(id, {
+          const registrationInput = {
             ...terminalContext,
             harnessId: agent.harnessId ?? 'custom',
             task: agent.task ?? null,
             sessionName: agent.sessionName ?? null,
             harnessSessionId: agent.harnessSessionId ?? null,
             initialStatus: agent.initialStatus,
+            ...(agent.initialActivity !== undefined ? { activity: agent.initialActivity } : {}),
             config,
             ...(agent.launch?.origin ? { origin: agent.launch.origin } : {}),
             ...(agent.launch?.launchedByBotId !== undefined
               ? { launchedByBotId: agent.launch.launchedByBotId }
               : {}),
-          })
-          cliAgentId = created?.id
+          }
+          const registered = agent.resumeCliAgentId
+            ? cliAgents?.resumeFromTerminal(id, agent.resumeCliAgentId, registrationInput)
+            : cliAgents?.createFromTerminal(id, registrationInput)
+          cliAgentId = registered?.id
         } else {
           cliAgents?.registerTerminalContext(id, terminalContext)
         }

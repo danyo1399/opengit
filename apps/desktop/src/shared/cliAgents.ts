@@ -83,6 +83,7 @@ export type CliAgentConversationEventType =
 export type CliAgentEventType =
   | 'agent_created'
   | 'agent_started'
+  | 'agent_resumed'
   | 'agent_status_changed'
   | 'agent_activity_updated'
   | 'agent_metadata_updated'
@@ -109,6 +110,25 @@ export interface AgentCreatedPayload {
 }
 
 export type AgentStartedPayload = Record<string, never>
+
+export interface AgentResumedPayload {
+  harnessId?: string
+  repoPath?: string
+  worktreePath?: string | null
+  cwd?: string
+  branch?: string | null
+  task?: string | null
+  sessionName?: string | null
+  harnessSessionId?: string | null
+  status?: CliAgentStatus
+  activity?: string | null
+  /** Updated frozen launch configuration snapshot (secret-redacted) reflecting the resumed launch. */
+  config?: CliAgentLaunchConfig | null
+  /** Optional launcher origin (`'user' | 'bot'`) for this resume. */
+  origin?: CliAgentLaunchOrigin
+  /** Optional bot ID that resumed this session. */
+  launchedByBotId?: string | null
+}
 
 export interface AgentStatusChangedPayload {
   status: CliAgentStatus
@@ -600,6 +620,54 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
   }
 }
 
+/**
+ * Merge an existing session's frozen launch configuration with a resumed launch's configuration,
+ * preserving initial launch details that resume does not re-specify (such as original model,
+ * setup commands, attachments, and custom command) while recording the latest resumed launch
+ * command, permissions, trust paths, hooks, origin, and `resumed: true`.
+ */
+export function mergeCliAgentResumedConfig(
+  existing: CliAgentLaunchConfig | null,
+  resumed: CliAgentLaunchConfig | null,
+): CliAgentLaunchConfig | null {
+  if (!resumed) {
+    return existing ? normalizeCliAgentLaunchConfig({ ...existing, resumed: true }) : null
+  }
+  if (!existing) {
+    return normalizeCliAgentLaunchConfig({ ...resumed, resumed: true })
+  }
+  const mergedModel = resumed.model ?? existing.model
+  const mergedOrigin = resumed.origin ?? existing.origin
+  const mergedLaunchedByBotId =
+    resumed.origin === 'bot'
+      ? (resumed.launchedByBotId ?? null)
+      : resumed.origin === 'user'
+        ? undefined
+        : existing.launchedByBotId
+
+  return normalizeCliAgentLaunchConfig({
+    harnessId: resumed.harnessId || existing.harnessId,
+    agentName: resumed.agentName || existing.agentName,
+    customCommand: resumed.customCommand ?? existing.customCommand,
+    customArgs: resumed.customArgs.length > 0 ? resumed.customArgs : existing.customArgs,
+    launchCommand: resumed.launchCommand ?? existing.launchCommand,
+    model: mergedModel,
+    usesDefaultModel: mergedModel === null,
+    allowAllTools: resumed.allowAllTools,
+    setupCommands: resumed.setupCommands.length > 0 ? resumed.setupCommands : existing.setupCommands,
+    trustPaths: resumed.trustPaths.length > 0 ? resumed.trustPaths : existing.trustPaths,
+    attachments: resumed.attachments.length > 0 ? resumed.attachments : existing.attachments,
+    task: resumed.task ?? existing.task,
+    sessionName: resumed.sessionName ?? existing.sessionName,
+    harnessSessionId: resumed.harnessSessionId ?? existing.harnessSessionId,
+    resumed: true,
+    hooksKind: resumed.hooksKind ?? existing.hooksKind,
+    hookSettingsCreated: resumed.hookSettingsCreated,
+    ...(mergedOrigin ? { origin: mergedOrigin } : {}),
+    ...(mergedLaunchedByBotId !== undefined ? { launchedByBotId: mergedLaunchedByBotId } : {}),
+  })
+}
+
 /** Extract the launcher origin (`'user' | 'bot' | null`) from a `CliAgentRecord`. */
 export function cliAgentOriginOf(agent: Pick<CliAgentRecord, 'config'>): CliAgentLaunchOrigin | null {
   return agent.config?.origin ?? null
@@ -1012,6 +1080,30 @@ export function applyCliAgentEvent(
       return {
         ...current,
         status: current.endedAt === null ? 'working' : 'idle',
+        updatedAt: event.at,
+        lastSeq: event.seq,
+      }
+    }
+    case 'agent_resumed': {
+      if (!current) return undefined
+      const status = isCliAgentStatus(payload.status) ? payload.status : 'idle'
+      const hasConfig = payload.config !== undefined || payload.launchConfig !== undefined
+      return {
+        ...current,
+        ...(typeof payload.harnessId === 'string' && payload.harnessId.trim() ? { harnessId: payload.harnessId.trim() } : {}),
+        ...(typeof payload.repoPath === 'string' && payload.repoPath.trim() ? { repoPath: payload.repoPath } : {}),
+        ...(payload.worktreePath !== undefined ? { worktreePath: nullableString(payload.worktreePath) } : {}),
+        ...(typeof payload.cwd === 'string' && payload.cwd.trim() ? { cwd: payload.cwd } : {}),
+        ...(payload.branch !== undefined ? { branch: nullableString(payload.branch) } : {}),
+        ...(payload.task !== undefined ? { task: nullableString(payload.task) } : {}),
+        ...(payload.sessionName !== undefined ? { sessionName: nullableString(payload.sessionName) } : {}),
+        ...(payload.harnessSessionId !== undefined ? { harnessSessionId: nullableString(payload.harnessSessionId) } : {}),
+        status,
+        activity: payload.activity !== undefined ? nullableString(payload.activity) : null,
+        ...(hasConfig ? { config: normalizeCliAgentLaunchConfig(payload.config ?? payload.launchConfig) } : {}),
+        endedAt: null,
+        exitCode: null,
+        exitReason: null,
         updatedAt: event.at,
         lastSeq: event.seq,
       }

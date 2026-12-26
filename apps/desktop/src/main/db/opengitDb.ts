@@ -723,6 +723,77 @@ export const cliAgentProjector: StreamProjector = {
         ).run(event.at, event.seq, event.streamId)
         return
       }
+      case 'agent_resumed': {
+        if (payload.status !== undefined && !isCliAgentStatus(payload.status)) {
+          throw new Error(`Invalid agent_resumed status "${String(payload.status)}" for stream "${event.streamId}".`)
+        }
+        const current = assertCliAgentRowExists(db, event.streamId, event.type)
+        const harnessId =
+          typeof payload.harnessId === 'string' && payload.harnessId.trim()
+            ? payload.harnessId.trim()
+            : String(current.harness_id)
+        const repoPath =
+          typeof payload.repoPath === 'string' && payload.repoPath.trim()
+            ? payload.repoPath
+            : String(current.repo_path)
+        const worktreePath =
+          payload.worktreePath !== undefined ? nullableString(payload.worktreePath) : nullableString(current.worktree_path)
+        const cwd =
+          typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : String(current.cwd)
+        const branch = payload.branch !== undefined ? nullableString(payload.branch) : nullableString(current.branch)
+        const task = payload.task !== undefined ? nullableString(payload.task) : nullableString(current.task)
+        const sessionName =
+          payload.sessionName !== undefined ? nullableString(payload.sessionName) : nullableString(current.session_name)
+        const harnessSessionId =
+          payload.harnessSessionId !== undefined
+            ? nullableString(payload.harnessSessionId)
+            : nullableString(current.harness_session_id)
+        const status: CliAgentStatus = isCliAgentStatus(payload.status) ? payload.status : 'idle'
+        const activity = payload.activity !== undefined ? nullableString(payload.activity) : null
+        const hasConfig = payload.config !== undefined || payload.launchConfig !== undefined
+        const configJson = hasConfig
+          ? (() => {
+              const normalized = normalizeCliAgentLaunchConfig(payload.config ?? payload.launchConfig)
+              return normalized ? JSON.stringify(normalized) : null
+            })()
+          : nullableString(current.config_json)
+        db.prepare(`
+          UPDATE cli_agents
+          SET harness_id = ?,
+              repo_path = ?,
+              worktree_path = ?,
+              cwd = ?,
+              branch = ?,
+              task = ?,
+              session_name = ?,
+              harness_session_id = ?,
+              status = ?,
+              activity = ?,
+              config_json = ?,
+              exit_code = NULL,
+              exit_reason = NULL,
+              ended_at = NULL,
+              updated_at = ?,
+              last_seq = ?
+          WHERE id = ?
+        `).run(
+          harnessId,
+          repoPath,
+          worktreePath,
+          cwd,
+          branch,
+          task,
+          sessionName,
+          harnessSessionId,
+          status,
+          activity,
+          configJson,
+          event.at,
+          event.seq,
+          event.streamId,
+        )
+        return
+      }
       case 'agent_status_changed': {
         if (!isCliAgentStatus(payload.status)) {
           throw new Error(
@@ -970,6 +1041,7 @@ export interface OpengitDb {
   recoverProjections(): { replayed: number }
   rebuildCliAgentProjections(): { replayed: number }
   getCliAgent(id: string): CliAgentRecord | null
+  findCliAgentsByHarnessSession(harnessId: string, harnessSessionId: string): CliAgentRecord[]
   listCliAgents(filter?: CliAgentListFilter): CliAgentRecord[]
   getCliAgentsSnapshot(filter?: CliAgentListFilter): { watermark: number; agents: CliAgentRecord[] }
   listCliAgentMessages(agentId: string, options?: CliAgentMessagesOptions): CliAgentMessagesPage
@@ -1026,6 +1098,16 @@ export function createOpengitDbHandle(
     ORDER BY seq_in_stream ASC
   `)
   const stmtGetCliAgent = db.prepare('SELECT * FROM cli_agents WHERE id = ?')
+  const stmtFindByHarnessSession = db.prepare(`
+    SELECT * FROM cli_agents
+    WHERE harness_id = ? AND harness_session_id = ?
+    ORDER BY
+      CASE WHEN ended_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+      COALESCE(ended_at, updated_at, created_at) DESC,
+      updated_at DESC,
+      created_at DESC,
+      id DESC
+  `)
   const stmtGetCliAgentMessage = db.prepare('SELECT * FROM cli_agent_messages WHERE agent_id = ? AND id = ?')
   const stmtGetSyncState = db.prepare('SELECT * FROM cli_agent_sync_state WHERE agent_id = ?')
   const stmtListSyncStates = db.prepare('SELECT * FROM cli_agent_sync_state ORDER BY updated_at DESC')
@@ -1309,6 +1391,12 @@ export function createOpengitDbHandle(
     getCliAgent(id) {
       const row = stmtGetCliAgent.get(id)
       return row ? rowToCliAgent(row) : null
+    },
+    findCliAgentsByHarnessSession(harnessId, harnessSessionId) {
+      const cleanHarness = harnessId.trim()
+      const cleanSession = harnessSessionId.trim()
+      if (!cleanHarness || !cleanSession) return []
+      return stmtFindByHarnessSession.all(cleanHarness, cleanSession).map(rowToCliAgent)
     },
     listCliAgents: queryCliAgents,
     getCliAgentsSnapshot(filter) {
