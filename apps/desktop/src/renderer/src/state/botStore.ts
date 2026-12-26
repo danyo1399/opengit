@@ -14,9 +14,14 @@ import {
   type AgentTranscript,
 } from '@shared/agentChat'
 import {
+  defaultBotBuiltinGroupCollapseState,
+  isBuiltinBotGroupId,
+  sortBotGroups,
   sortBotSummariesForList,
   type BotAttachmentRecord,
+  type BotBuiltinGroupCollapseState,
   type BotDetail,
+  type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotSummary,
@@ -36,6 +41,8 @@ export interface BotStoreState {
   paneOpen: boolean
   activeBotId: string | null
   bots: BotSummary[]
+  groups: BotGroup[]
+  builtinGroupCollapsed: BotBuiltinGroupCollapseState
   loaded: boolean
   loading: boolean
   error: string | null
@@ -73,6 +80,8 @@ export interface BotStoreState {
   showList: () => void
   syncBots: (payload: {
     bots: BotSummary[]
+    groups?: BotGroup[]
+    builtinGroupCollapsed?: BotBuiltinGroupCollapseState
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
@@ -82,6 +91,12 @@ export interface BotStoreState {
   createBot: (input: CreateBotInput) => Promise<BotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<BotSummary | null>
+  createGroup: (name?: string) => Promise<BotGroup | null>
+  renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
+  deleteGroup: (groupId: string) => Promise<boolean>
+  reorderGroups: (orderedIds: string[]) => Promise<BotGroup[] | null>
+  setGroupCollapsed: (groupId: string, collapsed: boolean) => Promise<boolean>
+  setBotGroup: (botId: string, groupId: string | null, options?: { unpin?: boolean }) => Promise<BotSummary | null>
   deleteBot: (botId: string) => Promise<void>
   sendPrompt: (botId: string, text: string, attachments?: AgentAttachment[]) => Promise<boolean>
   steerQueuedMessage: (botId: string, queueId: string) => Promise<void>
@@ -111,6 +126,8 @@ const INITIAL_STATE = {
   paneOpen: false,
   activeBotId: null as string | null,
   bots: [] as BotSummary[],
+  groups: [] as BotGroup[],
+  builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
   loaded: false,
   loading: false,
   error: null as string | null,
@@ -205,6 +222,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           const activeExists = !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
           return {
             bots: list.bots,
+            groups: sortBotGroups(list.groups ?? []),
+            builtinGroupCollapsed: list.builtinGroupCollapsed ?? defaultBotBuiltinGroupCollapseState(),
             models: list.models,
             defaultModel: list.defaultModel,
             defaultReasoningEffort: list.defaultReasoningEffort,
@@ -251,7 +270,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     showList: () => set({ activeBotId: null, error: null }),
 
-    syncBots: ({ bots, models, defaultModel, defaultReasoningEffort, degraded }) => {
+    syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, degraded }) => {
       set((state) => {
         const nextDegraded = degraded === undefined ? state.degraded : degraded
         const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
@@ -270,6 +289,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         }
         return {
           bots,
+          ...(groups !== undefined ? { groups: sortBotGroups(groups) } : {}),
+          ...(builtinGroupCollapsed !== undefined ? { builtinGroupCollapsed } : {}),
           ...(models !== undefined ? { models } : {}),
           ...(defaultModel !== undefined ? { defaultModel } : {}),
           ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
@@ -324,6 +345,128 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return updated
       } catch (cause) {
         toast('error', pinned ? 'Could not pin bot' : 'Could not unpin bot', errorMessage(cause))
+        return null
+      }
+    },
+
+    createGroup: async (name) => {
+      try {
+        const created = await api.bots.createGroup(name)
+        set((state) => ({
+          groups: sortBotGroups([...state.groups.filter((g) => g.id !== created.id), created]),
+        }))
+        return created
+      } catch (cause) {
+        toast('error', 'Could not create section', errorMessage(cause))
+        return null
+      }
+    },
+
+    renameGroup: async (groupId, name) => {
+      const prevGroups = get().groups
+      try {
+        const updated = await api.bots.renameGroup(groupId, name)
+        set((state) => ({
+          groups: sortBotGroups(state.groups.map((g) => (g.id === groupId ? updated : g))),
+        }))
+        return updated
+      } catch (cause) {
+        set({ groups: prevGroups })
+        toast('error', 'Could not rename section', errorMessage(cause))
+        return null
+      }
+    },
+
+    deleteGroup: async (groupId) => {
+      const prevGroups = get().groups
+      const prevBots = get().bots
+      set((state) => ({
+        groups: state.groups
+          .filter((g) => g.id !== groupId)
+          .map((g, idx) => ({ ...g, position: idx })),
+        bots: state.bots.map((bot) => (bot.groupId === groupId ? { ...bot, groupId: null } : bot)),
+      }))
+      try {
+        await api.bots.deleteGroup(groupId)
+        return true
+      } catch (cause) {
+        set({ groups: prevGroups, bots: prevBots })
+        toast('error', 'Could not delete section', errorMessage(cause))
+        return false
+      }
+    },
+
+    reorderGroups: async (orderedIds) => {
+      const prevGroups = get().groups
+      const byId = new Map(prevGroups.map((g) => [g.id, g]))
+      const optimistic: BotGroup[] = []
+      for (let i = 0; i < orderedIds.length; i++) {
+        const found = byId.get(orderedIds[i])
+        if (found) optimistic.push({ ...found, position: i })
+      }
+      if (optimistic.length === prevGroups.length) {
+        set({ groups: optimistic })
+      }
+      try {
+        const updated = await api.bots.reorderGroups(orderedIds)
+        set({ groups: sortBotGroups(updated) })
+        return updated
+      } catch (cause) {
+        set({ groups: prevGroups })
+        toast('error', 'Could not reorder sections', errorMessage(cause))
+        return null
+      }
+    },
+
+    setGroupCollapsed: async (groupId, collapsed) => {
+      const prevGroups = get().groups
+      const prevBuiltin = get().builtinGroupCollapsed
+      if (isBuiltinBotGroupId(groupId)) {
+        set((state) => ({
+          builtinGroupCollapsed: {
+            ...state.builtinGroupCollapsed,
+            [groupId]: collapsed,
+          },
+        }))
+      } else {
+        set((state) => ({
+          groups: state.groups.map((g) => (g.id === groupId ? { ...g, collapsed } : g)),
+        }))
+      }
+      try {
+        await api.bots.setGroupCollapsed(groupId, collapsed)
+        return true
+      } catch (cause) {
+        set({ groups: prevGroups, builtinGroupCollapsed: prevBuiltin })
+        toast('error', 'Could not update section', errorMessage(cause))
+        return false
+      }
+    },
+
+    setBotGroup: async (botId, groupId, options) => {
+      const prevBots = get().bots
+      set((state) => ({
+        bots: sortBotSummariesForList(
+          state.bots.map((bot) =>
+            bot.id === botId
+              ? {
+                  ...bot,
+                  groupId,
+                  ...(options?.unpin ? { pinned: false } : {}),
+                }
+              : bot,
+          ),
+        ),
+      }))
+      try {
+        const updated = await api.bots.setBotGroup(botId, groupId, options)
+        set((state) => ({
+          bots: sortBotSummariesForList(state.bots.map((bot) => (bot.id === botId ? updated : bot))),
+        }))
+        return updated
+      } catch (cause) {
+        set({ bots: prevBots })
+        toast('error', 'Could not move bot', errorMessage(cause))
         return null
       }
     },

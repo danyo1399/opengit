@@ -36,9 +36,14 @@ import {
 } from '../shared/botAiExchanges'
 import {
   BOT_RULE_MAX_PER_BOT,
+  botGroupNameError,
   botMessagePreview,
+  defaultBotBuiltinGroupCollapseState,
   formatAttachmentSummaryPreview,
+  isBuiltinBotGroupId,
   isValidBotKnowledgeKind,
+  isValidCustomBotGroupId,
+  nextDefaultBotGroupName,
   normalizeSkillNameKey,
   parseBotSettingsJson,
   parseMessageChain,
@@ -52,6 +57,8 @@ import {
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotAttachmentSearchHit,
+  type BotBuiltinGroupCollapseState,
+  type BotGroup,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
   type BotMessageKind,
@@ -92,6 +99,7 @@ export interface BotRecord {
   id: string
   name: string
   parentBotId: string | null
+  groupId: string | null
   createdAt: number
   updatedAt: number
   profile: string
@@ -235,7 +243,7 @@ export interface InsertBotAiExchangeInput {
   responseEstTokens: number
 }
 
-export const BOTS_SCHEMA_VERSION = 16
+export const BOTS_SCHEMA_VERSION = 17
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -271,11 +279,15 @@ function serializeMcpServersJson(names: readonly string[] | null | undefined): s
 
 function rowToBotRecord(row: Record<string, unknown>): BotRecord {
   const reasoning = validReasoningEffort(row.reasoning_effort) ?? null
+  const parentBotId =
+    typeof row.parent_bot_id === 'string' && row.parent_bot_id.trim() ? row.parent_bot_id.trim() : null
+  const groupId =
+    parentBotId === null && typeof row.group_id === 'string' && row.group_id.trim() ? row.group_id.trim() : null
   return {
     id: String(row.id),
     name: String(row.name),
-    parentBotId:
-      typeof row.parent_bot_id === 'string' && row.parent_bot_id.trim() ? row.parent_bot_id.trim() : null,
+    parentBotId,
+    groupId,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     profile: String(row.profile ?? ''),
@@ -291,6 +303,19 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     pinned: Number(row.pinned ?? 0) !== 0,
   }
 }
+
+function rowToBotGroup(row: Record<string, unknown>): BotGroup {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    position: Number(row.position ?? 0),
+    collapsed: Number(row.collapsed ?? 0) !== 0,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  }
+}
+
+const BUILTIN_GROUP_COLLAPSED_KEY_PREFIX = 'builtin_group_collapsed:'
 
 function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
   return {
@@ -729,8 +754,9 @@ export interface BotsDb {
   listChildBots(parentBotId: string): BotRecord[]
   getBot(id: string): BotRecord | null
   insertBot(
-    bot: Omit<BotRecord, 'parentBotId' | 'pinned' | 'mcpServers'> & {
+    bot: Omit<BotRecord, 'parentBotId' | 'groupId' | 'pinned' | 'mcpServers'> & {
       parentBotId?: string | null
+      groupId?: string | null
       pinned?: boolean
       mcpServers?: string[]
     },
@@ -753,6 +779,15 @@ export interface BotsDb {
     },
   ): BotRecord | null
   setBotPinned(id: string, pinned: boolean, now?: number): BotRecord | null
+  listGroups(): BotGroup[]
+  getGroup(id: string): BotGroup | null
+  createGroup(input: { id: string; name?: string; now?: number }): BotGroup
+  renameGroup(id: string, name: string, now?: number): BotGroup
+  deleteGroup(id: string): { deleted: boolean; ungroupedBotIds: string[] }
+  reorderGroups(orderedIds: readonly string[], now?: number): BotGroup[]
+  getBuiltinGroupCollapsed(): BotBuiltinGroupCollapseState
+  setGroupCollapsed(id: string, collapsed: boolean, now?: number): BotGroup | BotBuiltinGroupCollapseState
+  setBotGroup(botId: string, groupId: string | null, options?: { unpin?: boolean; now?: number }): BotRecord
   incrementUnread(id: string, updatedAt: number): void
   clearUnread(id: string): boolean
   deleteBot(id: string): boolean
@@ -1287,6 +1322,36 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 17,
+    description:
+      'Add bot_groups table, bot_ui_state table for built-in section collapse state, and nullable bots.group_id FK',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_groups (
+          id         TEXT PRIMARY KEY,
+          name       TEXT NOT NULL,
+          position   INTEGER NOT NULL,
+          collapsed  INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_groups_name_nocase
+          ON bot_groups(name COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_bot_groups_position
+          ON bot_groups(position, created_at, id);
+        CREATE TABLE IF NOT EXISTS bot_ui_state (
+          key        TEXT PRIMARY KEY,
+          value      TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `)
+      if (!hasColumn(db, 'bots', 'group_id')) {
+        db.exec('ALTER TABLE bots ADD COLUMN group_id TEXT REFERENCES bot_groups(id) ON DELETE SET NULL;')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_bots_group_id ON bots(group_id);')
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1343,9 +1408,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, parent_bot_id, created_at, updated_at, profile, model, reasoning_effort,
+      id, name, parent_bot_id, group_id, created_at, updated_at, profile, model, reasoning_effort,
       settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -1364,6 +1429,33 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     WHERE id = ?
   `)
   const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
+  const stmtSetBotGroup = db.prepare('UPDATE bots SET group_id = ? WHERE id = ?')
+  const stmtSetBotGroupAndUnpin = db.prepare('UPDATE bots SET group_id = ?, pinned = 0 WHERE id = ?')
+  const stmtListBotIdsInGroup = db.prepare('SELECT id FROM bots WHERE group_id = ?')
+  const stmtListGroups = db.prepare(
+    'SELECT id, name, position, collapsed, created_at, updated_at FROM bot_groups ORDER BY position ASC, created_at ASC, id ASC',
+  )
+  const stmtGetGroup = db.prepare(
+    'SELECT id, name, position, collapsed, created_at, updated_at FROM bot_groups WHERE id = ?',
+  )
+  const stmtFindGroupByNameNocase = db.prepare(
+    'SELECT id, name FROM bot_groups WHERE name = ? COLLATE NOCASE LIMIT 1',
+  )
+  const stmtNextGroupPosition = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM bot_groups')
+  const stmtInsertGroup = db.prepare(`
+    INSERT INTO bot_groups (id, name, position, collapsed, created_at, updated_at)
+    VALUES (?, ?, ?, 0, ?, ?)
+  `)
+  const stmtRenameGroup = db.prepare('UPDATE bot_groups SET name = ?, updated_at = ? WHERE id = ?')
+  const stmtSetGroupCollapsed = db.prepare('UPDATE bot_groups SET collapsed = ?, updated_at = ? WHERE id = ?')
+  const stmtUpdateGroupPosition = db.prepare('UPDATE bot_groups SET position = ?, updated_at = ? WHERE id = ?')
+  const stmtDeleteGroup = db.prepare('DELETE FROM bot_groups WHERE id = ?')
+  const stmtGetUiState = db.prepare('SELECT value FROM bot_ui_state WHERE key = ?')
+  const stmtSetUiState = db.prepare(`
+    INSERT INTO bot_ui_state (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `)
   const stmtDeleteBot = db.prepare('DELETE FROM bots WHERE id = ?')
   const stmtIncrementUnread = db.prepare('UPDATE bots SET unread = unread + 1, updated_at = ? WHERE id = ?')
   const stmtClearUnread = db.prepare('UPDATE bots SET unread = 0 WHERE id = ? AND unread > 0')
@@ -1787,10 +1879,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       return row ? rowToBotRecord(row) : null
     },
     insertBot(bot) {
+      const parentBotId = bot.parentBotId ?? null
+      const groupId = parentBotId === null ? (bot.groupId ?? null) : null
       stmtInsertBot.run(
         bot.id,
         bot.name,
-        bot.parentBotId ?? null,
+        parentBotId,
+        groupId,
         bot.createdAt,
         bot.updatedAt,
         bot.profile,
@@ -1852,6 +1947,167 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       stmtSetBotPinned.run(pinned ? 1 : 0, id)
       const updated = stmtGetBot.get(id)
       return updated ? rowToBotRecord(updated) : null
+    },
+    listGroups() {
+      return stmtListGroups.all().map(rowToBotGroup)
+    },
+    getGroup(id) {
+      const row = stmtGetGroup.get(id)
+      return row ? rowToBotGroup(row) : null
+    },
+    createGroup(input) {
+      const id = input.id.trim()
+      if (!isValidCustomBotGroupId(id)) {
+        throw new Error('Invalid section identifier.')
+      }
+      const ts = Math.floor(input.now ?? Date.now())
+      return withTransaction(db, () => {
+        const existing = stmtListGroups.all().map(rowToBotGroup)
+        let resolvedName: string
+        if (input.name === undefined) {
+          resolvedName = nextDefaultBotGroupName(existing.map((group) => group.name))
+        } else {
+          resolvedName = input.name.trim()
+          const err = botGroupNameError(resolvedName)
+          if (err) throw new Error(err)
+          const conflict = stmtFindGroupByNameNocase.get(resolvedName)
+          if (conflict) {
+            throw new Error(`A section named "${String(conflict.name)}" already exists.`)
+          }
+        }
+        const nextPosRow = stmtNextGroupPosition.get()
+        const position = Number(nextPosRow?.next_pos ?? 0)
+        stmtInsertGroup.run(id, resolvedName, position, ts, ts)
+        const created = stmtGetGroup.get(id)
+        if (!created) throw new Error('Failed to create section.')
+        return rowToBotGroup(created)
+      })
+    },
+    renameGroup(id, name, nowTs) {
+      if (isBuiltinBotGroupId(id)) {
+        throw new Error('Built-in sections cannot be renamed.')
+      }
+      const trimmed = name.trim()
+      const err = botGroupNameError(trimmed)
+      if (err) throw new Error(err)
+      const ts = Math.floor(nowTs ?? Date.now())
+      return withTransaction(db, () => {
+        const existing = stmtGetGroup.get(id)
+        if (!existing) throw new Error('That section no longer exists.')
+        const conflict = stmtFindGroupByNameNocase.get(trimmed)
+        if (conflict && String(conflict.id) !== id) {
+          throw new Error(`A section named "${String(conflict.name)}" already exists.`)
+        }
+        stmtRenameGroup.run(trimmed, ts, id)
+        const updated = stmtGetGroup.get(id)
+        if (!updated) throw new Error('That section no longer exists.')
+        return rowToBotGroup(updated)
+      })
+    },
+    deleteGroup(id) {
+      if (isBuiltinBotGroupId(id)) {
+        throw new Error('Built-in sections cannot be deleted.')
+      }
+      return withTransaction(db, () => {
+        const existing = stmtGetGroup.get(id)
+        if (!existing) return { deleted: false, ungroupedBotIds: [] }
+        const ungroupedBotIds = stmtListBotIdsInGroup.all(id).map((row) => String(row.id))
+        stmtDeleteGroup.run(id)
+        // Re-densify remaining custom group positions deterministically.
+        const remaining = stmtListGroups.all().map(rowToBotGroup)
+        for (let idx = 0; idx < remaining.length; idx++) {
+          if (remaining[idx].position !== idx) {
+            stmtUpdateGroupPosition.run(idx, remaining[idx].updatedAt, remaining[idx].id)
+          }
+        }
+        return { deleted: true, ungroupedBotIds }
+      })
+    },
+    reorderGroups(orderedIds, nowTs) {
+      const ts = Math.floor(nowTs ?? Date.now())
+      return withTransaction(db, () => {
+        const existing = stmtListGroups.all().map(rowToBotGroup)
+        const existingIds = new Set(existing.map((group) => group.id))
+        if (orderedIds.length !== existing.length) {
+          throw new Error('Reorder requires a complete permutation of all custom sections.')
+        }
+        const seen = new Set<string>()
+        for (const rawId of orderedIds) {
+          const id = typeof rawId === 'string' ? rawId.trim() : ''
+          if (!id || isBuiltinBotGroupId(id)) {
+            throw new Error('Built-in sections cannot be reordered.')
+          }
+          if (seen.has(id)) {
+            throw new Error('Reorder list contains duplicate section IDs.')
+          }
+          if (!existingIds.has(id)) {
+            throw new Error('Reorder list contains an unknown section ID.')
+          }
+          seen.add(id)
+        }
+        for (let idx = 0; idx < orderedIds.length; idx++) {
+          const id = orderedIds[idx].trim()
+          stmtUpdateGroupPosition.run(idx, ts, id)
+        }
+        return stmtListGroups.all().map(rowToBotGroup)
+      })
+    },
+    getBuiltinGroupCollapsed() {
+      const defaults = defaultBotBuiltinGroupCollapseState()
+      const pinnedRow = stmtGetUiState.get(`${BUILTIN_GROUP_COLLAPSED_KEY_PREFIX}pinned`)
+      const ungroupedRow = stmtGetUiState.get(`${BUILTIN_GROUP_COLLAPSED_KEY_PREFIX}ungrouped`)
+      return {
+        pinned: pinnedRow ? String(pinnedRow.value) === '1' : defaults.pinned,
+        ungrouped: ungroupedRow ? String(ungroupedRow.value) === '1' : defaults.ungrouped,
+      }
+    },
+    setGroupCollapsed(id, collapsed, nowTs) {
+      const ts = Math.floor(nowTs ?? Date.now())
+      if (isBuiltinBotGroupId(id)) {
+        stmtSetUiState.run(`${BUILTIN_GROUP_COLLAPSED_KEY_PREFIX}${id}`, collapsed ? '1' : '0', ts)
+        const defaults = defaultBotBuiltinGroupCollapseState()
+        const pinnedRow = stmtGetUiState.get(`${BUILTIN_GROUP_COLLAPSED_KEY_PREFIX}pinned`)
+        const ungroupedRow = stmtGetUiState.get(`${BUILTIN_GROUP_COLLAPSED_KEY_PREFIX}ungrouped`)
+        return {
+          pinned: pinnedRow ? String(pinnedRow.value) === '1' : defaults.pinned,
+          ungrouped: ungroupedRow ? String(ungroupedRow.value) === '1' : defaults.ungrouped,
+        }
+      }
+      const existing = stmtGetGroup.get(id)
+      if (!existing) throw new Error('That section no longer exists.')
+      stmtSetGroupCollapsed.run(collapsed ? 1 : 0, ts, id)
+      const updated = stmtGetGroup.get(id)
+      if (!updated) throw new Error('That section no longer exists.')
+      return rowToBotGroup(updated)
+    },
+    setBotGroup(botId, groupId, options = {}) {
+      return withTransaction(db, () => {
+        const existingRow = stmtGetBot.get(botId)
+        if (!existingRow) throw new Error('That bot no longer exists.')
+        const existing = rowToBotRecord(existingRow)
+        if (existing.parentBotId !== null) {
+          throw new Error('Sub-bots cannot be assigned to sections.')
+        }
+        let targetGroupId: string | null = null
+        if (groupId !== null) {
+          const trimmed = groupId.trim()
+          if (!trimmed || isBuiltinBotGroupId(trimmed)) {
+            throw new Error('Cannot assign a bot directly to a built-in section.')
+          }
+          if (!stmtGetGroup.get(trimmed)) {
+            throw new Error('That section no longer exists.')
+          }
+          targetGroupId = trimmed
+        }
+        if (options.unpin) {
+          stmtSetBotGroupAndUnpin.run(targetGroupId, botId)
+        } else {
+          stmtSetBotGroup.run(targetGroupId, botId)
+        }
+        const updatedRow = stmtGetBot.get(botId)
+        if (!updatedRow) throw new Error('That bot no longer exists.')
+        return rowToBotRecord(updatedRow)
+      })
     },
     incrementUnread(id, updatedAt) {
       stmtIncrementUnread.run(updatedAt, id)

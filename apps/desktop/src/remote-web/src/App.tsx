@@ -23,11 +23,14 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowUp,
   BookOpen,
   BotMessageSquare,
   Camera,
+  Check,
   CheckCheck,
   ChevronDown,
+  ChevronRight,
   Clock,
   CornerDownRight,
   Download,
@@ -35,6 +38,9 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderInput,
+  FolderPlus,
+  GripVertical,
   KeyRound,
   LoaderCircle,
   LogOut,
@@ -65,11 +71,20 @@ import {
   type MessageQuote,
 } from '@shared/agentChat'
 import {
+  BOT_GROUP_NAME_MAX_CHARS,
+  botGroupNameError,
+  buildBotListViewModel,
+  BUILTIN_BOT_GROUP_PINNED,
+  BUILTIN_BOT_GROUP_UNGROUPED,
   formatBotMessageTime,
   formatPinAttributionLabel,
+  moveBotGroupInOrder,
+  reorderBotGroupIds,
+  type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotMessageSearchHit,
+  type BotRenderSection,
 } from '@shared/bots'
 import type {
   RemoteWebAttachmentRecord,
@@ -315,6 +330,13 @@ function LoginScreen() {
   )
 }
 
+const REMOTE_BOT_DRAG_MIME = 'application/x-opengit-bot-id'
+const REMOTE_GROUP_DRAG_MIME = 'application/x-opengit-bot-group-id'
+
+type RemoteActiveDrag =
+  | { kind: 'bot'; botId: string; pinned: boolean; currentGroupId: string | null }
+  | { kind: 'group'; groupId: string }
+
 function BotListPanel({
   sidebarRef,
   zoomSheetOpen,
@@ -322,6 +344,7 @@ function BotListPanel({
   onNewBot,
   onEditBot,
   onDeleteBot,
+  onRequestDeleteGroup,
 }: {
   sidebarRef?: RefObject<HTMLElement | null>
   zoomSheetOpen: boolean
@@ -329,8 +352,11 @@ function BotListPanel({
   onNewBot: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
+  onRequestDeleteGroup: (group: BotGroup, botCount: number) => void
 }) {
   const bots = useRemoteBots((state) => state.bots)
+  const groups = useRemoteBots((state) => state.groups)
+  const builtinGroupCollapsed = useRemoteBots((state) => state.builtinGroupCollapsed)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const loaded = useRemoteBots((state) => state.loaded)
   const error = useRemoteBots((state) => state.error)
@@ -342,10 +368,248 @@ function BotListPanel({
   const zoomPercent = useRemoteBots((state) => state.zoomPercent)
   const openBot = useRemoteBots((state) => state.openBot)
   const setBotPinned = useRemoteBots((state) => state.setBotPinned)
+  const createGroup = useRemoteBots((state) => state.createGroup)
+  const renameGroup = useRemoteBots((state) => state.renameGroup)
+  const reorderGroups = useRemoteBots((state) => state.reorderGroups)
+  const setGroupCollapsed = useRemoteBots((state) => state.setGroupCollapsed)
+  const setBotGroup = useRemoteBots((state) => state.setBotGroup)
   const markRead = useRemoteBots((state) => state.markRead)
   const setThemePreference = useRemoteBots((state) => state.setThemePreference)
+  const pushToast = useRemoteBots((state) => state.pushToast)
   const logout = useRemoteBots((state) => state.logout)
   const { canInstall, triggerInstall } = usePwaInstall()
+
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const renameInputRef = useRef<HTMLInputElement>(null)
+  const renameCommitGuardRef = useRef(false)
+  const [groupMenuTargetId, setGroupMenuTargetId] = useState<string | null>(null)
+  const [moveBotTargetId, setMoveBotTargetId] = useState<string | null>(null)
+
+  const activeDragRef = useRef<RemoteActiveDrag | null>(null)
+  const [dropTargetSectionId, setDropTargetSectionId] = useState<string | null>(null)
+  const [groupDropIndicator, setGroupDropIndicator] = useState<{
+    groupId: string
+    placement: 'before' | 'after'
+  } | null>(null)
+
+  const viewModel = useMemo(
+    () => buildBotListViewModel(bots, groups, builtinGroupCollapsed),
+    [bots, groups, builtinGroupCollapsed],
+  )
+  const botNameById = useMemo(() => new Map(bots.map((candidate) => [candidate.id, candidate.name])), [bots])
+  const customSections = useMemo(
+    () => viewModel.sections.filter((section) => section.kind === 'custom'),
+    [viewModel.sections],
+  )
+
+  useEffect(() => {
+    if (!renamingGroupId) return
+    const input = renameInputRef.current
+    if (!input) return
+    input.focus()
+    input.select()
+  }, [renamingGroupId])
+
+  useEffect(() => {
+    if (renamingGroupId && !groups.some((g) => g.id === renamingGroupId)) {
+      setRenamingGroupId(null)
+      setRenameDraft('')
+    }
+    if (groupMenuTargetId && !groups.some((g) => g.id === groupMenuTargetId)) {
+      setGroupMenuTargetId(null)
+    }
+  }, [groups, renamingGroupId, groupMenuTargetId])
+
+  useEffect(() => {
+    if (moveBotTargetId && !bots.some((b) => b.id === moveBotTargetId)) {
+      setMoveBotTargetId(null)
+    }
+  }, [bots, moveBotTargetId])
+
+  useEffect(() => {
+    if (!groupMenuTargetId && !moveBotTargetId) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setGroupMenuTargetId(null)
+      setMoveBotTargetId(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [groupMenuTargetId, moveBotTargetId])
+
+  const beginInlineRename = useCallback((group: BotGroup) => {
+    setGroupMenuTargetId(null)
+    renameCommitGuardRef.current = false
+    setRenamingGroupId(group.id)
+    setRenameDraft(group.name)
+  }, [])
+
+  const cancelInlineRename = useCallback(() => {
+    renameCommitGuardRef.current = true
+    setRenamingGroupId(null)
+    setRenameDraft('')
+  }, [])
+
+  const commitInlineRename = useCallback(
+    async (group: BotGroup, fromBlur = false) => {
+      if (renameCommitGuardRef.current) return
+      renameCommitGuardRef.current = true
+      const trimmed = renameDraft.trim()
+      setRenamingGroupId(null)
+      setRenameDraft('')
+      if (!trimmed) {
+        if (!fromBlur) {
+          pushToast('error', 'Could not rename section', 'Enter a name for the section.')
+        }
+        return
+      }
+      if (trimmed === group.name) return
+      const validationError = botGroupNameError(trimmed)
+      if (validationError) {
+        pushToast('error', 'Could not rename section', validationError)
+        return
+      }
+      await renameGroup(group.id, trimmed)
+    },
+    [renameDraft, renameGroup, pushToast],
+  )
+
+  const handleCreateSection = useCallback(async () => {
+    if (degraded) return
+    const created = await createGroup()
+    if (created) {
+      beginInlineRename(created)
+    }
+  }, [degraded, createGroup, beginInlineRename])
+
+  const handleMoveGroup = useCallback(
+    async (groupId: string, direction: 'up' | 'down') => {
+      const orderedIds = moveBotGroupInOrder(groups, groupId, direction)
+      if (!orderedIds) return
+      await reorderGroups(orderedIds)
+    },
+    [groups, reorderGroups],
+  )
+
+  const clearDragState = () => {
+    activeDragRef.current = null
+    setDropTargetSectionId(null)
+    setGroupDropIndicator(null)
+  }
+
+  const readActiveDrag = (event: DragEvent): RemoteActiveDrag | null => {
+    if (activeDragRef.current) return activeDragRef.current
+    const types = Array.from(event.dataTransfer?.types ?? [])
+    if (types.includes(REMOTE_GROUP_DRAG_MIME)) {
+      const groupId = event.dataTransfer.getData(REMOTE_GROUP_DRAG_MIME)
+      return { kind: 'group', groupId: groupId || '' }
+    }
+    if (types.includes(REMOTE_BOT_DRAG_MIME)) {
+      const botId = event.dataTransfer.getData(REMOTE_BOT_DRAG_MIME)
+      const found = bots.find((candidate) => candidate.id === botId)
+      if (found) {
+        return { kind: 'bot', botId: found.id, pinned: found.pinned, currentGroupId: found.groupId }
+      }
+      return { kind: 'bot', botId: botId || '', pinned: false, currentGroupId: null }
+    }
+    return null
+  }
+
+  const handleBotDragStart = (event: DragEvent, bot: RemoteWebBotSummary) => {
+    if (degraded || bot.parentBotId !== null) {
+      event.preventDefault()
+      return
+    }
+    activeDragRef.current = {
+      kind: 'bot',
+      botId: bot.id,
+      pinned: bot.pinned,
+      currentGroupId: bot.groupId,
+    }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(REMOTE_BOT_DRAG_MIME, bot.id)
+    event.dataTransfer.setData('text/plain', bot.id)
+  }
+
+  const handleGroupDragStart = (event: DragEvent, group: BotGroup) => {
+    if (degraded || renamingGroupId === group.id) {
+      event.preventDefault()
+      return
+    }
+    activeDragRef.current = { kind: 'group', groupId: group.id }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(REMOTE_GROUP_DRAG_MIME, group.id)
+    event.dataTransfer.setData('text/plain', group.id)
+  }
+
+  const handleSectionDragOver = (event: DragEvent, section: BotRenderSection<RemoteWebBotSummary>) => {
+    if (degraded) return
+    const drag = readActiveDrag(event)
+    if (!drag) return
+    if (drag.kind === 'bot') {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      if (dropTargetSectionId !== section.id) setDropTargetSectionId(section.id)
+      if (groupDropIndicator !== null) setGroupDropIndicator(null)
+      return
+    }
+    if (drag.kind === 'group' && section.kind === 'custom' && section.id !== drag.groupId) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+      if (groupDropIndicator?.groupId !== section.id || groupDropIndicator?.placement !== placement) {
+        setGroupDropIndicator({ groupId: section.id, placement })
+      }
+      if (dropTargetSectionId !== null) setDropTargetSectionId(null)
+    }
+  }
+
+  const handleSectionDrop = async (event: DragEvent, section: BotRenderSection<RemoteWebBotSummary>) => {
+    if (degraded) return
+    const drag = readActiveDrag(event)
+    if (!drag) return
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (drag.kind === 'bot') {
+      const botId = drag.botId || event.dataTransfer.getData(REMOTE_BOT_DRAG_MIME)
+      clearDragState()
+      if (!botId) return
+      const bot = bots.find((candidate) => candidate.id === botId)
+      if (!bot || bot.parentBotId !== null) return
+      if (section.kind === 'pinned') {
+        if (!bot.pinned) await setBotPinned(bot.id, true)
+        return
+      }
+      const targetGroupId = section.kind === 'custom' ? section.id : null
+      if (bot.pinned) {
+        await setBotGroup(bot.id, targetGroupId, { unpin: true })
+      } else if (bot.groupId !== targetGroupId) {
+        await setBotGroup(bot.id, targetGroupId)
+      }
+      return
+    }
+
+    if (drag.kind === 'group' && section.kind === 'custom') {
+      const sourceGroupId = drag.groupId || event.dataTransfer.getData(REMOTE_GROUP_DRAG_MIME)
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement: 'before' | 'after' =
+        groupDropIndicator?.groupId === section.id
+          ? groupDropIndicator.placement
+          : event.clientY < rect.top + rect.height / 2
+            ? 'before'
+            : 'after'
+      clearDragState()
+      if (!sourceGroupId || sourceGroupId === section.id) return
+      const orderedIds = reorderBotGroupIds(groups, sourceGroupId, section.id, placement)
+      if (orderedIds) {
+        await reorderGroups(orderedIds)
+      }
+    }
+  }
 
   const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
   const zoomLabel = `Display zoom (${formatZoomPercent(zoomPercent)})`
@@ -353,6 +617,158 @@ function BotListPanel({
   const toggleTheme = () => {
     setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
   }
+
+  const renderBotRow = (
+    bot: RemoteWebBotSummary,
+    options: { depth?: number; parentName?: string | null } = {},
+  ) => {
+    const depth = options.depth ?? 0
+    const preview = bot.compacting
+      ? 'Compacting…'
+      : bot.waitingApproval
+        ? 'Waiting for approval…'
+        : bot.busy
+          ? 'Working…'
+          : bot.lastMessage || 'No messages yet'
+    const timestamp = bot.lastMessageAt ?? bot.createdAt
+    const parentName =
+      options.parentName !== undefined
+        ? options.parentName
+        : bot.parentBotId
+          ? (botNameById.get(bot.parentBotId) ?? bot.parentBotId)
+          : null
+    const isSubBot = bot.parentBotId !== null
+    const isSelected = activeBotId === bot.id
+    return (
+      <li
+        key={bot.id}
+        className={cx(
+          'rw-bot-row',
+          bot.pinned && 'rw-bot-row--pinned',
+          isSelected && 'rw-bot-row--selected',
+          depth > 0 && 'rw-bot-row--sub-bot',
+          depth > 1 && 'rw-bot-row--sub-bot-deep',
+        )}
+        data-testid="bot-row"
+        data-bot-id={bot.id}
+        data-parent-bot-id={bot.parentBotId ?? ''}
+        data-group-id={bot.groupId ?? ''}
+        data-sub-bot={isSubBot ? 'true' : 'false'}
+        data-pinned={bot.pinned ? 'true' : 'false'}
+        data-busy={bot.busy ? 'true' : 'false'}
+        data-unread={String(bot.unread)}
+        draggable={!degraded && !isSubBot}
+        onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
+        onDragEnd={!isSubBot ? clearDragState : undefined}
+      >
+        <button
+          type="button"
+          className={cx('rw-bot-row__btn', bot.unread > 0 && 'rw-bot-row__btn--unread')}
+          onClick={() => void openBot(bot.id)}
+        >
+          <BotAvatar bot={bot} size="md" />
+          <span className="rw-bot-row__content">
+            <span className="rw-bot-row__top">
+              <span className="rw-bot-row__name-wrap">
+                {bot.pinned && (
+                  <Pin className="rw-icon-xs rw-pin-icon" aria-label="Pinned" data-testid="bot-pin-indicator" />
+                )}
+                <span className="rw-bot-row__name" title={bot.name}>
+                  {bot.name}
+                </span>
+              </span>
+              <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
+            </span>
+            {parentName && (
+              <span className="rw-parent-tag" data-testid="bot-parent-badge">
+                Sub-bot of {parentName}
+              </span>
+            )}
+            <span className="rw-bot-row__bottom">
+              <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
+                {preview}
+              </span>
+              {bot.unread > 0 && (
+                <span className="rw-unread-badge" data-testid="bot-unread-badge">
+                  {bot.unread > 99 ? '99+' : bot.unread}
+                </span>
+              )}
+            </span>
+          </span>
+        </button>
+        <div className="rw-bot-row__actions">
+          {bot.unread > 0 && (
+            <button
+              type="button"
+              className="rw-icon-btn"
+              aria-label={`Mark ${bot.name} as read`}
+              title="Mark read"
+              data-testid="bot-row-read-btn"
+              onClick={() => void markRead(bot.id)}
+            >
+              <CheckCheck className="rw-icon" aria-hidden />
+            </button>
+          )}
+          {!isSubBot && (
+            <button
+              type="button"
+              className="rw-icon-btn"
+              aria-label={`Move ${bot.name} to section`}
+              title="Move to section"
+              disabled={Boolean(degraded)}
+              data-testid="bot-row-move-section-btn"
+              onClick={() => setMoveBotTargetId(bot.id)}
+            >
+              <FolderInput className="rw-icon" aria-hidden />
+            </button>
+          )}
+          {!isSubBot && (
+            <button
+              type="button"
+              className="rw-icon-btn"
+              aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+              title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+              disabled={Boolean(degraded)}
+              data-testid="bot-row-pin-btn"
+              onClick={() => void setBotPinned(bot.id, !bot.pinned)}
+            >
+              {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label={`Edit ${bot.name}`}
+            title="Edit bot"
+            disabled={Boolean(degraded)}
+            data-testid="bot-row-edit-btn"
+            onClick={() => onEditBot(bot)}
+          >
+            <Pencil className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="rw-icon-btn rw-icon-btn--danger"
+            aria-label={`Delete ${bot.name}`}
+            title="Delete bot"
+            disabled={Boolean(degraded)}
+            data-testid="bot-row-delete-btn"
+            onClick={() => onDeleteBot(bot)}
+          >
+            <Trash2 className="rw-icon" aria-hidden />
+          </button>
+        </div>
+      </li>
+    )
+  }
+
+  const groupMenuSection = groupMenuTargetId
+    ? (customSections.find((section) => section.id === groupMenuTargetId) ?? null)
+    : null
+  const groupMenuIndex = groupMenuSection
+    ? customSections.findIndex((section) => section.id === groupMenuSection.id)
+    : -1
+  const moveBotTarget = moveBotTargetId ? (bots.find((candidate) => candidate.id === moveBotTargetId) ?? null) : null
 
   return (
     <aside ref={sidebarRef} className="rw-sidebar" data-testid="remote-bot-list-view">
@@ -365,6 +781,17 @@ function BotListPanel({
           </span>
         </div>
         <div className="rw-topbar__actions">
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label="New section"
+            title="New section"
+            disabled={Boolean(degraded)}
+            data-testid="bot-new-section"
+            onClick={() => void handleCreateSection()}
+          >
+            <FolderPlus className="rw-icon" aria-hidden />
+          </button>
           <button
             type="button"
             className="rw-btn rw-btn--primary rw-btn--sm"
@@ -442,7 +869,7 @@ function BotListPanel({
         {error && <div className="rw-banner rw-banner--danger">{error}</div>}
         {degraded ? null : !loaded ? (
           <div className="rw-empty">Loading bots…</div>
-        ) : bots.length === 0 ? (
+        ) : bots.length === 0 && groups.length === 0 ? (
           <div className="rw-empty">
             <strong>No bots yet</strong>
             <p>Create a persistent AI assistant for this profile.</p>
@@ -451,122 +878,342 @@ function BotListPanel({
               <span>New bot</span>
             </button>
           </div>
-        ) : (
+        ) : viewModel.isFlat ? (
           <ul className="rw-bot-list" data-testid="bots-list">
-            {bots.map((bot) => {
-              const preview = bot.compacting
-                ? 'Compacting…'
-                : bot.waitingApproval
-                  ? 'Waiting for approval…'
-                  : bot.busy
-                    ? 'Working…'
-                    : bot.lastMessage || 'No messages yet'
-              const timestamp = bot.lastMessageAt ?? bot.createdAt
-              const parentName = bot.parentBotId
-                ? (bots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId)
-                : null
-              const isSelected = activeBotId === bot.id
+            {viewModel.flatBots.map((bot) => renderBotRow(bot))}
+          </ul>
+        ) : (
+          <div className="rw-bot-sections" data-testid="bots-list">
+            {viewModel.sections.map((section) => {
+              const isCustom = section.kind === 'custom' && section.group !== null
+              const customIndex = isCustom ? customSections.findIndex((s) => s.id === section.id) : -1
+              const isRenaming = isCustom && renamingGroupId === section.id
+              const listDomId = `rw-bot-group-list-${section.id}`
+              const isDropTarget = dropTargetSectionId === section.id
+              const dropPlacement = groupDropIndicator?.groupId === section.id ? groupDropIndicator.placement : null
+
               return (
-                <li
-                  key={bot.id}
+                <section
+                  key={section.id}
                   className={cx(
-                    'rw-bot-row',
-                    bot.pinned && 'rw-bot-row--pinned',
-                    isSelected && 'rw-bot-row--selected',
+                    'rw-bot-group',
+                    section.collapsed && 'rw-bot-group--collapsed',
+                    isDropTarget && 'rw-bot-group--drop-target',
+                    dropPlacement === 'before' && 'rw-bot-group--drop-before',
+                    dropPlacement === 'after' && 'rw-bot-group--drop-after',
                   )}
-                  data-testid="bot-row"
-                  data-bot-id={bot.id}
-                  data-pinned={bot.pinned ? 'true' : 'false'}
-                  data-busy={bot.busy ? 'true' : 'false'}
-                  data-unread={String(bot.unread)}
+                  data-testid="bot-group"
+                  data-group-id={section.id}
+                  {...(section.builtin ? { 'data-builtin-group': section.builtin } : {})}
+                  data-collapsed={section.collapsed ? 'true' : 'false'}
+                  data-bot-count={String(section.totalBotCount)}
+                  data-drop-target={isDropTarget ? 'true' : 'false'}
+                  aria-label={section.name}
+                  onDragOver={(event) => handleSectionDragOver(event, section)}
+                  onDragLeave={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      if (dropTargetSectionId === section.id) setDropTargetSectionId(null)
+                      if (groupDropIndicator?.groupId === section.id) setGroupDropIndicator(null)
+                    }
+                  }}
+                  onDrop={(event) => void handleSectionDrop(event, section)}
                 >
-                  <button
-                    type="button"
-                    className={cx('rw-bot-row__btn', bot.unread > 0 && 'rw-bot-row__btn--unread')}
-                    onClick={() => void openBot(bot.id)}
-                  >
-                    <BotAvatar bot={bot} size="md" />
-                    <span className="rw-bot-row__content">
-                      <span className="rw-bot-row__top">
-                        <span className="rw-bot-row__name-wrap">
-                          {bot.pinned && (
-                            <Pin className="rw-icon-xs rw-pin-icon" aria-label="Pinned" data-testid="bot-pin-indicator" />
-                          )}
-                          <span className="rw-bot-row__name" title={bot.name}>
-                            {bot.name}
-                          </span>
-                        </span>
-                        <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
+                  <div className="rw-bot-group__header" data-testid="bot-group-header">
+                    {isCustom && (
+                      <span
+                        className="rw-bot-group__drag-handle"
+                        data-testid="bot-group-drag-handle"
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Reorder section ${section.name}`}
+                        title="Drag to reorder section"
+                        draggable={!degraded && !isRenaming}
+                        onDragStart={(event) => handleGroupDragStart(event, section.group!)}
+                        onDragEnd={clearDragState}
+                        onKeyDown={(event) => {
+                          if (degraded) return
+                          if (event.key === 'ArrowUp' && customIndex > 0) {
+                            event.preventDefault()
+                            void handleMoveGroup(section.id, 'up')
+                          } else if (event.key === 'ArrowDown' && customIndex < customSections.length - 1) {
+                            event.preventDefault()
+                            void handleMoveGroup(section.id, 'down')
+                          }
+                        }}
+                      >
+                        <GripVertical className="rw-icon-xs" aria-hidden />
                       </span>
-                      {parentName && (
-                        <span className="rw-parent-tag" data-testid="bot-parent-badge">
-                          Sub-bot of {parentName}
+                    )}
+                    {isRenaming && section.group ? (
+                      <div className="rw-bot-group__rename-wrap">
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          className="rw-bot-group__rename-input"
+                          data-testid="bot-group-rename-input"
+                          aria-label="Rename section"
+                          value={renameDraft}
+                          maxLength={BOT_GROUP_NAME_MAX_CHARS}
+                          onChange={(event) => setRenameDraft(event.target.value)}
+                          onBlur={() => void commitInlineRename(section.group!, true)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              void commitInlineRename(section.group!, false)
+                            } else if (event.key === 'Escape') {
+                              event.preventDefault()
+                              cancelInlineRename()
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rw-bot-group__toggle"
+                        data-testid="bot-group-collapse"
+                        aria-expanded={!section.collapsed}
+                        aria-controls={listDomId}
+                        aria-label={`${section.collapsed ? 'Expand' : 'Collapse'} ${section.name}`}
+                        disabled={Boolean(degraded)}
+                        onClick={() => void setGroupCollapsed(section.id, !section.collapsed)}
+                      >
+                        {section.collapsed ? (
+                          <ChevronRight className="rw-icon-xs rw-bot-group__chevron" aria-hidden />
+                        ) : (
+                          <ChevronDown className="rw-icon-xs rw-bot-group__chevron" aria-hidden />
+                        )}
+                        {section.builtin === BUILTIN_BOT_GROUP_PINNED && (
+                          <Pin className="rw-icon-xs rw-pin-icon" aria-hidden />
+                        )}
+                        <span className="rw-bot-group__name" data-testid="bot-group-name">
+                          {section.name}
                         </span>
-                      )}
-                      <span className="rw-bot-row__bottom">
-                        <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
-                          {preview}
+                        <span className="rw-bot-group__count" data-testid="bot-group-count">
+                          {section.totalBotCount}
                         </span>
-                        {bot.unread > 0 && (
-                          <span className="rw-unread-badge" data-testid="bot-unread-badge">
-                            {bot.unread > 99 ? '99+' : bot.unread}
+                        {section.hasBusy && (
+                          <span
+                            className="rw-bot-group__status rw-bot-group__status--busy"
+                            data-testid="bot-group-busy"
+                            aria-label="Working"
+                            title="Working"
+                          >
+                            <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
                           </span>
                         )}
-                      </span>
-                    </span>
-                  </button>
-                  <div className="rw-bot-row__actions">
-                    {bot.unread > 0 && (
-                      <button
-                        type="button"
-                        className="rw-icon-btn"
-                        aria-label={`Mark ${bot.name} as read`}
-                        title="Mark read"
-                        data-testid="bot-row-read-btn"
-                        onClick={() => void markRead(bot.id)}
-                      >
-                        <CheckCheck className="rw-icon" aria-hidden />
+                        {!section.hasBusy && section.hasWaitingApproval && (
+                          <span
+                            className="rw-bot-group__status rw-bot-group__status--waiting"
+                            data-testid="bot-group-waiting"
+                            aria-label="Waiting for approval"
+                            title="Waiting for approval"
+                          />
+                        )}
+                        {section.unreadCount > 0 && (
+                          <span
+                            className="rw-unread-badge rw-bot-group__unread"
+                            data-testid="bot-group-unread"
+                            aria-label={`${section.unreadCount} unread`}
+                          >
+                            {section.unreadCount > 99 ? '99+' : section.unreadCount}
+                          </span>
+                        )}
                       </button>
                     )}
-                    {bot.parentBotId === null && (
-                      <button
-                        type="button"
-                        className="rw-icon-btn"
-                        aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
-                        title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
-                        data-testid="bot-row-pin-btn"
-                        onClick={() => void setBotPinned(bot.id, !bot.pinned)}
-                      >
-                        {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
-                      </button>
+
+                    {isCustom && !isRenaming && (
+                      <div className="rw-bot-group__actions">
+                        <button
+                          type="button"
+                          className="rw-icon-btn rw-bot-group__action-btn"
+                          aria-label={`Section actions for ${section.name}`}
+                          title="Section actions"
+                          disabled={Boolean(degraded)}
+                          data-testid="bot-group-menu"
+                          onClick={() => setGroupMenuTargetId(section.id)}
+                        >
+                          <EllipsisVertical className="rw-icon-xs" aria-hidden />
+                        </button>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      className="rw-icon-btn"
-                      aria-label={`Edit ${bot.name}`}
-                      title="Edit bot"
-                      data-testid="bot-row-edit-btn"
-                      onClick={() => onEditBot(bot)}
-                    >
-                      <Pencil className="rw-icon" aria-hidden />
-                    </button>
-                    <button
-                      type="button"
-                      className="rw-icon-btn rw-icon-btn--danger"
-                      aria-label={`Delete ${bot.name}`}
-                      title="Delete bot"
-                      data-testid="bot-row-delete-btn"
-                      onClick={() => onDeleteBot(bot)}
-                    >
-                      <Trash2 className="rw-icon" aria-hidden />
-                    </button>
                   </div>
-                </li>
+
+                  {!section.collapsed && (
+                    <div id={listDomId} className="rw-bot-group__body">
+                      {section.rows.length === 0 ? (
+                        <div className="rw-bot-group__empty" data-testid="bot-group-empty">
+                          {section.builtin === BUILTIN_BOT_GROUP_UNGROUPED
+                            ? 'No ungrouped bots'
+                            : 'No bots in this section'}
+                        </div>
+                      ) : (
+                        <ul className="rw-bot-list rw-bot-group__list">
+                          {section.rows.map((row) =>
+                            renderBotRow(row.bot, { depth: row.depth, parentName: row.parentName }),
+                          )}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </section>
               )
             })}
-          </ul>
+          </div>
         )}
       </div>
+
+      {groupMenuSection && groupMenuSection.group && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Section actions for ${groupMenuSection.name}`}
+          data-testid="bot-group-sheet"
+          onClick={() => setGroupMenuTargetId(null)}
+        >
+          <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <h2>{groupMenuSection.name}</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close section actions"
+                onClick={() => setGroupMenuTargetId(null)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body rw-menu-list">
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-group-action-rename"
+                onClick={() => beginInlineRename(groupMenuSection.group!)}
+              >
+                <Pencil className="rw-icon" aria-hidden />
+                <span>Rename section</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={groupMenuIndex <= 0}
+                data-testid="bot-group-move-up"
+                onClick={() => {
+                  setGroupMenuTargetId(null)
+                  void handleMoveGroup(groupMenuSection.id, 'up')
+                }}
+              >
+                <ArrowUp className="rw-icon" aria-hidden />
+                <span>Move up</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={groupMenuIndex >= customSections.length - 1}
+                data-testid="bot-group-move-down"
+                onClick={() => {
+                  setGroupMenuTargetId(null)
+                  void handleMoveGroup(groupMenuSection.id, 'down')
+                }}
+              >
+                <ArrowDown className="rw-icon" aria-hidden />
+                <span>Move down</span>
+              </button>
+              <hr className="rw-menu-sep" />
+              <button
+                type="button"
+                className="rw-menu-item rw-menu-item--danger"
+                data-testid="bot-group-action-delete"
+                onClick={() => {
+                  const targetGroup = groupMenuSection.group!
+                  const count = Math.max(groupMenuSection.assignedCount, groupMenuSection.totalBotCount)
+                  setGroupMenuTargetId(null)
+                  onRequestDeleteGroup(targetGroup, count)
+                }}
+              >
+                <Trash2 className="rw-icon" aria-hidden />
+                <span>Delete section…</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {moveBotTarget && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Move ${moveBotTarget.name} to section`}
+          data-testid="bot-move-section-sheet"
+          onClick={() => setMoveBotTargetId(null)}
+        >
+          <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <h2>Move “{moveBotTarget.name}”</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close move to section"
+                onClick={() => setMoveBotTargetId(null)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body rw-menu-list">
+              {moveBotTarget.pinned && (
+                <div className="rw-banner rw-banner--info">
+                  <span>Pinned bots stay in Pinned until unpinned; moving updates their assigned section.</span>
+                </div>
+              )}
+              {groups.map((group) => {
+                const isCurrent = moveBotTarget.groupId === group.id
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    className="rw-menu-item"
+                    disabled={isCurrent}
+                    aria-current={isCurrent ? 'true' : undefined}
+                    data-testid="bot-move-section-option"
+                    data-target-group-id={group.id}
+                    onClick={() => {
+                      setMoveBotTargetId(null)
+                      void setBotGroup(moveBotTarget.id, group.id)
+                    }}
+                  >
+                    <Check
+                      className={cx('rw-icon', !isCurrent && 'rw-icon--hidden')}
+                      aria-hidden
+                    />
+                    <span>{group.name}</span>
+                  </button>
+                )
+              })}
+              {groups.length > 0 && <hr className="rw-menu-sep" />}
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={moveBotTarget.groupId === null}
+                aria-current={moveBotTarget.groupId === null ? 'true' : undefined}
+                data-testid="bot-move-section-option"
+                data-target-group-id={BUILTIN_BOT_GROUP_UNGROUPED}
+                onClick={() => {
+                  setMoveBotTargetId(null)
+                  void setBotGroup(moveBotTarget.id, null)
+                }}
+              >
+                <Check
+                  className={cx('rw-icon', moveBotTarget.groupId !== null && 'rw-icon--hidden')}
+                  aria-hidden
+                />
+                <span>Ungrouped</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   )
 }
@@ -1820,6 +2467,7 @@ export function App() {
     createBot,
     updateBot,
     deleteBot,
+    deleteGroup,
     compactBot,
     deleteBotAttachment,
     deleteBotKnowledge,
@@ -1975,6 +2623,21 @@ export function App() {
     })
   }
 
+  const requestDeleteGroup = (group: BotGroup, botCount: number) => {
+    if (botCount <= 0) {
+      void deleteGroup(group.id)
+      return
+    }
+    setConfirmState({
+      title: `Delete section "${group.name}"?`,
+      description: `${botCount === 1 ? '1 bot' : `${botCount} bots`} in this section will move to Ungrouped. No bots or conversation history will be deleted.`,
+      confirmLabel: 'Delete section',
+      onConfirm: async () => {
+        await deleteGroup(group.id)
+      },
+    })
+  }
+
   const requestDeleteAttachment = (botId: string, record: RemoteWebAttachmentRecord) => {
     setConfirmState({
       title: `Delete "${record.originalName}"?`,
@@ -2028,6 +2691,7 @@ export function App() {
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
+            onRequestDeleteGroup={requestDeleteGroup}
           />
           <div
             ref={resizerRef}

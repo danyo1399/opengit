@@ -5,6 +5,7 @@
 import type { AgentApproval, MessageQuote } from '@shared/agentChat'
 import type {
   BotCompactionResult,
+  BotGroup,
   BotKnowledgeItem,
   BotKnowledgeListOptions,
   BotMessagePin,
@@ -189,6 +190,56 @@ export const remoteApi = {
     return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/pin`, {
       method: 'POST',
       body: { pinned },
+    })
+  },
+
+  createGroup(name?: string): Promise<BotGroup> {
+    return requestJson<BotGroup>('/api/bot-groups', {
+      method: 'POST',
+      body: name !== undefined ? { name } : {},
+    })
+  },
+
+  async renameGroup(groupId: string, name: string): Promise<BotGroup> {
+    const res = await requestJson<{ ok: boolean; group: BotGroup }>(
+      `/api/bot-groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'PATCH',
+        body: { name },
+      },
+    )
+    return res.group
+  },
+
+  deleteGroup(groupId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bot-groups/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  async reorderGroups(orderedIds: string[]): Promise<BotGroup[]> {
+    const res = await requestJson<{ groups: BotGroup[] }>('/api/bot-groups/reorder', {
+      method: 'POST',
+      body: { orderedIds },
+    })
+    return res.groups
+  },
+
+  setGroupCollapsed(groupId: string, collapsed: boolean): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bot-groups/${encodeURIComponent(groupId)}`, {
+      method: 'PATCH',
+      body: { collapsed },
+    })
+  },
+
+  setBotGroup(
+    botId: string,
+    groupId: string | null,
+    options?: { unpin?: boolean },
+  ): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/group`, {
+      method: 'POST',
+      body: { groupId, ...(options?.unpin !== undefined ? { unpin: options.unpin } : {}) },
     })
   },
 

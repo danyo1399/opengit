@@ -1,12 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '@shared/agentChat'
-import { defaultBotSettings, type BotDetail, type BotListInfo, type BotMessagePin, type BotSummary, type MessageQuote } from '@shared/bots'
+import {
+  defaultBotBuiltinGroupCollapseState,
+  defaultBotSettings,
+  type BotDetail,
+  type BotGroup,
+  type BotListInfo,
+  type BotMessagePin,
+  type BotSummary,
+  type MessageQuote,
+} from '@shared/bots'
 
 const botsApiMock = {
   list: vi.fn<() => Promise<BotListInfo>>(),
   create: vi.fn(),
   update: vi.fn(),
   setPinned: vi.fn(),
+  createGroup: vi.fn(),
+  renameGroup: vi.fn(),
+  deleteGroup: vi.fn(),
+  reorderGroups: vi.fn(),
+  setGroupCollapsed: vi.fn(),
+  setBotGroup: vi.fn(),
   delete: vi.fn(),
   open: vi.fn<(botId: string) => Promise<BotDetail>>(),
   prompt: vi.fn(),
@@ -58,6 +73,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     id: 'reviewer-112233',
     name: 'Reviewer',
     parentBotId: null,
+    groupId: null,
     profile: 'Be concise.',
     createdAt: 1000,
     updatedAt: 1000,
@@ -91,6 +107,8 @@ describe('botStore', () => {
     const bot = makeBot({ unread: 2 })
     botsApiMock.list.mockResolvedValue({
       bots: [bot],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
       models: [MODEL],
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
@@ -192,6 +210,8 @@ describe('botStore', () => {
     useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
     botsApiMock.list.mockResolvedValue({
       bots: [],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
       models: [MODEL],
       defaultModel: MODEL,
       defaultReasoningEffort: 'medium',
@@ -466,5 +486,88 @@ describe('botStore', () => {
     await useBots.getState().deleteBot(bot.id)
     expect(useBots.getState().pinsByBot[bot.id]).toBeUndefined()
     expect(useBots.getState().pinsLoadedByBot[bot.id]).toBeUndefined()
+  })
+
+  it('hydrates, mutates, and rolls back bot sections and bot group assignments on errors', async () => {
+    const groupA: BotGroup = {
+      id: 'grp-a',
+      name: 'Work',
+      position: 0,
+      collapsed: false,
+      createdAt: 1000,
+      updatedAt: 1000,
+    }
+    const groupB: BotGroup = {
+      id: 'grp-b',
+      name: 'Personal',
+      position: 1,
+      collapsed: true,
+      createdAt: 2000,
+      updatedAt: 2000,
+    }
+    const bot = makeBot({ id: 'bot-1', name: 'Helper', groupId: 'grp-a', pinned: true })
+
+    botsApiMock.list.mockResolvedValueOnce({
+      bots: [bot],
+      groups: [groupB, groupA],
+      builtinGroupCollapsed: { pinned: true, ungrouped: false },
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+    })
+
+    await useBots.getState().hydrate()
+    expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-b'])
+    expect(useBots.getState().builtinGroupCollapsed).toEqual({ pinned: true, ungrouped: false })
+
+    // Create section
+    const groupC: BotGroup = {
+      id: 'grp-c',
+      name: 'New section',
+      position: 2,
+      collapsed: false,
+      createdAt: 3000,
+      updatedAt: 3000,
+    }
+    botsApiMock.createGroup.mockResolvedValueOnce(groupC)
+    expect(await useBots.getState().createGroup()).toEqual(groupC)
+    expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-b', 'grp-c'])
+
+    // Rename failure restores previous name and surfaces error toast
+    botsApiMock.renameGroup.mockRejectedValueOnce(new Error('A section named "Work" already exists.'))
+    expect(await useBots.getState().renameGroup('grp-c', 'Work')).toBeNull()
+    expect(useBots.getState().groups.find((g) => g.id === 'grp-c')?.name).toBe('New section')
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not rename section', 'A section named "Work" already exists.')
+
+    // Reorder failure rolls back optimistic order
+    botsApiMock.reorderGroups.mockRejectedValueOnce(new Error('Invalid permutation'))
+    expect(await useBots.getState().reorderGroups(['grp-c', 'grp-b', 'grp-a'])).toBeNull()
+    expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-b', 'grp-c'])
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not reorder sections', 'Invalid permutation')
+
+    // Built-in collapse failure rolls back
+    botsApiMock.setGroupCollapsed.mockRejectedValueOnce(new Error('degraded'))
+    expect(await useBots.getState().setGroupCollapsed('ungrouped', true)).toBe(false)
+    expect(useBots.getState().builtinGroupCollapsed.ungrouped).toBe(false)
+
+    // Move bot with unpin succeeds
+    botsApiMock.setBotGroup.mockResolvedValueOnce({ ...bot, groupId: 'grp-b', pinned: false })
+    const moved = await useBots.getState().setBotGroup(bot.id, 'grp-b', { unpin: true })
+    expect(moved).toMatchObject({ id: bot.id, groupId: 'grp-b', pinned: false })
+    expect(useBots.getState().bots[0]).toMatchObject({ groupId: 'grp-b', pinned: false })
+
+    // Delete section ungroups its bots optimistically and stays applied on success
+    botsApiMock.deleteGroup.mockResolvedValueOnce(undefined)
+    expect(await useBots.getState().deleteGroup('grp-b')).toBe(true)
+    expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-c'])
+    expect(useBots.getState().bots[0].groupId).toBeNull()
+
+    // Delete failure rolls back both groups and bot membership
+    botsApiMock.setBotGroup.mockResolvedValueOnce({ ...bot, groupId: 'grp-a', pinned: false })
+    await useBots.getState().setBotGroup(bot.id, 'grp-a')
+    botsApiMock.deleteGroup.mockRejectedValueOnce(new Error('DB busy'))
+    expect(await useBots.getState().deleteGroup('grp-a')).toBe(false)
+    expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-c'])
+    expect(useBots.getState().bots[0].groupId).toBe('grp-a')
   })
 })

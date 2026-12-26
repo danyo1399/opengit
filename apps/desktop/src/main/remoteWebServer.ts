@@ -26,6 +26,8 @@ import {
   BOT_ATTACHMENTS_DIR_NAME,
   classifyAttachmentKind,
   inferMimeTypeFromName,
+  isBuiltinBotGroupId,
+  isValidBotGroupId,
   isValidBotId,
   isValidBotKnowledgeKind,
   sanitizeAttachmentFilename,
@@ -408,7 +410,13 @@ function formatBindError(port: number, error: unknown): string {
 function statusCodeForBotError(error: unknown): number {
   const msg = error instanceof Error ? error.message : String(error)
   if (/no longer exists|not found/i.test(msg)) return 404
-  if (/required|must be|invalid|sub-bots cannot|at most|too large|cannot|already exists|duplicate/i.test(msg)) return 400
+  if (
+    /required|must be|invalid|sub-bots cannot|at most|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section/i.test(
+      msg,
+    )
+  ) {
+    return 400
+  }
   if (/degraded|read-only|disabled/i.test(msg)) return 503
   return 500
 }
@@ -660,6 +668,10 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       options.eventBus.subscribe('bot.list', (payload) => {
         broadcastSse('bots:list', {
           bots: payload.bots.map(sanitizeBotSummaryForWeb),
+          ...(payload.groups !== undefined ? { groups: payload.groups } : {}),
+          ...(payload.builtinGroupCollapsed !== undefined
+            ? { builtinGroupCollapsed: payload.builtinGroupCollapsed }
+            : {}),
           ...(payload.models !== undefined ? { models: payload.models } : {}),
           ...(payload.defaultModel !== undefined ? { defaultModel: payload.defaultModel } : {}),
           ...(payload.defaultReasoningEffort !== undefined
@@ -1239,6 +1251,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         ])
         const body: RemoteWebBotListResponse = {
           bots: list.bots.map(sanitizeBotSummaryForWeb),
+          groups: list.groups,
+          builtinGroupCollapsed: list.builtinGroupCollapsed,
           defaultModel: list.defaultModel,
           defaultReasoningEffort: list.defaultReasoningEffort,
           models: list.models,
@@ -1275,6 +1289,85 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         return
       }
       sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
+      return
+    }
+
+    // 5b. Bot sections (groups): /api/bot-groups[/...]
+    if (pathname === '/api/bot-groups') {
+      if (method === 'POST') {
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+        if (body.name !== undefined && typeof body.name !== 'string') {
+          throw new HttpError(400, 'Section name must be a string.')
+        }
+        const created = await options.bots.createGroup(body.name)
+        sendJson(res, 201, created, responseHeaders)
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+      return
+    }
+
+    if (pathname === '/api/bot-groups/reorder') {
+      if (method === 'POST') {
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || !Array.isArray(body.orderedIds) || !body.orderedIds.every((id) => typeof id === 'string')) {
+          throw new HttpError(400, 'orderedIds must be an array of section IDs.')
+        }
+        const groups = await options.bots.reorderGroups(body.orderedIds)
+        sendJson(res, 200, { groups }, responseHeaders)
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+      return
+    }
+
+    const groupSegments = pathname.split('/').filter(Boolean)
+    if (groupSegments[0] === 'api' && groupSegments[1] === 'bot-groups' && groupSegments.length === 3) {
+      let groupId: string
+      try {
+        groupId = decodeURIComponent(groupSegments[2])
+      } catch {
+        throw new HttpError(400, 'Invalid section ID.')
+      }
+      if (!isValidBotGroupId(groupId)) {
+        throw new HttpError(400, 'Invalid section ID.')
+      }
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+        const hasName = body.name !== undefined
+        const hasCollapsed = body.collapsed !== undefined
+        if (!hasName && !hasCollapsed) {
+          throw new HttpError(400, 'Expected name or collapsed in request body.')
+        }
+        if (hasName) {
+          if (typeof body.name !== 'string') throw new HttpError(400, 'Section name must be a string.')
+          if (isBuiltinBotGroupId(groupId)) throw new HttpError(400, 'Built-in sections cannot be renamed.')
+        }
+        if (hasCollapsed && typeof body.collapsed !== 'boolean') {
+          throw new HttpError(400, 'collapsed must be a boolean.')
+        }
+        let updatedGroup: Awaited<ReturnType<BotsApi['renameGroup']>> | undefined
+        if (hasName) {
+          updatedGroup = await options.bots.renameGroup(groupId, body.name as string)
+        }
+        if (hasCollapsed) {
+          await options.bots.setGroupCollapsed(groupId, body.collapsed as boolean)
+          if (updatedGroup) updatedGroup = { ...updatedGroup, collapsed: body.collapsed as boolean }
+        }
+        sendJson(res, 200, updatedGroup ? { ok: true, group: updatedGroup } : { ok: true }, responseHeaders)
+        return
+      }
+      if (method === 'DELETE') {
+        if (isBuiltinBotGroupId(groupId)) {
+          throw new HttpError(400, 'Built-in sections cannot be deleted.')
+        }
+        await options.bots.deleteGroup(groupId)
+        sendJson(res, 200, { ok: true }, responseHeaders)
+        return
+      }
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH, DELETE' })
       return
     }
 
@@ -1370,6 +1463,28 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           throw new HttpError(400, 'pinned must be a boolean.')
         }
         const updated = await options.bots.setPinned(botId, body.pinned)
+        sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
+        return
+      }
+
+      // POST /api/bots/:botId/group
+      if (segments.length === 4 && sub === 'group') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || (body.groupId !== null && typeof body.groupId !== 'string')) {
+          throw new HttpError(400, 'groupId must be a string or null.')
+        }
+        if (body.unpin !== undefined && typeof body.unpin !== 'boolean') {
+          throw new HttpError(400, 'unpin must be a boolean.')
+        }
+        const updated = await options.bots.setBotGroup(
+          botId,
+          body.groupId,
+          body.unpin !== undefined ? { unpin: body.unpin } : undefined,
+        )
         sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
         return
       }

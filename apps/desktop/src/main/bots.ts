@@ -39,6 +39,7 @@ import {
   botAttachmentMediaUrl,
   botMessagePreview,
   botNameError,
+  defaultBotBuiltinGroupCollapseState,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   estimatePromptTokens,
   evaluateResumeCompaction,
@@ -47,6 +48,8 @@ import {
   formatOriginPrompt,
   formatQuotedPrompt,
   inferMimeTypeFromName,
+  isBuiltinBotGroupId,
+  isValidBotGroupId,
   isValidBotId,
   normalizeBotSettings,
   parseMessageOrigin,
@@ -56,6 +59,7 @@ import {
   sortBotSummariesForList,
   type BotAttachmentRecord,
   type BotDetail,
+  type BotGroup,
   type BotKnowledgeListOptions,
   type BotListInfo,
   type BotMessageSearchQuery,
@@ -826,6 +830,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     throw new Error('Could not allocate a unique bot identifier.')
   }
 
+  function mintGroupId(): string {
+    const store = ensureDb()
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const candidate = `grp-${randomBytes(5).toString('hex')}`
+      if (!store.getGroup(candidate)) {
+        return candidate
+      }
+    }
+    throw new Error('Could not allocate a unique section identifier.')
+  }
+
   function defaultReasoningEffort(): AiReasoningEffort {
     return aiSettings ? effectiveAiReasoningEffort(aiSettings) : DEFAULT_AI_REASONING_EFFORT
   }
@@ -847,6 +862,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id: record.id,
       name: record.name,
       parentBotId: record.parentBotId,
+      groupId: record.parentBotId === null ? record.groupId : null,
       profile: record.profile,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -885,6 +901,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!store) {
       return {
         bots: [],
+        groups: [],
+        builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
         defaultModel,
         defaultReasoningEffort: defaultReasoningEffort(),
         models,
@@ -892,8 +910,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
     const records = store.listBots()
+    const groups = store.listGroups()
+    const builtinGroupCollapsed = store.getBuiltinGroupCollapsed()
     return {
       bots: sortBotSummariesForList(records.map((record) => summaryOfRecord(record, models, defaultModel))),
+      groups,
+      builtinGroupCollapsed,
       defaultModel,
       defaultReasoningEffort: defaultReasoningEffort(),
       models,
@@ -907,6 +929,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (!closed) {
           emitAppEvent('bots:list', {
             bots: info.bots,
+            groups: info.groups,
+            builtinGroupCollapsed: info.builtinGroupCollapsed,
             models: info.models,
             defaultModel: info.defaultModel,
             defaultReasoningEffort: info.defaultReasoningEffort,
@@ -1895,6 +1919,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id,
       name: input.name.trim(),
       parentBotId,
+      groupId: null,
       createdAt: timestamp,
       updatedAt: timestamp,
       profile: input.profile ?? '',
@@ -3066,6 +3091,129 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         at: startedAt,
         label: nextPinned ? 'User: Pin bot' : 'User: Unpin bot',
         detail: nextPinned ? `Pinned ${updated.name} to top` : `Unpinned ${updated.name} from top`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async createGroup(name?: string): Promise<BotGroup> {
+      const store = ensureDb()
+      if (name !== undefined && typeof name !== 'string') {
+        throw new Error('Section name must be a string.')
+      }
+      const startedAt = now()
+      const created = store.createGroup({ id: mintGroupId(), name, now: startedAt })
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bots: Create section',
+        detail: `Created section "${created.name}"`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastList()
+      return created
+    },
+
+    async renameGroup(groupId: string, name: string): Promise<BotGroup> {
+      const store = ensureDb()
+      const id = typeof groupId === 'string' ? groupId.trim() : ''
+      if (!id || !isValidBotGroupId(id)) {
+        throw new Error('Invalid section identifier.')
+      }
+      if (typeof name !== 'string') {
+        throw new Error('Section name must be a string.')
+      }
+      const startedAt = now()
+      const previous = isBuiltinBotGroupId(id) ? null : store.getGroup(id)
+      const updated = store.renameGroup(id, name, startedAt)
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bots: Rename section',
+        detail: previous ? `Renamed section "${previous.name}" to "${updated.name}"` : `Renamed section to "${updated.name}"`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastList()
+      return updated
+    },
+
+    async deleteGroup(groupId: string): Promise<void> {
+      const store = ensureDb()
+      const id = typeof groupId === 'string' ? groupId.trim() : ''
+      if (!id || !isValidBotGroupId(id)) {
+        throw new Error('Invalid section identifier.')
+      }
+      const startedAt = now()
+      const existing = isBuiltinBotGroupId(id) ? null : store.getGroup(id)
+      const result = store.deleteGroup(id)
+      if (!result.deleted) return
+      recordActivity({
+        scope: 'application',
+        repoPath: null,
+        at: startedAt,
+        label: 'Bots: Delete section',
+        detail: existing
+          ? `Deleted section "${existing.name}" (${result.ungroupedBotIds.length} ${result.ungroupedBotIds.length === 1 ? 'bot' : 'bots'} moved to Ungrouped)`
+          : 'Deleted section',
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastList()
+    },
+
+    async reorderGroups(orderedIds: string[]): Promise<BotGroup[]> {
+      const store = ensureDb()
+      if (!Array.isArray(orderedIds) || !orderedIds.every((id) => typeof id === 'string')) {
+        throw new Error('orderedIds must be an array of section IDs.')
+      }
+      const startedAt = now()
+      const reordered = store.reorderGroups(orderedIds, startedAt)
+      broadcastList()
+      return reordered
+    },
+
+    async setGroupCollapsed(groupId: string, collapsed: boolean): Promise<void> {
+      const store = ensureDb()
+      const id = typeof groupId === 'string' ? groupId.trim() : ''
+      if (!id || !isValidBotGroupId(id)) {
+        throw new Error('Invalid section identifier.')
+      }
+      store.setGroupCollapsed(id, Boolean(collapsed), now())
+      broadcastList()
+    },
+
+    async setBotGroup(botId: string, groupId: string | null, groupOptions?: { unpin?: boolean }): Promise<BotSummary> {
+      const store = ensureDb()
+      const id = typeof botId === 'string' ? botId.trim() : ''
+      if (!id) throw new Error('That bot no longer exists.')
+      if (groupId !== null && typeof groupId !== 'string') {
+        throw new Error('Invalid section identifier.')
+      }
+      const unpin = Boolean(groupOptions?.unpin)
+      const startedAt = now()
+      const targetGroup = groupId ? store.getGroup(groupId.trim()) : null
+      const updated = store.setBotGroup(id, groupId, { unpin, now: startedAt })
+      recordActivity({
+        scope: 'bot',
+        botId: id,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Move bot to section',
+        detail: targetGroup
+          ? `Moved ${updated.name} to "${targetGroup.name}"${unpin ? ' (unpinned)' : ''}`
+          : `Moved ${updated.name} to Ungrouped${unpin ? ' (unpinned)' : ''}`,
         durationMs: Math.max(0, now() - startedAt),
         ok: true,
         error: '',

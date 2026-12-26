@@ -166,6 +166,7 @@ import type {
   BotAttachmentsListResult,
   BotCompactionResult,
   BotDetail,
+  BotGroup,
   BotKnowledgeItem,
   BotKnowledgeListOptions,
   BotListInfo,
@@ -1035,6 +1036,18 @@ export interface BotsApi {
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
   /** Pin or unpin a top-level bot to the top of the Bots list. Rejects sub-bots. */
   setPinned(botId: string, pinned: boolean): Promise<BotSummary>
+  /** Create a custom bot section (appended after existing custom sections; auto-names when `name` is omitted). */
+  createGroup(name?: string): Promise<BotGroup>
+  /** Rename a custom bot section (case-insensitive uniqueness per profile; rejects built-in sections). */
+  renameGroup(groupId: string, name: string): Promise<BotGroup>
+  /** Delete a custom bot section, moving any assigned bots to Ungrouped without deleting them. */
+  deleteGroup(groupId: string): Promise<void>
+  /** Reorder all custom bot sections atomically given a complete permutation of custom section IDs. */
+  reorderGroups(orderedIds: string[]): Promise<BotGroup[]>
+  /** Persist the collapsed state of a custom section or built-in section (`'pinned'` | `'ungrouped'`). */
+  setGroupCollapsed(groupId: string, collapsed: boolean): Promise<void>
+  /** Assign a top-level bot to a custom section (`groupId`) or Ungrouped (`null`), optionally unpinning it atomically. Rejects sub-bots. */
+  setBotGroup(botId: string, groupId: string | null, options?: { unpin?: boolean }): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>
   /** Open a bot's conversation, returning its persisted transcript and effective model/settings. */

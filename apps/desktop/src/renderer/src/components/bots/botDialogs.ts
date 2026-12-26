@@ -4,7 +4,7 @@
 import { createElement } from 'react'
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotAttachmentRecord, type BotKnowledgeItem, type BotSummary } from '@shared/bots'
+import { botNameError, type BotAttachmentRecord, type BotGroup, type BotKnowledgeItem, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { useMcp } from '@renderer/state/mcpStore'
@@ -222,6 +222,21 @@ export async function confirmDeleteKnowledge(botId: string, item: BotKnowledgeIt
   })
   if (!confirmed) return false
   return useBots.getState().deleteBotKnowledge(botId, item.id)
+}
+
+/** Ask for confirmation before deleting a non-empty bot section (bots move to Ungrouped and are never deleted). */
+export async function confirmDeleteBotGroup(group: BotGroup, botCount: number): Promise<boolean> {
+  if (botCount <= 0) {
+    return useBots.getState().deleteGroup(group.id)
+  }
+  const confirmed = await confirm({
+    title: `Delete section "${group.name}"?`,
+    description: `${botCount === 1 ? '1 bot' : `${botCount} bots`} in this section will move to Ungrouped. No bots or conversation history will be deleted.`,
+    confirmLabel: 'Delete section',
+    danger: true,
+  })
+  if (!confirmed) return false
+  return useBots.getState().deleteGroup(group.id)
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */

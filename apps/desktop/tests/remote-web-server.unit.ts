@@ -47,6 +47,7 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     id: 'helper',
     name: 'Helper',
     parentBotId: null,
+    groupId: null,
     profile: 'A helpful assistant',
     createdAt: 1_700_000_000_000,
     updatedAt: 1_700_000_000_000,
@@ -198,6 +199,17 @@ function makeMockBots(homeDir: string) {
   const bots: BotsApi = {
     list: vi.fn(async () => ({
       bots: [summary],
+      groups: [
+        {
+          id: 'grp-work',
+          name: 'Work',
+          position: 0,
+          collapsed: false,
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+      builtinGroupCollapsed: { pinned: false, ungrouped: false },
       defaultModel: SAMPLE_MODEL,
       defaultReasoningEffort: 'medium' as const,
       models: [SAMPLE_MODEL],
@@ -217,6 +229,42 @@ function makeMockBots(homeDir: string) {
       }),
     ),
     setPinned: vi.fn(async (_botId, pinned) => makeBotSummary({ homeDir, pinned })),
+    createGroup: vi.fn(async (name?: string) => ({
+      id: 'grp-created',
+      name: name?.trim() || 'New section',
+      position: 1,
+      collapsed: false,
+      createdAt: 1_700_000_002_000,
+      updatedAt: 1_700_000_002_000,
+    })),
+    renameGroup: vi.fn(async (groupId: string, name: string) => ({
+      id: groupId,
+      name: name.trim(),
+      position: 0,
+      collapsed: false,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_003_000,
+    })),
+    deleteGroup: vi.fn(async () => undefined),
+    reorderGroups: vi.fn(async (orderedIds: string[]) =>
+      orderedIds.map((id, position) => ({
+        id,
+        name: id,
+        position,
+        collapsed: false,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_004_000,
+      })),
+    ),
+    setGroupCollapsed: vi.fn(async () => undefined),
+    setBotGroup: vi.fn(async (botId: string, groupId: string | null, opts?: { unpin?: boolean }) =>
+      makeBotSummary({
+        id: botId,
+        homeDir,
+        groupId,
+        pinned: opts?.unpin ? false : summary.pinned,
+      }),
+    ),
     delete: vi.fn(async () => undefined),
     open: vi.fn(async () => detail),
     prompt: vi.fn(async () => undefined),
@@ -957,5 +1005,169 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       req.end()
     })
     expect([403, 404]).toContain(iconTraversal)
+  })
+
+  test('authenticated bot-group HTTP routes validate inputs, enforce CSRF/auth, sanitize DTOs, and relay SSE bots:list with groups', async () => {
+    const { server, status, bots, eventBus } = await setupServer()
+    const { apiKey } = await server.api.generateApiKey()
+
+    // Unauthenticated group mutation is rejected with 401
+    const unauth = await fetch(`${status.url}/api/bot-groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', [REMOTE_WEB_CSRF_HEADER]: '1' },
+      body: JSON.stringify({ name: 'Ops' }),
+    })
+    expect(unauth.status).toBe(401)
+
+    const { cookieHeader: cookie } = await loginClient(status.url!, apiKey)
+    const authHeaders = {
+      Cookie: cookie,
+      'Content-Type': 'application/json',
+      [REMOTE_WEB_CSRF_HEADER]: '1',
+    }
+
+    // GET /api/bots includes groups and builtinGroupCollapsed alongside sanitized bots
+    const listRes = await fetch(`${status.url}/api/bots`, { headers: { Cookie: cookie } })
+    expect(listRes.status).toBe(200)
+    const listBody = (await listRes.json()) as {
+      bots: Array<{ groupId: string | null; homeDir?: string }>
+      groups: Array<{ id: string; name: string }>
+      builtinGroupCollapsed: { pinned: boolean; ungrouped: boolean }
+    }
+    expect(listBody.groups).toEqual([expect.objectContaining({ id: 'grp-work', name: 'Work' })])
+    expect(listBody.builtinGroupCollapsed).toEqual({ pinned: false, ungrouped: false })
+    expect(listBody.bots[0].groupId).toBeNull()
+    expect(listBody.bots[0].homeDir).toBeUndefined()
+
+    // Create section
+    const createRes = await fetch(`${status.url}/api/bot-groups`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Research' }),
+    })
+    expect(createRes.status).toBe(201)
+    expect(bots.createGroup).toHaveBeenCalledWith('Research')
+
+    // Reject non-string name
+    const badCreate = await fetch(`${status.url}/api/bot-groups`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 123 }),
+    })
+    expect(badCreate.status).toBe(400)
+
+    // Rename & collapse custom section
+    const patchRes = await fetch(`${status.url}/api/bot-groups/grp-work`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Engineering', collapsed: true }),
+    })
+    expect(patchRes.status).toBe(200)
+    expect(bots.renameGroup).toHaveBeenCalledWith('grp-work', 'Engineering')
+    expect(bots.setGroupCollapsed).toHaveBeenCalledWith('grp-work', true)
+
+    // Collapse built-in pinned/ungrouped allowed, rename/delete rejected
+    const collapsePinned = await fetch(`${status.url}/api/bot-groups/pinned`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ collapsed: true }),
+    })
+    expect(collapsePinned.status).toBe(200)
+    expect(bots.setGroupCollapsed).toHaveBeenCalledWith('pinned', true)
+
+    const renamePinned = await fetch(`${status.url}/api/bot-groups/pinned`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Nope' }),
+    })
+    expect(renamePinned.status).toBe(400)
+
+    const deleteUngrouped = await fetch(`${status.url}/api/bot-groups/ungrouped`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1' },
+    })
+    expect(deleteUngrouped.status).toBe(400)
+
+    // Reorder custom sections
+    const reorderRes = await fetch(`${status.url}/api/bot-groups/reorder`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderedIds: ['grp-created', 'grp-work'] }),
+    })
+    expect(reorderRes.status).toBe(200)
+    expect(bots.reorderGroups).toHaveBeenCalledWith(['grp-created', 'grp-work'])
+
+    const badReorder = await fetch(`${status.url}/api/bot-groups/reorder`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderedIds: [42] }),
+    })
+    expect(badReorder.status).toBe(400)
+
+    // Delete custom section
+    const delRes = await fetch(`${status.url}/api/bot-groups/grp-work`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1' },
+    })
+    expect(delRes.status).toBe(200)
+    expect(bots.deleteGroup).toHaveBeenCalledWith('grp-work')
+
+    // Assign bot to section with atomic unpin
+    const moveRes = await fetch(`${status.url}/api/bots/helper/group`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ groupId: 'grp-created', unpin: true }),
+    })
+    expect(moveRes.status).toBe(200)
+    expect(bots.setBotGroup).toHaveBeenCalledWith('helper', 'grp-created', { unpin: true })
+    const movedBody = (await moveRes.json()) as { groupId: string | null; homeDir?: string }
+    expect(movedBody.groupId).toBe('grp-created')
+    expect(movedBody.homeDir).toBeUndefined()
+
+    // Invalid bot group payload -> 400
+    const badMove = await fetch(`${status.url}/api/bots/helper/group`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ groupId: 99 }),
+    })
+    expect(badMove.status).toBe(400)
+
+    // SSE bots:list relays groups & builtinGroupCollapsed
+    const controller = new AbortController()
+    const sseRes = await fetch(`${status.url}/api/events`, {
+      headers: { Cookie: cookie },
+      signal: controller.signal,
+    })
+    expect(sseRes.status).toBe(200)
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    await reader.read() // ': connected\n\n'
+
+    eventBus.publish('bot.list', {
+      bots: [makeBotSummary({ groupId: 'grp-created' })],
+      groups: [
+        {
+          id: 'grp-created',
+          name: 'Research',
+          position: 0,
+          collapsed: true,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      ],
+      builtinGroupCollapsed: { pinned: true, ungrouped: false },
+    })
+
+    let buffer = ''
+    while (!buffer.includes('event: bots:list')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+    }
+    controller.abort()
+    expect(buffer).toContain('"groups":[{"id":"grp-created","name":"Research"')
+    expect(buffer).toContain('"builtinGroupCollapsed":{"pinned":true,"ungrouped":false}')
+    expect(buffer).toContain('"groupId":"grp-created"')
+    expect(buffer).not.toContain('Application Support')
   })
 })

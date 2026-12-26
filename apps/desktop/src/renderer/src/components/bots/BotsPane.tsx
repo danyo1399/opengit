@@ -2,21 +2,37 @@
  * Right-side Bots pane: profile-scoped list of persistent AI assistants and
  * Teams/WhatsApp-style chat view with quote replies and shared transcript items.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
 import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowUp,
   BookOpen,
   BotMessageSquare,
   ChevronDown,
+  ChevronRight,
   Clock,
   CornerDownRight,
   EllipsisVertical,
   Eye,
   EyeOff,
   FileText,
+  FolderInput,
   FolderOpen,
+  FolderPlus,
+  GripVertical,
   Info,
   LoaderCircle,
   Minimize2,
@@ -43,14 +59,23 @@ import {
   type MessageQuote,
 } from '@shared/agentChat'
 import {
+  BOT_GROUP_NAME_MAX_CHARS,
   botAvatarColor,
+  botGroupNameError,
   botInitials,
+  buildBotListViewModel,
+  BUILTIN_BOT_GROUP_PINNED,
+  BUILTIN_BOT_GROUP_UNGROUPED,
   formatBotMessageTime,
   formatPinAttributionLabel,
   makeQuoteExcerpt,
+  moveBotGroupInOrder,
+  reorderBotGroupIds,
   type BotAttachmentRecord,
+  type BotGroup,
   type BotMessagePin,
   type BotMessageSearchHit,
+  type BotRenderSection,
   type BotSummary,
 } from '@shared/bots'
 import {
@@ -64,7 +89,7 @@ import {
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
-import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
+import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { Banner, EmptyState } from '@renderer/ui/Misc'
@@ -87,7 +112,13 @@ import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotKnowledgeView } from './BotKnowledgeView'
-import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
+import {
+  confirmDeleteBot,
+  confirmDeleteBotGroup,
+  openCompactBotDialog,
+  openCreateBotDialog,
+  openEditBotDialog,
+} from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
 
@@ -573,14 +604,274 @@ export const BotBubbleItem = memo(function BotBubbleItem({
 
 const EMPTY_BOT_PROJECTION: BotTranscriptProjection = { entries: [], hiddenCount: 0 }
 
-function BotListView({ onClose }: { onClose: () => void }) {
+const BOT_DRAG_MIME = 'application/x-opengit-bot-id'
+const GROUP_DRAG_MIME = 'application/x-opengit-bot-group-id'
+
+type ActiveBotDrag =
+  | { kind: 'bot'; botId: string; pinned: boolean; currentGroupId: string | null }
+  | { kind: 'group'; groupId: string }
+
+export function BotListView({ onClose }: { onClose: () => void }) {
   const bots = useBots((state) => state.bots)
+  const groups = useBots((state) => state.groups)
+  const builtinGroupCollapsed = useBots((state) => state.builtinGroupCollapsed)
   const loaded = useBots((state) => state.loaded)
   const error = useBots((state) => state.error)
   const degraded = useBots((state) => state.degraded)
-  const { openBot, setBotPinned } = useBots.getState()
+  const {
+    openBot,
+    setBotPinned,
+    createGroup,
+    renameGroup,
+    reorderGroups,
+    setGroupCollapsed,
+    setBotGroup,
+  } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
   const showActivity = useApp((state) => state.showActivity)
+
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const renameInputRef = useRef<HTMLInputElement>(null)
+  const renameCommitGuardRef = useRef(false)
+
+  const activeDragRef = useRef<ActiveBotDrag | null>(null)
+  const [dropTargetSectionId, setDropTargetSectionId] = useState<string | null>(null)
+  const [groupDropIndicator, setGroupDropIndicator] = useState<{
+    groupId: string
+    placement: 'before' | 'after'
+  } | null>(null)
+
+  const viewModel = useMemo(
+    () => buildBotListViewModel(bots, groups, builtinGroupCollapsed),
+    [bots, groups, builtinGroupCollapsed],
+  )
+  const botNameById = useMemo(() => new Map(bots.map((candidate) => [candidate.id, candidate.name])), [bots])
+
+  useEffect(() => {
+    if (!renamingGroupId) return
+    const input = renameInputRef.current
+    if (!input) return
+    input.focus()
+    input.select()
+  }, [renamingGroupId])
+
+  useEffect(() => {
+    if (renamingGroupId && !groups.some((g) => g.id === renamingGroupId)) {
+      setRenamingGroupId(null)
+      setRenameDraft('')
+    }
+  }, [groups, renamingGroupId])
+
+  const beginInlineRename = useCallback((group: BotGroup) => {
+    renameCommitGuardRef.current = false
+    setRenamingGroupId(group.id)
+    setRenameDraft(group.name)
+  }, [])
+
+  const cancelInlineRename = useCallback(() => {
+    renameCommitGuardRef.current = true
+    setRenamingGroupId(null)
+    setRenameDraft('')
+  }, [])
+
+  const commitInlineRename = useCallback(
+    async (group: BotGroup, fromBlur = false) => {
+      if (renameCommitGuardRef.current) return
+      renameCommitGuardRef.current = true
+      const trimmed = renameDraft.trim()
+      setRenamingGroupId(null)
+      setRenameDraft('')
+      if (!trimmed) {
+        if (!fromBlur) {
+          toast('error', 'Could not rename section', 'Enter a name for the section.')
+        }
+        return
+      }
+      if (trimmed === group.name) return
+      const validationError = botGroupNameError(trimmed)
+      if (validationError) {
+        toast('error', 'Could not rename section', validationError)
+        return
+      }
+      await renameGroup(group.id, trimmed)
+    },
+    [renameDraft, renameGroup],
+  )
+
+  const handleCreateSection = useCallback(async () => {
+    if (degraded) return
+    const created = await createGroup()
+    if (created) {
+      beginInlineRename(created)
+    }
+  }, [degraded, createGroup, beginInlineRename])
+
+  const handleMoveGroup = useCallback(
+    async (groupId: string, direction: 'up' | 'down') => {
+      const orderedIds = moveBotGroupInOrder(groups, groupId, direction)
+      if (!orderedIds) return
+      await reorderGroups(orderedIds)
+    },
+    [groups, reorderGroups],
+  )
+
+  const buildGroupMenuItems = (section: BotRenderSection<BotSummary>, customIndex: number, customTotal: number): MenuItem[] => {
+    const group = section.group
+    if (!group) return []
+    return [
+      {
+        label: 'Rename',
+        icon: <Pencil />,
+        disabled: Boolean(degraded),
+        onSelect: () => beginInlineRename(group),
+      },
+      {
+        label: 'Move up',
+        icon: <ArrowUp />,
+        disabled: Boolean(degraded) || customIndex <= 0,
+        onSelect: () => void handleMoveGroup(group.id, 'up'),
+      },
+      {
+        label: 'Move down',
+        icon: <ArrowDown />,
+        disabled: Boolean(degraded) || customIndex >= customTotal - 1,
+        onSelect: () => void handleMoveGroup(group.id, 'down'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Delete section…',
+        icon: <Trash2 />,
+        danger: true,
+        disabled: Boolean(degraded),
+        onSelect: () => void confirmDeleteBotGroup(group, Math.max(section.assignedCount, section.totalBotCount)),
+      },
+    ]
+  }
+
+  const clearDragState = () => {
+    activeDragRef.current = null
+    setDropTargetSectionId(null)
+    setGroupDropIndicator(null)
+  }
+
+  const readActiveDrag = (event: ReactDragEvent): ActiveBotDrag | null => {
+    if (activeDragRef.current) return activeDragRef.current
+    const types = Array.from(event.dataTransfer?.types ?? [])
+    if (types.includes(GROUP_DRAG_MIME)) {
+      const groupId = event.dataTransfer.getData(GROUP_DRAG_MIME)
+      if (groupId) return { kind: 'group', groupId }
+      return { kind: 'group', groupId: '' }
+    }
+    if (types.includes(BOT_DRAG_MIME)) {
+      const botId = event.dataTransfer.getData(BOT_DRAG_MIME)
+      const found = bots.find((candidate) => candidate.id === botId)
+      if (found) {
+        return { kind: 'bot', botId: found.id, pinned: found.pinned, currentGroupId: found.groupId }
+      }
+      return { kind: 'bot', botId: botId || '', pinned: false, currentGroupId: null }
+    }
+    return null
+  }
+
+  const handleBotDragStart = (event: ReactDragEvent, bot: BotSummary) => {
+    if (degraded || bot.parentBotId !== null) {
+      event.preventDefault()
+      return
+    }
+    activeDragRef.current = {
+      kind: 'bot',
+      botId: bot.id,
+      pinned: bot.pinned,
+      currentGroupId: bot.groupId,
+    }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
+    event.dataTransfer.setData('text/plain', bot.id)
+  }
+
+  const handleGroupDragStart = (event: ReactDragEvent, group: BotGroup) => {
+    if (degraded || renamingGroupId === group.id) {
+      event.preventDefault()
+      return
+    }
+    activeDragRef.current = { kind: 'group', groupId: group.id }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(GROUP_DRAG_MIME, group.id)
+    event.dataTransfer.setData('text/plain', group.id)
+  }
+
+  const handleSectionDragOver = (event: ReactDragEvent, section: BotRenderSection<BotSummary>) => {
+    if (degraded) return
+    const drag = readActiveDrag(event)
+    if (!drag) return
+    if (drag.kind === 'bot') {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      if (dropTargetSectionId !== section.id) setDropTargetSectionId(section.id)
+      if (groupDropIndicator !== null) setGroupDropIndicator(null)
+      return
+    }
+    if (drag.kind === 'group' && section.kind === 'custom' && section.id !== drag.groupId) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+      if (
+        groupDropIndicator?.groupId !== section.id ||
+        groupDropIndicator?.placement !== placement
+      ) {
+        setGroupDropIndicator({ groupId: section.id, placement })
+      }
+      if (dropTargetSectionId !== null) setDropTargetSectionId(null)
+    }
+  }
+
+  const handleSectionDrop = async (event: ReactDragEvent, section: BotRenderSection<BotSummary>) => {
+    if (degraded) return
+    const drag = readActiveDrag(event)
+    if (!drag) return
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (drag.kind === 'bot') {
+      const botId = drag.botId || event.dataTransfer.getData(BOT_DRAG_MIME)
+      clearDragState()
+      if (!botId) return
+      const bot = bots.find((candidate) => candidate.id === botId)
+      if (!bot || bot.parentBotId !== null) return
+      if (section.kind === 'pinned') {
+        if (!bot.pinned) {
+          await setBotPinned(bot.id, true)
+        }
+        return
+      }
+      const targetGroupId = section.kind === 'custom' ? section.id : null
+      if (bot.pinned) {
+        await setBotGroup(bot.id, targetGroupId, { unpin: true })
+      } else if (bot.groupId !== targetGroupId) {
+        await setBotGroup(bot.id, targetGroupId)
+      }
+      return
+    }
+
+    if (drag.kind === 'group' && section.kind === 'custom') {
+      const sourceGroupId = drag.groupId || event.dataTransfer.getData(GROUP_DRAG_MIME)
+      const rect = event.currentTarget.getBoundingClientRect()
+      const placement: 'before' | 'after' =
+        groupDropIndicator?.groupId === section.id
+          ? groupDropIndicator.placement
+          : event.clientY < rect.top + rect.height / 2
+            ? 'before'
+            : 'after'
+      clearDragState()
+      if (!sourceGroupId || sourceGroupId === section.id) return
+      const orderedIds = reorderBotGroupIds(groups, sourceGroupId, section.id, placement)
+      if (orderedIds) {
+        await reorderGroups(orderedIds)
+      }
+    }
+  }
 
   const degradedTitle =
     degraded?.reason === 'newer-version'
@@ -593,6 +884,25 @@ function BotListView({ onClose }: { onClose: () => void }) {
 
   const openBotContextMenu = (event: ReactMouseEvent, bot: BotSummary) => {
     event.preventDefault()
+    const moveSubmenu: MenuItem[] =
+      bot.parentBotId === null
+        ? [
+            ...groups.map((group) => ({
+              label: group.name,
+              checked: bot.groupId === group.id,
+              disabled: Boolean(degraded) || bot.groupId === group.id,
+              onSelect: () => void setBotGroup(bot.id, group.id),
+            })),
+            ...(groups.length > 0 ? [{ type: 'separator' as const }] : []),
+            {
+              label: 'Ungrouped',
+              checked: bot.groupId === null,
+              disabled: Boolean(degraded) || bot.groupId === null,
+              onSelect: () => void setBotGroup(bot.id, null),
+            },
+          ]
+        : []
+
     const items: MenuItem[] = [
       { label: 'Open chat', onSelect: () => void openBot(bot.id) },
       ...(bot.parentBotId === null
@@ -600,23 +910,156 @@ function BotListView({ onClose }: { onClose: () => void }) {
             {
               label: bot.pinned ? 'Unpin from top' : 'Pin to top',
               icon: bot.pinned ? <PinOff /> : <Pin />,
+              disabled: Boolean(degraded),
               onSelect: () => void setBotPinned(bot.id, !bot.pinned),
+            },
+            {
+              label: 'Move to section',
+              icon: <FolderInput />,
+              disabled: Boolean(degraded),
+              submenu: moveSubmenu,
             },
           ]
         : []),
       {
         label: 'Compact now…',
         icon: <Minimize2 />,
-        disabled: bot.busy || bot.compacting || !bot.piSessionFile,
+        disabled: Boolean(degraded) || bot.busy || bot.compacting || !bot.piSessionFile,
         onSelect: () => void openCompactBotDialog(bot),
       },
-      { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
+      { label: 'Edit bot…', icon: <Pencil />, disabled: Boolean(degraded), onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
-      { label: 'Delete bot…', icon: <Trash2 />, danger: true, onSelect: () => void confirmDeleteBot(bot) },
+      {
+        label: 'Delete bot…',
+        icon: <Trash2 />,
+        danger: true,
+        disabled: Boolean(degraded),
+        onSelect: () => void confirmDeleteBot(bot),
+      },
     ]
     openContextMenu(event, items)
   }
+
+  const renderBotRow = (bot: BotSummary, options: { depth?: number; parentName?: string | null } = {}) => {
+    const depth = options.depth ?? 0
+    const preview = bot.compacting
+      ? 'Compacting…'
+      : bot.waitingApproval
+        ? 'Waiting for approval…'
+        : bot.busy
+          ? 'Working…'
+          : bot.lastMessage || 'No messages yet'
+    const timestamp = bot.lastMessageAt ?? bot.createdAt
+    const parentName =
+      options.parentName !== undefined
+        ? options.parentName
+        : bot.parentBotId
+          ? (botNameById.get(bot.parentBotId) ?? bot.parentBotId)
+          : null
+    const isSubBot = bot.parentBotId !== null
+    return (
+      <li
+        key={bot.id}
+        className={cx(
+          'og-bots__list-item',
+          bot.pinned && 'og-bots__list-item--pinned',
+          depth > 0 && 'og-bots__list-item--sub-bot',
+          depth > 1 && 'og-bots__list-item--sub-bot-deep',
+        )}
+        data-testid="bot-row"
+        data-bot-id={bot.id}
+        data-parent-bot-id={bot.parentBotId ?? ''}
+        data-group-id={bot.groupId ?? ''}
+        data-sub-bot={isSubBot ? 'true' : 'false'}
+        data-pinned={bot.pinned ? 'true' : 'false'}
+        data-busy={bot.busy ? 'true' : 'false'}
+        data-unread={String(bot.unread)}
+        draggable={!degraded && !isSubBot}
+        onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
+        onDragEnd={!isSubBot ? clearDragState : undefined}
+        onContextMenu={(event) => openBotContextMenu(event, bot)}
+      >
+        <button
+          type="button"
+          className={cx('og-bots__row-btn', bot.unread > 0 && 'og-bots__row-btn--unread')}
+          onClick={() => void openBot(bot.id)}
+        >
+          <BotAvatar bot={bot} size="md" />
+          <span className="og-bots__row-content">
+            <span className="og-bots__row-top">
+              <span className="og-bots__row-name-wrap">
+                {bot.pinned && (
+                  <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
+                )}
+                <span className="og-bots__row-name">{bot.name}</span>
+              </span>
+              <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
+            </span>
+            {parentName && (
+              <span className="og-bots__parent-tag" data-testid="bot-parent-badge">
+                Sub-bot of {parentName}
+              </span>
+            )}
+            <span className="og-bots__row-bottom">
+              <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
+                {preview}
+              </span>
+              {bot.unread > 0 && (
+                <span
+                  className="og-bots__unread-badge"
+                  data-testid="bot-unread-badge"
+                  aria-label={`${bot.unread} unread`}
+                >
+                  {bot.unread > 99 ? '99+' : bot.unread}
+                </span>
+              )}
+            </span>
+          </span>
+        </button>
+        <div className="og-bots__row-hover-actions">
+          {!isSubBot && (
+            <IconButton
+              icon={bot.pinned ? PinOff : Pin}
+              label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+              tip={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+              size="sm"
+              disabled={Boolean(degraded)}
+              data-testid="bot-row-pin-btn"
+              onClick={(event) => {
+                event.stopPropagation()
+                void setBotPinned(bot.id, !bot.pinned)
+              }}
+            />
+          )}
+          <IconButton
+            icon={Pencil}
+            label={`Edit ${bot.name}`}
+            tip="Edit bot"
+            size="sm"
+            disabled={Boolean(degraded)}
+            onClick={(event) => {
+              event.stopPropagation()
+              void openEditBotDialog(bot)
+            }}
+          />
+          <IconButton
+            icon={Trash2}
+            label={`Delete ${bot.name}`}
+            tip="Delete bot"
+            size="sm"
+            disabled={Boolean(degraded)}
+            onClick={(event) => {
+              event.stopPropagation()
+              void confirmDeleteBot(bot)
+            }}
+          />
+        </div>
+      </li>
+    )
+  }
+
+  const customSections = viewModel.sections.filter((section) => section.kind === 'custom')
 
   return (
     <div className="og-side og-side--right og-bots" data-testid="bots-pane">
@@ -626,6 +1069,15 @@ function BotListView({ onClose }: { onClose: () => void }) {
           Bots
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={FolderPlus}
+            label="New section"
+            tip="New section"
+            size="sm"
+            disabled={Boolean(degraded)}
+            onClick={() => void handleCreateSection()}
+            data-testid="bot-new-section"
+          />
           <Button
             size="sm"
             variant="primary"
@@ -669,7 +1121,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
         {error && <div className="og-chat__notice og-chat__notice--error">{error}</div>}
         {degraded ? null : !loaded ? (
           <EmptyState title="Loading bots…" />
-        ) : bots.length === 0 ? (
+        ) : bots.length === 0 && groups.length === 0 ? (
           <EmptyState
             title="No bots yet"
             actions={
@@ -680,108 +1132,227 @@ function BotListView({ onClose }: { onClose: () => void }) {
           >
             Create a persistent AI assistant for this profile. Each bot keeps its own bot profile, home folder, and conversation history.
           </EmptyState>
-        ) : (
+        ) : viewModel.isFlat ? (
           <ul className="og-bots__list" data-testid="bots-list">
-            {bots.map((bot) => {
-              const preview = bot.compacting
-                ? 'Compacting…'
-                : bot.waitingApproval
-                  ? 'Waiting for approval…'
-                  : bot.busy
-                    ? 'Working…'
-                    : bot.lastMessage || 'No messages yet'
-              const timestamp = bot.lastMessageAt ?? bot.createdAt
-              const parentName = bot.parentBotId
-                ? (bots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId)
-                : null
+            {viewModel.flatBots.map((bot) => renderBotRow(bot))}
+          </ul>
+        ) : (
+          <div className="og-bots__sections" data-testid="bots-list">
+            {viewModel.sections.map((section) => {
+              const isCustom = section.kind === 'custom' && section.group !== null
+              const customIndex = isCustom ? customSections.findIndex((s) => s.id === section.id) : -1
+              const isRenaming = isCustom && renamingGroupId === section.id
+              const listDomId = `og-bot-group-list-${section.id}`
+              const isDropTarget = dropTargetSectionId === section.id
+              const dropPlacement = groupDropIndicator?.groupId === section.id ? groupDropIndicator.placement : null
+
               return (
-                <li
-                  key={bot.id}
-                  className={cx('og-bots__list-item', bot.pinned && 'og-bots__list-item--pinned')}
-                  data-testid="bot-row"
-                  data-bot-id={bot.id}
-                  data-parent-bot-id={bot.parentBotId ?? ''}
-                  data-pinned={bot.pinned ? 'true' : 'false'}
-                  data-busy={bot.busy ? 'true' : 'false'}
-                  data-unread={String(bot.unread)}
-                  onContextMenu={(event) => openBotContextMenu(event, bot)}
+                <section
+                  key={section.id}
+                  className={cx(
+                    'og-bots__group',
+                    section.collapsed && 'og-bots__group--collapsed',
+                    isDropTarget && 'og-bots__group--drop-target',
+                    dropPlacement === 'before' && 'og-bots__group--drop-before',
+                    dropPlacement === 'after' && 'og-bots__group--drop-after',
+                  )}
+                  data-testid="bot-group"
+                  data-group-id={section.id}
+                  {...(section.builtin ? { 'data-builtin-group': section.builtin } : {})}
+                  data-collapsed={section.collapsed ? 'true' : 'false'}
+                  data-bot-count={String(section.totalBotCount)}
+                  data-drop-target={isDropTarget ? 'true' : 'false'}
+                  aria-label={section.name}
+                  onDragOver={(event) => handleSectionDragOver(event, section)}
+                  onDragLeave={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      if (dropTargetSectionId === section.id) setDropTargetSectionId(null)
+                      if (groupDropIndicator?.groupId === section.id) setGroupDropIndicator(null)
+                    }
+                  }}
+                  onDrop={(event) => void handleSectionDrop(event, section)}
                 >
-                  <button
-                    type="button"
-                    className={cx('og-bots__row-btn', bot.unread > 0 && 'og-bots__row-btn--unread')}
-                    onClick={() => void openBot(bot.id)}
+                  <div
+                    className="og-bots__group-header"
+                    data-testid="bot-group-header"
+                    onContextMenu={
+                      isCustom
+                        ? (event) => {
+                            event.preventDefault()
+                            openContextMenu(event, buildGroupMenuItems(section, customIndex, customSections.length))
+                          }
+                        : undefined
+                    }
                   >
-                    <BotAvatar bot={bot} size="md" />
-                    <span className="og-bots__row-content">
-                      <span className="og-bots__row-top">
-                        <span className="og-bots__row-name-wrap">
-                          {bot.pinned && (
-                            <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
-                          )}
-                          <span className="og-bots__row-name">{bot.name}</span>
-                        </span>
-                        <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
+                    {isCustom && (
+                      <span
+                        className="og-bots__group-drag-handle"
+                        data-testid="bot-group-drag-handle"
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Reorder section ${section.name}`}
+                        title="Drag to reorder section"
+                        draggable={!degraded && !isRenaming}
+                        onDragStart={(event) => handleGroupDragStart(event, section.group!)}
+                        onDragEnd={clearDragState}
+                        onKeyDown={(event: ReactKeyboardEvent) => {
+                          if (degraded) return
+                          if (event.key === 'ArrowUp' && customIndex > 0) {
+                            event.preventDefault()
+                            void handleMoveGroup(section.id, 'up')
+                          } else if (event.key === 'ArrowDown' && customIndex < customSections.length - 1) {
+                            event.preventDefault()
+                            void handleMoveGroup(section.id, 'down')
+                          }
+                        }}
+                      >
+                        <GripVertical aria-hidden />
                       </span>
-                      {parentName && (
-                        <span className="og-bots__parent-tag" data-testid="bot-parent-badge">
-                          Sub-bot of {parentName}
+                    )}
+                    {isRenaming && section.group ? (
+                      <div className="og-bots__group-rename-wrap">
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          className="og-bots__group-rename-input"
+                          data-testid="bot-group-rename-input"
+                          aria-label="Rename section"
+                          value={renameDraft}
+                          maxLength={BOT_GROUP_NAME_MAX_CHARS}
+                          onChange={(event) => setRenameDraft(event.target.value)}
+                          onBlur={() => void commitInlineRename(section.group!, true)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              void commitInlineRename(section.group!, false)
+                            } else if (event.key === 'Escape') {
+                              event.preventDefault()
+                              cancelInlineRename()
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="og-bots__group-toggle"
+                        data-testid="bot-group-collapse"
+                        aria-expanded={!section.collapsed}
+                        aria-controls={listDomId}
+                        aria-label={`${section.collapsed ? 'Expand' : 'Collapse'} ${section.name}`}
+                        disabled={Boolean(degraded)}
+                        onClick={() => void setGroupCollapsed(section.id, !section.collapsed)}
+                      >
+                        {section.collapsed ? (
+                          <ChevronRight className="og-bots__group-chevron" aria-hidden />
+                        ) : (
+                          <ChevronDown className="og-bots__group-chevron" aria-hidden />
+                        )}
+                        {section.builtin === BUILTIN_BOT_GROUP_PINNED && (
+                          <Pin className="og-bots__group-pin-icon" aria-hidden />
+                        )}
+                        <span className="og-bots__group-name" data-testid="bot-group-name">
+                          {section.name}
                         </span>
-                      )}
-                      <span className="og-bots__row-bottom">
-                        <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
-                          {preview}
+                        <span className="og-bots__group-count" data-testid="bot-group-count">
+                          {section.totalBotCount}
                         </span>
-                        {bot.unread > 0 && (
+                        {section.hasBusy && (
                           <span
-                            className="og-bots__unread-badge"
-                            data-testid="bot-unread-badge"
-                            aria-label={`${bot.unread} unread`}
+                            className="og-bots__group-status og-bots__group-status--busy"
+                            data-testid="bot-group-busy"
+                            aria-label="Working"
+                            title="Working"
                           >
-                            {bot.unread > 99 ? '99+' : bot.unread}
+                            <LoaderCircle className="og-chat__spin" aria-hidden />
                           </span>
                         )}
-                      </span>
-                    </span>
-                  </button>
-                  <div className="og-bots__row-hover-actions">
-                    {bot.parentBotId === null && (
-                      <IconButton
-                        icon={bot.pinned ? PinOff : Pin}
-                        label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
-                        tip={bot.pinned ? 'Unpin from top' : 'Pin to top'}
-                        size="sm"
-                        data-testid="bot-row-pin-btn"
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          void setBotPinned(bot.id, !bot.pinned)
-                        }}
-                      />
+                        {!section.hasBusy && section.hasWaitingApproval && (
+                          <span
+                            className="og-bots__group-status og-bots__group-status--waiting"
+                            data-testid="bot-group-waiting"
+                            aria-label="Waiting for approval"
+                            title="Waiting for approval"
+                          />
+                        )}
+                        {section.unreadCount > 0 && (
+                          <span
+                            className="og-bots__group-unread"
+                            data-testid="bot-group-unread"
+                            aria-label={`${section.unreadCount} unread`}
+                          >
+                            {section.unreadCount > 99 ? '99+' : section.unreadCount}
+                          </span>
+                        )}
+                      </button>
                     )}
-                    <IconButton
-                      icon={Pencil}
-                      label={`Edit ${bot.name}`}
-                      tip="Edit bot"
-                      size="sm"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        void openEditBotDialog(bot)
-                      }}
-                    />
-                    <IconButton
-                      icon={Trash2}
-                      label={`Delete ${bot.name}`}
-                      tip="Delete bot"
-                      size="sm"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        void confirmDeleteBot(bot)
-                      }}
-                    />
+
+                    {isCustom && !isRenaming && (
+                      <div className="og-bots__group-actions">
+                        <IconButton
+                          icon={ArrowUp}
+                          label={`Move ${section.name} up`}
+                          tip="Move up"
+                          size="sm"
+                          disabled={Boolean(degraded) || customIndex <= 0}
+                          data-testid="bot-group-move-up"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void handleMoveGroup(section.id, 'up')
+                          }}
+                        />
+                        <IconButton
+                          icon={ArrowDown}
+                          label={`Move ${section.name} down`}
+                          tip="Move down"
+                          size="sm"
+                          disabled={Boolean(degraded) || customIndex >= customSections.length - 1}
+                          data-testid="bot-group-move-down"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void handleMoveGroup(section.id, 'down')
+                          }}
+                        />
+                        <IconButton
+                          icon={EllipsisVertical}
+                          label={`Section actions for ${section.name}`}
+                          tip="Section actions"
+                          size="sm"
+                          disabled={Boolean(degraded)}
+                          data-testid="bot-group-menu"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            openDropdown(
+                              event.currentTarget,
+                              buildGroupMenuItems(section, customIndex, customSections.length),
+                            )
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
-                </li>
+
+                  {!section.collapsed && (
+                    <div id={listDomId} className="og-bots__group-body">
+                      {section.rows.length === 0 ? (
+                        <div className="og-bots__group-empty" data-testid="bot-group-empty">
+                          {section.builtin === BUILTIN_BOT_GROUP_UNGROUPED
+                            ? 'No ungrouped bots'
+                            : 'Drop a bot here'}
+                        </div>
+                      ) : (
+                        <ul className="og-bots__list og-bots__group-list">
+                          {section.rows.map((row) =>
+                            renderBotRow(row.bot, { depth: row.depth, parentName: row.parentName }),
+                          )}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </section>
               )
             })}
-          </ul>
+          </div>
         )}
       </div>
     </div>

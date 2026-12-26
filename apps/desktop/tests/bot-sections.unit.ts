@@ -1,0 +1,666 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AgentModelInfo } from '../src/shared/agentChat'
+import {
+  BOT_GROUP_NAME_MAX_CHARS,
+  botGroupNameError,
+  buildBotListViewModel,
+  BUILTIN_BOT_GROUP_PINNED,
+  BUILTIN_BOT_GROUP_UNGROUPED,
+  defaultBotBuiltinGroupCollapseState,
+  defaultBotSettings,
+  moveBotGroupInOrder,
+  nextDefaultBotGroupName,
+  reorderBotGroupIds,
+  resolveBotRenderDestination,
+  type BotGroup,
+  type BotSummary,
+} from '../src/shared/bots'
+import type { AppEvents } from '../src/shared/types'
+import type { AiBackend } from '../src/main/aiBackend'
+import { createBotsApi } from '../src/main/bots'
+import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
+import { migrateDatabase } from '../src/main/db/migrator'
+import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
+
+const tempDirs: string[] = []
+const closeables: Array<() => Promise<void> | void> = []
+
+async function makeTempDir(prefix = 'opengit-bot-sections-unit-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  for (const close of closeables.splice(0).reverse()) {
+    await close()
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+const TEST_MODEL: AgentModelInfo = {
+  provider: 'standin',
+  providerName: 'Stand-in',
+  id: 'stand-in',
+  name: 'Stand-in Model',
+  images: false,
+  reasoning: true,
+  reasoningLevels: ['off', 'low', 'medium', 'high'],
+}
+
+function makeFakeBackend(): AiBackend {
+  return {
+    async listCatalogProviders() {
+      return []
+    },
+    async listAvailableModels() {
+      return [TEST_MODEL]
+    },
+    async listChatModels() {
+      return [TEST_MODEL]
+    },
+    async resolveModel() {
+      return TEST_MODEL
+    },
+    async complete() {
+      throw new Error('not implemented')
+    },
+    async runReadOnlyTask() {
+      throw new Error('not implemented')
+    },
+    async syncSettings() {},
+    async createChatSession() {
+      throw new Error('not implemented')
+    },
+    shutdown() {},
+  }
+}
+
+function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: 'bot-a',
+    name: 'Bot A',
+    parentBotId: null,
+    groupId: null,
+    profile: 'Profile',
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    model: null,
+    resolvedModel: TEST_MODEL,
+    reasoningEffort: null,
+    settings: defaultBotSettings(),
+    mcpServers: [],
+    homeDir: '/tmp/bots/bot-a',
+    piSessionFile: null,
+    greeted: false,
+    lastMessage: null,
+    lastMessageAt: null,
+    unread: 0,
+    pinned: false,
+    busy: false,
+    compacting: false,
+    waitingApproval: false,
+    ...overrides,
+  }
+}
+
+function makeGroup(overrides: Partial<BotGroup> = {}): BotGroup {
+  return {
+    id: 'grp-1',
+    name: 'Work',
+    position: 0,
+    collapsed: false,
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    ...overrides,
+  }
+}
+
+describe('Shared bot section helpers', () => {
+  it('validates section names and generates case-insensitive default names', () => {
+    expect(botGroupNameError('')).toBeTruthy()
+    expect(botGroupNameError('   ')).toBeTruthy()
+    expect(botGroupNameError('a'.repeat(BOT_GROUP_NAME_MAX_CHARS + 1))).toBeTruthy()
+    expect(botGroupNameError('a'.repeat(BOT_GROUP_NAME_MAX_CHARS))).toBeUndefined()
+
+    expect(nextDefaultBotGroupName([])).toBe('New section')
+    expect(nextDefaultBotGroupName(['new section'])).toBe('New section 2')
+    expect(nextDefaultBotGroupName(['New section', 'NEW SECTION 2'])).toBe('New section 3')
+    expect(nextDefaultBotGroupName(['New section', 'New section 3'])).toBe('New section 2')
+  })
+
+  it('computes moveBotGroupInOrder and reorderBotGroupIds deterministically', () => {
+    const groups = [
+      makeGroup({ id: 'grp-b', name: 'B', position: 1 }),
+      makeGroup({ id: 'grp-a', name: 'A', position: 0 }),
+      makeGroup({ id: 'grp-c', name: 'C', position: 2 }),
+    ]
+    expect(moveBotGroupInOrder(groups, 'grp-a', 'up')).toBeNull()
+    expect(moveBotGroupInOrder(groups, 'grp-c', 'down')).toBeNull()
+    expect(moveBotGroupInOrder(groups, 'grp-b', 'up')).toEqual(['grp-b', 'grp-a', 'grp-c'])
+    expect(moveBotGroupInOrder(groups, 'grp-b', 'down')).toEqual(['grp-a', 'grp-c', 'grp-b'])
+    expect(reorderBotGroupIds(groups, 'grp-c', 'grp-a', 'before')).toEqual(['grp-c', 'grp-a', 'grp-b'])
+    expect(reorderBotGroupIds(groups, 'grp-a', 'grp-c', 'after')).toEqual(['grp-b', 'grp-c', 'grp-a'])
+    expect(reorderBotGroupIds(groups, 'grp-a', 'grp-b', 'before')).toBeNull()
+  })
+
+  it('derives flat list when no custom sections and no pinned bots exist', () => {
+    const alpha = makeBotSummary({ id: 'a', name: 'Alpha', createdAt: 1000, lastMessageAt: 1000 })
+    const beta = makeBotSummary({ id: 'b', name: 'Beta', createdAt: 2000, lastMessageAt: 2000 })
+    const child = makeBotSummary({ id: 'c', name: 'Child', parentBotId: 'a', createdAt: 3000, lastMessageAt: 3000 })
+
+    const vm = buildBotListViewModel([alpha, beta, child], [], defaultBotBuiltinGroupCollapseState())
+    expect(vm.isFlat).toBe(true)
+    expect(vm.sections).toEqual([])
+    expect(vm.flatBots.map((b) => b.id)).toEqual(['c', 'b', 'a'])
+  })
+
+  it('derives Pinned -> custom -> Ungrouped sections with sub-bot parent ownership and aggregated indicators', () => {
+    const gWork = makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })
+    const gEmpty = makeGroup({ id: 'grp-empty', name: 'Empty', position: 1, collapsed: false })
+
+    const pinnedInWork = makeBotSummary({
+      id: 'bot-pin',
+      name: 'Pinned Bot',
+      pinned: true,
+      groupId: 'grp-work',
+      lastMessageAt: 1000,
+      unread: 2,
+    })
+    const pinnedChild = makeBotSummary({
+      id: 'bot-pin-child',
+      name: 'Pinned Child',
+      parentBotId: 'bot-pin',
+      lastMessageAt: 5000,
+      busy: true,
+      unread: 1,
+    })
+    const workParent = makeBotSummary({
+      id: 'bot-work',
+      name: 'Work Parent',
+      groupId: 'grp-work',
+      lastMessageAt: 2000,
+      unread: 3,
+    })
+    const workChild = makeBotSummary({
+      id: 'bot-work-child',
+      name: 'Work Child',
+      parentBotId: 'bot-work',
+      lastMessageAt: 6000,
+      waitingApproval: true,
+    })
+    const workGrandchild = makeBotSummary({
+      id: 'bot-work-grandchild',
+      name: 'Work Grandchild',
+      parentBotId: 'bot-work-child',
+      lastMessageAt: 7000,
+    })
+    const ungroupedBot = makeBotSummary({
+      id: 'bot-free',
+      name: 'Free Bot',
+      groupId: null,
+      lastMessageAt: 1500,
+    })
+
+    const all = [pinnedInWork, pinnedChild, workParent, workChild, workGrandchild, ungroupedBot]
+    const map = new Map(all.map((b) => [b.id, b]))
+    const groupIds = new Set(['grp-work', 'grp-empty'])
+
+    expect(resolveBotRenderDestination(pinnedInWork, map, groupIds)).toEqual({
+      kind: 'pinned',
+      id: BUILTIN_BOT_GROUP_PINNED,
+      ownerBotId: null,
+    })
+    expect(resolveBotRenderDestination(pinnedChild, map, groupIds)).toEqual({
+      kind: 'pinned',
+      id: BUILTIN_BOT_GROUP_PINNED,
+      ownerBotId: 'bot-pin',
+    })
+    expect(resolveBotRenderDestination(workGrandchild, map, groupIds)).toEqual({
+      kind: 'custom',
+      id: 'grp-work',
+      ownerBotId: 'bot-work',
+    })
+
+    const vm = buildBotListViewModel(all, [gEmpty, gWork], { pinned: false, ungrouped: true })
+    expect(vm.isFlat).toBe(false)
+    expect(vm.sections.map((s) => s.id)).toEqual([
+      BUILTIN_BOT_GROUP_PINNED,
+      'grp-work',
+      'grp-empty',
+      BUILTIN_BOT_GROUP_UNGROUPED,
+    ])
+
+    const [pinnedSec, workSec, emptySec, ungroupedSec] = vm.sections
+    // Pinned section contains pinned bot + its sub-bot
+    expect(pinnedSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([
+      ['bot-pin', 0, null],
+      ['bot-pin-child', 1, 'Pinned Bot'],
+    ])
+    expect(pinnedSec.unreadCount).toBe(3)
+    expect(pinnedSec.hasBusy).toBe(true)
+
+    // Work section shows workParent + descendants (NOT pinnedInWork while pinned, but assignedCount includes both!)
+    expect(workSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([
+      ['bot-work', 0, null],
+      ['bot-work-child', 1, 'Work Parent'],
+      ['bot-work-grandchild', 2, 'Work Child'],
+    ])
+    expect(workSec.totalBotCount).toBe(3)
+    expect(workSec.topLevelCount).toBe(1)
+    expect(workSec.assignedCount).toBe(2)
+    expect(workSec.unreadCount).toBe(3)
+    expect(workSec.hasWaitingApproval).toBe(true)
+
+    // Empty custom section remains visible
+    expect(emptySec.rows).toEqual([])
+    expect(emptySec.totalBotCount).toBe(0)
+
+    // Ungrouped preserves persisted collapse state
+    expect(ungroupedSec.collapsed).toBe(true)
+    expect(ungroupedSec.rows.map((r) => r.bot.id)).toEqual(['bot-free'])
+  })
+})
+
+describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
+  it('migrates a real v16 database to v17 preserving all existing data and is replay-safe', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    // Seed a real v16 database with bots, sub-bots, messages, knowledge, pins, attachments
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 16) })
+    raw
+      .prepare(
+        `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, profile, settings, greeted, unread, pinned)
+         VALUES (?, ?, ?, 1000, 1000, 'Lead profile', '{"showThinkingAndTools":true}', 1, 2, 1)`,
+      )
+      .run('bot-lead', 'Lead Bot', null)
+    raw
+      .prepare(
+        `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, profile, settings, greeted, unread, pinned)
+         VALUES (?, ?, ?, 2000, 2000, 'Child profile', '{}', 0, 0, 0)`,
+      )
+      .run('bot-sub', 'Child Bot', 'bot-lead')
+    raw
+      .prepare(
+        `INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at)
+         VALUES ('bot-lead', 'user', 'text', '{"kind":"user","text":"preserve me","at":1500}', 'preserve me', 1500)`,
+      )
+      .run()
+    raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
+    raw
+      .prepare(
+        `INSERT INTO bot_knowledge (bot_id, kind, content, created_at, updated_at)
+         VALUES ('bot-lead', 'rule', 'Always preserve data', 1600, 1600)`,
+      )
+      .run()
+    raw.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
+    const msgId = Number(raw.prepare('SELECT id FROM bot_messages LIMIT 1').get()?.id)
+    raw
+      .prepare(
+        `INSERT INTO bot_message_pins (bot_id, message_id, pinned_at, pinned_by_kind, pinned_by_name)
+         VALUES ('bot-lead', ?, 1700, 'user', 'You')`,
+      )
+      .run(msgId)
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(db.getBot('bot-lead')).toMatchObject({
+      id: 'bot-lead',
+      groupId: null,
+      pinned: true,
+      settings: { showThinkingAndTools: true },
+    })
+    expect(db.getBot('bot-sub')).toMatchObject({ id: 'bot-sub', parentBotId: 'bot-lead', groupId: null })
+    expect(db.listMessages('bot-lead')).toHaveLength(1)
+    expect(db.listKnowledge('bot-lead')).toHaveLength(1)
+    expect(db.listPinnedMessages('bot-lead')).toHaveLength(1)
+    expect(db.listGroups()).toEqual([])
+    expect(db.getBuiltinGroupCollapsed()).toEqual({ pinned: false, ungrouped: false })
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    // Replay-safe check: running v17 migration up() again on an already-migrated connection must succeed idempotently
+    const check = openSqliteConnection(dbPath)
+    try {
+      configureSqliteConnection(check)
+      expect(hasColumn(check, 'bots', 'group_id')).toBe(true)
+      const m17 = BOTS_MIGRATIONS.find((m) => m.version === 17)!
+      expect(() =>
+        m17.up({
+          db: check,
+          fromVersion: 16,
+          toVersion: 17,
+          log: () => {},
+        }),
+      ).not.toThrow()
+    } finally {
+      check.close()
+    }
+  })
+
+  it('enforces CRUD, case-insensitive uniqueness, atomic reorder permutation, collapse persistence, top-level assignment, delete-to-Ungrouped, and profile isolation', async () => {
+    const dirA = await makeTempDir('opengit-bot-sections-a-')
+    const dirB = await makeTempDir('opengit-bot-sections-b-')
+    const dbPathA = path.join(dirA, 'bots.sqlite')
+    const dbPathB = path.join(dirB, 'bots.sqlite')
+
+    const dbA = openBotsDb(dbPathA)
+    const dbB = openBotsDb(dbPathB)
+    closeables.push(() => dbB.close())
+
+    dbA.insertBot({
+      id: 'bot-1',
+      name: 'Bot One',
+      parentBotId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: 'P1',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+      pinned: true,
+    })
+    dbA.insertBot({
+      id: 'bot-child',
+      name: 'Sub One',
+      parentBotId: 'bot-1',
+      createdAt: 2000,
+      updatedAt: 2000,
+      profile: 'Child',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    // Default generated names
+    const g1 = dbA.createGroup({ id: 'grp-1', now: 100 })
+    expect(g1).toMatchObject({ id: 'grp-1', name: 'New section', position: 0, collapsed: false })
+    const g2 = dbA.createGroup({ id: 'grp-2', now: 200 })
+    expect(g2).toMatchObject({ id: 'grp-2', name: 'New section 2', position: 1, collapsed: false })
+
+    // Case-insensitive unique names
+    expect(() => dbA.createGroup({ id: 'grp-dup', name: '  NEW SECTION  ', now: 300 })).toThrow(/already exists/i)
+    expect(() => dbA.createGroup({ id: 'grp-empty', name: '   ', now: 300 })).toThrow(/enter a name/i)
+    expect(() => dbA.createGroup({ id: 'grp-long', name: 'x'.repeat(61), now: 300 })).toThrow(/60 characters/i)
+
+    // Profile isolation: profile B can create same name independently
+    const gB = dbB.createGroup({ id: 'grp-b1', name: 'New section', now: 100 })
+    expect(gB.name).toBe('New section')
+    expect(dbB.listGroups()).toHaveLength(1)
+
+    // Rename validation & case-only self-rename
+    expect(dbA.renameGroup('grp-1', 'Work', 400).name).toBe('Work')
+    expect(dbA.renameGroup('grp-1', 'work', 450).name).toBe('work')
+    expect(() => dbA.renameGroup('grp-2', 'WORK', 500)).toThrow(/already exists/i)
+    expect(() => dbA.renameGroup('pinned', 'Renamed', 500)).toThrow(/built-in/i)
+    expect(() => dbA.renameGroup('ungrouped', 'Renamed', 500)).toThrow(/built-in/i)
+
+    // Reorder permutation & atomicity
+    expect(() => dbA.reorderGroups(['grp-1'])).toThrow(/complete permutation/i)
+    expect(() => dbA.reorderGroups(['grp-1', 'grp-1'])).toThrow(/duplicate/i)
+    expect(() => dbA.reorderGroups(['grp-1', 'grp-missing'])).toThrow(/unknown/i)
+    expect(() => dbA.reorderGroups(['grp-1', 'pinned'])).toThrow(/built-in/i)
+    expect(dbA.listGroups().map((g) => [g.id, g.position])).toEqual([
+      ['grp-1', 0],
+      ['grp-2', 1],
+    ])
+
+    const reordered = dbA.reorderGroups(['grp-2', 'grp-1'], 600)
+    expect(reordered.map((g) => [g.id, g.position])).toEqual([
+      ['grp-2', 0],
+      ['grp-1', 1],
+    ])
+
+    // Top-level-only assignment & sub-bot rejection
+    expect(() => dbA.setBotGroup('bot-child', 'grp-1')).toThrow(/sub-bots cannot/i)
+    expect(() => dbA.setBotGroup('bot-1', 'pinned')).toThrow(/built-in/i)
+    expect(() => dbA.setBotGroup('bot-1', 'grp-nope')).toThrow(/no longer exists/i)
+
+    // Assign pinned bot keeps pinned=true and updatedAt intact
+    const assignedPinned = dbA.setBotGroup('bot-1', 'grp-1')
+    expect(assignedPinned).toMatchObject({ id: 'bot-1', groupId: 'grp-1', pinned: true, updatedAt: 1000 })
+
+    // Move with atomic unpin
+    const movedUnpinned = dbA.setBotGroup('bot-1', 'grp-2', { unpin: true })
+    expect(movedUnpinned).toMatchObject({ id: 'bot-1', groupId: 'grp-2', pinned: false, updatedAt: 1000 })
+
+    // Collapse persistence for custom and built-in Pinned/Ungrouped across reopen
+    dbA.setGroupCollapsed('grp-2', true, 700)
+    dbA.setGroupCollapsed('pinned', true, 710)
+    dbA.setGroupCollapsed('ungrouped', true, 720)
+    dbA.close()
+
+    const reopened = openBotsDb(dbPathA)
+    closeables.push(() => reopened.close())
+    expect(reopened.getGroup('grp-2')?.collapsed).toBe(true)
+    expect(reopened.getBuiltinGroupCollapsed()).toEqual({ pinned: true, ungrouped: true })
+
+    // Delete section moves bots to Ungrouped without deleting bots and re-densifies positions
+    expect(() => reopened.deleteGroup('pinned')).toThrow(/built-in/i)
+    const deleted = reopened.deleteGroup('grp-2')
+    expect(deleted).toEqual({ deleted: true, ungroupedBotIds: ['bot-1'] })
+    expect(reopened.getBot('bot-1')).toMatchObject({ id: 'bot-1', groupId: null })
+    expect(reopened.listGroups().map((g) => [g.id, g.position])).toEqual([['grp-1', 0]])
+
+    // Deleting a bot cleans up membership cleanly without touching section
+    reopened.setBotGroup('bot-1', 'grp-1')
+    expect(reopened.deleteBot('bot-1')).toBe(true)
+    expect(reopened.getGroup('grp-1')).not.toBeNull()
+  })
+})
+
+describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degraded mode', () => {
+  it('exposes groupId + groups + builtinGroupCollapsed on list and broadcasts bots:list on every mutation', async () => {
+    const dir = await makeTempDir('opengit-bots-svc-sections-')
+    const events: Array<AppEvents['bots:list']> = []
+    const mgr = createBotsApi({
+      dataDir: () => dir,
+      backend: makeFakeBackend(),
+      emitEvent: (name, payload) => {
+        if (name === 'bots:list') events.push(payload as AppEvents['bots:list'])
+      },
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const alpha = await mgr.api.create({ name: 'Alpha', profile: 'One' })
+    const child = await mgr.api.create({ name: 'Child', profile: 'Sub', parentBotId: alpha.id })
+    expect(alpha.groupId).toBeNull()
+    expect(child.groupId).toBeNull()
+
+    const work = await mgr.api.createGroup('Work')
+    const ops = await mgr.api.createGroup('Ops')
+    await mgr.api.renameGroup(ops.id, 'Operations')
+    await mgr.api.reorderGroups([ops.id, work.id])
+    await mgr.api.setGroupCollapsed(work.id, true)
+    await mgr.api.setGroupCollapsed('pinned', true)
+    await mgr.api.setGroupCollapsed('ungrouped', true)
+
+    // Assign Alpha to Work, then pin Alpha -> stays in Work while pinned
+    const inWork = await mgr.api.setBotGroup(alpha.id, work.id)
+    expect(inWork.groupId).toBe(work.id)
+    const pinnedAlpha = await mgr.api.setPinned(alpha.id, true)
+    expect(pinnedAlpha).toMatchObject({ pinned: true, groupId: work.id })
+
+    // Sub-bot rejected
+    await expect(mgr.api.setBotGroup(child.id, work.id)).rejects.toThrow(/sub-bots cannot/i)
+
+    // Drag out of Pinned onto Operations moves + unpins atomically
+    const movedOut = await mgr.api.setBotGroup(alpha.id, ops.id, { unpin: true })
+    expect(movedOut).toMatchObject({ pinned: false, groupId: ops.id })
+
+    const list = await mgr.api.list()
+    expect(list.groups.map((g) => [g.name, g.position, g.collapsed])).toEqual([
+      ['Operations', 0, false],
+      ['Work', 1, true],
+    ])
+    expect(list.builtinGroupCollapsed).toEqual({ pinned: true, ungrouped: true })
+    expect(list.bots.find((b) => b.id === alpha.id)?.groupId).toBe(ops.id)
+
+    // Delete Operations -> Alpha becomes Ungrouped, never deleted
+    await mgr.api.deleteGroup(ops.id)
+    const afterDelete = await mgr.api.list()
+    expect(afterDelete.groups.map((g) => g.name)).toEqual(['Work'])
+    expect(afterDelete.bots.find((b) => b.id === alpha.id)?.groupId).toBeNull()
+
+    // Wait a tick for async broadcastList() microtasks
+    await new Promise((r) => setTimeout(r, 20))
+    expect(events.length).toBeGreaterThanOrEqual(5)
+    const lastBroadcast = events.at(-1)!
+    expect(lastBroadcast.groups?.map((g) => g.name)).toEqual(['Work'])
+    expect(lastBroadcast.builtinGroupCollapsed).toEqual({ pinned: true, ungrouped: true })
+  })
+
+  it('blocks all section mutations when bots.sqlite is in degraded mode', async () => {
+    const dir = await makeTempDir('opengit-bots-degraded-sections-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+    const raw = openSqliteConnection(dbPath)
+    raw.exec('CREATE TABLE future_table (id TEXT PRIMARY KEY); PRAGMA user_version = 999;')
+    raw.close()
+
+    const mgr = createBotsApi({
+      dataDir: () => dir,
+      backend: makeFakeBackend(),
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const list = await mgr.api.list()
+    expect(list.degraded?.reason).toBe('newer-version')
+    expect(list.groups).toEqual([])
+    expect(list.builtinGroupCollapsed).toEqual({ pinned: false, ungrouped: false })
+
+    await expect(mgr.api.createGroup('Work')).rejects.toThrow(/degraded mode/i)
+    await expect(mgr.api.renameGroup('grp-1', 'Work')).rejects.toThrow(/degraded mode/i)
+    await expect(mgr.api.deleteGroup('grp-1')).rejects.toThrow(/degraded mode/i)
+    await expect(mgr.api.reorderGroups(['grp-1'])).rejects.toThrow(/degraded mode/i)
+    await expect(mgr.api.setGroupCollapsed('ungrouped', true)).rejects.toThrow(/degraded mode/i)
+    await expect(mgr.api.setBotGroup('bot-1', null)).rejects.toThrow(/degraded mode/i)
+  })
+})
+
+describe('Desktop BotListView renderer output', () => {
+  it('renders flat list when no custom sections or pins exist, grouped sections when present, collapsed hiding with aggregated indicators, and disabled degraded state', async () => {
+    vi.resetModules()
+    // Ensure window.opengit exists for renderer client import in Node test environment
+    const prevWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      opengit: {
+        invoke: vi.fn(),
+        on: vi.fn(() => () => {}),
+        log: vi.fn(),
+        pathForFile: vi.fn(() => ''),
+      },
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    }
+    try {
+      const storeState = {
+        loaded: true,
+        error: null as string | null,
+        degraded: null as { reason: 'corrupt'; message: string } | null,
+        groups: [] as BotGroup[],
+        builtinGroupCollapsed: { pinned: false, ungrouped: false },
+        bots: [
+          makeBotSummary({ id: 'bot-a', name: 'Alpha' }),
+          makeBotSummary({ id: 'bot-b', name: 'Beta' }),
+        ],
+        openBot: vi.fn(),
+        setBotPinned: vi.fn(),
+        createGroup: vi.fn(),
+        renameGroup: vi.fn(),
+        reorderGroups: vi.fn(),
+        setGroupCollapsed: vi.fn(),
+        setBotGroup: vi.fn(),
+      }
+      const mockUseBots = Object.assign(
+        <T,>(selector: (s: typeof storeState) => T): T => selector(storeState),
+        { getState: () => storeState },
+      )
+      vi.doMock('@renderer/state/botStore', () => ({ useBots: mockUseBots }))
+      closeables.push(() => vi.doUnmock('@renderer/state/botStore'))
+
+      const { BotListView } = await import('@renderer/components/bots/BotsPane')
+
+      // 1. Flat headerless list (no sections, no pins)
+      const flatHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      expect(flatHtml).toContain('data-testid="bot-new-section"')
+      expect(flatHtml).toContain('data-testid="bots-list"')
+      expect(flatHtml).not.toContain('data-testid="bot-group"')
+      expect(flatHtml).toContain('Alpha')
+      expect(flatHtml).toContain('Beta')
+
+      // 2. Grouped view: Pinned -> custom (one collapsed with sub-bot & unread/busy, one empty) -> Ungrouped (empty)
+      Object.assign(storeState, {
+        loaded: true,
+        degraded: null,
+        groups: [
+          makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: true }),
+          makeGroup({ id: 'grp-empty', name: 'Empty Section', position: 1, collapsed: false }),
+        ],
+        builtinGroupCollapsed: { pinned: false, ungrouped: false },
+        bots: [
+          makeBotSummary({ id: 'bot-pin', name: 'Pinned Bot', pinned: true, groupId: 'grp-work' }),
+          makeBotSummary({ id: 'bot-work', name: 'Work Bot', groupId: 'grp-work', unread: 2, busy: true }),
+          makeBotSummary({ id: 'bot-sub', name: 'Work Sub', parentBotId: 'bot-work', unread: 3 }),
+        ],
+      })
+      const groupedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      expect(groupedHtml).toContain('data-builtin-group="pinned"')
+      expect(groupedHtml).toContain('data-group-id="grp-work"')
+      expect(groupedHtml).toContain('data-group-id="grp-empty"')
+      expect(groupedHtml).toContain('data-builtin-group="ungrouped"')
+      // Pinned row is visible; collapsed Work rows (both parent and sub-bot) are hidden while header preserves aggregated unread (5) & busy
+      expect(groupedHtml).toContain('Pinned Bot')
+      expect(groupedHtml).not.toContain('Work Bot')
+      expect(groupedHtml).not.toContain('Work Sub')
+      expect(groupedHtml).toContain('aria-expanded="false"')
+      expect(groupedHtml).toContain('data-testid="bot-group-unread"')
+      expect(groupedHtml).toContain('5 unread')
+      expect(groupedHtml).toContain('data-testid="bot-group-busy"')
+      // Empty custom section + empty Ungrouped show empty placeholders
+      expect(groupedHtml).toContain('Drop a bot here')
+      expect(groupedHtml).toContain('No ungrouped bots')
+
+      // 3. Expanded Work shows sub-bot under parent with badge, and built-in headers omit rename/delete/reorder
+      storeState.groups = [makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })]
+      const expandedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      expect(expandedHtml).toContain('Sub-bot of Work Bot')
+      expect(expandedHtml).toContain('data-sub-bot="true"')
+      expect(expandedHtml.match(/data-testid="bot-group-menu"/g)?.length).toBe(1)
+      expect(expandedHtml.match(/data-testid="bot-group-drag-handle"/g)?.length).toBe(1)
+
+      // 4. Degraded mode disables bot-new-section
+      Object.assign(storeState, {
+        degraded: { reason: 'corrupt' as const, message: 'Corrupt DB' },
+        bots: [],
+        groups: [],
+      })
+      const degradedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
+      expect(degradedHtml).toContain('data-testid="bots-degraded-banner"')
+      expect(degradedHtml).toMatch(/disabled=""[^>]*data-testid="bot-new-section"|data-testid="bot-new-section"[^>]*disabled=""/)
+    } finally {
+      ;(globalThis as { window?: unknown }).window = prevWindow
+    }
+  })
+})

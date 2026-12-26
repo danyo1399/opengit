@@ -14,7 +14,12 @@ import {
   type AgentTranscript,
 } from '@shared/agentChat'
 import {
+  defaultBotBuiltinGroupCollapseState,
+  isBuiltinBotGroupId,
+  sortBotGroups,
   sortBotSummariesForList,
+  type BotBuiltinGroupCollapseState,
+  type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type CreateBotInput,
@@ -111,6 +116,8 @@ export interface RemoteBotsStore {
   retryingBootstrap: boolean
 
   bots: RemoteWebBotSummary[]
+  groups: BotGroup[]
+  builtinGroupCollapsed: BotBuiltinGroupCollapseState
   mcpServers: RemoteWebMcpServerSummary[]
   loaded: boolean
   loading: boolean
@@ -157,6 +164,16 @@ export interface RemoteBotsStore {
   createBot: (input: CreateBotInput) => Promise<RemoteWebBotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<RemoteWebBotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<RemoteWebBotSummary | null>
+  createGroup: (name?: string) => Promise<BotGroup | null>
+  renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
+  deleteGroup: (groupId: string) => Promise<boolean>
+  reorderGroups: (orderedIds: string[]) => Promise<BotGroup[] | null>
+  setGroupCollapsed: (groupId: string, collapsed: boolean) => Promise<boolean>
+  setBotGroup: (
+    botId: string,
+    groupId: string | null,
+    options?: { unpin?: boolean },
+  ) => Promise<RemoteWebBotSummary | null>
   deleteBot: (botId: string) => Promise<void>
   markRead: (botId: string) => Promise<void>
 
@@ -193,6 +210,8 @@ export interface RemoteBotsStore {
 
 const INITIAL_DATA_STATE = {
   bots: [] as RemoteWebBotSummary[],
+  groups: [] as BotGroup[],
+  builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
   mcpServers: [] as RemoteWebMcpServerSummary[],
   loaded: false,
   loading: false,
@@ -303,6 +322,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         if (name === 'bots:list') {
           const data = payload as {
             bots: RemoteWebBotSummary[]
+            groups?: BotGroup[]
+            builtinGroupCollapsed?: BotBuiltinGroupCollapseState
             models?: AgentModelInfo[]
             defaultModel?: AgentModelInfo | null
             defaultReasoningEffort?: AiReasoningEffort
@@ -330,6 +351,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             }
             return {
               bots: data.bots,
+              ...(data.groups !== undefined ? { groups: sortBotGroups(data.groups) } : {}),
+              ...(data.builtinGroupCollapsed !== undefined
+                ? { builtinGroupCollapsed: data.builtinGroupCollapsed }
+                : {}),
               ...(data.models !== undefined ? { models: data.models } : {}),
               ...(data.defaultModel !== undefined ? { defaultModel: data.defaultModel } : {}),
               ...(data.defaultReasoningEffort !== undefined
@@ -589,6 +614,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
           return {
             bots: list.bots,
+            groups: sortBotGroups(list.groups ?? []),
+            builtinGroupCollapsed: list.builtinGroupCollapsed ?? defaultBotBuiltinGroupCollapseState(),
             mcpServers: list.mcpServers,
             models: list.models,
             defaultModel: list.defaultModel,
@@ -676,6 +703,128 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return updated
       } catch (cause) {
         get().pushToast('error', pinned ? 'Could not pin bot' : 'Could not unpin bot', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    createGroup: async (name) => {
+      try {
+        const created = await remoteApi.createGroup(name)
+        set((state) => ({
+          groups: sortBotGroups([...state.groups.filter((g) => g.id !== created.id), created]),
+        }))
+        return created
+      } catch (cause) {
+        get().pushToast('error', 'Could not create section', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    renameGroup: async (groupId, name) => {
+      const prevGroups = get().groups
+      try {
+        const updated = await remoteApi.renameGroup(groupId, name)
+        set((state) => ({
+          groups: sortBotGroups(state.groups.map((g) => (g.id === groupId ? updated : g))),
+        }))
+        return updated
+      } catch (cause) {
+        set({ groups: prevGroups })
+        get().pushToast('error', 'Could not rename section', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    deleteGroup: async (groupId) => {
+      const prevGroups = get().groups
+      const prevBots = get().bots
+      set((state) => ({
+        groups: state.groups
+          .filter((g) => g.id !== groupId)
+          .map((g, idx) => ({ ...g, position: idx })),
+        bots: state.bots.map((bot) => (bot.groupId === groupId ? { ...bot, groupId: null } : bot)),
+      }))
+      try {
+        await remoteApi.deleteGroup(groupId)
+        return true
+      } catch (cause) {
+        set({ groups: prevGroups, bots: prevBots })
+        get().pushToast('error', 'Could not delete section', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    reorderGroups: async (orderedIds) => {
+      const prevGroups = get().groups
+      const byId = new Map(prevGroups.map((g) => [g.id, g]))
+      const optimistic: BotGroup[] = []
+      for (let i = 0; i < orderedIds.length; i++) {
+        const found = byId.get(orderedIds[i])
+        if (found) optimistic.push({ ...found, position: i })
+      }
+      if (optimistic.length === prevGroups.length) {
+        set({ groups: optimistic })
+      }
+      try {
+        const updated = await remoteApi.reorderGroups(orderedIds)
+        set({ groups: sortBotGroups(updated) })
+        return updated
+      } catch (cause) {
+        set({ groups: prevGroups })
+        get().pushToast('error', 'Could not reorder sections', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    setGroupCollapsed: async (groupId, collapsed) => {
+      const prevGroups = get().groups
+      const prevBuiltin = get().builtinGroupCollapsed
+      if (isBuiltinBotGroupId(groupId)) {
+        set((state) => ({
+          builtinGroupCollapsed: {
+            ...state.builtinGroupCollapsed,
+            [groupId]: collapsed,
+          },
+        }))
+      } else {
+        set((state) => ({
+          groups: state.groups.map((g) => (g.id === groupId ? { ...g, collapsed } : g)),
+        }))
+      }
+      try {
+        await remoteApi.setGroupCollapsed(groupId, collapsed)
+        return true
+      } catch (cause) {
+        set({ groups: prevGroups, builtinGroupCollapsed: prevBuiltin })
+        get().pushToast('error', 'Could not update section', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    setBotGroup: async (botId, groupId, options) => {
+      const prevBots = get().bots
+      set((state) => ({
+        bots: sortBotSummariesForList(
+          state.bots.map((bot) =>
+            bot.id === botId
+              ? {
+                  ...bot,
+                  groupId,
+                  ...(options?.unpin ? { pinned: false } : {}),
+                }
+              : bot,
+          ),
+        ),
+      }))
+      try {
+        const updated = await remoteApi.setBotGroup(botId, groupId, options)
+        set((state) => ({
+          bots: sortBotSummariesForList(state.bots.map((bot) => (bot.id === botId ? updated : bot))),
+        }))
+        return updated
+      } catch (cause) {
+        set({ bots: prevBots })
+        get().pushToast('error', 'Could not move bot', remoteErrorMessage(cause))
         return null
       }
     },

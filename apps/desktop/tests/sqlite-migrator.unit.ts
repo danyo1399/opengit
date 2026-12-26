@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v16 matching BOTS_SCHEMA_VERSION = 16 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(16)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+  it('exports BOTS_MIGRATIONS v1..v17 matching BOTS_SCHEMA_VERSION = 17 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -668,6 +668,7 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(BOTS_MIGRATIONS.find((m) => m.version === 14)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 15)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 16)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 17)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -690,7 +691,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(16)
+    expect(db.getSchemaVersion()).toBe(17)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -707,6 +708,7 @@ describe('bots.sqlite integration with migration framework', () => {
       '13->14',
       '14->15',
       '15->16',
+      '16->17',
     ])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')

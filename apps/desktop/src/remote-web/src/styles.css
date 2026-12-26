@@ -48,6 +48,10 @@ body,
   color: var(--text-faint);
 }
 
+.rw-icon--hidden {
+  visibility: hidden;
+}
+
 @keyframes rw-spin {
   to {
     transform: rotate(360deg);
@@ -629,6 +633,225 @@ body,
   flex-direction: column;
   gap: 2px;
   container-type: inline-size;
+}
+
+.rw-bot-row--sub-bot {
+  padding-left: 16px;
+}
+
+.rw-bot-row--sub-bot-deep {
+  padding-left: 28px;
+}
+
+/* Collapsible, reorderable bot sections (strict CSP: classes only, zero inline styles) */
+.rw-bot-sections {
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  gap: 8px;
+}
+
+.rw-bot-group {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background 0.12s var(--ease), border-color 0.12s var(--ease);
+}
+
+.rw-bot-group--drop-target {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.rw-bot-group--drop-before::before,
+.rw-bot-group--drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.rw-bot-group--drop-before::before {
+  top: -5px;
+}
+
+.rw-bot-group--drop-after::after {
+  bottom: -5px;
+}
+
+.rw-bot-group__header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 36px;
+  padding: 2px 4px;
+  border-radius: 8px;
+}
+
+.rw-bot-group__header:hover {
+  background: var(--bg-hover);
+}
+
+.rw-bot-group__drag-handle {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 28px;
+  color: var(--text-faint);
+  cursor: grab;
+  border-radius: 6px;
+}
+
+@media (min-width: 768px) {
+  .rw-bot-group__drag-handle {
+    display: inline-flex;
+  }
+}
+
+.rw-bot-group__drag-handle:hover,
+.rw-bot-group__drag-handle:focus-visible {
+  color: var(--text-muted);
+  background: var(--bg-raised);
+  outline: none;
+}
+
+.rw-bot-group__drag-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.rw-bot-group__toggle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rw-bot-group__toggle:hover {
+  color: var(--text-strong);
+}
+
+.rw-bot-group__toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.rw-bot-group__toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.rw-bot-group__chevron {
+  color: var(--text-faint);
+}
+
+.rw-bot-group__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rw-bot-group__count {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+}
+
+.rw-bot-group__status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rw-bot-group__status--busy {
+  color: var(--accent);
+}
+
+.rw-bot-group__status--waiting {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--warning);
+}
+
+.rw-bot-group__unread {
+  flex: none;
+}
+
+.rw-bot-group__actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.rw-bot-group__action-btn {
+  min-width: 34px;
+  min-height: 34px;
+}
+
+.rw-bot-group__rename-wrap {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+}
+
+.rw-bot-group__rename-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-strong);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  outline: none;
+}
+
+.rw-bot-group__body {
+  display: flex;
+  flex-direction: column;
+}
+
+.rw-bot-group__list {
+  padding: 2px 0 0;
+}
+
+.rw-bot-group__empty {
+  padding: 10px 12px;
+  margin: 2px 2px 0;
+  border: 1px dashed var(--border-soft);
+  border-radius: 8px;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+  text-align: center;
 }
 
 @container (max-width: 300px) {

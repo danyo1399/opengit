@@ -650,6 +650,8 @@ export interface BotSummary {
   id: string
   name: string
   parentBotId: string | null
+  /** Assigned custom section ID for top-level bots, or `null` when Ungrouped (always `null` for sub-bots). */
+  groupId: string | null
   profile: string
   createdAt: number
   updatedAt: number
@@ -674,6 +676,131 @@ export interface BotSummary {
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
+}
+
+export const BOT_GROUP_NAME_MAX_CHARS = 60
+export const BOT_GROUP_DEFAULT_NAME = 'New section'
+export const BUILTIN_BOT_GROUP_PINNED = 'pinned' as const
+export const BUILTIN_BOT_GROUP_UNGROUPED = 'ungrouped' as const
+
+export type BuiltinBotGroupId = typeof BUILTIN_BOT_GROUP_PINNED | typeof BUILTIN_BOT_GROUP_UNGROUPED
+
+/** Profile-scoped custom section for organizing top-level bots in the Bots list. */
+export interface BotGroup {
+  id: string
+  name: string
+  position: number
+  collapsed: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+/** Profile-scoped persisted collapse state for the virtual built-in Pinned and Ungrouped sections. */
+export interface BotBuiltinGroupCollapseState {
+  pinned: boolean
+  ungrouped: boolean
+}
+
+export function defaultBotBuiltinGroupCollapseState(): BotBuiltinGroupCollapseState {
+  return { pinned: false, ungrouped: false }
+}
+
+/** Valid custom section IDs: lowercase ASCII letters, digits, and internal hyphens. */
+export const BOT_GROUP_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
+
+export function isBuiltinBotGroupId(id: string): id is BuiltinBotGroupId {
+  return id === BUILTIN_BOT_GROUP_PINNED || id === BUILTIN_BOT_GROUP_UNGROUPED
+}
+
+export function isValidCustomBotGroupId(id: string): boolean {
+  return id.length > 0 && id.length <= 64 && BOT_GROUP_ID_PATTERN.test(id) && !isBuiltinBotGroupId(id)
+}
+
+export function isValidBotGroupId(id: string): boolean {
+  return isBuiltinBotGroupId(id) || isValidCustomBotGroupId(id)
+}
+
+/** Normalize a section name for case-insensitive uniqueness checks after trimming. */
+export function normalizeBotGroupNameKey(name: string): string {
+  return name.trim().toLowerCase()
+}
+
+/** Validate a custom bot section name; returns an error message or undefined. */
+export function botGroupNameError(name: string): string | undefined {
+  const trimmed = name.trim()
+  if (!trimmed) return 'Enter a name for the section.'
+  if (trimmed.length > BOT_GROUP_NAME_MAX_CHARS) {
+    return `Section name must be ${BOT_GROUP_NAME_MAX_CHARS} characters or fewer.`
+  }
+  return undefined
+}
+
+/** Generate the next available default section name (`New section`, `New section 2`, ...). */
+export function nextDefaultBotGroupName(existingNames: readonly string[]): string {
+  const taken = new Set(existingNames.map(normalizeBotGroupNameKey))
+  if (!taken.has(normalizeBotGroupNameKey(BOT_GROUP_DEFAULT_NAME))) {
+    return BOT_GROUP_DEFAULT_NAME
+  }
+  let suffix = 2
+  while (taken.has(normalizeBotGroupNameKey(`${BOT_GROUP_DEFAULT_NAME} ${suffix}`))) {
+    suffix++
+  }
+  return `${BOT_GROUP_DEFAULT_NAME} ${suffix}`
+}
+
+/** Sort custom bot sections deterministically by user-defined `position`, then `createdAt`, then `id`. */
+export function sortBotGroups(groups: readonly BotGroup[]): BotGroup[] {
+  return [...groups].sort((a, b) => {
+    if (a.position !== b.position) return a.position - b.position
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+    return a.id.localeCompare(b.id)
+  })
+}
+
+/** Compute the reordered custom section ID list when moving `groupId` one slot up or down, or `null` if unchanged. */
+export function moveBotGroupInOrder(
+  groups: readonly Pick<BotGroup, 'id' | 'position' | 'createdAt'>[],
+  groupId: string,
+  direction: 'up' | 'down',
+): string[] | null {
+  const ordered = [...groups].sort((a, b) => {
+    if (a.position !== b.position) return a.position - b.position
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+    return a.id.localeCompare(b.id)
+  })
+  const idx = ordered.findIndex((group) => group.id === groupId)
+  if (idx < 0) return null
+  const nextIdx = direction === 'up' ? idx - 1 : idx + 1
+  if (nextIdx < 0 || nextIdx >= ordered.length) return null
+  const ids = ordered.map((group) => group.id)
+  const [moved] = ids.splice(idx, 1)
+  ids.splice(nextIdx, 0, moved)
+  return ids
+}
+
+/** Compute the reordered custom section ID list when dragging `sourceGroupId` before/after `targetGroupId`, or `null` if unchanged. */
+export function reorderBotGroupIds(
+  groups: readonly Pick<BotGroup, 'id' | 'position' | 'createdAt'>[],
+  sourceGroupId: string,
+  targetGroupId: string,
+  placement: 'before' | 'after',
+): string[] | null {
+  if (sourceGroupId === targetGroupId) return null
+  const ordered = [...groups].sort((a, b) => {
+    if (a.position !== b.position) return a.position - b.position
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+    return a.id.localeCompare(b.id)
+  })
+  const ids = ordered.map((group) => group.id)
+  const fromIdx = ids.indexOf(sourceGroupId)
+  const targetIdx = ids.indexOf(targetGroupId)
+  if (fromIdx < 0 || targetIdx < 0) return null
+  const [moved] = ids.splice(fromIdx, 1)
+  const adjustedTarget = ids.indexOf(targetGroupId)
+  const insertAt = placement === 'before' ? adjustedTarget : adjustedTarget + 1
+  ids.splice(insertAt, 0, moved)
+  if (ids.every((id, index) => id === ordered[index].id)) return null
+  return ids
 }
 
 /** Whether a bot is effectively pinned for UI list ordering (sub-bots can never be pinned). */
@@ -702,6 +829,281 @@ export function sortBotSummariesForList<
   })
 }
 
+export type BotRenderSectionKind = 'pinned' | 'custom' | 'ungrouped'
+
+export interface BotRenderDestination {
+  kind: BotRenderSectionKind
+  id: string
+  /** Root ancestor bot ID when the bot is a parent-owned sub-bot, otherwise `null`. */
+  ownerBotId: string | null
+}
+
+type GroupableBotSummary = Pick<
+  BotSummary,
+  | 'id'
+  | 'name'
+  | 'parentBotId'
+  | 'groupId'
+  | 'pinned'
+  | 'lastMessageAt'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'unread'
+  | 'busy'
+  | 'compacting'
+  | 'waitingApproval'
+>
+
+/**
+ * Derive the rendered section destination (`Pinned`, custom section, or `Ungrouped`)
+ * for any bot from `groupId`, `pinned`, and `parentBotId`.
+ *
+ * - Pinned top-level bots render only in `Pinned` while retaining their `groupId`.
+ * - Sub-bots follow their root parent bot's section destination.
+ * - Unpinned top-level bots with an unknown/deleted `groupId` fall back to `Ungrouped`.
+ */
+export function resolveBotRenderDestination<
+  T extends Pick<BotSummary, 'id' | 'parentBotId' | 'groupId' | 'pinned'>,
+>(
+  bot: T,
+  botsById: ReadonlyMap<string, T>,
+  customGroupIds: ReadonlySet<string>,
+): BotRenderDestination {
+  let effective: T = bot
+  let ownerBotId: string | null = null
+  if (bot.parentBotId !== null) {
+    const visited = new Set<string>([bot.id])
+    let cursor: T | undefined = bot
+    while (cursor && cursor.parentBotId !== null && !visited.has(cursor.parentBotId)) {
+      const parent = botsById.get(cursor.parentBotId)
+      if (!parent) break
+      visited.add(parent.id)
+      cursor = parent
+      ownerBotId = parent.id
+    }
+    if (cursor && cursor.id !== bot.id) {
+      effective = cursor
+    } else {
+      return { kind: 'ungrouped', id: BUILTIN_BOT_GROUP_UNGROUPED, ownerBotId: null }
+    }
+  }
+  if (isEffectivelyPinnedBot(effective)) {
+    return { kind: 'pinned', id: BUILTIN_BOT_GROUP_PINNED, ownerBotId }
+  }
+  if (effective.parentBotId === null && effective.groupId && customGroupIds.has(effective.groupId)) {
+    return { kind: 'custom', id: effective.groupId, ownerBotId }
+  }
+  return { kind: 'ungrouped', id: BUILTIN_BOT_GROUP_UNGROUPED, ownerBotId }
+}
+
+export interface BotRenderRow<T extends GroupableBotSummary> {
+  bot: T
+  /** 0 for top-level bots; 1+ for parent-owned sub-bots rendered directly beneath their parent. */
+  depth: number
+  /** Parent bot display name for sub-bots (for preserving the parent attribution badge). */
+  parentName: string | null
+}
+
+export interface BotRenderSection<T extends GroupableBotSummary> {
+  id: string
+  kind: BotRenderSectionKind
+  builtin: BuiltinBotGroupId | null
+  name: string
+  collapsed: boolean
+  group: BotGroup | null
+  rows: BotRenderRow<T>[]
+  /** Number of top-level bots currently displayed inside this section. */
+  topLevelCount: number
+  /** Total displayed bot rows inside this section (including parent-owned sub-bots). */
+  totalBotCount: number
+  /** Number of top-level bots assigned to this custom section (including pinned ones currently displayed in Pinned). */
+  assignedCount: number
+  /** Aggregated unread count across all bots (including sub-bots) in this section. */
+  unreadCount: number
+  /** True if any bot (including sub-bots) in this section is busy or compacting. */
+  hasBusy: boolean
+  /** True if any bot (including sub-bots) in this section is waiting for approval. */
+  hasWaitingApproval: boolean
+}
+
+export interface BotListViewModel<T extends GroupableBotSummary> {
+  /** True when no custom sections exist and no top-level bot is pinned (preserve today's flat headerless list). */
+  isFlat: boolean
+  /** Flat sorted list used when `isFlat === true`. */
+  flatBots: T[]
+  /** Ordered sections (`Pinned` -> custom sections -> `Ungrouped`) used when `isFlat === false`. */
+  sections: BotRenderSection<T>[]
+}
+
+/**
+ * Shared single-source view-model derivation for both desktop and remote-web Bots lists.
+ */
+export function buildBotListViewModel<T extends GroupableBotSummary>(
+  bots: readonly T[],
+  groups: readonly BotGroup[],
+  builtinGroupCollapsed: BotBuiltinGroupCollapseState = defaultBotBuiltinGroupCollapseState(),
+): BotListViewModel<T> {
+  const sortedGroups = sortBotGroups(groups)
+  const sortedBots = sortBotSummariesForList(bots)
+  const hasPinnedTopLevel = sortedBots.some(isEffectivelyPinnedBot)
+  const hasCustomGroups = sortedGroups.length > 0
+
+  if (!hasCustomGroups && !hasPinnedTopLevel) {
+    return {
+      isFlat: true,
+      flatBots: sortedBots,
+      sections: [],
+    }
+  }
+
+  const botsById = new Map<string, T>()
+  for (const bot of sortedBots) {
+    botsById.set(bot.id, bot)
+  }
+  const customGroupIds = new Set(sortedGroups.map((group) => group.id))
+
+  const childrenByParentId = new Map<string, T[]>()
+  const rootBots: T[] = []
+  for (const bot of sortedBots) {
+    if (bot.parentBotId !== null && bot.parentBotId !== bot.id && botsById.has(bot.parentBotId)) {
+      let list = childrenByParentId.get(bot.parentBotId)
+      if (!list) {
+        list = []
+        childrenByParentId.set(bot.parentBotId, list)
+      }
+      list.push(bot)
+    } else {
+      rootBots.push(bot)
+    }
+  }
+
+  const expandTree = (root: T): BotRenderRow<T>[] => {
+    const out: BotRenderRow<T>[] = []
+    const visited = new Set<string>()
+    const visit = (node: T, depth: number, parentName: string | null) => {
+      if (visited.has(node.id)) return
+      visited.add(node.id)
+      out.push({ bot: node, depth, parentName })
+      const children = childrenByParentId.get(node.id)
+      if (!children) return
+      for (const child of children) {
+        visit(child, depth + 1, node.name)
+      }
+    }
+    const orphanParentName = root.parentBotId ? (botsById.get(root.parentBotId)?.name ?? root.parentBotId) : null
+    visit(root, 0, orphanParentName)
+    return out
+  }
+
+  const pinnedRows: BotRenderRow<T>[] = []
+  const customRowsById = new Map<string, BotRenderRow<T>[]>()
+  const assignedCountByGroupId = new Map<string, number>()
+  for (const group of sortedGroups) {
+    customRowsById.set(group.id, [])
+    assignedCountByGroupId.set(group.id, 0)
+  }
+  const ungroupedRows: BotRenderRow<T>[] = []
+
+  for (const bot of sortedBots) {
+    if (bot.parentBotId === null && bot.groupId && customGroupIds.has(bot.groupId)) {
+      assignedCountByGroupId.set(bot.groupId, (assignedCountByGroupId.get(bot.groupId) ?? 0) + 1)
+    }
+  }
+
+  for (const root of rootBots) {
+    const dest = resolveBotRenderDestination(root, botsById, customGroupIds)
+    const expanded = expandTree(root)
+    if (dest.kind === 'pinned') {
+      pinnedRows.push(...expanded)
+    } else if (dest.kind === 'custom') {
+      customRowsById.get(dest.id)?.push(...expanded)
+    } else {
+      ungroupedRows.push(...expanded)
+    }
+  }
+
+  const makeSection = (
+    params: {
+      id: string
+      kind: BotRenderSectionKind
+      builtin: BuiltinBotGroupId | null
+      name: string
+      collapsed: boolean
+      group: BotGroup | null
+      rows: BotRenderRow<T>[]
+      assignedCount: number
+    },
+  ): BotRenderSection<T> => {
+    let unreadCount = 0
+    let hasBusy = false
+    let hasWaitingApproval = false
+    let topLevelCount = 0
+    for (const row of params.rows) {
+      if (row.depth === 0) topLevelCount++
+      unreadCount += Math.max(0, row.bot.unread || 0)
+      if (row.bot.busy || row.bot.compacting) hasBusy = true
+      if (row.bot.waitingApproval) hasWaitingApproval = true
+    }
+    return {
+      ...params,
+      topLevelCount,
+      totalBotCount: params.rows.length,
+      unreadCount,
+      hasBusy,
+      hasWaitingApproval,
+    }
+  }
+
+  const sections: BotRenderSection<T>[] = []
+  if (hasPinnedTopLevel) {
+    sections.push(
+      makeSection({
+        id: BUILTIN_BOT_GROUP_PINNED,
+        kind: 'pinned',
+        builtin: BUILTIN_BOT_GROUP_PINNED,
+        name: 'Pinned',
+        collapsed: builtinGroupCollapsed.pinned,
+        group: null,
+        rows: pinnedRows,
+        assignedCount: pinnedRows.filter((row) => row.depth === 0).length,
+      }),
+    )
+  }
+  for (const group of sortedGroups) {
+    const rows = customRowsById.get(group.id) ?? []
+    sections.push(
+      makeSection({
+        id: group.id,
+        kind: 'custom',
+        builtin: null,
+        name: group.name,
+        collapsed: group.collapsed,
+        group,
+        rows,
+        assignedCount: assignedCountByGroupId.get(group.id) ?? 0,
+      }),
+    )
+  }
+  sections.push(
+    makeSection({
+      id: BUILTIN_BOT_GROUP_UNGROUPED,
+      kind: 'ungrouped',
+      builtin: BUILTIN_BOT_GROUP_UNGROUPED,
+      name: 'Ungrouped',
+      collapsed: builtinGroupCollapsed.ungrouped,
+      group: null,
+      rows: ungroupedRows,
+      assignedCount: ungroupedRows.filter((row) => row.depth === 0).length,
+    }),
+  )
+
+  return {
+    isFlat: false,
+    flatBots: sortedBots,
+    sections,
+  }
+}
+
 export type BotsDatabaseDegradedReason = 'newer-version' | 'migration-failed' | 'corrupt' | 'open-failed'
 
 export interface BotsDatabaseDegradedInfo {
@@ -714,6 +1116,10 @@ export interface BotsDatabaseDegradedInfo {
 
 export interface BotListInfo {
   bots: BotSummary[]
+  /** Ordered custom bot sections for the active profile. */
+  groups: BotGroup[]
+  /** Persisted collapsed state for the built-in Pinned and Ungrouped sections. */
+  builtinGroupCollapsed: BotBuiltinGroupCollapseState
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]

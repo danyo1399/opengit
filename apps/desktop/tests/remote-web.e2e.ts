@@ -5,11 +5,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
+import { createBotsApi } from '../src/main/bots'
+import { openBotsDb } from '../src/main/botsDb'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
+import type { AiBackend } from '../src/main/aiBackend'
 import type { BotsApi } from '../src/shared/api'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo, type AgentTranscriptItem } from '../src/shared/agentChat'
-import { defaultBotSettings, type BotDetail, type BotSummary } from '../src/shared/bots'
+import { defaultBotBuiltinGroupCollapseState, defaultBotSettings, type BotDetail, type BotSummary } from '../src/shared/bots'
 import { effectivePiShellTool } from '../src/shared/settings'
 import { buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
 
@@ -452,6 +455,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'ops',
         name: 'Ops Bot',
         parentBotId: null,
+        groupId: null,
         profile: 'Handles deployments',
         createdAt: Date.now() - 10_000,
         updatedAt: Date.now() - 10_000,
@@ -508,12 +512,24 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [bot],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
           degraded: null,
         }),
         create: async () => bot,
         update: async () => bot,
         setPinned: async () => bot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => {
           openCount++
@@ -632,6 +648,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'long-chat',
         name: 'Long Chat Bot',
         parentBotId: null,
+        groupId: null,
         profile: 'Investigates repositories with many tool calls',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
@@ -754,6 +771,8 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [{ ...bot, settings: { ...bot.settings } }],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
           degraded: null,
         }),
@@ -765,6 +784,16 @@ describe('Remote Access: mobile web interface E2E', () => {
           return { ...bot, settings: { ...bot.settings } }
         },
         setPinned: async () => bot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => makeDetail(),
         prompt: async () => undefined,
@@ -1048,6 +1077,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'tables-bot',
         name: 'Tables Bot',
         parentBotId: null,
+        groupId: null,
         profile: 'Reports structured capabilities in Markdown tables',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
@@ -1141,6 +1171,8 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [{ ...bot, settings: { ...bot.settings } }],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
           degraded: null,
         }),
@@ -1152,6 +1184,16 @@ describe('Remote Access: mobile web interface E2E', () => {
           return { ...bot, settings: { ...bot.settings } }
         },
         setPinned: async () => bot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => makeDetail(),
         prompt: async () => undefined,
@@ -1443,6 +1485,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'form-bot',
         name: 'Form Ergonomics Bot',
         parentBotId: null,
+        groupId: null,
         profile: 'Verifies form-control typography on mobile and desktop.',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
@@ -1494,12 +1537,24 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [bot],
           defaultModel: primaryModel,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [primaryModel, secondaryModel],
           degraded: null,
         }),
         create: async () => bot,
         update: async () => bot,
         setPinned: async () => bot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => detail,
         prompt: async () => undefined,
@@ -1907,6 +1962,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'long-name-bot',
         name: longBotName,
         parentBotId: null,
+        groupId: null,
         profile: 'Handles release checklists',
         createdAt: now - 30_000,
         updatedAt: now - 5_000,
@@ -1963,12 +2019,24 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [longBot, secondBot],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
           degraded: null,
         }),
         create: async () => longBot,
         update: async () => longBot,
         setPinned: async () => longBot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => longBot,
         delete: async () => undefined,
         open: async (id) => makeDetail(botsById.get(id) ?? longBot),
         prompt: async () => undefined,
@@ -2258,6 +2326,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'zoom-bot',
         name: 'Display Zoom Verification Bot',
         parentBotId: null,
+        groupId: null,
         profile: 'Verifies display zoom across mobile and desktop layouts',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
@@ -2355,12 +2424,24 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [zoomBot, secondaryBot],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
           degraded: null,
         }),
         create: async () => zoomBot,
         update: async () => zoomBot,
         setPinned: async () => zoomBot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => zoomBot,
         delete: async () => undefined,
         open: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
         prompt: async () => undefined,
@@ -2752,6 +2833,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         id: 'pwa-bot',
         name: 'PWA Assistant',
         parentBotId: null,
+        groupId: null,
         profile: 'Tests PWA shell caching and offline recovery.',
         createdAt: 1_700_000_000_000,
         updatedAt: 1_700_000_000_000,
@@ -2844,11 +2926,23 @@ describe('Remote Access: mobile web interface E2E', () => {
           bots: [pwaBot],
           defaultModel: model,
           defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
           models: [model],
         }),
         create: async () => pwaBot,
         update: async () => pwaBot,
         setPinned: async () => pwaBot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => pwaBot,
         delete: async () => undefined,
         open: async () => detail(),
         prompt: async (_botId, text) => {
@@ -3235,6 +3329,271 @@ describe('Remote Access: mobile web interface E2E', () => {
         )
         expect(cspViolations).toEqual([])
         expect(cspConsoleErrors).toEqual([])
+      } finally {
+        await context.close()
+      }
+    },
+    90_000,
+  )
+
+  test(
+    'bot sections: create/rename/reorder/collapse/delete, move bots, sub-bot ownership, Pinned/Ungrouped, reload persistence, live sync, and strict CSP on mobile and desktop viewports',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-sections-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'standin',
+        providerName: 'Stand-in',
+        id: 'stand-in',
+        name: 'Stand-in',
+        reasoning: false,
+        images: false,
+      }
+      const fakeBackend: AiBackend = {
+        async listCatalogProviders() {
+          return []
+        },
+        async listAvailableModels() {
+          return [model]
+        },
+        async listChatModels() {
+          return [model]
+        },
+        async resolveModel() {
+          return model
+        },
+        async complete() {
+          throw new Error('not implemented')
+        },
+        async runReadOnlyTask() {
+          throw new Error('not implemented')
+        },
+        async syncSettings() {},
+        async createChatSession() {
+          throw new Error('not implemented')
+        },
+        shutdown() {},
+      }
+
+      const dbPath = path.join(dataDir, 'bots.sqlite')
+      const seed = openBotsDb(dbPath)
+      try {
+        seed.insertBot({
+          id: 'bot-alpha',
+          name: 'Alpha Bot',
+          parentBotId: null,
+          createdAt: 1_700_000_001_000,
+          updatedAt: 1_700_000_001_000,
+          profile: 'Alpha profile',
+          model: null,
+          reasoningEffort: null,
+          settings: defaultBotSettings(),
+          piSessionFile: null,
+          greeted: false,
+          lastMessage: 'Alpha latest',
+          lastMessageAt: 1_700_000_001_000,
+          unread: 2,
+        })
+        seed.insertBot({
+          id: 'bot-beta',
+          name: 'Beta Bot',
+          parentBotId: null,
+          createdAt: 1_700_000_002_000,
+          updatedAt: 1_700_000_002_000,
+          profile: 'Beta profile',
+          model: null,
+          reasoningEffort: null,
+          settings: defaultBotSettings(),
+          piSessionFile: null,
+          greeted: false,
+          lastMessage: 'Beta latest',
+          lastMessageAt: 1_700_000_002_000,
+          unread: 0,
+        })
+        seed.insertBot({
+          id: 'bot-child',
+          name: 'Alpha Helper',
+          parentBotId: 'bot-alpha',
+          createdAt: 1_700_000_003_000,
+          updatedAt: 1_700_000_003_000,
+          profile: 'Sub-bot of Alpha',
+          model: null,
+          reasoningEffort: null,
+          settings: defaultBotSettings(),
+          piSessionFile: null,
+          greeted: false,
+          lastMessage: 'Child update',
+          lastMessageAt: 1_700_000_003_000,
+          unread: 1,
+        })
+      } finally {
+        seed.close()
+      }
+
+      const eventBus = createEventBus({ validatePayloads: false })
+      const botsMgr = createBotsApi({
+        dataDir: () => dataDir,
+        backend: fakeBackend,
+        eventBus,
+      })
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: botsMgr.api,
+        getBotHomeDir: (id) => botsMgr.getBotContext(id)?.homeDir ?? null,
+        eventBus,
+        getProfileName: () => 'SectionsProfile',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        botsMgr.shutdown()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
+      const page = await context.newPage()
+      const cspViolations: string[] = []
+      await page.addInitScript(() => {
+        ;(window as unknown as { __cspViolations?: string[] }).__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          ;(window as unknown as { __cspViolations?: string[] }).__cspViolations?.push(
+            `${event.violatedDirective}:${event.blockedURI}`,
+          )
+        })
+      })
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspViolations.push(msg.text())
+        }
+      })
+
+      const groupNames = async () =>
+        page.getByTestId('bot-group-name').evaluateAll((els) => els.map((el) => el.textContent?.trim() ?? ''))
+
+      try {
+        await page.goto(baseUrl)
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await page.getByTestId('bots-list').waitFor()
+
+        // 1. Flat headerless list when no sections and no pinned bots exist
+        expect(await page.getByTestId('bot-group').count()).toBe(0)
+        expect(await page.getByTestId('bot-row').count()).toBe(3)
+        // Sub-bot has no Move to section button
+        const childRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]')
+        expect(await childRow.getByTestId('bot-row-move-section-btn').count()).toBe(0)
+
+        // 2. Create first section via New section button and inline rename on mobile viewport
+        await page.getByTestId('bot-new-section').click()
+        const renameInput = page.getByTestId('bot-group-rename-input')
+        await renameInput.waitFor()
+        await renameInput.fill('Work')
+        await renameInput.press('Enter')
+        await expect.poll(groupNames).toEqual(['Work', 'Ungrouped'])
+
+        // Empty custom section displays subtle placeholder
+        const workGroup = page.locator('[data-testid="bot-group"]').filter({ hasText: 'Work' })
+        expect(await workGroup.getByTestId('bot-group-empty').isVisible()).toBe(true)
+
+        // 3. Create second section from desktop/main-process side -> live SSE updates remote web immediately
+        const opsGroup = await botsMgr.api.createGroup('Ops')
+        await expect.poll(groupNames).toEqual(['Work', 'Ops', 'Ungrouped'])
+
+        // 4. Reorder Ops above Work using touch-friendly section action sheet (no drag-and-drop needed on mobile)
+        const opsSection = page.locator(`[data-testid="bot-group"][data-group-id="${opsGroup.id}"]`)
+        await opsSection.getByTestId('bot-group-menu').click()
+        await page.getByTestId('bot-group-sheet').waitFor()
+        await page.getByTestId('bot-group-move-up').click()
+        await expect.poll(groupNames).toEqual(['Ops', 'Work', 'Ungrouped'])
+
+        // Verify main process persisted the new order
+        const listAfterReorder = await botsMgr.api.list()
+        expect(listAfterReorder.groups.map((g) => g.name)).toEqual(['Ops', 'Work'])
+
+        // 5. Move Alpha Bot to Work via touch-friendly Move to section sheet -> sub-bot follows Alpha into Work
+        const alphaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
+        await alphaRow.getByTestId('bot-row-move-section-btn').click()
+        await page.getByTestId('bot-move-section-sheet').waitFor()
+        const workGroupId = listAfterReorder.groups.find((g) => g.name === 'Work')!.id
+        await page.locator(`[data-testid="bot-move-section-option"][data-target-group-id="${workGroupId}"]`).click()
+
+        const workSection = page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`)
+        await expect
+          .poll(async () =>
+            workSection.getByTestId('bot-row').evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id'))),
+          )
+          .toEqual(['bot-alpha', 'bot-child'])
+        expect(await workSection.getByTestId('bot-parent-badge').textContent()).toContain('Sub-bot of Alpha Bot')
+        // Aggregated unread on Work header = Alpha (2) + Child (1) = 3
+        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('3')
+
+        // 6. Collapse Work and Ungrouped -> rows hidden, aggregated unread preserved, persists across reload
+        await workSection.getByTestId('bot-group-collapse').click()
+        await expect.poll(() => workSection.getAttribute('data-collapsed')).toBe('true')
+        expect(await workSection.getByTestId('bot-row').count()).toBe(0)
+        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('3')
+
+        const ungroupedSection = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
+        await ungroupedSection.getByTestId('bot-group-collapse').click()
+        await expect.poll(() => ungroupedSection.getAttribute('data-collapsed')).toBe('true')
+
+        // Pin Beta from desktop/main side -> Pinned section appears at top live via SSE
+        await botsMgr.api.setPinned('bot-beta', true)
+        await expect.poll(groupNames).toEqual(['Pinned', 'Ops', 'Work', 'Ungrouped'])
+
+        // Reload page and switch to desktop viewport -> all section state persists from profile DB
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await page.reload()
+        await page.getByTestId('bots-list').waitFor()
+        await expect.poll(groupNames).toEqual(['Pinned', 'Ops', 'Work', 'Ungrouped'])
+        expect(
+          await page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getAttribute('data-collapsed'),
+        ).toBe('true')
+        expect(
+          await page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]').getAttribute('data-collapsed'),
+        ).toBe('true')
+
+        // Unpin Beta -> Pinned section disappears
+        await botsMgr.api.setPinned('bot-beta', false)
+        await expect.poll(groupNames).toEqual(['Ops', 'Work', 'Ungrouped'])
+
+        // 7. Delete non-empty Work section -> confirms and moves Alpha (+ sub-bot) to Ungrouped without deleting bots
+        await page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]').getByTestId('bot-group-collapse').click()
+        await page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getByTestId('bot-group-menu').click()
+        await page.getByTestId('bot-group-action-delete').click()
+        await page.getByRole('dialog').waitFor()
+        expect(await page.getByRole('dialog').textContent()).toContain('Ungrouped')
+        await page.getByRole('button', { name: 'Delete section' }).click()
+
+        await expect.poll(groupNames).toEqual(['Ops', 'Ungrouped'])
+        await expect
+          .poll(async () =>
+            page
+              .locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
+              .getByTestId('bot-row')
+              .evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id'))),
+          )
+          .toEqual(['bot-beta', 'bot-alpha', 'bot-child'])
+
+        // 8. Strict CSP check: zero inline style attributes inside the Bots sidebar/sections and zero CSP violations
+        const sidebarInlineStyles = await page.evaluate(
+          () => document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? -1,
+        )
+        expect(sidebarInlineStyles).toBe(0)
+        const recordedCsp = await page.evaluate(
+          () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        )
+        expect(recordedCsp).toEqual([])
+        expect(cspViolations).toEqual([])
       } finally {
         await context.close()
       }

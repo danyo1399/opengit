@@ -8,7 +8,15 @@ import type { CliAgentLaunchEvent, EventBatch, WorktreeRemovedEvent } from './cl
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
-import type { BotAttachmentRecord, BotKnowledgeItem, BotMessagePin, BotSummary, BotsDatabaseDegradedInfo } from './bots'
+import type {
+  BotAttachmentRecord,
+  BotBuiltinGroupCollapseState,
+  BotGroup,
+  BotKnowledgeItem,
+  BotMessagePin,
+  BotSummary,
+  BotsDatabaseDegradedInfo,
+} from './bots'
 import type { DatabaseAlert } from './notifications'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
@@ -1190,6 +1198,8 @@ export interface AppEvents {
   /** The active profile's bot list or any bot's summary state changed. */
   'bots:list': {
     bots: BotSummary[]
+    groups?: BotGroup[]
+    builtinGroupCollapsed?: BotBuiltinGroupCollapseState
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort

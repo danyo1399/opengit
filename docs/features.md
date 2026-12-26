@@ -254,7 +254,22 @@ sub-bot messaging, inspection, and termination (preserving peer messaging
 between top-level bots). Top-level bots can also be pinned and unpinned to the
 top of the Bots sidebar list via row context menu or hover pin action (with
 pinned rows displaying a pin indicator and preserving recency order within
-pinned and unpinned groups, while sub-bots remain non-pinnable). Within each bot
+pinned and unpinned groups, while sub-bots remain non-pinnable), and organized
+into profile-scoped collapsible, reorderable **Bot sections** (`bot_groups` and
+`bot_ui_state` plus nullable `bots.group_id REFERENCES bot_groups(id) ON DELETE
+SET NULL` in `bots.sqlite` schema v17): built-in **Pinned** appears at the top
+when any top-level bot is pinned (keeping each bot's assigned section for when
+it is unpinned, while dragging out of Pinned onto a section moves and unpins
+atomically), followed by custom sections in user-defined order (unique
+case-insensitive trimmed names up to 60 characters, auto-named `New section`,
+`New section 2`, …, inline rename, drag/keyboard/menu reorder, empty drop
+placeholders, and non-empty delete confirmation that moves bots to Ungrouped
+without ever deleting bots), followed by built-in **Ungrouped** last whenever
+any custom section or pinned bot exists (preserving the flat headerless list
+when neither exists), with profile-side persisted collapse state, aggregated
+unread/busy header indicators, parent-owned sub-bots rendered beneath their
+parent within the parent's section, degraded-database write guards, and live
+`bots:list` / Remote Web SSE synchronization across desktop and Remote Web. Within each bot
 conversation, persisted user and assistant text messages can be pinned and
 unpinned via inline bubble actions, the transcript context menu, or the bot
 retrieval tools (`list_pinned_messages`, `pin_message`, and `unpin_message`,
@@ -308,6 +323,7 @@ endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI
 stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
 rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
 stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
+`apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn, inspector views, preferences toggle, restart persistence, and log clear),
@@ -319,7 +335,8 @@ turn, inspector views, preferences toggle, restart persistence, and log clear),
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,
-`apps/desktop/tests/bot-opengit-tools.unit.ts`, and
+`apps/desktop/tests/bot-opengit-tools.unit.ts`,
+`apps/desktop/tests/bot-sections.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 **Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,
@@ -335,7 +352,9 @@ SameSite=Lax` cookies (`__Host-` + `Secure` over HTTPS / forwarded HTTPS),
 logout and **Sign out all devices**, same-origin CSRF checks with zero CORS
 headers, strict CSP and security headers, local-path stripping from all web
 DTOs, authenticated attachment upload/preview/download, full Bots panel feature
-parity (including live SSE updates, approvals, queueing, attachments,
+parity (including live SSE updates, collapsible/reorderable bot sections with
+touch-friendly section and move-to-section sheets synchronized live with desktop,
+approvals, queueing, attachments,
 knowledge, and message pinning/search), mobile-first responsive navigation
 with deep-linkable `/b/:botId` routes, installable standalone PWA support
 (complete `manifest.webmanifest` served as `application/manifest+json;

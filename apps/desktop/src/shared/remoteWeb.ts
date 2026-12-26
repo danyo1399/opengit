@@ -18,6 +18,8 @@ import {
   formatAttachmentBytes,
   type BotAttachmentKind,
   type BotAttachmentRecord,
+  type BotBuiltinGroupCollapseState,
+  type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotSummary,
@@ -140,6 +142,8 @@ export interface RemoteWebSessionResponse {
 /** Response for `GET /api/bots`. */
 export interface RemoteWebBotListResponse {
   bots: RemoteWebBotSummary[]
+  groups: BotGroup[]
+  builtinGroupCollapsed: BotBuiltinGroupCollapseState
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
@@ -172,6 +176,8 @@ export interface RemoteWebUploadedAttachment {
 export interface RemoteWebSseEventMap {
   'bots:list': {
     bots: RemoteWebBotSummary[]
+    groups?: BotGroup[]
+    builtinGroupCollapsed?: BotBuiltinGroupCollapseState
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
