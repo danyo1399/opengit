@@ -335,10 +335,13 @@ headers, strict CSP and security headers, local-path stripping from all web
 DTOs, authenticated attachment upload/preview/download, full Bots panel feature
 parity (including live SSE updates, approvals, queueing, attachments,
 knowledge, and message pinning/search), mobile-first responsive navigation
-with deep-linkable `/b/:botId` routes, and a CSP-safe, keyboard-accessible,
-browser-persisted resizable Bots sidebar in the desktop split-pane layout.
+with deep-linkable `/b/:botId` routes, a CSP-safe, keyboard-accessible,
+browser-persisted resizable Bots sidebar in the desktop split-pane layout, and a
+CSP-safe, browser-persisted global display zoom control (80%–150% in 10% steps
+with reset to 100%) reachable from both the Bots list and bot chat views.
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
-`apps/desktop/tests/remote-web-sidebar-width.unit.ts`, and
+`apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
+`apps/desktop/tests/remote-web-display-zoom.unit.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 
 ## Agent workflows

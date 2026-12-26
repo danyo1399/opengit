@@ -5,8 +5,7 @@
 
 html,
 body,
-#root,
-.rw-root {
+#root {
   height: 100dvh;
   width: 100%;
   overflow: hidden;
@@ -15,6 +14,12 @@ body,
 }
 
 .rw-root {
+  zoom: var(--rw-zoom, 1);
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--text);
   display: flex;
   flex-direction: column;
 }
@@ -262,6 +267,7 @@ body,
   padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
+  container-type: inline-size;
 }
 
 .rw-topbar__brand {
@@ -290,6 +296,10 @@ body,
   padding: 2px 7px;
   border-radius: 999px;
   flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rw-topbar__actions {
@@ -297,6 +307,38 @@ body,
   align-items: center;
   gap: 4px;
   flex: none;
+}
+
+@container (max-width: 330px) {
+  .rw-topbar__profile {
+    display: none;
+  }
+
+  .rw-topbar__brand {
+    gap: 5px;
+  }
+
+  .rw-topbar__actions {
+    gap: 2px;
+  }
+
+  .rw-topbar__actions .rw-icon-btn,
+  .rw-topbar > .rw-icon-btn {
+    min-width: 32px;
+    min-height: 32px;
+  }
+
+  .rw-topbar__actions .rw-btn--sm {
+    min-height: 32px;
+    padding: 0 8px;
+    gap: 4px;
+  }
+}
+
+@container (max-width: 260px) {
+  .rw-topbar__actions .rw-btn--sm span {
+    display: none;
+  }
 }
 
 /* Buttons & inputs */
@@ -574,6 +616,25 @@ body,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  container-type: inline-size;
+}
+
+@container (max-width: 300px) {
+  .rw-bot-row__btn {
+    gap: 8px;
+    padding: 8px 6px;
+  }
+
+  .rw-bot-row__btn .rw-avatar--md {
+    width: 34px;
+    height: 34px;
+    font-size: 13px;
+  }
+
+  .rw-bot-row__actions .rw-icon-btn {
+    min-width: 30px;
+    min-height: 32px;
+  }
 }
 
 .rw-bot-row {
@@ -706,13 +767,17 @@ body,
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
+  min-width: 0;
 }
 
 .rw-controls-bar .rw-select {
+  flex: 1 1 0;
   min-width: 0;
 }
 
 .rw-select--reasoning {
+  flex: 0 1 170px;
+  min-width: 84px;
   max-width: 170px;
 }
 
@@ -1609,6 +1674,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -1953,7 +2019,7 @@ body,
 .rw-sheet {
   width: 100%;
   max-width: 520px;
-  max-height: 90dvh;
+  max-height: 90%;
   background: var(--bg-panel);
   border-top-left-radius: 16px;
   border-top-right-radius: 16px;
@@ -1963,6 +2029,10 @@ body,
   flex-direction: column;
   overflow: hidden;
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+.rw-sheet--sm {
+  max-width: 400px;
 }
 
 @media (min-width: 640px) {
@@ -2035,9 +2105,83 @@ body,
 }
 
 .rw-menu-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   padding: 6px;
+}
+
+/* Display zoom control (reused in zoom sheet & chat overflow menu) */
+.rw-zoom-control {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rw-zoom-control--menu {
+  padding: 6px 12px 8px;
+  gap: 8px;
+}
+
+.rw-zoom-control__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rw-zoom-control__label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.rw-zoom-control__range {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.rw-zoom-control__hint {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.rw-zoom-control__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rw-zoom-control__stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rw-zoom-control__step-btn {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+}
+
+.rw-zoom-control__value {
+  min-width: 54px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.rw-zoom-control__reset {
+  min-height: 40px;
 }
 
 .rw-menu-item {
@@ -2137,7 +2281,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: min(360px, calc(100vw - 24px));
+  max-width: min(360px, calc(100% - 24px));
 }
 
 .rw-toast {

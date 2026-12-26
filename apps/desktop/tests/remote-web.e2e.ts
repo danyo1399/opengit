@@ -2233,4 +2233,492 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     60_000,
   )
+
+  test(
+    'adjusts and persists display zoom from list and chat views across reloads, logout/login, viewports, dialogs, and strict CSP',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-zoom-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: true,
+        images: true,
+      }
+      const now = Date.now()
+      const zoomBot: BotSummary = {
+        id: 'zoom-bot',
+        name: 'Display Zoom Verification Bot',
+        parentBotId: null,
+        profile: 'Verifies display zoom across mobile and desktop layouts',
+        createdAt: now - 60_000,
+        updatedAt: now - 1_000,
+        model: null,
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: { ...defaultBotSettings(), showThinkingAndTools: true },
+        mcpServers: [],
+        homeDir: path.join(dataDir, 'bots', 'zoom-bot'),
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'All zoom checks ready.',
+        lastMessageAt: now - 1_000,
+        unread: 0,
+        pinned: false,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+      const secondaryBot: BotSummary = {
+        ...zoomBot,
+        id: 'second-zoom-bot',
+        name: 'Secondary Bot',
+        homeDir: path.join(dataDir, 'bots', 'second-zoom-bot'),
+        lastMessage: 'Standing by.',
+        lastMessageAt: now - 5_000,
+      }
+
+      const transcriptItems: AgentTranscriptItem[] = []
+      for (let turn = 1; turn <= 6; turn++) {
+        transcriptItems.push({
+          kind: 'user',
+          id: String(turn * 2 - 1),
+          text: `Turn ${turn}: Check transcript legibility, scrolling, and tool layout at every zoom level.`,
+          at: now - (8 - turn) * 10_000,
+        })
+        transcriptItems.push({
+          kind: 'assistant',
+          id: String(turn * 2),
+          text: `Turn ${turn} response: verified responsive containers, composer visibility, and zero horizontal overflow across zoom steps.`,
+          thinking: `Reasoning pass ${turn} for zoom verification.`,
+          streaming: false,
+          at: now - (7 - turn) * 10_000,
+          thinkingDurationMs: 300,
+        })
+        transcriptItems.push({
+          kind: 'tool',
+          id: `zoom-tool-${turn}`,
+          name: 'inspect_layout',
+          summary: `verify viewport bounds pass ${turn}`,
+          input: JSON.stringify({ turn }, null, 2),
+          status: 'done',
+          output: 'layout ok',
+          at: now - (7 - turn) * 10_000 + 400,
+          durationMs: 120,
+        })
+      }
+
+      const botsById = new Map<string, BotSummary>([
+        [zoomBot.id, zoomBot],
+        [secondaryBot.id, secondaryBot],
+      ])
+      const eventBus = createEventBus({ validatePayloads: false })
+
+      const pins = [
+        {
+          messageId: 2,
+          botId: zoomBot.id,
+          role: 'assistant' as const,
+          kind: 'text' as const,
+          excerpt: 'Turn 1 response: verified responsive containers',
+          at: now - 60_000,
+          pinnedAt: now - 30_000,
+          pinnedBy: { kind: 'user' as const },
+        },
+      ]
+
+      const makeDetail = (bot: BotSummary): BotDetail => ({
+        bot,
+        transcript: {
+          ...EMPTY_TRANSCRIPT,
+          busy: false,
+          items: transcriptItems,
+        },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments: [],
+        knowledge: [],
+        pins,
+      })
+
+      const stubBots: BotsApi = {
+        list: async () => ({
+          bots: [zoomBot, secondaryBot],
+          defaultModel: model,
+          defaultReasoningEffort: 'medium',
+          models: [model],
+          degraded: null,
+        }),
+        create: async () => zoomBot,
+        update: async () => zoomBot,
+        setPinned: async () => zoomBot,
+        delete: async () => undefined,
+        open: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
+        prompt: async () => undefined,
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        setModel: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
+        setReasoningEffort: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => pins,
+        setMessagePinned: async () => pins,
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: stubBots,
+        eventBus,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const ZOOM_STORAGE_KEY = 'opengit.remote-web.zoom'
+
+      browser = await chromium.launch({ headless: true })
+
+      const viewports = [
+        { label: 'mobile', width: 390, height: 844, isMobile: true },
+        { label: 'desktop', width: 1280, height: 800, isMobile: false },
+      ] as const
+
+      for (const vp of viewports) {
+        const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } })
+        const page = await context.newPage()
+        const cspConsoleErrors: string[] = []
+        page.on('console', (msg) => {
+          if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+            cspConsoleErrors.push(msg.text())
+          }
+        })
+        await page.addInitScript(() => {
+          const w = window as unknown as { __cspViolations?: string[] }
+          w.__cspViolations = []
+          document.addEventListener('securitypolicyviolation', (event) => {
+            w.__cspViolations?.push(`${event.violatedDirective}: ${event.blockedURI}`)
+          })
+        })
+
+        const readZoomState = async () =>
+          page.evaluate(() => {
+            const root = document.querySelector('.rw-root') as HTMLElement | null
+            const topbar = document.querySelector('.rw-topbar') as HTMLElement | null
+            return {
+              dataZoom: document.documentElement.dataset.zoom ?? null,
+              cssVar: document.documentElement.style.getPropertyValue('--rw-zoom').trim(),
+              computedZoom: root ? parseFloat(getComputedStyle(root).zoom || '1') : 1,
+              stored: window.localStorage.getItem('opengit.remote-web.zoom'),
+              topbarHeight: topbar ? topbar.getBoundingClientRect().height : 0,
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              theme: document.documentElement.dataset.theme ?? null,
+              cspViolations: ((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []).slice(),
+            }
+          })
+
+        const assertChatLayoutUsable = async (expectedPercent: number) => {
+          const tag = `${vp.label}@${expectedPercent}%`
+          const metrics = await page.evaluate(() => {
+            const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+            const composer = document.querySelector('[data-testid="bot-composer"]') as HTMLElement
+            const topbar = document.querySelector('.rw-topbar--chat') as HTMLElement
+            const menuBtn = document.querySelector('[data-testid="bot-menu"]') as HTMLElement
+            const sendBtn = document.querySelector('[data-testid="bot-send"]') as HTMLElement
+            const tools = Array.from(document.querySelectorAll('[data-testid="bot-tool"]')) as HTMLElement[]
+            const tRect = transcript.getBoundingClientRect()
+            const cRect = composer.getBoundingClientRect()
+            const topRect = topbar.getBoundingClientRect()
+            const menuRect = menuBtn.getBoundingClientRect()
+            const sendRect = sendBtn.getBoundingClientRect()
+            return {
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+              transcriptScrollHeight: transcript.scrollHeight,
+              transcriptClientHeight: transcript.clientHeight,
+              transcriptScrollWidth: transcript.scrollWidth,
+              transcriptClientWidth: transcript.clientWidth,
+              transcriptBottom: tRect.bottom,
+              composerTop: cRect.top,
+              composerBottom: cRect.bottom,
+              composerRight: cRect.right,
+              topbarRight: topRect.right,
+              menuRight: menuRect.right,
+              sendRight: sendRect.right,
+              sendBottom: sendRect.bottom,
+              toolHeights: tools.map((el) => ({
+                height: el.getBoundingClientRect().height,
+                flexShrink: getComputedStyle(el).flexShrink,
+              })),
+            }
+          })
+
+          expect(metrics.docScrollWidth, `${tag}: no page horizontal overflow`).toBeLessThanOrEqual(
+            metrics.docClientWidth,
+          )
+          expect(metrics.transcriptScrollWidth, `${tag}: no transcript horizontal overflow`).toBeLessThanOrEqual(
+            metrics.transcriptClientWidth,
+          )
+          expect(metrics.transcriptScrollHeight, `${tag}: transcript remains scrollable`).toBeGreaterThan(
+            metrics.transcriptClientHeight + 50,
+          )
+          expect(metrics.composerTop, `${tag}: composer pinned below transcript`).toBeGreaterThanOrEqual(
+            metrics.transcriptBottom - 1,
+          )
+          expect(metrics.composerBottom, `${tag}: composer stays within viewport`).toBeLessThanOrEqual(
+            metrics.viewportHeight + 1,
+          )
+          expect(metrics.composerRight, `${tag}: composer stays within width`).toBeLessThanOrEqual(
+            metrics.viewportWidth + 1,
+          )
+          expect(metrics.topbarRight, `${tag}: chat topbar stays within width`).toBeLessThanOrEqual(
+            metrics.viewportWidth + 1,
+          )
+          expect(metrics.menuRight, `${tag}: chat menu button stays inside viewport`).toBeLessThanOrEqual(
+            metrics.viewportWidth + 1,
+          )
+          expect(metrics.sendRight, `${tag}: send button stays inside viewport`).toBeLessThanOrEqual(
+            metrics.viewportWidth + 1,
+          )
+          expect(metrics.sendBottom, `${tag}: send button stays inside viewport height`).toBeLessThanOrEqual(
+            metrics.viewportHeight + 1,
+          )
+          expect(metrics.toolHeights.length, `${tag}: all tool rows rendered`).toBe(6)
+          for (const tool of metrics.toolHeights) {
+            expect(tool.flexShrink, `${tag}: tool row flex-shrink`).toBe('0')
+            expect(tool.height, `${tag}: tool row natural height`).toBeGreaterThanOrEqual(22)
+          }
+        }
+
+        try {
+          const docResponse = await page.goto(status.url!)
+          const cspHeader = docResponse?.headers()['content-security-policy'] ?? ''
+          expect(cspHeader, `${vp.label}: strict CSP header`).toContain("style-src 'self'")
+          expect(cspHeader, `${vp.label}: CSP must not allow unsafe-inline`).not.toContain('unsafe-inline')
+
+          await page.getByTestId('remote-login-key').fill(apiKey)
+          await page.getByTestId('remote-login-submit').click()
+          await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+
+          // Default 100% zoom state
+          const base = await readZoomState()
+          expect(base.dataZoom).toBe('100')
+          expect(base.computedZoom).toBeCloseTo(1, 2)
+          expect(base.docScrollWidth).toBeLessThanOrEqual(base.docClientWidth)
+
+          // 1. Open zoom control from Bots list view (without opening a bot)
+          await page.getByTestId('remote-zoom-toggle').click()
+          await expect.poll(() => page.getByTestId('remote-zoom-sheet').isVisible()).toBe(true)
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('100%')
+          expect(await page.getByTestId('remote-zoom-reset').isDisabled()).toBe(true)
+
+          // Increase twice -> 120%; verify readout, computed scale, visible layout growth, and localStorage
+          await page.getByTestId('remote-zoom-in').click()
+          await page.getByTestId('remote-zoom-in').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('120%')
+          expect(await page.getByTestId('remote-zoom-reset').isDisabled()).toBe(false)
+          const at120 = await readZoomState()
+          expect(at120.dataZoom).toBe('120')
+          expect(at120.computedZoom).toBeCloseTo(1.2, 2)
+          expect(at120.stored).toBe('120')
+          expect(at120.topbarHeight).toBeGreaterThan(base.topbarHeight + 4)
+          expect(at120.docScrollWidth).toBeLessThanOrEqual(at120.docClientWidth)
+
+          // Close via Escape; reopen and close via backdrop click
+          await page.keyboard.press('Escape')
+          await expect.poll(() => page.getByTestId('remote-zoom-sheet').count()).toBe(0)
+          await page.getByTestId('remote-zoom-toggle').click()
+          await expect.poll(() => page.getByTestId('remote-zoom-sheet').isVisible()).toBe(true)
+          await page.getByTestId('remote-zoom-sheet').click({ position: { x: 4, y: 4 } })
+          await expect.poll(() => page.getByTestId('remote-zoom-sheet').count()).toBe(0)
+
+          // Theme toggle remains independent from zoom
+          const themeBefore = (await readZoomState()).theme
+          await page.getByTestId('remote-theme-toggle').click()
+          const afterTheme = await readZoomState()
+          expect(afterTheme.theme).not.toBe(themeBefore)
+          expect(afterTheme.dataZoom).toBe('120')
+          expect(afterTheme.computedZoom).toBeCloseTo(1.2, 2)
+
+          // 2. Open bot chat and control zoom directly from chat view (without returning to list)
+          await page.locator('[data-testid="bot-row"][data-bot-id="zoom-bot"] .rw-bot-row__btn').click()
+          await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe(zoomBot.name)
+          await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(6)
+          await assertChatLayoutUsable(120)
+
+          // Step up from 120% -> 130% -> 140% -> 150% via chat overflow menu
+          await page.getByTestId('bot-menu').click()
+          await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('120%')
+          await page.getByTestId('remote-zoom-in').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('130%')
+          await page.keyboard.press('Escape')
+          await expect.poll(() => page.getByTestId('bot-overflow-sheet').count()).toBe(0)
+          await assertChatLayoutUsable(130)
+
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('remote-zoom-in').click()
+          await page.getByTestId('remote-zoom-in').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('150%')
+          expect(await page.getByTestId('remote-zoom-in').isDisabled()).toBe(true)
+          expect((await readZoomState()).computedZoom).toBeCloseTo(1.5, 2)
+          await page.keyboard.press('Escape')
+          await assertChatLayoutUsable(150)
+
+          // Verify dialogs & pinned sheet stay within viewport and clickable at 150%
+          await page.getByTestId('bot-pinned-bar').click()
+          await expect.poll(() => page.getByTestId('bot-pinned-popover').isVisible()).toBe(true)
+          const pinnedSheetBox = await page.locator('[data-testid="bot-pinned-popover"] .rw-sheet').boundingBox()
+          expect(pinnedSheetBox).not.toBeNull()
+          expect(pinnedSheetBox!.y).toBeGreaterThanOrEqual(-1)
+          expect(pinnedSheetBox!.y + pinnedSheetBox!.height).toBeLessThanOrEqual(vp.height + 1)
+          expect(pinnedSheetBox!.x + pinnedSheetBox!.width).toBeLessThanOrEqual(vp.width + 1)
+          await page.getByTestId('bot-pinned-popover-close').click()
+          await expect.poll(() => page.getByTestId('bot-pinned-popover').count()).toBe(0)
+
+          // Mobile list <-> chat navigation works at 150%; desktop split pane + sidebar resize works at 150%
+          if (vp.isMobile) {
+            await page.getByTestId('bot-back').click()
+            await expect.poll(() => page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
+            const listAt150 = await readZoomState()
+            expect(listAt150.docScrollWidth).toBeLessThanOrEqual(listAt150.docClientWidth)
+            await page.locator('[data-testid="bot-row"][data-bot-id="zoom-bot"] .rw-bot-row__btn').click()
+            await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe(zoomBot.name)
+          } else {
+            const resizer = page.getByTestId('remote-sidebar-resizer')
+            expect(await resizer.isVisible()).toBe(true)
+            const box = await resizer.boundingBox()
+            expect(box).not.toBeNull()
+            await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
+            await page.mouse.down()
+            await page.mouse.move(box!.x + box!.width / 2 + 120, box!.y + box!.height / 2, { steps: 5 })
+            await page.mouse.up()
+            await assertChatLayoutUsable(150)
+          }
+
+          // Reset to 100% from chat overflow menu
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('remote-zoom-reset').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('100%')
+          expect(await page.getByTestId('remote-zoom-reset').isDisabled()).toBe(true)
+          expect((await readZoomState()).stored).toBe('100')
+          await page.keyboard.press('Escape')
+          await assertChatLayoutUsable(100)
+
+          // Step down to lower bound 80% and verify disabled state + layout usability
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('remote-zoom-out').click()
+          await page.getByTestId('remote-zoom-out').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('80%')
+          expect(await page.getByTestId('remote-zoom-out').isDisabled()).toBe(true)
+          expect((await readZoomState()).computedZoom).toBeCloseTo(0.8, 2)
+          await page.keyboard.press('Escape')
+          await assertChatLayoutUsable(80)
+
+          // 3. Persistence across reload, logout/login (applied on login screen too), and new page in same context
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('remote-zoom-reset').click()
+          await page.getByTestId('remote-zoom-in').click()
+          await page.getByTestId('remote-zoom-in').click()
+          await page.getByTestId('remote-zoom-in').click()
+          expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('130%')
+          await page.keyboard.press('Escape')
+
+          await page.reload()
+          await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe(zoomBot.name)
+          const afterReload = await readZoomState()
+          expect(afterReload.dataZoom).toBe('130')
+          expect(afterReload.computedZoom).toBeCloseTo(1.3, 2)
+          expect(afterReload.stored).toBe('130')
+
+          // Logout -> login screen renders with persisted 130% zoom
+          await page.getByTestId('bot-menu').click()
+          await page.locator('[data-testid="bot-overflow-sheet"]').getByRole('button', { name: 'Sign out' }).click()
+          await expect.poll(() => page.getByTestId('remote-login-screen').isVisible()).toBe(true)
+          const onLogin = await readZoomState()
+          expect(onLogin.dataZoom).toBe('130')
+          expect(onLogin.computedZoom).toBeCloseTo(1.3, 2)
+          expect(onLogin.docScrollWidth).toBeLessThanOrEqual(onLogin.docClientWidth)
+
+          // New page in same context inherits persisted zoom immediately on load
+          const secondPage = await context.newPage()
+          try {
+            await secondPage.goto(status.url!)
+            await expect.poll(() => secondPage.getByTestId('remote-login-screen').isVisible()).toBe(true)
+            const secondZoom = await secondPage.evaluate(() => ({
+              dataZoom: document.documentElement.dataset.zoom ?? null,
+              computedZoom: parseFloat(getComputedStyle(document.querySelector('.rw-root')!).zoom || '1'),
+            }))
+            expect(secondZoom.dataZoom).toBe('130')
+            expect(secondZoom.computedZoom).toBeCloseTo(1.3, 2)
+          } finally {
+            await secondPage.close()
+          }
+
+          // Sign back in -> persisted zoom still applied
+          await page.getByTestId('remote-login-key').fill(apiKey)
+          await page.getByTestId('remote-login-submit').click()
+          await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+          expect((await readZoomState()).dataZoom).toBe('130')
+
+          // 4. Invalid / out-of-range stored values fall back cleanly to 100%; in-range non-step snaps cleanly
+          for (const badValue of ['not-a-number', '999', '50', '-10', '120%']) {
+            await page.evaluate(
+              ({ key, value }) => window.localStorage.setItem(key, value),
+              { key: ZOOM_STORAGE_KEY, value: badValue },
+            )
+            await page.reload()
+            await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+            const fallback = await readZoomState()
+            expect(fallback.dataZoom, `${vp.label}: fallback for ${badValue}`).toBe('100')
+            expect(fallback.computedZoom, `${vp.label}: computed fallback for ${badValue}`).toBeCloseTo(1, 2)
+          }
+
+          // Non-step in-range value '125' snaps to 130% cleanly
+          await page.evaluate((key) => window.localStorage.setItem(key, '125'), ZOOM_STORAGE_KEY)
+          await page.reload()
+          await expect.poll(() => page.getByTestId('remote-app-shell').isVisible()).toBe(true)
+          expect((await readZoomState()).dataZoom).toBe('130')
+          expect((await readZoomState()).computedZoom).toBeCloseTo(1.3, 2)
+
+          // Zero CSP violations across all zoom flows
+          expect((await readZoomState()).cspViolations).toEqual([])
+          expect(cspConsoleErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      }
+    },
+    90_000,
+  )
 })

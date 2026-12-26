@@ -32,6 +32,13 @@ import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels
 import type { AiModelRef, AiReasoningEffort, ThemeId } from '@shared/types'
 import { createStreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
 import { openRemoteEventStream, remoteApi, remoteErrorMessage, setUnauthorizedHandler } from './api'
+import {
+  applyDocumentZoom,
+  readStoredZoomPercent,
+  REMOTE_ZOOM_DEFAULT_PERCENT,
+  stepZoomPercent,
+  writeStoredZoomPercent,
+} from './displayZoom'
 
 export type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated'
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
@@ -90,6 +97,7 @@ export interface RemoteBotsStore {
   profileName: string
   serverTheme: ThemeId
   themePreference: ThemePreference
+  zoomPercent: number
   connectionStatus: ConnectionStatus
   sessionNotice: string | null
 
@@ -124,6 +132,10 @@ export interface RemoteBotsStore {
   logout: () => Promise<void>
   handleUnauthorized: (notice?: string) => void
   setThemePreference: (pref: ThemePreference) => void
+  setZoomPercent: (percent: number) => void
+  zoomIn: () => void
+  zoomOut: () => void
+  resetZoom: () => void
   pushToast: (tone: 'info' | 'error', title: string, detail?: string) => void
   dismissToast: (id: number) => void
 
@@ -384,6 +396,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     profileName: 'Default',
     serverTheme: 'dark',
     themePreference: loadStoredThemePreference(),
+    zoomPercent: readStoredZoomPercent(),
     connectionStatus: 'disconnected',
     sessionNotice: null,
     ...INITIAL_DATA_STATE,
@@ -395,6 +408,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       })
       const initialPref = loadStoredThemePreference()
       applyDocumentTheme(resolveEffectiveTheme(initialPref))
+      const initialZoom = applyDocumentZoom(readStoredZoomPercent())
+      if (get().zoomPercent !== initialZoom) {
+        set({ zoomPercent: initialZoom })
+      }
 
       try {
         const session = await remoteApi.getSession()
@@ -475,6 +492,24 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       }
       applyDocumentTheme(resolveEffectiveTheme(pref, get().serverTheme))
       set({ themePreference: pref })
+    },
+
+    setZoomPercent: (percent) => {
+      const persisted = writeStoredZoomPercent(percent)
+      applyDocumentZoom(persisted)
+      set({ zoomPercent: persisted })
+    },
+
+    zoomIn: () => {
+      get().setZoomPercent(stepZoomPercent(get().zoomPercent, 1))
+    },
+
+    zoomOut: () => {
+      get().setZoomPercent(stepZoomPercent(get().zoomPercent, -1))
+    },
+
+    resetZoom: () => {
+      get().setZoomPercent(REMOTE_ZOOM_DEFAULT_PERCENT)
     },
 
     pushToast: (tone, title, detail) => {

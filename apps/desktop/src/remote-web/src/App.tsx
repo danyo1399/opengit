@@ -51,6 +51,7 @@ import {
   Trash2,
   WifiOff,
   X,
+  ZoomIn,
 } from 'lucide-react'
 import {
   formatSessionRelativeTime,
@@ -88,6 +89,7 @@ import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
+import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
 import {
   BotAvatar,
@@ -100,6 +102,7 @@ import {
   type RemoteImagePreviewItem,
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
+import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './displayZoom'
 import {
   applySidebarWidthProperty,
   clampSidebarWidth,
@@ -242,11 +245,15 @@ function LoginScreen() {
 
 function BotListPanel({
   sidebarRef,
+  zoomSheetOpen,
+  onOpenZoom,
   onNewBot,
   onEditBot,
   onDeleteBot,
 }: {
   sidebarRef?: RefObject<HTMLElement | null>
+  zoomSheetOpen: boolean
+  onOpenZoom: () => void
   onNewBot: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
@@ -260,6 +267,7 @@ function BotListPanel({
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const themePreference = useRemoteBots((state) => state.themePreference)
   const serverTheme = useRemoteBots((state) => state.serverTheme)
+  const zoomPercent = useRemoteBots((state) => state.zoomPercent)
   const openBot = useRemoteBots((state) => state.openBot)
   const setBotPinned = useRemoteBots((state) => state.setBotPinned)
   const markRead = useRemoteBots((state) => state.markRead)
@@ -267,6 +275,7 @@ function BotListPanel({
   const logout = useRemoteBots((state) => state.logout)
 
   const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
+  const zoomLabel = `Display zoom (${formatZoomPercent(zoomPercent)})`
 
   const toggleTheme = () => {
     setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
@@ -286,12 +295,24 @@ function BotListPanel({
           <button
             type="button"
             className="rw-btn rw-btn--primary rw-btn--sm"
+            aria-label="New bot"
             disabled={Boolean(degraded)}
             data-testid="bots-new"
             onClick={onNewBot}
           >
             <Plus className="rw-icon" aria-hidden />
             <span>New</span>
+          </button>
+          <button
+            type="button"
+            className={cx('rw-icon-btn', (!isDefaultZoom(zoomPercent) || zoomSheetOpen) && 'rw-icon-btn--active')}
+            aria-label={zoomLabel}
+            aria-expanded={zoomSheetOpen}
+            title={zoomLabel}
+            data-testid="remote-zoom-toggle"
+            onClick={onOpenZoom}
+          >
+            <ZoomIn className="rw-icon" aria-hidden />
           </button>
           <button
             type="button"
@@ -581,6 +602,21 @@ function BotChatPanel({
     },
     [],
   )
+
+  useEffect(() => {
+    if (!menuOpen && !pinsOpen) return
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      if (pinsOpen) {
+        setPinsOpen(false)
+      } else if (menuOpen) {
+        setMenuOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onWindowKeyDown)
+    return () => window.removeEventListener('keydown', onWindowKeyDown)
+  }, [menuOpen, pinsOpen])
 
   useEffect(() => {
     if (!pinsLoaded && loadingBotId !== bot.id) {
@@ -1532,6 +1568,8 @@ function BotChatPanel({
                 </span>
               </button>
               <hr className="rw-menu-sep" />
+              <DisplayZoomControl variant="menu" />
+              <hr className="rw-menu-sep" />
               <button
                 type="button"
                 className="rw-menu-item"
@@ -1673,6 +1711,7 @@ export function App() {
   const mcpServers = useRemoteBots((state) => state.mcpServers)
   const themePreference = useRemoteBots((state) => state.themePreference)
   const serverTheme = useRemoteBots((state) => state.serverTheme)
+  const zoomPercent = useRemoteBots((state) => state.zoomPercent)
   const toasts = useRemoteBots((state) => state.toasts)
 
   const {
@@ -1692,6 +1731,7 @@ export function App() {
   )
   const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
+  const [zoomSheetOpen, setZoomSheetOpen] = useState(false)
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>(() => readStoredSidebarWidth())
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -1708,8 +1748,10 @@ export function App() {
     latestWidth: number | null
   } | null>(null)
 
-  const sidebarBounds = getSidebarWidthBounds(viewportWidth)
-  const renderedSidebarWidth = clampSidebarWidth(preferredSidebarWidth, viewportWidth)
+  const zoomFactor = zoomPercentToFactor(zoomPercent)
+  const effectiveViewportWidth = viewportWidth / zoomFactor
+  const sidebarBounds = getSidebarWidthBounds(effectiveViewportWidth)
+  const renderedSidebarWidth = clampSidebarWidth(preferredSidebarWidth, effectiveViewportWidth)
 
   useLayoutEffect(() => {
     applySidebarWidthProperty(rootRef.current, renderedSidebarWidth)
@@ -1725,13 +1767,14 @@ export function App() {
     if (authStatus !== 'authenticated') {
       sidebarDragRef.current = null
       setIsResizingSidebar(false)
+      setZoomSheetOpen(false)
     }
   }, [authStatus])
 
   const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return
     event.preventDefault()
-    const measured = sidebarRef.current ? Math.round(sidebarRef.current.getBoundingClientRect().width) : 0
+    const measured = sidebarRef.current ? Math.round(sidebarRef.current.getBoundingClientRect().width / zoomFactor) : 0
     const startWidth = measured > 0 ? measured : renderedSidebarWidth
     sidebarDragRef.current = {
       pointerId: event.pointerId,
@@ -1750,7 +1793,10 @@ export function App() {
   const handleSidebarResizeMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = sidebarDragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    const next = clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX), window.innerWidth)
+    const next = clampSidebarWidth(
+      drag.startWidth + (event.clientX - drag.startX) / zoomFactor,
+      window.innerWidth / zoomFactor,
+    )
     if (next !== drag.latestWidth) {
       drag.latestWidth = next
       applySidebarWidthProperty(rootRef.current, next)
@@ -1782,7 +1828,7 @@ export function App() {
   const resetSidebarWidth = () => {
     const persisted = writeStoredSidebarWidth(REMOTE_SIDEBAR_DEFAULT_WIDTH)
     setPreferredSidebarWidth(persisted)
-    const nextRendered = clampSidebarWidth(persisted, window.innerWidth)
+    const nextRendered = clampSidebarWidth(persisted, window.innerWidth / zoomFactor)
     applySidebarWidthProperty(rootRef.current, nextRendered)
     resizerRef.current?.setAttribute('aria-valuenow', String(nextRendered))
   }
@@ -1790,7 +1836,7 @@ export function App() {
   const handleSidebarResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const next = computeKeyboardSidebarWidth(event.key, {
       currentWidth: renderedSidebarWidth,
-      viewportWidth,
+      viewportWidth: effectiveViewportWidth,
       shiftKey: event.shiftKey,
     })
     if (next === null) return
@@ -1875,6 +1921,8 @@ export function App() {
         >
           <BotListPanel
             sidebarRef={sidebarRef}
+            zoomSheetOpen={zoomSheetOpen}
+            onOpenZoom={() => setZoomSheetOpen(true)}
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
@@ -1956,6 +2004,8 @@ export function App() {
           onConfirm={confirmState.onConfirm}
         />
       )}
+
+      {zoomSheetOpen && <DisplayZoomSheet onClose={() => setZoomSheetOpen(false)} />}
 
       {toasts.length > 0 && (
         <div className="rw-toasts" aria-live="polite">
