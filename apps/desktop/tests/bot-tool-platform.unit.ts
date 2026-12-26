@@ -341,6 +341,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'sandbox',
       'retrieval',
       'communication',
+      'routines',
       'opengit-read',
       'opengit-action',
       'agent-management',
@@ -906,7 +907,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }

@@ -41,6 +41,7 @@ import type { McpListResult } from './mcp'
 import type { JobsChangedPayload } from './jobs'
 import type { RepoPinsChangedPayload, RepoPinsStoreData } from './repoPins'
 import type { RemoteWebSettings, RemoteWebStatus } from './remoteWeb'
+import type { BotRoutineFailureNotification, BotRoutinesChangedPayload } from './routines'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
 
 export type { RemoteWebSettings, RemoteWebStatus, RepoPinsChangedPayload, RepoPinsStoreData }
@@ -1204,6 +1205,10 @@ export interface AppEvents {
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
   /** A bot's pinned chat messages changed (pinned or unpinned by user or bot). */
   'bots:pins': { botId: string; pins: BotMessagePin[] }
+  /** A bot's scheduled routines list or run state changed. */
+  'bots:routines': BotRoutinesChangedPayload
+  /** A bot's scheduled routine failed after retries were exhausted (or failed non-retryably). */
+  'bots:routine-failed': BotRoutineFailureNotification
   /** The active profile's bot list or any bot's summary state changed. */
   'bots:list': {
     bots: BotSummary[]

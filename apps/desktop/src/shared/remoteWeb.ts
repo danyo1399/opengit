@@ -13,7 +13,9 @@ import type {
   AgentQueuedMessage,
   AgentTranscript,
   AgentTranscriptItem,
+  MessageOrigin,
 } from './agentChat'
+import type { BotRoutine, BotRoutinesChangedPayload } from './routines'
 import {
   formatAttachmentBytes,
   type BotAttachmentKind,
@@ -161,6 +163,8 @@ export interface RemoteWebBotDetailResponse {
   attachments: RemoteWebAttachmentRecord[]
   knowledge: BotKnowledgeItem[]
   pins: BotMessagePin[]
+  routines?: BotRoutine[]
+  timezone?: string
 }
 
 /** Response for `POST /api/bots/:id/attachments/upload`. */
@@ -187,6 +191,7 @@ export interface RemoteWebSseEventMap {
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
   'bots:pins': { botId: string; pins: BotMessagePin[] }
+  'bots:routines': BotRoutinesChangedPayload
   'mcp:changed': { servers: RemoteWebMcpServerSummary[] }
 }
 
@@ -293,8 +298,41 @@ export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: s
   }
 }
 
+function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): MessageOrigin | undefined {
+  if (!origin) return undefined
+  if (origin.kind !== 'system') return origin
+  return {
+    kind: 'system',
+    ...(origin.source ? { source: origin.source } : {}),
+    ...(origin.label ? { label: stripLocalPathsFromText(origin.label) } : {}),
+    ...(origin.routineId ? { routineId: origin.routineId } : {}),
+    ...(origin.routineName ? { routineName: stripLocalPathsFromText(origin.routineName) } : {}),
+    ...(origin.runId ? { runId: origin.runId } : {}),
+    ...(origin.attempt !== undefined ? { attempt: origin.attempt } : {}),
+    ...(origin.maxAttempts !== undefined ? { maxAttempts: origin.maxAttempts } : {}),
+    ...(origin.scheduleLabel ? { scheduleLabel: stripLocalPathsFromText(origin.scheduleLabel) } : {}),
+    ...(origin.scheduledFor !== undefined ? { scheduledFor: origin.scheduledFor } : {}),
+    ...(origin.timezone ? { timezone: origin.timezone } : {}),
+    ...(origin.triggerKind ? { triggerKind: origin.triggerKind } : {}),
+  }
+}
+
 function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string): AgentTranscriptItem {
-  if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+  if (item.kind === 'user') {
+    const nextOrigin = sanitizeMessageOriginForWeb(item.origin)
+    const nextAttachments = item.attachments?.length
+      ? item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+      : item.attachments
+    if (nextOrigin !== item.origin || nextAttachments !== item.attachments) {
+      return {
+        ...item,
+        ...(nextOrigin ? { origin: nextOrigin } : {}),
+        ...(nextAttachments ? { attachments: nextAttachments } : {}),
+      }
+    }
+    return item
+  }
+  if (item.kind === 'assistant' && item.attachments?.length) {
     return {
       ...item,
       attachments: item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
@@ -311,7 +349,7 @@ function sanitizeQueuedMessageForWeb(item: AgentQueuedMessage, botId: string): A
   }
 }
 
-/** Sanitize an `AgentTranscript` so no attachment chips carry local filesystem paths. */
+/** Sanitize an `AgentTranscript` so no attachment chips carry local filesystem paths while preserving routine origin metadata. */
 export function sanitizeTranscriptForWeb(transcript: AgentTranscript, botId: string): AgentTranscript {
   return {
     ...transcript,
@@ -322,9 +360,23 @@ export function sanitizeTranscriptForWeb(transcript: AgentTranscript, botId: str
   }
 }
 
-/** Sanitize a streaming `AgentChatEvent` before relaying over SSE. */
+/** Sanitize a streaming `AgentChatEvent` before relaying over SSE while preserving routine origin metadata. */
 export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): AgentChatEvent {
-  if ((event.type === 'user' || event.type === 'queued' || event.type === 'message_end') && event.attachments?.length) {
+  if (event.type === 'user') {
+    const nextOrigin = sanitizeMessageOriginForWeb(event.origin)
+    const nextAttachments = event.attachments?.length
+      ? event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+      : event.attachments
+    if (nextOrigin !== event.origin || nextAttachments !== event.attachments) {
+      return {
+        ...event,
+        ...(nextOrigin ? { origin: nextOrigin } : {}),
+        ...(nextAttachments ? { attachments: nextAttachments } : {}),
+      }
+    }
+    return event
+  }
+  if ((event.type === 'queued' || event.type === 'message_end') && event.attachments?.length) {
     return {
       ...event,
       attachments: event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),

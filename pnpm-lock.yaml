@@ -54,6 +54,12 @@ importers:
       '@xterm/xterm':
         specifier: 6.0.0
         version: 6.0.0
+      cron-parser:
+        specifier: ^5.12.0
+        version: 5.12.0
+      cronstrue:
+        specifier: ^3.71.0
+        version: 3.71.0
       diff:
         specifier: ^9.0.0
         version: 9.0.0
@@ -1246,6 +1252,14 @@ packages:
   cose-base@2.2.0:
     resolution: {integrity: sha512-AzlgcsCbUMymkADOJtQm3wO9S3ltPfYOFD5033keQn9NJzIbtnZj+UdBJe7DYml/8TdbtHJW3j58SOnKhWY/5g==}
 
+  cron-parser@5.12.0:
+    resolution: {integrity: sha512-yDoIDkBWB+pzzd556dl91UxHK+nTZN5HU7a6IONqIP9Ai3YiOuP/FshROunHxE1ty3T4lbFY4Twewr2wANi4xQ==}
+    engines: {node: '>=18'}
+
+  cronstrue@3.71.0:
+    resolution: {integrity: sha512-tcpiy342wbrjgXy0l6V5tq/B/H19yoDaCiiWKZfhmkeD2Zp9DrSCP2EEr67le310V8Skwo2PQI7Yat6y5jqMIw==}
+    hasBin: true
+
   cross-dirname@0.1.0:
     resolution: {integrity: sha512-+R08/oI0nl3vfPcqftZRpytksBXDzOUveBq/NBVx0sUp1axwzPQrKinNx5yd5sxPu8j1wIy8AfnVQ+5eFdha6Q==}
 
@@ -2079,6 +2093,10 @@ packages:
     peerDependenciesMeta:
       '@types/react':
         optional: true
+
+  luxon@3.7.2:
+    resolution: {integrity: sha512-vtEhXh/gNjI9Yg1u4jX/0YVPMvxzHuGgCm6tC5kZyb08yjGWGnqAjGJvcXbqQR2P3MyMEFnRbpcdFS6PBcLqew==}
+    engines: {node: '>=12'}
 
   magic-string@1.4.5:
     resolution: {integrity: sha512-oLLC2+YvQUfAa+vxoufE/yc1icb87M9iXIRqAoR/2EhE/8cb3SF/+Gi0c2By1B+5Vz2e2vQtUvHiu1+63Znh+w==}
@@ -4394,6 +4412,12 @@ snapshots:
     dependencies:
       layout-base: 2.0.1
 
+  cron-parser@5.12.0:
+    dependencies:
+      luxon: 3.7.2
+
+  cronstrue@3.71.0: {}
+
   cross-dirname@0.1.0:
     optional: true
 
@@ -5311,6 +5335,8 @@ snapshots:
       react: 19.3.1
     optionalDependencies:
       '@types/react': 19.3.2
+
+  luxon@3.7.2: {}
 
   magic-string@1.4.5:
     dependencies:

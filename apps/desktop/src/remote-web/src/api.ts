@@ -14,6 +14,7 @@ import type {
   CreateBotInput,
   UpdateBotInput,
 } from '@shared/bots'
+import type { BotRoutine, BotRoutineRun } from '@shared/routines'
 import {
   REMOTE_WEB_CSRF_HEADER,
   type RemoteWebAttachmentRecord,
@@ -458,6 +459,38 @@ export const remoteApi = {
     )
     return res.hits
   },
+
+  async listRoutines(botId: string): Promise<{ routines: BotRoutine[]; timezone: string }> {
+    return requestJson<{ routines: BotRoutine[]; timezone: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/routines`,
+    )
+  },
+
+  async setRoutineEnabled(botId: string, routineId: string, enabled: boolean): Promise<BotRoutine> {
+    const res = await requestJson<{ routine: BotRoutine }>(
+      `/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/enabled`,
+      {
+        method: 'PATCH',
+        body: { enabled },
+      },
+    )
+    return res.routine
+  },
+
+  async deleteRoutine(botId: string, routineId: string): Promise<boolean> {
+    const res = await requestJson<{ ok: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`,
+      { method: 'DELETE' },
+    )
+    return Boolean(res.ok)
+  },
+
+  async runRoutineNow(botId: string, routineId: string): Promise<{ routine: BotRoutine; run: BotRoutineRun }> {
+    return requestJson<{ routine: BotRoutine; run: BotRoutineRun }>(
+      `/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
+      { method: 'POST' },
+    )
+  },
 }
 
 export interface EventStreamHandlers {
@@ -472,6 +505,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:attachments',
   'bots:knowledge',
   'bots:pins',
+  'bots:routines',
   'mcp:changed',
 ]
 

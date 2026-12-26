@@ -14,6 +14,7 @@ import {
   COMPACTION_INTERRUPTED_NOTICE_TEXT,
   hasPendingApproval,
   isCompactionStartNotice,
+  isRoutineTriggerItem,
   isTerminalCompactionNotice,
   isTransientNotice,
   toolInput,
@@ -114,6 +115,11 @@ import {
   type BotBackgroundWakeItem,
   type DeliverBackgroundWakeOutcome,
 } from './botBackgroundJobs'
+import type {
+  RoutineService,
+  RoutineTriggerDispatchInput,
+  RoutineTriggerDispatchResult,
+} from './botRoutines'
 import {
   BotCommunicationGuard,
   registerCommunicationBotTools,
@@ -228,6 +234,10 @@ interface LiveBotSession {
   activeTurnPromptText: string
   /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
   activeTurnReplyText: string
+  /** Error reported during the active turn (from assistant error or error notice), for routine settlement. */
+  activeTurnError: string | null
+  /** True when the user explicitly invoked `api.abort(botId)` for the active turn. */
+  manualAbortPending: boolean
   /** Prompts queued behind an active turn or compaction (resume, manual, or proactive). */
   queuedPrompts: QueuedBotPrompt[]
   /** Queued prompts promoted via Steer and awaiting backend delivery. */
@@ -299,6 +309,8 @@ export interface CreateBotsApiOptions {
   communicationGuard?: BotCommunicationGuardConfig
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
+  /** Optional routine service accessor for routine API delegation, turn settlement, timezone sync, and cleanup. */
+  getRoutineService?: () => RoutineService | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
@@ -401,6 +413,7 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
       if (item.attachments?.length) return { text: formatAttachmentSummaryPreview(item.attachments), at: item.at ?? fallbackAt }
     }
     if (item.kind === 'user') {
+      if (isRoutineTriggerItem(item)) continue
       if (item.text.trim()) return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
       if (item.attachments?.length) return { text: formatAttachmentSummaryPreview(item.attachments), at: item.at ?? fallbackAt }
     }
@@ -420,6 +433,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   /** Deliver one or more coalesced background-job completion wakes to `botId` using the headless bot-wake path. */
   deliverBackgroundJobWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
+  /** Deliver a scheduled/manual routine trigger to `botId` bypassing bot-to-bot communication budgets. */
+  deliverRoutineTrigger: (input: RoutineTriggerDispatchInput) => Promise<RoutineTriggerDispatchResult>
+  /** Check whether `routineId` already has a queued trigger waiting behind an active turn on `botId`. */
+  hasQueuedRoutinePrompt: (botId: string, routineId: string) => boolean
+  /** Access the underlying `BotsDb` handle (initializing it lazily if needed, returning `null` in degraded mode). */
+  getDb: () => BotsDb | null
+  /** Read the current profile-level user context (`{ name, timezone }`). */
+  getUserContext: () => UserContextSettings
   /** Return the currently resolved shell tool (`'bash'` or `'powershell'`) for bot command parity. */
   getActiveShellTool: () => AiWindowsShellTool
   /** Handle an `opengit-media://` protocol request for stored attachments, thumbnails, and scoped path-only media. */
@@ -1271,13 +1292,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function clearQueuedPrompts(session: LiveBotSession): void {
+  function clearQueuedPrompts(session: LiveBotSession, opts?: { manualAbort?: boolean }): void {
     if (session.queuedPrompts.length === 0 && session.pendingSteers.length === 0) return
     const removed = [...session.pendingSteers.splice(0), ...session.queuedPrompts.splice(0)]
     session.handle.clearQueue?.()
     for (const entry of removed) {
       emit(session, { type: 'queued_removed', id: entry.id })
       cleanupUnlinkedAttachments(session.botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
+      if (entry.origin?.kind === 'system' && entry.origin.source === 'routine' && entry.origin.runId) {
+        options.getRoutineService?.()?.onRoutineTurnSettled(entry.origin.runId, {
+          aborted: true,
+          manualAbort: Boolean(opts?.manualAbort),
+          turnError: null,
+        })
+      }
     }
   }
 
@@ -1347,6 +1375,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeChain = undefined
     session.activeTurnPromptText = ''
     session.activeTurnReplyText = ''
+    session.activeTurnError = null
+    session.manualAbortPending = false
   }
 
   function applyPendingShellTool(session: LiveBotSession): void {
@@ -1448,6 +1478,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeChain = entry.chain
     session.activeTurnPromptText = entry.text
     session.activeTurnReplyText = ''
+    session.activeTurnError = null
+    session.manualAbortPending = false
     rollbackStagedAttachments(session)
 
     session.handle.setPersonaPrompt?.(
@@ -1460,13 +1492,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
+      const failedOrigin = session.activeOrigin
+      const errorText = error instanceof Error ? error.message : String(error)
       session.runToken++
       session.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(session)
       clearActiveTurn(session)
       clearQueuedPrompts(session)
-      emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
+      emit(session, { type: 'notice', tone: 'error', text: errorText })
       emit(session, { type: 'settled', aborted: false })
+      if (failedOrigin?.kind === 'system' && failedOrigin.source === 'routine' && failedOrigin.runId) {
+        options.getRoutineService?.()?.onRoutineTurnSettled(failedOrigin.runId, {
+          aborted: false,
+          manualAbort: false,
+          turnError: errorText,
+        })
+      }
     })
     return userMessageId
   }
@@ -2009,6 +2050,49 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { status: delivery.queued ? 'queued' : 'delivered' }
   }
 
+  function hasQueuedRoutinePrompt(botId: string, routineId: string): boolean {
+    const live = resolvedLive.get(botId)
+    if (!live || live.disposed) return false
+    const matches = (entry: QueuedBotPrompt): boolean =>
+      entry.origin?.kind === 'system' &&
+      entry.origin.source === 'routine' &&
+      entry.origin.routineId === routineId
+    return live.queuedPrompts.some(matches) || live.pendingSteers.some(matches)
+  }
+
+  async function deliverRoutineTrigger(input: RoutineTriggerDispatchInput): Promise<RoutineTriggerDispatchResult> {
+    if (closed) {
+      return { status: 'dropped_unavailable', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { status: 'dropped_unavailable', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const record = store.getBot(input.botId)
+    if (!record) {
+      return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" does not exist.` }
+    }
+
+    clearIdleTimer(input.botId)
+    const live = await ensureLiveSession(input.botId)
+    if (closed || live.disposed || !store.getBot(input.botId)) {
+      return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" ended before routine delivery.` }
+    }
+    if (!live.handle.model) {
+      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+    }
+
+    const modelMessage = formatOriginPrompt(input.text, input.origin, undefined, communicationGuard.maxHops)
+    const entry: QueuedBotPrompt = {
+      id: randomUUID(),
+      text: input.text,
+      origin: input.origin,
+      modelMessage,
+    }
+    const delivery = await enqueueOrDispatchPreparedEntry(input.botId, live, record, record.lastMessageAt, entry, true)
+    return { status: delivery.queued ? 'queued' : 'dispatched' }
+  }
+
   async function resolveOptionalSubBotModel(model: AiModelRef | null | undefined): Promise<
     { ok: true; model: AiModelRef | null } | { ok: false; reason: string }
   > {
@@ -2397,16 +2481,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       session.lastActivityAt = at
       const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
+      const isRoutineTrigger = stamped.origin?.kind === 'system' && stamped.origin.source === 'routine'
       const userTextPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
-      const preview =
-        stamped.origin?.kind === 'bot'
+      const preview = isRoutineTrigger
+        ? ''
+        : stamped.origin?.kind === 'bot'
           ? botMessagePreview(`from ${stamped.origin.botName || stamped.origin.botId}: ${userTextPreview}`)
           : stamped.origin?.kind === 'system'
             ? botMessagePreview(`${stamped.origin.label || 'System'}: ${userTextPreview}`)
             : botMessagePreview(userTextPreview)
       store.updateBot(session.botId, {
         ...(preview ? { lastMessage: preview } : {}),
-        lastMessageAt: at,
+        ...(isRoutineTrigger ? {} : { lastMessageAt: at }),
         ...(!isExternalOrigin ? { unread: 0 } : {}),
         updatedAt: at,
       })
@@ -2444,6 +2530,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           stamped = { ...stamped, messageId, timestamp: at }
         }
         const preview = botMessagePreview(item.text) || formatAttachmentSummaryPreview(item.attachments)
+        if (item.error?.trim()) {
+          session.activeTurnError = item.error.trim()
+        }
         if (preview) {
           store.updateBot(session.botId, {
             lastMessage: preview,
@@ -2523,6 +2612,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } else if (isTerminalCompactionNotice(stamped)) {
         session.hasPendingCompactionStart = false
         session.compactionTerminalEmitted = true
+      }
+      if (stamped.tone === 'error' && stamped.text.trim() && !session.activeTurnError) {
+        session.activeTurnError = stamped.text.trim()
       }
       if (items.length > prevLength && !isTransientNotice(stamped)) persistItemAt(session, items.length - 1, at)
       emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
@@ -2630,7 +2722,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const delivered = session.pendingSteers.shift()
       if (!delivered) return
       emit(session, { type: 'queued_removed', id: delivered.id })
-      const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
+      const currentExternal =
+        session.activeOrigin?.kind === 'bot' ||
+        (session.activeOrigin?.kind === 'system' && session.activeOrigin.source !== 'routine')
       const deliveredExternal = delivered.origin?.kind === 'bot' || delivered.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
         const turnTokens =
@@ -2659,7 +2753,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledChain = session.activeChain ?? null
       const settledPromptText = session.activeTurnPromptText
       const settledReplyText = session.activeTurnReplyText
-      if ((settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system') && !event.aborted) {
+      const settledTurnError = session.activeTurnError
+      const wasManualAbort = session.manualAbortPending
+      const isRoutineOrigin = settledOrigin?.kind === 'system' && settledOrigin.source === 'routine'
+      if (
+        (settledOrigin?.kind === 'bot' || (settledOrigin?.kind === 'system' && !isRoutineOrigin)) &&
+        !event.aborted
+      ) {
         const turnTokens =
           estimatePromptTokens(settledPromptText) + estimatePromptTokens(settledReplyText)
         communicationGuard.recordTurnTokens(session.botId, turnTokens)
@@ -2667,12 +2767,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       clearActiveTurn(session)
       applyPendingShellTool(session)
 
+      const notifyRoutineSettled = (): void => {
+        if (isRoutineOrigin && settledOrigin.runId) {
+          options.getRoutineService?.()?.onRoutineTurnSettled(settledOrigin.runId, {
+            aborted: Boolean(event.aborted),
+            manualAbort: wasManualAbort,
+            turnError: settledTurnError,
+          })
+        }
+      }
+
       if (event.aborted) {
         session.runToken++
         session.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(session)
-        clearQueuedPrompts(session)
+        clearQueuedPrompts(session, { manualAbort: wasManualAbort })
         emit(session, event)
+        notifyRoutineSettled()
         applyPendingMcpReload(session)
         const record = ensureDb().getBot(session.botId)
         if (record) armIdleTimer(session.botId, record, session)
@@ -2693,6 +2804,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.handle.clearQueue?.()
       }
       if (session.queuedPrompts.length > 0) {
+        notifyRoutineSettled()
         const token = session.runToken
         const next = session.queuedPrompts.shift()!
         emit(session, { type: 'queued_removed', id: next.id })
@@ -2716,6 +2828,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
       }
       emit(session, event)
+      notifyRoutineSettled()
       applyPendingMcpReload(session)
       const record = ensureDb().getBot(session.botId)
       if (record?.parentBotId) {
@@ -3013,6 +3126,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChain: undefined,
       activeTurnPromptText: '',
       activeTurnReplyText: '',
+      activeTurnError: null,
+      manualAbortPending: false,
       queuedPrompts: [],
       pendingSteers: [],
       pendingImageDescriptions: [],
@@ -3122,6 +3237,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       knowledge: store.listKnowledge(botId),
       rules: store.listRules(botId),
       pins: store.listPinnedMessages(botId),
+      routines: options.getRoutineService?.()?.listRoutines(botId) ?? [],
     }
   }
 
@@ -3537,6 +3653,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const childIds = store.listChildBots(botId).map((child) => child.id)
       abortAllExtractionsForBot(botId)
       mediaRegistry.clearBot(botId)
+      options.getRoutineService?.()?.onBotDeleted(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)
       await withAgentsMdLock(botId, async () => {
@@ -3652,6 +3769,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const [removed] = live.queuedPrompts.splice(idx, 1)
       emit(live, { type: 'queued_removed', id: queueId })
       cleanupUnlinkedAttachments(botId, removed.newlyCreatedAttachmentIds ?? removed.attachmentIds)
+      if (removed.origin?.kind === 'system' && removed.origin.source === 'routine' && removed.origin.runId) {
+        options.getRoutineService?.()?.onRoutineTurnSettled(removed.origin.runId, {
+          aborted: true,
+          manualAbort: true,
+          turnError: null,
+        })
+      }
     },
 
     async abort(botId: string) {
@@ -3659,13 +3783,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (!live || live.disposed) return
       live.runToken++
+      live.manualAbortPending = true
       const hadQueued = live.queuedPrompts.length > 0 || live.pendingSteers.length > 0
-      clearQueuedPrompts(live)
+      clearQueuedPrompts(live, { manualAbort: true })
       denyPendingForBot(botId)
       if (live.handle.isStreaming || live.compacting) {
         await abortHandle(live.handle)
       } else if (live.transcript.busy || hadQueued) {
+        const activeOrigin = live.activeOrigin
+        clearActiveTurn(live)
         emit(live, { type: 'settled', aborted: true })
+        if (activeOrigin?.kind === 'system' && activeOrigin.source === 'routine' && activeOrigin.runId) {
+          options.getRoutineService?.()?.onRoutineTurnSettled(activeOrigin.runId, {
+            aborted: true,
+            manualAbort: true,
+            turnError: null,
+          })
+        }
       }
     },
 
@@ -4166,6 +4300,42 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return []
       }
     },
+
+    async listRoutines(botId: string) {
+      const service = options.getRoutineService?.()
+      if (!service) return []
+      return service.listRoutines(botId)
+    },
+
+    async createRoutine(botId: string, input) {
+      const service = options.getRoutineService?.()
+      if (!service) throw new Error('Routines service is unavailable.')
+      return service.createRoutine(botId, input, 'user').routine
+    },
+
+    async updateRoutine(botId: string, routineId: string, patch) {
+      const service = options.getRoutineService?.()
+      if (!service) throw new Error('Routines service is unavailable.')
+      return service.updateRoutine(botId, routineId, patch, 'user').routine
+    },
+
+    async setRoutineEnabled(botId: string, routineId: string, enabled: boolean) {
+      const service = options.getRoutineService?.()
+      if (!service) throw new Error('Routines service is unavailable.')
+      return service.setRoutineEnabled(botId, routineId, enabled, 'user')
+    },
+
+    async deleteRoutine(botId: string, routineId: string) {
+      const service = options.getRoutineService?.()
+      if (!service) throw new Error('Routines service is unavailable.')
+      return service.deleteRoutine(botId, routineId, 'user')
+    },
+
+    async runRoutineNow(botId: string, routineId: string) {
+      const service = options.getRoutineService?.()
+      if (!service) throw new Error('Routines service is unavailable.')
+      return service.runRoutineNow(botId, routineId, 'user')
+    },
   }
 
   if (options.toolCatalog) {
@@ -4282,6 +4452,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     },
     deliverBackgroundJobWake,
+    deliverRoutineTrigger,
+    hasQueuedRoutinePrompt,
+    getDb: () => tryEnsureDb(),
+    getUserContext: () => ({ ...userContext }),
     getActiveShellTool: activeShellTool,
     handleMediaRequest(request: Request): Promise<Response> {
       return handleBotMediaRequest(request, {
@@ -4355,8 +4529,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (normalized.name === userContext.name && normalized.timezone === userContext.timezone) {
         return
       }
+      const timezoneChanged = normalized.timezone !== userContext.timezone
       userContext = normalized
       if (closed) return
+      if (timezoneChanged) {
+        options.getRoutineService?.()?.onTimezoneChanged(normalized.timezone)
+      }
       await startupRefresh
       if (closed) return
       await refreshAllAgentsMd()

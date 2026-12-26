@@ -21,6 +21,7 @@ import {
   ArrowUp,
   BookOpen,
   BotMessageSquare,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -58,6 +59,7 @@ import {
   type BotTranscriptProjection,
   type MessageQuote,
 } from '@shared/agentChat'
+import { formatLocalDateTime } from '@shared/routines'
 import {
   BOT_GROUP_NAME_MAX_CHARS,
   botGroupNameError,
@@ -112,6 +114,7 @@ import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
 import { BotKnowledgeView } from './BotKnowledgeView'
+import { BotRoutinesView } from './BotRoutinesView'
 import {
   confirmDeleteBot,
   confirmDeleteBotGroup,
@@ -240,6 +243,81 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   switch (item.kind) {
     case 'user': {
       const origin = item.origin
+      if (origin?.kind === 'system' && origin.source === 'routine') {
+        const routineLabel =
+          origin.routineName?.trim() || origin.label?.replace(/^Routine:\s*/i, '').trim() || 'Routine'
+        const timeText =
+          origin.scheduledFor !== undefined && origin.timezone
+            ? formatLocalDateTime(origin.scheduledFor, origin.timezone)
+            : item.at !== undefined
+              ? formatBotMessageTime(item.at)
+              : ''
+        const triggerTag =
+          origin.attempt !== undefined && origin.maxAttempts !== undefined && origin.attempt > 1
+            ? `Retry ${origin.attempt}/${origin.maxAttempts}`
+            : origin.triggerKind === 'catch-up'
+              ? 'Catch-up'
+              : origin.triggerKind === 'manual'
+                ? 'Manual'
+                : null
+        return (
+          <div
+            className={cx('og-bots__row og-bots__row--routine-trigger', highlighted && 'og-bots__row--highlight')}
+            data-testid="bot-routine-trigger"
+            data-origin="system"
+            data-origin-source="routine"
+            data-routine-id={origin.routineId ?? ''}
+            data-run-id={origin.runId ?? ''}
+            data-message-id={item.id ?? ''}
+          >
+            <details className="og-chat__thinking og-bots__routine-trigger">
+              <summary className="og-chat__thinking-head og-bots__routine-trigger-head">
+                <ChevronRight className="og-chat__chevron" aria-hidden />
+                <CalendarClock className="og-bots__routine-trigger-icon" aria-hidden />
+                <span className="og-chat__thinking-label">
+                  Routine · {routineLabel}
+                  {timeText ? ` · ${timeText}` : ''}
+                </span>
+                {triggerTag && <span className="og-bots__routine-trigger-badge">{triggerTag}</span>}
+              </summary>
+              <div className="og-bots__routine-trigger-body selectable">
+                <dl className="og-bots__routine-trigger-meta">
+                  {origin.routineId && (
+                    <>
+                      <dt>Routine ID</dt>
+                      <dd>{origin.routineId}</dd>
+                    </>
+                  )}
+                  {origin.runId && (
+                    <>
+                      <dt>Run</dt>
+                      <dd>
+                        {origin.runId}
+                        {origin.attempt !== undefined && origin.maxAttempts !== undefined
+                          ? ` (attempt ${origin.attempt} of ${origin.maxAttempts})`
+                          : ''}
+                      </dd>
+                    </>
+                  )}
+                  {origin.scheduleLabel && (
+                    <>
+                      <dt>Schedule</dt>
+                      <dd>{origin.scheduleLabel}</dd>
+                    </>
+                  )}
+                  {origin.timezone && (
+                    <>
+                      <dt>Timezone</dt>
+                      <dd>{origin.timezone}</dd>
+                    </>
+                  )}
+                </dl>
+                {item.text && <div className="og-bots__routine-trigger-text">{item.text}</div>}
+              </div>
+            </details>
+          </div>
+        )
+      }
       if (origin?.kind === 'system') {
         const systemLabel = origin.label?.trim()
         return (
@@ -1361,6 +1439,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const storedKnowledgeCount = useBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
+  const storedRoutinesCount = useBots((state) => state.routinesByBot[bot.id]?.length ?? 0)
   const pinnedMessages = useBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const {
@@ -1381,7 +1460,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
   const [pinsPopoverOpen, setPinsPopoverOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1404,9 +1483,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const pinsAnchorRef = useRef<HTMLDivElement>(null)
   const searchSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge'>('chat')
+  const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
   activeSubViewRef.current = activeSubView
-  const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge'>('chat')
+  const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -1426,7 +1505,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         | 'chat'
         | 'attachments'
         | 'knowledge'
-        | ((prev: 'chat' | 'attachments' | 'knowledge') => 'chat' | 'attachments' | 'knowledge'),
+        | 'routines'
+        | ((prev: 'chat' | 'attachments' | 'knowledge' | 'routines') => 'chat' | 'attachments' | 'knowledge' | 'routines'),
     ) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
@@ -1845,6 +1925,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => switchSubView((prev) => (prev === 'knowledge' ? 'chat' : 'knowledge')),
       },
       {
+        label: storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines',
+        icon: <CalendarClock />,
+        checked: activeSubView === 'routines',
+        onSelect: () => switchSubView((prev) => (prev === 'routines' ? 'chat' : 'routines')),
+      },
+      {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
         icon: showThinkingAndTools ? <Eye /> : <EyeOff />,
         checked: showThinkingAndTools,
@@ -1976,6 +2062,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             data-testid="bot-knowledge-toggle"
           />
           <IconButton
+            icon={CalendarClock}
+            label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
+            tip={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'View scheduled routines'}
+            size="sm"
+            active={activeSubView === 'routines'}
+            aria-pressed={activeSubView === 'routines'}
+            onClick={() => switchSubView((prev) => (prev === 'routines' ? 'chat' : 'routines'))}
+            data-testid="bot-routines-toggle"
+          />
+          <IconButton
             icon={showThinkingAndTools ? Eye : EyeOff}
             label="Show thinking & tool calls"
             tip={
@@ -2101,6 +2197,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             setPendingJumpMessageId(String(messageId))
           }}
         />
+      ) : activeSubView === 'routines' ? (
+        <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
       ) : (
       <div className="og-chat__body">
         {searchOpen && (

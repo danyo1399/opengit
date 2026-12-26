@@ -6,6 +6,7 @@
  */
 import { memo, useEffect, useRef, useState } from 'react'
 import {
+  CalendarClock,
   Check,
   ChevronRight,
   CircleAlert,
@@ -47,6 +48,7 @@ import {
   remoteWebAttachmentContentUrl,
   remoteWebBotAvatarUrl,
 } from '@shared/remoteWeb'
+import { formatLocalDateTime } from '@shared/routines'
 import { cx } from '@renderer/util/cx'
 import { MarkdownContent } from './MarkdownContent'
 
@@ -581,6 +583,82 @@ export const TranscriptBubble = memo(function TranscriptBubble({
 
   switch (item.kind) {
     case 'user': {
+      if (item.origin?.kind === 'system' && item.origin.source === 'routine') {
+        const origin = item.origin
+        const routineLabel =
+          origin.routineName?.trim() || origin.label?.replace(/^Routine:\s*/i, '').trim() || 'Routine'
+        const timeText =
+          origin.scheduledFor !== undefined && origin.timezone
+            ? formatLocalDateTime(origin.scheduledFor, origin.timezone)
+            : item.at !== undefined
+              ? formatBotMessageTime(item.at)
+              : ''
+        const triggerTag =
+          origin.attempt !== undefined && origin.maxAttempts !== undefined && origin.attempt > 1
+            ? `Retry ${origin.attempt}/${origin.maxAttempts}`
+            : origin.triggerKind === 'catch-up'
+              ? 'Catch-up'
+              : origin.triggerKind === 'manual'
+                ? 'Manual'
+                : null
+        return (
+          <div
+            className={cx('rw-msg-row rw-msg-row--routine-trigger', highlighted && 'rw-msg-row--highlight')}
+            data-testid="bot-routine-trigger"
+            data-origin="system"
+            data-origin-source="routine"
+            data-routine-id={origin.routineId ?? ''}
+            data-run-id={origin.runId ?? ''}
+            data-message-id={item.id ?? ''}
+          >
+            <details className="rw-thinking rw-routine-trigger">
+              <summary className="rw-thinking__head rw-routine-trigger__head">
+                <ChevronRight className="rw-chevron" aria-hidden />
+                <CalendarClock className="rw-routine-trigger__icon" aria-hidden />
+                <span className="rw-routine-trigger__label">
+                  Routine · {routineLabel}
+                  {timeText ? ` · ${timeText}` : ''}
+                </span>
+                {triggerTag && <span className="rw-routine-trigger__badge">{triggerTag}</span>}
+              </summary>
+              <div className="rw-thinking__body rw-routine-trigger__body selectable">
+                <dl className="rw-routine-trigger__meta">
+                  {origin.routineId && (
+                    <>
+                      <dt>Routine ID</dt>
+                      <dd>{origin.routineId}</dd>
+                    </>
+                  )}
+                  {origin.runId && (
+                    <>
+                      <dt>Run</dt>
+                      <dd>
+                        {origin.runId}
+                        {origin.attempt !== undefined && origin.maxAttempts !== undefined
+                          ? ` (attempt ${origin.attempt} of ${origin.maxAttempts})`
+                          : ''}
+                      </dd>
+                    </>
+                  )}
+                  {origin.scheduleLabel && (
+                    <>
+                      <dt>Schedule</dt>
+                      <dd>{origin.scheduleLabel}</dd>
+                    </>
+                  )}
+                  {origin.timezone && (
+                    <>
+                      <dt>Timezone</dt>
+                      <dd>{origin.timezone}</dd>
+                    </>
+                  )}
+                </dl>
+                {item.text && <div className="rw-routine-trigger__text">{item.text}</div>}
+              </div>
+            </details>
+          </div>
+        )
+      }
       if (item.origin?.kind === 'system') {
         const label = item.origin.label?.trim()
         return (

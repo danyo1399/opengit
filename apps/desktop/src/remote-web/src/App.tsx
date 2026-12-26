@@ -26,6 +26,7 @@ import {
   ArrowUp,
   BookOpen,
   BotMessageSquare,
+  CalendarClock,
   Camera,
   Check,
   CheckCheck,
@@ -108,6 +109,7 @@ import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
+import { RoutinesSubView } from './components/RoutinesSubView'
 import {
   BotAvatar,
   MessageAttachments,
@@ -1303,6 +1305,7 @@ function BotChatPanel({
   const storedAttachments = useRemoteBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const storedKnowledgeCount = useRemoteBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
+  const storedRoutinesCount = useRemoteBots((state) => state.routinesByBot[bot.id]?.length ?? 0)
   const pinnedMessages = useRemoteBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useRemoteBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
@@ -1330,7 +1333,7 @@ function BotChatPanel({
 
   const isSubBot = bot.parentBotId !== null
 
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
   const [menuOpen, setMenuOpen] = useState(false)
   const [pinsOpen, setPinsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1460,7 +1463,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'attachments' | 'knowledge') => {
+    (next: 'chat' | 'attachments' | 'knowledge' | 'routines') => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -1768,6 +1771,16 @@ function BotChatPanel({
           </button>
           <button
             type="button"
+            className={cx('rw-icon-btn', activeSubView === 'routines' && 'rw-icon-btn--active')}
+            aria-label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
+            aria-pressed={activeSubView === 'routines'}
+            data-testid="bot-routines-toggle"
+            onClick={() => switchSubView(activeSubView === 'routines' ? 'chat' : 'routines')}
+          >
+            <CalendarClock className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
             className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
             aria-label="Bot menu"
             aria-expanded={menuOpen}
@@ -1851,6 +1864,8 @@ function BotChatPanel({
           onJumpToMessage={jumpFromOverlay}
           onRequestDelete={(item) => onRequestDeleteKnowledge(bot.id, item)}
         />
+      ) : activeSubView === 'routines' ? (
+        <RoutinesSubView bot={bot} onBack={() => switchSubView('chat')} />
       ) : (
         <div className="rw-chat__body">
           {searchOpen && (
@@ -2347,6 +2362,15 @@ function BotChatPanel({
               >
                 <BookOpen className="rw-icon" aria-hidden />
                 <span>Knowledge{storedKnowledgeCount > 0 ? ` (${storedKnowledgeCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-routines"
+                onClick={() => switchSubView(activeSubView === 'routines' ? 'chat' : 'routines')}
+              >
+                <CalendarClock className="rw-icon" aria-hidden />
+                <span>Routines{storedRoutinesCount > 0 ? ` (${storedRoutinesCount})` : ''}</span>
               </button>
               <button
                 type="button"

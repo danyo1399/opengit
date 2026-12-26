@@ -13,6 +13,7 @@ import type {
   MessageQuote,
 } from './agentChat'
 import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
+import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
 
 export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
@@ -1427,6 +1428,8 @@ export interface BotDetail {
   rules?: BotRuleItem[]
   /** Pinned chat messages for this bot ordered newest-pinned first. */
   pins?: BotMessagePin[]
+  /** Scheduled routines owned by this bot ordered by next run / updated. */
+  routines?: BotRoutine[]
 }
 
 export interface CreateBotInput {
@@ -1605,6 +1608,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '- OpenGit tools cover repositories, PRs, issues, actions, and durable workflows (`list_repositories` finds repo paths; bot-authored workflows/actions start disabled until enabled).',
     ].join('\n'),
   )
+  sections.push(
+    [
+      '## Scheduled routines',
+      '',
+      '- Schedule one-off or cron routines in the user’s profile timezone; always finish routine turns with `complete_routine`.',
+    ].join('\n'),
+  )
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
   if (rulesSection) {
     sections.push(rulesSection)
@@ -1773,6 +1783,15 @@ export function renderBotPersonaPrompt(
           'Report the result to the user or follow up as needed. Do not start unbounded background polling loops.',
         ].join('\n'),
       )
+    } else if (bot.activeSystemOrigin.source === 'routine') {
+      sections.push(
+        [
+          '## Active turn: scheduled routine execution',
+          `This turn was triggered by a scheduled routine (${label}).`,
+          'Follow the routine instructions carefully. If this is a retry attempt, inspect prior work and conversation history before repeating non-idempotent side effects.',
+          'Before finishing your turn, you MUST call `complete_routine` with the exact `routineId`, `runId`, and `outcome` (`"success"` or `"failed"`). Schedule any follow-up or reschedule via `update_routine` / `create_routine` BEFORE calling `complete_routine`.',
+        ].join('\n'),
+      )
     } else {
       const hopSuffix =
         typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
@@ -1823,12 +1842,46 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     return botName ? { kind: 'bot', botId, botName } : { kind: 'bot', botId }
   }
   if (item.kind === 'system') {
-    const source = typeof item.source === 'string' && item.source.trim() ? item.source.trim() : undefined
-    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : undefined
+    const rawSys = item as Record<string, unknown>
+    const source = typeof rawSys.source === 'string' && rawSys.source.trim() ? rawSys.source.trim() : undefined
+    const label = typeof rawSys.label === 'string' && rawSys.label.trim() ? rawSys.label.trim() : undefined
+    const routineId = typeof rawSys.routineId === 'string' && rawSys.routineId.trim() ? rawSys.routineId.trim() : undefined
+    const routineName =
+      typeof rawSys.routineName === 'string' && rawSys.routineName.trim() ? rawSys.routineName.trim() : undefined
+    const runId = typeof rawSys.runId === 'string' && rawSys.runId.trim() ? rawSys.runId.trim() : undefined
+    const attempt =
+      typeof rawSys.attempt === 'number' && Number.isFinite(rawSys.attempt) && rawSys.attempt >= 1
+        ? Math.floor(rawSys.attempt)
+        : undefined
+    const maxAttempts =
+      typeof rawSys.maxAttempts === 'number' && Number.isFinite(rawSys.maxAttempts) && rawSys.maxAttempts >= 1
+        ? Math.floor(rawSys.maxAttempts)
+        : undefined
+    const scheduleLabel =
+      typeof rawSys.scheduleLabel === 'string' && rawSys.scheduleLabel.trim() ? rawSys.scheduleLabel.trim() : undefined
+    const scheduledFor =
+      typeof rawSys.scheduledFor === 'number' && Number.isFinite(rawSys.scheduledFor)
+        ? Math.floor(rawSys.scheduledFor)
+        : undefined
+    const timezone = typeof rawSys.timezone === 'string' && rawSys.timezone.trim() ? rawSys.timezone.trim() : undefined
+    const rawTrigger = typeof rawSys.triggerKind === 'string' ? rawSys.triggerKind : undefined
+    const triggerKind =
+      rawTrigger === 'scheduled' || rawTrigger === 'retry' || rawTrigger === 'catch-up' || rawTrigger === 'manual'
+        ? rawTrigger
+        : undefined
     return {
       kind: 'system',
       ...(source ? { source } : {}),
       ...(label ? { label } : {}),
+      ...(routineId ? { routineId } : {}),
+      ...(routineName ? { routineName } : {}),
+      ...(runId ? { runId } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+      ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+      ...(scheduleLabel ? { scheduleLabel } : {}),
+      ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+      ...(timezone ? { timezone } : {}),
+      ...(triggerKind ? { triggerKind } : {}),
     }
   }
   return undefined
@@ -1860,6 +1913,7 @@ export function formatOriginPrompt(
     return `[Message from bot "${sender}" (id: ${origin.botId}${hopInfo}):]\n\n${text}`
   }
   if (origin?.kind === 'system') {
+    if (origin.source === 'routine') return text
     const label = origin.label?.trim()
     return `[System message${label ? ` (${label})` : ''}:]\n\n${text}`
   }

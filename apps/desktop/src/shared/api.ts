@@ -3,6 +3,12 @@
  * is invoked over IPC; arguments and results must be JSON-serializable.
  */
 import type {
+  BotRoutine,
+  BotRoutineRun,
+  CreateRoutineInput,
+  UpdateRoutinePatch,
+} from './routines'
+import type {
   AddWorktreeOptions,
   BlameLine,
   Branch,
@@ -1115,6 +1121,18 @@ export interface BotsApi {
   getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null>
   /** List persisted AI exchange summaries (newest first, lightweight without payloads), optionally filtered to one bot. */
   listAiExchanges(botId?: string): Promise<BotAiExchangeSummary[]>
+  /** List all scheduled routines owned by a bot (sorted by next run / updated). */
+  listRoutines(botId: string): Promise<BotRoutine[]>
+  /** Create a scheduled routine owned by a bot. */
+  createRoutine(botId: string, input: CreateRoutineInput): Promise<BotRoutine>
+  /** Update a scheduled routine owned by a bot. */
+  updateRoutine(botId: string, routineId: string, patch: UpdateRoutinePatch): Promise<BotRoutine>
+  /** Enable or disable (pause/resume) a scheduled routine owned by a bot. */
+  setRoutineEnabled(botId: string, routineId: string, enabled: boolean): Promise<BotRoutine>
+  /** Permanently delete a scheduled routine owned by a bot and cancel any pending fires. */
+  deleteRoutine(botId: string, routineId: string): Promise<boolean>
+  /** Trigger an immediate manual run of a scheduled routine (does not shift schedule or auto-retry). */
+  runRoutineNow(botId: string, routineId: string): Promise<{ routine: BotRoutine; run: BotRoutineRun }>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

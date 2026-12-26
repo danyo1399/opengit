@@ -119,6 +119,8 @@ export interface EventMap {
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']
   'bot.pins': AppEvents['bots:pins']
+  'bot.routines': AppEvents['bots:routines']
+  'bot.routineFailure': AppEvents['bots:routine-failed']
   'bot.settled': BotSettledEvent
   'bot.message': BotMessageEvent
   'attachment.added': AttachmentAddedEvent

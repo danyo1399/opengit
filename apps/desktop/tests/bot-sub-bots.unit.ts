@@ -272,7 +272,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))

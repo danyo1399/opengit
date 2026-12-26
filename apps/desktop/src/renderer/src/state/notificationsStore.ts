@@ -5,6 +5,7 @@
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { AgentChatEvent } from '@shared/agentChat'
+import type { BotRoutineFailureNotification } from '@shared/routines'
 import {
   BotCompletionTracker,
   ChatCompletionTracker,
@@ -255,6 +256,10 @@ export function notifyBotEvent(botId: string, event: AgentChatEvent): void {
 
   const botName = bots.find((bot) => bot.id === botId)?.name ?? botId
   const origin = completion.origin
+  if (origin?.kind === 'system' && origin.source === 'routine' && completion.failed) {
+    // Routine failure notifications are emitted authoritatively on final failure (retry exhaustion / non-retryable).
+    return
+  }
   const senderLabel =
     origin?.kind === 'bot'
       ? `from ${bots.find((bot) => bot.id === origin.botId)?.name ?? origin.botName ?? origin.botId}`
@@ -270,6 +275,22 @@ export function notifyBotEvent(botId: string, event: AgentChatEvent): void {
       source: { kind: 'bot', botId },
     },
     { failed: completion.failed },
+  )
+}
+
+/** Notify the user when a scheduled routine fails permanently (retries exhausted or non-retryable). */
+export function notifyBotRoutineFailure(notification: BotRoutineFailureNotification): void {
+  useNotifications.getState().add(
+    {
+      kind: 'bot-message',
+      title: `${notification.botName} — Routine failed`,
+      body:
+        notification.error ||
+        `Routine "${notification.routineName}" failed after ${notification.attempt} of ${notification.maxAttempts} attempt(s).`,
+      context: `Routine: ${notification.routineName}`,
+      source: { kind: 'bot', botId: notification.botId },
+    },
+    { failed: true },
   )
 }
 

@@ -336,7 +336,7 @@ describe('bots.sqlite v17 -> v18 migration and appearance persistence', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const b1 = db.getBot('bot-first')!
     const b2 = db.getBot('bot-second')!

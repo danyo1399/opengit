@@ -43,6 +43,7 @@ import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
 import { createBotBackgroundJobsService, type BotBackgroundJobsService } from './botBackgroundJobs'
+import { createRoutineService, type RoutineService } from './botRoutines'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { BotToolRegistry } from './botToolRegistry'
 import { createPromptStore } from './prompts'
@@ -535,6 +536,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     emitHostAction: (action) => events.publish('workflow.hostAction', action),
   })
 
+  let routineServiceRef: RoutineService | null = null
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
@@ -545,11 +547,34 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getProfileIdentity,
     toolCatalog,
     eventBus: events,
+    getRoutineService: () => routineServiceRef,
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
     },
   })
   botsRef = bots
+
+  const parsedTestRetryBackoffMs = process.env.OPENGIT_TEST_ROUTINE_RETRY_BACKOFF_MS
+    ?.split(',')
+    .map((part) => Number.parseInt(part.trim(), 10))
+    .filter((value) => Number.isFinite(value) && value >= 10)
+  const botRoutines = createRoutineService({
+    getDb: () => bots.getDb(),
+    jobs,
+    bots: {
+      deliverRoutineTrigger: (input) => bots.deliverRoutineTrigger(input),
+      hasQueuedRoutinePrompt: (botId, routineId) => bots.hasQueuedRoutinePrompt(botId, routineId),
+      getBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
+    },
+    getTimezone: () => bots.getUserContext().timezone,
+    eventBus: events,
+    ...(parsedTestRetryBackoffMs && parsedTestRetryBackoffMs.length > 0
+      ? { retryBackoffMs: parsedTestRetryBackoffMs }
+      : {}),
+    onLog: (message) => log.warn(message),
+  })
+  routineServiceRef = botRoutines
+  botRoutines.registerTools(toolCatalog)
 
   const botBackgroundJobs = createBotBackgroundJobsService({
     jobs,
@@ -569,6 +594,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     bots: bots.api,
     getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+    getTimezone: () => bots.getUserContext().timezone,
     mcp: mcp.api,
     eventBus: events,
     getProfileName: () => activeProfile().name,
@@ -688,7 +714,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
-  // Phase 2 startup: recover prior claims, prune expired terminal rows, and start registered consumers/workers.
+  // Phase 2 startup: recover prior claims, reconcile scheduled routines, prune expired terminal rows, and start workers.
+  botRoutines.reconcileOnStartup()
   queues.start()
   jobs.start()
   workflows.start()

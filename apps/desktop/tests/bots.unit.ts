@@ -390,6 +390,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
     expect(rendered).toContain('\n\n## OpenGit tools\n\n')
     expect(rendered).toContain('list_repositories')
+    expect(rendered).toContain('\n\n## Scheduled routines\n\n')
+    expect(rendered).toContain('complete_routine')
 
     // Per-tool usage prose lives in BotTool descriptions/snippets, not AGENTS.md.
     expect(rendered).not.toContain('bot_read_attachment')
@@ -412,14 +414,14 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered.toLowerCase()).not.toContain('sqlite')
     expect(rendered.toLowerCase()).not.toContain('database')
 
-    // Guidance sections stay concise (~200-250 words total).
+    // Guidance sections stay concise (~200-275 words total).
     const guidanceStart = rendered.indexOf('## Conversation history and rules')
     const guidanceWords = rendered
       .slice(guidanceStart)
       .trim()
       .split(/\s+/)
       .filter(Boolean)
-    expect(guidanceWords.length).toBeLessThanOrEqual(250)
+    expect(guidanceWords.length).toBeLessThanOrEqual(275)
 
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
@@ -555,7 +557,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     // Guidance word count remains concise (<= 250 words).
     const guidanceStart = withName.indexOf('## Conversation history and rules')
     const guidanceWords = withName.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
-    expect(guidanceWords.length).toBeLessThanOrEqual(250)
+    expect(guidanceWords.length).toBeLessThanOrEqual(275)
   })
 
   it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
@@ -3686,7 +3688,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.about).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.about).toBe('')
@@ -3757,7 +3759,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const parent = db.getBot('v18-parent')
     const child = db.getBot('v18-child')
@@ -4818,7 +4820,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4879,7 +4881,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -5016,7 +5018,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -5254,7 +5256,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_SCHEMA_VERSION).toBe(20)
 
     const rows = db.listMessages('mig-bot')
     expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([

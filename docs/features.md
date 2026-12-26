@@ -340,6 +340,13 @@ stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn, inspector views, preferences toggle, restart persistence, and log clear),
+`apps/desktop/tests/bots-routines.e2e.ts` (scheduled one-off and 5-field cron
+routines, tool creation, collapsed thinking-style trigger blocks hidden in
+simplified view, Routines sub-view toggle/Run now/delete/timezone link, dynamic
+one-off rescheduling and follow-up creation, retry context and exhaustion
+notification, bot-delete cascade, restart catch-up, and profile timezone
+rescheduling),
+`apps/desktop/tests/bot-routines.unit.ts`,
 `apps/desktop/tests/bot-attachments.unit.ts`,
 `apps/desktop/tests/bot-message-attachments.unit.ts`,
 `apps/desktop/tests/bot-ai-exchanges.unit.ts`,
@@ -369,7 +376,7 @@ DTOs, authenticated attachment upload/preview/download, full Bots panel feature
 parity (including live SSE updates, customizable bot avatars (color palette, curated/custom emoji, and authenticated PNG/JPEG/WebP image upload/replace/remove with strict zero-inline-style CSP), collapsible/reorderable bot sections with
 touch-friendly section and move-to-section sheets synchronized live with desktop,
 approvals, queueing, attachments,
-knowledge, and message pinning/search), mobile-first responsive navigation
+knowledge, scheduled routines (list with profile timezone/schedule display, accessible enable/pause toggle, Run now, confirmed delete, live SSE updates, and collapsed thinking-style routine trigger blocks hidden in simplified view), and message pinning/search), mobile-first responsive navigation
 (with full-width tappable mobile Bots list rows free of right-side row action
 buttons, Pin/Unpin, Move to section, Edit, Delete, and Mark-as-read parity in
 the open bot's overflow menu, and desktop split-pane row actions preserved)
@@ -388,7 +395,8 @@ with reset to 100%) reachable from both the Bots list and bot chat views.
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/remote-web-pwa.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
-`apps/desktop/tests/remote-web-display-zoom.unit.ts`, and
+`apps/desktop/tests/remote-web-display-zoom.unit.ts`,
+`apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 
 ## Agent workflows

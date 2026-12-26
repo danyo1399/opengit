@@ -588,6 +588,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -846,6 +860,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -1252,6 +1280,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -1619,6 +1661,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -2109,6 +2165,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -2520,6 +2590,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({
@@ -3084,6 +3168,20 @@ describe('Remote Access: mobile web interface E2E', () => {
         searchMessages: async () => [],
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        updateRoutine: async () => {
+          throw new Error('not implemented')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not implemented')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not implemented')
+        },
       }
 
       const server = createRemoteWebServer({

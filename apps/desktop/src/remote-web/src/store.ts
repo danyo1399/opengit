@@ -33,6 +33,7 @@ import type {
   RemoteWebDegradedInfo,
   RemoteWebMcpServerSummary,
 } from '@shared/remoteWeb'
+import type { BotRoutine, BotRoutinesChangedPayload } from '@shared/routines'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort, ThemeId } from '@shared/types'
 import { createStreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
@@ -140,6 +141,9 @@ export interface RemoteBotsStore {
   knowledgeLoadedByBot: Record<string, boolean>
   pinsByBot: Record<string, BotMessagePin[]>
   pinsLoadedByBot: Record<string, boolean>
+  routinesByBot: Record<string, BotRoutine[]>
+  routinesLoadedByBot: Record<string, boolean>
+  profileTimezone: string | null
 
   toasts: RemoteToast[]
 
@@ -208,6 +212,10 @@ export interface RemoteBotsStore {
   deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
   loadBotPins: (botId: string) => Promise<BotMessagePin[]>
   setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
+  loadBotRoutines: (botId: string) => Promise<BotRoutine[]>
+  setBotRoutineEnabled: (botId: string, routineId: string, enabled: boolean) => Promise<BotRoutine | null>
+  deleteBotRoutine: (botId: string, routineId: string) => Promise<boolean>
+  runBotRoutineNow: (botId: string, routineId: string) => Promise<boolean>
 }
 
 const INITIAL_DATA_STATE = {
@@ -235,6 +243,9 @@ const INITIAL_DATA_STATE = {
   knowledgeLoadedByBot: {} as Record<string, boolean>,
   pinsByBot: {} as Record<string, BotMessagePin[]>,
   pinsLoadedByBot: {} as Record<string, boolean>,
+  routinesByBot: {} as Record<string, BotRoutine[]>,
+  routinesLoadedByBot: {} as Record<string, boolean>,
+  profileTimezone: null as string | null,
 }
 
 let nextToastId = 1
@@ -282,6 +293,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
         pinsByBot: { ...state.pinsByBot, [detail.bot.id]: detail.pins },
         pinsLoadedByBot: { ...state.pinsLoadedByBot, [detail.bot.id]: true },
+        ...(detail.routines !== undefined
+          ? {
+              routinesByBot: { ...state.routinesByBot, [detail.bot.id]: detail.routines },
+              routinesLoadedByBot: { ...state.routinesLoadedByBot, [detail.bot.id]: true },
+            }
+          : {}),
+        ...(detail.timezone ? { profileTimezone: detail.timezone } : {}),
         error: null,
       }
     })
@@ -403,6 +421,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           set((state) => ({
             pinsByBot: { ...state.pinsByBot, [data.botId]: data.pins },
             pinsLoadedByBot: { ...state.pinsLoadedByBot, [data.botId]: true },
+          }))
+          return
+        }
+        if (name === 'bots:routines') {
+          const data = payload as BotRoutinesChangedPayload
+          set((state) => ({
+            routinesByBot: { ...state.routinesByBot, [data.botId]: data.routines },
+            routinesLoadedByBot: { ...state.routinesLoadedByBot, [data.botId]: true },
+            ...(data.timezone ? { profileTimezone: data.timezone } : {}),
           }))
           return
         }
@@ -1113,6 +1140,73 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       } catch (cause) {
         get().pushToast('error', pinned ? 'Could not pin message' : 'Could not unpin message', remoteErrorMessage(cause))
         return null
+      }
+    },
+
+    loadBotRoutines: async (botId) => {
+      const { routines, timezone } = await remoteApi.listRoutines(botId)
+      set((state) => ({
+        routinesByBot: { ...state.routinesByBot, [botId]: routines },
+        routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        ...(timezone ? { profileTimezone: timezone } : {}),
+      }))
+      return routines
+    },
+
+    setBotRoutineEnabled: async (botId, routineId, enabled) => {
+      const prev = get().routinesByBot[botId]
+      try {
+        const updated = await remoteApi.setRoutineEnabled(botId, routineId, enabled)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).map((item) => (item.id === routineId ? updated : item)),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return updated
+      } catch (cause) {
+        if (prev) {
+          set((state) => ({
+            routinesByBot: { ...state.routinesByBot, [botId]: prev },
+          }))
+        }
+        get().pushToast('error', enabled ? 'Could not enable routine' : 'Could not pause routine', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    deleteBotRoutine: async (botId, routineId) => {
+      try {
+        const ok = await remoteApi.deleteRoutine(botId, routineId)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).filter((item) => item.id !== routineId),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return ok
+      } catch (cause) {
+        get().pushToast('error', 'Could not delete routine', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    runBotRoutineNow: async (botId, routineId) => {
+      try {
+        const { routine } = await remoteApi.runRoutineNow(botId, routineId)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).map((item) => (item.id === routineId ? routine : item)),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return true
+      } catch (cause) {
+        get().pushToast('error', 'Could not run routine', remoteErrorMessage(cause))
+        return false
       }
     },
   }

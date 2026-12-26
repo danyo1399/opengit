@@ -32,6 +32,10 @@ import {
   type SetBotAvatarImageInput,
   type UpdateBotInput,
 } from '@shared/bots'
+import type {
+  BotRoutine,
+  BotRoutinesChangedPayload,
+} from '@shared/routines'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -74,6 +78,10 @@ export interface BotStoreState {
   pinsByBot: Record<string, BotMessagePin[]>
   /** Tracks which bots have loaded pinned messages at least once. */
   pinsLoadedByBot: Record<string, boolean>
+  /** Scheduled routines keyed by `botId`. */
+  routinesByBot: Record<string, BotRoutine[]>
+  /** Tracks which bots have loaded routines at least once. */
+  routinesLoadedByBot: Record<string, boolean>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -114,6 +122,11 @@ export interface BotStoreState {
   loadBotPins: (botId: string) => Promise<BotMessagePin[]>
   syncBotPins: (payload: { botId: string; pins: BotMessagePin[] }) => void
   setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
+  loadBotRoutines: (botId: string) => Promise<BotRoutine[]>
+  syncBotRoutines: (payload: BotRoutinesChangedPayload) => void
+  setBotRoutineEnabled: (botId: string, routineId: string, enabled: boolean) => Promise<BotRoutine | null>
+  deleteBotRoutine: (botId: string, routineId: string) => Promise<boolean>
+  runBotRoutineNow: (botId: string, routineId: string) => Promise<boolean>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -150,6 +163,8 @@ const INITIAL_STATE = {
   knowledgeLoadedByBot: {} as Record<string, boolean>,
   pinsByBot: {} as Record<string, BotMessagePin[]>,
   pinsLoadedByBot: {} as Record<string, boolean>,
+  routinesByBot: {} as Record<string, BotRoutine[]>,
+  routinesLoadedByBot: {} as Record<string, boolean>,
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
@@ -206,6 +221,12 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ? {
               pinsByBot: { ...state.pinsByBot, [detail.bot.id]: detail.pins },
               pinsLoadedByBot: { ...state.pinsLoadedByBot, [detail.bot.id]: true },
+            }
+          : {}),
+        ...(detail.routines !== undefined
+          ? {
+              routinesByBot: { ...state.routinesByBot, [detail.bot.id]: detail.routines },
+              routinesLoadedByBot: { ...state.routinesLoadedByBot, [detail.bot.id]: true },
             }
           : {}),
         error: null,
@@ -505,6 +526,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
         const pinsByBot = { ...state.pinsByBot }
         const pinsLoadedByBot = { ...state.pinsLoadedByBot }
+        const routinesByBot = { ...state.routinesByBot }
+        const routinesLoadedByBot = { ...state.routinesLoadedByBot }
         delete transcripts[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
@@ -516,6 +539,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete knowledgeLoadedByBot[botId]
         delete pinsByBot[botId]
         delete pinsLoadedByBot[botId]
+        delete routinesByBot[botId]
+        delete routinesLoadedByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -529,6 +554,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           knowledgeLoadedByBot,
           pinsByBot,
           pinsLoadedByBot,
+          routinesByBot,
+          routinesLoadedByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -703,6 +730,78 @@ export const useBots = create<BotStoreState>()((set, get) => {
       } catch (cause) {
         toast('error', pinned ? 'Could not pin message' : 'Could not unpin message', errorMessage(cause))
         return null
+      }
+    },
+
+    loadBotRoutines: async (botId) => {
+      const routines = await api.bots.listRoutines(botId)
+      set((state) => ({
+        routinesByBot: { ...state.routinesByBot, [botId]: routines },
+        routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+      }))
+      return routines
+    },
+
+    syncBotRoutines: ({ botId, routines }) =>
+      set((state) => ({
+        routinesByBot: { ...state.routinesByBot, [botId]: routines },
+        routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+      })),
+
+    setBotRoutineEnabled: async (botId, routineId, enabled) => {
+      const prev = get().routinesByBot[botId]
+      try {
+        const updated = await api.bots.setRoutineEnabled(botId, routineId, enabled)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).map((item) => (item.id === routineId ? updated : item)),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return updated
+      } catch (cause) {
+        if (prev) {
+          set((state) => ({
+            routinesByBot: { ...state.routinesByBot, [botId]: prev },
+          }))
+        }
+        toast('error', enabled ? 'Could not enable routine' : 'Could not pause routine', errorMessage(cause))
+        return null
+      }
+    },
+
+    deleteBotRoutine: async (botId, routineId) => {
+      try {
+        const deleted = await api.bots.deleteRoutine(botId, routineId)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).filter((item) => item.id !== routineId),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return deleted
+      } catch (cause) {
+        toast('error', 'Could not delete routine', errorMessage(cause))
+        return false
+      }
+    },
+
+    runBotRoutineNow: async (botId, routineId) => {
+      try {
+        const { routine } = await api.bots.runRoutineNow(botId, routineId)
+        set((state) => ({
+          routinesByBot: {
+            ...state.routinesByBot,
+            [botId]: (state.routinesByBot[botId] ?? []).map((item) => (item.id === routineId ? routine : item)),
+          },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        }))
+        return true
+      } catch (cause) {
+        toast('error', 'Could not run routine', errorMessage(cause))
+        return false
       }
     },
 

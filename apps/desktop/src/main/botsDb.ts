@@ -80,6 +80,16 @@ import {
   type BotSettings,
 } from '../shared/bots'
 import { normalizeBotMcpServerNames } from '../shared/mcp'
+import {
+  ROUTINE_MAX_ATTEMPTS,
+  ROUTINE_RUN_RETENTION_MAX_AGE_MS,
+  ROUTINE_RUN_RETENTION_MAX_PER_ROUTINE,
+  type BotRoutineRecord,
+  type BotRoutineRun,
+  type RoutineRunStatus,
+  type RoutineScheduleKind,
+  type RoutineTriggerKind,
+} from '../shared/routines'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
@@ -256,7 +266,69 @@ export interface InsertBotAiExchangeInput {
   responseEstTokens: number
 }
 
-export const BOTS_SCHEMA_VERSION = 19
+export const BOTS_SCHEMA_VERSION = 20
+
+function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
+  const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
+  const rawLastStatus = typeof row.last_run_status === 'string' ? row.last_run_status : null
+  const lastRunStatus: RoutineRunStatus | null =
+    rawLastStatus === 'running' ||
+    rawLastStatus === 'succeeded' ||
+    rawLastStatus === 'failed' ||
+    rawLastStatus === 'cancelled' ||
+    rawLastStatus === 'skipped'
+      ? rawLastStatus
+      : null
+  return {
+    id: String(row.id),
+    botId: String(row.bot_id),
+    name: String(row.name),
+    instructions: String(row.instructions),
+    scheduleKind,
+    runAt: row.run_at === null || row.run_at === undefined ? null : Number(row.run_at),
+    cronExpression: typeof row.cron_expression === 'string' && row.cron_expression.trim() ? row.cron_expression.trim() : null,
+    enabled: Number(row.enabled ?? 0) !== 0,
+    nextRunAt: row.next_run_at === null || row.next_run_at === undefined ? null : Number(row.next_run_at),
+    completedAt: row.completed_at === null || row.completed_at === undefined ? null : Number(row.completed_at),
+    failedAt: row.failed_at === null || row.failed_at === undefined ? null : Number(row.failed_at),
+    lastRunAt: row.last_run_at === null || row.last_run_at === undefined ? null : Number(row.last_run_at),
+    lastRunStatus,
+    lastRunError: typeof row.last_run_error === 'string' ? row.last_run_error : null,
+    lastRunSummary: typeof row.last_run_summary === 'string' ? row.last_run_summary : null,
+    scheduleRevision: Math.max(0, Number(row.schedule_revision ?? 0) || 0),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  }
+}
+
+function rowToRoutineRun(row: Record<string, unknown>): BotRoutineRun {
+  const rawStatus = String(row.status)
+  const status: RoutineRunStatus =
+    rawStatus === 'running' ||
+    rawStatus === 'succeeded' ||
+    rawStatus === 'failed' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'skipped'
+      ? rawStatus
+      : 'failed'
+  const rawTrigger = String(row.trigger_kind)
+  const triggerKind: RoutineTriggerKind =
+    rawTrigger === 'retry' || rawTrigger === 'catch-up' || rawTrigger === 'manual' ? rawTrigger : 'scheduled'
+  return {
+    id: String(row.id),
+    routineId: String(row.routine_id),
+    scheduledFor: Number(row.scheduled_for),
+    attempt: Math.max(1, Number(row.attempt ?? 1) || 1),
+    maxAttempts: Math.max(1, Number(row.max_attempts ?? ROUTINE_MAX_ATTEMPTS) || ROUTINE_MAX_ATTEMPTS),
+    status,
+    triggerKind,
+    retryable: row.retryable === null || row.retryable === undefined ? null : Number(row.retryable) !== 0,
+    summary: typeof row.summary === 'string' ? row.summary : null,
+    error: typeof row.error === 'string' ? row.error : null,
+    startedAt: Number(row.started_at),
+    finishedAt: row.finished_at === null || row.finished_at === undefined ? null : Number(row.finished_at),
+  }
+}
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -911,6 +983,79 @@ export interface BotsDb {
   listAiExchangeSummaries(options?: { botId?: string; limit?: number }): BotAiExchangeSummary[]
   pruneAiExchanges(options?: { botId?: string; maxPerBot?: number; maxAgeMs?: number; now?: number }): number
   clearAiExchanges(botId?: string): number
+  createRoutine(input: {
+    id: string
+    botId: string
+    name: string
+    instructions: string
+    scheduleKind: RoutineScheduleKind
+    runAt: number | null
+    cronExpression: string | null
+    enabled?: boolean
+    nextRunAt: number | null
+    createdAt: number
+    updatedAt: number
+  }): BotRoutineRecord
+  getRoutine(routineId: string): BotRoutineRecord | null
+  getRoutineForBot(botId: string, routineId: string): BotRoutineRecord | null
+  listRoutinesForBot(botId: string): BotRoutineRecord[]
+  listAllRoutines(): BotRoutineRecord[]
+  listEnabledRoutines(): BotRoutineRecord[]
+  countRoutinesForBot(botId: string): number
+  updateRoutine(
+    routineId: string,
+    patch: {
+      name?: string
+      instructions?: string
+      scheduleKind?: RoutineScheduleKind
+      runAt?: number | null
+      cronExpression?: string | null
+      enabled?: boolean
+      nextRunAt?: number | null
+      completedAt?: number | null
+      failedAt?: number | null
+      lastRunAt?: number | null
+      lastRunStatus?: RoutineRunStatus | null
+      lastRunError?: string | null
+      lastRunSummary?: string | null
+      scheduleRevision?: number
+      updatedAt: number
+    },
+  ): BotRoutineRecord | null
+  deleteRoutine(routineId: string): BotRoutineRecord | null
+  createRoutineRun(input: {
+    id: string
+    routineId: string
+    scheduledFor: number
+    attempt: number
+    maxAttempts: number
+    status: RoutineRunStatus
+    triggerKind: RoutineTriggerKind
+    retryable?: boolean | null
+    summary?: string | null
+    error?: string | null
+    startedAt: number
+    finishedAt?: number | null
+  }): BotRoutineRun
+  getRoutineRun(runId: string): BotRoutineRun | null
+  getRoutineRunByOccurrence(routineId: string, scheduledFor: number, attempt: number): BotRoutineRun | null
+  listRunningRoutineRuns(): BotRoutineRun[]
+  listRoutineRuns(routineId: string, limit?: number): BotRoutineRun[]
+  getActiveRoutineRun(routineId: string): BotRoutineRun | null
+  updateRoutineRun(
+    runId: string,
+    patch: {
+      status?: RoutineRunStatus
+      retryable?: boolean | null
+      summary?: string | null
+      error?: string | null
+      finishedAt?: number | null
+    },
+  ): BotRoutineRun | null
+  pruneRoutineRuns(
+    routineId: string,
+    options?: { maxPerRoutine?: number; maxAgeMs?: number; now?: number },
+  ): number
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
 }
@@ -1469,6 +1614,59 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 20,
+    description: 'Create bot_routines and bot_routine_runs tables for scheduled routines',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_routines (
+          id                TEXT PRIMARY KEY,
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          name              TEXT NOT NULL,
+          instructions      TEXT NOT NULL,
+          schedule_kind     TEXT NOT NULL CHECK (schedule_kind IN ('once', 'cron')),
+          run_at            INTEGER,
+          cron_expression   TEXT,
+          enabled           INTEGER NOT NULL DEFAULT 1,
+          next_run_at       INTEGER,
+          completed_at      INTEGER,
+          failed_at         INTEGER,
+          last_run_at       INTEGER,
+          last_run_status   TEXT,
+          last_run_error    TEXT,
+          last_run_summary  TEXT,
+          schedule_revision INTEGER NOT NULL DEFAULT 0,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routines_bot_enabled_next
+          ON bot_routines(bot_id, enabled, next_run_at);
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routines_bot_updated
+          ON bot_routines(bot_id, updated_at);
+
+        CREATE TABLE IF NOT EXISTS bot_routine_runs (
+          id            TEXT PRIMARY KEY,
+          routine_id    TEXT NOT NULL REFERENCES bot_routines(id) ON DELETE CASCADE,
+          scheduled_for INTEGER NOT NULL,
+          attempt       INTEGER NOT NULL DEFAULT 1,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          status        TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'cancelled', 'skipped')),
+          trigger_kind  TEXT NOT NULL,
+          retryable     INTEGER,
+          summary       TEXT,
+          error         TEXT,
+          started_at    INTEGER NOT NULL,
+          finished_at   INTEGER,
+          UNIQUE (routine_id, scheduled_for, attempt)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_routine_runs_routine_started
+          ON bot_routine_runs(routine_id, started_at DESC);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1567,6 +1765,88 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertGroup = db.prepare(`
     INSERT INTO bot_groups (id, name, position, collapsed, created_at, updated_at)
     VALUES (?, ?, ?, 0, ?, ?)
+  `)
+
+  const stmtInsertRoutine = db.prepare(`
+    INSERT INTO bot_routines (
+      id, bot_id, name, instructions, schedule_kind, run_at, cron_expression,
+      enabled, next_run_at, completed_at, failed_at,
+      last_run_at, last_run_status, last_run_error, last_run_summary,
+      schedule_revision, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)
+  `)
+  const stmtGetRoutine = db.prepare('SELECT * FROM bot_routines WHERE id = ?')
+  const stmtGetRoutineForBot = db.prepare('SELECT * FROM bot_routines WHERE bot_id = ? AND id = ?')
+  const stmtListRoutinesForBot = db.prepare(
+    'SELECT * FROM bot_routines WHERE bot_id = ? ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC',
+  )
+  const stmtListAllRoutines = db.prepare('SELECT * FROM bot_routines ORDER BY updated_at DESC')
+  const stmtListEnabledRoutines = db.prepare(
+    'SELECT * FROM bot_routines WHERE enabled = 1 AND completed_at IS NULL AND failed_at IS NULL ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC',
+  )
+  const stmtCountRoutinesForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_routines WHERE bot_id = ?')
+  const stmtUpdateRoutine = db.prepare(`
+    UPDATE bot_routines SET
+      name = ?,
+      instructions = ?,
+      schedule_kind = ?,
+      run_at = ?,
+      cron_expression = ?,
+      enabled = ?,
+      next_run_at = ?,
+      completed_at = ?,
+      failed_at = ?,
+      last_run_at = ?,
+      last_run_status = ?,
+      last_run_error = ?,
+      last_run_summary = ?,
+      schedule_revision = ?,
+      updated_at = ?
+    WHERE id = ?
+  `)
+  const stmtDeleteRoutine = db.prepare('DELETE FROM bot_routines WHERE id = ?')
+
+  const stmtInsertRoutineRun = db.prepare(`
+    INSERT INTO bot_routine_runs (
+      id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
+      retryable, summary, error, started_at, finished_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtGetRoutineRun = db.prepare('SELECT * FROM bot_routine_runs WHERE id = ?')
+  const stmtGetRoutineRunByOccurrence = db.prepare(
+    'SELECT * FROM bot_routine_runs WHERE routine_id = ? AND scheduled_for = ? AND attempt = ? LIMIT 1',
+  )
+  const stmtListRunningRoutineRuns = db.prepare(
+    "SELECT * FROM bot_routine_runs WHERE status = 'running' ORDER BY started_at ASC",
+  )
+  const stmtListRoutineRuns = db.prepare(
+    'SELECT * FROM bot_routine_runs WHERE routine_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?',
+  )
+  const stmtGetActiveRoutineRun = db.prepare(
+    "SELECT * FROM bot_routine_runs WHERE routine_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1",
+  )
+  const stmtUpdateRoutineRun = db.prepare(`
+    UPDATE bot_routine_runs SET
+      status = ?,
+      retryable = ?,
+      summary = ?,
+      error = ?,
+      finished_at = ?
+    WHERE id = ?
+  `)
+  const stmtPruneRoutineRunsByAge = db.prepare(
+    "DELETE FROM bot_routine_runs WHERE routine_id = ? AND status != 'running' AND COALESCE(finished_at, started_at) < ?",
+  )
+  const stmtPruneRoutineRunsByCount = db.prepare(`
+    DELETE FROM bot_routine_runs
+    WHERE routine_id = ?
+      AND status != 'running'
+      AND id NOT IN (
+        SELECT id FROM bot_routine_runs
+        WHERE routine_id = ? AND status != 'running'
+        ORDER BY started_at DESC, rowid DESC
+        LIMIT ?
+      )
   `)
   const stmtRenameGroup = db.prepare('UPDATE bot_groups SET name = ?, updated_at = ? WHERE id = ?')
   const stmtSetGroupCollapsed = db.prepare('UPDATE bot_groups SET collapsed = ?, updated_at = ? WHERE id = ?')
@@ -3415,6 +3695,150 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const filterBotId = typeof botId === 'string' && botId.trim() ? botId.trim() : null
       const res = filterBotId ? stmtClearAiExchangesByBot.run(filterBotId) : stmtClearAiExchangesAll.run()
       return Number(res.changes)
+    },
+    createRoutine(input) {
+      stmtInsertRoutine.run(
+        input.id,
+        input.botId,
+        input.name,
+        input.instructions,
+        input.scheduleKind,
+        input.runAt,
+        input.cronExpression,
+        input.enabled === false ? 0 : 1,
+        input.nextRunAt,
+        Math.floor(input.createdAt),
+        Math.floor(input.updatedAt),
+      )
+      const row = stmtGetRoutine.get(input.id)
+      if (!row) throw new Error(`Failed to load created routine ${input.id}`)
+      return rowToRoutineRecord(row)
+    },
+    getRoutine(routineId) {
+      const id = routineId.trim()
+      if (!id) return null
+      const row = stmtGetRoutine.get(id)
+      return row ? rowToRoutineRecord(row) : null
+    },
+    getRoutineForBot(botId, routineId) {
+      const id = routineId.trim()
+      if (!id || !botId.trim()) return null
+      const row = stmtGetRoutineForBot.get(botId, id)
+      return row ? rowToRoutineRecord(row) : null
+    },
+    listRoutinesForBot(botId) {
+      return stmtListRoutinesForBot.all(botId).map(rowToRoutineRecord)
+    },
+    listAllRoutines() {
+      return stmtListAllRoutines.all().map(rowToRoutineRecord)
+    },
+    listEnabledRoutines() {
+      return stmtListEnabledRoutines.all().map(rowToRoutineRecord)
+    },
+    countRoutinesForBot(botId) {
+      const row = stmtCountRoutinesForBot.get(botId) as { count?: unknown } | undefined
+      return Number(row?.count ?? 0) || 0
+    },
+    updateRoutine(routineId, patch) {
+      const existingRow = stmtGetRoutine.get(routineId)
+      if (!existingRow) return null
+      const existing = rowToRoutineRecord(existingRow)
+      stmtUpdateRoutine.run(
+        patch.name ?? existing.name,
+        patch.instructions ?? existing.instructions,
+        patch.scheduleKind ?? existing.scheduleKind,
+        patch.runAt !== undefined ? patch.runAt : existing.runAt,
+        patch.cronExpression !== undefined ? patch.cronExpression : existing.cronExpression,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+        patch.completedAt !== undefined ? patch.completedAt : existing.completedAt,
+        patch.failedAt !== undefined ? patch.failedAt : existing.failedAt,
+        patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
+        patch.lastRunStatus !== undefined ? patch.lastRunStatus : existing.lastRunStatus,
+        patch.lastRunError !== undefined ? patch.lastRunError : existing.lastRunError,
+        patch.lastRunSummary !== undefined ? patch.lastRunSummary : existing.lastRunSummary,
+        patch.scheduleRevision !== undefined ? patch.scheduleRevision : existing.scheduleRevision,
+        Math.floor(patch.updatedAt),
+        routineId,
+      )
+      const updated = stmtGetRoutine.get(routineId)
+      return updated ? rowToRoutineRecord(updated) : null
+    },
+    deleteRoutine(routineId) {
+      const existingRow = stmtGetRoutine.get(routineId)
+      if (!existingRow) return null
+      const existing = rowToRoutineRecord(existingRow)
+      stmtDeleteRoutine.run(routineId)
+      return existing
+    },
+    createRoutineRun(input) {
+      stmtInsertRoutineRun.run(
+        input.id,
+        input.routineId,
+        Math.floor(input.scheduledFor),
+        Math.max(1, Math.floor(input.attempt)),
+        Math.max(1, Math.floor(input.maxAttempts)),
+        input.status,
+        input.triggerKind,
+        input.retryable === undefined || input.retryable === null ? null : input.retryable ? 1 : 0,
+        input.summary ?? null,
+        input.error ?? null,
+        Math.floor(input.startedAt),
+        input.finishedAt === undefined || input.finishedAt === null ? null : Math.floor(input.finishedAt),
+      )
+      const row = stmtGetRoutineRun.get(input.id)
+      if (!row) throw new Error(`Failed to load created routine run ${input.id}`)
+      return rowToRoutineRun(row)
+    },
+    getRoutineRun(runId) {
+      const id = runId.trim()
+      if (!id) return null
+      const row = stmtGetRoutineRun.get(id)
+      return row ? rowToRoutineRun(row) : null
+    },
+    getRoutineRunByOccurrence(routineId, scheduledFor, attempt) {
+      const row = stmtGetRoutineRunByOccurrence.get(routineId, Math.floor(scheduledFor), Math.floor(attempt))
+      return row ? rowToRoutineRun(row) : null
+    },
+    listRunningRoutineRuns() {
+      return stmtListRunningRoutineRuns.all().map(rowToRoutineRun)
+    },
+    listRoutineRuns(routineId, limit = 100) {
+      const cap = Math.max(1, Math.min(500, Math.floor(limit)))
+      return stmtListRoutineRuns.all(routineId, cap).map(rowToRoutineRun)
+    },
+    getActiveRoutineRun(routineId) {
+      const row = stmtGetActiveRoutineRun.get(routineId)
+      return row ? rowToRoutineRun(row) : null
+    },
+    updateRoutineRun(runId, patch) {
+      const existingRow = stmtGetRoutineRun.get(runId)
+      if (!existingRow) return null
+      const existing = rowToRoutineRun(existingRow)
+      const nextRetryable = patch.retryable !== undefined ? patch.retryable : existing.retryable
+      stmtUpdateRoutineRun.run(
+        patch.status ?? existing.status,
+        nextRetryable === null ? null : nextRetryable ? 1 : 0,
+        patch.summary !== undefined ? patch.summary : existing.summary,
+        patch.error !== undefined ? patch.error : existing.error,
+        patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt,
+        runId,
+      )
+      const updated = stmtGetRoutineRun.get(runId)
+      return updated ? rowToRoutineRun(updated) : null
+    },
+    pruneRoutineRuns(routineId, options = {}) {
+      const now = Math.floor(options.now ?? Date.now())
+      const maxPerRoutine = Math.max(1, Math.floor(options.maxPerRoutine ?? ROUTINE_RUN_RETENTION_MAX_PER_ROUTINE))
+      const maxAgeMs = Math.max(0, Math.floor(options.maxAgeMs ?? ROUTINE_RUN_RETENTION_MAX_AGE_MS))
+      return withTransaction(db, () => {
+        let removed = 0
+        if (maxAgeMs > 0) {
+          removed += Number(stmtPruneRoutineRunsByAge.run(routineId, now - maxAgeMs).changes)
+        }
+        removed += Number(stmtPruneRoutineRunsByCount.run(routineId, routineId, maxPerRoutine).changes)
+        return removed
+      })
     },
     hydrateTranscript(botId) {
       const rows = stmtListMessages.all(botId).map(rowToMessageRow)

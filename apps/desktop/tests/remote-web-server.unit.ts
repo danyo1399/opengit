@@ -327,6 +327,20 @@ function makeMockBots(homeDir: string) {
     ]),
     getAiExchange: vi.fn(async () => null),
     listAiExchanges: vi.fn(async () => []),
+    listRoutines: vi.fn(async () => []),
+    createRoutine: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
+    updateRoutine: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
+    setRoutineEnabled: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
+    deleteRoutine: vi.fn(async () => true),
+    runRoutineNow: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
   }
 
   const mcp: Pick<McpApi, 'list'> = {

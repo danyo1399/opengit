@@ -73,6 +73,8 @@ import {
   type RemoteWebUploadedAttachment,
 } from '../shared/remoteWeb'
 import { validReasoningEffort } from '../shared/settings'
+import { safeRoutineTimezone } from '../shared/routines'
+import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
 import type { AiModelRef, ThemeId } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
 import { MAX_ATTACHMENTS } from './agentAttachments'
@@ -200,6 +202,7 @@ export interface CreateRemoteWebServerOptions {
   dataDir: () => string
   bots: BotsApi
   getBotHomeDir?: (botId: string) => string | null
+  getTimezone?: () => string
   mcp?: Pick<McpApi, 'list'>
   eventBus?: Pick<EventBus, 'subscribe'>
   getProfileName?: () => string
@@ -710,6 +713,13 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         broadcastSse('bots:pins', {
           botId: payload.botId,
           pins: payload.pins,
+        })
+      }),
+      options.eventBus.subscribe('bot.routines', (payload) => {
+        broadcastSse('bots:routines', {
+          botId: payload.botId,
+          routines: payload.routines,
+          timezone: payload.timezone,
         })
       }),
       options.eventBus.subscribe('mcp.changed', (payload) => {
@@ -1422,6 +1432,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
             knowledge: detail.knowledge ?? [],
             pins: detail.pins ?? [],
+            routines: detail.routines ?? [],
+            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
           }
           sendJson(res, 200, body, responseHeaders)
           return
@@ -1728,6 +1740,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
             knowledge: detail.knowledge ?? [],
             pins: detail.pins ?? [],
+            routines: detail.routines ?? [],
+            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
           } satisfies RemoteWebBotDetailResponse,
           responseHeaders,
         )
@@ -1760,6 +1774,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
             knowledge: detail.knowledge ?? [],
             pins: detail.pins ?? [],
+            routines: detail.routines ?? [],
+            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
           } satisfies RemoteWebBotDetailResponse,
           responseHeaders,
         )
@@ -2178,6 +2194,67 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         }
         sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
         return
+      }
+
+      // Routines: /api/bots/:botId/routines[/:routineId[/enabled|/run]]
+      if (sub === 'routines') {
+        if (segments.length === 4) {
+          if (method === 'GET') {
+            const routines = await options.bots.listRoutines(botId)
+            sendJson(
+              res,
+              200,
+              {
+                routines,
+                timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
+              },
+              responseHeaders,
+            )
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        let routineId: string
+        try {
+          routineId = decodeURIComponent(segments[4] ?? '')
+        } catch {
+          throw new HttpError(400, 'Invalid routine ID.')
+        }
+        if (!routineId || routineId.length > 128) {
+          throw new HttpError(400, 'Invalid routine ID.')
+        }
+        if (segments.length === 5) {
+          if (method === 'DELETE') {
+            await options.bots.deleteRoutine(botId, routineId)
+            sendJson(res, 200, { ok: true }, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+          return
+        }
+        if (segments.length === 6 && segments[5] === 'enabled') {
+          if (method !== 'PATCH') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH' })
+            return
+          }
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+          if (!isPlainObject(body) || typeof body.enabled !== 'boolean') {
+            throw new HttpError(400, 'enabled (boolean) is required.')
+          }
+          const routine = await options.bots.setRoutineEnabled(botId, routineId, body.enabled)
+          sendJson(res, 200, { routine }, responseHeaders)
+          return
+        }
+        if (segments.length === 6 && segments[5] === 'run') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          const result = await options.bots.runRoutineNow(botId, routineId)
+          sendJson(res, 200, result, responseHeaders)
+          return
+        }
       }
 
       // Message search: GET /api/bots/:botId/messages/search?q=...&limit=...

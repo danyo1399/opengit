@@ -15,7 +15,25 @@ export interface MessageQuote {
 export type MessageOrigin =
   | { kind: 'user' }
   | { kind: 'bot'; botId: string; botName?: string }
-  | { kind: 'system'; source?: string; label?: string }
+  | {
+      kind: 'system'
+      source?: string
+      label?: string
+      routineId?: string
+      routineName?: string
+      runId?: string
+      attempt?: number
+      maxAttempts?: number
+      scheduleLabel?: string
+      scheduledFor?: number
+      timezone?: string
+      triggerKind?: 'scheduled' | 'retry' | 'catch-up' | 'manual'
+    }
+
+/** Whether a transcript item is a routine trigger prompt persisted as a system-origin message. */
+export function isRoutineTriggerItem(item: AgentTranscriptItem): boolean {
+  return item.kind === 'user' && item.origin?.kind === 'system' && item.origin.source === 'routine'
+}
 
 /** Chain metadata stamped on bot-to-bot messages for depth capping and cycle detection. */
 export interface MessageChainMeta {
@@ -1149,6 +1167,46 @@ export function toolSummary(tool: string, args: unknown): string {
       if (input.deleteSubtasks === true) extras.push('deleteSubtasks')
       return [ref, extras.length > 0 ? `(${extras.join(', ')})` : ''].filter(Boolean).join(' ')
     }
+    case 'create_routine': {
+      const name = text('name').trim()
+      const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
+      const schedDesc =
+        sched?.kind === 'once' && typeof sched.at === 'string'
+          ? `once @ ${sched.at.trim()}`
+          : sched?.kind === 'cron' && typeof sched.expression === 'string'
+            ? `cron ${sched.expression.trim()}`
+            : ''
+      return [name, schedDesc].filter(Boolean).join(' · ')
+    }
+    case 'list_routines':
+      return ''
+    case 'get_routine':
+    case 'delete_routine':
+    case 'run_routine_now':
+      return text('routineId').trim()
+    case 'update_routine': {
+      const id = text('routineId').trim()
+      const parts: string[] = []
+      if (id) parts.push(id)
+      const name = text('name').trim()
+      if (name) parts.push(name)
+      const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
+      if (sched?.kind === 'once' && typeof sched.at === 'string') parts.push(`once @ ${sched.at.trim()}`)
+      else if (sched?.kind === 'cron' && typeof sched.expression === 'string') parts.push(`cron ${sched.expression.trim()}`)
+      return parts.join(' · ')
+    }
+    case 'set_routine_enabled': {
+      const id = text('routineId').trim()
+      const state = typeof input.enabled === 'boolean' ? (input.enabled ? 'enable' : 'disable') : ''
+      return [id, state].filter(Boolean).join(' · ')
+    }
+    case 'complete_routine': {
+      const id = text('routineId').trim()
+      const outcome = text('outcome').trim()
+      const detail = (text('summary') || text('error')).replace(/\s+/g, ' ').trim()
+      const snippet = detail.length > 80 ? `${detail.slice(0, 79).trimEnd()}…` : detail
+      return [id, outcome, snippet].filter(Boolean).join(' · ')
+    }
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)
@@ -1330,6 +1388,37 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const about = (text('about') || text('profile') || text('instructions')).trim()
       if (!about) return undefined
       return capToolText(name ? `${name}\n\n${about}` : about, MAX_TOOL_INPUT_CHARS)
+    }
+    case 'create_routine':
+    case 'update_routine': {
+      const lines: string[] = []
+      const id = text('routineId').trim()
+      if (id) lines.push(`Routine: ${id}`)
+      const name = text('name').trim()
+      if (name) lines.push(`Name: ${name}`)
+      const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
+      if (sched?.kind === 'once' && typeof sched.at === 'string') lines.push(`Schedule: once @ ${sched.at.trim()}`)
+      else if (sched?.kind === 'cron' && typeof sched.expression === 'string') lines.push(`Schedule: cron ${sched.expression.trim()}`)
+      const instructions = text('instructions').trim()
+      if (instructions) lines.push('', instructions)
+      const full = lines.join('\n').trim()
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'complete_routine': {
+      const lines: string[] = []
+      const id = text('routineId').trim()
+      const runId = text('runId').trim()
+      const outcome = text('outcome').trim()
+      if (id) lines.push(`Routine: ${id}`)
+      if (runId) lines.push(`Run: ${runId}`)
+      if (outcome) lines.push(`Outcome: ${outcome}`)
+      if (typeof input.retryable === 'boolean') lines.push(`Retryable: ${input.retryable}`)
+      const sum = text('summary').trim()
+      if (sum) lines.push(`Summary: ${sum}`)
+      const err = text('error').trim()
+      if (err) lines.push(`Error: ${err}`)
+      const full = lines.join('\n').trim()
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     default: {
       const compact = JSON.stringify(input)
@@ -1781,6 +1870,12 @@ export function visibleBotTranscriptItems(
     }
     switch (item.kind) {
       case 'user':
+        if (isRoutineTriggerItem(item)) {
+          hiddenCount++
+        } else {
+          entries.push({ item, index, showThinking: false })
+        }
+        break
       case 'notice':
         entries.push({ item, index, showThinking: false })
         break

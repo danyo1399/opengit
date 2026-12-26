@@ -70,6 +70,8 @@ export interface AppState {
   tabs: Tab[]
   /** The page shown in the preferences tab, by the id of its section. */
   preferencesSection: string
+  /** Optional sub-tab within a preferences section (e.g. `'about-me'` inside Bots). */
+  preferencesSubTab: string | null
   /** Optional target repository path for repository-scoped preferences sections. */
   preferencesRepoPath: string | null
   /** The repository path selected in the activity log view, if any. */
@@ -133,7 +135,7 @@ export interface AppState {
   showLaunchpad: () => void
   showRepoManagement: () => void
   showDatabase: () => void
-  showPreferences: (section?: string, repoPath?: string) => void
+  showPreferences: (section?: string, repoPath?: string, subTab?: string | null) => void
   refreshProfiles: () => Promise<void>
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
   noteGitHubHosts: (hosts: readonly string[]) => void
@@ -280,6 +282,7 @@ export const useApp = create<AppState>()((set, get) => ({
   tabs: [],
   activeTabId: null,
   preferencesSection: 'general',
+  preferencesSubTab: null,
   preferencesRepoPath: null,
   activityRepoPath: null,
   repoStores: {},
@@ -824,13 +827,14 @@ export const useApp = create<AppState>()((set, get) => ({
       activeTabId: DATABASE_TAB.id,
     })),
 
-  showPreferences: (section = 'general', repoPath) =>
+  showPreferences: (section = 'general', repoPath, subTab) =>
     set((state) => {
       const activeRepoTab = state.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && tab.id === state.activeTabId)
       return {
         tabs: state.tabs.some((tab) => tab.id === PREFERENCES_TAB.id) ? state.tabs : [...state.tabs, PREFERENCES_TAB],
         activeTabId: PREFERENCES_TAB.id,
         preferencesSection: section,
+        preferencesSubTab: subTab ?? null,
         preferencesRepoPath: repoPath ?? activeRepoTab?.repoPath ?? state.preferencesRepoPath,
       }
     }),

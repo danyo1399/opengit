@@ -8,6 +8,7 @@ import {
   navigateToNotificationById,
   notifyAgentChatEvent,
   notifyBotEvent,
+  notifyBotRoutineFailure,
   notifyDatabaseAlert,
   startNotificationEngagementTracking,
 } from '@renderer/state/notificationsStore'
@@ -489,6 +490,8 @@ function App() {
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
   useAppEvent('bots:pins', (payload) => useBots.getState().syncBotPins(payload))
+  useAppEvent('bots:routines', (payload) => useBots.getState().syncBotRoutines(payload))
+  useAppEvent('bots:routine-failed', (payload) => notifyBotRoutineFailure(payload))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('mcp:changed', (state) => useMcp.getState().receive(state))

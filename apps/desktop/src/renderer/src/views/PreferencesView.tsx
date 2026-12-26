@@ -2851,7 +2851,18 @@ function BotsSection() {
   const userContext = useApp((state) => state.settings.userContext)
   const profiles = useApp((state) => state.profiles)
   const update = useApp((state) => state.updateSettings)
+  const requestedSubTab = useApp((state) => state.preferencesSubTab)
   const [activeTab, setActiveTab] = useState<BotsPrefTabId>('about-me')
+
+  useEffect(() => {
+    if (
+      requestedSubTab === 'about-me' ||
+      requestedSubTab === 'idle-compaction' ||
+      requestedSubTab === 'diagnostics'
+    ) {
+      setActiveTab(requestedSubTab)
+    }
+  }, [requestedSubTab])
 
   const activeProfile = profiles.profiles.find((profile) => profile.id === profiles.current)
   const namePlaceholder = activeProfile?.authorName.trim() || 'Optional display name'
