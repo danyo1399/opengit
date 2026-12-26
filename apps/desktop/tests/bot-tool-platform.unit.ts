@@ -906,7 +906,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }
@@ -916,7 +916,8 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
       const botCols = verifyCols.prepare('PRAGMA table_info(bots)').all().map((c) => c.name)
       expect(botCols).not.toContain('access_mode')
       expect(botCols).not.toContain('instructions')
-      expect(botCols).toContain('profile')
+      expect(botCols).toContain('about')
+      expect(botCols).not.toContain('profile')
     } finally {
       verifyCols.close()
     }
@@ -1077,8 +1078,8 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
 
     const run1 = createManager()
     closeables.push(() => run1.manager.shutdown())
-    const botA = await run1.manager.api.create({ name: 'Triager', profile: 'Triage issues.' })
-    const botB = await run1.manager.api.create({ name: 'Second Bot', profile: 'Another bot.' })
+    const botA = await run1.manager.api.create({ name: 'Triager', about: 'Triage issues.' })
+    const botB = await run1.manager.api.create({ name: 'Second Bot', about: 'Another bot.' })
 
     // 1. Read-only opengit-read tool runs without approval, delivers profileIdentity, and does NOT emit mutating activity.
     nextCall = { id: 'tc-read', name: 'git_status', input: { repoPath: '/repos/opengit' } }
@@ -1504,7 +1505,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
         parentBotId: null,
         createdAt: 1000,
         updatedAt: 1000,
-        profile: '',
+        about: '',
         model: null,
         reasoningEffort: null,
         settings: { showThinkingAndTools: false },
@@ -1612,7 +1613,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
       name: 'Bot A',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Bot A',
+      about: 'Bot A',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1627,7 +1628,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
       name: 'Bot B',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Bot B',
+      about: 'Bot B',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),

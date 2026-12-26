@@ -76,7 +76,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     name: 'Reviewer',
     parentBotId: null,
     groupId: null,
-    profile: 'Be concise.',
+    about: 'Be concise.',
     createdAt: 1000,
     updatedAt: 1000,
     model: null,
@@ -421,7 +421,7 @@ describe('botStore', () => {
       reasoningEffort: 'medium',
       models: [MODEL],
     })
-    await useBots.getState().createBot({ name: 'Newest', profile: 'Fresh' })
+    await useBots.getState().createBot({ name: 'Newest', about: 'Fresh' })
     expect(useBots.getState().bots.map((b) => b.id)).toEqual([older.id, newest.id, newer.id])
 
     // Unpinning moves Older back to its recency slot.

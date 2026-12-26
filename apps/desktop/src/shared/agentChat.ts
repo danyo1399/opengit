@@ -1327,9 +1327,9 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     }
     case 'create_bot': {
       const name = text('name').trim()
-      const profile = (text('profile') || text('instructions')).trim()
-      if (!profile) return undefined
-      return capToolText(name ? `${name}\n\n${profile}` : profile, MAX_TOOL_INPUT_CHARS)
+      const about = (text('about') || text('profile') || text('instructions')).trim()
+      if (!about) return undefined
+      return capToolText(name ? `${name}\n\n${about}` : about, MAX_TOOL_INPUT_CHARS)
     }
     default: {
       const compact = JSON.stringify(input)

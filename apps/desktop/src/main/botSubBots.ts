@@ -2,7 +2,7 @@
  * Sub-bots and monitoring: parentage helpers, depth/descendant guardrails,
  * notify-on-settle summary formatting, and the four `agent-management` tools
  * registered into `BotToolRegistry`:
- * - `create_bot(name, profile, model?)` — depth-capped
+ * - `create_bot(name, about, model?)` — depth-capped
  * - `bot_status(botId)` — inspect descendant state (running/idle/last message/unread)
  * - `list_bots(scope?)` — list children (default), descendants, messageable peers, or all
  * - `stop_bot(botId)` — abort a live descendant run
@@ -425,7 +425,7 @@ export interface CreateSubBotToolsOptions {
   createSubBot: (input: {
     callerBotId: string
     name: string
-    profile: string
+    about: string
     model?: AiModelRef | null
   }) => Promise<CreateSubBotResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
@@ -447,7 +447,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     category: 'agent-management',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: `Create a child sub-bot with its own home folder and profile (max depth ${maxDepth})`,
+    promptSnippet: `Create a child sub-bot with its own home folder and About text (max depth ${maxDepth})`,
     description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Creation depth is capped at ${maxDepth} levels.`,
     parameters: {
       type: 'object',
@@ -456,9 +456,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           type: 'string',
           description: 'Display name for the new child bot (1–80 characters).',
         },
-        profile: {
+        about: {
           type: 'string',
-          description: 'Bot profile describing the new child bot’s role, expertise, and behavior (Markdown).',
+          description: 'About description of the new child bot’s role, expertise, and behavior (Markdown).',
         },
         model: {
           description: 'Optional model override as { provider, id } or a string like "provider/id" or "id".',
@@ -476,7 +476,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           ],
         },
       },
-      required: ['name', 'profile'],
+      required: ['name', 'about'],
       additionalProperties: false,
     },
     summarize(args) {
@@ -493,7 +493,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       if (nameErr) {
         return { text: nameErr, details: { created: false, code: 'invalid_args' }, isError: true }
       }
-      const profile = typeof params.profile === 'string' ? params.profile : ''
+      if (params.about !== undefined && typeof params.about !== 'string') {
+        return { text: 'Invalid "about" argument: expected a string.', details: { created: false, code: 'invalid_args' }, isError: true }
+      }
+      const about = typeof params.about === 'string' ? params.about : ''
       const parsedModel = parseCreateBotModelArg(params.model)
       if (!parsedModel.ok) {
         return { text: parsedModel.reason, details: { created: false, code: 'invalid_args' }, isError: true }
@@ -502,7 +505,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const result = await options.createSubBot({
         callerBotId: ctx.botId,
         name,
-        profile,
+        about,
         model: parsedModel.model,
       })
       if (!result.ok) {

@@ -933,7 +933,7 @@ export interface BotSummary {
   parentBotId: string | null
   /** Assigned custom section ID for top-level bots, or `null` when Ungrouped (always `null` for sub-bots). */
   groupId: string | null
-  profile: string
+  about: string
   createdAt: number
   updatedAt: number
   /** Optional explicit model override stored on this bot; null means app default. */
@@ -1430,7 +1430,7 @@ export interface BotDetail {
 
 export interface CreateBotInput {
   name: string
-  profile: string
+  about: string
   parentBotId?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
@@ -1445,7 +1445,7 @@ export interface CreateBotInput {
 
 export interface UpdateBotInput {
   name?: string
-  profile?: string
+  about?: string
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
@@ -1511,7 +1511,7 @@ export interface BotAgentsMdData {
   id: string
   name: string
   createdAt: number
-  profile: string
+  about: string
   homeDir?: string
   parentBotId?: string | null
   parentBotName?: string | null
@@ -1539,10 +1539,10 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   if (bot.homeDir?.trim()) {
     sections.push(`Your dedicated home folder is ${bot.homeDir.trim()}.`)
   }
-  const profileBody = bot.profile.replace(/\r\n/g, '\n')
-  if (profileBody) {
-    const normalizedProfile = profileBody.endsWith('\n') ? profileBody.slice(0, -1) : profileBody
-    sections.push(`## Profile\n\n${normalizedProfile}`)
+  const aboutBody = bot.about.replace(/\r\n/g, '\n')
+  if (aboutBody) {
+    const normalizedAbout = aboutBody.endsWith('\n') ? aboutBody.slice(0, -1) : aboutBody
+    sections.push(`## About\n\n${normalizedAbout}`)
   }
   sections.push(
     `## Chat history\n\nYour conversation history is stored in the \`${BOT_CHAT_HISTORY_FILENAME}\` file in your home folder.`,
@@ -1606,10 +1606,10 @@ export interface ParsedBotAgentsMd {
   created: string
   parentBotId?: string
   model: AiModelRef | null
-  profile: string
+  about: string
 }
 
-/** Parse a generated `AGENTS.md` file back into its frontmatter and profile section (used for verification). */
+/** Parse a generated `AGENTS.md` file back into its frontmatter and About section (accepts legacy `## Profile` files). */
 export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   const normalized = content.replace(/\r\n/g, '\n')
   const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized)
@@ -1637,10 +1637,12 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
     }
   }
   const rawBody = match[2]
-  let profile = ''
-  const profileHeading = /(?:^|\n)## Profile[ \t]*(?:\n|$)/.exec(rawBody)
-  if (profileHeading) {
-    let after = rawBody.slice(profileHeading.index + profileHeading[0].length)
+  let about = ''
+  const aboutHeading =
+    /(?:^|\n)## About[ \t]*(?:\n|$)/.exec(rawBody) ??
+    /(?:^|\n)## Profile[ \t]*(?:\n|$)/.exec(rawBody)
+  if (aboutHeading) {
+    let after = rawBody.slice(aboutHeading.index + aboutHeading[0].length)
     if (after.startsWith('\n')) after = after.slice(1)
     const nextSibling = /\n## [^\n]+/.exec(after)
     if (nextSibling) {
@@ -1649,13 +1651,13 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
     } else if (after.endsWith('\n')) {
       after = after.slice(0, -1)
     }
-    profile = after
+    about = after
   } else if (/(?:^|\n)## [^\n]+/.test(rawBody) || rawBody.trimStart().startsWith('You are "')) {
-    profile = ''
+    about = ''
   } else {
-    profile = rawBody.endsWith('\n') ? rawBody.slice(0, -1) : rawBody
+    about = rawBody.endsWith('\n') ? rawBody.slice(0, -1) : rawBody
   }
-  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, profile }
+  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, about }
 }
 
 /** Estimate token count for plain prompt text using the conservative chars/4 heuristic. */
@@ -1731,7 +1733,7 @@ export function renderBotRulesSection(
 
 /**
  * Render dynamic per-turn prompt additions (active-turn origin and system-notification guidance).
- * Identity, home folder, profile, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` live solely in `AGENTS.md`.
+ * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` live solely in `AGENTS.md`.
  */
 export function renderBotPersonaPrompt(
   bot: {

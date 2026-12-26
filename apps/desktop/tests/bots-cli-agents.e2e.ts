@@ -146,7 +146,7 @@ async function createBot(page: LaunchedApp['page'], name: string, profile: strin
   const dialog = page.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
-  await dialog.getByLabel('Profile').fill(profile)
+  await dialog.getByLabel('About').fill(profile)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
   await page.getByTestId('bot-chat-title').getByText(name).waitFor()
 }

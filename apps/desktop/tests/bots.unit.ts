@@ -333,7 +333,7 @@ async function startFakeOpenAiServer(
 }
 
 describe('AGENTS.md generation and parsing round-trip', () => {
-  it('round-trips frontmatter, identity intro, home-folder note, ## Profile, and ## Chat history', () => {
+  it('round-trips frontmatter, identity intro, home-folder note, ## About, and ## Chat history', () => {
     const homeDir = '/tmp/profile/bots/reviewer-a1b2c3'
     const rendered = renderBotAgentsMd({
       id: 'reviewer-a1b2c3',
@@ -341,7 +341,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       createdAt: Date.UTC(2026, 11, 20, 12, 0, 0),
       homeDir,
       model: { provider: 'anthropic', id: 'claude-sonnet-4-5' },
-      profile: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
+      about: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
     })
 
     expect(rendered).toContain('id: reviewer-a1b2c3')
@@ -349,10 +349,12 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('created: 2026-12-20')
     expect(rendered).toContain('model: { provider: anthropic, id: claude-sonnet-4-5 }')
     expect(rendered).not.toContain('\nprofile:')
+    expect(rendered).not.toContain('\nabout:')
+    expect(rendered).not.toContain('## Profile')
     expect(rendered).toContain('You are "Reviewer", a persistent AI assistant inside opengit.')
     expect(rendered).toContain(`Your dedicated home folder is ${homeDir}.`)
     expect(rendered).not.toContain('You are not tied to a Git repository')
-    expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
+    expect(rendered).toContain('\n\n## About\n\n# Role\n\nReview changes carefully.')
     expect(rendered).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
     expect(rendered).toContain('\n\n## Conversation history and rules\n\n')
     expect(rendered).toContain('Older turns may be summarized to keep context compact')
@@ -425,28 +427,39 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       name: 'Reviewer',
       created: '2026-12-20',
       model: { provider: 'anthropic', id: 'claude-sonnet-4-5' },
-      profile: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
+      about: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
     })
   })
 
-  it('omits model when null, handles empty profile, and stops before sibling ## sections', () => {
+  it('omits model when null, handles empty about, stops before sibling ## sections, and parses legacy ## Profile', () => {
     const rendered = renderBotAgentsMd({
       id: 'bot-ff00aa',
       name: 'QA: "true" #1',
       createdAt: Date.UTC(2026, 11, 20),
       model: null,
-      profile: 'Be direct.',
+      about: 'Be direct.',
     })
     expect(rendered).not.toContain('\nmodel:')
     expect(rendered).not.toContain('\nprofile:')
-    expect(rendered).toContain('\n\n## Profile\n\nBe direct.\n\n## Chat history\n')
+    expect(rendered).not.toContain('\nabout:')
+    expect(rendered).toContain('\n\n## About\n\nBe direct.\n\n## Chat history\n')
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
       id: 'bot-ff00aa',
       name: 'QA: "true" #1',
       created: '2026-12-20',
       model: null,
-      profile: 'Be direct.',
+      about: 'Be direct.',
+    })
+
+    // Backward-compatible parsing of legacy `## Profile` AGENTS.md files.
+    const legacyRendered = rendered.replace('\n\n## About\n\n', '\n\n## Profile\n\n')
+    expect(parseBotAgentsMd(legacyRendered)).toEqual({
+      id: 'bot-ff00aa',
+      name: 'QA: "true" #1',
+      created: '2026-12-20',
+      model: null,
+      about: 'Be direct.',
     })
 
     const emptyRendered = renderBotAgentsMd({
@@ -455,14 +468,15 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       createdAt: Date.UTC(2026, 11, 20),
       homeDir: '/tmp/profile/bots/empty-001122',
       model: null,
-      profile: '',
+      about: '',
     })
+    expect(emptyRendered).not.toContain('## About')
     expect(emptyRendered).not.toContain('## Profile')
     expect(emptyRendered).toContain('## Chat history')
-    expect(parseBotAgentsMd(emptyRendered).profile).toBe('')
+    expect(parseBotAgentsMd(emptyRendered).about).toBe('')
 
     const withSibling = rendered.replace('## Chat history', '## Rules\n\n- Never commit secrets.\n\n## Chat history')
-    expect(parseBotAgentsMd(withSibling).profile).toBe('Be direct.')
+    expect(parseBotAgentsMd(withSibling).about).toBe('Be direct.')
 
     // Rules are appended after ## OpenGit tools when present, and omitted when empty.
     expect(rendered).not.toContain('\n## Rules\n')
@@ -471,12 +485,12 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       name: 'QA: "true" #1',
       createdAt: Date.UTC(2026, 11, 20),
       model: null,
-      profile: 'Be direct.',
+      about: 'Be direct.',
       rules: [{ content: 'Prefer pnpm over npm.' }, { content: 'Keep diffs minimal.' }],
     })
     expect(withRules).toContain('\n\n## Rules\n\n- Prefer pnpm over npm.\n- Keep diffs minimal.\n')
     expect(withRules.indexOf('\n## OpenGit tools\n')).toBeLessThan(withRules.indexOf('\n## Rules\n'))
-    expect(parseBotAgentsMd(withRules).profile).toBe('Be direct.')
+    expect(parseBotAgentsMd(withRules).about).toBe('Be direct.')
   })
 
   it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
@@ -688,7 +702,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
       name: 'Helper',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Help out.',
+      about: 'Help out.',
       model: { provider: 'standin', id: 'stand-in' },
       reasoningEffort: 'low',
       settings: defaultBotSettings(),
@@ -749,7 +763,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     const ids: string[] = []
 
     for (const name of names) {
-      const bot = await manager.api.create({ name, profile: '' })
+      const bot = await manager.api.create({ name, about: '' })
       expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
       expect(bot.id).toHaveLength(14)
       expect(isValidBotId(bot.id)).toBe(true)
@@ -784,7 +798,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     // Create writes home folder + AGENTS.md, without creating a pi/ dir or session file yet.
     const bot = await manager.api.create({
       name: 'Reviewer',
-      profile: 'Inspect code carefully.',
+      about: 'Inspect code carefully.',
       model: { provider: 'standin', id: 'stand-in' },
     })
     expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
@@ -800,13 +814,15 @@ describe('BotsApi lifecycle and edge cases', () => {
     const agentsMdRaw = await fs.readFile(agentsMdPath, 'utf8')
     expect(agentsMdRaw).toContain('You are "Reviewer", a persistent AI assistant inside opengit.')
     expect(agentsMdRaw).toContain(homeDir)
-    expect(agentsMdRaw).toContain('\n\n## Profile\n\nInspect code carefully.')
+    expect(agentsMdRaw).toContain('\n\n## About\n\nInspect code carefully.')
     expect(agentsMdRaw).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
+    expect(agentsMdRaw).not.toContain('## Profile')
     expect(agentsMdRaw).not.toContain('\nprofile:')
+    expect(agentsMdRaw).not.toContain('\nabout:')
     const parsedInitial = parseBotAgentsMd(agentsMdRaw)
     expect(parsedInitial.id).toBe(bot.id)
     expect(parsedInitial.name).toBe('Reviewer')
-    expect(parsedInitial.profile).toBe('Inspect code carefully.')
+    expect(parsedInitial.about).toBe('Inspect code carefully.')
     expect(parsedInitial.model).toEqual({ provider: 'standin', id: 'stand-in' })
 
     // Opening before first message still does not create a session file.
@@ -867,7 +883,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     // Update rewrites AGENTS.md and updates SQLite.
     const updated = await manager.api.update(bot.id, {
       name: 'Senior Reviewer',
-      profile: 'Focus on security and performance.',
+      about: 'Focus on security and performance.',
       model: null,
     })
     expect(updated.name).toBe('Senior Reviewer')
@@ -876,7 +892,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(updatedRaw).toContain('You are "Senior Reviewer", a persistent AI assistant inside opengit.')
     const parsedUpdated = parseBotAgentsMd(updatedRaw)
     expect(parsedUpdated.name).toBe('Senior Reviewer')
-    expect(parsedUpdated.profile).toBe('Focus on security and performance.')
+    expect(parsedUpdated.about).toBe('Focus on security and performance.')
     expect(parsedUpdated.model).toBeNull()
 
     // Delete aborts/disposes live session, removes folder recursively, and removes SQLite row.
@@ -904,20 +920,20 @@ describe('BotsApi lifecycle and edge cases', () => {
     closeables.push(() => manager.shutdown())
 
     failWrites = true
-    await expect(manager.api.create({ name: 'Broken', profile: 'nope' })).rejects.toThrow('disk full')
+    await expect(manager.api.create({ name: 'Broken', about: 'nope' })).rejects.toThrow('disk full')
     expect((await manager.api.list()).bots).toEqual([])
 
     failWrites = false
-    const created = await manager.api.create({ name: 'Stable', profile: 'original' })
+    const created = await manager.api.create({ name: 'Stable', about: 'original' })
 
     failWrites = true
     await expect(
-      manager.api.update(created.id, { name: 'Should Not Persist', profile: 'mutated' }),
+      manager.api.update(created.id, { name: 'Should Not Persist', about: 'mutated' }),
     ).rejects.toThrow('disk full')
 
     const reloaded = await manager.api.open(created.id)
     expect(reloaded.bot.name).toBe('Stable')
-    expect(reloaded.bot.profile).toBe('original')
+    expect(reloaded.bot.about).toBe('original')
   })
 
   it('always runs bots with readOnly: false, executes sandbox and default opengit-action tools without prompting, and still gates explicitly approval-required tools', async () => {
@@ -984,7 +1000,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Runner', profile: 'Run tools.' })
+    const bot = await manager.api.create({ name: 'Runner', about: 'Run tools.' })
 
     // 1. Sandbox mutating tool (`bash`) runs without prompting and session has `readOnly: false`.
     currentTool = 'bash'
@@ -1085,7 +1101,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     const run1 = startInstance()
     const bot = await run1.manager.api.create({
       name: 'Persistent Bot',
-      profile: 'Remember our conversation.',
+      about: 'Remember our conversation.',
     })
     const settled1 = run1.waitSettled()
     await run1.manager.api.prompt(bot.id, 'First message before restart')
@@ -1237,7 +1253,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
 
     const bot = await manager.api.create({
       name: 'Compactor',
-      profile: 'Stay sharp.',
+      about: 'Stay sharp.',
     })
     expect(bot.settings).toEqual({ showThinkingAndTools: false })
 
@@ -1331,7 +1347,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'LongLived', profile: 'Be helpful.' })
+    const bot = await manager.api.create({ name: 'LongLived', about: 'Be helpful.' })
     const s1 = waitSettled()
     await manager.api.prompt(bot.id, 'The launch code is ORION-9942.')
     await s1
@@ -1438,7 +1454,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     // 1. Regression: ~27k-token conversation on 128k model with Pi SDK defaults (16,384 reserve / 20,000 keep) must NOT auto-compact.
     const largeBot = await manager.api.create({
       name: 'NoMidTurnCompact',
-      profile: 'Stay sharp.',
+      about: 'Stay sharp.',
     })
     const l1 = waitSettled()
     await manager.api.prompt(largeBot.id, `Context part 1: ${'alpha '.repeat(4_000)}`)
@@ -1458,7 +1474,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     // 2. Switching between 128k and 32k models and manual Compact now… on a short session (<20,000 tokens) still works.
     const shortBot = await manager.api.create({
       name: 'ShortSessionBot',
-      profile: 'Short answers.',
+      about: 'Short answers.',
       model: { provider: 'standin', id: 'medium-32k' },
     })
     const sm1 = waitSettled()
@@ -1653,7 +1669,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
       name: 'Other Bot',
       createdAt: 2000,
       updatedAt: 2000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1789,7 +1805,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'FullAccessBot', profile: 'Run tools.' })
+    const bot = await manager.api.create({ name: 'FullAccessBot', about: 'Run tools.' })
     const done = waitSettled()
     await manager.api.prompt(bot.id, 'Check tools')
     await done
@@ -1821,7 +1837,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       name: 'Rule Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Save important rules.',
+      about: 'Save important rules.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1836,7 +1852,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       name: 'Other Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Separate rules.',
+      about: 'Separate rules.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -2032,7 +2048,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
         }
       },
     })
-    const bot = await mgr1.api.create({ name: 'RulesAssistant', profile: 'Be helpful.' })
+    const bot = await mgr1.api.create({ name: 'RulesAssistant', about: 'Be helpful.' })
     const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'AGENTS.md')
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
 
@@ -2141,7 +2157,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     const mgr = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
     const created = await mgr.api.create({
       name: 'CleanSettingsBot',
-      profile: 'Stay lean.',
+      about: 'Stay lean.',
     })
     expect(created.settings).toEqual({ showThinkingAndTools: false })
     mgr.shutdown()
@@ -2296,7 +2312,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'ResumeBot', profile: 'Be helpful.' })
+    const bot = await manager.api.create({ name: 'ResumeBot', about: 'Be helpful.' })
 
     // Turn 1: initial message has no prior activity -> no compaction.
     const s1 = waitSettled()
@@ -2405,7 +2421,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Abortable', profile: 'Test abort.' })
+    const bot = await manager.api.create({ name: 'Abortable', about: 'Test abort.' })
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'Turn one')
     await s1
@@ -2466,7 +2482,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     })
     closeables.push(() => mgrFake.shutdown())
 
-    const bot1 = await mgrFake.api.create({ name: 'Resilient', profile: 'Always answer.' })
+    const bot1 = await mgrFake.api.create({ name: 'Resilient', about: 'Always answer.' })
     const w1 = new Promise<void>((r) => settled1.push(r))
     await mgrFake.api.prompt(bot1.id, 'First message')
     await w1
@@ -2569,7 +2585,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     const run1 = startReal()
     const bot2 = await run1.manager.api.create({
       name: 'ResilientReal',
-      profile: 'Stay helpful.',
+      about: 'Stay helpful.',
     })
     const r1 = run1.waitSettled()
     await run1.manager.api.prompt(bot2.id, `Context one: ${'alpha '.repeat(120)}`)
@@ -2668,7 +2684,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
 
     // 1. Start compaction, shut down while still in flight.
     const run1 = makeManager()
-    const bot = await run1.manager.api.create({ name: 'ShutdownSafe', profile: 'Be concise.' })
+    const bot = await run1.manager.api.create({ name: 'ShutdownSafe', about: 'Be concise.' })
     const s1 = run1.waitSettled()
     await run1.manager.api.prompt(bot.id, 'Initial turn')
     await s1
@@ -2754,7 +2770,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
       name: 'LegacyCompactor',
       createdAt: clock,
       updatedAt: clock,
-      profile: 'Be helpful.',
+      about: 'Be helpful.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -2949,7 +2965,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     const run1 = startReal()
     const bot = await run1.manager.api.create({
       name: 'ColdResumeReal',
-      profile: 'Be concise.',
+      about: 'Be concise.',
     })
     const t1 = run1.waitSettled()
     await run1.manager.api.prompt(bot.id, `Secret NEBULA-7711: ${'details '.repeat(160)}`)
@@ -3069,7 +3085,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     // 1. When proactiveIdleCompact is disabled, no background work runs while idle.
     const hotBot = await manager.api.create({
       name: 'HotBot',
-      profile: 'Stay warm.',
+      about: 'Stay warm.',
     })
     const sLazy = waitSettled()
     await manager.api.prompt(hotBot.id, 'Lazy turn')
@@ -3184,7 +3200,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
 
     const bot = await manager.api.create({
       name: 'IsoBot',
-      profile: 'Inherit default effort.',
+      about: 'Inherit default effort.',
       reasoningEffort: null,
     })
     const turn1 = waitSettled()
@@ -3276,7 +3292,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'WinShellBot', profile: 'Use shell.' })
+    const bot = await manager.api.create({ name: 'WinShellBot', about: 'Use shell.' })
 
     // 1. Default win32 bot session enables powershell (never bash) alongside custom tools.
     const turn1 = waitSettled()
@@ -3369,7 +3385,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
 
     const bot = await manager.api.create({
       name: 'ExtBot',
-      profile: 'Think deeply.',
+      about: 'Think deeply.',
       reasoningEffort: 'max',
     })
     expect(bot.resolvedModel?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -3457,7 +3473,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     const db = openBotsDb(dbPath)
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
     expect(db.listBots()).toHaveLength(3)
-    expect(db.getBot('ro-bot')?.profile).toBe('Previously readonly.')
+    expect(db.getBot('ro-bot')?.about).toBe('Previously readonly.')
     expect(db.getBot('ask-bot')?.parentBotId).toBe('ro-bot')
     expect(db.searchMessages('ro-bot', { query: 'preserved' })).toHaveLength(1)
     expect(db.listRules('ro-bot').map((r) => r.content)).toEqual(['v5 preserved memory'])
@@ -3525,7 +3541,7 @@ describe('per-bot showThinkingAndTools setting', () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
-    const created = await mgr1.api.create({ name: 'Trace Bot', profile: 'Test traces.' })
+    const created = await mgr1.api.create({ name: 'Trace Bot', about: 'Test traces.' })
     expect(created.settings.showThinkingAndTools).toBe(false)
 
     const agentsPath = path.join(dataDir, 'bots', created.id, 'AGENTS.md')
@@ -3561,7 +3577,7 @@ describe('per-bot showThinkingAndTools setting', () => {
     expect(list.bots.find((b) => b.id === created.id)?.settings.showThinkingAndTools).toBe(true)
 
     // Per-bot scoping: another bot defaults to false.
-    const other = await mgr2.api.create({ name: 'Clean Bot', profile: 'Default hidden.' })
+    const other = await mgr2.api.create({ name: 'Clean Bot', about: 'Default hidden.' })
     expect(other.settings.showThinkingAndTools).toBe(false)
 
     const disabled = await mgr2.api.update(created.id, { settings: { showThinkingAndTools: false } })
@@ -3605,10 +3621,10 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
     expect(db.listBots()).toHaveLength(2)
-    expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
-    expect(db.getBot('empty-bot')?.profile).toBe('')
+    expect(db.getBot('md-bot')?.about).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
+    expect(db.getBot('empty-bot')?.about).toBe('')
     expect(db.getBot('empty-bot')?.parentBotId).toBe('md-bot')
     expect(db.searchMessages('md-bot', { query: 'preserved' })).toHaveLength(1)
     expect(db.listRules('md-bot').map((r) => r.content)).toEqual(['v6 preserved memory'])
@@ -3617,8 +3633,106 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
 
     const verify = openSqliteConnection(dbPath)
     try {
-      expect(hasColumn(verify, 'bots', 'profile')).toBe(true)
+      expect(hasColumn(verify, 'bots', 'about')).toBe(true)
+      expect(hasColumn(verify, 'bots', 'profile')).toBe(false)
       expect(hasColumn(verify, 'bots', 'instructions')).toBe(false)
+    } finally {
+      verify.close()
+    }
+  })
+
+  it('migrates a real v18 database to v19 renaming bots.profile -> bots.about, preserving all related tables, and staying replay-safe', async () => {
+    const dir = await makeTempDir('opengit-v18-v19-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.filter((m) => m.version <= 18) })
+    raw.prepare(
+      `INSERT INTO bot_groups (id, name, position, collapsed, created_at, updated_at)
+       VALUES ('grp-work', 'Work', 0, 0, 1000, 1000)`,
+    ).run()
+    raw.prepare(
+      `INSERT INTO bots (
+         id, name, parent_bot_id, group_id, created_at, updated_at, profile, model, reasoning_effort,
+         settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
+         avatar_kind, avatar_color, avatar_emoji, avatar_image_version
+       ) VALUES (?, ?, NULL, 'grp-work', 1000, 1100, ?, NULL, NULL, '{"showThinkingAndTools":true}', '["linear"]', 'chat-history.jsonl', 1, 'Hello', 1200, 2, 1, 'emoji', 'blue', '🤖', NULL)`,
+    ).run('v18-parent', 'Parent Bot', '# Role\n\nCoordinate releases.')
+    raw.prepare(
+      `INSERT INTO bots (
+         id, name, parent_bot_id, group_id, created_at, updated_at, profile, model, reasoning_effort,
+         settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
+         avatar_kind, avatar_color, avatar_emoji, avatar_image_version
+       ) VALUES (?, ?, 'v18-parent', NULL, 1050, 1050, ?, NULL, NULL, '{}', '[]', NULL, 0, NULL, NULL, 0, 0, 'emoji', 'green', '🧭', NULL)`,
+    ).run('v18-child', 'Child Bot', 'Run focused tasks.')
+    const msgRes = raw.prepare(
+      `INSERT INTO bot_messages (bot_id, role, kind, tool_name, payload, search_text, at)
+       VALUES ('v18-parent', 'user', 'text', NULL, ?, 'v18 preserved message', 1200)`,
+    ).run(JSON.stringify({ kind: 'user', text: 'v18 preserved message', at: 1200 }))
+    const msgId = Number(msgRes.lastInsertRowid)
+    raw.prepare(
+      `INSERT INTO bot_message_pins (bot_id, message_id, pinned_at, pinned_by_kind, pinned_by_bot_id, pinned_by_name)
+       VALUES ('v18-parent', ?, 1250, 'user', NULL, 'You')`,
+    ).run(msgId)
+    raw.prepare(
+      `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at, last_used_at)
+       VALUES ('v18-parent', 'rule', NULL, NULL, 'Always verify migrations.', 1300, 1300, 1300)`,
+    ).run()
+    raw.prepare(
+      `INSERT INTO bot_attachments (
+         id, bot_id, message_id, stored_name, stored_path, original_path, original_name, mime_type,
+         size_bytes, kind, extraction_status, extracted_text, image_description, created_at
+       ) VALUES ('att-v18', 'v18-parent', ?, '0001-a-note.txt', '/tmp/note.txt', '/tmp/orig.txt', 'note.txt', 'text/plain', 12, 'text', 'done', 'v18 attachment text', '', 1350)`,
+    ).run(msgId)
+    raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
+    raw.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
+    raw.exec("INSERT INTO bot_attachments_fts(bot_attachments_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
+
+    const parent = db.getBot('v18-parent')
+    const child = db.getBot('v18-child')
+    expect(parent).toMatchObject({
+      id: 'v18-parent',
+      name: 'Parent Bot',
+      about: '# Role\n\nCoordinate releases.',
+      groupId: 'grp-work',
+      pinned: true,
+      unread: 2,
+      mcpServers: ['linear'],
+      settings: { showThinkingAndTools: true },
+      avatarKind: 'emoji',
+      avatarColor: 'blue',
+      avatarEmoji: '🤖',
+    })
+    expect(child).toMatchObject({
+      id: 'v18-child',
+      name: 'Child Bot',
+      parentBotId: 'v18-parent',
+      about: 'Run focused tasks.',
+      avatarColor: 'green',
+      avatarEmoji: '🧭',
+    })
+    expect(db.listGroups().map((g) => g.id)).toEqual(['grp-work'])
+    expect(db.searchMessages('v18-parent', { query: 'preserved' })).toHaveLength(1)
+    expect(db.getMessagePin('v18-parent', msgId)).toMatchObject({ messageId: msgId, pinnedBy: { kind: 'user' } })
+    expect(db.listRules('v18-parent').map((r) => r.content)).toEqual(['Always verify migrations.'])
+    expect(db.listAttachments('v18-parent').map((a) => a.id)).toEqual(['att-v18'])
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    // Replay-safe/idempotent: running v19 up() again on the upgraded DB is a no-op.
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bots', 'about')).toBe(true)
+      expect(hasColumn(verify, 'bots', 'profile')).toBe(false)
+      const m19 = BOTS_MIGRATIONS.find((m) => m.version === 19)!
+      expect(() => m19.up({ db: verify, fromVersion: 18, toVersion: 19, log: () => {} })).not.toThrow()
+      expect(hasColumn(verify, 'bots', 'about')).toBe(true)
+      expect(hasColumn(verify, 'bots', 'profile')).toBe(false)
     } finally {
       verify.close()
     }
@@ -3671,7 +3785,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
 
     const bot = await manager.api.create({
       name: 'Iso Bot',
-      profile: 'Unique profile marker ISO-77.',
+      about: 'Unique profile marker ISO-77.',
     })
     const homeDir = path.join(dataDir, 'bots', bot.id)
 
@@ -3701,7 +3815,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     // Live update propagates updated AGENTS.md on the next turn without restarting.
     await manager.api.update(bot.id, {
       name: 'Iso Bot Renamed',
-      profile: 'Updated profile marker ISO-99.',
+      about: 'Updated profile marker ISO-99.',
     })
     const s2 = waitSettled()
     await manager.api.prompt(bot.id, 'Second check')
@@ -3755,11 +3869,11 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
         }),
       ].join('\n') + '\n'
 
-    const seedLegacyBot = async (id: string, name: string, profile: string, marker: string, extraFile: string, withOrphan: boolean) => {
+    const seedLegacyBot = async (id: string, name: string, about: string, marker: string, extraFile: string, withOrphan: boolean) => {
       const relLegacy = `pi/2026-12-20T01-02-03-000Z_${id}.jsonl`
       const homeDir = path.join(dataDir, 'bots', id)
       await fs.mkdir(path.join(homeDir, 'pi'), { recursive: true })
-      await fs.writeFile(path.join(homeDir, 'agents.md'), `---\nid: ${id}\nname: ${name}\ncreated: 2026-12-20\n---\n\n## Profile\n\n${profile}\n`, 'utf8')
+      await fs.writeFile(path.join(homeDir, 'agents.md'), `---\nid: ${id}\nname: ${name}\ncreated: 2026-12-20\n---\n\n## Profile\n\n${about}\n`, 'utf8')
       await fs.writeFile(path.join(homeDir, relLegacy), makeLegacySession(id, homeDir, marker), 'utf8')
       if (withOrphan) {
         await fs.writeFile(path.join(homeDir, 'pi', 'orphan.jsonl'), '{"type":"orphan"}\n', 'utf8')
@@ -3770,7 +3884,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
         name,
         createdAt: Date.UTC(2026, 11, 20),
         updatedAt: Date.UTC(2026, 11, 20),
-        profile,
+        about,
         model: null,
         reasoningEffort: null,
         settings: defaultBotSettings(),
@@ -3794,7 +3908,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       name: 'Legacy Three',
       createdAt: Date.UTC(2026, 11, 20),
       updatedAt: Date.UTC(2026, 11, 20),
-      profile: 'Profile three.',
+      about: 'Profile three.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -3950,7 +4064,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       name: 'Coexist Bot',
       createdAt: Date.UTC(2026, 11, 20),
       updatedAt: Date.UTC(2026, 11, 20),
-      profile: 'CANONICAL_PROFILE_MARKER',
+      about: 'CANONICAL_PROFILE_MARKER',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -4033,8 +4147,8 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
 
     // 1. Create a parent bot and a child sub-bot, then shut down.
     const mgr1 = createBotsApi({ backend, dataDir: () => dataDir, initialSettings: aiSettings, emitEvent: () => undefined })
-    const parent = await mgr1.api.create({ name: 'Lead Bot', profile: 'Lead profile.' })
-    const child = await mgr1.api.create({ name: 'Worker Bot', profile: 'Worker profile.', parentBotId: parent.id })
+    const parent = await mgr1.api.create({ name: 'Lead Bot', about: 'Lead profile.' })
+    const child = await mgr1.api.create({ name: 'Worker Bot', about: 'Worker profile.', parentBotId: parent.id })
     const parentAgentsPath = path.join(dataDir, 'bots', parent.id, 'AGENTS.md')
     const childAgentsPath = path.join(dataDir, 'bots', child.id, 'AGENTS.md')
     expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
@@ -4062,6 +4176,8 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(writtenTargets).toEqual([parentAgentsPath])
     expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatBefore.mtimeMs)
     const refreshedParent = await fs.readFile(parentAgentsPath, 'utf8')
+    expect(refreshedParent).toContain('\n\n## About\n\nLead profile.')
+    expect(refreshedParent).not.toContain('## Profile')
     expect(refreshedParent).toContain('## Conversation history and rules')
     expect(refreshedParent).toContain('## Attachments')
     expect(refreshedParent).toContain('## Bot-to-bot messaging')
@@ -4106,7 +4222,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(await fs.readFile(parentAgentsPath, 'utf8')).toBe(staleContent)
     const openedOnFailure = await mgr4.api.open(parent.id)
     expect(openedOnFailure.bot.name).toBe('Lead Bot')
-    expect(openedOnFailure.bot.profile).toBe('Lead profile.')
+    expect(openedOnFailure.bot.about).toBe('Lead profile.')
     expect(await fs.readFile(parentAgentsPath, 'utf8')).toBe(staleContent)
     mgr4.shutdown()
 
@@ -4173,8 +4289,8 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const dataDir = await makeTempDir('opengit-bot-shutdown-race-')
     const fake = createFakeBackend()
     const setup = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
-    const parent = await setup.api.create({ name: 'Parent', profile: 'Lead.' })
-    const child = await setup.api.create({ name: 'Child', profile: 'Work.', parentBotId: parent.id })
+    const parent = await setup.api.create({ name: 'Parent', about: 'Lead.' })
+    const child = await setup.api.create({ name: 'Child', about: 'Work.', parentBotId: parent.id })
     await fs.writeFile(path.join(dataDir, 'bots', child.id, 'AGENTS.md'), 'STALE_CHILD\n', 'utf8')
     setup.shutdown()
 
@@ -4225,7 +4341,7 @@ describe('BotsApi queued message steering and removal', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Steerable Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Steerable Bot', about: '' })
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
@@ -4320,7 +4436,7 @@ describe('BotsApi queued message steering and removal', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Fallback Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Fallback Bot', about: '' })
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
@@ -4361,7 +4477,7 @@ describe('BotsApi queued message steering and removal', () => {
     const manager = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Rollback Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Rollback Bot', about: '' })
     await manager.api.prompt(bot.id, 'first')
     await vi.waitFor(() => {
       expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
@@ -4412,7 +4528,7 @@ describe('BotsApi queued message steering and removal', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Compact Queue Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Compact Queue Bot', about: '' })
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'initial')
     await s1
@@ -4449,7 +4565,7 @@ describe('BotsApi queued message steering and removal', () => {
     const abortMgr = createBotsApi({ backend: abortFake.backend, dataDir: () => abortDataDir, emitEvent: () => undefined })
     closeables.push(() => abortMgr.shutdown())
 
-    const abortBot = await abortMgr.api.create({ name: 'Abort Steer Bot', profile: '' })
+    const abortBot = await abortMgr.api.create({ name: 'Abort Steer Bot', about: '' })
     await abortMgr.api.prompt(abortBot.id, 'hold')
     await vi.waitFor(() => {
       expect(abortFake.receivedPrompts.some((p) => p.message === 'hold')).toBe(true)
@@ -4504,7 +4620,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4565,7 +4681,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -4609,13 +4725,13 @@ describe('schema v10 migration and top-level bot pinning', () => {
     await mgr.ready
 
     clock = 10_000
-    const alpha = await mgr.api.create({ name: 'Alpha', profile: 'First bot.' })
+    const alpha = await mgr.api.create({ name: 'Alpha', about: 'First bot.' })
     clock = 20_000
-    const beta = await mgr.api.create({ name: 'Beta', profile: 'Second bot.' })
+    const beta = await mgr.api.create({ name: 'Beta', about: 'Second bot.' })
     clock = 30_000
-    const gamma = await mgr.api.create({ name: 'Gamma', profile: 'Third bot.' })
+    const gamma = await mgr.api.create({ name: 'Gamma', about: 'Third bot.' })
     clock = 40_000
-    const child = await mgr.api.create({ name: 'Child', profile: 'Sub-bot.', parentBotId: alpha.id })
+    const child = await mgr.api.create({ name: 'Child', about: 'Sub-bot.', parentBotId: alpha.id })
 
     expect(alpha.pinned).toBe(false)
     expect(child.pinned).toBe(false)
@@ -4702,7 +4818,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -4772,7 +4888,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
       name: 'Cap Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -4830,7 +4946,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     closeables.push(() => mgr.shutdown())
     await mgr.ready
 
-    const bot = await mgr.api.create({ name: 'SkillsBot', profile: 'Help with releases.' })
+    const bot = await mgr.api.create({ name: 'SkillsBot', about: 'Help with releases.' })
     const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'AGENTS.md')
     const initialAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
     expect(initialAgentsMd).toContain('list_skills')
@@ -4940,7 +5056,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const rows = db.listMessages('mig-bot')
     expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([
@@ -5022,7 +5138,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
       name: 'Filter Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'History filtering.',
+      about: 'History filtering.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -5037,7 +5153,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
       name: 'Other Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),

@@ -344,7 +344,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
       id: 'comm-1',
       name: 'Comm Bot',
       createdAt: Date.UTC(2026, 11, 20),
-      profile: '',
+      about: '',
     })
     expect(agentsMd).toContain('## Bot-to-bot messaging')
     expect(agentsMd).toContain('message_bot')
@@ -410,7 +410,7 @@ describe('Bots DB persistence for origin and chain metadata', () => {
       name: 'Target',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: {
@@ -519,8 +519,8 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const botA = await manager.api.create({ name: 'Alpha', profile: 'Delegate when asked.' })
-    const botB = await manager.api.create({ name: 'Beta', profile: 'Answer concisely.' })
+    const botA = await manager.api.create({ name: 'Alpha', about: 'Delegate when asked.' })
+    const botB = await manager.api.create({ name: 'Beta', about: 'Answer concisely.' })
     botAId = botA.id
     botBId = botB.id
 
@@ -599,9 +599,9 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const sender1 = await manager.api.create({ name: 'Sender One', profile: '' })
-    const sender2 = await manager.api.create({ name: 'Sender Two', profile: '' })
-    const botB = await manager.api.create({ name: 'Target', profile: '' })
+    const sender1 = await manager.api.create({ name: 'Sender One', about: '' })
+    const sender2 = await manager.api.create({ name: 'Sender Two', about: '' })
+    const botB = await manager.api.create({ name: 'Target', about: '' })
     senderIds.add(sender1.id)
     senderIds.add(sender2.id)
     botBId = botB.id
@@ -675,10 +675,10 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => depthManager.shutdown())
 
-    const b0 = await depthManager.api.create({ name: 'B0', profile: '' })
-    const b1 = await depthManager.api.create({ name: 'B1', profile: '' })
-    const b2 = await depthManager.api.create({ name: 'B2', profile: '' })
-    const b3 = await depthManager.api.create({ name: 'B3', profile: '' })
+    const b0 = await depthManager.api.create({ name: 'B0', about: '' })
+    const b1 = await depthManager.api.create({ name: 'B1', about: '' })
+    const b2 = await depthManager.api.create({ name: 'B2', about: '' })
+    const b3 = await depthManager.api.create({ name: 'B3', about: '' })
     botIds = [b0.id, b1.id, b2.id, b3.id]
 
     await depthManager.api.prompt(b0.id, 'DEPTH_TEST')
@@ -717,9 +717,9 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => budgetManager.shutdown())
 
-    const s0 = await budgetManager.api.create({ name: 'S0', profile: '' })
-    const s1 = await budgetManager.api.create({ name: 'S1', profile: '' })
-    const s2 = await budgetManager.api.create({ name: 'S2', profile: '' })
+    const s0 = await budgetManager.api.create({ name: 'S0', about: '' })
+    const s1 = await budgetManager.api.create({ name: 'S1', about: '' })
+    const s2 = await budgetManager.api.create({ name: 'S2', about: '' })
     targetIds = [s0.id, s1.id, s2.id]
 
     await budgetManager.api.prompt(s0.id, 'BUDGET_TEST')

@@ -1404,7 +1404,7 @@ body,
   color: var(--text-strong);
 }
 
-.rw-intro__profile {
+.rw-intro__about {
   margin: 0;
   color: var(--text);
   white-space: pre-wrap;

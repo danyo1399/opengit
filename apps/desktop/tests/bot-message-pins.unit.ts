@@ -159,7 +159,7 @@ function seedBot(db: ReturnType<typeof openBotsDb>, id: string, name: string, at
     parentBotId: null,
     createdAt: at,
     updatedAt: at,
-    profile: `${name} profile`,
+    about: `${name} about`,
     model: null,
     reasoningEffort: null,
     settings: defaultBotSettings(),
@@ -201,7 +201,7 @@ describe('botsDb message pinning (schema v14)', () => {
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     // Pinning leaves bot_messages.payload completely untouched.
     const res = db.pinMessage('bot-mig', msgId, { kind: 'user' }, 2000)
@@ -530,8 +530,8 @@ describe('BotsApi pinning, bots:pins bridge, and visible-only in-chat search', (
     })
     closeables.push(() => manager.shutdown())
 
-    const botA = await manager.api.create({ name: 'Searcher', profile: 'Helpful' })
-    const botB = await manager.api.create({ name: 'Other', profile: 'Separate' })
+    const botA = await manager.api.create({ name: 'Searcher', about: 'Helpful' })
+    const botB = await manager.api.create({ name: 'Other', about: 'Separate' })
 
     const waitSettled = (targetBotId: string) =>
       new Promise<void>((resolve) => {

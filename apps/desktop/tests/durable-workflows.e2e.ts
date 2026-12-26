@@ -369,7 +369,7 @@ return { startedAt, answer };
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Workflow Author Bot')
-    await dialog.getByLabel('Profile').fill('Author durable workflows.')
+    await dialog.getByLabel('About').fill('Author durable workflows.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Workflow Author Bot').waitFor()
 

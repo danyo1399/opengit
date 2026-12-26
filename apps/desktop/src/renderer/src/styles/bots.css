@@ -813,7 +813,7 @@
   color: var(--text-strong);
 }
 
-.og-bots__intro-profile {
+.og-bots__intro-about {
   margin: 0;
   font-size: var(--font-size-sm);
   color: var(--text-muted);

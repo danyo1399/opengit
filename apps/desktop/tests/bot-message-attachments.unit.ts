@@ -337,7 +337,7 @@ describe('schema v16 migration, bot_message_attachments, dedupe, and thumbnail c
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
     db.verifyFtsIntegrity()
 
     // Verify backfilled association in bot_message_attachments and preserved knowledge link.
@@ -388,7 +388,7 @@ describe('schema v16 migration, bot_message_attachments, dedupe, and thumbnail c
       name: 'Bot A',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: { showThinkingAndTools: false },
@@ -529,7 +529,7 @@ describe('bot_attach_files tool, atomic validation, staging, persistence, and ab
       name: 'Helper Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: { showThinkingAndTools: false },
@@ -728,7 +728,7 @@ describe('bot_attach_files tool, atomic validation, staging, persistence, and ab
     closeables.push(() => manager.shutdown())
     await manager.ready
 
-    const bot = await manager.api.create({ name: 'Sender Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Sender Bot', about: '' })
 
     // Turn 1: user uploads guide.pdf so bot knows its attachmentId.
     await manager.api.prompt(bot.id, 'UPLOAD_ONLY', { attachments: [{ path: pdfPath }] })
@@ -928,11 +928,11 @@ describe('message_bot attachments: per-recipient store/path-only, non-vision fal
     closeables.push(() => manager.shutdown())
     await manager.ready
 
-    const sender = await manager.api.create({ name: 'Sender', profile: '' })
-    const targetVision = await manager.api.create({ name: 'Vision Target', profile: '' })
+    const sender = await manager.api.create({ name: 'Sender', about: '' })
+    const targetVision = await manager.api.create({ name: 'Vision Target', about: '' })
     const targetTextOnly = await manager.api.create({
       name: 'Text Target',
-      profile: '',
+      about: '',
       model: { provider: 'mock', id: 'text-1' },
     })
     targetVisionId = targetVision.id
@@ -1022,7 +1022,7 @@ describe('media thumbnails, range-request streaming protocol, and remote web san
       name: 'Media Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: { showThinkingAndTools: false },

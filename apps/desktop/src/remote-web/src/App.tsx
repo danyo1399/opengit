@@ -1999,7 +1999,7 @@ function BotChatPanel({
                 <div className="rw-intro">
                   <BotAvatar bot={bot} size="lg" />
                   <div className="rw-intro__name">{bot.name}</div>
-                  {bot.profile.trim() && <p className="rw-intro__profile">{bot.profile.trim()}</p>}
+                  {bot.about.trim() && <p className="rw-intro__about">{bot.about.trim()}</p>}
                   <p className="rw-intro__hint">Send a message to start this conversation.</p>
                 </div>
               ) : null}

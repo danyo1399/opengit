@@ -1,6 +1,6 @@
 /**
  * Mobile-friendly modal / bottom-sheet dialogs for the Remote Web client:
- * - Create / Edit Bot (name, profile, model, MCP server checklist)
+ * - Create / Edit Bot (name, about, model, MCP server checklist)
  * - Compact Conversation (optional focus instructions)
  * - Confirm destructive action (delete bot, attachment, knowledge)
  * - Full-screen Image Preview lightbox with download link
@@ -78,7 +78,7 @@ export function BotFormDialog({
   const initialEmoji: string = bot?.avatarEmoji ?? suggested!.avatarEmoji
 
   const [name, setName] = useState(bot?.name ?? '')
-  const [profile, setProfile] = useState(bot?.profile ?? '')
+  const [about, setAbout] = useState(bot?.about ?? '')
   const [modelValue, setModelValue] = useState(bot?.model ? modelRefKey(bot.model) : '')
   const [selectedMcp, setSelectedMcp] = useState<string[]>(initialSelectedMcp)
 
@@ -216,7 +216,7 @@ export function BotFormDialog({
       if (!bot) {
         const created = await onCreate({
           name: name.trim(),
-          profile,
+          about,
           model: modelValue ? parseModelRefKey(modelValue) : null,
           mcpServers: selectedMcp,
           avatarColor,
@@ -233,7 +233,7 @@ export function BotFormDialog({
       } else {
         await onUpdate(bot.id, {
           name: name.trim(),
-          profile,
+          about,
           model: modelValue ? parseModelRefKey(modelValue) : null,
           mcpServers: selectedMcp,
           avatarColor,
@@ -461,14 +461,14 @@ export function BotFormDialog({
           </label>
 
           <label className="rw-field">
-            <span className="rw-field__label">Profile</span>
+            <span className="rw-field__label">About</span>
             <textarea
               className="rw-textarea"
-              data-testid="bot-dialog-profile"
+              data-testid="bot-dialog-about"
               rows={5}
-              value={profile}
-              onChange={(e) => setProfile(e.target.value)}
-              placeholder="Describe this bot’s role, expertise, and tone (Markdown)…"
+              value={about}
+              onChange={(e) => setAbout(e.target.value)}
+              placeholder="Describe this bot — role, expertise, how it should respond (Markdown)…"
               disabled={saving}
             />
           </label>

@@ -183,7 +183,7 @@ describe('Bots: sub-bots and monitoring', () => {
           name: 'create_bot',
           args: {
             name: 'Docs Worker',
-            profile: 'Write concise release summaries.',
+            about: 'Write concise release summaries.',
           },
         }
       }
@@ -200,7 +200,7 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.getByTestId('bots-new').click()
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.getByLabel('Name').fill('Lead Bot')
-    await dialog.getByLabel('Profile').fill('Coordinate sub-bots.')
+    await dialog.getByLabel('About').fill('Coordinate sub-bots.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Lead Bot').waitFor()
 
@@ -218,14 +218,15 @@ describe('Bots: sub-bots and monitoring', () => {
     expect(childId).toMatch(/^bot-[0-9a-f]{10}$/)
 
     const agentsMd = await fs.readFile(path.join(botsDir, childId!, 'AGENTS.md'), 'utf8')
-    expect(agentsMd).toContain('\n\n## Profile\n\nWrite concise release summaries.')
+    expect(agentsMd).toContain('\n\n## About\n\nWrite concise release summaries.')
+    expect(agentsMd).not.toContain('## Profile')
     expect(agentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
     expect(agentsMd).toContain(`You are a sub-bot of "Lead Bot" (id: ${parentId}).`)
     expect(parseBotAgentsMd(agentsMd)).toMatchObject({
       id: childId,
       name: 'Docs Worker',
       parentBotId: parentId,
-      profile: 'Write concise release summaries.',
+      about: 'Write concise release summaries.',
     })
 
     const sqlite = require('node:sqlite') as { DatabaseSync: new (file: string) => { prepare: (sql: string) => { get: (...args: unknown[]) => Record<string, unknown> | undefined }; close: () => void } }
@@ -286,14 +287,14 @@ describe('Bots: sub-bots and monitoring', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
     const createdParent = (await page.evaluate(() =>
-      window.opengit.invoke('bots.create', [{ name: 'Coordinator', profile: 'Delegate audits.' }]),
+      window.opengit.invoke('bots.create', [{ name: 'Coordinator', about: 'Delegate audits.' }]),
     )) as { ok: boolean; value: { id: string } }
     const parentId = createdParent.value.id
 
     const createdChild = (await page.evaluate(
       (pid: string) =>
         window.opengit.invoke('bots.create', [
-          { name: 'Runner', profile: 'Execute audits.', parentBotId: pid },
+          { name: 'Runner', about: 'Execute audits.', parentBotId: pid },
         ]),
       parentId,
     )) as { ok: boolean; value: { id: string } }
@@ -384,14 +385,14 @@ describe('Bots: sub-bots and monitoring', () => {
     await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
     const createdParent = (await page.evaluate(() =>
-      window.opengit.invoke('bots.create', [{ name: 'Monitor Lead', profile: 'Monitor sub-bots.' }]),
+      window.opengit.invoke('bots.create', [{ name: 'Monitor Lead', about: 'Monitor sub-bots.' }]),
     )) as { ok: boolean; value: { id: string } }
     const parentId = createdParent.value.id
 
     const createdChild = (await page.evaluate(
       (pid: string) =>
         window.opengit.invoke('bots.create', [
-          { name: 'Long Runner', profile: 'Run long tasks.', parentBotId: pid },
+          { name: 'Long Runner', about: 'Run long tasks.', parentBotId: pid },
         ]),
       parentId,
     )) as { ok: boolean; value: { id: string } }

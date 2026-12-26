@@ -89,7 +89,7 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     name: 'Bot A',
     parentBotId: null,
     groupId: null,
-    profile: 'Profile',
+    about: 'About',
     createdAt: 1_000,
     updatedAt: 1_000,
     model: null,
@@ -321,7 +321,7 @@ describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
     expect(db.getBot('bot-lead')).toMatchObject({
       id: 'bot-lead',
       groupId: null,
@@ -371,7 +371,7 @@ describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
       parentBotId: null,
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'P1',
+      about: 'P1',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -388,7 +388,7 @@ describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
       parentBotId: 'bot-1',
       createdAt: 2000,
       updatedAt: 2000,
-      profile: 'Child',
+      about: 'Child',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -489,8 +489,8 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     })
     closeables.push(() => mgr.shutdown())
 
-    const alpha = await mgr.api.create({ name: 'Alpha', profile: 'One' })
-    const child = await mgr.api.create({ name: 'Child', profile: 'Sub', parentBotId: alpha.id })
+    const alpha = await mgr.api.create({ name: 'Alpha', about: 'One' })
+    const child = await mgr.api.create({ name: 'Child', about: 'Sub', parentBotId: alpha.id })
     expect(alpha.groupId).toBeNull()
     expect(child.groupId).toBeNull()
 

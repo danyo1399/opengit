@@ -1037,7 +1037,7 @@ export interface BotsApi {
   list(): Promise<BotListInfo>
   /** Create a bot, its home folder, its generated `AGENTS.md`, and its SQLite row. */
   create(input: CreateBotInput): Promise<BotSummary>
-  /** Update a bot's name, profile, model, appearance, or reasoning effort (writes `AGENTS.md` first when needed). */
+  /** Update a bot's name, about, model, appearance, or reasoning effort (writes `AGENTS.md` first when needed). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
   /** Upload or replace a bot's custom avatar image (PNG, JPEG, or WebP up to 5 MB). */
   setAvatarImage(botId: string, input: SetBotAvatarImageInput): Promise<BotSummary>

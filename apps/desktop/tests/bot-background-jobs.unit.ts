@@ -785,7 +785,7 @@ describe('bot background tool execution (issue #130)', () => {
     cleanups.push(() => bots.shutdown())
     await bots.ready
 
-    const created = await bots.api.create({ name: 'Busy Bot', profile: 'Stay responsive.' })
+    const created = await bots.api.create({ name: 'Busy Bot', about: 'Stay responsive.' })
     // Start a user turn that stays mid-run.
     await bots.api.prompt(created.id, 'Quick question while jobs run')
     await waitUntil(() => prompts.length === 1, 5_000, 'first user turn started')
@@ -879,8 +879,8 @@ describe('bot background tool execution (issue #130)', () => {
 
     await bots.ready
 
-    const botDelete = await bots.api.create({ name: 'Disposable Bot', profile: 'Temp' })
-    const botWt = await bots.api.create({ name: 'Worktree Bot', profile: 'WT' })
+    const botDelete = await bots.api.create({ name: 'Disposable Bot', about: 'Temp' })
+    const botWt = await bots.api.create({ name: 'Worktree Bot', about: 'WT' })
     const worktreeDir = path.join(dir, 'repo.worktrees', 'feat-test')
     const nestedDir = path.join(worktreeDir, 'packages', 'app')
     await fs.mkdir(nestedDir, { recursive: true })
@@ -974,7 +974,7 @@ describe('bot background tool execution (issue #130)', () => {
     })
     await bots.ready
 
-    const noModelBot = await bots.api.create({ name: 'Modeless Bot', profile: 'No model configured' })
+    const noModelBot = await bots.api.create({ name: 'Modeless Bot', about: 'No model configured' })
 
     const makePayload = (botId: string, jobId: string): BotBackgroundWakeItem => ({
       botId,

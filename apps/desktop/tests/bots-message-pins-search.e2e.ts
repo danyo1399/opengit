@@ -34,7 +34,7 @@ describe('Bots message pinning and in-chat search E2E', () => {
         parentBotId: null,
         createdAt: 1_700_000_000_000,
         updatedAt: 1_700_000_000_000,
-        profile: 'Helpful assistant.',
+        about: 'Helpful assistant.',
         model: null,
         reasoningEffort: null,
         settings: defaultBotSettings(),

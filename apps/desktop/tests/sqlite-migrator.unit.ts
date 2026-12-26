@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v18 matching BOTS_SCHEMA_VERSION = 18 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+  it('exports BOTS_MIGRATIONS v1..v19 matching BOTS_SCHEMA_VERSION = 19 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -670,6 +670,7 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(BOTS_MIGRATIONS.find((m) => m.version === 16)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 17)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 18)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 19)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -692,7 +693,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(18)
+    expect(db.getSchemaVersion()).toBe(19)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -711,9 +712,10 @@ describe('bots.sqlite integration with migration framework', () => {
       '15->16',
       '16->17',
       '17->18',
+      '18->19',
     ])
     expect(db.listBots()).toHaveLength(1)
-    expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')
+    expect(db.getBot('legacy-bot')?.about).toBe('Old instructions')
     expect(db.getBot('legacy-bot')?.pinned).toBe(false)
     expect(db.getBot('legacy-bot')?.mcpServers).toEqual([])
     expect(db.searchMessages('legacy-bot', { query: 'searchable' })).toHaveLength(1)
@@ -723,7 +725,8 @@ describe('bots.sqlite integration with migration framework', () => {
     try {
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
-      expect(hasColumn(check, 'bots', 'profile')).toBe(true)
+      expect(hasColumn(check, 'bots', 'profile')).toBe(false)
+      expect(hasColumn(check, 'bots', 'about')).toBe(true)
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
@@ -763,7 +766,7 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(seenAlerts).toHaveLength(1)
 
     // Writes are blocked with a clear degraded-mode error.
-    await expect(service.api.create({ name: 'Should Fail', profile: 'nope' })).rejects.toThrow(/degraded mode/i)
+    await expect(service.api.create({ name: 'Should Fail', about: 'nope' })).rejects.toThrow(/degraded mode/i)
     await expect(service.api.open('any')).rejects.toThrow(/degraded mode/i)
     await expect(service.api.delete('any')).rejects.toThrow(/degraded mode/i)
     await expect(service.api.prompt('any', 'hi')).rejects.toThrow(/degraded mode/i)

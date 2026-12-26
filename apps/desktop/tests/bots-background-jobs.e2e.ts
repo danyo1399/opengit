@@ -217,7 +217,7 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Build Bot')
-    await createDialog.getByLabel('Profile').fill('Run builds in the background and stay responsive.')
+    await createDialog.getByLabel('About').fill('Run builds in the background and stay responsive.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Build Bot').waitFor()
 
@@ -303,7 +303,7 @@ describe('Bots background tool execution E2E (issue #130)', () => {
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Cancel Bot')
-    await createDialog.getByLabel('Profile').fill('Handle cancellations cleanly.')
+    await createDialog.getByLabel('About').fill('Handle cancellations cleanly.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Cancel Bot').waitFor()
 

@@ -480,8 +480,11 @@ describe('tool calls of agent chat', () => {
     expect(toolInput('git_commit', { message: 'Subject\n\nDetailed body.' }, 'Subject')).toBe('Subject\n\nDetailed body.')
     expect(toolInput('git_commit', { message: 'Short subject' }, 'Short subject')).toBeUndefined()
 
-    expect(toolInput('create_bot', { name: 'Reviewer', profile: 'Review diffs carefully.' }, 'Reviewer')).toBe(
+    expect(toolInput('create_bot', { name: 'Reviewer', about: 'Review diffs carefully.' }, 'Reviewer')).toBe(
       'Reviewer\n\nReview diffs carefully.',
+    )
+    expect(toolInput('create_bot', { name: 'Reviewer', profile: 'Legacy profile text.' }, 'Reviewer')).toBe(
+      'Reviewer\n\nLegacy profile text.',
     )
     expect(toolInput('create_bot', { name: 'Reviewer', instructions: 'Legacy instructions.' }, 'Reviewer')).toBe(
       'Reviewer\n\nLegacy instructions.',

@@ -96,7 +96,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     name: 'Open Git Product Owner',
     parentBotId: null,
     groupId: null,
-    profile: 'Keep responses structured.',
+    about: 'Keep responses structured.',
     createdAt: 1000,
     updatedAt: 1000,
     model: null,

@@ -483,7 +483,7 @@ describe('bots MCP server support', () => {
     expect(await createDialog.getByTestId('bot-mcp-server-mock-stdio').isChecked()).toBe(true)
     expect(await createDialog.getByTestId('bot-mcp-server-broken-stdio').isChecked()).toBe(false)
     await createDialog.getByLabel('Name').fill('MCP Bot')
-    await createDialog.getByLabel('Profile').fill('Use MCP tools.')
+    await createDialog.getByLabel('About').fill('Use MCP tools.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('MCP Bot').waitFor()
 
@@ -629,7 +629,7 @@ describe('bots MCP server support', () => {
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('OAuth Bot')
-    await createDialog.getByLabel('Profile').fill('Call OAuth tools.')
+    await createDialog.getByLabel('About').fill('Call OAuth tools.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('OAuth Bot').waitFor()
 

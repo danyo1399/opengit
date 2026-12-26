@@ -762,7 +762,7 @@ describe('AI assistance', () => {
     const createDialog = app.page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Extended Effort Bot')
-    await createDialog.getByLabel('Profile').fill('Use extended reasoning.')
+    await createDialog.getByLabel('About').fill('Use extended reasoning.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
 
     const botReasoning = app.page.getByTestId('bot-reasoning')

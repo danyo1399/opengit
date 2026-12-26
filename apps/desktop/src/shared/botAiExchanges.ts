@@ -206,7 +206,7 @@ export interface InspectorSystemSection {
   text: string
   chars: number
   estTokens: number
-  /** Optional logical sub-sections (e.g. `## Profile`, `## Rules` inside `AGENTS.md`). */
+  /** Optional logical sub-sections (e.g. `## About`, `## Rules` inside `AGENTS.md`). */
   subSections?: InspectorSubSection[]
 }
 

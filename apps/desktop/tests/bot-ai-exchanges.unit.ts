@@ -322,7 +322,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -330,7 +330,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
       name: 'Alpha Bot',
       createdAt: now,
       updatedAt: now,
-      profile: 'Alpha',
+      about: 'Alpha',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -345,7 +345,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
       name: 'Beta Bot',
       createdAt: now,
       updatedAt: now,
-      profile: 'Beta',
+      about: 'Beta',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -595,7 +595,7 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
 
     const bot = await manager.api.create({
       name: 'Inspector Bot',
-      profile: 'Always explain prompt architecture clearly.',
+      about: 'Always explain prompt architecture clearly.',
     })
 
     // 1. Multi-step tool-loop turn with quote + attachments (inline text + image)
@@ -838,7 +838,7 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
             sections: {
               preamble: 'Base harness prompt.',
               project_context:
-                '<project_context>\n<project_instructions path="/bots/bot-cont/AGENTS.md">\n# Bot\n\n## Profile\nFull profile text.\n\n## Rules\n- Keep answers crisp.\n</project_instructions>\n</project_context>',
+                '<project_context>\n<project_instructions path="/bots/bot-cont/AGENTS.md">\n# Bot\n\n## About\nFull about text.\n\n## Rules\n- Keep answers crisp.\n</project_instructions>\n</project_context>',
               bot_persona: '<bot_persona>\n## Active turn: replying to a bot-origin message\n</bot_persona>',
             },
             toolsAdded: [
@@ -865,7 +865,7 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
 
     const parsed = parseExchangeForInspector(detail)
     expect(parsed.requestSource).toBe('canonical')
-    expect(parsed.systemSections.some((s) => s.title === 'AGENTS.md' && s.text.includes('Full profile text.'))).toBe(true)
+    expect(parsed.systemSections.some((s) => s.title === 'AGENTS.md' && s.text.includes('Full about text.'))).toBe(true)
     expect(parsed.systemSections.some((s) => s.group === 'persona_origin')).toBe(true)
     expect(parsed.tools.map((t) => t.name)).toEqual(['bot_search_history'])
     expect(parsed.messages).toHaveLength(3)
@@ -931,7 +931,7 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
           sections: {
             preamble: 'You are an expert assistant.',
             project_context:
-              '<project_context>\n<project_instructions path="/profile/bots/bot-ui/AGENTS.md">\n## Profile\nArchitecture specialist.\n\n## Rules\n- Prefer small modules.\n</project_instructions>\n</project_context>',
+              '<project_context>\n<project_instructions path="/profile/bots/bot-ui/AGENTS.md">\n## About\nArchitecture specialist.\n\n## Rules\n- Prefer small modules.\n</project_instructions>\n</project_context>',
             bot_persona: '<bot_persona>\n## Active turn: system notification\n</bot_persona>',
             rules: 'Be concise.',
           },

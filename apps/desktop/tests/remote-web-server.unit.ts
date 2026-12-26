@@ -49,7 +49,7 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     name: 'Helper',
     parentBotId: null,
     groupId: null,
-    profile: 'A helpful assistant',
+    about: 'A helpful assistant',
     createdAt: 1_700_000_000_000,
     updatedAt: 1_700_000_000_000,
     model: null,
@@ -224,12 +224,12 @@ function makeMockBots(homeDir: string) {
         quarantinePath: '/Users/alice/opengit/bots.sqlite.corrupt',
       },
     })),
-    create: vi.fn(async (input) => makeBotSummary({ id: 'new-bot', name: input.name, profile: input.profile, homeDir })),
+    create: vi.fn(async (input) => makeBotSummary({ id: 'new-bot', name: input.name, about: input.about, homeDir })),
     update: vi.fn(async (_botId, patch) =>
       makeBotSummary({
         homeDir,
         name: patch.name ?? summary.name,
-        profile: patch.profile ?? summary.profile,
+        about: patch.about ?? summary.about,
         settings: { ...summary.settings, ...(patch.settings ?? {}) },
         ...(patch.avatarColor !== undefined ? { avatarColor: patch.avatarColor } : {}),
         ...(patch.avatarEmoji !== undefined ? { avatarEmoji: patch.avatarEmoji } : {}),
@@ -789,8 +789,13 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect(detailText).toContain('/api/bots/helper/attachments/att-png/content')
 
     // Create, update, pin, read, prompt, abort, compact, model, reasoning, settings, answer, queued steer/remove, delete
-    expect((await fetch(`${status.url}/api/bots`, { method: 'POST', headers, body: JSON.stringify({ name: 'New', profile: 'Hi' }) })).status).toBe(201)
-    expect((await fetch(`${status.url}/api/bots/helper`, { method: 'PATCH', headers, body: JSON.stringify({ name: 'Helper 2' }) })).status).toBe(200)
+    const createRes = await fetch(`${status.url}/api/bots`, { method: 'POST', headers, body: JSON.stringify({ name: 'New', about: 'Hi' }) })
+    expect(createRes.status).toBe(201)
+    expect(await createRes.json()).toMatchObject({ name: 'New', about: 'Hi' })
+    const patchRes = await fetch(`${status.url}/api/bots/helper`, { method: 'PATCH', headers, body: JSON.stringify({ name: 'Helper 2', about: 'Updated about' }) })
+    expect(patchRes.status).toBe(200)
+    expect(await patchRes.json()).toMatchObject({ name: 'Helper 2', about: 'Updated about' })
+    expect((await fetch(`${status.url}/api/bots/helper`, { method: 'PATCH', headers, body: JSON.stringify({ about: 123 }) })).status).toBe(400)
     expect((await fetch(`${status.url}/api/bots/helper/pin`, { method: 'POST', headers, body: JSON.stringify({ pinned: true }) })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/read`, { method: 'POST', headers })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/prompt`, { method: 'POST', headers, body: JSON.stringify({ text: 'Hello' }) })).status).toBe(200)

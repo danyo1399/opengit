@@ -66,10 +66,11 @@ describe('SQLite migration framework & recovery E2E', () => {
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(18)
+      expect(BOTS_SCHEMA_VERSION).toBe(19)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
-      expect(hasColumn(check, 'bots', 'profile')).toBe(true)
+      expect(hasColumn(check, 'bots', 'profile')).toBe(false)
+      expect(hasColumn(check, 'bots', 'about')).toBe(true)
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
       expect(hasColumn(check, 'bot_messages', 'tool_name')).toBe(true)
@@ -85,8 +86,8 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(tableNames).not.toContain('bot_rules')
       expect(tableNames).not.toContain('bot_rules_fts')
       expect(tableNames).toContain('bot_knowledge_fts')
-      const row = check.prepare('SELECT profile FROM bots WHERE id = ?').get('upgraded-bot-112233') as { profile?: string } | undefined
-      expect(row?.profile).toBe('Migrated from v1.')
+      const row = check.prepare('SELECT about FROM bots WHERE id = ?').get('upgraded-bot-112233') as { about?: string } | undefined
+      expect(row?.about).toBe('Migrated from v1.')
     } finally {
       check.close()
     }
@@ -108,6 +109,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v10 → v11'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v11 → v12'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v12 → v13'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v18 → v19'))).toBe(true)
     }
   })
 
@@ -124,7 +126,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       name: 'Restored Bot',
       createdAt: 1_700_000_000_000,
       updatedAt: 1_700_000_000_000,
-      profile: 'Recovered from backup.',
+      about: 'Recovered from backup.',
       model: null,
       reasoningEffort: null,
       settings: {

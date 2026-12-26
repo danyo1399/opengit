@@ -590,14 +590,14 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
   }
 }
 
-async function createBot(page: LaunchedApp['page'], name: string, profile: string): Promise<void> {
+async function createBot(page: LaunchedApp['page'], name: string, about: string): Promise<void> {
   await page.getByTestId('toolbar-bots').click()
   await page.getByTestId('bots-pane').waitFor()
   await page.getByTestId('bots-new').click()
   const dialog = page.getByRole('dialog', { name: 'New bot' })
   await dialog.waitFor()
   await dialog.getByLabel('Name').fill(name)
-  await dialog.getByLabel('Profile').fill(profile)
+  await dialog.getByLabel('About').fill(about)
   await dialog.getByRole('button', { name: 'Create bot' }).click()
   await page.getByTestId('bot-chat-title').getByText(name).waitFor()
 }

@@ -549,7 +549,7 @@ describe('schema v11 migration, defaultForNewBots seeding, sub-bot inheritance, 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
     expect(db.getBot('existing-v10')?.mcpServers).toEqual([])
 
     const check = openSqliteConnection(dbPath)
@@ -612,7 +612,7 @@ describe('schema v11 migration, defaultForNewBots seeding, sub-bot inheritance, 
     })
 
     // New top-level bot gets only enabled servers with defaultForNewBots = true.
-    const parent = await botsHandle.api.create({ name: 'Parent Bot', profile: 'Coordinator' })
+    const parent = await botsHandle.api.create({ name: 'Parent Bot', about: 'Coordinator' })
     expect(parent.mcpServers).toEqual(['srv-default'])
 
     // Adding a new default server or toggling flags does NOT alter existing bots.
@@ -629,7 +629,7 @@ describe('schema v11 migration, defaultForNewBots seeding, sub-bot inheritance, 
     await botsHandle.api.update(parent.id, { mcpServers: ['srv-optin'] })
     const child = await botsHandle.api.create({
       name: 'Child Bot',
-      profile: 'Sub worker',
+      about: 'Sub worker',
       parentBotId: parent.id,
     })
     expect(child.mcpServers).toEqual(['srv-optin'])

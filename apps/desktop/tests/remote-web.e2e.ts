@@ -279,9 +279,11 @@ describe('Remote Access: mobile web interface E2E', () => {
       // Create Bot "Alpha"
       await webPage.getByTestId('bots-new').click()
       await webPage.getByTestId('bot-dialog-name').fill('Alpha')
-      await webPage.getByTestId('bot-dialog-profile').fill('Mobile remote test assistant')
+      expect(await webPage.getByLabel('About').isVisible()).toBe(true)
+      await webPage.getByTestId('bot-dialog-about').fill('Mobile remote test assistant')
       await webPage.getByTestId('bot-dialog-submit').click()
       await expect.poll(() => webPage.getByTestId('bot-chat-title').textContent()).toBe('Alpha')
+      await expect.poll(() => webPage.locator('.rw-intro__about').textContent()).toBe('Mobile remote test assistant')
       expect(webPage.url()).toMatch(/\/b\/[a-z0-9-]+$/)
       const alphaId = new URL(webPage.url()).pathname.split('/').pop()!
 
@@ -465,7 +467,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'Ops Bot',
         parentBotId: null,
         groupId: null,
-        profile: 'Handles deployments',
+        about: 'Handles deployments',
         createdAt: Date.now() - 10_000,
         updatedAt: Date.now() - 10_000,
         model: null,
@@ -664,7 +666,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'Long Chat Bot',
         parentBotId: null,
         groupId: null,
-        profile: 'Investigates repositories with many tool calls',
+        about: 'Investigates repositories with many tool calls',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
         model: null,
@@ -1099,7 +1101,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'Tables Bot',
         parentBotId: null,
         groupId: null,
-        profile: 'Reports structured capabilities in Markdown tables',
+        about: 'Reports structured capabilities in Markdown tables',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
         model: null,
@@ -1513,7 +1515,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'Form Ergonomics Bot',
         parentBotId: null,
         groupId: null,
-        profile: 'Verifies form-control typography on mobile and desktop.',
+        about: 'Verifies form-control typography on mobile and desktop.',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
         model: null,
@@ -1854,7 +1856,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           await auditControls('create-bot-dialog', {
             'bot-avatar-custom-emoji': 14,
             'bot-dialog-name': 14,
-            'bot-dialog-profile': 14,
+            'bot-dialog-about': 14,
             'bot-dialog-model': 14,
           })
           const checkboxFontSize = await page.evaluate(() => {
@@ -1924,7 +1926,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           await auditControls('edit-bot-dialog', {
             'bot-avatar-custom-emoji': 14,
             'bot-dialog-name': 14,
-            'bot-dialog-profile': 14,
+            'bot-dialog-about': 14,
             'bot-dialog-model': 14,
           })
           await page.getByRole('button', { name: 'Cancel' }).click()
@@ -1998,7 +2000,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: longBotName,
         parentBotId: null,
         groupId: null,
-        profile: 'Handles release checklists',
+        about: 'Handles release checklists',
         createdAt: now - 30_000,
         updatedAt: now - 5_000,
         model: null,
@@ -2368,7 +2370,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'Display Zoom Verification Bot',
         parentBotId: null,
         groupId: null,
-        profile: 'Verifies display zoom across mobile and desktop layouts',
+        about: 'Verifies display zoom across mobile and desktop layouts',
         createdAt: now - 60_000,
         updatedAt: now - 1_000,
         model: null,
@@ -2881,7 +2883,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         name: 'PWA Assistant',
         parentBotId: null,
         groupId: null,
-        profile: 'Tests PWA shell caching and offline recovery.',
+        about: 'Tests PWA shell caching and offline recovery.',
         createdAt: 1_700_000_000_000,
         updatedAt: 1_700_000_000_000,
         model: null,
@@ -3438,7 +3440,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: null,
           createdAt: 1_700_000_001_000,
           updatedAt: 1_700_000_001_000,
-          profile: 'Alpha profile',
+          about: 'Alpha about',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),
@@ -3454,7 +3456,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: null,
           createdAt: 1_700_000_002_000,
           updatedAt: 1_700_000_002_000,
-          profile: 'Beta profile',
+          about: 'Beta about',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),
@@ -3470,7 +3472,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: 'bot-alpha',
           createdAt: 1_700_000_003_000,
           updatedAt: 1_700_000_003_000,
-          profile: 'Sub-bot of Alpha',
+          about: 'Sub-bot of Alpha',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),
@@ -3973,7 +3975,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: null,
           createdAt: 1_700_000_001_000,
           updatedAt: 1_700_000_001_000,
-          profile: 'Handles release automation',
+          about: 'Handles release automation',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),
@@ -3989,7 +3991,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: null,
           createdAt: 1_700_000_002_000,
           updatedAt: 1_700_000_002_000,
-          profile: 'Secondary assistant',
+          about: 'Secondary assistant',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),
@@ -4005,7 +4007,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           parentBotId: 'bot-long',
           createdAt: 1_700_000_004_000,
           updatedAt: 1_700_000_004_000,
-          profile: 'Sub-bot helper',
+          about: 'Sub-bot helper',
           model: null,
           reasoningEffort: null,
           settings: defaultBotSettings(),

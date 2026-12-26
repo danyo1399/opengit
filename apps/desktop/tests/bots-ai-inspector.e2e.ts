@@ -154,7 +154,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Trace Bot')
-    await dialog.getByLabel('Profile').fill('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
+    await dialog.getByLabel('About').fill('E2E_PROFILE_MARKER: inspect prompt composition thoroughly.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
 

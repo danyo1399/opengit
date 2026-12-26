@@ -111,7 +111,7 @@ export interface BotRecord {
   groupId: string | null
   createdAt: number
   updatedAt: number
-  profile: string
+  about: string
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
   settings: BotSettings
@@ -256,7 +256,7 @@ export interface InsertBotAiExchangeInput {
   responseEstTokens: number
 }
 
-export const BOTS_SCHEMA_VERSION = 18
+export const BOTS_SCHEMA_VERSION = 19
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -313,7 +313,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     groupId,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
-    profile: String(row.profile ?? ''),
+    about: String(row.about ?? ''),
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
     settings: parseBotSettingsJson(row.settings),
@@ -799,7 +799,7 @@ export interface BotsDb {
     id: string,
     patch: {
       name?: string
-      profile?: string
+      about?: string
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
       settings?: BotSettings
@@ -1460,6 +1460,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 19,
+    description: 'Rename bots.profile column to about',
+    up({ db }) {
+      if (hasColumn(db, 'bots', 'profile') && !hasColumn(db, 'bots', 'about')) {
+        db.exec('ALTER TABLE bots RENAME COLUMN profile TO about;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1516,7 +1525,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, parent_bot_id, group_id, created_at, updated_at, profile, model, reasoning_effort,
+      id, name, parent_bot_id, group_id, created_at, updated_at, about, model, reasoning_effort,
       settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
       avatar_kind, avatar_color, avatar_emoji, avatar_image_version
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1525,7 +1534,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     UPDATE bots SET
       name = ?,
       updated_at = ?,
-      profile = ?,
+      about = ?,
       model = ?,
       reasoning_effort = ?,
       settings = ?,
@@ -2010,7 +2019,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         groupId,
         bot.createdAt,
         bot.updatedAt,
-        bot.profile,
+        bot.about,
         serializeModelJson(bot.model),
         bot.reasoningEffort,
         serializeBotSettingsJson(bot.settings),
@@ -2044,7 +2053,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const next: BotRecord = {
         ...current,
         ...(patch.name !== undefined ? { name: patch.name } : {}),
-        ...(patch.profile !== undefined ? { profile: patch.profile } : {}),
+        ...(patch.about !== undefined ? { about: patch.about } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
         ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
@@ -2067,7 +2076,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       stmtUpdateBot.run(
         next.name,
         next.updatedAt,
-        next.profile,
+        next.about,
         serializeModelJson(next.model),
         next.reasoningEffort,
         serializeBotSettingsJson(next.settings),

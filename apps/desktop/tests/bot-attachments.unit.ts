@@ -289,7 +289,7 @@ describe('schema v7 -> v8 migration and bot_attachments FTS5', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const msgId = db.insertMessage('bot-a', { kind: 'user', text: 'See attached', at: 1100 }, 1100)
     const rec: BotAttachmentRecord = {
@@ -467,7 +467,7 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Docs Bot', profile: 'Helpful assistant.' })
+    const bot = await manager.api.create({ name: 'Docs Bot', about: 'Helpful assistant.' })
     await manager.api.prompt(bot.id, 'Please inspect these', {
       attachments: [{ path: pdfA }, { path: pdfB }, { path: imgFile }, { path: vidFile }],
     })
@@ -572,7 +572,7 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Queue Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Queue Bot', about: '' })
     const p1 = manager.api.prompt(bot.id, 'First message')
     await waitFor(() => turnCount === 1)
 
@@ -620,7 +620,7 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     })
     closeables.push(() => abortMgr.shutdown())
 
-    const abortBot = await abortMgr.api.create({ name: 'Abort Bot', profile: '' })
+    const abortBot = await abortMgr.api.create({ name: 'Abort Bot', about: '' })
     const firstP = abortMgr.api.prompt(abortBot.id, 'Hold this turn')
     await waitFor(() => abortTurn === 1)
     await abortMgr.api.prompt(abortBot.id, '', { attachments: [{ path: file2 }] })
@@ -669,7 +669,7 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Steer Att Bot', profile: '' })
+    const bot = await manager.api.create({ name: 'Steer Att Bot', about: '' })
     const p1 = manager.api.prompt(bot.id, 'First turn')
     await waitFor(() => turnCount === 1)
 
@@ -738,7 +738,7 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
       parentBotId: null,
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: { showThinkingAndTools: false },

@@ -1004,7 +1004,7 @@ describe('main/events renderer bridge and migrated producers', () => {
     cleanups.push(() => bots.shutdown())
     await bots.ready
 
-    const created = await bots.api.create({ name: 'Event Bot', profile: 'Test bot for event bus verification' })
+    const created = await bots.api.create({ name: 'Event Bot', about: 'Test bot for event bus verification' })
     await bots.api.saveSkill(created.id, { name: 'always-test', description: 'Testing checklist', content: 'Write tests' })
     await bots.api.prompt(created.id, 'Say hi')
     await flushMicrotasks()

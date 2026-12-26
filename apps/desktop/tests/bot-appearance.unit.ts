@@ -336,14 +336,14 @@ describe('bots.sqlite v17 -> v18 migration and appearance persistence', () => {
     const db = openBotsDb(dbPath)
     cleanups.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(18)
+    expect(BOTS_SCHEMA_VERSION).toBe(19)
 
     const b1 = db.getBot('bot-first')!
     const b2 = db.getBot('bot-second')!
     const b3 = db.getBot('bot-sub')!
 
     // Existing data preserved
-    expect(b1.profile).toBe('Profile 1')
+    expect(b1.about).toBe('Profile 1')
     expect(b1.groupId).toBe('grp-eng')
     expect(b1.pinned).toBe(true)
     expect(db.listGroups()).toHaveLength(1)
@@ -476,31 +476,31 @@ describe('main avatar image processing, storage, service, and opengit-media://av
     await serviceB.ready
 
     // Create top-level bots and a sub-bot: all count toward least-used color/emoji in profileA.
-    const b1 = await serviceA.api.create({ name: 'Alpha', profile: 'First' })
-    const b2 = await serviceA.api.create({ name: 'Beta', profile: 'Second' })
-    const sub = await serviceA.api.create({ name: 'Child', profile: 'Sub-bot', parentBotId: b1.id })
+    const b1 = await serviceA.api.create({ name: 'Alpha', about: 'First' })
+    const b2 = await serviceA.api.create({ name: 'Beta', about: 'Second' })
+    const sub = await serviceA.api.create({ name: 'Child', about: 'Sub-bot', parentBotId: b1.id })
     expect(new Set([b1.avatarColor, b2.avatarColor, sub.avatarColor]).size).toBe(3)
     expect(new Set([b1.avatarEmoji, b2.avatarEmoji, sub.avatarEmoji]).size).toBe(3)
 
     // Profile B is isolated and starts from the first palette color + first curated emoji.
-    const bOtherProfile = await serviceB.api.create({ name: 'Other', profile: 'Isolated' })
+    const bOtherProfile = await serviceB.api.create({ name: 'Other', about: 'Isolated' })
     expect(bOtherProfile.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
     expect(bOtherProfile.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[0])
 
     // Explicit duplicates are allowed; explicit invalid values are rejected.
     const dup = await serviceA.api.create({
       name: 'Duplicate',
-      profile: 'Explicit dup',
+      about: 'Explicit dup',
       avatarColor: b1.avatarColor,
       avatarEmoji: b1.avatarEmoji,
     })
     expect(dup.avatarColor).toBe(b1.avatarColor)
     expect(dup.avatarEmoji).toBe(b1.avatarEmoji)
     await expect(
-      serviceA.api.create({ name: 'BadColor', profile: '', avatarColor: 'neon-pink' as never }),
+      serviceA.api.create({ name: 'BadColor', about: '', avatarColor: 'neon-pink' as never }),
     ).rejects.toThrow(/Invalid avatar color/i)
     await expect(
-      serviceA.api.create({ name: 'BadEmoji', profile: '', avatarEmoji: 'two words' }),
+      serviceA.api.create({ name: 'BadEmoji', about: '', avatarEmoji: 'two words' }),
     ).rejects.toThrow(/emoji/i)
 
     // Upload image -> stored under <botHome>/avatar/, NOT in bot_attachments, no base64/path in summary.
@@ -578,7 +578,7 @@ describe('main avatar image processing, storage, service, and opengit-media://av
     expect(existsSync(botAvatarDir(b1.homeDir))).toBe(false)
 
     // Upload image then delete bot -> cleans up avatar directory completely.
-    const bDel = await serviceA.api.create({ name: 'DeleteMe', profile: '' })
+    const bDel = await serviceA.api.create({ name: 'DeleteMe', about: '' })
     await serviceA.api.setAvatarImage(bDel.id, { bytes: png1 })
     expect(existsSync(botAvatarDir(bDel.homeDir))).toBe(true)
     await serviceA.api.delete(bDel.id)
@@ -612,7 +612,7 @@ describe('main avatar image processing, storage, service, and opengit-media://av
       name: 'Sym',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: '',
+      about: '',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),

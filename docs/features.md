@@ -182,7 +182,7 @@ and per-bot knowledge (rules and skills) in `bots.sqlite` (WAL mode, cascading `
 `AGENTS.md` is atomically generated from SQLite on create and update (write-first
 so a failed write aborts the update), serving as the bot's sole instruction
 source (loaded home-only with no ancestor/global discovery) with its identity
-intro, home-folder note, `## Profile` heading, and bot-facing `## Chat history`
+intro, home-folder note, `## About` heading (with legacy `## Profile` parse compatibility and startup refresh, backed by schema v19 `bots.about`), and bot-facing `## Chat history`
 reference to `chat-history.jsonl` (without duplicating those in the app-added
 system prompt), while keeping frontmatter unchanged. Sessions are created lazily
 on the first message at the single fixed `<botHome>/chat-history.jsonl` path
@@ -191,7 +191,7 @@ bots with legacy `agents.md` or DB-recorded `pi/*_<botId>.jsonl` files lazily
 migrate per bot on first access (with legacy fallback if migration fails).
 Messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
-even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes only Name, Profile, and Model), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
+even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes Name, About, and Model without compaction overrides), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
 bot-menu action (with optional focus instructions and `compaction_start` /
 `compaction_end` notices) that appends compaction entries to the same `chat-history.jsonl` file while keeping
 SQLite history intact; SQLite FTS5 BM25 and structured-filter retrieval tools
@@ -242,7 +242,7 @@ into `approval: 'required'`, bot commits inherit
 the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
 originating bot name. Bots can also create and monitor sub-bots through four
-`agent-management` tools: `create_bot(name, profile, model?)`
+`agent-management` tools: `create_bot(name, about, model?)`
 (with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
 `AGENTS.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
 cap in v1), `list_bots(scope?)` (`children`, `descendants`, `peers`, and `all` for peer discovery and sub-bot monitoring, keeping `includeDescendants` as a compatibility alias), `bot_status(botId)`, and

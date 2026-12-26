@@ -111,12 +111,12 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         validate: botNameError,
       },
       {
-        name: 'profile',
+        name: 'about',
         type: 'textarea',
-        label: 'Profile',
+        label: 'About',
         rows: 5,
-        placeholder: 'Describe this bot’s profile — its role, expertise, and how it should respond (Markdown)…',
-        hint: 'Bot profile saved in SQLite and written to the bot’s generated AGENTS.md file.',
+        placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
+        hint: 'About is saved in SQLite and written to the bot’s generated AGENTS.md file.',
       },
       {
         name: 'model',
@@ -145,7 +145,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, defaultSelected)
       const created = await createBot({
         name: String(values.name ?? '').trim(),
-        profile: String(values.profile ?? ''),
+        about: String(values.about ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
         mcpServers: selectedMcp,
         avatarColor: appearanceDraft.avatarColor,
@@ -174,7 +174,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   })
 }
 
-/** Open the "Edit bot" dialog to update name, bot profile, appearance, model override, or MCP servers. */
+/** Open the "Edit bot" dialog to update name, about, appearance, model override, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
   const { models, defaultModel, updateBot, setBotAvatarImage, removeBotAvatarImage } = useBots.getState()
   await useMcp.getState().hydrate().catch(() => null)
@@ -225,12 +225,12 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         validate: botNameError,
       },
       {
-        name: 'profile',
+        name: 'about',
         type: 'textarea',
-        label: 'Profile',
-        value: bot.profile,
+        label: 'About',
+        value: bot.about,
         rows: 6,
-        placeholder: 'Describe this bot’s profile — its role, expertise, and how it should respond (Markdown)…',
+        placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
       },
       {
         name: 'model',
@@ -259,7 +259,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, initialSelected)
       let saved = await updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
-        profile: String(values.profile ?? ''),
+        about: String(values.about ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
         mcpServers: selectedMcp,
         avatarColor: appearanceDraft.avatarColor,

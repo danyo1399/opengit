@@ -696,7 +696,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function renderAgentsMdForRecord(
     record: BotRecord,
     store: BotsDb,
-    overrides?: { name?: string; profile?: string; model?: AiModelRef | null },
+    overrides?: { name?: string; about?: string; model?: AiModelRef | null },
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
     const rules = store.listKnowledgeForAgentsMd(record.id)
@@ -704,7 +704,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id: record.id,
       name: overrides?.name ?? record.name,
       createdAt: record.createdAt,
-      profile: overrides?.profile ?? record.profile,
+      about: overrides?.about ?? record.about,
       homeDir: botHomeDir(record.id),
       parentBotId: record.parentBotId,
       ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
@@ -897,7 +897,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       name: record.name,
       parentBotId: record.parentBotId,
       groupId: record.parentBotId === null ? record.groupId : null,
-      profile: record.profile,
+      about: record.about,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       model: record.model,
@@ -2079,7 +2079,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       groupId: null,
       createdAt: timestamp,
       updatedAt: timestamp,
-      profile: input.profile ?? '',
+      about: input.about ?? '',
       model: normalizeModelRef(input.model),
       reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
       settings: normalizeBotSettings(input.settings),
@@ -2118,7 +2118,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   async function createSubBotFromTool(input: {
     callerBotId: string
     name: string
-    profile: string
+    about: string
     model?: AiModelRef | null
   }): Promise<CreateSubBotResult> {
     const store = ensureDb()
@@ -2134,7 +2134,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const parentRecord = store.getBot(input.callerBotId)
       const created = await createBotRecord({
         name: input.name,
-        profile: input.profile,
+        about: input.about,
         parentBotId: input.callerBotId,
         model: modelCheck.model,
         // Sub-bots inherit their parent's MCP server selection rather than global defaults.
@@ -3180,7 +3180,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
 
       const needsAgentsMdRewrite =
-        patch.name !== undefined || patch.profile !== undefined || patch.model !== undefined
+        patch.name !== undefined || patch.about !== undefined || patch.model !== undefined
       const nextMcpServersPatch =
         patch.mcpServers !== undefined ? normalizeBotMcpServerNames(patch.mcpServers) : undefined
       const { updated, previousName, previousMcpServers } = needsAgentsMdRewrite
@@ -3193,7 +3193,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const nameError = botNameError(nextName)
             if (nameError) throw new Error(nameError)
 
-            const nextProfile = patch.profile !== undefined ? patch.profile : fresh.profile
+            const nextAbout = patch.about !== undefined ? patch.about : fresh.about
             const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : fresh.model
             const nextReasoning =
               patch.reasoningEffort !== undefined
@@ -3207,14 +3207,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
             const agentsMd = renderAgentsMdForRecord(fresh, store, {
               name: nextName,
-              profile: nextProfile,
+              about: nextAbout,
               model: nextModel,
             })
             await writeCanonicalAgentsMd(fresh.id, agentsMd)
             if (closed || !db) throw new Error('Bots service has shut down.')
             const saved = store.updateBot(botId, {
               name: nextName,
-              profile: nextProfile,
+              about: nextAbout,
               model: nextModel,
               reasoningEffort: nextReasoning,
               settings: nextSettings,

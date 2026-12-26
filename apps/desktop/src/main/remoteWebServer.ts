@@ -1274,7 +1274,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
         const input: CreateBotInput = {
           name: typeof body.name === 'string' ? body.name : '',
-          profile: typeof body.profile === 'string' ? body.profile : '',
+          about: typeof body.about === 'string' ? body.about : '',
           ...(body.model !== undefined ? { model: parseModelRefInput(body.model) } : {}),
           ...(body.reasoningEffort !== undefined
             ? {
@@ -1434,9 +1434,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             if (typeof body.name !== 'string') throw new HttpError(400, 'Invalid bot name.')
             patch.name = body.name
           }
-          if (body.profile !== undefined) {
-            if (typeof body.profile !== 'string') throw new HttpError(400, 'Invalid bot profile.')
-            patch.profile = body.profile
+          if (body.about !== undefined) {
+            if (typeof body.about !== 'string') throw new HttpError(400, 'Invalid bot about.')
+            patch.about = body.about
           }
           if (body.model !== undefined) {
             patch.model = parseModelRefInput(body.model)
