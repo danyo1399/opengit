@@ -44,7 +44,7 @@ type WorkflowEditorTab = 'code' | 'permissions' | 'actions' | 'runs'
 
 const PERMISSION_PRESETS: ReadonlyArray<{ pattern: string; label: string; description: string }> = [
   { pattern: 'opengit-read:*', label: 'OpenGit Read', description: 'Read repositories, git status/log, issues, and PRs' },
-  { pattern: 'opengit-action:*', label: 'OpenGit Actions (mutating)', description: 'Create/update/comment/label issues, stage, commit, merge PRs' },
+  { pattern: 'opengit-action:*', label: 'OpenGit Actions (mutating)', description: 'Create/update/comment/label issues, manage/review/merge PRs, stage, commit' },
   { pattern: 'retrieval:*', label: 'Bot Retrieval & Workflows', description: 'Search bot rules/skills/history and manage workflows' },
   { pattern: 'communication:*', label: 'Bot Communication', description: 'Message other bots (requires runAsBotId)' },
   { pattern: 'agent-management:*', label: 'Sub-bot Management (mutating)', description: 'Create/stop sub-bots (requires runAsBotId)' },

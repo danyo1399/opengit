@@ -121,11 +121,28 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
+interface FakePullRequest {
+  number: number
+  title: string
+  body: string
+  state: 'OPEN' | 'CLOSED' | 'MERGED'
+  isDraft: boolean
+  headRefName: string
+  baseRefName: string
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | ''
+  labels: string[]
+  assignees: string[]
+  requestedReviewers: string[]
+  comments: { author: string; body: string }[]
+  reviews: { author: string; state: string; body: string }[]
+}
+
 interface FakeGitHubState {
   issues: Map<number, { number: number; title: string; body: string; state: string; labels: string[]; comments: { author: string; body: string }[] }>
+  prs: Map<number, FakePullRequest>
   mergedPrs: { number: number; method: string }[]
   nextIssueNumber: number
-  prState: 'OPEN' | 'MERGED'
+  nextPrNumber: number
 }
 
 async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState; close: () => Promise<void> }> {
@@ -144,9 +161,29 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
         },
       ],
     ]),
+    prs: new Map([
+      [
+        12,
+        {
+          number: 12,
+          title: 'Fix login handler',
+          body: 'Fixes issue #7.',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'fix/login',
+          baseRefName: 'main',
+          reviewDecision: 'APPROVED',
+          labels: ['bug'],
+          assignees: [],
+          requestedReviewers: [],
+          comments: [],
+          reviews: [],
+        },
+      ],
+    ]),
     mergedPrs: [],
     nextIssueNumber: 8,
-    prState: 'OPEN',
+    nextPrNumber: 13,
   }
 
   const issueGraphql = (number: number) => {
@@ -178,46 +215,78 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
     }
   }
 
-  const prGraphql = (number: number) => ({
-    number,
-    title: 'Fix login handler',
-    state: state.prState,
-    isDraft: false,
-    author: { login: 'ada', avatarUrl: '' },
-    headRefName: 'fix/login',
-    headRefOid: '1'.repeat(40),
-    headRepository: { name: 'demo' },
-    headRepositoryOwner: { login: 'octocat' },
-    isCrossRepository: false,
-    baseRefName: 'main',
-    reviewDecision: 'APPROVED',
-    mergeable: 'MERGEABLE',
-    additions: 12,
-    deletions: 3,
-    changedFiles: 1,
-    createdAt: now,
-    updatedAt: now,
-    url: `https://github.com/octocat/demo/pull/${number}`,
-    body: 'Fixes issue #7.',
-    comments: { nodes: [] },
-    reviews: { nodes: [] },
-    reviewRequests: { nodes: [] },
-    assignees: { nodes: [] },
-    labels: { nodes: [{ name: 'bug' }] },
-    commits: {
-      nodes: [
-        {
-          commit: {
-            statusCheckRollup: {
-              contexts: {
-                nodes: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: '' }],
+  const prGraphql = (number: number) => {
+    const pr = state.prs.get(number)
+    if (!pr) return null
+    return {
+      id: `PR_kwDOpr${pr.number}`,
+      number: pr.number,
+      title: pr.title,
+      state: pr.state,
+      isDraft: pr.isDraft,
+      author: { login: 'ada', avatarUrl: '' },
+      headRefName: pr.headRefName,
+      headRefOid: '1'.repeat(40),
+      headRepository: { name: 'demo' },
+      headRepositoryOwner: { login: 'octocat' },
+      isCrossRepository: false,
+      baseRefName: pr.baseRefName,
+      reviewDecision: pr.reviewDecision,
+      mergeable: 'MERGEABLE',
+      additions: 12,
+      deletions: 3,
+      changedFiles: 1,
+      createdAt: now,
+      updatedAt: now,
+      url: `https://github.com/octocat/demo/pull/${pr.number}`,
+      body: pr.body,
+      bodyHTML: `<p>${pr.body}</p>`,
+      comments: {
+        nodes: pr.comments.map((c, idx) => ({
+          author: { login: c.author, avatarUrl: '' },
+          createdAt: now,
+          url: `https://github.com/octocat/demo/pull/${pr.number}#issuecomment-${idx + 1}`,
+          body: c.body,
+          bodyHTML: `<p>${c.body}</p>`,
+        })),
+      },
+      reviews: {
+        nodes: pr.reviews.map((r, idx) => ({
+          author: { login: r.author, avatarUrl: '' },
+          state: r.state,
+          body: r.body,
+          submittedAt: now,
+          url: `https://github.com/octocat/demo/pull/${pr.number}#pullrequestreview-${idx + 1}`,
+        })),
+      },
+      latestReviews: {
+        nodes: pr.reviews.map((r) => ({
+          author: { login: r.author, avatarUrl: '' },
+          state: r.state,
+        })),
+      },
+      reviewRequests: {
+        nodes: pr.requestedReviewers.map((login) => ({
+          requestedReviewer: { __typename: 'User', login, avatarUrl: '' },
+        })),
+      },
+      assignees: { nodes: pr.assignees.map((login) => ({ login, avatarUrl: '' })) },
+      labels: { nodes: pr.labels.map((name) => ({ name, color: 'd73a4a' })) },
+      commits: {
+        nodes: [
+          {
+            commit: {
+              statusCheckRollup: {
+                contexts: {
+                  nodes: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: '' }],
+                },
               },
             },
           },
-        },
-      ],
-    },
-  })
+        ],
+      },
+    }
+  }
 
   const server: Server = createServer((req, res) => {
     void (async () => {
@@ -234,10 +303,45 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
 
       const parsed = text.startsWith('{') ? (JSON.parse(text) as { query?: string; variables?: Record<string, unknown> } & Record<string, unknown>) : {}
 
-      if (url === '/user') return json(200, { login: 'ada' }, )
+      if (url === '/user') return json(200, { login: 'ada' })
       if (url === '/graphql' && method === 'POST') {
         const query = parsed.query ?? ''
         const num = Number(parsed.variables?.number ?? 0)
+        if (query.includes('markPullRequestReadyForReview(')) {
+          const inputObj = (parsed.variables?.pullRequestId ?? '') as string
+          const match = /^PR_kwDOpr(\d+)$/.exec(String(inputObj))
+          const targetNum = match ? Number(match[1]) : Number.NaN
+          const pr = state.prs.get(targetNum)
+          if (!pr) {
+            return json(200, { errors: [{ message: `Could not resolve to a node with the global id of '${inputObj}'.` }] })
+          }
+          pr.isDraft = false
+          return json(200, { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } })
+        }
+        if (query.includes('pullRequests(states:')) {
+          const states = Array.isArray(parsed.variables?.states)
+            ? (parsed.variables.states as string[])
+            : ['OPEN']
+          const nodes = [...state.prs.values()]
+            .filter((pr) => states.includes(pr.state))
+            .map((pr) => prGraphql(pr.number))
+          return json(200, { data: { repository: { pullRequests: { nodes } } } })
+        }
+        if (query.includes('search(query:')) {
+          const q = String(parsed.variables?.q ?? '')
+          if (q.includes('review-requested:@me')) {
+            return json(200, { data: { search: { nodes: [] } } })
+          }
+          const nodes = [...state.prs.values()]
+            .filter((pr) => {
+              if (q.includes('is:closed') && pr.state !== 'CLOSED') return false
+              if (q.includes('is:merged') && pr.state !== 'MERGED') return false
+              if (q.includes('is:open') && pr.state !== 'OPEN') return false
+              return true
+            })
+            .map((pr) => prGraphql(pr.number))
+          return json(200, { data: { search: { nodes } } })
+        }
         if (query.includes('pullRequest(number:')) {
           return json(200, {
             data: {
@@ -279,12 +383,85 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
         return json(201, { number: num })
       }
 
+      if (url === '/repos/octocat/demo/pulls' && method === 'POST') {
+        const num = state.nextPrNumber++
+        state.prs.set(num, {
+          number: num,
+          title: String(parsed.title ?? ''),
+          body: String(parsed.body ?? ''),
+          state: 'OPEN',
+          isDraft: Boolean(parsed.draft),
+          headRefName: String(parsed.head ?? ''),
+          baseRefName: String(parsed.base ?? ''),
+          reviewDecision: '',
+          labels: [],
+          assignees: [],
+          requestedReviewers: [],
+          comments: [],
+          reviews: [],
+        })
+        return json(201, { number: num })
+      }
+
+      const prReviewersMatch = /^\/repos\/octocat\/demo\/pulls\/(\d+)\/requested_reviewers$/.exec(url)
+      if (prReviewersMatch && method === 'POST') {
+        const pr = state.prs.get(Number(prReviewersMatch[1]))
+        if (!pr) return json(404, { message: 'Not found' })
+        if (Array.isArray(parsed.reviewers)) pr.requestedReviewers.push(...parsed.reviewers.map(String))
+        return json(201, { number: pr.number })
+      }
+
+      const issueAssigneesMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)\/assignees$/.exec(url)
+      if (issueAssigneesMatch && method === 'POST') {
+        const pr = state.prs.get(Number(issueAssigneesMatch[1]))
+        if (pr && Array.isArray(parsed.assignees)) pr.assignees.push(...parsed.assignees.map(String))
+        return json(201, { number: Number(issueAssigneesMatch[1]) })
+      }
+
+      const issueLabelsMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)\/labels$/.exec(url)
+      if (issueLabelsMatch && method === 'POST') {
+        const pr = state.prs.get(Number(issueLabelsMatch[1]))
+        if (pr && Array.isArray(parsed.labels)) pr.labels.push(...parsed.labels.map(String))
+        return json(200, [])
+      }
+
       const commentMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)\/comments$/.exec(url)
       if (commentMatch && method === 'POST') {
-        const issue = state.issues.get(Number(commentMatch[1]))
-        if (!issue) return json(404, { message: 'Not found' })
-        issue.comments.push({ author: 'ada', body: String(parsed.body ?? '') })
-        return json(201, { id: issue.comments.length })
+        const num = Number(commentMatch[1])
+        const issue = state.issues.get(num)
+        if (issue) {
+          issue.comments.push({ author: 'ada', body: String(parsed.body ?? '') })
+          return json(201, { id: issue.comments.length })
+        }
+        const pr = state.prs.get(num)
+        if (pr) {
+          pr.comments.push({ author: 'ada', body: String(parsed.body ?? '') })
+          return json(201, { id: pr.comments.length })
+        }
+        return json(404, { message: 'Not found' })
+      }
+
+      const reviewMatch = /^\/repos\/octocat\/demo\/pulls\/(\d+)\/reviews$/.exec(url)
+      if (reviewMatch && method === 'POST') {
+        const pr = state.prs.get(Number(reviewMatch[1]))
+        if (!pr) return json(404, { message: 'Not found' })
+        const event = String(parsed.event ?? 'COMMENT')
+        const mappedState =
+          event === 'APPROVE' ? 'APPROVED' : event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED'
+        pr.reviews.push({ author: 'ada', state: mappedState, body: String(parsed.body ?? '') })
+        if (event === 'APPROVE') pr.reviewDecision = 'APPROVED'
+        else if (event === 'REQUEST_CHANGES') pr.reviewDecision = 'CHANGES_REQUESTED'
+        return json(200, { id: pr.reviews.length })
+      }
+
+      const patchPrMatch = /^\/repos\/octocat\/demo\/pulls\/(\d+)$/.exec(url)
+      if (patchPrMatch && method === 'PATCH') {
+        const pr = state.prs.get(Number(patchPrMatch[1]))
+        if (!pr) return json(404, { message: 'Not found' })
+        if (pr.state === 'MERGED') return json(422, { message: 'Pull request is already merged.' })
+        if (parsed.state === 'closed') pr.state = 'CLOSED'
+        else if (parsed.state === 'open') pr.state = 'OPEN'
+        return json(200, { number: pr.number })
       }
 
       const patchIssueMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)$/.exec(url)
@@ -301,7 +478,8 @@ async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState;
         const num = Number(mergeMatch[1])
         const mergeMethod = String(parsed.merge_method ?? 'merge')
         state.mergedPrs.push({ number: num, method: mergeMethod })
-        state.prState = 'MERGED'
+        const pr = state.prs.get(num)
+        if (pr) pr.state = 'MERGED'
         return json(200, { merged: true, sha: '9'.repeat(40) })
       }
 
@@ -454,6 +632,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
       { name: 'git_search_history', args: { repoPath: fixture.dir, rev: 'feature/alpha', query: 'alpha' } },
       { name: 'git_show_commit', args: { repoPath: fixture.dir, rev: 'feature/alpha' } },
       { name: 'view_issue', args: { repoPath: fixture.dir, issue: 7 } },
+      { name: 'list_pull_requests', args: { repoPath: fixture.dir, state: 'open' } },
       { name: 'list_workflow_runs', args: { repoPath: fixture.dir, branch: 'feature/alpha' } },
       { name: 'view_workflow_run', args: { repoPath: fixture.dir, runId: 9001 } },
     ]
@@ -503,6 +682,8 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(toolOutputs.git_show_commit).toContain('+alpha value')
     expect(toolOutputs.view_issue).toContain('Broken login button')
     expect(toolOutputs.view_issue).toContain('Reproduced locally.')
+    expect(toolOutputs.list_pull_requests).toContain('#12 [open] Fix login handler')
+    expect(toolOutputs.list_pull_requests).toContain('fix/login -> main')
     expect(toolOutputs.list_workflow_runs).toContain('CI #48')
     expect(toolOutputs.list_workflow_runs).toContain('id: 9001')
     expect(toolOutputs.list_workflow_runs).toContain('feature/alpha')
@@ -569,6 +750,55 @@ describe('Bots OpenGit read and action tools E2E', () => {
           id: `act-${++callSeq}`,
           name: 'delete_issue',
           args: { repoPath: fixture.dir, issue: Number(req.lastUser.slice('DELETE:'.length)) },
+        }
+      }
+      if (req.lastUser === 'CREATE_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'create_pull_request',
+          args: {
+            repoPath: fixture.dir,
+            title: 'Draft bot PR',
+            head: 'feat/bot-pr',
+            base: 'main',
+            body: 'Created by Release Bot.',
+            draft: true,
+            reviewers: ['linus'],
+            labels: ['enhancement'],
+          },
+        }
+      }
+      if (req.lastUser === 'READY_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'mark_pull_request_ready_for_review',
+          args: { repoPath: fixture.dir, number: 13 },
+        }
+      }
+      if (req.lastUser === 'COMMENT_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'comment_on_pull_request',
+          args: { repoPath: fixture.dir, number: 13, body: 'Ready for CI check.' },
+        }
+      }
+      if (req.lastUser === 'REVIEW_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'review_pull_request',
+          args: { repoPath: fixture.dir, number: 13, event: 'APPROVE', body: 'LGTM.' },
+        }
+      }
+      if (req.lastUser === 'CLOSE_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'set_pull_request_state',
+          args: { repoPath: fixture.dir, number: 13, state: 'closed' },
         }
       }
       if (req.lastUser === 'MERGE_PR') {
@@ -642,6 +872,41 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.has(8)).toBe(false)
 
+    await page.getByTestId('bot-input').fill('CREATE_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.prs.get(13)).toMatchObject({
+      title: 'Draft bot PR',
+      isDraft: true,
+      requestedReviewers: ['linus'],
+      labels: ['enhancement'],
+    })
+
+    await page.getByTestId('bot-input').fill('READY_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:READY_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.prs.get(13)?.isDraft).toBe(false)
+
+    await page.getByTestId('bot-input').fill('COMMENT_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.prs.get(13)?.comments.some((c) => c.body === 'Ready for CI check.')).toBe(true)
+
+    await page.getByTestId('bot-input').fill('REVIEW_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:REVIEW_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.prs.get(13)?.reviewDecision).toBe('APPROVED')
+
+    await page.getByTestId('bot-input').fill('CLOSE_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CLOSE_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.prs.get(13)?.state).toBe('CLOSED')
+
     await page.getByTestId('bot-input').fill('MERGE_PR')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:MERGE_PR' }).waitFor()
@@ -659,12 +924,17 @@ describe('Bots OpenGit read and action tools E2E', () => {
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
-    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(6)
+    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(11)
     const activityText = (await page.getByTestId('activity-entry').allInnerTexts()).join('\n')
     expect(activityText).toContain('Bot (Release Bot): Comment on issue')
     expect(activityText).toContain('Bot (Release Bot): Label issue')
     expect(activityText).toContain('Bot (Release Bot): Create issue')
     expect(activityText).toContain('Bot (Release Bot): Delete issue')
+    expect(activityText).toContain('Bot (Release Bot): Create pull request')
+    expect(activityText).toContain('Bot (Release Bot): Mark pull request ready for review')
+    expect(activityText).toContain('Bot (Release Bot): Comment on pull request')
+    expect(activityText).toContain('Bot (Release Bot): Review pull request')
+    expect(activityText).toContain('Bot (Release Bot): Set pull request state')
     expect(activityText).toContain('Bot (Release Bot): Merge pull request')
     expect(activityText).toContain('Bot (Release Bot): Open file in editor')
 

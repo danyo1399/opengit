@@ -1385,6 +1385,63 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(toolSet.summarizeTool?.('delete_issue', { issue: 7, provider: 'github' })).toBe('#7 (github)')
   })
 
+  it('registers GitHub pull request read and action tools in BotToolRegistry with expected categories, schemas, and policies', () => {
+    const registry = new BotToolRegistry()
+    const stubOptions: CreateOpenGitBotToolsOptions = {
+      repos: {} as CreateOpenGitBotToolsOptions['repos'],
+      git: {} as CreateOpenGitBotToolsOptions['git'],
+      app: {} as CreateOpenGitBotToolsOptions['app'],
+    }
+    registerOpenGitBotTools(registry, stubOptions)
+
+    const listEntry = registry.get('list_pull_requests')
+    expect(listEntry).toMatchObject({
+      kind: 'custom',
+      name: 'list_pull_requests',
+      label: 'List pull requests',
+      category: 'opengit-read',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+
+    const prActionNames = [
+      'create_pull_request',
+      'comment_on_pull_request',
+      'review_pull_request',
+      'set_pull_request_state',
+      'mark_pull_request_ready_for_review',
+    ] as const
+
+    const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('list_pull_requests')
+    expect(toolSet.readOnlyTools).toContain('list_pull_requests')
+
+    for (const name of prActionNames) {
+      const entry = registry.get(name)
+      expect(entry).toMatchObject({
+        kind: 'custom',
+        name,
+        category: 'opengit-action',
+        approval: 'none',
+        mutating: true,
+        readOnlySafe: false,
+      })
+      if (entry?.kind === 'custom') {
+        const schema = entry.tool.parameters as { additionalProperties?: boolean }
+        expect(schema.additionalProperties).toBe(false)
+      }
+      expect(registry.evaluatePolicy(name, {}, { botId: 'bot-1' })).toMatchObject({
+        decision: 'allow',
+        category: 'opengit-action',
+        effectiveApproval: 'none',
+        mutating: true,
+      })
+      expect(toolSet.activeTools).toContain(name)
+      expect(toolSet.readOnlyTools).not.toContain(name)
+    }
+  })
+
   it('handles add_rule, list_rules (retaining #id without kind), and bot-scoped remove_rule', async () => {
     const dir = await makeTempDir()
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))

@@ -11,6 +11,7 @@
  * - `git_search_history`: search/log commits (by query, author, path, rev, limit).
  * - `view_issue`: view an issue/work item via GitHub, GitLab, Azure DevOps, or Jira.
  * - `list_issues`: list/search issues/work items via the connected forge integration.
+ * - `list_pull_requests`: list or filter GitHub pull requests for a repository.
  * - `view_pull_request`: view a GitHub pull request with checks, reviews, and merge methods.
  * - `list_workflow_runs`: list recent GitHub Actions workflow runs for a repository, optionally filtered by branch.
  * - `view_workflow_run`: view one GitHub Actions workflow run with its jobs and steps.
@@ -21,6 +22,11 @@
  * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
  * - `update_issue`: update an existing issue's title, body, open/closed state, or assignees.
  * - `delete_issue`: permanently delete an issue/work item (Azure moves to recycle bin).
+ * - `create_pull_request`: create a GitHub pull request from a head branch into a base branch.
+ * - `comment_on_pull_request`: post a conversation comment on a GitHub pull request.
+ * - `review_pull_request`: submit a GitHub pull request review (APPROVE, REQUEST_CHANGES, or COMMENT).
+ * - `set_pull_request_state`: close an open GitHub pull request or reopen a closed one.
+ * - `mark_pull_request_ready_for_review`: mark an open draft GitHub pull request as ready for review.
  * - `merge_pull_request`: merge a GitHub pull request.
  * - `git_stage`: stage specific paths or all changes in a repository.
  * - `git_commit`: commit staged changes using the active profile's git identity.
@@ -43,9 +49,11 @@ import {
 } from '../shared/repoMetadata'
 import { findRepoAlias } from '../shared/settings'
 import type {
+  CreatePullRequestInput,
   Issue,
   IssueDetails,
   MergeMethod,
+  PullRequest,
   PullRequestDetails,
   RepoInfo,
   UpdateIssueInput,
@@ -75,6 +83,7 @@ export const OPENGIT_READ_TOOL_NAMES: readonly string[] = [
   'git_search_history',
   'view_issue',
   'list_issues',
+  'list_pull_requests',
   'view_pull_request',
   'list_workflow_runs',
   'view_workflow_run',
@@ -86,6 +95,11 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
   'label_issue',
   'update_issue',
   'delete_issue',
+  'create_pull_request',
+  'comment_on_pull_request',
+  'review_pull_request',
+  'set_pull_request_state',
+  'mark_pull_request_ready_for_review',
   'merge_pull_request',
   'git_stage',
   'git_commit',
@@ -133,7 +147,13 @@ export interface CreateOpenGitBotToolsOptions {
     | 'setIssueState'
     | 'updateIssue'
     | 'deleteIssue'
+    | 'listPullRequests'
     | 'viewPullRequest'
+    | 'createPullRequest'
+    | 'commentOnPullRequest'
+    | 'reviewPullRequest'
+    | 'setPullRequestState'
+    | 'markPullRequestReadyForReview'
     | 'mergePullRequest'
     | 'listWorkflowRuns'
     | 'viewWorkflowRun'
@@ -437,6 +457,21 @@ function formatIssueDetails(provider: OpenGitIssueProvider, issue: IssueDetails)
   }
 
   return truncateText(lines.join('\n')).text
+}
+
+function formatPullRequestSummaryLine(pr: PullRequest): string {
+  const stateLabel = pr.draft ? `${pr.state}, draft` : pr.state
+  const metaParts: string[] = [
+    `author: ${pr.author || 'unknown'}`,
+    `branches: ${pr.head.ref} -> ${pr.base.ref}`,
+  ]
+  if (pr.reviewDecision) metaParts.push(`review: ${pr.reviewDecision}`)
+  if (pr.checks && pr.checks !== 'NONE') metaParts.push(`checks: ${pr.checks}`)
+  const updated = formatDateIso(pr.updatedAt)
+  if (updated) metaParts.push(`updated: ${updated}`)
+  const lines: string[] = [`- #${pr.number} [${stateLabel}] ${pr.title}`, `  ${metaParts.join(' | ')}`]
+  if (pr.url) lines.push(`  url: ${pr.url}`)
+  return lines.join('\n')
 }
 
 function formatPullRequestDetails(pr: PullRequestDetails): string {
@@ -967,13 +1002,45 @@ async function viewIssueWithProvider(
   return { ok: true, details, ref: `#${details.number}` }
 }
 
+function parseOptionalStringArray(
+  params: Record<string, unknown>,
+  key: string,
+): { ok: true; value?: string[] } | { ok: false; error: string } {
+  if (!(key in params) || params[key] === undefined) return { ok: true }
+  const raw = params[key]
+  if (!Array.isArray(raw) || !raw.every((item): item is string => typeof item === 'string')) {
+    return { ok: false, error: `${key} must be an array of strings.` }
+  }
+  const items = deduplicateStrings(raw)
+  return { ok: true, value: items }
+}
+
+async function requireGitHubConnection(
+  options: CreateOpenGitBotToolsOptions,
+  repoPath: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; result: BotToolResult }> {
+  if (!options.github) {
+    return { ok: false, result: errorResult('GitHub integration is not available.', { repoPath }, repoPath) }
+  }
+  const conn = await options.github.connection(repoPath)
+  if (signal?.aborted) return { ok: false, result: abortedResult() }
+  if (!conn.ready) {
+    return {
+      ok: false,
+      result: errorResult(conn.reason || `GitHub is not connected for ${repoPath}.`, { repoPath }, repoPath),
+    }
+  }
+  return { ok: true }
+}
+
 function summarizeRepoArg(args: unknown): string {
   const params = asRecord(args)
   const repoPath = stringParam(params.repoPath)
   return repoPath ? path.basename(repoPath) : ''
 }
 
-/** Build the 12 read-only OpenGit tools (`category: 'opengit-read'`). */
+/** Build the 13 read-only OpenGit tools (`category: 'opengit-read'`). */
 export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const listRepositoriesTool: BotTool = {
     name: 'list_repositories',
@@ -1762,6 +1829,107 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     },
   }
 
+  const listPullRequestsTool: BotTool = {
+    name: 'list_pull_requests',
+    label: 'List pull requests',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List or filter GitHub pull requests for a repository',
+    description:
+      'List GitHub pull requests for a repository by state (open, closed, or merged; defaults to open) with an optional GitHub search filter (same syntax as the pull requests panel).',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        state: {
+          type: 'string',
+          enum: ['open', 'closed', 'merged'],
+          description: 'Pull request state to list: open (default), closed, or merged.',
+        },
+        filter: {
+          type: 'string',
+          description: 'Optional GitHub search filter syntax (e.g. "author:octocat label:bug base:main") passed through to GitHub.',
+        },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const repo = stringParam(params.repoPath)
+      const state = stringParam(params.state)?.toLowerCase()
+      const filter = stringParam(params.filter)
+      return [repo ? path.basename(repo) : '', state && state !== 'open' ? state : '', filter ?? ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+
+      let state: 'open' | 'closed' | 'merged' = 'open'
+      if ('state' in params && params.state !== undefined) {
+        if (typeof params.state !== 'string') {
+          return errorResult('Invalid pull request state. Expected "open", "closed", or "merged".', { repoPath }, repoPath)
+        }
+        const normalized = params.state.trim().toLowerCase()
+        if (normalized !== 'open' && normalized !== 'closed' && normalized !== 'merged') {
+          return errorResult(
+            `Invalid pull request state "${params.state}". Expected "open", "closed", or "merged".`,
+            { repoPath },
+            repoPath,
+          )
+        }
+        state = normalized
+      }
+
+      let filter: string | undefined
+      if ('filter' in params && params.filter !== undefined) {
+        if (typeof params.filter !== 'string') {
+          return errorResult('Pull request filter must be a string.', { repoPath }, repoPath)
+        }
+        if (params.filter.includes('\0')) {
+          return errorResult('Pull request filter contains an invalid NUL byte.', { repoPath }, repoPath)
+        }
+        const trimmed = params.filter.trim()
+        if (trimmed) filter = trimmed
+      }
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const pullRequests = await options.github!.listPullRequests(repoPath, state, filter)
+        if (ctx.signal?.aborted) return abortedResult()
+
+        if (pullRequests.length === 0) {
+          return {
+            text: filter
+              ? `No pull requests matched "${filter}" (state: ${state}) in ${repoPath}.`
+              : `No pull requests found (state: ${state}) in ${repoPath}.`,
+            details: { repoPath, state, filter: filter ?? null, count: 0, pullRequests: [] },
+            repoPath,
+          }
+        }
+
+        const header = filter
+          ? `Pull requests (${pullRequests.length}, state: ${state}, filter: ${filter}):`
+          : `Pull requests (${pullRequests.length}, state: ${state}):`
+        const lines = pullRequests.map(formatPullRequestSummaryLine)
+        return {
+          text: truncateText(`${header}\n${lines.join('\n')}`).text,
+          details: { repoPath, state, filter: filter ?? null, count: pullRequests.length, pullRequests },
+          repoPath,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
   const viewPullRequestTool: BotTool = {
     name: 'view_pull_request',
     label: 'View pull request',
@@ -1926,13 +2094,14 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     gitSearchHistoryTool,
     viewIssueTool,
     listIssuesTool,
+    listPullRequestsTool,
     viewPullRequestTool,
     listWorkflowRunsTool,
     viewWorkflowRunTool,
   ]
 }
 
-/** Build the 9 mutating OpenGit tools (`category: 'opengit-action'`). */
+/** Build the 14 mutating OpenGit tools (`category: 'opengit-action'`). */
 export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const createIssueTool: BotTool = {
     name: 'create_issue',
@@ -2535,6 +2704,364 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     },
   }
 
+  const createPullRequestTool: BotTool = {
+    name: 'create_pull_request',
+    label: 'Create pull request',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Create a GitHub pull request from a head branch into a base branch',
+    description:
+      'Create a new GitHub pull request from head into base with an optional body, draft flag, reviewers, assignees, and labels.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        title: { type: 'string', description: 'Pull request title (required, non-empty).' },
+        head: { type: 'string', description: 'Head branch or ref containing changes (e.g. "feat/login" or "owner:branch").' },
+        base: { type: 'string', description: 'Base branch to merge into (e.g. "main").' },
+        body: { type: 'string', description: 'Optional pull request description (defaults to empty string).' },
+        draft: { type: 'boolean', description: 'Create as a draft pull request (default false).' },
+        reviewers: { type: 'array', items: { type: 'string' }, description: 'Optional GitHub logins asked to review.' },
+        assignees: { type: 'array', items: { type: 'string' }, description: 'Optional GitHub logins assigned to the pull request.' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Optional labels to apply to the pull request.' },
+      },
+      required: ['repoPath', 'title', 'head', 'base'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const draft = params.draft === true ? '[draft]' : ''
+      const title = stringParam(params.title) ?? ''
+      const head = stringParam(params.head)
+      const base = stringParam(params.base)
+      const branches = head && base ? `(${head} -> ${base})` : ''
+      return [draft, title, branches].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const title = stringParam(params.title)
+      const head = stringParam(params.head)
+      const base = stringParam(params.base)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (!title) return errorResult('Provide a non-empty pull request title.', { repoPath }, repoPath)
+      if (!head) return errorResult('Provide a non-empty head branch or ref.', { repoPath }, repoPath)
+      if (!base) return errorResult('Provide a non-empty base branch or ref.', { repoPath }, repoPath)
+
+      if ('body' in params && params.body !== undefined && typeof params.body !== 'string') {
+        return errorResult('Pull request body must be a string.', { repoPath }, repoPath)
+      }
+      const body = typeof params.body === 'string' ? params.body : ''
+
+      if ('draft' in params && params.draft !== undefined && typeof params.draft !== 'boolean') {
+        return errorResult('draft must be a boolean.', { repoPath }, repoPath)
+      }
+      const draft = params.draft === true
+
+      const reviewersResult = parseOptionalStringArray(params, 'reviewers')
+      if (!reviewersResult.ok) return errorResult(reviewersResult.error, { repoPath }, repoPath)
+      const assigneesResult = parseOptionalStringArray(params, 'assignees')
+      if (!assigneesResult.ok) return errorResult(assigneesResult.error, { repoPath }, repoPath)
+      const labelsResult = parseOptionalStringArray(params, 'labels')
+      if (!labelsResult.ok) return errorResult(labelsResult.error, { repoPath }, repoPath)
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const input: CreatePullRequestInput = {
+          title,
+          head,
+          base,
+          body,
+          draft,
+          ...(reviewersResult.value?.length ? { reviewers: reviewersResult.value } : {}),
+          ...(assigneesResult.value?.length ? { assignees: assigneesResult.value } : {}),
+          ...(labelsResult.value?.length ? { labels: labelsResult.value } : {}),
+        }
+        const created = await options.github!.createPullRequest(repoPath, input)
+        if (ctx.signal?.aborted) return abortedResult()
+
+        const stateLabel = created.draft ? `${created.state}, draft` : created.state
+        return {
+          text: `Created GitHub PR #${created.number} [${stateLabel}]: ${created.title} (${created.head.ref} -> ${created.base.ref})${created.url ? `\n${created.url}` : ''}`,
+          details: { repoPath, pullRequest: created },
+          repoPath,
+          activityDetail: `PR #${created.number}: ${truncateAuditValue(created.title)}`,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
+  const commentOnPullRequestTool: BotTool = {
+    name: 'comment_on_pull_request',
+    label: 'Comment on pull request',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Post a conversation comment on a GitHub pull request',
+    description: 'Post a conversation comment on a GitHub pull request and return the updated pull request state and summary.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+        body: { type: 'string', description: 'Comment text to post (required, non-empty).' },
+      },
+      required: ['repoPath', 'number', 'body'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      const body = (stringParam(params.body) ?? '').replace(/\s+/g, ' ')
+      const snippet = body.length > 80 ? `${body.slice(0, 79).trimEnd()}…` : body
+      return num !== null ? `PR #${num}${snippet ? `: ${snippet}` : ''}` : snippet
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      const body = stringParam(params.body)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.', { repoPath }, repoPath)
+      if (!body) return errorResult('Provide a non-empty comment body.', { repoPath }, repoPath)
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const updated = await options.github!.commentOnPullRequest(repoPath, number, body)
+        if (ctx.signal?.aborted) return abortedResult()
+
+        const stateLabel = updated.draft ? `${updated.state}, draft` : updated.state
+        return {
+          text: `Commented on GitHub PR #${updated.number} [${stateLabel}]: ${updated.title} (${updated.comments.length} ${updated.comments.length === 1 ? 'comment' : 'comments'})${updated.url ? `\n${updated.url}` : ''}`,
+          details: { repoPath, number: updated.number, pullRequest: updated },
+          repoPath,
+          activityDetail: `PR #${updated.number}: ${truncateAuditValue(updated.title)}`,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
+  const reviewPullRequestTool: BotTool = {
+    name: 'review_pull_request',
+    label: 'Review pull request',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Submit a GitHub pull request review (APPROVE, REQUEST_CHANGES, or COMMENT)',
+    description:
+      'Submit a formal GitHub pull request review (APPROVE, REQUEST_CHANGES, or COMMENT) — a submitted GitHub review rather than a general conversation comment (use comment_on_pull_request for conversation comments). A non-empty body is required for REQUEST_CHANGES and COMMENT, and optional for APPROVE.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+        event: {
+          type: 'string',
+          enum: ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'],
+          description: 'Review event: APPROVE, REQUEST_CHANGES, or COMMENT.',
+        },
+        body: {
+          type: 'string',
+          description: 'Review body text (required non-empty for REQUEST_CHANGES and COMMENT; optional for APPROVE).',
+        },
+      },
+      required: ['repoPath', 'number', 'event'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      const event = stringParam(params.event)?.toUpperCase()
+      return [num !== null ? `PR #${num}` : '', event ? `[${event}]` : ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.', { repoPath }, repoPath)
+
+      const rawEvent = typeof params.event === 'string' ? params.event.trim().toUpperCase() : ''
+      if (rawEvent !== 'APPROVE' && rawEvent !== 'REQUEST_CHANGES' && rawEvent !== 'COMMENT') {
+        return errorResult(
+          `Invalid review event "${String(params.event ?? '')}". Expected APPROVE, REQUEST_CHANGES, or COMMENT.`,
+          { repoPath },
+          repoPath,
+        )
+      }
+      const event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT' = rawEvent
+
+      if ('body' in params && params.body !== undefined && typeof params.body !== 'string') {
+        return errorResult('Review body must be a string.', { repoPath }, repoPath)
+      }
+      const body = typeof params.body === 'string' ? params.body.trim() : ''
+      if (event !== 'APPROVE' && !body) {
+        return errorResult(`A non-empty body is required when submitting a ${event} review.`, { repoPath }, repoPath)
+      }
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const updated = await options.github!.reviewPullRequest(repoPath, number, { event, body })
+        if (ctx.signal?.aborted) return abortedResult()
+
+        const stateLabel = updated.draft ? `${updated.state}, draft` : updated.state
+        const reviewDecision = updated.reviewDecision ? ` | review: ${updated.reviewDecision}` : ''
+        return {
+          text: `Submitted ${event} review on GitHub PR #${updated.number} [${stateLabel}${reviewDecision}]: ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
+          details: { repoPath, number: updated.number, event, pullRequest: updated },
+          repoPath,
+          activityDetail: `PR #${updated.number} (${event})`,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
+  const setPullRequestStateTool: BotTool = {
+    name: 'set_pull_request_state',
+    label: 'Set pull request state',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Close an open GitHub pull request or reopen a closed one',
+    description:
+      'Close an open GitHub pull request or reopen a closed pull request (state: "open" or "closed"). Does not merge pull requests and cannot reopen merged pull requests.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+        state: {
+          type: 'string',
+          enum: ['open', 'closed'],
+          description: 'Target pull request state: "open" or "closed".',
+        },
+      },
+      required: ['repoPath', 'number', 'state'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      const state = stringParam(params.state)?.toLowerCase()
+      return [num !== null ? `PR #${num}` : '', state ? `-> ${state}` : ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.', { repoPath }, repoPath)
+
+      const rawState = typeof params.state === 'string' ? params.state.trim().toLowerCase() : ''
+      if (rawState !== 'open' && rawState !== 'closed') {
+        return errorResult(
+          `Invalid pull request state "${String(params.state ?? '')}". Expected "open" or "closed".`,
+          { repoPath },
+          repoPath,
+        )
+      }
+      const state: 'open' | 'closed' = rawState
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const updated = await options.github!.setPullRequestState(repoPath, number, state)
+        if (ctx.signal?.aborted) return abortedResult()
+
+        const verb = state === 'closed' ? 'Closed' : 'Reopened'
+        const stateLabel = updated.draft ? `${updated.state}, draft` : updated.state
+        return {
+          text: `${verb} GitHub PR #${updated.number} [${stateLabel}]: ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
+          details: { repoPath, number: updated.number, state: updated.state, pullRequest: updated },
+          repoPath,
+          activityDetail: `PR #${updated.number} -> ${updated.state}`,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
+  const markPullRequestReadyForReviewTool: BotTool = {
+    name: 'mark_pull_request_ready_for_review',
+    label: 'Mark pull request ready for review',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Mark an open draft GitHub pull request as ready for review',
+    description:
+      'Mark an open draft GitHub pull request as ready for review (idempotent for already-ready open pull requests; rejects closed or merged pull requests). Converting a ready pull request back to draft is not supported.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+      },
+      required: ['repoPath', 'number'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      return num !== null ? `PR #${num}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.', { repoPath }, repoPath)
+
+      try {
+        const connected = await requireGitHubConnection(options, repoPath, ctx.signal)
+        if (!connected.ok) return connected.result
+
+        const updated = await options.github!.markPullRequestReadyForReview(repoPath, number)
+        if (ctx.signal?.aborted) return abortedResult()
+
+        const ready = updated.state === 'open' && !updated.draft
+        const stateLabel = updated.draft ? `${updated.state}, draft` : `${updated.state}, ready for review`
+        return {
+          text: `GitHub PR #${updated.number} is ${ready ? 'ready for review' : 'still a draft'} [${stateLabel}]: ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
+          details: { repoPath, number: updated.number, ready, pullRequest: updated },
+          repoPath,
+          activityDetail: `PR #${updated.number} (${ready ? 'ready for review' : 'draft'})`,
+        }
+      } catch (error) {
+        if (ctx.signal?.aborted) return abortedResult()
+        return errorResult(error instanceof Error ? error.message : String(error), { repoPath }, repoPath)
+      }
+    },
+  }
+
   const mergePullRequestTool: BotTool = {
     name: 'merge_pull_request',
     label: 'Merge pull request',
@@ -2779,6 +3306,11 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     labelIssueTool,
     updateIssueTool,
     deleteIssueTool,
+    createPullRequestTool,
+    commentOnPullRequestTool,
+    reviewPullRequestTool,
+    setPullRequestStateTool,
+    markPullRequestReadyForReviewTool,
     mergePullRequestTool,
     gitStageTool,
     gitCommitTool,

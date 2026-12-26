@@ -232,11 +232,19 @@ function makeStubApp(overrides: Partial<CreateOpenGitBotToolsOptions['app']> = {
 }
 
 function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOptions['github']> & {
-  state: { issue: IssueDetails; pr: PullRequestDetails; workflowRuns: WorkflowRun[]; workflowRunDetails: WorkflowRunDetails }
+  state: {
+    issue: IssueDetails
+    pr: PullRequestDetails
+    pullRequests: PullRequestDetails[]
+    workflowRuns: WorkflowRun[]
+    workflowRunDetails: WorkflowRunDetails
+  }
 } {
+  const initialPr = makePullRequest({ number: 12 })
   const state = {
     issue: makeIssue({ number: 7, labels: ['bug'] }),
-    pr: makePullRequest({ number: 12 }),
+    pr: initialPr,
+    pullRequests: [initialPr],
     workflowRuns: [makeWorkflowRun()],
     workflowRunDetails: makeWorkflowRunDetails(),
   }
@@ -269,7 +277,83 @@ function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOpti
       return state.issue
     }),
     deleteIssue: vi.fn(async (_repo, number) => ({ ...state.issue, number })),
+    listPullRequests: vi.fn(async (_repo, prState, _filter) =>
+      state.pullRequests.filter((pr) => prState === 'all' || pr.state === prState),
+    ),
     viewPullRequest: vi.fn(async () => state.pr),
+    createPullRequest: vi.fn(async (_repo, input) => {
+      const created = makePullRequest({
+        number: 101,
+        title: input.title,
+        body: input.body,
+        draft: input.draft,
+        state: 'open',
+        head: { label: input.head, ref: input.head, sha: 'c'.repeat(40), repo: 'demo' },
+        base: { label: input.base, ref: input.base, sha: 'b'.repeat(40), repo: 'demo' },
+        url: 'https://github.com/octocat/demo/pull/101',
+        requestedReviewers: input.reviewers ?? [],
+        assignees: input.assignees ?? [],
+        labels: input.labels ?? [],
+      })
+      state.pr = created
+      state.pullRequests = [created, ...state.pullRequests]
+      return created
+    }),
+    commentOnPullRequest: vi.fn(async (_repo, number, body) => {
+      state.pr = {
+        ...state.pr,
+        number,
+        comments: [
+          ...state.pr.comments,
+          { author: 'ada', authorAvatarUrl: '', createdAt: Date.now(), body, url: '' },
+        ],
+      }
+      return state.pr
+    }),
+    reviewPullRequest: vi.fn(async (_repo, number, input) => {
+      const mappedState =
+        input.event === 'APPROVE'
+          ? 'APPROVED'
+          : input.event === 'REQUEST_CHANGES'
+            ? 'CHANGES_REQUESTED'
+            : 'COMMENTED'
+      state.pr = {
+        ...state.pr,
+        number,
+        reviewDecision:
+          input.event === 'APPROVE'
+            ? 'APPROVED'
+            : input.event === 'REQUEST_CHANGES'
+              ? 'CHANGES_REQUESTED'
+              : state.pr.reviewDecision,
+        reviews: [
+          ...state.pr.reviews,
+          {
+            author: 'ada',
+            authorAvatarUrl: '',
+            state: mappedState,
+            body: input.body,
+            submittedAt: Date.now(),
+            url: '',
+          },
+        ],
+      }
+      return state.pr
+    }),
+    setPullRequestState: vi.fn(async (_repo, number, nextState) => {
+      if (state.pr.state === 'merged') {
+        throw new Error(`Pull request #${number} is already merged and its state cannot be changed.`)
+      }
+      state.pr = { ...state.pr, number, state: nextState }
+      return state.pr
+    }),
+    markPullRequestReadyForReview: vi.fn(async (_repo, number) => {
+      if (state.pr.state !== 'open') {
+        throw new Error(`Pull request #${number} is not open.`)
+      }
+      state.pr = { ...state.pr, number, draft: false }
+      return state.pr
+    }),
     mergePullRequest: vi.fn(async (_repo, _number, _input) => {
       state.pr = { ...state.pr, state: 'merged' }
       return state.pr
@@ -374,9 +458,19 @@ describe('OpenGit bot tool policy and registration', () => {
     expect(registry.get('search_repositories')).toBeUndefined()
     expect(OPENGIT_READ_TOOL_NAMES).not.toContain('search_repositories')
     expect(OPENGIT_READ_TOOL_NAMES).toContain('get_repository_info')
+    expect(OPENGIT_READ_TOOL_NAMES).toContain('list_pull_requests')
+    expect(OPENGIT_READ_TOOL_NAMES).toContain('view_pull_request')
     expect(OPENGIT_READ_TOOL_NAMES).toContain('list_workflow_runs')
     expect(OPENGIT_READ_TOOL_NAMES).toContain('view_workflow_run')
-    expect(OPENGIT_READ_TOOL_NAMES).toHaveLength(12)
+    expect(OPENGIT_READ_TOOL_NAMES).toHaveLength(13)
+
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('create_pull_request')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('comment_on_pull_request')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('review_pull_request')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('set_pull_request_state')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('mark_pull_request_ready_for_review')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('merge_pull_request')
+    expect(OPENGIT_ACTION_TOOL_NAMES).toHaveLength(14)
 
     for (const name of OPENGIT_READ_TOOL_NAMES) {
       const entry = registry.get(name)
@@ -395,6 +489,8 @@ describe('OpenGit bot tool policy and registration', () => {
     }
 
     const toolSet = registry.buildSessionToolSet({ botId: 'b1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('list_pull_requests')
+    expect(toolSet.readOnlyTools).toContain('list_pull_requests')
     expect(toolSet.activeTools).toContain('list_workflow_runs')
     expect(toolSet.activeTools).toContain('view_workflow_run')
     expect(toolSet.readOnlyTools).toContain('list_workflow_runs')
@@ -406,6 +502,9 @@ describe('OpenGit bot tool policy and registration', () => {
       expect(entry?.approval).toBe('none')
       expect(entry?.mutating).toBe(true)
       expect(entry?.readOnlySafe).toBe(false)
+      expect(isToolAllowedByPermissions(WORKFLOW_DEFAULT_PERMISSIONS, name, 'opengit-action')).toBe(false)
+      expect(toolSet.activeTools).toContain(name)
+      expect(toolSet.readOnlyTools).not.toContain(name)
 
       if (entry?.kind === 'custom') {
         expect(entry.tool.description).not.toMatch(/requires.*approval|approval required/i)
@@ -1061,6 +1160,220 @@ describe('opengit-read tools', () => {
     const pr = await registry.executeTool('view_pull_request', { repoPath: dir, number: 12 }, ctx)
     expect(pr.text).toContain('GitHub PR #12: Add bot tools')
     expect(pr.text).toContain('squash, merge')
+  })
+
+  it('list_pull_requests lists PRs by state and filter, formats fields, handles empty/truncation/errors/abort, and emits zero audits', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx()
+
+    // Tool metadata & argument summary.
+    const entry = registry.get('list_pull_requests')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'list_pull_requests',
+      label: 'List pull requests',
+      category: 'opengit-read',
+      approval: 'none',
+      readOnlySafe: true,
+      mutating: false,
+    })
+    expect(registry.summarizeTool('list_pull_requests', { repoPath: dir, state: 'merged', filter: 'author:alice' })).toBe(
+      `${path.basename(dir)} merged author:alice`,
+    )
+
+    const updatedAt = Date.parse('2026-12-26T11:30:00.000Z')
+    const openPr = makePullRequest({
+      number: 12,
+      title: 'Add bot tools',
+      state: 'open',
+      draft: false,
+      author: 'alice',
+      head: { label: 'feat/tools', ref: 'feat/tools', sha: 'a'.repeat(40), repo: 'demo' },
+      base: { label: 'main', ref: 'main', sha: 'b'.repeat(40), repo: 'demo' },
+      reviewDecision: 'APPROVED',
+      checks: 'SUCCESS',
+      updatedAt,
+      url: 'https://github.com/octocat/demo/pull/12',
+    })
+    const draftPr = makePullRequest({
+      number: 13,
+      title: 'WIP draft refactor',
+      state: 'open',
+      draft: true,
+      author: 'bob',
+      head: { label: 'wip/refactor', ref: 'wip/refactor', sha: 'c'.repeat(40), repo: 'demo' },
+      base: { label: 'main', ref: 'main', sha: 'b'.repeat(40), repo: 'demo' },
+      reviewDecision: '',
+      checks: 'PENDING',
+      updatedAt,
+      url: 'https://github.com/octocat/demo/pull/13',
+    })
+    const closedPr = makePullRequest({
+      number: 10,
+      title: 'Abandoned prototype',
+      state: 'closed',
+      draft: false,
+      author: 'carol',
+      head: { label: 'old/proto', ref: 'old/proto', sha: 'd'.repeat(40), repo: 'demo' },
+      base: { label: 'main', ref: 'main', sha: 'b'.repeat(40), repo: 'demo' },
+      reviewDecision: '',
+      checks: 'NONE',
+      updatedAt,
+      url: 'https://github.com/octocat/demo/pull/10',
+    })
+    const mergedPr = makePullRequest({
+      number: 9,
+      title: 'Ship release',
+      state: 'merged',
+      draft: false,
+      author: 'dana',
+      head: { label: 'release/1.0', ref: 'release/1.0', sha: 'e'.repeat(40), repo: 'demo' },
+      base: { label: 'main', ref: 'main', sha: 'b'.repeat(40), repo: 'demo' },
+      reviewDecision: 'APPROVED',
+      checks: 'SUCCESS',
+      updatedAt,
+      url: 'https://github.com/octocat/demo/pull/9',
+    })
+    github.state.pullRequests = [openPr, draftPr, closedPr, mergedPr]
+
+    // Default state ('open') and no filter.
+    const openRes = await registry.executeTool('list_pull_requests', { repoPath: dir }, ctx)
+    expect(openRes.isError).toBeFalsy()
+    expect(github.listPullRequests).toHaveBeenLastCalledWith(dir, 'open', undefined)
+    expect(openRes.text).toContain('Pull requests (2, state: open):')
+    expect(openRes.text).toContain('- #12 [open] Add bot tools')
+    expect(openRes.text).toContain('author: alice | branches: feat/tools -> main | review: APPROVED | checks: SUCCESS | updated: 2026-12-26T11:30:00.000Z')
+    expect(openRes.text).toContain('url: https://github.com/octocat/demo/pull/12')
+    expect(openRes.text).toContain('- #13 [open, draft] WIP draft refactor')
+    expect(openRes.text).toContain('author: bob | branches: wip/refactor -> main | checks: PENDING')
+    expect(openRes.details).toEqual({
+      repoPath: dir,
+      state: 'open',
+      filter: null,
+      count: 2,
+      pullRequests: [openPr, draftPr],
+    })
+
+    // Explicit closed and merged states + search filter forwarding.
+    const closedRes = await registry.executeTool('list_pull_requests', { repoPath: dir, state: 'closed' }, ctx)
+    expect(closedRes.isError).toBeFalsy()
+    expect(github.listPullRequests).toHaveBeenLastCalledWith(dir, 'closed', undefined)
+    expect(closedRes.text).toContain('#10 [closed] Abandoned prototype')
+    expect(closedRes.text).not.toContain('checks: NONE')
+
+    const mergedRes = await registry.executeTool(
+      'list_pull_requests',
+      { repoPath: dir, state: 'merged', filter: 'author:dana label:release' },
+      ctx,
+    )
+    expect(mergedRes.isError).toBeFalsy()
+    expect(github.listPullRequests).toHaveBeenLastCalledWith(dir, 'merged', 'author:dana label:release')
+    expect(mergedRes.text).toContain('Pull requests (1, state: merged, filter: author:dana label:release):')
+    expect(mergedRes.text).toContain('#9 [merged] Ship release')
+    expect(mergedRes.details).toMatchObject({
+      repoPath: dir,
+      state: 'merged',
+      filter: 'author:dana label:release',
+      count: 1,
+    })
+
+    // Empty states (with and without filter).
+    vi.mocked(github.listPullRequests).mockResolvedValueOnce([])
+    const emptyPlain = await registry.executeTool('list_pull_requests', { repoPath: dir, state: 'open' }, ctx)
+    expect(emptyPlain.isError).toBeFalsy()
+    expect(emptyPlain.text).toContain('No pull requests found (state: open)')
+    expect(emptyPlain.details).toEqual({ repoPath: dir, state: 'open', filter: null, count: 0, pullRequests: [] })
+
+    vi.mocked(github.listPullRequests).mockResolvedValueOnce([])
+    const emptyFiltered = await registry.executeTool('list_pull_requests', { repoPath: dir, filter: 'author:nobody' }, ctx)
+    expect(emptyFiltered.isError).toBeFalsy()
+    expect(emptyFiltered.text).toContain('No pull requests matched "author:nobody"')
+
+    // Truncation for large lists.
+    vi.mocked(github.listPullRequests).mockResolvedValueOnce(
+      Array.from({ length: 150 }, (_, idx) =>
+        makePullRequest({ number: 500 + idx, title: `Large PR batch item ${idx}` }),
+      ),
+    )
+    const truncatedRes = await registry.executeTool('list_pull_requests', { repoPath: dir }, ctx)
+    expect(truncatedRes.isError).toBeFalsy()
+    expect(truncatedRes.text).toContain('[truncated]')
+    expect((truncatedRes.details as { count: number }).count).toBe(150)
+
+    // Validation errors.
+    expect((await registry.executeTool('list_pull_requests', {}, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_pull_requests', { repoPath: '   ' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_pull_requests', { repoPath: dir, state: 'all' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_pull_requests', { repoPath: dir, state: 'bogus' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_pull_requests', { repoPath: dir, filter: 123 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('list_pull_requests', { repoPath: dir, filter: 'bad\0filter' }, ctx)).isError).toBe(true)
+
+    // Disconnected GitHub / non-GitHub repo / missing integration.
+    vi.mocked(github.connection).mockResolvedValueOnce({
+      ready: false,
+      reason: 'Available for repositories on GitHub.',
+      slug: null,
+      login: '',
+    })
+    const nonGh = await registry.executeTool('list_pull_requests', { repoPath: dir }, ctx)
+    expect(nonGh.isError).toBe(true)
+    expect(nonGh.text).toContain('Available for repositories on GitHub.')
+
+    vi.mocked(github.connection).mockResolvedValueOnce({ ready: false, reason: '', slug: 'octocat/demo', login: '' })
+    const disconnectedFallback = await registry.executeTool('list_pull_requests', { repoPath: dir }, ctx)
+    expect(disconnectedFallback.isError).toBe(true)
+    expect(disconnectedFallback.text).toContain(`GitHub is not connected for ${dir}.`)
+
+    const noGhRegistry = new BotToolRegistry()
+    registerOpenGitBotTools(noGhRegistry, { repos, git, app: makeStubApp() })
+    const noGhRes = await noGhRegistry.executeTool('list_pull_requests', { repoPath: dir }, ctx)
+    expect(noGhRes.isError).toBe(true)
+    expect(noGhRes.text).toContain('GitHub integration is not available.')
+
+    // Abort before and mid-call.
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const abortBefore = await registry.executeTool('list_pull_requests', { repoPath: dir }, makeCtx({ signal: preAborted.signal }))
+    expect(abortBefore.details).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const listCallsBefore = vi.mocked(github.listPullRequests).mock.calls.length
+    vi.mocked(github.connection).mockImplementationOnce(async () => {
+      midAbort.abort()
+      return { ready: true, reason: '', slug: 'octocat/demo', login: 'ada' }
+    })
+    const abortMid = await registry.executeTool('list_pull_requests', { repoPath: dir }, makeCtx({ signal: midAbort.signal }))
+    expect(abortMid.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(github.listPullRequests).mock.calls.length).toBe(listCallsBefore)
+
+    // Workflow execution under default `opengit-read:*` permissions succeeds.
+    const wfRes = await registry.executeCatalogTool(
+      'list_pull_requests',
+      { repoPath: dir },
+      {
+        actor: {
+          kind: 'workflow',
+          workflowId: 'wf-1',
+          workflowName: 'PR Audit',
+          runId: 'run-1',
+          authorKind: 'user',
+          authorBotId: null,
+          runAsBotId: null,
+        },
+        profileIdentity: ctx.profileIdentity,
+      },
+      { allowedPermissions: [...WORKFLOW_DEFAULT_PERMISSIONS], enforceWorkflowEligible: true },
+    )
+    expect(wfRes.isError).toBeFalsy()
+    expect(wfRes.text).toContain('#12 [open] Add bot tools')
+
+    // Zero mutating audit entries emitted.
+    expect(activityLog('bot')).toHaveLength(0)
   })
 
   it('returns clear errors when no forge is connected or matched forge is signed out', async () => {
@@ -1957,5 +2270,384 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     const abortMid = await registry.executeTool('delete_issue', { repoPath: dir, issue: 7 }, makeCtx({ signal: midAbort.signal }))
     expect(abortMid.details).toMatchObject({ aborted: true })
     expect(vi.mocked(github.deleteIssue).mock.calls.length).toBe(deleteCallsBefore)
+  })
+
+  it('create_pull_request validates inputs, forwards optional fields, handles errors/abort, and audits scope:bot', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'pr-bot', botName: 'PR Bot' })
+
+    // Parameter validation.
+    expect((await registry.executeTool('create_pull_request', { title: 'T', head: 'h', base: 'main' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: '  ', head: 'h', base: 'main' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: '', base: 'main' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: ' ' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main', body: 42 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main', draft: 'yes' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main', reviewers: 'alice' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main', assignees: [1] }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main', labels: [null] }, ctx)).isError).toBe(true)
+
+    clearActivity('bot')
+
+    // Minimal call uses default body: '' and draft: false.
+    const minimal = await registry.executeTool(
+      'create_pull_request',
+      { repoPath: dir, title: 'Minimal PR', head: 'feat/minimal', base: 'main' },
+      ctx,
+    )
+    expect(minimal.isError).toBeFalsy()
+    expect(github.createPullRequest).toHaveBeenLastCalledWith(dir, {
+      title: 'Minimal PR',
+      head: 'feat/minimal',
+      base: 'main',
+      body: '',
+      draft: false,
+    })
+    expect(minimal.text).toContain('Created GitHub PR #101 [open]: Minimal PR (feat/minimal -> main)')
+    expect(minimal.text).toContain('https://github.com/octocat/demo/pull/101')
+    expect(minimal.details).toMatchObject({ repoPath: dir, pullRequest: { number: 101, title: 'Minimal PR', draft: false } })
+
+    // Full call forwards body, draft, reviewers, assignees, labels.
+    const full = await registry.executeTool(
+      'create_pull_request',
+      {
+        repoPath: dir,
+        title: 'Full PR',
+        head: 'feat/full',
+        base: 'main',
+        body: 'Implements feature.',
+        draft: true,
+        reviewers: ['alice', 'bob', 'Alice'],
+        assignees: ['carol'],
+        labels: ['enhancement', 'ci'],
+      },
+      ctx,
+    )
+    expect(full.isError).toBeFalsy()
+    expect(github.createPullRequest).toHaveBeenLastCalledWith(dir, {
+      title: 'Full PR',
+      head: 'feat/full',
+      base: 'main',
+      body: 'Implements feature.',
+      draft: true,
+      reviewers: ['alice', 'bob'],
+      assignees: ['carol'],
+      labels: ['enhancement', 'ci'],
+    })
+    expect(full.text).toContain('Created GitHub PR #101 [open, draft]: Full PR')
+
+    // Bot-attributed audit entries.
+    const entries = activityLog('bot')
+    expect(entries).toHaveLength(2)
+    expect(entries[0]).toMatchObject({
+      scope: 'bot',
+      botId: 'pr-bot',
+      label: 'Bot (PR Bot): Create pull request',
+      repoPath: path.normalize(dir),
+      ok: true,
+    })
+    expect(entries[0]?.detail).toContain('PR #101')
+    expect(entries[0]?.detail).toContain('Minimal PR')
+
+    // Disconnected / error propagation.
+    vi.mocked(github.connection).mockResolvedValueOnce({ ready: false, reason: 'Sign in required.', slug: 'octocat/demo', login: '' })
+    const disconnected = await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main' }, ctx)
+    expect(disconnected.isError).toBe(true)
+    expect(disconnected.text).toContain('Sign in required.')
+
+    vi.mocked(github.createPullRequest).mockRejectedValueOnce(new Error('Validation Failed: No commits between main and h'))
+    const failed = await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main' }, ctx)
+    expect(failed.isError).toBe(true)
+    expect(failed.text).toContain('No commits between main and h')
+    expect(activityLog('bot').at(-1)?.ok).toBe(false)
+
+    // Abort handling (pre-aborted and mid-call).
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      (await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main' }, makeCtx({ signal: preAborted.signal }))).details,
+    ).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const callsBefore = vi.mocked(github.createPullRequest).mock.calls.length
+    vi.mocked(github.connection).mockImplementationOnce(async () => {
+      midAbort.abort()
+      return { ready: true, reason: '', slug: 'octocat/demo', login: 'ada' }
+    })
+    const abortMid = await registry.executeTool('create_pull_request', { repoPath: dir, title: 'T', head: 'h', base: 'main' }, makeCtx({ signal: midAbort.signal }))
+    expect(abortMid.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(github.createPullRequest).mock.calls.length).toBe(callsBefore)
+  })
+
+  it('comment_on_pull_request validates inputs, posts comment, returns updated details, handles errors/abort, and audits scope:bot', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'pr-bot', botName: 'PR Bot' })
+
+    expect((await registry.executeTool('comment_on_pull_request', { number: 12, body: 'hi' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('comment_on_pull_request', { repoPath: dir, number: 0, body: 'hi' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('comment_on_pull_request', { repoPath: dir, number: -1, body: 'hi' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('comment_on_pull_request', { repoPath: dir, number: 12, body: '   ' }, ctx)).isError).toBe(true)
+
+    clearActivity('bot')
+
+    const res = await registry.executeTool(
+      'comment_on_pull_request',
+      { repoPath: dir, number: 12, body: 'Thanks for the PR!' },
+      ctx,
+    )
+    expect(res.isError).toBeFalsy()
+    expect(github.commentOnPullRequest).toHaveBeenCalledWith(dir, 12, 'Thanks for the PR!')
+    expect(res.text).toContain('Commented on GitHub PR #12 [open]: Add bot tools')
+    expect(res.text).toContain('1 comment')
+    expect(res.details).toMatchObject({
+      repoPath: dir,
+      number: 12,
+      pullRequest: { number: 12, comments: [{ body: 'Thanks for the PR!' }] },
+    })
+
+    const audit = activityLog('bot')
+    expect(audit).toHaveLength(1)
+    expect(audit[0]).toMatchObject({
+      scope: 'bot',
+      botId: 'pr-bot',
+      label: 'Bot (PR Bot): Comment on pull request',
+      repoPath: path.normalize(dir),
+      ok: true,
+    })
+
+    vi.mocked(github.commentOnPullRequest).mockRejectedValueOnce(new Error('There is no pull request #999 on octocat/demo.'))
+    const missing = await registry.executeTool('comment_on_pull_request', { repoPath: dir, number: 999, body: 'hi' }, ctx)
+    expect(missing.isError).toBe(true)
+    expect(missing.text).toContain('#999')
+    expect(activityLog('bot').at(-1)?.ok).toBe(false)
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      (await registry.executeTool('comment_on_pull_request', { repoPath: dir, number: 12, body: 'hi' }, makeCtx({ signal: preAborted.signal }))).details,
+    ).toMatchObject({ aborted: true })
+  })
+
+  it('review_pull_request enforces body rules per event, submits APPROVE/REQUEST_CHANGES/COMMENT, and audits scope:bot', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'reviewer-bot', botName: 'Reviewer Bot' })
+
+    const entry = registry.get('review_pull_request')
+    expect(entry?.kind).toBe('custom')
+    if (entry?.kind === 'custom') {
+      expect(entry.tool.description).toMatch(/submitted GitHub review/i)
+      expect(entry.tool.description).toMatch(/conversation comment/i)
+    }
+
+    // Validation errors: missing/invalid params and required non-empty body for REQUEST_CHANGES & COMMENT.
+    expect((await registry.executeTool('review_pull_request', { number: 12, event: 'APPROVE' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('review_pull_request', { repoPath: dir, number: 0, event: 'APPROVE' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'DISMISS' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'APPROVE', body: 123 }, ctx)).isError).toBe(true)
+    const missingRcBody = await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'REQUEST_CHANGES' }, ctx)
+    expect(missingRcBody.isError).toBe(true)
+    expect(missingRcBody.text).toContain('REQUEST_CHANGES')
+    const emptyRcBody = await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'REQUEST_CHANGES', body: '   ' }, ctx)
+    expect(emptyRcBody.isError).toBe(true)
+    const missingCommentBody = await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'COMMENT' }, ctx)
+    expect(missingCommentBody.isError).toBe(true)
+    expect(missingCommentBody.text).toContain('COMMENT')
+    const emptyCommentBody = await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'COMMENT', body: '\n\t' }, ctx)
+    expect(emptyCommentBody.isError).toBe(true)
+
+    clearActivity('bot')
+
+    // APPROVE without body passes body: ''.
+    const approveBare = await registry.executeTool(
+      'review_pull_request',
+      { repoPath: dir, number: 12, event: 'APPROVE' },
+      ctx,
+    )
+    expect(approveBare.isError).toBeFalsy()
+    expect(github.reviewPullRequest).toHaveBeenLastCalledWith(dir, 12, { event: 'APPROVE', body: '' })
+    expect(approveBare.text).toContain('Submitted APPROVE review on GitHub PR #12')
+    expect(approveBare.text).toContain('review: APPROVED')
+
+    // APPROVE with body.
+    const approveWithBody = await registry.executeTool(
+      'review_pull_request',
+      { repoPath: dir, number: 12, event: 'APPROVE', body: 'Looks great!' },
+      ctx,
+    )
+    expect(approveWithBody.isError).toBeFalsy()
+    expect(github.reviewPullRequest).toHaveBeenLastCalledWith(dir, 12, { event: 'APPROVE', body: 'Looks great!' })
+
+    // REQUEST_CHANGES with body.
+    const reqChanges = await registry.executeTool(
+      'review_pull_request',
+      { repoPath: dir, number: 12, event: 'REQUEST_CHANGES', body: 'Please add unit tests.' },
+      ctx,
+    )
+    expect(reqChanges.isError).toBeFalsy()
+    expect(github.reviewPullRequest).toHaveBeenLastCalledWith(dir, 12, {
+      event: 'REQUEST_CHANGES',
+      body: 'Please add unit tests.',
+    })
+    expect(reqChanges.text).toContain('Submitted REQUEST_CHANGES review on GitHub PR #12')
+    expect(reqChanges.text).toContain('review: CHANGES_REQUESTED')
+
+    // COMMENT with body.
+    const commentReview = await registry.executeTool(
+      'review_pull_request',
+      { repoPath: dir, number: 12, event: 'COMMENT', body: 'Small nit on naming.' },
+      ctx,
+    )
+    expect(commentReview.isError).toBeFalsy()
+    expect(github.reviewPullRequest).toHaveBeenLastCalledWith(dir, 12, {
+      event: 'COMMENT',
+      body: 'Small nit on naming.',
+    })
+    expect(commentReview.details).toMatchObject({
+      repoPath: dir,
+      number: 12,
+      event: 'COMMENT',
+      pullRequest: { number: 12 },
+    })
+
+    const audit = activityLog('bot')
+    expect(audit).toHaveLength(4)
+    expect(audit.map((a) => a.detail)).toEqual([
+      'PR #12 (APPROVE)',
+      'PR #12 (APPROVE)',
+      'PR #12 (REQUEST_CHANGES)',
+      'PR #12 (COMMENT)',
+    ])
+    expect(audit.every((a) => a.scope === 'bot' && a.botId === 'reviewer-bot' && a.ok)).toBe(true)
+
+    // Error propagation & abort.
+    vi.mocked(github.reviewPullRequest).mockRejectedValueOnce(new Error('Can not approve your own pull request'))
+    const selfApprove = await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'APPROVE' }, ctx)
+    expect(selfApprove.isError).toBe(true)
+    expect(selfApprove.text).toContain('Can not approve your own pull request')
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      (await registry.executeTool('review_pull_request', { repoPath: dir, number: 12, event: 'APPROVE' }, makeCtx({ signal: preAborted.signal }))).details,
+    ).toMatchObject({ aborted: true })
+  })
+
+  it('set_pull_request_state closes/reopens PRs, surfaces merged errors clearly, handles abort, and audits scope:bot', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'triage-bot', botName: 'Triage Bot' })
+
+    // Parameter validation.
+    expect((await registry.executeTool('set_pull_request_state', { number: 12, state: 'closed' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 0, state: 'closed' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: 'merged' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: '' }, ctx)).isError).toBe(true)
+
+    clearActivity('bot')
+
+    const closed = await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: 'closed' }, ctx)
+    expect(closed.isError).toBeFalsy()
+    expect(github.setPullRequestState).toHaveBeenLastCalledWith(dir, 12, 'closed')
+    expect(closed.text).toContain('Closed GitHub PR #12 [closed]')
+    expect(closed.details).toMatchObject({ repoPath: dir, number: 12, state: 'closed', pullRequest: { state: 'closed' } })
+
+    const reopened = await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: 'open' }, ctx)
+    expect(reopened.isError).toBeFalsy()
+    expect(github.setPullRequestState).toHaveBeenLastCalledWith(dir, 12, 'open')
+    expect(reopened.text).toContain('Reopened GitHub PR #12 [open]')
+    expect(reopened.details).toMatchObject({ repoPath: dir, number: 12, state: 'open', pullRequest: { state: 'open' } })
+
+    // Merged PR error surfaces clearly and audits failure.
+    github.state.pr = { ...github.state.pr, state: 'merged' }
+    const reopenMerged = await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: 'open' }, ctx)
+    expect(reopenMerged.isError).toBe(true)
+    expect(reopenMerged.text).toContain('already merged')
+
+    const audit = activityLog('bot')
+    expect(audit).toHaveLength(3)
+    expect(audit[0]).toMatchObject({ scope: 'bot', botId: 'triage-bot', ok: true, detail: 'PR #12 -> closed' })
+    expect(audit[1]).toMatchObject({ scope: 'bot', botId: 'triage-bot', ok: true, detail: 'PR #12 -> open' })
+    expect(audit[2]).toMatchObject({ scope: 'bot', botId: 'triage-bot', ok: false })
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      (await registry.executeTool('set_pull_request_state', { repoPath: dir, number: 12, state: 'closed' }, makeCtx({ signal: preAborted.signal }))).details,
+    ).toMatchObject({ aborted: true })
+  })
+
+  it('mark_pull_request_ready_for_review promotes drafts, stays idempotent for ready PRs, rejects non-open PRs, and audits scope:bot', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'release-bot', botName: 'Release Bot' })
+
+    expect((await registry.executeTool('mark_pull_request_ready_for_review', { number: 12 }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('mark_pull_request_ready_for_review', { repoPath: dir, number: -5 }, ctx)).isError).toBe(true)
+
+    clearActivity('bot')
+
+    // Draft -> ready for review.
+    github.state.pr = makePullRequest({ number: 12, state: 'open', draft: true })
+    const promoted = await registry.executeTool('mark_pull_request_ready_for_review', { repoPath: dir, number: 12 }, ctx)
+    expect(promoted.isError).toBeFalsy()
+    expect(github.markPullRequestReadyForReview).toHaveBeenLastCalledWith(dir, 12)
+    expect(promoted.text).toContain('GitHub PR #12 is ready for review')
+    expect(promoted.details).toMatchObject({
+      repoPath: dir,
+      number: 12,
+      ready: true,
+      pullRequest: { number: 12, state: 'open', draft: false },
+    })
+
+    // Already ready open PR (idempotent).
+    const alreadyReady = await registry.executeTool('mark_pull_request_ready_for_review', { repoPath: dir, number: 12 }, ctx)
+    expect(alreadyReady.isError).toBeFalsy()
+    expect(alreadyReady.details).toMatchObject({ ready: true })
+
+    // Closed / merged PR rejects cleanly.
+    github.state.pr = makePullRequest({ number: 12, state: 'closed', draft: true })
+    const closedErr = await registry.executeTool('mark_pull_request_ready_for_review', { repoPath: dir, number: 12 }, ctx)
+    expect(closedErr.isError).toBe(true)
+    expect(closedErr.text).toContain('not open')
+
+    const audit = activityLog('bot')
+    expect(audit).toHaveLength(3)
+    expect(audit[0]).toMatchObject({
+      scope: 'bot',
+      botId: 'release-bot',
+      label: 'Bot (Release Bot): Mark pull request ready for review',
+      repoPath: path.normalize(dir),
+      ok: true,
+    })
+    expect(audit[2]).toMatchObject({ ok: false })
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    expect(
+      (await registry.executeTool('mark_pull_request_ready_for_review', { repoPath: dir, number: 12 }, makeCtx({ signal: preAborted.signal }))).details,
+    ).toMatchObject({ aborted: true })
   })
 })
