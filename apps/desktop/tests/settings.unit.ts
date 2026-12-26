@@ -1,21 +1,29 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   addLiveServerRoot,
   AUTO_FETCH_INTERVALS,
   DEFAULT_AI_WINDOWS_SHELL_TOOL,
   DEFAULT_BOTS_SETTINGS,
   DEFAULT_SETTINGS,
+  DEFAULT_USER_CONTEXT_SETTINGS,
+  DEFAULT_USER_CONTEXT_TIMEZONE,
   effectivePiShellTool,
   findLiveServerRoots,
+  listIanaTimezones,
   LIVE_SERVER_PREFERRED_PORT,
   liveServerInstanceKey,
   liveServerRootsFor,
   mergeSettings,
   normalizeAiSettings,
   normalizeBotsSettings,
+  normalizeIanaTimezone,
   normalizeLiveServerRoot,
   normalizeLiveServerRoots,
+  normalizeUserContextName,
+  normalizeUserContextSettings,
   removeLiveServerRoot,
+  resolveSystemTimezone,
+  USER_CONTEXT_NAME_MAX_CHARS,
   validAutoFetchInterval,
   validWindowsShellTool,
 } from '@shared/settings'
@@ -338,5 +346,129 @@ describe('profile-level bots idle compaction settings', () => {
       },
     })
     expect(invalid.bots).toEqual(adjustedThreshold.bots)
+  })
+})
+
+describe('profile-level user context settings', () => {
+  it('defaults missing userContext to blank name and resolved system IANA timezone (or UTC)', () => {
+    const detected = resolveSystemTimezone()
+    expect(normalizeIanaTimezone(detected)).toBe(detected)
+    expect(DEFAULT_USER_CONTEXT_SETTINGS).toEqual({ name: '', timezone: detected })
+    expect(DEFAULT_SETTINGS.userContext).toEqual(DEFAULT_USER_CONTEXT_SETTINGS)
+    expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: detected })
+    expect(normalizeUserContextSettings(null)).toEqual({ name: '', timezone: detected })
+    expect(normalizeUserContextSettings('invalid')).toEqual({ name: '', timezone: detected })
+    expect(normalizeUserContextSettings([])).toEqual({ name: '', timezone: detected })
+  })
+
+  it('falls back to UTC when system timezone cannot be resolved via Intl', () => {
+    const spy = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(() => {
+      throw new Error('Intl unavailable')
+    })
+    try {
+      expect(resolveSystemTimezone()).toBe(DEFAULT_USER_CONTEXT_TIMEZONE)
+      expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: 'UTC' })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('validates and canonicalizes IANA timezones while rejecting invalid values and raw offsets', () => {
+    expect(normalizeIanaTimezone('UTC')).toBe('UTC')
+    expect(normalizeIanaTimezone('utc')).toBe('UTC')
+    expect(normalizeIanaTimezone('Etc/UTC')).toBe('UTC')
+    expect(normalizeIanaTimezone('America/New_York')).toBe('America/New_York')
+    expect(normalizeIanaTimezone('  america/new_york  ')).toBe('America/New_York')
+    expect(normalizeIanaTimezone('US/Eastern')).toBe('America/New_York')
+    expect(normalizeIanaTimezone('Pacific/Auckland')).toBe('Pacific/Auckland')
+
+    expect(normalizeIanaTimezone('')).toBeNull()
+    expect(normalizeIanaTimezone('   ')).toBeNull()
+    expect(normalizeIanaTimezone('Mars/Olympus')).toBeNull()
+    expect(normalizeIanaTimezone('Invalid/Timezone')).toBeNull()
+    expect(normalizeIanaTimezone('+05:00')).toBeNull()
+    expect(normalizeIanaTimezone('-0400')).toBeNull()
+    expect(normalizeIanaTimezone('America/New York')).toBeNull()
+    expect(normalizeIanaTimezone('UTC\n')).toBeNull()
+    expect(normalizeIanaTimezone('UTC\x00')).toBeNull()
+    expect(normalizeIanaTimezone(null)).toBeNull()
+    expect(normalizeIanaTimezone(123)).toBeNull()
+
+    const detected = resolveSystemTimezone()
+    expect(normalizeUserContextSettings({ name: 'Ada', timezone: 'Mars/Olympus' })).toEqual({
+      name: 'Ada',
+      timezone: detected,
+    })
+    expect(normalizeUserContextSettings({ timezone: '+05:00' })).toEqual({
+      name: '',
+      timezone: detected,
+    })
+  })
+
+  it('normalizes user display name as trimmed single-line text with length cap and blank allowed', () => {
+    expect(normalizeUserContextName('')).toBe('')
+    expect(normalizeUserContextName('   \t\n  ')).toBe('')
+    expect(normalizeUserContextName('  Ada Lovelace  ')).toBe('Ada Lovelace')
+    expect(normalizeUserContextName('Ada\r\nLovelace\nIII')).toBe('Ada Lovelace III')
+    expect(normalizeUserContextName('Ada\u0000\u0007\u001FLovelace')).toBe('AdaLovelace')
+    expect(normalizeUserContextName(42)).toBe('')
+
+    const longName = `${'A'.repeat(USER_CONTEXT_NAME_MAX_CHARS + 25)}`
+    expect(normalizeUserContextName(longName)).toBe('A'.repeat(USER_CONTEXT_NAME_MAX_CHARS))
+  })
+
+  it('preserves a valid stored timezone and name across unrelated settings merges and explicit overrides', () => {
+    const saved = mergeSettings(DEFAULT_SETTINGS, {
+      userContext: { name: '  Grace Hopper  ', timezone: 'America/New_York' },
+    })
+    expect(saved.userContext).toEqual({
+      name: 'Grace Hopper',
+      timezone: 'America/New_York',
+    })
+
+    // Unrelated updates must not reset stored timezone or name.
+    const afterUnrelated = mergeSettings(saved, {
+      wordDiff: false,
+      bots: { resumeCompactIdleMs: 15 * 60_000 },
+    })
+    expect(afterUnrelated.userContext).toEqual({
+      name: 'Grace Hopper',
+      timezone: 'America/New_York',
+    })
+
+    // Partial userContext patch keeps the other field intact.
+    const renamedOnly = mergeSettings(afterUnrelated, {
+      userContext: { name: 'Grace' },
+    })
+    expect(renamedOnly.userContext).toEqual({
+      name: 'Grace',
+      timezone: 'America/New_York',
+    })
+
+    // Invalid timezone patch preserves prior valid stored timezone.
+    const invalidPatch = mergeSettings(renamedOnly, {
+      userContext: { timezone: 'Mars/Olympus' },
+    })
+    expect(invalidPatch.userContext).toEqual({
+      name: 'Grace',
+      timezone: 'America/New_York',
+    })
+
+    // Explicit timezone override persists and blank name is allowed.
+    const explicitOverride = mergeSettings(invalidPatch, {
+      userContext: { name: '   ', timezone: 'Europe/London' },
+    })
+    expect(explicitOverride.userContext).toEqual({
+      name: '',
+      timezone: 'Europe/London',
+    })
+  })
+
+  it('lists selectable IANA timezones including UTC and any valid current stored timezone', () => {
+    const zones = listIanaTimezones('America/New_York')
+    expect(zones[0]).toBe('UTC')
+    expect(zones).toContain('America/New_York')
+    expect(zones).toContain(resolveSystemTimezone())
+    expect(new Set(zones).size).toBe(zones.length)
   })
 })

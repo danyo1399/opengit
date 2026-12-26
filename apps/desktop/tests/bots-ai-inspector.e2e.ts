@@ -252,9 +252,10 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     expect(responseStep2).toContain('No saved rules matched "architecture".')
     await page.keyboard.press('Escape')
 
-    // Toggle preference off in Preferences › Bots -> new turn does NOT record a 3rd exchange
+    // Toggle preference off in Preferences › Bots › Diagnostics -> new turn does NOT record a 3rd exchange
     await page.getByRole('button', { name: 'Preferences' }).first().click()
     await page.getByRole('button', { name: 'Bots', exact: true }).click()
+    await page.getByRole('tab', { name: 'Diagnostics', exact: true }).click()
     const toggle = page.getByTestId('bots-record-ai-exchanges')
     await toggle.waitFor()
     expect(await toggle.getAttribute('aria-checked')).toBe('true')

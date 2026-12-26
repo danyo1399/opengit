@@ -540,6 +540,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
+    initialUserContext: initialSettings.userContext,
     mcp,
     getProfileIdentity,
     toolCatalog,
@@ -632,6 +633,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         }
         if (patch.bots !== undefined) {
           bots.syncBotsSettings(settings.bots)
+        }
+        if (patch.userContext !== undefined) {
+          await bots.syncUserContext(settings.userContext).catch((error: unknown) => {
+            log.warn('could not refresh bots AGENTS.md after userContext update', { error })
+          })
         }
         if (patch.remoteWeb !== undefined) {
           await remoteWeb.applySettings(settings.remoteWeb)

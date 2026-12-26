@@ -12,7 +12,8 @@ import type {
   MessageOrigin,
   MessageQuote,
 } from './agentChat'
-import type { AiModelRef, AiReasoningEffort } from './types'
+import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
+import { normalizeUserContextSettings } from './userContext'
 
 export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
 
@@ -1518,6 +1519,7 @@ export interface BotAgentsMdData {
   maxSubBotDepth?: number
   model?: AiModelRef | null
   rules?: readonly BotPromptRule[]
+  userContext?: UserContextSettings
 }
 
 /**
@@ -1544,6 +1546,16 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     const normalizedAbout = aboutBody.endsWith('\n') ? aboutBody.slice(0, -1) : aboutBody
     sections.push(`## About\n\n${normalizedAbout}`)
   }
+  const userContext = normalizeUserContextSettings(bot.userContext)
+  const aboutUserLines = ['## About the user', '']
+  if (userContext.name) {
+    aboutUserLines.push(`- Name: ${userContext.name}`)
+  }
+  aboutUserLines.push(
+    `- Timezone: ${userContext.timezone}`,
+    '- Interpret dates and times in this timezone unless the user specifies another.',
+  )
+  sections.push(aboutUserLines.join('\n'))
   sections.push(
     `## Chat history\n\nYour conversation history is stored in the \`${BOT_CHAT_HISTORY_FILENAME}\` file in your home folder.`,
   )

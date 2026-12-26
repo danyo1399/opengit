@@ -375,8 +375,10 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       parentBotId: 'root-1',
       parentBotName: 'Root',
       model: { provider: 'standin', id: 'alt-model' },
+      userContext: { name: 'Dan', timezone: 'Pacific/Auckland' },
     })
     expect(child).toContain('parent: root-1')
+    expect(child).toContain('\n\n## About the user\n\n- Name: Dan\n- Timezone: Pacific/Auckland\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
     expect(child).toContain('\n\nYou are a sub-bot of "Root" (id: root-1).')
     expect(parseBotAgentsMd(child)).toEqual({
       id: 'child-1',

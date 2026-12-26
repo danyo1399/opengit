@@ -16,6 +16,7 @@ import {
   normalizeCustomTerminal,
   normalizeLeftPanelSettings,
   normalizePreviewFeatures,
+  normalizeUserContextSettings,
   themeBackgroundColor,
   validAutoFetchInterval,
   validIssuesScope,
@@ -36,10 +37,11 @@ const log = logger('settings')
 export { DEFAULT_SETTINGS }
 
 /** What is written to disk: provider API keys are encrypted when the OS provides a keychain. */
-type StoredSettings = Omit<AppSettings, 'ai' | 'agents' | 'bots' | 'remoteWeb'> & {
+type StoredSettings = Omit<AppSettings, 'ai' | 'agents' | 'bots' | 'userContext' | 'remoteWeb'> & {
   ai?: unknown
   agents?: Partial<AppSettings['agents']> & { piAccess?: unknown; terminal?: unknown }
   bots?: unknown
+  userContext?: unknown
   remoteWeb?: unknown
   /** Encrypted API keys by provider id. */
   providerKeysEncrypted?: Record<string, string>
@@ -94,7 +96,7 @@ export async function loadSettings(): Promise<AppSettings> {
       recordActivityError({ label: 'Settings', detail: 'Read settings file', error })
     }
   }
-  const { ai, agents, bots, remoteWeb, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
+  const { ai, agents, bots, userContext, remoteWeb, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
   const decryptedKeys: Record<string, string> = {}
   if (providerKeysEncrypted && typeof providerKeysEncrypted === 'object') {
     for (const [id, cipher] of Object.entries(providerKeysEncrypted)) {
@@ -146,6 +148,7 @@ export async function loadSettings(): Promise<AppSettings> {
       autoInstalledPlugins: normalizeAutoInstalledPlugins(cleanAgents.autoInstalledPlugins),
     },
     bots: normalizeBotsSettings(bots),
+    userContext: normalizeUserContextSettings(userContext),
     remoteWeb: normalizeRemoteWebSettings(remoteWeb),
   }
   return cache

@@ -516,6 +516,12 @@ export const useApp = create<AppState>()((set, get) => ({
       set({ settings })
       syncConflictChecks(current, settings, get().repoStores)
     } catch (error) {
+      if (savingSettings === queued) {
+        const current = get().settings
+        applyTheme(previous)
+        set({ settings: previous })
+        syncConflictChecks(current, previous, get().repoStores)
+      }
       toast('error', 'Could not save settings', errorMessage(error))
     } finally {
       pendingSettingsSaves--

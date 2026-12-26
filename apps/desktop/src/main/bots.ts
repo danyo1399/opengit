@@ -88,9 +88,10 @@ import {
   effectivePiShellTool,
   modelReasoningLevels,
   normalizeBotsSettings,
+  normalizeUserContextSettings,
   validReasoningEffort,
 } from '../shared/settings'
-import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents, BotsSettings } from '../shared/types'
+import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents, BotsSettings, UserContextSettings } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiExchangeTraceSink, PreparedAttachments } from './aiBackend'
 import { prepareBotAiExchangeInsert } from './botAiTrace'
@@ -270,6 +271,8 @@ export interface CreateBotsApiOptions {
   initialSettings?: AiSettings
   /** Profile-level idle compaction settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
   initialBotsSettings?: BotsSettings
+  /** Profile-level user context (optional display name and required IANA timezone). */
+  initialUserContext?: UserContextSettings
   /** Optional clock override for deterministic idle-threshold testing. */
   now?: () => number
   /** Resolve the active profile's git identity for `BotToolContext`. */
@@ -427,10 +430,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   clearPersistedAiExchanges: (botId?: string) => number
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
+  syncUserContext: (next: UserContextSettings) => Promise<void>
   shutdown: () => void
 } {
   let aiSettings: AiSettings | undefined = options.initialSettings
   let botsSettings: BotsSettings = normalizeBotsSettings(options.initialBotsSettings)
+  let userContext: UserContextSettings = normalizeUserContextSettings(options.initialUserContext)
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
@@ -711,6 +716,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       maxSubBotDepth,
       model: overrides && 'model' in overrides ? overrides.model : record.model,
       rules,
+      userContext,
     })
   }
 
@@ -4343,6 +4349,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           clearIdleTimer(live.botId)
         }
       }
+    },
+    async syncUserContext(next: UserContextSettings) {
+      const normalized = normalizeUserContextSettings(next, userContext)
+      if (normalized.name === userContext.name && normalized.timezone === userContext.timezone) {
+        return
+      }
+      userContext = normalized
+      if (closed) return
+      await startupRefresh
+      if (closed) return
+      await refreshAllAgentsMd()
     },
     shutdown() {
       closed = true

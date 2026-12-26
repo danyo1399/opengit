@@ -1272,3 +1272,163 @@
   flex-direction: column;
   gap: 2px;
 }
+
+/* Nested preferences tabs */
+.og-pref__tabs-wrap {
+  margin-top: 14px;
+}
+
+.og-pref__tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-pref__tab {
+  position: relative;
+  padding: 8px 12px;
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.og-pref__tab:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+}
+
+.og-pref__tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.og-pref__tab--active {
+  color: var(--text-strong);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+.og-pref__tabpanel {
+  margin-top: 8px;
+}
+
+.og-pref__tabpanel > .og-pref__group:first-child {
+  margin-top: 8px;
+}
+
+/* Searchable IANA timezone picker */
+.og-tz-picker {
+  position: relative;
+}
+
+.og-tz-picker__control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.og-tz-picker__input {
+  padding-right: 30px;
+}
+
+.og-tz-picker__toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-tz-picker__toggle:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+}
+
+.og-tz-picker__chevron {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.12s ease;
+}
+
+.og-tz-picker__chevron--open {
+  transform: rotate(180deg);
+}
+
+.og-tz-picker__menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated, var(--bg-panel));
+  box-shadow: var(--shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.32));
+}
+
+.og-tz-picker__option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.og-tz-picker__option--active {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.og-tz-picker__option--selected {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.og-tz-picker__option--selected.og-tz-picker__option--active {
+  background: var(--bg-selected);
+}
+
+.og-tz-picker__option-label {
+  min-width: 0;
+  flex: 1;
+}
+
+.og-tz-picker__check {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--accent);
+}
+
+.og-tz-picker__empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}

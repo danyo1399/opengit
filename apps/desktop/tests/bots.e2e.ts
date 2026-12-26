@@ -756,11 +756,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
 
-    // 2b. Configure global idle compaction settings in Preferences › Bots.
+    // 2b. Configure global idle compaction settings in Preferences › Bots › Idle compaction.
     await page.keyboard.press('ControlOrMeta+,')
     await page.getByTestId('preferences').waitFor()
     await page.getByRole('button', { name: 'Bots', exact: true }).click()
     await page.getByTestId('preferences-bots').waitFor()
+    await page.getByRole('tab', { name: 'Idle compaction', exact: true }).click()
 
     const thresholdInput = page.getByTestId('bots-idle-threshold-minutes')
     const floorInput = page.getByTestId('bots-idle-min-tokens')

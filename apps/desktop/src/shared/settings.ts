@@ -21,8 +21,20 @@ import type {
   PreviewFeatureSettings,
   RemoteWebSettings,
   ThemeId,
+  UserContextSettings,
 } from './types'
 import { DEFAULT_REMOTE_WEB_SETTINGS, normalizeRemoteWebSettings } from './remoteWeb'
+import {
+  DEFAULT_USER_CONTEXT_SETTINGS,
+  DEFAULT_USER_CONTEXT_TIMEZONE,
+  USER_CONTEXT_NAME_MAX_CHARS,
+  defaultUserContextSettings,
+  listIanaTimezones,
+  normalizeIanaTimezone,
+  normalizeUserContextName,
+  normalizeUserContextSettings,
+  resolveSystemTimezone,
+} from './userContext'
 import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
@@ -35,17 +47,29 @@ import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } f
 export {
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
   DEFAULT_REMOTE_WEB_SETTINGS,
+  DEFAULT_USER_CONTEXT_SETTINGS,
+  DEFAULT_USER_CONTEXT_TIMEZONE,
+  USER_CONTEXT_NAME_MAX_CHARS,
+  defaultUserContextSettings,
+  listIanaTimezones,
   normalizeAiPromptOverrides,
+  normalizeIanaTimezone,
   normalizeIgnoredArtifactPatterns,
   normalizeRemoteWebSettings,
+  normalizeUserContextName,
+  normalizeUserContextSettings,
+  resolveSystemTimezone,
 }
 
 /** A settings update: every part is optional, including the nested groups. */
-export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'remoteWeb' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
+export type SettingsPatch = Partial<
+  Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'userContext' | 'remoteWeb' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>
+> & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
   agents?: Partial<AgentSettings>
   bots?: Partial<BotsSettings>
+  userContext?: Partial<UserContextSettings>
   remoteWeb?: Partial<RemoteWebSettings>
   customTerminal?: Partial<CustomTerminalConfig>
   previewFeatures?: Partial<PreviewFeatureSettings>
@@ -102,6 +126,10 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ...(patch.leftPanel ?? {}),
   })
   const bots = patch.bots !== undefined ? normalizeBotsSettings(patch.bots, current.bots) : current.bots
+  const userContext =
+    patch.userContext !== undefined
+      ? normalizeUserContextSettings(patch.userContext, current.userContext)
+      : normalizeUserContextSettings(current.userContext)
   const remoteWeb = patch.remoteWeb !== undefined ? normalizeRemoteWebSettings(patch.remoteWeb, current.remoteWeb) : current.remoteWeb
   return {
     ...current,
@@ -122,6 +150,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ai,
     agents,
     bots,
+    userContext,
     remoteWeb,
     conflictPrevention,
     repoAliases,
@@ -472,6 +501,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoInstalledPlugins: [],
   },
   bots: DEFAULT_BOTS_SETTINGS,
+  userContext: DEFAULT_USER_CONTEXT_SETTINGS,
   remoteWeb: DEFAULT_REMOTE_WEB_SETTINGS,
 }
 

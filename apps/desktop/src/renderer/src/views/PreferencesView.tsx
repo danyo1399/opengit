@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ExternalLink, RefreshCw } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { Check, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
 import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
   AUTO_FETCH_INTERVALS,
   conflictPreventionFor,
   DEFAULT_BOTS_SETTINGS,
+  listIanaTimezones,
   LIVE_SERVER_PREFERRED_PORT,
   normalizeConflictPrevention,
   normalizeConflictRepoKey,
+  normalizeIanaTimezone,
+  normalizeUserContextName,
   parseBaseBranchPatternsText,
   PREVIEW_FEATURES,
+  USER_CONTEXT_NAME_MAX_CHARS,
   visibleGraphColumnCount,
   type GraphColumnKey,
 } from '@shared/settings'
@@ -2498,10 +2502,376 @@ function parseNonNegativeWholeNumber(value: string, unit: string): { value: numb
   return { value: parsed }
 }
 
+interface PreferencesTabItem<T extends string> {
+  id: T
+  label: string
+  testId?: string
+  content: ReactNode
+}
+
+/** Reusable accessible tab strip for Preferences sections with multiple sub-areas. */
+function PreferencesTabs<T extends string>({
+  label,
+  tabs,
+  activeTab,
+  onChange,
+  panelTestIdPrefix,
+}: {
+  label: string
+  tabs: readonly PreferencesTabItem<T>[]
+  activeTab: T
+  onChange: (next: T) => void
+  panelTestIdPrefix?: string
+}) {
+  const baseId = useId()
+  const tabRefs = useRef<Partial<Record<T, HTMLButtonElement | null>>>({})
+  const current = tabs.find((tab) => tab.id === activeTab) ?? tabs[0]
+
+  const selectByIndex = (index: number) => {
+    const count = tabs.length
+    if (count === 0) return
+    const wrapped = ((index % count) + count) % count
+    const target = tabs[wrapped]
+    if (!target) return
+    onChange(target.id)
+    tabRefs.current[target.id]?.focus()
+  }
+
+  const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      selectByIndex(index + 1)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      selectByIndex(index - 1)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      selectByIndex(0)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      selectByIndex(tabs.length - 1)
+    }
+  }
+
+  if (!current) return null
+  return (
+    <div className="og-pref__tabs-wrap">
+      <div className="og-pref__tabs" role="tablist" aria-label={label}>
+        {tabs.map((tab, index) => {
+          const isActive = tab.id === current.id
+          return (
+            <button
+              key={tab.id}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el
+              }}
+              type="button"
+              role="tab"
+              id={`${baseId}-tab-${tab.id}`}
+              aria-selected={isActive}
+              aria-controls={`${baseId}-panel-${tab.id}`}
+              tabIndex={isActive ? 0 : -1}
+              data-testid={tab.testId}
+              className={cx('og-pref__tab', isActive && 'og-pref__tab--active')}
+              onClick={() => onChange(tab.id)}
+              onKeyDown={(event) => onTabKeyDown(event, index)}
+            >
+              {tab.label}
+            </button>
+          )
+        })}
+      </div>
+      <div
+        role="tabpanel"
+        id={`${baseId}-panel-${current.id}`}
+        aria-labelledby={`${baseId}-tab-${current.id}`}
+        data-testid={panelTestIdPrefix ? `${panelTestIdPrefix}-${current.id}` : undefined}
+        className="og-pref__tabpanel"
+      >
+        {current.content}
+      </div>
+    </div>
+  )
+}
+
+function matchesTimezoneQuery(zone: string, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase()
+  if (!query) return true
+  const lower = zone.toLowerCase()
+  if (lower.includes(query)) return true
+  const normalizedZone = lower.replace(/[\s/_-]+/g, ' ')
+  const normalizedQuery = query.replace(/[\s/_-]+/g, ' ')
+  return normalizedZone.includes(normalizedQuery)
+}
+
+/** Searchable, selectable IANA timezone combobox validated through `Intl`. */
+function TimezonePicker({
+  value,
+  onChange,
+  testId,
+}: {
+  value: string
+  onChange: (timezone: string) => void
+  testId?: string
+}) {
+  const listboxId = useId()
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+
+  const allTimezones = useMemo(() => listIanaTimezones(value), [value])
+  const [text, setText] = useState(value)
+  const [error, setError] = useState<string | undefined>()
+  const [open, setOpen] = useState(false)
+  const [isFiltering, setIsFiltering] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(-1)
+
+  useEffect(() => {
+    setText(value)
+    setError(undefined)
+    setIsFiltering(false)
+  }, [value])
+
+  const filteredTimezones = useMemo(
+    () => (isFiltering ? allTimezones.filter((zone) => matchesTimezoneQuery(zone, text)) : allTimezones),
+    [allTimezones, isFiltering, text],
+  )
+
+  useEffect(() => {
+    if (!open) {
+      setActiveIndex(-1)
+      return
+    }
+    if (filteredTimezones.length === 0) {
+      setActiveIndex(-1)
+      return
+    }
+    const currentIdx = filteredTimezones.indexOf(value)
+    setActiveIndex(isFiltering ? 0 : currentIdx >= 0 ? currentIdx : 0)
+  }, [open, isFiltering, filteredTimezones, value])
+
+  useEffect(() => {
+    if (!open || activeIndex < 0) return
+    const optionEl = listRef.current?.querySelector<HTMLElement>(`[data-option-index="${activeIndex}"]`)
+    optionEl?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIndex])
+
+  const selectZone = (zone: string) => {
+    const canonical = normalizeIanaTimezone(zone)
+    if (!canonical) {
+      setError('Enter or choose a valid IANA timezone (for example, UTC or America/New_York).')
+      return
+    }
+    setError(undefined)
+    setText(canonical)
+    setOpen(false)
+    setIsFiltering(false)
+    if (canonical !== value) {
+      onChange(canonical)
+    }
+  }
+
+  const commitTyped = (raw: string) => {
+    const trimmed = raw.trim()
+    if (trimmed === value) {
+      setError(undefined)
+      setText(value)
+      return
+    }
+    const canonical = normalizeIanaTimezone(trimmed)
+    if (!canonical) {
+      setError('Enter or choose a valid IANA timezone (for example, UTC or America/New_York).')
+      return
+    }
+    setError(undefined)
+    setText(canonical)
+    if (canonical !== value) {
+      onChange(canonical)
+    }
+  }
+
+  const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (!open) {
+        setOpen(true)
+        return
+      }
+      if (filteredTimezones.length > 0) {
+        setActiveIndex((prev) => (prev + 1) % filteredTimezones.length)
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!open) {
+        setOpen(true)
+        return
+      }
+      if (filteredTimezones.length > 0) {
+        setActiveIndex((prev) => (prev <= 0 ? filteredTimezones.length - 1 : prev - 1))
+      }
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      const trimmed = text.trim()
+      const typedCanonical = normalizeIanaTimezone(trimmed)
+      if (!trimmed) {
+        setOpen(false)
+        setIsFiltering(false)
+        commitTyped(trimmed)
+      } else if (typedCanonical && (!isFiltering || filteredTimezones[activeIndex] === typedCanonical)) {
+        selectZone(typedCanonical)
+      } else if (open && activeIndex >= 0 && filteredTimezones[activeIndex]) {
+        selectZone(filteredTimezones[activeIndex])
+      } else {
+        setOpen(false)
+        setIsFiltering(false)
+        commitTyped(trimmed)
+      }
+    } else if (event.key === 'Escape') {
+      if (open || text !== value || error) {
+        event.preventDefault()
+        setOpen(false)
+        setIsFiltering(false)
+        setText(value)
+        setError(undefined)
+      }
+    }
+  }
+
+  const activeOptionId = open && activeIndex >= 0 && filteredTimezones[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined
+
+  return (
+    <div className="og-field og-tz-picker">
+      <div className="og-tz-picker__control">
+        <input
+          ref={inputRef}
+          type="text"
+          role="combobox"
+          autoComplete="off"
+          spellCheck={false}
+          aria-label="Timezone"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
+          aria-activedescendant={activeOptionId}
+          aria-invalid={error ? true : undefined}
+          data-testid={testId}
+          className={cx('og-input og-input--mono og-tz-picker__input', error && 'og-input--invalid')}
+          value={text}
+          placeholder="Search IANA timezone…"
+          onFocus={() => {
+            setOpen(true)
+          }}
+          onChange={(event) => {
+            setText(event.target.value)
+            setIsFiltering(true)
+            setOpen(true)
+            if (error) setError(undefined)
+          }}
+          onBlur={() => {
+            setOpen(false)
+            setIsFiltering(false)
+            commitTyped(text)
+          }}
+          onKeyDown={onInputKeyDown}
+        />
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={open ? 'Close timezone list' : 'Open timezone list'}
+          className="og-tz-picker__toggle"
+          onMouseDown={(event) => {
+            event.preventDefault()
+            if (open) {
+              setOpen(false)
+            } else {
+              setIsFiltering(false)
+              setOpen(true)
+              inputRef.current?.focus()
+            }
+          }}
+        >
+          <ChevronDown className={cx('og-tz-picker__chevron', open && 'og-tz-picker__chevron--open')} aria-hidden />
+        </button>
+      </div>
+      {open && (
+        <div
+          ref={listRef}
+          id={listboxId}
+          role="listbox"
+          aria-label="IANA timezones"
+          data-testid={testId ? `${testId}-listbox` : undefined}
+          className="og-tz-picker__menu"
+        >
+          {filteredTimezones.length === 0 ? (
+            <div className="og-tz-picker__empty">No matching IANA timezones</div>
+          ) : (
+            filteredTimezones.map((zone, index) => {
+              const selected = zone === value
+              const active = index === activeIndex
+              return (
+                <div
+                  key={zone}
+                  id={`${listboxId}-opt-${index}`}
+                  role="option"
+                  aria-selected={selected}
+                  data-option-index={index}
+                  data-value={zone}
+                  className={cx(
+                    'og-tz-picker__option',
+                    active && 'og-tz-picker__option--active',
+                    selected && 'og-tz-picker__option--selected',
+                  )}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    selectZone(zone)
+                  }}
+                >
+                  <span className="og-tz-picker__option-label og-truncate">{zone}</span>
+                  {selected && <Check className="og-tz-picker__check" aria-hidden />}
+                </div>
+              )
+            })
+          )}
+        </div>
+      )}
+      {error && (
+        <div className="og-error-text" data-testid={testId ? `${testId}-error` : undefined}>
+          {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+type BotsPrefTabId = 'about-me' | 'idle-compaction' | 'diagnostics'
+
 /** Profile-level settings for persistent AI bots. */
 function BotsSection() {
   const bots = useApp((state) => state.settings.bots)
+  const userContext = useApp((state) => state.settings.userContext)
+  const profiles = useApp((state) => state.profiles)
   const update = useApp((state) => state.updateSettings)
+  const [activeTab, setActiveTab] = useState<BotsPrefTabId>('about-me')
+
+  const activeProfile = profiles.profiles.find((profile) => profile.id === profiles.current)
+  const namePlaceholder = activeProfile?.authorName.trim() || 'Optional display name'
+
+  const savedName = userContext.name
+  const savedTimezone = userContext.timezone
+  const [nameText, setNameText] = useState(savedName)
+
+  useEffect(() => {
+    setNameText(savedName)
+  }, [savedName])
+
+  const commitUserName = () => {
+    const normalized = normalizeUserContextName(nameText)
+    setNameText(normalized)
+    if (normalized !== savedName) {
+      void update({ userContext: { name: normalized } })
+    }
+  }
+
   const defaultIdleMinutes = Math.round(DEFAULT_BOTS_SETTINGS.resumeCompactIdleMs / 60_000)
   const savedIdleMinutes = String(Math.round(bots.resumeCompactIdleMs / 60_000))
   const savedMinTokens = String(bots.resumeCompactMinTokens)
@@ -2571,75 +2941,136 @@ function BotsSection() {
   }
 
   const idleDisabled = bots.resumeCompactIdleMs <= 0
+  const tabs: readonly PreferencesTabItem<BotsPrefTabId>[] = [
+    {
+      id: 'about-me',
+      label: 'About me',
+      testId: 'bots-tab-about-me',
+      content: (
+        <Group>
+          <Row
+            label="Your name"
+            hint="Optional. Bots use this to know what to call you; it is written into each bot's generated AGENTS.md."
+          >
+            <TextField
+              aria-label="Your name"
+              data-testid="bots-user-name"
+              placeholder={namePlaceholder}
+              maxLength={USER_CONTEXT_NAME_MAX_CHARS}
+              value={nameText}
+              onChange={(event) => setNameText(event.target.value)}
+              onBlur={commitUserName}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.currentTarget.blur()
+                else if (event.key === 'Escape') setNameText(savedName)
+              }}
+            />
+          </Row>
+          <Row
+            label="Timezone"
+            hint="IANA timezone used by bots to interpret dates and times. Defaults to your detected system timezone and is stored per profile."
+          >
+            <TimezonePicker
+              value={savedTimezone}
+              testId="bots-user-timezone"
+              onChange={(timezone) => void update({ userContext: { timezone } })}
+            />
+          </Row>
+        </Group>
+      ),
+    },
+    {
+      id: 'idle-compaction',
+      label: 'Idle compaction',
+      testId: 'bots-tab-idle-compaction',
+      content: (
+        <Group>
+          <Row
+            label="Idle compaction threshold (minutes)"
+            hint={`Compact idle bot sessions after this many minutes to avoid uncached full-context turns (default ${defaultIdleMinutes}; 0 disables idle compaction).`}
+          >
+            <TextField
+              mono
+              inputMode="numeric"
+              aria-label="Idle compaction threshold (minutes)"
+              data-testid="bots-idle-threshold-minutes"
+              placeholder={String(defaultIdleMinutes)}
+              value={idleMinutesText}
+              error={idleMinutesError}
+              onChange={(event) => {
+                setIdleMinutesText(event.target.value)
+                if (idleMinutesError) setIdleMinutesError(undefined)
+              }}
+              onBlur={commitIdleMinutes}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.currentTarget.blur()
+              }}
+            />
+          </Row>
+          <Row
+            label="Idle compaction token floor"
+            hint={`Skip idle compaction when estimated active context is below this token count (default ${DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens.toLocaleString()}).`}
+          >
+            <TextField
+              mono
+              inputMode="numeric"
+              aria-label="Idle compaction token floor"
+              data-testid="bots-idle-min-tokens"
+              placeholder={String(DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens)}
+              value={minTokensText}
+              error={minTokensError}
+              onChange={(event) => {
+                setMinTokensText(event.target.value)
+                if (minTokensError) setMinTokensError(undefined)
+              }}
+              onBlur={commitMinTokens}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.currentTarget.blur()
+              }}
+            />
+          </Row>
+          <SwitchRow
+            label="Compact proactively while idle"
+            hint={
+              idleDisabled
+                ? 'Disabled while the idle compaction threshold is 0. Your preference is preserved.'
+                : 'Enabled by default: arm a background timer after each reply to compact once the idle threshold elapses. Turn off to fall back to lazy compact-on-resume when sending the next message.'
+            }
+            value={bots.proactiveIdleCompact}
+            disabled={idleDisabled}
+            testId="bots-proactive-idle-compact"
+            onChange={(proactiveIdleCompact) => void update({ bots: { proactiveIdleCompact } })}
+          />
+        </Group>
+      ),
+    },
+    {
+      id: 'diagnostics',
+      label: 'Diagnostics',
+      testId: 'bots-tab-diagnostics',
+      content: (
+        <Group>
+          <SwitchRow
+            label="Record full AI requests and responses"
+            hint="Enabled by default: full AI provider requests and responses are recorded locally in the bot activity log for diagnostics (newest 200 or 7 days per bot; image bytes elided, headers excluded). Turning this off stops new captures without deleting existing exchanges."
+            value={bots.recordAiExchanges}
+            testId="bots-record-ai-exchanges"
+            onChange={(recordAiExchanges) => void update({ bots: { recordAiExchanges } })}
+          />
+        </Group>
+      ),
+    },
+  ]
+
   return (
     <Page title="Bots">
-      <Group title="Idle compaction">
-        <Row
-          label="Idle compaction threshold (minutes)"
-          hint={`Compact idle bot sessions after this many minutes to avoid uncached full-context turns (default ${defaultIdleMinutes}; 0 disables idle compaction).`}
-        >
-          <TextField
-            mono
-            inputMode="numeric"
-            aria-label="Idle compaction threshold (minutes)"
-            data-testid="bots-idle-threshold-minutes"
-            placeholder={String(defaultIdleMinutes)}
-            value={idleMinutesText}
-            error={idleMinutesError}
-            onChange={(event) => {
-              setIdleMinutesText(event.target.value)
-              if (idleMinutesError) setIdleMinutesError(undefined)
-            }}
-            onBlur={commitIdleMinutes}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') event.currentTarget.blur()
-            }}
-          />
-        </Row>
-        <Row
-          label="Idle compaction token floor"
-          hint={`Skip idle compaction when estimated active context is below this token count (default ${DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens.toLocaleString()}).`}
-        >
-          <TextField
-            mono
-            inputMode="numeric"
-            aria-label="Idle compaction token floor"
-            data-testid="bots-idle-min-tokens"
-            placeholder={String(DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens)}
-            value={minTokensText}
-            error={minTokensError}
-            onChange={(event) => {
-              setMinTokensText(event.target.value)
-              if (minTokensError) setMinTokensError(undefined)
-            }}
-            onBlur={commitMinTokens}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') event.currentTarget.blur()
-            }}
-          />
-        </Row>
-        <SwitchRow
-          label="Compact proactively while idle"
-          hint={
-            idleDisabled
-              ? 'Disabled while the idle compaction threshold is 0. Your preference is preserved.'
-              : 'Enabled by default: arm a background timer after each reply to compact once the idle threshold elapses. Turn off to fall back to lazy compact-on-resume when sending the next message.'
-          }
-          value={bots.proactiveIdleCompact}
-          disabled={idleDisabled}
-          testId="bots-proactive-idle-compact"
-          onChange={(proactiveIdleCompact) => void update({ bots: { proactiveIdleCompact } })}
-        />
-      </Group>
-      <Group title="Diagnostics">
-        <SwitchRow
-          label="Record full AI requests and responses"
-          hint="Enabled by default: full AI provider requests and responses are recorded locally in the bot activity log for diagnostics (newest 200 or 7 days per bot; image bytes elided, headers excluded). Turning this off stops new captures without deleting existing exchanges."
-          value={bots.recordAiExchanges}
-          testId="bots-record-ai-exchanges"
-          onChange={(recordAiExchanges) => void update({ bots: { recordAiExchanges } })}
-        />
-      </Group>
+      <PreferencesTabs
+        label="Bots preferences"
+        tabs={tabs}
+        activeTab={activeTab}
+        onChange={setActiveTab}
+        panelTestIdPrefix="bots-tabpanel"
+      />
     </Page>
   )
 }

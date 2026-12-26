@@ -248,6 +248,14 @@ export interface AiSettings {
   promptOverrides?: AiPromptOverrides
 }
 
+/** Profile-level user context shared by all bots in the profile (written into generated `AGENTS.md`). */
+export interface UserContextSettings {
+  /** Optional trimmed single-line display name for how bots address the user (blank allowed). */
+  name: string
+  /** Required valid IANA timezone identifier (defaults to resolved system timezone or `'UTC'`). */
+  timezone: string
+}
+
 /** Profile-level configuration for persistent AI bots. */
 export interface BotsSettings {
   /**
@@ -367,6 +375,7 @@ export interface AppSettings {
   ai: AiSettings
   agents: AgentSettings
   bots: BotsSettings
+  userContext: UserContextSettings
   remoteWeb: RemoteWebSettings
 }
 

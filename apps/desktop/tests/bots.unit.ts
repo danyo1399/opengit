@@ -442,7 +442,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).not.toContain('\nmodel:')
     expect(rendered).not.toContain('\nprofile:')
     expect(rendered).not.toContain('\nabout:')
-    expect(rendered).toContain('\n\n## About\n\nBe direct.\n\n## Chat history\n')
+    expect(rendered).toContain('\n\n## About\n\nBe direct.\n\n## About the user\n\n')
+    expect(rendered).toContain('\n\n## Chat history\n')
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
       id: 'bot-ff00aa',
@@ -469,10 +470,11 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       homeDir: '/tmp/profile/bots/empty-001122',
       model: null,
       about: '',
+      userContext: { name: 'Ada', timezone: 'UTC' },
     })
-    expect(emptyRendered).not.toContain('## About')
+    expect(emptyRendered).not.toContain('\n## About\n')
     expect(emptyRendered).not.toContain('## Profile')
-    expect(emptyRendered).toContain('## Chat history')
+    expect(emptyRendered).toContain('\n\n## About the user\n\n- Name: Ada\n- Timezone: UTC\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
     expect(parseBotAgentsMd(emptyRendered).about).toBe('')
 
     const withSibling = rendered.replace('## Chat history', '## Rules\n\n- Never commit secrets.\n\n## Chat history')
@@ -491,6 +493,69 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(withRules).toContain('\n\n## Rules\n\n- Prefer pnpm over npm.\n- Keep diffs minimal.\n')
     expect(withRules.indexOf('\n## OpenGit tools\n')).toBeLessThan(withRules.indexOf('\n## Rules\n'))
     expect(parseBotAgentsMd(withRules).about).toBe('Be direct.')
+  })
+
+  it('renders ## About the user after ## About and before ## Chat history with optional name, required IANA timezone, and sub-bot support', () => {
+    const withName = renderBotAgentsMd({
+      id: 'bot-aabbcc',
+      name: 'Planner',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Help plan releases.',
+      userContext: { name: '  Ada\nLovelace  ', timezone: 'America/New_York' },
+    })
+    const expectedWithName = [
+      '## About the user',
+      '',
+      '- Name: Ada Lovelace',
+      '- Timezone: America/New_York',
+      '- Interpret dates and times in this timezone unless the user specifies another.',
+    ].join('\n')
+    expect(withName).toContain(`\n\n## About\n\nHelp plan releases.\n\n${expectedWithName}\n\n## Chat history\n`)
+    expect(withName).not.toMatch(/UTC[+-]\d|GMT[+-]\d/i)
+    expect(parseBotAgentsMd(withName).about).toBe('Help plan releases.')
+
+    // Blank name omits the Name bullet while keeping Timezone and the interpretation bullet.
+    const blankName = renderBotAgentsMd({
+      id: 'bot-ddeeff',
+      name: 'Helper',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'General assistant.',
+      userContext: { name: '   ', timezone: 'UTC' },
+    })
+    const expectedBlankName = [
+      '## About the user',
+      '',
+      '- Timezone: UTC',
+      '- Interpret dates and times in this timezone unless the user specifies another.',
+    ].join('\n')
+    expect(blankName).toContain(`\n\n## About\n\nGeneral assistant.\n\n${expectedBlankName}\n\n## Chat history\n`)
+    expect(blankName).not.toContain('- Name:')
+    expect(parseBotAgentsMd(blankName).about).toBe('General assistant.')
+
+    // Sub-bots also receive ## About the user and round-trip ## About cleanly.
+    const subBot = renderBotAgentsMd({
+      id: 'bot-sub111',
+      name: 'Child Worker',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Focused child worker.',
+      parentBotId: 'bot-aabbcc',
+      parentBotName: 'Planner',
+      userContext: { name: 'Ada', timezone: 'Europe/London' },
+    })
+    expect(subBot).toContain('\n\n## About the user\n\n- Name: Ada\n- Timezone: Europe/London\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
+    expect(parseBotAgentsMd(subBot)).toEqual({
+      id: 'bot-sub111',
+      name: 'Child Worker',
+      created: '2026-12-20',
+      parentBotId: 'bot-aabbcc',
+      model: null,
+      about: 'Focused child worker.',
+    })
+
+    // Guidance word count remains concise (<= 250 words).
+    const guidanceStart = withName.indexOf('## Conversation history and rules')
+    const guidanceWords = withName.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+    expect(guidanceWords.length).toBeLessThanOrEqual(250)
   })
 
   it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
@@ -4298,6 +4363,139 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const racing = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
     racing.shutdown()
     await expect(racing.ready).resolves.toBeUndefined()
+  })
+
+  it('includes profile userContext on create/update/startup/open, syncs AGENTS.md content-diffed on userContext change only, isolates write failures, and updates live sessions next turn', async () => {
+    const dataDir = await makeTempDir('opengit-bot-user-context-')
+    const agentDir = path.join(dataDir, 'agent-runtime')
+    await fs.mkdir(agentDir, { recursive: true })
+
+    const server = await startFakeOpenAiServer(() => 'OK')
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false, contextWindow: 128_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: aiSettings })
+
+    const writtenTargets: string[] = []
+    let failWrites = false
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+
+    const mgr1 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      initialUserContext: { name: 'Ada', timezone: 'UTC' },
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+      writeAgentsMd: async (target, content) => {
+        if (failWrites) throw new Error('simulated EROFS')
+        writtenTargets.push(target)
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await fs.writeFile(target, content, 'utf8')
+      },
+    })
+    await mgr1.ready
+
+    // 1. Create top-level bot and sub-bot: both include initial userContext.
+    const parent = await mgr1.api.create({ name: 'Context Lead', about: 'Lead.' })
+    const child = await mgr1.api.create({ name: 'Context Child', about: 'Work.', parentBotId: parent.id })
+    const parentPath = path.join(dataDir, 'bots', parent.id, 'AGENTS.md')
+    const childPath = path.join(dataDir, 'bots', child.id, 'AGENTS.md')
+    expect(await fs.readFile(parentPath, 'utf8')).toContain('## About the user\n\n- Name: Ada\n- Timezone: UTC\n')
+    expect(await fs.readFile(childPath, 'utf8')).toContain('## About the user\n\n- Name: Ada\n- Timezone: UTC\n')
+
+    // 2. Start a live session on parent so we can verify next-turn pickup after syncUserContext.
+    const s1 = waitSettled()
+    await mgr1.api.prompt(parent.id, 'Turn 1')
+    await s1
+    const sys1 = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(sys1).toContain('- Name: Ada')
+    expect(sys1).toContain('- Timezone: UTC')
+
+    // 3. Updating idle compaction / diagnostics settings MUST NOT rewrite AGENTS.md.
+    writtenTargets.length = 0
+    mgr1.syncBotsSettings({
+      resumeCompactIdleMs: 15 * 60_000,
+      resumeCompactMinTokens: 50_000,
+      proactiveIdleCompact: false,
+      recordAiExchanges: false,
+    })
+    expect(writtenTargets).toEqual([])
+
+    // 4. Calling syncUserContext with unchanged values performs zero writes (content-diffed).
+    await mgr1.syncUserContext({ name: '  Ada  ', timezone: 'utc' })
+    expect(writtenTargets).toEqual([])
+
+    // 5. Changing userContext rewrites all bots' AGENTS.md (including sub-bot) and live session picks it up next turn.
+    await mgr1.syncUserContext({ name: 'Grace', timezone: 'America/New_York' })
+    expect(writtenTargets.sort()).toEqual([childPath, parentPath].sort())
+    expect(await fs.readFile(parentPath, 'utf8')).toContain('## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
+    expect(await fs.readFile(childPath, 'utf8')).toContain('## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
+
+    const s2 = waitSettled()
+    await mgr1.api.prompt(parent.id, 'Turn 2')
+    await s2
+    const sys2 = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(sys2).toContain('- Name: Grace')
+    expect(sys2).toContain('- Timezone: America/New_York')
+
+    // 6. Update bot still includes current userContext.
+    await mgr1.api.update(parent.id, { about: 'Updated lead.' })
+    const afterUpdate = await fs.readFile(parentPath, 'utf8')
+    expect(afterUpdate).toContain('## About\n\nUpdated lead.\n\n## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
+
+    // 7. Write failure during syncUserContext is best-effort: does not throw and leaves existing files intact.
+    const parentBeforeFailure = await fs.readFile(parentPath, 'utf8')
+    failWrites = true
+    await expect(mgr1.syncUserContext({ name: 'Alan', timezone: 'Europe/London' })).resolves.toBeUndefined()
+    expect(await fs.readFile(parentPath, 'utf8')).toBe(parentBeforeFailure)
+    failWrites = false
+
+    // 8. Access refresh (open) reconciles the updated userContext into AGENTS.md.
+    await mgr1.api.open(parent.id)
+    expect(await fs.readFile(parentPath, 'utf8')).toContain('## About the user\n\n- Name: Alan\n- Timezone: Europe/London\n')
+    mgr1.shutdown()
+
+    // 9. Startup refresh reconciles stale AGENTS.md on disk with the manager's initialUserContext.
+    const mgr2 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      initialUserContext: { name: '', timezone: 'Asia/Tokyo' },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr2.shutdown())
+    await mgr2.ready
+    const parentAfterStartup = await fs.readFile(parentPath, 'utf8')
+    const childAfterStartup = await fs.readFile(childPath, 'utf8')
+    expect(parentAfterStartup).toContain('## About the user\n\n- Timezone: Asia/Tokyo\n')
+    expect(parentAfterStartup).not.toContain('- Name:')
+    expect(childAfterStartup).toContain('## About the user\n\n- Timezone: Asia/Tokyo\n')
+    expect(childAfterStartup).not.toContain('- Name:')
   })
 })
 

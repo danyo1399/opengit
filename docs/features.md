@@ -182,7 +182,7 @@ and per-bot knowledge (rules and skills) in `bots.sqlite` (WAL mode, cascading `
 `AGENTS.md` is atomically generated from SQLite on create and update (write-first
 so a failed write aborts the update), serving as the bot's sole instruction
 source (loaded home-only with no ancestor/global discovery) with its identity
-intro, home-folder note, `## About` heading (with legacy `## Profile` parse compatibility and startup refresh, backed by schema v19 `bots.about`), and bot-facing `## Chat history`
+intro, home-folder note, `## About` heading describing the bot (with legacy `## Profile` parse compatibility and startup refresh, backed by schema v19 `bots.about`), `## About the user` heading describing the profile user (`AppSettings.userContext`: optional trimmed display name omitted when blank plus required IANA timezone defaulting to the resolved system timezone or `UTC` and stored per profile, shared by all bots including sub-bots without rendering current time or UTC offsets), and bot-facing `## Chat history`
 reference to `chat-history.jsonl` (without duplicating those in the app-added
 system prompt), while keeping frontmatter unchanged. Sessions are created lazily
 on the first message at the single fixed `<botHome>/chat-history.jsonl` path
@@ -191,7 +191,7 @@ bots with legacy `agents.md` or DB-recorded `pi/*_<botId>.jsonl` files lazily
 migrate per bot on first access (with legacy fallback if migration fails).
 Messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
-even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes Name, About, and Model without compaction overrides), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
+even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes Name, About, and Model without compaction overrides), tabbed profile-level bot preferences in **Preferences › Bots** (**About me** for `AppSettings.userContext` name and searchable/validated IANA timezone with best-effort content-diffed `AGENTS.md` refresh across all bots; **Idle compaction** for `AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback without rewriting `AGENTS.md`; and **Diagnostics** for local AI exchange capture), plus a manual **Compact now…**
 bot-menu action (with optional focus instructions and `compaction_start` /
 `compaction_end` notices) that appends compaction entries to the same `chat-history.jsonl` file while keeping
 SQLite history intact; SQLite FTS5 BM25 and structured-filter retrieval tools
@@ -309,7 +309,7 @@ declarations / messages & user prompt additions with per-section character and
 estimated-token counts, structured Response view with thinking, tool calls,
 transcript tool results, usage, stop reason, and errors, complete untruncated
 Raw JSON views, in-viewer search, copy, and JSON download), and are controlled
-by the **Record full AI requests and responses** toggle in **Preferences › Bots**
+by the **Record full AI requests and responses** toggle in **Preferences › Bots › Diagnostics**
 (enabled by default; disabling suppresses new captures while preserving existing
 exchanges). Bots can also attach 1–20 files to their own final assistant replies
 via `bot_attach_files` (including attachment-only replies, atomic validation,
