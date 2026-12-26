@@ -10,6 +10,7 @@ export default defineConfig({
   },
   test: {
     include: ['tests/**/*.unit.ts'],
+    setupFiles: ['./tests/vitest.setup.ts'],
     environment: 'node',
     env: {
       GCM_INTERACTIVE: 'never',

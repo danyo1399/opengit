@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import type { AppInfo, UpdateState } from '../src/shared/types'
 import { expect, test } from 'vitest'
 import { releaseDataFolder, standInAgentModel, waitFor } from './harness'
+import { clearAgentStatusEnv } from './agentStatusEnv'
 
 const run = promisify(execFile)
 
@@ -32,6 +33,7 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', { 
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
   delete env.GIT_CONFIG_PARAMETERS
+  clearAgentStatusEnv(env)
   const app = await _electron.launch({ executablePath: packaged, env })
   try {
     const page = await app.firstWindow()
@@ -101,6 +103,7 @@ test.skipIf(!existsSync(packaged))('agent chat runs in the packaged app with app
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
   delete env.GIT_CONFIG_PARAMETERS
+  clearAgentStatusEnv(env)
   const app = await _electron.launch({ executablePath: packaged, env })
   try {
     const page = await app.firstWindow()
@@ -194,6 +197,7 @@ test.skipIf(!existsSync(packaged))('switching profiles restarts the packaged app
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
   delete env.GIT_CONFIG_PARAMETERS
+  clearAgentStatusEnv(env)
   let restarted: number[] = []
   try {
     const app = await _electron.launch({ executablePath: packaged, env })

@@ -205,6 +205,11 @@ function normalizeComparableText(text: string): string {
   return text.replace(/\r\n/g, '\n').trim()
 }
 
+function hookEventIdOf(note: HookNoteInput): string | null {
+  const raw = note.rawNote?.event_id
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
 function buildMetadataDiff(
   current: CliAgentRecord,
   patch: AgentMetadataUpdatedPayload,
@@ -275,11 +280,42 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   const terminalToAgentId = new Map<string, string>()
   const agentIdToTerminal = new Map<string, string>()
   const terminalContexts = new Map<string, TerminalContext>()
+  /** Terminals explicitly launched as managed CLI agent sessions; never eligible for plain-terminal lazy discovery. */
+  const managedTerminals = new Set<string>()
+  /** Harness session IDs that have already ended on a plain terminal, to block stale post-end notes from respawning sessions. */
+  const endedSessionIdsByTerminal = new Map<string, Set<string>>()
+  /** Hook `event_id` values already consumed on a terminal, to block replayed notes from spawning duplicate sessions. */
+  const consumedEventIdsByTerminal = new Map<string, Set<string>>()
   const captureRuntimes = new Map<string, AgentCaptureRuntime>()
   let lifecycleObserver: {
     onSessionExited?: (agent: CliAgentRecord, terminalId: string) => void
     onSessionUpdated?: (agent: CliAgentRecord, terminalId: string, note: HookNoteInput) => void
   } | null = null
+
+  function recordConsumedEventId(terminalId: string, eventId: string | null): void {
+    if (!eventId) return
+    let set = consumedEventIdsByTerminal.get(terminalId)
+    if (!set) {
+      set = new Set<string>()
+      consumedEventIdsByTerminal.set(terminalId, set)
+    }
+    if (set.size >= 512 && !set.has(eventId)) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+    set.add(eventId)
+  }
+
+  function recordEndedSessionId(terminalId: string, sessionId: string | null | undefined): void {
+    const normalized = normalizeOptionalText(sessionId)
+    if (!normalized) return
+    let set = endedSessionIdsByTerminal.get(terminalId)
+    if (!set) {
+      set = new Set<string>()
+      endedSessionIdsByTerminal.set(terminalId, set)
+    }
+    set.add(normalized)
+  }
 
   function bindTerminalAgent(terminalId: string, agentId: string): void {
     const prevAgent = terminalToAgentId.get(terminalId)
@@ -771,16 +807,13 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   }
 
   function registerTerminalContext(terminalId: string, ctx: TerminalContext): void {
+    if (managedTerminals.has(terminalId)) return
     terminalContexts.set(terminalId, ctx)
   }
 
   function createFromTerminal(terminalId: string, input: CreateCliAgentTerminalInput): CliAgentRecord | null {
-    registerTerminalContext(terminalId, {
-      cwd: input.cwd,
-      repoPath: input.repoPath,
-      worktreePath: input.worktreePath,
-      branch: input.branch,
-    })
+    managedTerminals.add(terminalId)
+    terminalContexts.delete(terminalId)
 
     const store = tryEnsureDb()
     if (!store) return null
@@ -917,12 +950,33 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const detected = note.agentName ? findAgentByName(note.agentName) : undefined
     const mappedId = terminalToAgentId.get(terminalId)
     const current = mappedId ? store.getCliAgent(mappedId) : null
+    const eventId = hookEventIdOf(note)
+    const incomingSessionId = normalizeOptionalText(note.sessionId)
 
     // If no live record exists yet (e.g. an agent discovered in a plain terminal),
     // create the stream and fold the hook's state transitions in one atomic transaction.
     if (!current || current.endedAt !== null) {
+      if (current && current.endedAt !== null) {
+        recordEndedSessionId(terminalId, current.harnessSessionId)
+        unbindTerminalAgent(terminalId)
+      }
+      // Managed CLI agent terminals own a single session created via `createFromTerminal`.
+      // Stale or post-end hook notes arriving after that session exits must never spawn duplicates.
+      if (managedTerminals.has(terminalId)) return undefined
       // Capture-only hooks without lifecycle context cannot establish a new agent row on their own.
       if (!note.status && !note.sessionId && !note.prompt) return undefined
+      // A standalone or stale SessionEnd note with no live agent must never spawn an already-ended session.
+      if (note.status?.activity === 'ended') return undefined
+      // Ignore already-consumed hook event IDs (e.g. replayed notes).
+      if (eventId && consumedEventIdsByTerminal.get(terminalId)?.has(eventId)) return undefined
+      // Ignore stale post-end notes carrying a session ID that already ended on this plain terminal,
+      // unless explicitly resuming via SessionStart (`source === 'resume'`).
+      const endedSessions = endedSessionIdsByTerminal.get(terminalId)
+      if (incomingSessionId && endedSessions?.has(incomingSessionId)) {
+        const isExplicitResume = note.rawNote?.source === 'resume' && note.status?.activity === 'ready'
+        if (!isExplicitResume) return undefined
+        endedSessions.delete(incomingSessionId)
+      }
       const ctx = terminalContexts.get(terminalId)
       if (!ctx) return undefined
       const agentId = generateUuidV7(at)
@@ -937,7 +991,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         branch: normalizeOptionalText(ctx.branch),
         task: normalizeOptionalText(note.prompt),
         sessionName: null,
-        harnessSessionId: normalizeOptionalText(note.sessionId),
+        harnessSessionId: incomingSessionId,
         status: 'idle',
         activity: null,
       }
@@ -948,24 +1002,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       if (nextActivity !== null) {
         events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
       }
-      const isEnded = note.status?.activity === 'ended'
-      if (isEnded) {
-        const reason = normalizeOptionalText(note.reason)
-        events.push({ type: 'agent_exited', payload: reason ? { reason } : {}, at })
-      }
 
       try {
         commitAndBroadcast(store, agentId, events, at)
-        if (!isEnded) {
-          bindTerminalAgent(terminalId, agentId)
-        } else {
-          unbindTerminalAgent(terminalId)
-        }
+        bindTerminalAgent(terminalId, agentId)
+        recordConsumedEventId(terminalId, eventId)
         const createdAgent = store.getCliAgent(agentId)
         if (createdAgent) {
-          if (note.rawNote) handleConversationCapture(store, createdAgent, note.rawNote, at, isEnded)
+          if (note.rawNote) handleConversationCapture(store, createdAgent, note.rawNote, at, false)
           lifecycleObserver?.onSessionUpdated?.(createdAgent, terminalId, note)
-          if (isEnded) lifecycleObserver?.onSessionExited?.(createdAgent, terminalId)
         }
         return agentId
       } catch (error) {
@@ -974,15 +1019,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
     }
 
+    recordConsumedEventId(terminalId, eventId)
     const isEnded = note.status?.activity === 'ended'
     const events: AppendEventInput[] = []
     const metadataPatch: AgentMetadataUpdatedPayload = {}
     if (detected?.id && (current.harnessId === 'custom' || current.harnessId === 'unknown')) {
       metadataPatch.harnessId = detected.id
     }
-    const nextSessionId = normalizeOptionalText(note.sessionId)
-    if (nextSessionId && nextSessionId !== current.harnessSessionId) {
-      metadataPatch.harnessSessionId = nextSessionId
+    if (incomingSessionId && incomingSessionId !== current.harnessSessionId) {
+      metadataPatch.harnessSessionId = incomingSessionId
     }
     const nextPrompt = normalizeOptionalText(note.prompt)
     if (nextPrompt && !current.task) {
@@ -1035,6 +1080,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       try {
         commitAndBroadcast(store, current.id, events, at)
         if (isEnded) {
+          recordEndedSessionId(terminalId, current.harnessSessionId)
+          recordEndedSessionId(terminalId, incomingSessionId)
           unbindTerminalAgent(terminalId)
         }
       } catch (error) {
@@ -1057,6 +1104,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
   function handleTerminalClosed(terminalId: string, exitCode?: number | null, reason?: string): void {
     terminalContexts.delete(terminalId)
+    managedTerminals.delete(terminalId)
+    endedSessionIdsByTerminal.delete(terminalId)
+    consumedEventIdsByTerminal.delete(terminalId)
     const agentId = unbindTerminalAgent(terminalId)
     if (!agentId) return
 
@@ -1237,6 +1287,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       terminalToAgentId.clear()
       agentIdToTerminal.clear()
       terminalContexts.clear()
+      managedTerminals.clear()
+      endedSessionIdsByTerminal.clear()
+      consumedEventIdsByTerminal.clear()
       lifecycleObserver = null
       if (db) {
         try {

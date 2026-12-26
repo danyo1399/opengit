@@ -637,6 +637,153 @@ describe('main/cliAgents service lifecycle & degraded mode', () => {
     expect(afterClose?.endedAt).not.toBeNull()
   })
 
+  it('guards handleHookNote lazy-create against post-end notes on managed terminals and stale notes on plain terminals', async () => {
+    const dir = await makeTempDir()
+    const batches: EventBatch[] = []
+    let tick = 20_000
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: (_event, payload) => batches.push(payload),
+      now: () => tick++,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // 1. Managed CLI agent terminal: once ended via SessionEnd, subsequent hook notes
+    // must NEVER lazily spawn duplicate cli_agents rows.
+    const managed = service.terminalHooks.createFromTerminal('term-managed', {
+      harnessId: 'antigravity',
+      repoPath: '/repo',
+      worktreePath: '/repo.worktrees/wt-1',
+      cwd: '/repo.worktrees/wt-1',
+      branch: 'wt-1',
+      task: 'Investigate issue',
+      sessionName: null,
+      harnessSessionId: 'conv-1',
+    })!
+    service.handleHookNote('term-managed', {
+      status: { activity: 'ended', detail: 'Session ended (quit)', at: 20_100 },
+      agentName: 'Antigravity CLI',
+      sessionId: 'conv-1',
+      reason: 'quit',
+    })
+    expect((await service.cliAgentsApi.get(managed.id))?.endedAt).not.toBeNull()
+
+    const batchesAfterManagedEnd = batches.length
+    // Leaked/stale OpenCode session start + prompt note on the ended managed terminal.
+    expect(
+      service.handleHookNote('term-managed', {
+        status: { activity: 'ready', detail: 'Waiting for a task', at: 20_110 },
+        agentName: 'OpenCode',
+        sessionId: 'ses_1',
+        rawNote: { hook_event_name: 'SessionStart', opengit_agent: 'opencode', event_id: 'oc:1' },
+      }),
+    ).toBeUndefined()
+    expect(
+      service.handleHookNote('term-managed', {
+        status: { activity: 'working', detail: 'On: Add a greeting', at: 20_120 },
+        agentName: 'OpenCode',
+        sessionId: 'ses_1',
+        prompt: 'Add a greeting',
+        rawNote: { hook_event_name: 'UserPromptSubmit', prompt: 'Add a greeting', opengit_agent: 'opencode', event_id: 'oc:2' },
+      }),
+    ).toBeUndefined()
+    // Stale hook note from the original Antigravity CLI session after SessionEnd.
+    expect(
+      service.handleHookNote('term-managed', {
+        status: { activity: 'working', detail: 'Bash: pnpm test', at: 20_130 },
+        agentName: 'Antigravity CLI',
+        sessionId: 'conv-1',
+      }),
+    ).toBeUndefined()
+    // Duplicate SessionEnd note on the ended managed terminal.
+    expect(
+      service.handleHookNote('term-managed', {
+        status: { activity: 'ended', detail: 'Session ended', at: 20_140 },
+        agentName: 'Antigravity CLI',
+        sessionId: 'conv-1',
+      }),
+    ).toBeUndefined()
+
+    expect(batches.length).toBe(batchesAfterManagedEnd)
+    expect((await service.cliAgentsApi.list()).map((a) => a.id)).toEqual([managed.id])
+
+    // 2. Plain terminal: preserves lazy discovery for genuinely untracked sessions,
+    // while ignoring standalone SessionEnd, stale already-ended sessionId notes, and replayed event_ids.
+    service.terminalHooks.registerTerminalContext('term-plain-guard', {
+      cwd: '/repo',
+      repoPath: '/repo',
+      worktreePath: null,
+      branch: 'main',
+    })
+    // Standalone SessionEnd on an untracked plain terminal must not create a phantom ended row.
+    expect(
+      service.handleHookNote('term-plain-guard', {
+        status: { activity: 'ended', detail: 'Session ended', at: 20_200 },
+        agentName: 'pi',
+        sessionId: 'pi-ghost',
+      }),
+    ).toBeUndefined()
+    expect((await service.cliAgentsApi.list()).map((a) => a.id)).toEqual([managed.id])
+
+    // Active hook note discovers a genuine plain-terminal session.
+    const plainFirst = service.handleHookNote('term-plain-guard', {
+      status: { activity: 'working', detail: 'On: First task', at: 20_210 },
+      agentName: 'pi',
+      sessionId: 'pi-plain-1',
+      prompt: 'First task',
+      rawNote: { hook_event_name: 'UserPromptSubmit', prompt: 'First task', session_id: 'pi-plain-1', event_id: 'pi:1', opengit_agent: 'pi' },
+    })
+    expect(plainFirst).toBeDefined()
+    expect(plainFirst).not.toBe(managed.id)
+
+    // End the plain-terminal session.
+    service.handleHookNote('term-plain-guard', {
+      status: { activity: 'ended', detail: 'Session ended (quit)', at: 20_220 },
+      agentName: 'pi',
+      sessionId: 'pi-plain-1',
+      reason: 'quit',
+      rawNote: { hook_event_name: 'SessionEnd', reason: 'quit', session_id: 'pi-plain-1', event_id: 'pi:2', opengit_agent: 'pi' },
+    })
+    expect((await service.cliAgentsApi.get(plainFirst!))?.endedAt).not.toBeNull()
+
+    // Duplicate SessionEnd, stale post-end note for pi-plain-1, and replayed event_id pi:1 are all ignored.
+    expect(
+      service.handleHookNote('term-plain-guard', {
+        status: { activity: 'ended', detail: 'Session ended (quit)', at: 20_230 },
+        agentName: 'pi',
+        sessionId: 'pi-plain-1',
+      }),
+    ).toBeUndefined()
+    expect(
+      service.handleHookNote('term-plain-guard', {
+        status: { activity: 'done', detail: 'Late stop', at: 20_240 },
+        agentName: 'pi',
+        sessionId: 'pi-plain-1',
+      }),
+    ).toBeUndefined()
+    expect(
+      service.handleHookNote('term-plain-guard', {
+        status: { activity: 'working', detail: 'On: First task', at: 20_250 },
+        agentName: 'pi',
+        prompt: 'First task',
+        rawNote: { hook_event_name: 'UserPromptSubmit', prompt: 'First task', event_id: 'pi:1', opengit_agent: 'pi' },
+      }),
+    ).toBeUndefined()
+    expect((await service.cliAgentsApi.list()).map((a) => a.id).sort()).toEqual([managed.id, plainFirst!].sort())
+
+    // Starting a genuinely new agent session later in the same plain terminal is still discovered.
+    const plainSecond = service.handleHookNote('term-plain-guard', {
+      status: { activity: 'ready', detail: 'Waiting for a task', at: 20_260 },
+      agentName: 'Claude Code',
+      sessionId: 'claude-plain-2',
+      rawNote: { hook_event_name: 'SessionStart', source: 'startup', session_id: 'claude-plain-2' },
+    })
+    expect(plainSecond).toBeDefined()
+    expect(plainSecond).not.toBe(plainFirst)
+    expect((await service.cliAgentsApi.get(plainSecond!))?.harnessId).toBe('claude')
+  })
+
   it('derives needs-attention at query time from snapshot state and live checkout status', () => {
     expect(cliAgentStatusFromHookActivity('working')).toBe('working')
     expect(cliAgentStatusFromHookActivity('waiting')).toBe('working')

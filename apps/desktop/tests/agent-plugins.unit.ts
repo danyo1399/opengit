@@ -11,6 +11,13 @@ import { DEFAULT_SETTINGS, mergeSettings, normalizeAutoInstalledPlugins } from '
 import type { AgentPluginInfo } from '../src/shared/types'
 import { PI_EXTENSION_FILE, PI_STATUS_EXTENSION } from '../src/shared/piStatusExtension'
 import { OPENCODE_STATUS_PLUGIN } from '../src/shared/opencodeStatusPlugin'
+import {
+  clearAgentStatusEnv,
+  isolateAgentStatusEnv,
+  restoreAgentStatusEnv,
+  snapshotAgentStatusEnv,
+  withoutAgentStatusEnv,
+} from './agentStatusEnv'
 
 let dir = ''
 const saved = {
@@ -19,12 +26,13 @@ const saved = {
   pi: process.env.PI_CODING_AGENT_DIR,
   copilot: process.env.COPILOT_HOME,
   home: process.env.HOME,
-  note: process.env.OPENGIT_AGENT_NOTE,
-  spool: process.env.OPENGIT_AGENT_SPOOL,
+  agentStatus: snapshotAgentStatusEnv(),
 }
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'opengit-plugins-'))
+  saved.agentStatus = snapshotAgentStatusEnv()
+  clearAgentStatusEnv()
   process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude')
   process.env.CODEX_HOME = join(dir, 'codex')
   process.env.PI_CODING_AGENT_DIR = join(dir, 'pi')
@@ -35,13 +43,12 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
-  process.env.CLAUDE_CONFIG_DIR = saved.claude
-  process.env.CODEX_HOME = saved.codex
-  process.env.HOME = saved.home
+  restore('CLAUDE_CONFIG_DIR', saved.claude)
+  restore('CODEX_HOME', saved.codex)
+  restore('HOME', saved.home)
   restore('PI_CODING_AGENT_DIR', saved.pi)
   restore('COPILOT_HOME', saved.copilot)
-  restore('OPENGIT_AGENT_NOTE', saved.note)
-  restore('OPENGIT_AGENT_SPOOL', saved.spool)
+  restoreAgentStatusEnv(saved.agentStatus)
 })
 
 /** Put an environment variable back as it was, unset where it was not set. */
@@ -181,13 +188,23 @@ describe('agent plugins', () => {
     const pi = { on: (name: string, handler: (event: unknown, ctx?: unknown) => Promise<void>) => handlers.set(name, handler) }
     const extension = ((await import(file)) as { default: (api: typeof pi) => void }).default
 
-    // Outside opengit's terminals it does nothing at all.
-    delete process.env.OPENGIT_AGENT_NOTE
+    // Outside opengit's terminals it does nothing at all, leaving no handlers or files behind.
+    clearAgentStatusEnv()
+    const note = join(dir, 'note.json')
+    const spool = join(dir, 'note.spool.jsonl')
     extension(pi)
     expect(handlers.size).toBe(0)
+    expect(existsSync(note)).toBe(false)
+    expect(existsSync(spool)).toBe(false)
+    // Even if only OPENGIT_AGENT_SPOOL is set without OPENGIT_AGENT_NOTE, no handlers or files are created.
+    process.env.OPENGIT_AGENT_SPOOL = spool
+    extension(pi)
+    expect(handlers.size).toBe(0)
+    expect(existsSync(spool)).toBe(false)
+    clearAgentStatusEnv()
 
-    const note = join(dir, 'note.json')
     process.env.OPENGIT_AGENT_NOTE = note
+    process.env.OPENGIT_AGENT_SPOOL = spool
     extension(pi)
     let currentSessionId = 'pi-session-1'
     const ctx = { sessionManager: { getSessionId: () => currentSessionId } }
@@ -353,7 +370,10 @@ describe('agent plugins', () => {
 
   it('never fails and never prints, whatever the note script does', () => {
     // A hook whose script is gone: Copilot would deny the tool if it failed.
-    const run = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], { env: { ...process.env, OPENGIT_AGENT_HOOK: join(dir, 'missing.sh'), OPENGIT_AGENT_NOTE: join(dir, 'n.json') }, input: '{}' })
+    const run = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], {
+      env: { ...withoutAgentStatusEnv(process.env), OPENGIT_AGENT_HOOK: join(dir, 'missing.sh'), OPENGIT_AGENT_NOTE: join(dir, 'n.json') },
+      input: '{}',
+    })
     expect([run.status, run.stdout.toString(), run.stderr.toString()]).toEqual([0, '', ''])
   })
 
@@ -380,12 +400,17 @@ describe('agent plugins', () => {
       },
     }
     // Outside opengit's terminals, and with no context at all, it does nothing and does not fail.
-    delete process.env.OPENGIT_AGENT_NOTE
-    await (await plugin.setup(ctx))()
+    clearAgentStatusEnv()
     const note = join(dir, 'note.json')
+    const spool = join(dir, 'note.spool.jsonl')
+    await (await plugin.setup(ctx))()
+    expect(existsSync(note)).toBe(false)
+    expect(existsSync(spool)).toBe(false)
     process.env.OPENGIT_AGENT_NOTE = note
+    process.env.OPENGIT_AGENT_SPOOL = spool
     await (await plugin.setup(undefined))()
     expect(existsSync(note)).toBe(false)
+    expect(existsSync(spool)).toBe(false)
 
     const stop = await plugin.setup(ctx)
     const told = () => {
@@ -559,6 +584,114 @@ describe('agent plugins', () => {
       tool_output: '# Hello',
       is_error: false,
     })
+  })
+
+  it('isolates inherited OPENGIT_AGENT_* sentinel env vars so in-process extension/plugin tests never touch a live parent spool', async () => {
+    const sentinelDir = mkdtempSync(join(tmpdir(), 'opengit-sentinel-'))
+    const sentinelNote = join(sentinelDir, 'parent.json')
+    const sentinelSpool = join(sentinelDir, 'parent.spool.jsonl')
+    const sentinelHook = join(sentinelDir, 'parent-note.sh')
+
+    try {
+      // Simulate running the test suite inside a live managed CLI agent terminal.
+      process.env.OPENGIT_AGENT_NOTE = sentinelNote
+      process.env.OPENGIT_AGENT_SPOOL = sentinelSpool
+      process.env.OPENGIT_AGENT_HOOK = sentinelHook
+
+      const restoreSentinel = isolateAgentStatusEnv()
+      try {
+        expect(process.env.OPENGIT_AGENT_NOTE).toBeUndefined()
+        expect(process.env.OPENGIT_AGENT_SPOOL).toBeUndefined()
+        expect(process.env.OPENGIT_AGENT_HOOK).toBeUndefined()
+
+        // 1. pi extension with cleared vars is a complete no-op.
+        const piFile = join(dir, 'pi-sentinel-ext.ts')
+        writeFileSync(piFile, PI_STATUS_EXTENSION)
+        const piExt = ((await import(piFile)) as { default: (api: unknown) => void }).default
+        const noopHandlers = new Map<string, (event: unknown, ctx?: unknown) => Promise<void>>()
+        piExt({ on: (name: string, handler: (event: unknown, ctx?: unknown) => Promise<void>) => noopHandlers.set(name, handler) })
+        expect(noopHandlers.size).toBe(0)
+
+        // 2. pi extension with ONLY temp OPENGIT_AGENT_NOTE writes only to temp note (never to sentinel spool).
+        const piNoteOnly = join(dir, 'pi-only-note.json')
+        process.env.OPENGIT_AGENT_NOTE = piNoteOnly
+        const noteOnlyHandlers = new Map<string, (event: unknown, ctx?: unknown) => Promise<void>>()
+        piExt({ on: (name: string, handler: (event: unknown, ctx?: unknown) => Promise<void>) => noteOnlyHandlers.set(name, handler) })
+        await noteOnlyHandlers.get('session_start')!({ reason: 'startup' })
+        await noteOnlyHandlers.get('before_agent_start')!({ messageType: 'user', prompt: 'Add a greeting' })
+        await noteOnlyHandlers.get('session_shutdown')!({ reason: 'quit' })
+        expect(existsSync(piNoteOnly)).toBe(true)
+        expect(existsSync(sentinelSpool)).toBe(false)
+        expect(existsSync(sentinelNote)).toBe(false)
+
+        // 3. pi extension with explicit temp note + temp spool writes intended events only to temp spool.
+        const tempPiNote = join(dir, 'pi-temp.json')
+        const tempPiSpool = join(dir, 'pi-temp.spool.jsonl')
+        process.env.OPENGIT_AGENT_NOTE = tempPiNote
+        process.env.OPENGIT_AGENT_SPOOL = tempPiSpool
+        const piHandlers = new Map<string, (event: unknown, ctx?: unknown) => Promise<void>>()
+        piExt({ on: (name: string, handler: (event: unknown, ctx?: unknown) => Promise<void>) => piHandlers.set(name, handler) })
+        await piHandlers.get('session_start')!({ reason: 'startup' })
+        await piHandlers.get('agent_end')!({ messages: [{ role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Rate limited' }] })
+        await piHandlers.get('agent_settled')!({ aborted: false })
+        await piHandlers.get('session_shutdown')!({ reason: 'quit' })
+
+        const piEvents = readFileSync(tempPiSpool, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { hook_event_name: string })
+        expect(piEvents.map((e) => e.hook_event_name)).toEqual(['SessionStart', 'StopFailure', 'SessionEnd'])
+        expect(existsSync(sentinelSpool)).toBe(false)
+        expect(existsSync(sentinelNote)).toBe(false)
+
+        // 4. OpenCode plugin with explicit temp note + temp spool writes only to temp spool.
+        mkdirSync(join(dir, 'oc-sentinel-test'))
+        const ocFile = join(dir, 'oc-sentinel-test', 'index.mjs')
+        writeFileSync(ocFile, OPENCODE_STATUS_PLUGIN)
+        const ocPlugin = ((await import(ocFile)) as { default: { setup: (ctx: unknown) => Promise<() => Promise<void>> } }).default
+        const tempOcNote = join(dir, 'oc-temp.json')
+        const tempOcSpool = join(dir, 'oc-temp.spool.jsonl')
+        process.env.OPENGIT_AGENT_NOTE = tempOcNote
+        process.env.OPENGIT_AGENT_SPOOL = tempOcSpool
+        const ocQueue: { type: string; data: object }[] = []
+        let ocWake = () => {}
+        const ocStop = await ocPlugin.setup({
+          event: {
+            subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+              signal.addEventListener('abort', () => ocWake())
+              while (!signal.aborted) {
+                const next = ocQueue.shift()
+                if (next) yield next
+                else await new Promise<void>((resolve) => (ocWake = resolve))
+              }
+            },
+          },
+        })
+        ocQueue.push({ type: 'location.shutdown', data: {} })
+        ocWake()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        await ocStop()
+
+        const ocEvents = readFileSync(tempOcSpool, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { hook_event_name: string })
+        expect(ocEvents.map((e) => e.hook_event_name)).toEqual(['SessionStart', 'SessionEnd'])
+        expect(existsSync(sentinelSpool)).toBe(false)
+        expect(existsSync(sentinelNote)).toBe(false)
+      } finally {
+        restoreSentinel()
+      }
+
+      // All three inherited sentinel env vars are restored intact after isolation cleanup.
+      expect(process.env.OPENGIT_AGENT_NOTE).toBe(sentinelNote)
+      expect(process.env.OPENGIT_AGENT_SPOOL).toBe(sentinelSpool)
+      expect(process.env.OPENGIT_AGENT_HOOK).toBe(sentinelHook)
+      expect(existsSync(sentinelSpool)).toBe(false)
+      expect(existsSync(sentinelNote)).toBe(false)
+    } finally {
+      rmSync(sentinelDir, { recursive: true, force: true })
+    }
   })
 })
 

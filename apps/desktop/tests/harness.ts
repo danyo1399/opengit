@@ -7,6 +7,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { _electron, type ElectronApplication, type Page } from 'playwright-core'
 import type { AiChatReasoningEffortSetting, AiReasoningEffort, Gallery } from '../src/shared/types'
+import { clearAgentStatusEnv } from './agentStatusEnv'
 
 const require = createRequire(import.meta.url)
 const projectDir = path.resolve(import.meta.dirname, '..')
@@ -73,6 +74,7 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
   delete env.GIT_CONFIG_PARAMETERS
+  clearAgentStatusEnv(env)
   // The window is never shown, so the tests take neither the screen nor the focus. OPENGIT_E2E_SHOW=1
   // shows it, to watch a test or debug one.
   if (process.env.OPENGIT_E2E_SHOW !== '1') env.OPENGIT_HIDDEN_WINDOW = '1'

@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#agents", "#sqlite", "#migrations", "#terminal", "#profiles"]
 created: 2026-12-22
-updated: 2026-12-25
+updated: 2026-12-26
 related: [docs/specs/app/sqlite-migrations.md, docs/specs/app/cli-agent-conversations.md, docs/specs/global-agents-indicator.md]
 ---
 
@@ -46,6 +46,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 - **FR-12** — On startup, if any projection row is missing or has a `last_seq` behind the event log, the application must replay only the unapplied events after the projection watermark and converge to the exact snapshot state.
 - **FR-13** — Renderer subscribers must receive committed event batches carrying the pre-batch global watermark (`fromSeq`) and appended events, applying contiguous batches incrementally and reconciling gaps via `eventsAfter(lastSeq)` across reloads and disconnects without polling.
 - **FR-14** — When `opengit.sqlite` enters degraded mode, read requests must return an empty result with degraded metadata, explicit metadata writes must reject with a clear degraded-mode error, and passive terminal/hook notifications must fail safely without breaking terminal operation.
+- **FR-15** — Stale, post-exit, or already-consumed hook notes arriving for an ended managed CLI agent terminal, as well as standalone session-end or already-ended session hook notes arriving for a plain terminal with no live agent, must not lazily create a duplicate `'cli_agent'` stream.
 
 ## Technical requirements
 
@@ -88,6 +89,7 @@ This spec defines the per-profile `opengit.sqlite` database, its kind-agnostic e
 | FR-12 | Unit test and E2E relaunch test lagging `cli_agents.last_seq` behind `events.seq` (and dropping a snapshot row) and confirming replay converges to the exact final snapshot |
 | FR-13 | Unit test exercising buffered hydration, contiguous updates, duplicate skipping, and gap reconciliation via `eventsAfter`, plus E2E test covering reload and simulated disconnect |
 | FR-14 | Unit test seeding a corrupt `opengit.sqlite` and confirming degraded snapshot reporting, write rejection, and non-throwing terminal/hook hooks |
+| FR-15 | Unit tests verifying post-exit and stale hook notes on an ended managed CLI agent terminal, plus standalone session-end or already-ended session notes on a plain terminal, do not create duplicate `'cli_agent'` streams while genuine plain-terminal discovery remains intact |
 | TR-1 | Unit test inspecting SQLite schema tables, indexes, foreign keys, and `CHECK` constraints |
 | TR-2 | Unit test confirming projector errors roll back stream and event writes inside one `BEGIN IMMEDIATE` transaction |
 | TR-3 | Unit test confirming `event_streams` has no cached tail column while `cli_agents` persists `last_seq` |
