@@ -179,16 +179,18 @@ describe('shared workflow helpers, permissions, and context mapping', () => {
     expect(isToolAllowedByPermissions(['opengit-read:*'], 'list_workflow_runs', 'opengit-read')).toBe(true)
     expect(isToolAllowedByPermissions(['opengit-read:*'], 'view_workflow_run', 'opengit-read')).toBe(true)
     expect(isToolAllowedByPermissions(['opengit-read:*'], 'comment_on_issue', 'opengit-action')).toBe(false)
-    for (const prAction of [
+    for (const actionTool of [
+      'update_issue',
+      'transition_issue',
       'create_pull_request',
       'comment_on_pull_request',
       'review_pull_request',
       'set_pull_request_state',
       'mark_pull_request_ready_for_review',
     ]) {
-      expect(isToolAllowedByPermissions(['opengit-read:*'], prAction, 'opengit-action')).toBe(false)
-      expect(isToolAllowedByPermissions(['opengit-action:*'], prAction, 'opengit-action')).toBe(true)
-      expect(isToolAllowedByPermissions(['opengit-read:*', prAction], prAction, 'opengit-action')).toBe(true)
+      expect(isToolAllowedByPermissions(['opengit-read:*'], actionTool, 'opengit-action')).toBe(false)
+      expect(isToolAllowedByPermissions(['opengit-action:*'], actionTool, 'opengit-action')).toBe(true)
+      expect(isToolAllowedByPermissions(['opengit-read:*', actionTool], actionTool, 'opengit-action')).toBe(true)
     }
     expect(isToolAllowedByPermissions(['opengit-read:*', 'comment_on_issue'], 'comment_on_issue', 'opengit-action')).toBe(true)
     expect(isToolAllowedByPermissions(['git_*'], 'git_status', 'opengit-read')).toBe(true)

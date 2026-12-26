@@ -20,7 +20,8 @@
  * - `create_issue`: create an issue/work item on GitHub, GitLab, Azure DevOps, or Jira.
  * - `comment_on_issue`: post a comment on an issue/work item.
  * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
- * - `update_issue`: update an existing issue's title, body, open/closed state, or assignees.
+ * - `update_issue`: update an existing issue or work item's title, body, assignees, or (GitHub/GitLab) open/closed state.
+ * - `transition_issue`: transition an Azure DevOps or Jira work item to an available workflow state/transition.
  * - `delete_issue`: permanently delete an issue/work item (Azure moves to recycle bin).
  * - `create_pull_request`: create a GitHub pull request from a head branch into a base branch.
  * - `comment_on_pull_request`: post a conversation comment on a GitHub pull request.
@@ -63,6 +64,7 @@ import type {
   WorkflowStep,
 } from '../shared/types'
 import { BotToolRegistry, type BotTool, type BotToolContext, type BotToolResult } from './botToolRegistry'
+import { redact } from './logFile'
 import {
   buildRepositoryMetadata,
   collectKnownRepositories,
@@ -94,6 +96,7 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
   'comment_on_issue',
   'label_issue',
   'update_issue',
+  'transition_issue',
   'delete_issue',
   'create_pull_request',
   'comment_on_pull_request',
@@ -109,7 +112,8 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
 export const OPENGIT_ISSUE_PROVIDERS = ['github', 'gitlab', 'azure', 'jira'] as const
 export type OpenGitIssueProvider = (typeof OPENGIT_ISSUE_PROVIDERS)[number]
 
-const OPENGIT_UPDATE_ISSUE_PROVIDERS = ['github', 'gitlab', 'azure'] as const
+const OPENGIT_UPDATE_ISSUE_PROVIDERS = OPENGIT_ISSUE_PROVIDERS
+const OPENGIT_TRANSITION_ISSUE_PROVIDERS = ['azure', 'jira'] as const
 const MAX_AUDIT_VALUE_CHARS = 200
 
 const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/i
@@ -162,8 +166,11 @@ export interface CreateOpenGitBotToolsOptions {
     GitLabApi,
     'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'setIssueState' | 'updateIssue' | 'deleteIssue'
   >
-  azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue' | 'deleteIssue'>
-  jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem' | 'deleteIssue'>
+  azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'moveWorkItem' | 'updateIssue' | 'deleteIssue'>
+  jira?: Pick<
+    JiraApi,
+    'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'transitionWorkItem' | 'updateWorkItem' | 'deleteIssue'
+  >
   trello?: Pick<TrelloApi, 'connection' | 'listCards' | 'viewCard' | 'commentOnCard' | 'updateCard'>
 }
 
@@ -333,6 +340,13 @@ function parseIssueProvider(value: unknown): { ok: true; provider?: OpenGitIssue
   }
 }
 
+function normalizeJiraIssueRef(rawIssue: unknown): string | null {
+  const rawKey = String(rawIssue).trim()
+  if (JIRA_KEY_RE.test(rawKey)) return rawKey.toUpperCase()
+  if (/^[1-9]\d*$/.test(rawKey)) return rawKey
+  return null
+}
+
 function parsePositiveInt(value: unknown): number | null {
   if (typeof value === 'number') {
     return Number.isInteger(value) && value > 0 ? value : null
@@ -436,6 +450,9 @@ function formatIssueDetails(provider: OpenGitIssueProvider, issue: IssueDetails)
   const ref = formatIssueRef(issue)
   const stateLabel = issue.statusName ? `${issue.state} (${issue.statusName})` : issue.stateReason ? `${issue.state} (${issue.stateReason})` : issue.state
   const lines: string[] = [`${provider.toUpperCase()} issue ${ref}: ${issue.title}`, `State: ${stateLabel}`]
+  if (issue.states && issue.states.length > 0) {
+    lines.push(`Available states: ${issue.states.join(', ')}`)
+  }
   if (issue.author) lines.push(`Author: ${issue.author}`)
   if (issue.labels.length > 0) lines.push(`Labels: ${issue.labels.join(', ')}`)
   if (issue.assignees.length > 0) lines.push(`Assignees: ${issue.assignees.join(', ')}`)
@@ -2101,7 +2118,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
   ]
 }
 
-/** Build the 14 mutating OpenGit tools (`category: 'opengit-action'`). */
+/** Build the 15 mutating OpenGit tools (`category: 'opengit-action'`). */
 export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const createIssueTool: BotTool = {
     name: 'create_issue',
@@ -2366,30 +2383,34 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'update_issue',
     label: 'Update issue',
     category: 'opengit-action',
+    approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Update an existing issue’s title, body, open/closed state, or assignees',
+    promptSnippet: 'Update an existing issue’s title, body, assignees, or (GitHub/GitLab) open/closed state',
     description:
-      'Update an existing issue’s title, body, open/closed state, or assignees on GitHub, GitLab, or Azure DevOps using PATCH semantics (only provided fields are changed; use label_issue for labels).',
+      'Update an existing issue or work item’s title, body, assignees, or (on GitHub/GitLab) open/closed state on GitHub, GitLab, Azure DevOps, or Jira using PATCH semantics (only provided fields are changed; use label_issue for labels). Requires repoPath for GitHub, GitLab, and Azure DevOps; Jira keys (e.g. "TEAM-7") auto-detect Jira without repoPath, while numeric Jira IDs require explicit provider: "jira". For Azure DevOps or Jira workflow state changes, use transition_issue with a target state from view_issue.',
     parameters: {
       type: 'object',
       properties: {
-        repoPath: { type: 'string', description: 'Absolute path to the repository.' },
         issue: {
-          description: 'Issue number (e.g. 7 or "#7").',
+          description: 'Issue number (e.g. 7 or "#7") or Jira work item key/ID (e.g. "TEAM-7"). Numeric Jira IDs require explicit provider: "jira".',
           oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        repoPath: {
+          type: 'string',
+          description: 'Absolute path to the repository (required for GitHub, GitLab, and Azure DevOps; optional/omitted for Jira).',
         },
         provider: {
           type: 'string',
           enum: [...OPENGIT_UPDATE_ISSUE_PROVIDERS],
-          description: 'Optional explicit forge provider (GitHub, GitLab, or Azure DevOps).',
+          description: 'Optional explicit forge provider (github, gitlab, azure, or jira). Auto-detected from Jira key or repository remote when omitted.',
         },
         title: { type: 'string', description: 'New non-empty issue title.' },
         body: { type: 'string', description: 'New issue description/body (empty string clears the description).' },
         state: {
           type: 'string',
           enum: ['open', 'closed'],
-          description: 'New issue state ("open" or "closed"; supported on GitHub and GitLab).',
+          description: 'New issue state ("open" or "closed"; supported on GitHub and GitLab only — use transition_issue for Azure DevOps and Jira workflow states).',
         },
         assignees: {
           type: 'array',
@@ -2397,13 +2418,25 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
           description: 'Replacement list of assignees (empty array clears assignees).',
         },
       },
-      required: ['repoPath', 'issue'],
+      required: ['issue'],
       additionalProperties: false,
     },
     summarize(args) {
       const params = asRecord(args)
-      const issueNum = params.issue !== undefined ? parsePositiveInt(params.issue) : null
-      const issueRef = issueNum !== null ? `#${issueNum}` : params.issue !== undefined ? String(params.issue) : ''
+      const rawIssue = params.issue
+      const provider = stringParam(params.provider)?.toLowerCase()
+      let issueRef = ''
+      if (rawIssue !== undefined && rawIssue !== null) {
+        const rawStr = String(rawIssue).trim()
+        if (JIRA_KEY_RE.test(rawStr)) {
+          issueRef = rawStr.toUpperCase()
+        } else if (provider === 'jira') {
+          issueRef = rawStr
+        } else {
+          const issueNum = parsePositiveInt(rawIssue)
+          issueRef = issueNum !== null ? `#${issueNum}` : rawStr
+        }
+      }
       const fields: string[] = []
       if ('title' in params && params.title !== undefined) fields.push('title')
       if ('body' in params && params.body !== undefined) fields.push('body')
@@ -2418,26 +2451,15 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
       if (ctx.signal?.aborted) return abortedResult()
       const params = asRecord(args)
 
-      if (stringParam(params.provider)?.toLowerCase() === 'jira') {
-        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
-      }
       const providerResult = parseIssueProvider(params.provider)
       if (!providerResult.ok) return errorResult(providerResult.error)
 
       const rawIssue = params.issue
       if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
-        return errorResult('Provide an issue number.')
-      }
-      if (typeof rawIssue === 'string' && JIRA_KEY_RE.test(rawIssue.trim())) {
-        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
-      }
-      const num = parsePositiveInt(rawIssue)
-      if (num === null) {
-        return errorResult(`Provide a valid positive numeric issue number (got "${String(rawIssue)}").`)
+        return errorResult('Provide an issue number or Jira key.')
       }
 
       const repoPath = stringParam(params.repoPath)
-      if (!repoPath) return errorResult('Provide repoPath.')
 
       if ('labels' in params && params.labels !== undefined) {
         return errorResult('Use label_issue to modify labels; update_issue only supports title, body, state, and assignees.')
@@ -2462,14 +2484,6 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
       }
 
       const hasState = 'state' in params && params.state !== undefined
-      let nextState: 'open' | 'closed' | undefined
-      if (hasState) {
-        const normalizedState = typeof params.state === 'string' ? params.state.trim().toLowerCase() : ''
-        if (normalizedState !== 'open' && normalizedState !== 'closed') {
-          return errorResult(`Invalid issue state "${String(params.state)}". Expected "open" or "closed".`)
-        }
-        nextState = normalizedState
-      }
 
       const hasAssignees = 'assignees' in params && params.assignees !== undefined
       let nextAssignees: string[] | undefined
@@ -2487,79 +2501,359 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
       const resolved = await resolveIssueProvider(options, {
         explicitProvider: providerResult.provider,
         repoPath,
-        issueKeyOrNumber: num,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
         mode: 'issue',
       })
-      if (!resolved.ok) return errorResult(resolved.error)
-      if (resolved.provider === 'jira') {
-        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
-      }
-      if (resolved.provider === 'azure' && hasState) {
-        return errorResult(
-          'Updating open/closed state is not supported for Azure DevOps work items (Azure Boards uses process-specific workflow states). Omit state to update title, body, or assignees.',
-        )
-      }
-
-      const before = await options[resolved.provider]!.viewIssue(repoPath, num)
       if (ctx.signal?.aborted) return abortedResult()
+      if (!resolved.ok) return errorResult(resolved.error, {}, repoPath ?? null)
 
-      const fieldPatch: UpdateIssueInput = {}
-      if (hasTitle) fieldPatch.title = nextTitle
-      if (hasBody) fieldPatch.body = nextBody
-      if (hasAssignees) fieldPatch.assignees = nextAssignees
+      const effectiveRepoPath = resolved.provider === 'jira' ? null : (repoPath ?? null)
 
-      let updated: IssueDetails = before
-      if (Object.keys(fieldPatch).length > 0) {
-        updated = await options[resolved.provider]!.updateIssue(repoPath, num, fieldPatch)
-      }
-      if (hasState) {
-        if (resolved.provider === 'github') {
-          updated = await options.github!.setIssueState(repoPath, num, nextState!)
-        } else if (resolved.provider === 'gitlab') {
-          updated = await options.gitlab!.setIssueState(repoPath, num, nextState === 'open' ? 'opened' : 'closed')
+      let normalizedJiraKey: string | null = null
+      let issueNum: number | null = null
+      if (resolved.provider === 'jira') {
+        normalizedJiraKey = normalizeJiraIssueRef(rawIssue)
+        if (!normalizedJiraKey) {
+          return errorResult(
+            `Provide a valid Jira issue key (e.g. TEAM-7) or positive numeric Jira issue ID (got "${String(rawIssue).trim()}").`,
+            { provider: 'jira', repoPath: null },
+            null,
+          )
+        }
+      } else {
+        issueNum = parsePositiveInt(rawIssue)
+        if (issueNum === null) {
+          return errorResult(
+            `Provide a valid positive numeric issue number (got "${String(rawIssue)}").`,
+            { provider: resolved.provider, repoPath: effectiveRepoPath },
+            effectiveRepoPath,
+          )
+        }
+        if (!repoPath) {
+          return errorResult(
+            `Provide repoPath for ${resolved.provider} issue #${issueNum}.`,
+            { provider: resolved.provider, repoPath: null },
+            null,
+          )
         }
       }
 
-      const changes: { field: 'title' | 'body' | 'state' | 'assignees'; before: string; after: string }[] = []
-      if (hasTitle) {
-        changes.push({
-          field: 'title',
-          before: truncateAuditValue(before.title, MAX_AUDIT_VALUE_CHARS),
-          after: truncateAuditValue(updated.title, MAX_AUDIT_VALUE_CHARS),
-        })
-      }
-      if (hasBody) {
-        changes.push({
-          field: 'body',
-          before: truncateAuditValue(before.body, MAX_AUDIT_VALUE_CHARS),
-          after: truncateAuditValue(updated.body, MAX_AUDIT_VALUE_CHARS),
-        })
-      }
+      let nextState: 'open' | 'closed' | undefined
       if (hasState) {
-        changes.push({
-          field: 'state',
-          before: truncateAuditValue(before.state, MAX_AUDIT_VALUE_CHARS),
-          after: truncateAuditValue(updated.state, MAX_AUDIT_VALUE_CHARS),
-        })
-      }
-      if (hasAssignees) {
-        changes.push({
-          field: 'assignees',
-          before: truncateAuditValue(formatAssigneesForAudit(before.assignees), MAX_AUDIT_VALUE_CHARS),
-          after: truncateAuditValue(formatAssigneesForAudit(updated.assignees), MAX_AUDIT_VALUE_CHARS),
-        })
+        if (resolved.provider === 'azure' || resolved.provider === 'jira') {
+          const providerLabel = resolved.provider === 'azure' ? 'Azure DevOps' : 'Jira'
+          let availableStates: string[] = []
+          try {
+            const current = await viewIssueWithProvider(
+              options,
+              resolved.provider,
+              resolved.provider === 'jira' ? undefined : repoPath,
+              resolved.provider === 'jira' ? normalizedJiraKey! : issueNum!,
+            )
+            if (ctx.signal?.aborted) return abortedResult()
+            if (current.ok && current.details.states?.length) {
+              availableStates = current.details.states.map((s) => s.trim()).filter(Boolean)
+            }
+          } catch {
+            // Fall back to transition_issue guidance without listing states when unavailable.
+          }
+          const statesHint = availableStates.length > 0 ? ` Available states: ${availableStates.join(', ')}.` : ''
+          return errorResult(
+            `Updating workflow state is not supported by update_issue for ${providerLabel} work items. Use transition_issue with a target state from view_issue.${statesHint} Omit state to update title, body, or assignees.`,
+            {
+              provider: resolved.provider,
+              repoPath: effectiveRepoPath,
+              ...(availableStates.length > 0 ? { availableStates } : {}),
+            },
+            effectiveRepoPath,
+          )
+        }
+
+        const normalizedState = typeof params.state === 'string' ? params.state.trim().toLowerCase() : ''
+        if (normalizedState !== 'open' && normalizedState !== 'closed') {
+          return errorResult(
+            `Invalid issue state "${String(params.state)}". Expected "open" or "closed".`,
+            { provider: resolved.provider, repoPath: effectiveRepoPath },
+            effectiveRepoPath,
+          )
+        }
+        nextState = normalizedState
       }
 
-      const changedFields = changes.map((c) => c.field)
-      const ref = formatIssueRef(updated)
-      const changeSummary = changes.map((c) => `${c.field}: ${JSON.stringify(c.before)} -> ${JSON.stringify(c.after)}`).join('; ')
-      const activityDetail = `${ref} [${changedFields.join(', ')}] ${changeSummary}`
+      try {
+        const viewedBefore = await viewIssueWithProvider(
+          options,
+          resolved.provider,
+          resolved.provider === 'jira' ? undefined : repoPath,
+          resolved.provider === 'jira' ? normalizedJiraKey! : issueNum!,
+        )
+        if (ctx.signal?.aborted) return abortedResult()
+        if (!viewedBefore.ok) {
+          return errorResult(viewedBefore.error, { provider: resolved.provider, repoPath: effectiveRepoPath }, effectiveRepoPath)
+        }
+        const before = viewedBefore.details
 
-      return {
-        text: `Updated ${resolved.provider} issue ${ref} (${changedFields.join(', ')}): ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
-        details: { provider: resolved.provider, repoPath, issue: updated, changedFields, changes },
+        const fieldPatch: UpdateIssueInput = {}
+        if (hasTitle) fieldPatch.title = nextTitle
+        if (hasBody) fieldPatch.body = nextBody
+        if (hasAssignees) fieldPatch.assignees = nextAssignees
+
+        let updated: IssueDetails = before
+        if (resolved.provider === 'jira') {
+          const targetKey = before.key || normalizedJiraKey!
+          if (Object.keys(fieldPatch).length > 0) {
+            updated = await options.jira!.updateWorkItem(targetKey, fieldPatch)
+          }
+        } else {
+          if (Object.keys(fieldPatch).length > 0) {
+            updated = await options[resolved.provider]!.updateIssue(repoPath!, issueNum!, fieldPatch)
+          }
+          if (hasState) {
+            if (resolved.provider === 'github') {
+              updated = await options.github!.setIssueState(repoPath!, issueNum!, nextState!)
+            } else if (resolved.provider === 'gitlab') {
+              updated = await options.gitlab!.setIssueState(repoPath!, issueNum!, nextState === 'open' ? 'opened' : 'closed')
+            }
+          }
+        }
+
+        const changes: { field: 'title' | 'body' | 'state' | 'assignees'; before: string; after: string }[] = []
+        if (hasTitle) {
+          changes.push({
+            field: 'title',
+            before: truncateAuditValue(before.title, MAX_AUDIT_VALUE_CHARS),
+            after: truncateAuditValue(updated.title, MAX_AUDIT_VALUE_CHARS),
+          })
+        }
+        if (hasBody) {
+          changes.push({
+            field: 'body',
+            before: truncateAuditValue(before.body, MAX_AUDIT_VALUE_CHARS),
+            after: truncateAuditValue(updated.body, MAX_AUDIT_VALUE_CHARS),
+          })
+        }
+        if (hasState) {
+          changes.push({
+            field: 'state',
+            before: truncateAuditValue(before.state, MAX_AUDIT_VALUE_CHARS),
+            after: truncateAuditValue(updated.state, MAX_AUDIT_VALUE_CHARS),
+          })
+        }
+        if (hasAssignees) {
+          changes.push({
+            field: 'assignees',
+            before: truncateAuditValue(formatAssigneesForAudit(before.assignees), MAX_AUDIT_VALUE_CHARS),
+            after: truncateAuditValue(formatAssigneesForAudit(updated.assignees), MAX_AUDIT_VALUE_CHARS),
+          })
+        }
+
+        const changedFields = changes.map((c) => c.field)
+        const ref = formatIssueRef(updated)
+        const changeSummary = changes.map((c) => `${c.field}: ${JSON.stringify(c.before)} -> ${JSON.stringify(c.after)}`).join('; ')
+        const activityDetail = `${ref} [${changedFields.join(', ')}] ${changeSummary}`
+
+        return {
+          text: `Updated ${resolved.provider} issue ${ref} (${changedFields.join(', ')}): ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
+          details: { provider: resolved.provider, repoPath: effectiveRepoPath, issue: updated, changedFields, changes },
+          repoPath: effectiveRepoPath,
+          activityDetail,
+        }
+      } catch (error) {
+        const message = redact(error instanceof Error ? error.message : String(error))
+        return errorResult(message, { provider: resolved.provider, repoPath: effectiveRepoPath }, effectiveRepoPath)
+      }
+    },
+  }
+
+  const transitionIssueTool: BotTool = {
+    name: 'transition_issue',
+    label: 'Transition issue',
+    category: 'opengit-action',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Transition an Azure DevOps or Jira work item to an available workflow state',
+    description:
+      'Transition an Azure DevOps work item to a process workflow state or a Jira work item via an available workflow transition name. Pass a target state from view_issue’s Available states list (matched case-insensitively). Requires repoPath for Azure DevOps; Jira keys (e.g. "TEAM-7") auto-detect Jira without repoPath, while numeric Jira IDs require explicit provider: "jira". For GitHub or GitLab open/closed state changes, use update_issue with state: "open" or "closed".',
+    parameters: {
+      type: 'object',
+      properties: {
+        issue: {
+          description: 'Work item number (e.g. 123 or "#123" for Azure DevOps) or Jira work item key/ID (e.g. "TEAM-7"). Numeric Jira IDs require explicit provider: "jira".',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        repoPath: {
+          type: 'string',
+          description: 'Absolute path to the repository (required for Azure DevOps; optional/omitted for Jira).',
+        },
+        provider: {
+          type: 'string',
+          enum: [...OPENGIT_TRANSITION_ISSUE_PROVIDERS],
+          description: 'Optional explicit provider ("azure" or "jira"). Auto-detected from Jira key or repository remote when omitted.',
+        },
+        state: {
+          type: 'string',
+          description: 'Target workflow state name (Azure DevOps) or transition name (Jira) from view_issue.',
+        },
+      },
+      required: ['issue', 'state'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('transition_issue', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const rawIssue = params.issue
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number or Jira key.')
+      }
+
+      if (typeof params.state !== 'string' || !params.state.trim()) {
+        return errorResult('Provide a non-empty target workflow state (check view_issue for available states).')
+      }
+      const requestedState = params.state.trim()
+
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error, {}, repoPath ?? null)
+
+      if (providerResult.provider === 'github' || providerResult.provider === 'gitlab') {
+        const providerLabel = providerResult.provider === 'github' ? 'GitHub' : 'GitLab'
+        return errorResult(
+          `Workflow state transitions via transition_issue are only supported for Azure DevOps and Jira. For ${providerLabel}, use update_issue with state: "open" or "closed".`,
+          { provider: providerResult.provider, repoPath: repoPath ?? null },
+          repoPath ?? null,
+        )
+      }
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
         repoPath,
-        activityDetail,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        mode: 'issue',
+      })
+      if (ctx.signal?.aborted) return abortedResult()
+      if (!resolved.ok) return errorResult(resolved.error, {}, repoPath ?? null)
+
+      if (resolved.provider === 'github' || resolved.provider === 'gitlab') {
+        const providerLabel = resolved.provider === 'github' ? 'GitHub' : 'GitLab'
+        return errorResult(
+          `Workflow state transitions via transition_issue are only supported for Azure DevOps and Jira. For ${providerLabel}, use update_issue with state: "open" or "closed".`,
+          { provider: resolved.provider, repoPath: repoPath ?? null },
+          repoPath ?? null,
+        )
+      }
+
+      const effectiveRepoPath = resolved.provider === 'jira' ? null : (repoPath ?? null)
+      let normalizedJiraKey: string | null = null
+      let issueNum: number | null = null
+
+      if (resolved.provider === 'jira') {
+        normalizedJiraKey = normalizeJiraIssueRef(rawIssue)
+        if (!normalizedJiraKey) {
+          return errorResult(
+            `Provide a valid Jira issue key (e.g. TEAM-7) or positive numeric Jira issue ID (got "${String(rawIssue).trim()}").`,
+            { provider: 'jira', repoPath: null },
+            null,
+          )
+        }
+      } else {
+        issueNum = parsePositiveInt(rawIssue)
+        if (issueNum === null) {
+          return errorResult(
+            `Provide a valid positive numeric issue number (got "${String(rawIssue)}").`,
+            { provider: 'azure', repoPath: effectiveRepoPath },
+            effectiveRepoPath,
+          )
+        }
+        if (!repoPath) {
+          return errorResult(
+            `Provide repoPath for azure issue #${issueNum}.`,
+            { provider: 'azure', repoPath: null },
+            null,
+          )
+        }
+      }
+
+      try {
+        const viewedBefore = await viewIssueWithProvider(
+          options,
+          resolved.provider,
+          resolved.provider === 'jira' ? undefined : repoPath,
+          resolved.provider === 'jira' ? normalizedJiraKey! : issueNum!,
+        )
+        if (ctx.signal?.aborted) return abortedResult()
+        if (!viewedBefore.ok) {
+          return errorResult(viewedBefore.error, { provider: resolved.provider, repoPath: effectiveRepoPath }, effectiveRepoPath)
+        }
+        const before = viewedBefore.details
+        const availableStates = (before.states ?? []).map((s) => s.trim()).filter(Boolean)
+        if (availableStates.length === 0) {
+          const guidance =
+            resolved.provider === 'jira'
+              ? `No available workflow transitions were returned for Jira issue ${viewedBefore.ref}. Sign in to Jira with a token in Preferences › Jira (acli does not list transitions) or check view_issue.`
+              : `No available workflow states were returned for Azure DevOps issue ${viewedBefore.ref}. Check the work item in view_issue or verify your Azure DevOps connection.`
+          return errorResult(
+            guidance,
+            { provider: resolved.provider, repoPath: effectiveRepoPath, issue: before, availableStates: [] },
+            effectiveRepoPath,
+          )
+        }
+
+        const requestedLower = requestedState.toLowerCase()
+        const matchedState =
+          availableStates.find((candidate) => candidate === requestedState) ??
+          availableStates.find((candidate) => candidate.toLowerCase() === requestedLower)
+        if (!matchedState) {
+          return errorResult(
+            `State "${requestedState}" is not available for ${resolved.provider} issue ${viewedBefore.ref}. Available states: ${availableStates.join(', ')}.`,
+            { provider: resolved.provider, repoPath: effectiveRepoPath, issue: before, availableStates },
+            effectiveRepoPath,
+          )
+        }
+
+        const updated =
+          resolved.provider === 'azure'
+            ? await options.azure!.moveWorkItem(repoPath!, issueNum!, matchedState)
+            : await options.jira!.transitionWorkItem(before.key || normalizedJiraKey!, matchedState)
+
+        const fromState = before.statusName?.trim() || before.state
+        const toState = updated.statusName?.trim() || matchedState || updated.state
+        const remainingStates = updated.states ?? []
+        const ref = formatIssueRef(updated)
+        const auditFrom = truncateAuditValue(fromState, MAX_AUDIT_VALUE_CHARS)
+        const auditTo = truncateAuditValue(toState, MAX_AUDIT_VALUE_CHARS)
+        const activityDetail = `${ref} (${resolved.provider}): ${auditFrom} -> ${auditTo}`
+
+        const lines = [
+          `Transitioned ${resolved.provider} issue ${ref} (${fromState} -> ${toState}): ${updated.title}`,
+        ]
+        if (remainingStates.length > 0) {
+          lines.push(`Available states: ${remainingStates.join(', ')}`)
+        }
+        if (updated.url) {
+          lines.push(updated.url)
+        }
+
+        return {
+          text: lines.join('\n'),
+          details: {
+            provider: resolved.provider,
+            repoPath: effectiveRepoPath,
+            issue: updated,
+            fromState,
+            toState,
+            transition: matchedState,
+            states: remainingStates,
+          },
+          repoPath: effectiveRepoPath,
+          activityDetail,
+        }
+      } catch (error) {
+        const message = redact(error instanceof Error ? error.message : String(error))
+        return errorResult(message, { provider: resolved.provider, repoPath: effectiveRepoPath }, effectiveRepoPath)
       }
     },
   }
@@ -2640,11 +2934,7 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
         let snapshot: IssueDetails
         if (resolved.provider === 'jira') {
           const rawKey = String(rawIssue).trim()
-          const normalizedKey = JIRA_KEY_RE.test(rawKey)
-            ? rawKey.toUpperCase()
-            : /^[1-9]\d*$/.test(rawKey)
-              ? rawKey
-              : null
+          const normalizedKey = normalizeJiraIssueRef(rawIssue)
           if (!normalizedKey) {
             return errorResult(
               `Provide a valid Jira issue key (e.g. TEAM-7) or positive numeric Jira issue ID (got "${rawKey}").`,
@@ -3305,6 +3595,7 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     commentOnIssueTool,
     labelIssueTool,
     updateIssueTool,
+    transitionIssueTool,
     deleteIssueTool,
     createPullRequestTool,
     commentOnPullRequestTool,

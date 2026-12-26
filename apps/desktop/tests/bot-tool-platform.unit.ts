@@ -1302,8 +1302,10 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     })
 
     if (entry?.kind === 'custom') {
+      expect(entry.tool.description).toContain('Jira')
+      expect(entry.tool.description).toContain('transition_issue')
       const schema = entry.tool.parameters as {
-        properties?: Record<string, unknown>
+        properties?: Record<string, { enum?: string[] }>
         required?: string[]
         additionalProperties?: boolean
       }
@@ -1316,8 +1318,9 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
         'state',
         'title',
       ])
+      expect(schema.properties?.provider?.enum).toEqual(['github', 'gitlab', 'azure', 'jira'])
       expect(schema.properties).not.toHaveProperty('labels')
-      expect(schema.required).toEqual(['repoPath', 'issue'])
+      expect(schema.required).toEqual(['issue'])
       expect(schema.additionalProperties).toBe(false)
     }
 
@@ -1331,6 +1334,54 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
     expect(toolSet.activeTools).toContain('update_issue')
     expect(toolSet.readOnlyTools).not.toContain('update_issue')
+  })
+
+  it('registers transition_issue in BotToolRegistry with opengit-action category, approval none, strict schema, and summaries', () => {
+    const registry = new BotToolRegistry()
+    const stubOptions: CreateOpenGitBotToolsOptions = {
+      repos: {} as CreateOpenGitBotToolsOptions['repos'],
+      git: {} as CreateOpenGitBotToolsOptions['git'],
+      app: {} as CreateOpenGitBotToolsOptions['app'],
+    }
+    registerOpenGitBotTools(registry, stubOptions)
+
+    const entry = registry.get('transition_issue')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'transition_issue',
+      label: 'Transition issue',
+      category: 'opengit-action',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+
+    if (entry?.kind === 'custom') {
+      expect(entry.tool.description).toContain('view_issue')
+      expect(entry.tool.description).toContain('update_issue')
+      const schema = entry.tool.parameters as {
+        properties?: Record<string, { enum?: string[] }>
+        required?: string[]
+        additionalProperties?: boolean
+      }
+      expect(Object.keys(schema.properties ?? {}).sort()).toEqual(['issue', 'provider', 'repoPath', 'state'])
+      expect(schema.properties?.provider?.enum).toEqual(['azure', 'jira'])
+      expect(schema.required).toEqual(['issue', 'state'])
+      expect(schema.additionalProperties).toBe(false)
+    }
+
+    expect(registry.evaluatePolicy('transition_issue', {}, { botId: 'bot-1' })).toMatchObject({
+      decision: 'allow',
+      category: 'opengit-action',
+      effectiveApproval: 'none',
+      mutating: true,
+    })
+
+    const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('transition_issue')
+    expect(toolSet.readOnlyTools).not.toContain('transition_issue')
+    expect(toolSet.summarizeTool?.('transition_issue', { issue: 123, state: 'Active' })).toBe('#123 state=Active')
+    expect(toolSet.summarizeTool?.('transition_issue', { issue: 'team-7', state: 'Done' })).toBe('TEAM-7 state=Done')
   })
 
   it('registers delete_issue in BotToolRegistry with opengit-action category, approval none, strict schema, and destructive warning', () => {

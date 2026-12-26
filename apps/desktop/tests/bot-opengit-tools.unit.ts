@@ -393,13 +393,31 @@ function makeGitLabStub(slug: string | null = 'https://gitlab.com/acme/demo', re
 }
 
 function makeAzureStub(slug: string | null = 'dev.azure.com/acme/Proj/_git/demo', ready = true): NonNullable<CreateOpenGitBotToolsOptions['azure']> {
-  let issue = makeIssue({ number: 21, title: 'Azure work item', statusName: 'Active', labels: ['ops'], assignees: ['alex'] })
+  let issue = makeIssue({
+    number: 21,
+    title: 'Azure work item',
+    statusName: 'Active',
+    states: ['New', 'Active', 'Resolved', 'Closed'],
+    labels: ['ops'],
+    assignees: ['alex'],
+  })
   return {
     connection: vi.fn(async () => ({ ready: Boolean(slug && ready), reason: slug ? 'Sign in to Azure.' : 'Not Azure.', slug, login: ready ? 'ada' : '' })),
     listIssues: vi.fn(async () => [issue]),
     viewIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
     createIssue: vi.fn(async (_repo, input) => makeIssue({ number: 22, title: input.title, body: input.body })),
     commentOnIssue: vi.fn(async (_repo, number, body) => makeIssue({ number, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
+    moveWorkItem: vi.fn(async (_repo, number, nextState) => {
+      const closed = /^(?:closed|done|resolved)$/i.test(nextState)
+      issue = {
+        ...issue,
+        number,
+        state: closed ? 'closed' : 'open',
+        statusName: nextState,
+        states: ['New', 'Active', 'Resolved', 'Closed'].filter((s) => s !== nextState),
+      }
+      return issue
+    }),
     updateIssue: vi.fn(async (_repo, number, input) => {
       issue = {
         ...issue,
@@ -416,14 +434,51 @@ function makeAzureStub(slug: string | null = 'dev.azure.com/acme/Proj/_git/demo'
 }
 
 function makeJiraStub(ready = true): NonNullable<CreateOpenGitBotToolsOptions['jira']> {
-  const issue = makeIssue({ number: 42, key: 'TEAM-42', title: 'Jira ticket', labels: ['triage'] })
+  let issue = makeIssue({
+    number: 42,
+    key: 'TEAM-42',
+    title: 'Jira ticket',
+    body: 'Original Jira description',
+    statusName: 'To Do',
+    states: ['Start Progress', 'Done'],
+    labels: ['triage'],
+    assignees: ['ada'],
+    url: 'https://acme.atlassian.net/browse/TEAM-42',
+  })
   return {
     connection: vi.fn(async () => ({ ready, reason: ready ? '' : 'Jira not configured.' })),
     listWorkItems: vi.fn(async () => [issue]),
-    viewWorkItem: vi.fn(async (key) => ({ ...issue, key })),
+    viewWorkItem: vi.fn(async (key) => ({ ...issue, key: /^[A-Z][A-Z0-9_]+-\d+$/i.test(key) ? key.toUpperCase() : issue.key })),
     createWorkItem: vi.fn(async (input) => makeIssue({ number: 43, key: `${input.project}-43`, title: input.title, body: input.body })),
     commentOnWorkItem: vi.fn(async (key, body) => ({ ...issue, key, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
-    updateWorkItem: vi.fn(async (key, input) => ({ ...issue, key, labels: input.labels ?? [] })),
+    transitionWorkItem: vi.fn(async (key, transitionName) => {
+      const statusMap: Record<string, { statusName: string; state: 'open' | 'closed'; states: string[] }> = {
+        'Start Progress': { statusName: 'In Progress', state: 'open', states: ['To Do', 'Done'] },
+        Done: { statusName: 'Done', state: 'closed', states: ['Reopen'] },
+        'To Do': { statusName: 'To Do', state: 'open', states: ['Start Progress', 'Done'] },
+        Reopen: { statusName: 'To Do', state: 'open', states: ['Start Progress', 'Done'] },
+      }
+      const next = statusMap[transitionName] ?? { statusName: transitionName, state: 'open' as const, states: [] }
+      issue = {
+        ...issue,
+        key,
+        state: next.state,
+        statusName: next.statusName,
+        states: next.states,
+      }
+      return issue
+    }),
+    updateWorkItem: vi.fn(async (key, input) => {
+      issue = {
+        ...issue,
+        key,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.labels !== undefined ? { labels: input.labels } : {}),
+        ...(input.assignees !== undefined ? { assignees: input.assignees.slice(0, 1) } : {}),
+      }
+      return issue
+    }),
     deleteIssue: vi.fn(async (key) => ({ ...issue, key })),
   }
 }
@@ -464,13 +519,14 @@ describe('OpenGit bot tool policy and registration', () => {
     expect(OPENGIT_READ_TOOL_NAMES).toContain('view_workflow_run')
     expect(OPENGIT_READ_TOOL_NAMES).toHaveLength(13)
 
+    expect(OPENGIT_ACTION_TOOL_NAMES).toContain('transition_issue')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('create_pull_request')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('comment_on_pull_request')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('review_pull_request')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('set_pull_request_state')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('mark_pull_request_ready_for_review')
     expect(OPENGIT_ACTION_TOOL_NAMES).toContain('merge_pull_request')
-    expect(OPENGIT_ACTION_TOOL_NAMES).toHaveLength(14)
+    expect(OPENGIT_ACTION_TOOL_NAMES).toHaveLength(15)
 
     for (const name of OPENGIT_READ_TOOL_NAMES) {
       const entry = registry.get(name)
@@ -1139,17 +1195,28 @@ describe('opengit-read tools', () => {
     expect(ghIssue.isError).toBeFalsy()
     expect(ghIssue.text).toContain('GITHUB issue #7')
     expect(ghIssue.text).toContain('Sample issue')
+    expect(ghIssue.text).not.toContain('Available states:')
 
     const jiraIssue = await registry.executeTool('view_issue', { issue: 'TEAM-42' }, ctx)
     expect(jiraIssue.isError).toBeFalsy()
     expect(jiraIssue.text).toContain('JIRA issue TEAM-42')
     expect(jiraIssue.text).toContain('Jira ticket')
+    expect(jiraIssue.text).toContain('Available states: Start Progress, Done')
+    expect((jiraIssue.details as { issue: IssueDetails }).issue.states).toEqual(['Start Progress', 'Done'])
 
     const glIssue = await registry.executeTool('view_issue', { repoPath: dir, provider: 'gitlab', issue: '#4' }, ctx)
     expect(glIssue.text).toContain('GITLAB issue #4')
+    expect(glIssue.text).not.toContain('Available states:')
 
     const azIssue = await registry.executeTool('view_issue', { repoPath: dir, provider: 'azure', issue: 21 }, ctx)
     expect(azIssue.text).toContain('AZURE issue #21')
+    expect(azIssue.text).toContain('Available states: New, Active, Resolved, Closed')
+    expect((azIssue.details as { issue: IssueDetails }).issue.states).toEqual(['New', 'Active', 'Resolved', 'Closed'])
+
+    // Empty states array omits the Available states line.
+    vi.mocked(jira.viewWorkItem).mockResolvedValueOnce(makeIssue({ number: 42, key: 'TEAM-42', title: 'No states', states: [] }))
+    const jiraNoStates = await registry.executeTool('view_issue', { issue: 'TEAM-42' }, ctx)
+    expect(jiraNoStates.text).not.toContain('Available states:')
 
     const listed = await registry.executeTool('list_issues', { repoPath: dir, state: 'open' }, ctx)
     expect(listed.text).toContain('#7 (open) Sample issue')
@@ -2062,7 +2129,7 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     expect(tool.summarize?.({ issue: 7, title: 'x', state: 'closed' })).toBe('#7 [title, state=closed]')
   })
 
-  it('supports GitLab state translation, Azure field updates without state, Jira deferral, validation, and failure audits', async () => {
+  it('supports GitLab state translation, Azure field updates with transition_issue guidance, validation, and failure audits', async () => {
     const { dir } = await createTestRepo()
     const repos = new RepoManager(() => undefined)
     const git = createGitApi({ repos, onProgress: () => undefined })
@@ -2092,7 +2159,7 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     expect(glOpen.isError).toBeFalsy()
     expect(gitlab.setIssueState).toHaveBeenLastCalledWith(dir, 4, 'opened')
 
-    // Azure updates fields via updateIssue and rejects state BEFORE mutating.
+    // Azure updates fields via updateIssue and rejects state BEFORE mutating with transition_issue guidance + available states.
     const azRes = await registry.executeTool(
       'update_issue',
       { repoPath: dir, provider: 'azure', issue: 21, title: 'Updated WI', body: 'New WI body', assignees: ['sam'] },
@@ -2113,26 +2180,9 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     )
     expect(azState.isError).toBe(true)
     expect(azState.text).toContain('Azure DevOps')
+    expect(azState.text).toContain('transition_issue')
+    expect(azState.text).toContain('Available states: New, Active, Resolved, Closed')
     expect(azure.updateIssue).toHaveBeenCalledTimes(1)
-
-    // Jira is deferred for both explicit provider and Jira issue keys.
-    const jiraExplicit = await registry.executeTool(
-      'update_issue',
-      { repoPath: dir, provider: 'jira', issue: 42, title: 'Nope' },
-      ctx,
-    )
-    expect(jiraExplicit.isError).toBe(true)
-    expect(jiraExplicit.text).toContain('Jira')
-    expect(jira.updateWorkItem).not.toHaveBeenCalled()
-
-    const jiraKey = await registry.executeTool(
-      'update_issue',
-      { repoPath: dir, issue: 'TEAM-42', title: 'Nope' },
-      ctx,
-    )
-    expect(jiraKey.isError).toBe(true)
-    expect(jiraKey.text).toContain('Jira')
-    expect(jira.updateWorkItem).not.toHaveBeenCalled()
 
     // Validation errors.
     expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 7 }, ctx)).text).toContain(
@@ -2164,6 +2214,328 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     expect(last.ok).toBe(false)
     expect(last.repoPath).toBe(path.normalize(dir))
     expect(last.error).toContain('GitHub 500')
+  })
+
+  it('update_issue supports Jira PATCH updates, key auto-detection, numeric IDs, transition_issue guidance, audit, abort, and errors', async () => {
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const jira = makeJiraStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), jira })
+    const ctx = makeCtx({ botId: 'jira-bot', botName: 'Jira Bot' })
+
+    // 1. Key auto-detection without repoPath (lowercased key normalized to uppercase) + title-only PATCH.
+    const titleRes = await registry.executeTool('update_issue', { issue: 'team-42', title: 'Updated Jira title' }, ctx)
+    expect(titleRes.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenCalledWith('TEAM-42')
+    expect(jira.updateWorkItem).toHaveBeenLastCalledWith('TEAM-42', { title: 'Updated Jira title' })
+    expect(titleRes.text).toContain('Updated jira issue TEAM-42 (title): Updated Jira title')
+    expect(titleRes.text).toContain('https://acme.atlassian.net/browse/TEAM-42')
+    expect(titleRes.details).toMatchObject({
+      provider: 'jira',
+      repoPath: null,
+      changedFields: ['title'],
+      changes: [{ field: 'title', before: 'Jira ticket', after: 'Updated Jira title' }],
+    })
+    const titleAudit = activityLog('bot').at(-1)!
+    expect(titleAudit.scope).toBe('bot')
+    expect(titleAudit.botId).toBe('jira-bot')
+    expect(titleAudit.repoPath).toBeNull()
+    expect(titleAudit.ok).toBe(true)
+    expect(titleAudit.detail).toContain('TEAM-42 [title]')
+    expect(titleAudit.detail).toContain('Jira ticket')
+    expect(titleAudit.detail).toContain('Updated Jira title')
+
+    // 2. Empty body clears description; assignees deduplicate and allow empty array to clear.
+    const bodyClear = await registry.executeTool('update_issue', { issue: 'TEAM-42', body: '' }, ctx)
+    expect(bodyClear.isError).toBeFalsy()
+    expect(jira.updateWorkItem).toHaveBeenLastCalledWith('TEAM-42', { body: '' })
+
+    const assignRes = await registry.executeTool(
+      'update_issue',
+      { issue: 'TEAM-42', assignees: [' acc-linus ', 'ACC-LINUS', ''] },
+      ctx,
+    )
+    expect(assignRes.isError).toBeFalsy()
+    expect(jira.updateWorkItem).toHaveBeenLastCalledWith('TEAM-42', { assignees: ['acc-linus'] })
+
+    const clearAssignees = await registry.executeTool('update_issue', { issue: 'TEAM-42', assignees: [] }, ctx)
+    expect(clearAssignees.isError).toBeFalsy()
+    expect(jira.updateWorkItem).toHaveBeenLastCalledWith('TEAM-42', { assignees: [] })
+
+    // 3. Long body values are truncated to <= 200 chars in changes and audit detail.
+    const longBody = `Updated\n${'x'.repeat(350)}`
+    const longRes = await registry.executeTool('update_issue', { issue: 'TEAM-42', body: longBody }, ctx)
+    expect(longRes.isError).toBeFalsy()
+    const longDetails = longRes.details as { changes: { field: string; before: string; after: string }[] }
+    expect(longDetails.changes[0]!.after.length).toBeLessThanOrEqual(200)
+    expect(longDetails.changes[0]!.after.endsWith('…')).toBe(true)
+
+    // 4. Numeric Jira ID works with explicit provider: 'jira' (resolves canonical key before updateWorkItem) and fails without provider.
+    const numericOk = await registry.executeTool(
+      'update_issue',
+      { issue: 10042, provider: 'jira', title: 'Numeric ID update' },
+      ctx,
+    )
+    expect(numericOk.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenLastCalledWith('10042')
+    expect(jira.updateWorkItem).toHaveBeenLastCalledWith('TEAM-42', { title: 'Numeric ID update' })
+
+    const numericMissingProvider = await registry.executeTool('update_issue', { issue: 10042, title: 'No provider' }, ctx)
+    expect(numericMissingProvider.isError).toBe(true)
+    expect(numericMissingProvider.text).toContain('Provide repoPath')
+
+    // 5. Rejects labels with label_issue guidance; rejects state with transition_issue guidance + available states without mutating.
+    const callsBeforeGuards = vi.mocked(jira.updateWorkItem).mock.calls.length
+    const labelsErr = await registry.executeTool('update_issue', { issue: 'TEAM-42', labels: ['bug'] }, ctx)
+    expect(labelsErr.isError).toBe(true)
+    expect(labelsErr.text).toContain('label_issue')
+
+    const stateErr = await registry.executeTool('update_issue', { issue: 'TEAM-42', title: 'Skip', state: 'closed' }, ctx)
+    expect(stateErr.isError).toBe(true)
+    expect(stateErr.text).toContain('Jira')
+    expect(stateErr.text).toContain('transition_issue')
+    expect(stateErr.text).toContain('view_issue')
+    expect(stateErr.text).toContain('Available states: Start Progress, Done')
+    expect(vi.mocked(jira.updateWorkItem).mock.calls.length).toBe(callsBeforeGuards)
+
+    // 6. Invalid Jira ref rejected cleanly.
+    const badKey = await registry.executeTool('update_issue', { issue: 'not-a-key!', provider: 'jira', title: 'x' }, ctx)
+    expect(badKey.isError).toBe(true)
+    expect(badKey.text).toContain('Jira issue key')
+
+    // 7. Pre-abort and mid-abort skip updateWorkItem.
+    const preAbort = new AbortController()
+    preAbort.abort()
+    const preAborted = await registry.executeTool(
+      'update_issue',
+      { issue: 'TEAM-42', title: 'Aborted' },
+      makeCtx({ signal: preAbort.signal }),
+    )
+    expect(preAborted.details).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const callsBeforeAbort = vi.mocked(jira.updateWorkItem).mock.calls.length
+    vi.mocked(jira.viewWorkItem).mockImplementationOnce(async () => {
+      midAbort.abort()
+      return makeIssue({ number: 42, key: 'TEAM-42', title: 'Jira ticket' })
+    })
+    const midAborted = await registry.executeTool(
+      'update_issue',
+      { issue: 'TEAM-42', title: 'Aborted mid' },
+      makeCtx({ signal: midAbort.signal }),
+    )
+    expect(midAborted.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(jira.updateWorkItem).mock.calls.length).toBe(callsBeforeAbort)
+
+    // 8. Disconnected Jira and provider errors (with secret redaction).
+    const disconnectedRegistry = new BotToolRegistry()
+    registerOpenGitBotTools(disconnectedRegistry, { repos, git, app: makeStubApp(), jira: makeJiraStub(false) })
+    const disconnected = await disconnectedRegistry.executeTool('update_issue', { issue: 'TEAM-42', title: 'Nope' }, ctx)
+    expect(disconnected.isError).toBe(true)
+    expect(disconnected.text).toContain('Jira not configured')
+
+    vi.mocked(jira.updateWorkItem).mockRejectedValueOnce(new Error('HTTP 401 Authorization: Bearer secret-jira-token-12345'))
+    const authErr = await registry.executeTool('update_issue', { issue: 'TEAM-42', title: 'Fail' }, ctx)
+    expect(authErr.isError).toBe(true)
+    expect(authErr.text).not.toContain('secret-jira-token-12345')
+    expect(activityLog('bot').at(-1)?.error).not.toContain('secret-jira-token-12345')
+
+    // 9. Summary formatting for Jira keys and numeric IDs.
+    const tool = registry.get('update_issue')!
+    expect(tool.summarize?.({ issue: 'team-42', title: 'x', assignees: ['ada'] })).toBe('TEAM-42 [title, assignees]')
+    expect(tool.summarize?.({ issue: 10042, provider: 'jira', body: '' })).toBe('10042 [body]')
+  })
+
+  it('transition_issue transitions Azure and Jira work items with state validation, guidance, auditing, and abort handling', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const gitlab = makeGitLabStub('https://gitlab.com/acme/demo', true)
+    const azure = makeAzureStub('dev.azure.com/acme/Proj/_git/demo', true)
+    const jira = makeJiraStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, gitlab, azure, jira })
+    const ctx = makeCtx({ botId: 'workflow-bot', botName: 'Workflow Bot' })
+
+    // Tool metadata and summary formatting.
+    const entry = registry.get('transition_issue')!
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'transition_issue',
+      label: 'Transition issue',
+      category: 'opengit-action',
+      approval: 'none',
+      readOnlySafe: false,
+      mutating: true,
+    })
+    expect(entry.summarize?.({ issue: 123, repoPath: dir, state: 'Active' })).toBe('#123 state=Active')
+    expect(entry.summarize?.({ issue: 'team-7', state: 'Done' })).toBe('TEAM-7 state=Done')
+
+    // 1. Azure transition matches case-insensitively with trimming and audits old -> new state with repoPath.
+    const azRes = await registry.executeTool(
+      'transition_issue',
+      { repoPath: dir, provider: 'azure', issue: '#21', state: '  resolved  ' },
+      ctx,
+    )
+    expect(azRes.isError).toBeFalsy()
+    expect(azure.viewIssue).toHaveBeenCalledWith(dir, 21)
+    expect(azure.moveWorkItem).toHaveBeenCalledWith(dir, 21, 'Resolved')
+    expect(azRes.text).toContain('Transitioned azure issue #21 (Active -> Resolved): Azure work item')
+    expect(azRes.text).toContain('Available states: New, Active, Closed')
+    expect(azRes.details).toMatchObject({
+      provider: 'azure',
+      repoPath: dir,
+      fromState: 'Active',
+      toState: 'Resolved',
+      transition: 'Resolved',
+      states: ['New', 'Active', 'Closed'],
+    })
+    const azAudit = activityLog('bot').at(-1)!
+    expect(azAudit.scope).toBe('bot')
+    expect(azAudit.botId).toBe('workflow-bot')
+    expect(azAudit.label).toBe('Bot (Workflow Bot): Transition issue')
+    expect(azAudit.repoPath).toBe(path.normalize(dir))
+    expect(azAudit.ok).toBe(true)
+    expect(azAudit.detail).toContain('#21')
+    expect(azAudit.detail).toContain('azure')
+    expect(azAudit.detail).toContain('Active -> Resolved')
+
+    // 2. Jira transition auto-detects key without repoPath, matches case-insensitively, returns updated status & remaining states.
+    const jiraRes = await registry.executeTool('transition_issue', { issue: 'team-42', state: ' start progress ' }, ctx)
+    expect(jiraRes.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenCalledWith('TEAM-42')
+    expect(jira.transitionWorkItem).toHaveBeenCalledWith('TEAM-42', 'Start Progress')
+    expect(jiraRes.text).toContain('Transitioned jira issue TEAM-42 (To Do -> In Progress): Jira ticket')
+    expect(jiraRes.text).toContain('Available states: To Do, Done')
+    expect(jiraRes.text).toContain('https://acme.atlassian.net/browse/TEAM-42')
+    expect(jiraRes.details).toMatchObject({
+      provider: 'jira',
+      repoPath: null,
+      fromState: 'To Do',
+      toState: 'In Progress',
+      transition: 'Start Progress',
+      states: ['To Do', 'Done'],
+    })
+    const jiraAudit = activityLog('bot').at(-1)!
+    expect(jiraAudit.ok).toBe(true)
+    expect(jiraAudit.repoPath).toBeNull()
+    expect(jiraAudit.detail).toBe('TEAM-42 (jira): To Do -> In Progress')
+
+    // 3. Jira numeric ID works with explicit provider: 'jira' and fails without provider/repoPath.
+    const jiraNumeric = await registry.executeTool(
+      'transition_issue',
+      { issue: 10042, provider: 'jira', state: 'done' },
+      ctx,
+    )
+    expect(jiraNumeric.isError).toBeFalsy()
+    expect(jira.viewWorkItem).toHaveBeenLastCalledWith('10042')
+    expect(jira.transitionWorkItem).toHaveBeenLastCalledWith('TEAM-42', 'Done')
+    expect(jiraNumeric.details).toMatchObject({ fromState: 'In Progress', toState: 'Done', states: ['Reopen'] })
+
+    const jiraNumericNoProvider = await registry.executeTool('transition_issue', { issue: 10042, state: 'Done' }, ctx)
+    expect(jiraNumericNoProvider.isError).toBe(true)
+    expect(jiraNumericNoProvider.text).toContain('Provide repoPath')
+
+    // 4. Invalid target state error lists available states without calling provider mutation.
+    const jiraCallsBeforeMismatch = vi.mocked(jira.transitionWorkItem).mock.calls.length
+    const mismatch = await registry.executeTool('transition_issue', { issue: 'TEAM-42', state: 'Archived' }, ctx)
+    expect(mismatch.isError).toBe(true)
+    expect(mismatch.text).toContain('Archived')
+    expect(mismatch.text).toContain('Available states: Reopen')
+    expect(vi.mocked(jira.transitionWorkItem).mock.calls.length).toBe(jiraCallsBeforeMismatch)
+
+    // 5. No available states returns clear error with guidance instead of blindly mutating.
+    vi.mocked(jira.viewWorkItem).mockResolvedValueOnce(
+      makeIssue({ number: 42, key: 'TEAM-42', title: 'Jira ticket', statusName: 'Done', states: [] }),
+    )
+    const noJiraStates = await registry.executeTool('transition_issue', { issue: 'TEAM-42', state: 'Reopen' }, ctx)
+    expect(noJiraStates.isError).toBe(true)
+    expect(noJiraStates.text).toContain('No available workflow transitions')
+    expect(noJiraStates.text).toContain('Preferences › Jira')
+    expect(vi.mocked(jira.transitionWorkItem).mock.calls.length).toBe(jiraCallsBeforeMismatch)
+
+    const azCallsBeforeNoStates = vi.mocked(azure.moveWorkItem).mock.calls.length
+    vi.mocked(azure.viewIssue).mockResolvedValueOnce(
+      makeIssue({ number: 21, title: 'Azure work item', statusName: 'Resolved', states: [] }),
+    )
+    const noAzStates = await registry.executeTool(
+      'transition_issue',
+      { repoPath: dir, provider: 'azure', issue: 21, state: 'Closed' },
+      ctx,
+    )
+    expect(noAzStates.isError).toBe(true)
+    expect(noAzStates.text).toContain('No available workflow states')
+    expect(vi.mocked(azure.moveWorkItem).mock.calls.length).toBe(azCallsBeforeNoStates)
+
+    // 6. GitHub (auto-detected & explicit) and GitLab (explicit & auto-detected) return guidance to use update_issue.
+    const ghAuto = await registry.executeTool('transition_issue', { repoPath: dir, issue: 7, state: 'closed' }, ctx)
+    expect(ghAuto.isError).toBe(true)
+    expect(ghAuto.text).toContain('GitHub')
+    expect(ghAuto.text).toContain('update_issue')
+    expect(ghAuto.text).toContain('open')
+
+    const glExplicit = await registry.executeTool(
+      'transition_issue',
+      { repoPath: dir, provider: 'gitlab', issue: 4, state: 'closed' },
+      ctx,
+    )
+    expect(glExplicit.isError).toBe(true)
+    expect(glExplicit.text).toContain('GitLab')
+    expect(glExplicit.text).toContain('update_issue')
+
+    // 7. Validation errors: missing state, missing repoPath for Azure, invalid issue/ID, unsupported provider.
+    expect((await registry.executeTool('transition_issue', { issue: 'TEAM-42', state: '   ' }, ctx)).isError).toBe(true)
+    expect((await registry.executeTool('transition_issue', { issue: '', state: 'Done' }, ctx)).isError).toBe(true)
+    const missingAzRepo = await registry.executeTool('transition_issue', { provider: 'azure', issue: 21, state: 'Active' }, ctx)
+    expect(missingAzRepo.isError).toBe(true)
+    expect(missingAzRepo.text).toContain('repoPath')
+    const badAzId = await registry.executeTool('transition_issue', { repoPath: dir, provider: 'azure', issue: 0, state: 'Active' }, ctx)
+    expect(badAzId.isError).toBe(true)
+    expect(badAzId.text).toContain('positive numeric issue number')
+    const badJiraId = await registry.executeTool('transition_issue', { provider: 'jira', issue: 'bad!', state: 'Done' }, ctx)
+    expect(badJiraId.isError).toBe(true)
+    expect(badJiraId.text).toContain('Jira issue key')
+    const badProvider = await registry.executeTool('transition_issue', { provider: 'trello', issue: 'c1', state: 'Done' }, ctx)
+    expect(badProvider.isError).toBe(true)
+
+    // 8. Provider error propagation (e.g. Jira token error) audited ok:false and never retried.
+    const jiraCallsBeforeErr = vi.mocked(jira.transitionWorkItem).mock.calls.length
+    vi.mocked(jira.transitionWorkItem).mockRejectedValueOnce(
+      new Error('Moving work items requires signing in to Jira with a token in Preferences › Jira.'),
+    )
+    const jiraErr = await registry.executeTool('transition_issue', { issue: 'TEAM-42', state: 'Reopen' }, ctx)
+    expect(jiraErr.isError).toBe(true)
+    expect(jiraErr.text).toContain('Preferences › Jira')
+    expect(vi.mocked(jira.transitionWorkItem).mock.calls.length).toBe(jiraCallsBeforeErr + 1)
+    const errAudit = activityLog('bot').at(-1)!
+    expect(errAudit.ok).toBe(false)
+    expect(errAudit.error).toContain('Preferences › Jira')
+
+    // 9. Pre-abort and mid-abort skip provider mutation.
+    const preAbort = new AbortController()
+    preAbort.abort()
+    const preAborted = await registry.executeTool(
+      'transition_issue',
+      { issue: 'TEAM-42', state: 'Reopen' },
+      makeCtx({ signal: preAbort.signal }),
+    )
+    expect(preAborted.details).toMatchObject({ aborted: true })
+
+    const midAbort = new AbortController()
+    const azCallsBeforeAbort = vi.mocked(azure.moveWorkItem).mock.calls.length
+    vi.mocked(azure.viewIssue).mockImplementationOnce(async (_r, number) => {
+      midAbort.abort()
+      return makeIssue({ number, statusName: 'Resolved', states: ['Closed'] })
+    })
+    const midAborted = await registry.executeTool(
+      'transition_issue',
+      { repoPath: dir, provider: 'azure', issue: 21, state: 'Closed' },
+      makeCtx({ signal: midAbort.signal }),
+    )
+    expect(midAborted.details).toMatchObject({ aborted: true })
+    expect(vi.mocked(azure.moveWorkItem).mock.calls.length).toBe(azCallsBeforeAbort)
   })
 
   it('delete_issue deletes issues across GitHub, GitLab, Azure, and Jira with validation, snapshot return, abort, and auditing', async () => {

@@ -1103,6 +1103,27 @@ export function toolSummary(tool: string, args: unknown): string {
       if (input.force === true) flags.push('force')
       return [label, flags.length > 0 ? `(${flags.join(', ')})` : ''].filter(Boolean).join(' ')
     }
+    case 'transition_issue': {
+      const rawIssue = input.issue
+      const issueStr =
+        typeof rawIssue === 'number' && Number.isInteger(rawIssue) && rawIssue > 0
+          ? String(rawIssue)
+          : typeof rawIssue === 'string'
+            ? rawIssue.trim()
+            : ''
+      const provider = text('provider').trim().toLowerCase()
+      const ref = !issueStr
+        ? ''
+        : /^[A-Z][A-Z0-9_]+-\d+$/i.test(issueStr)
+          ? issueStr.toUpperCase()
+          : provider === 'jira'
+            ? issueStr
+            : /^#?\d+$/.test(issueStr)
+              ? `#${issueStr.replace(/^#/, '')}`
+              : issueStr
+      const targetState = text('state').trim()
+      return [ref, targetState ? `state=${targetState}` : ''].filter(Boolean).join(' ')
+    }
     case 'delete_issue': {
       const rawIssue = input.issue
       const issueStr =
