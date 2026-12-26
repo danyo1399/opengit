@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 7
+export const OPENGIT_SCHEMA_VERSION = 8
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -323,6 +323,17 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 8,
+    description: 'Add parser_version column to cli_agent_sync_state for transcript parser upgrade backfills',
+    up({ db }) {
+      const columns = db.prepare('PRAGMA table_info(cli_agent_sync_state)').all()
+      const hasParserVersion = columns.some((col) => String(col.name) === 'parser_version')
+      if (!hasParserVersion) {
+        db.exec('ALTER TABLE cli_agent_sync_state ADD COLUMN parser_version INTEGER;')
+      }
+    },
+  },
 ]
 
 export type EventSequenceErrorCode = 'duplicate' | 'out-of-order' | 'invalid'
@@ -400,7 +411,17 @@ export interface CliAgentSyncState {
   byteOffset: number
   lineCount: number
   lastTurnId: string | null
+  parserVersion: number | null
   updatedAt: number
+}
+
+export type UpsertCliAgentSyncStateInput = Omit<CliAgentSyncState, 'parserVersion'> & {
+  parserVersion?: number | null
+}
+
+export interface KnownTurnCompletions {
+  sourceKeys: Set<string>
+  legacyKeys: Set<string>
 }
 
 /** Pluggable transactional projector for a stream `kind`. */
@@ -548,6 +569,13 @@ function rowToCliAgentMessage(row: Record<string, unknown>): CliAgentMessageReco
 }
 
 function rowToSyncState(row: Record<string, unknown>): CliAgentSyncState {
+  const rawVersion = row.parser_version
+  const parsedVersion =
+    rawVersion === null || rawVersion === undefined
+      ? null
+      : Number.isFinite(Number(rawVersion))
+        ? Math.trunc(Number(rawVersion))
+        : null
   return {
     agentId: String(row.agent_id),
     harnessId: String(row.harness_id),
@@ -555,6 +583,7 @@ function rowToSyncState(row: Record<string, unknown>): CliAgentSyncState {
     byteOffset: Number(row.byte_offset ?? 0),
     lineCount: Number(row.line_count ?? 0),
     lastTurnId: nullableString(row.last_turn_id),
+    parserVersion: parsedVersion,
     updatedAt: Number(row.updated_at),
   }
 }
@@ -946,13 +975,17 @@ export interface OpengitDb {
   listCliAgentMessages(agentId: string, options?: CliAgentMessagesOptions): CliAgentMessagesPage
   getCliAgentMessage(agentId: string, messageId: number): CliAgentMessageRecord | null
   getKnownSourceKeys(agentId: string, options?: { harnessSessionId?: string | null; transcriptPath?: string | null }): Set<string>
+  getKnownTurnCompletions(
+    agentId: string,
+    options?: { harnessSessionId?: string | null; transcriptPath?: string | null },
+  ): KnownTurnCompletions
   getInitialTaskMessage(
     agentId: string,
     options?: { harnessSessionId?: string | null; transcriptPath?: string | null },
   ): { initialTask: CliAgentMessageRecord | null; hasOtherUserMessages: boolean; fromEarlierAgent: boolean }
   hasEarlierAgentForSession(harnessSessionId: string, excludeAgentId?: string): boolean
   getSyncState(agentId: string): CliAgentSyncState | null
-  upsertSyncState(state: CliAgentSyncState): void
+  upsertSyncState(state: UpsertCliAgentSyncStateInput): void
   listSyncStates(): CliAgentSyncState[]
   close(): void
 }
@@ -998,14 +1031,15 @@ export function createOpengitDbHandle(
   const stmtListSyncStates = db.prepare('SELECT * FROM cli_agent_sync_state ORDER BY updated_at DESC')
   const stmtUpsertSyncState = db.prepare(`
     INSERT INTO cli_agent_sync_state (
-      agent_id, harness_id, transcript_path, byte_offset, line_count, last_turn_id, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      agent_id, harness_id, transcript_path, byte_offset, line_count, last_turn_id, parser_version, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(agent_id) DO UPDATE SET
       harness_id = excluded.harness_id,
       transcript_path = excluded.transcript_path,
       byte_offset = excluded.byte_offset,
       line_count = excluded.line_count,
       last_turn_id = excluded.last_turn_id,
+      parser_version = excluded.parser_version,
       updated_at = excluded.updated_at
   `)
 
@@ -1262,6 +1296,7 @@ export function createOpengitDbHandle(
                 state.byteOffset,
                 state.lineCount,
                 state.lastTurnId,
+                state.parserVersion,
                 state.updatedAt,
               )
             }
@@ -1397,6 +1432,56 @@ export function createOpengitDbHandle(
       }
       return keys
     },
+    getKnownTurnCompletions(agentId, keyOptions = {}) {
+      const sessionId = keyOptions.harnessSessionId?.trim() || null
+      const transcriptPath = keyOptions.transcriptPath?.trim() || null
+      const rows = db
+        .prepare(`
+          SELECT e.payload AS payload, e.at AS at
+          FROM events e
+          WHERE e.type = 'agent_turn_completed'
+            AND (
+              e.stream_id = ?
+              OR (? IS NOT NULL AND e.stream_id IN (
+                SELECT id FROM cli_agents WHERE harness_session_id = ? AND id != ?
+              ))
+              OR (? IS NOT NULL AND e.stream_id IN (
+                SELECT agent_id FROM cli_agent_sync_state WHERE transcript_path = ? AND agent_id != ?
+              ))
+            )
+        `)
+        .all(agentId, sessionId, sessionId, agentId, transcriptPath, transcriptPath, agentId)
+      const sourceKeys = new Set<string>()
+      const legacyKeys = new Set<string>()
+      for (const row of rows) {
+        let payload: Record<string, unknown> = {}
+        if (typeof row.payload === 'string' && row.payload.trim()) {
+          try {
+            const parsed = JSON.parse(row.payload) as unknown
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              payload = parsed as Record<string, unknown>
+            }
+          } catch {
+            continue
+          }
+        }
+        const sourceKey = nullableTrimmedString(payload.sourceKey)
+        if (sourceKey) {
+          sourceKeys.add(sourceKey)
+          continue
+        }
+        const turnId = nullableString(payload.turnId)
+        const status = validTurnStatus(payload.status)
+        const error = nullableTrimmedString(payload.error) ?? ''
+        const at = Number(row.at)
+        if (turnId) {
+          legacyKeys.add(`turn:${turnId}|${status}|${error}`)
+        } else {
+          legacyKeys.add(`at:${at}|${status}|${error}`)
+        }
+      }
+      return { sourceKeys, legacyKeys }
+    },
     getInitialTaskMessage(agentId, taskOptions = {}) {
       const ownInitialRow = db
         .prepare("SELECT * FROM cli_agent_messages WHERE agent_id = ? AND source_key = 'initial-task' LIMIT 1")
@@ -1460,6 +1545,12 @@ export function createOpengitDbHandle(
       return row ? rowToSyncState(row) : null
     },
     upsertSyncState(state) {
+      const parserVersion =
+        state.parserVersion === null || state.parserVersion === undefined
+          ? null
+          : Number.isFinite(state.parserVersion)
+            ? Math.trunc(state.parserVersion)
+            : null
       stmtUpsertSyncState.run(
         state.agentId,
         state.harnessId,
@@ -1467,6 +1558,7 @@ export function createOpengitDbHandle(
         state.byteOffset,
         state.lineCount,
         state.lastTurnId,
+        parserVersion,
         state.updatedAt,
       )
     },

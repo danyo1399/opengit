@@ -174,6 +174,7 @@ export interface AgentTurnCompletedPayload {
   turnId: string | null
   status: CliAgentTurnStatus
   error?: string | null
+  sourceKey?: string | null
 }
 
 export interface StoredEvent<TPayload = Record<string, unknown>> {

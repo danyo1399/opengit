@@ -107,10 +107,44 @@ export interface TranscriptParseResult {
 
 export interface TranscriptAdapter {
   readonly harnessId: string
+  /**
+   * Monotonic positive integer version of this adapter's parsing semantics.
+   *
+   * Bump this version (increment by 1 in `TRANSCRIPT_PARSER_VERSIONS`) whenever
+   * changes to this adapter alter how historical transcript lines are parsed or
+   * classified (e.g. supporting a new native record schema or fixing dropped
+   * fields). On the next sync (startup catch-up, live watch, hook sync, or
+   * read/wait flush), any persisted `cli_agent_sync_state` row for this harness
+   * with a missing or older `parser_version` resets its read watermark to byte 0,
+   * re-reads once with the current parser, deduplicates against stored `sourceKey`
+   * / turn-completion records, and persists the new version.
+   */
+  readonly parserVersion: number
   /** Optionally upgrade a reported transcript path (e.g. preferring `transcript_full.jsonl`). */
   resolveTranscriptPath?(reportedPath: string): string
   /** Parse complete JSONL lines incrementally into canonical timeline items. */
   parseLines(lines: readonly string[], context: TranscriptParseContext): TranscriptParseResult
+}
+
+export const DEFAULT_TRANSCRIPT_PARSER_VERSION = 1
+
+/**
+ * Current per-harness transcript parser versions.
+ *
+ * When upgrading a harness's transcript parser in a way that should backfill
+ * already-synced sessions, increment ONLY that harness's version here so
+ * unrelated harnesses are not unnecessarily reset.
+ */
+export const TRANSCRIPT_PARSER_VERSIONS: Readonly<Record<string, number>> = {
+  claude: 1,
+  codex: 1,
+  copilot: 1,
+  cursor: 1,
+  // v2: Antigravity CLI step format (USER_INPUT / PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE).
+  antigravity: 2,
+  pi: 1,
+  opencode: 1,
+  custom: DEFAULT_TRANSCRIPT_PARSER_VERSION,
 }
 
 export interface TranscriptWatermark {
@@ -487,6 +521,7 @@ function parseRoleMessageEntry(
 /** Claude Code JSONL transcript adapter (`~/.claude/projects/<slug>/<session>.jsonl`). */
 const claudeAdapter: TranscriptAdapter = {
   harnessId: 'claude',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.claude,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -534,6 +569,7 @@ const claudeAdapter: TranscriptAdapter = {
 /** Codex rollout JSONL transcript adapter (`~/.codex/sessions/.../rollout-*.jsonl`). */
 const codexAdapter: TranscriptAdapter = {
   harnessId: 'codex',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.codex,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -711,6 +747,7 @@ const codexAdapter: TranscriptAdapter = {
 /** GitHub Copilot CLI session JSONL adapter (`~/.copilot/session-state/<id>/events.jsonl`). */
 const copilotAdapter: TranscriptAdapter = {
   harnessId: 'copilot',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.copilot,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -897,6 +934,7 @@ const copilotAdapter: TranscriptAdapter = {
 /** Cursor CLI transcript JSONL adapter (`~/.cursor/.../*.jsonl`). */
 const cursorAdapter: TranscriptAdapter = {
   harnessId: 'cursor',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.cursor,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -945,6 +983,7 @@ function unwrapAntigravityUserRequest(raw: string): string {
 /** Antigravity CLI transcript JSONL adapter (prefers sibling `transcript_full.jsonl` over compact `transcript.jsonl`). */
 const antigravityAdapter: TranscriptAdapter = {
   harnessId: 'antigravity',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.antigravity,
   resolveTranscriptPath(reportedPath) {
     if (path.basename(reportedPath) === 'transcript.jsonl') {
       const fullPath = path.join(path.dirname(reportedPath), 'transcript_full.jsonl')
@@ -1282,6 +1321,7 @@ const antigravityAdapter: TranscriptAdapter = {
 /** pi session JSONL adapter (`SessionManager` JSONL format). */
 const piAdapter: TranscriptAdapter = {
   harnessId: 'pi',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.pi,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -1319,6 +1359,7 @@ const piAdapter: TranscriptAdapter = {
 /** OpenCode transcript / event-stream JSONL adapter. */
 const opencodeAdapter: TranscriptAdapter = {
   harnessId: 'opencode',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.opencode,
   parseLines(lines, context) {
     const items: CanonicalTimelineItem[] = []
     const parseErrors: string[] = []
@@ -1581,6 +1622,7 @@ const ADAPTER_REGISTRY: ReadonlyMap<string, TranscriptAdapter> = new Map<string,
 
 const genericAdapter: TranscriptAdapter = {
   harnessId: 'custom',
+  parserVersion: TRANSCRIPT_PARSER_VERSIONS.custom,
   parseLines(lines, context) {
     return cursorAdapter.parseLines(lines, context)
   },
@@ -1594,6 +1636,11 @@ export function listRegisteredTranscriptAdapters(): readonly string[] {
 /** Look up the transcript adapter for `harnessId`, falling back to the generic role-based JSONL adapter. */
 export function getTranscriptAdapter(harnessId: string): TranscriptAdapter {
   return ADAPTER_REGISTRY.get(harnessId) ?? genericAdapter
+}
+
+/** Return the current transcript parser version for `harnessId`. */
+export function getTranscriptParserVersion(harnessId: string): number {
+  return getTranscriptAdapter(harnessId).parserVersion
 }
 
 /**
@@ -2140,6 +2187,7 @@ export function canonicalItemToAppendEvent(item: CanonicalTimelineItem): AppendE
         turnId: item.turnId,
         status: item.status,
         ...(item.error ? { error: item.error } : {}),
+        ...(item.sourceKey ? { sourceKey: item.sourceKey } : {}),
       }
       return { type: 'agent_turn_completed', payload: { ...payload }, at: item.at }
     }

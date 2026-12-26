@@ -137,11 +137,11 @@ describe('opengit.sqlite migration v6 -> v7 & config/exit projection', () => {
       )
     raw.close()
 
-    // Upgrade v6 -> v7.
+    // Upgrade v6 -> current (>= v7).
     const db = openOpengitDb(dbPath)
     closeables.push(() => db.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(7)
-    expect(db.getSchemaVersion()).toBe(7)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(7)
+    expect(db.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
 
     // Existing row is preserved with null config_json / exit_code / exit_reason.
     const legacyBeforeRebuild = db.getCliAgent(legacyId)!

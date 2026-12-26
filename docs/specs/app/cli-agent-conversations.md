@@ -43,6 +43,7 @@ This spec defines the conversation recording pipeline for CLI agents running in 
 - **FR-9** — Recording of CLI agent conversations must be enabled by default and controlled by a per-profile Preferences toggle (**Agents › Record CLI agent conversations**). When disabled, new conversation events and `cli_agent_messages` rows must not be appended (while agent lifecycle/status events may continue), and existing stored messages must remain intact.
 - **FR-10** — The main process must expose a typed IPC read API supporting cursor-paginated message listing (`cliAgents.messages(agentId, { afterId?, limit? })`) and single-message lookup (`cliAgents.readMessage(agentId, messageId)`), and `cli_agents` snapshots must include `messageCount` and `lastMessageAt`.
 - **FR-11** — `cli_agent_messages` and `cli_agents` message summary counts must be fully rebuildable by replaying `cli_agent` streams from `events`.
+- **FR-12** — When a harness's transcript parser semantics change, existing sessions for that harness must automatically perform a one-time re-read from byte 0 on the next sync (including startup catch-up, live watcher sync, explicit sync, and ended-session catch-up) to backfill missing conversation items without duplicating already-recorded messages, initial tasks, or turn-completion markers, and without resetting unrelated harnesses unnecessarily.
 
 ### Per-harness coverage matrix
 
@@ -74,6 +75,8 @@ Coverage applies to sessions running inside opengit terminals with hooks/plugins
 - **TR-6** — Degraded database mode must preserve existing safety guarantees: `cliAgents.messages` returns an empty page, `cliAgents.readMessage` returns `null`, and passive capture triggers fail safely without breaking terminal operation.
 - **TR-7** — Unit tests must cover all seven harness transcript fixtures (extraction, ordering, full untruncated large payloads, system/developer exclusion, dedupe keys), incremental multi-trigger sync, restart catch-up, resumed-session cross-agent dedupe, atomic projection and rebuild-from-events equivalence, event folder and store updates, initial `agent.task` recording and dedupe, Preferences toggle gating, paginated read API, v1 → v2 migration, lossless hook spooling, and missing/unparseable transcript fallback.
 - **TR-8** — End-to-end tests against a real Electron app and Git repository must launch a CLI agent in a built-in terminal, execute a multi-step turn with thinking/intermediate text/tool call/tool result/final response, verify `events` and `cli_agent_messages` hold untruncated payloads, and verify persistence across app restart through the IPC read API.
+- **TR-9** — Non-destructive, replay-safe migration v8 (`OPENGIT_SCHEMA_VERSION = 8`) must add a nullable integer `parser_version` column to `cli_agent_sync_state`. Each harness transcript adapter must declare a monotonic positive integer parser version that is bumped whenever its parsing semantics change for historical transcripts. On sync, if a persisted sync state's `parser_version` is missing or differs from the harness's current parser version, sync must reset the read watermark to byte 0 (clearing line count, active turn, and pending tool-call state), re-read from the start with the current adapter, deduplicate messages and turn-completion markers against persisted records, and persist the current `parser_version` alongside the updated watermark. When the transcript file is missing or fails to read/parse, existing recorded messages and the stored sync state must be preserved untouched.
+- **TR-10** — Unit tests must cover the replay-safe v7 → v8 migration and `parser_version` round-trip, one-time backfill from EOF-watermarked pre-upgrade sync states (including ended sessions on startup catch-up and Antigravity step-format transcripts), repeated-sync no-op idempotency, simulated per-harness parser version bumps without resetting unrelated harnesses, turn-completion deduplication across reparses, missing/truncated/corrupt transcript preservation, and bot read/wait tools surfacing backfilled messages.
 
 ## Constraints
 
@@ -102,6 +105,7 @@ Coverage applies to sessions running inside opengit terminals with hooks/plugins
 | FR-9 | Unit tests verifying default-enabled setting, disabled toggle suppressing new conversation events/rows while keeping existing rows and lifecycle events, and Preferences UI toggle |
 | FR-10 | Unit tests and E2E test verifying `cliAgents.messages` pagination (`afterId`, `limit`, `hasMore`, `nextAfterId`), `cliAgents.readMessage`, and `messageCount`/`lastMessageAt` snapshot fields |
 | FR-11 | Unit test wiping `cli_agent_messages` / `cli_agents` and rebuilding from `events`, asserting exact row-for-row and snapshot equivalence |
+| FR-12 | Unit tests verifying one-time byte-0 reparse backfill on parser version mismatch across live, ended, startup catch-up, and bot read/wait paths with no duplicate messages/tasks/turn markers and no unrelated harness resets |
 | TR-1 | Unit test migrating a real v1 `opengit.sqlite` database to v2 and verifying new tables, columns, indexes, `UNIQUE(agent_id, source_key)`, and preserved v1 data |
 | TR-2 | Unit tests verifying all six new event types commit through the single-writer transaction and broadcast via `events:batch` |
 | TR-3 | Unit tests verifying atomic rollback when projection fails and separate `tool_call` / `tool_result` rows linked by `tool_call_id` |
@@ -110,3 +114,5 @@ Coverage applies to sessions running inside opengit terminals with hooks/plugins
 | TR-6 | Unit test in degraded database mode verifying empty `messages` page, `null` `readMessage`, and non-throwing capture hooks |
 | TR-7 | Passing desktop unit test suite |
 | TR-8 | Passing Electron E2E test suite verifying full multi-step conversation recording and read-API persistence across app restart |
+| TR-9 | Unit tests verifying replay-safe v7 → v8 `parser_version` migration, watermark reset on version mismatch, version persistence, and preservation of existing recordings on missing/corrupt transcripts |
+| TR-10 | Passing desktop unit tests covering migration, reparse backfill, idempotency, version bumps, failure safety, and bot read/wait integration |

@@ -38,6 +38,7 @@ import {
   extractTranscriptPathFromHook,
   extractTurnCompletedFromHook,
   getTranscriptAdapter,
+  getTranscriptParserVersion,
   readTranscriptIncremental,
   type CanonicalTimelineItem,
   type HookFallbackState,
@@ -122,6 +123,8 @@ export interface CreateCliAgentsServiceOptions {
   isRecordingEnabled?: () => boolean
   /** Debounce delay in ms for live transcript filesystem watches (defaults to 250 ms). */
   transcriptWatchDebounceMs?: number
+  /** Optional parser version resolver override (defaults to `getTranscriptParserVersion`; useful in tests). */
+  getParserVersion?: (harnessId: string) => number
 }
 
 export type CliAgentsBaseApi = Pick<
@@ -144,7 +147,9 @@ export interface CliAgentsService {
   /** Return the active cliAgentId bound to `terminalId`, or `null` if none. */
   getAgentIdForTerminal(terminalId: string): string | null
   /** Return stored transcript sync state for `agentId` (without exposing secrets). */
-  getSyncStateInfo(agentId: string): { hasTranscript: boolean; lineCount: number; updatedAt: number } | null
+  getSyncStateInfo(
+    agentId: string,
+  ): { hasTranscript: boolean; lineCount: number; parserVersion: number | null; updatedAt: number } | null
   /** Register an optional lifecycle observer notified when a session exits or updates its harnessSessionId. */
   setLifecycleObserver(
     observer: {
@@ -275,6 +280,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
   const emitEvent = options.emitEvent
   const eventBus = options.eventBus
   const watchDebounceMs = Math.max(0, options.transcriptWatchDebounceMs ?? DEFAULT_TRANSCRIPT_WATCH_DEBOUNCE_MS)
+  const resolveParserVersion = options.getParserVersion ?? getTranscriptParserVersion
 
   let recordingFlag = true
   const isRecordingEnabled = (): boolean => (options.isRecordingEnabled ? options.isRecordingEnabled() : recordingFlag)
@@ -489,27 +495,33 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
   /**
    * Filter canonical conversation items against stored dedupe keys (including
-   * earlier agent records for resumed sessions and initial `agent.task`) and
-   * convert the remaining items into `AppendEventInput[]`.
+   * earlier agent records for resumed sessions, initial `agent.task`, and
+   * persisted turn-completion events) and convert the remaining items into
+   * `AppendEventInput[]`.
    */
   function buildConversationEvents(
     store: OpengitDb,
     agent: CliAgentRecord,
     runtime: AgentCaptureRuntime,
     items: readonly CanonicalTimelineItem[],
+    buildOptions: { fromStart?: boolean } = {},
   ): AppendEventInput[] {
     if (items.length === 0 || !isRecordingEnabled()) return []
 
-    const knownSourceKeys = store.getKnownSourceKeys(agent.id, {
+    const scopeOptions = {
       harnessSessionId: agent.harnessSessionId,
       transcriptPath: runtime.transcriptPath,
-    })
-    const { initialTask, hasOtherUserMessages } = store.getInitialTaskMessage(agent.id, {
-      harnessSessionId: agent.harnessSessionId,
-      transcriptPath: runtime.transcriptPath,
-    })
+    }
+    const knownSourceKeys = store.getKnownSourceKeys(agent.id, scopeOptions)
+    const { initialTask, hasOtherUserMessages } = store.getInitialTaskMessage(agent.id, scopeOptions)
+    const hasTurnCompleted = items.some((item) => item.kind === 'turn_completed')
+    const knownTurns = hasTurnCompleted ? store.getKnownTurnCompletions(agent.id, scopeOptions) : null
+    // When re-reading a transcript from byte 0 (initial sync, path upgrade, or parser version
+    // reparse), check the first user message in the transcript against `initial-task` even when
+    // later follow-up user messages are already persisted (and in-memory dedupe state was cleared
+    // across a restart).
     let pendingInitialTaskNorm =
-      initialTask && !hasOtherUserMessages && !runtime.initialTaskDeduped
+      initialTask && (buildOptions.fromStart || (!hasOtherUserMessages && !runtime.initialTaskDeduped))
         ? normalizeComparableText(initialTask.text)
         : null
 
@@ -518,7 +530,17 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
 
     for (const item of items) {
       if (item.kind === 'turn_completed') {
-        if (runtime.emittedTurnKeys.has(item.sourceKey)) continue
+        const legacyKey = item.turnId
+          ? `turn:${item.turnId}|${item.status}|${item.error?.trim() ?? ''}`
+          : `at:${item.at}|${item.status}|${item.error?.trim() ?? ''}`
+        if (
+          runtime.emittedTurnKeys.has(item.sourceKey) ||
+          knownTurns?.sourceKeys.has(item.sourceKey) ||
+          knownTurns?.legacyKeys.has(legacyKey)
+        ) {
+          runtime.emittedTurnKeys.add(item.sourceKey)
+          continue
+        }
         runtime.emittedTurnKeys.add(item.sourceKey)
         events.push(canonicalItemToAppendEvent(item))
         continue
@@ -529,6 +551,9 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         runtime.dedupedInitialTaskSourceKeys.has(item.sourceKey) ||
         batchSeenKeys.has(item.sourceKey)
       ) {
+        if (item.kind === 'user_message') {
+          pendingInitialTaskNorm = null
+        }
         continue
       }
 
@@ -616,19 +641,30 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     if (!agent) return
 
     const syncState = store.getSyncState(agentId)
-    const runtime = getOrCreateRuntime(agentId, syncState?.harnessId || agent.harnessId)
+    const effectiveHarnessId =
+      syncState?.harnessId && syncState.harnessId !== 'custom' ? syncState.harnessId : agent.harnessId
+    const runtime = getOrCreateRuntime(agentId, effectiveHarnessId)
     const reportedPath = runtime.transcriptPath ?? syncState?.transcriptPath ?? null
     if (!reportedPath) return
     runtime.transcriptPath = reportedPath
 
     const adapter = getTranscriptAdapter(runtime.harnessId)
+    const currentParserVersion = resolveParserVersion(runtime.harnessId)
     const resolvedTarget = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
-    // If the resolved path changed (e.g. Antigravity upgraded from compact transcript.jsonl to
-    // transcript_full.jsonl), reset the byte/line watermark so the new file is read from byte 0
-    // rather than seeking into the middle of a line; sourceKey deduplication prevents duplicate rows.
+    // Reset the byte/line/turn/pending-tool watermark to byte 0 whenever:
+    // 1) the resolved transcript path changed (e.g. Antigravity upgraded from transcript.jsonl to
+    //    transcript_full.jsonl), or
+    // 2) the stored `parser_version` is missing/outdated relative to this harness's current parser
+    //    version so previously synced sessions backfill items extracted by the upgraded parser.
+    // Persisted `sourceKey` and turn-completion deduplication prevent duplicate rows/events.
     const pathChanged = Boolean(syncState && syncState.transcriptPath !== resolvedTarget)
+    const parserVersionOutdated = Boolean(syncState && (syncState.parserVersion ?? null) !== currentParserVersion)
+    const shouldResetWatermark = !syncState || pathChanged || parserVersionOutdated
+    if (shouldResetWatermark) {
+      runtime.pendingToolCalls = []
+    }
     const watermark =
-      syncState && !pathChanged
+      syncState && !shouldResetWatermark
         ? {
             byteOffset: syncState.byteOffset,
             lineCount: syncState.lineCount,
@@ -636,6 +672,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
             pendingToolCalls: runtime.pendingToolCalls,
           }
         : { byteOffset: 0, lineCount: 0, lastTurnId: null, pendingToolCalls: [] }
+    const fromStart = watermark.byteOffset === 0
 
     const result = await readTranscriptIncremental(runtime.harnessId, reportedPath, watermark, {
       isFinal,
@@ -643,7 +680,11 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     })
     if (closed) return
 
-    if (syncState && syncState.transcriptPath !== result.resolvedPath && result.status === 'unchanged') {
+    if (
+      syncState &&
+      result.status === 'unchanged' &&
+      (syncState.transcriptPath !== result.resolvedPath || parserVersionOutdated)
+    ) {
       store.upsertSyncState({
         agentId,
         harnessId: runtime.harnessId,
@@ -651,6 +692,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
         byteOffset: result.nextByteOffset,
         lineCount: result.nextLineCount,
         lastTurnId: result.nextTurnId,
+        parserVersion: currentParserVersion,
         updatedAt: now(),
       })
     }
@@ -748,8 +790,8 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     runtime.pendingHookPayloads = []
     runtime.pendingToolCalls = result.nextPendingToolCalls ?? []
 
-    // Advance sync watermark even when recording is disabled so disabled-window messages
-    // are not retroactively ingested if the user re-enables recording later.
+    // Advance sync watermark and persist current parser version even when recording is disabled
+    // so disabled-window messages are not retroactively ingested if the user re-enables recording later.
     store.upsertSyncState({
       agentId,
       harnessId: runtime.harnessId,
@@ -757,6 +799,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       byteOffset: result.nextByteOffset,
       lineCount: result.nextLineCount,
       lastTurnId: result.nextTurnId,
+      parserVersion: currentParserVersion,
       updatedAt: now(),
     })
 
@@ -769,7 +812,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       }
     }
 
-    const conversationEvents = buildConversationEvents(store, agent, runtime, itemsToCommit)
+    const conversationEvents = buildConversationEvents(store, agent, runtime, itemsToCommit, { fromStart })
     if (conversationEvents.length > 0) {
       try {
         commitAndBroadcast(store, agentId, conversationEvents)
@@ -834,10 +877,15 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     const states = store.listSyncStates()
     for (const state of states) {
       if (closed) break
-      if (!existsSync(state.transcriptPath)) continue
       const agent = store.getCliAgent(state.agentId)
       if (!agent) continue
-      const runtime = getOrCreateRuntime(state.agentId, state.harnessId || agent.harnessId)
+      const harnessId = state.harnessId && state.harnessId !== 'custom' ? state.harnessId : agent.harnessId
+      const adapter = getTranscriptAdapter(harnessId)
+      const resolvedPath = adapter.resolveTranscriptPath
+        ? adapter.resolveTranscriptPath(state.transcriptPath)
+        : state.transcriptPath
+      if (!existsSync(resolvedPath)) continue
+      const runtime = getOrCreateRuntime(state.agentId, harnessId)
       runtime.transcriptPath = state.transcriptPath
       await syncAgentTranscript(state.agentId, { isFinal: agent.endedAt !== null })
     }
@@ -929,6 +977,7 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
           byteOffset: 0,
           lineCount: 0,
           lastTurnId: null,
+          parserVersion: resolveParserVersion(runtime.harnessId),
           updatedAt: at,
         })
       }
@@ -1290,7 +1339,12 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
       if (!store) return null
       const state = store.getSyncState(agentId)
       if (!state) return null
-      return { hasTranscript: Boolean(state.transcriptPath), lineCount: state.lineCount, updatedAt: state.updatedAt }
+      return {
+        hasTranscript: Boolean(state.transcriptPath),
+        lineCount: state.lineCount,
+        parserVersion: state.parserVersion,
+        updatedAt: state.updatedAt,
+      }
     },
     setLifecycleObserver(observer) {
       lifecycleObserver = observer

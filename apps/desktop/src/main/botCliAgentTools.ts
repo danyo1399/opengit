@@ -589,7 +589,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         }
       }
 
-      await cliAgents.syncAgentTranscript(cliAgentId).catch(() => undefined)
+      await cliAgents.syncAgentTranscript(cliAgentId, { isFinal: record.endedAt !== null }).catch(() => undefined)
       const recordingEnabled = cliAgents.isRecordingEnabled()
       const page = await cliAgents.cliAgentsApi.messages(cliAgentId, {
         ...(afterId !== undefined ? { afterId } : {}),

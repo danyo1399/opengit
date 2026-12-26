@@ -91,13 +91,13 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v7', async () => {
+  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v8', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(7)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(8)
     expect(handle.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(handle.getJournalMode()).toBe('wal')
 
@@ -243,6 +243,104 @@ describe('main/db/opengitDb schema & migration integration', () => {
     expect(snapshots).toHaveLength(1)
     expect(snapshots[0].failed).toBe(true)
     expect(existsSync(`${snapshots[0].filePath}.failed.json`)).toBe(true)
+  })
+
+  it('migrates v7 -> v8 adding nullable parser_version to cli_agent_sync_state (replay-safe) and round-trips parserVersion', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+
+    // Seed a genuine v7 database with an existing cli_agent and cli_agent_sync_state row.
+    const v7Migrations = OPENGIT_MIGRATIONS.filter((m) => m.version <= 7)
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      filePath: dbPath,
+      migrations: v7Migrations,
+      maxKnownVersion: 7,
+    })
+    expect(getUserVersion(raw)).toBe(7)
+    const legacyCols = raw
+      .prepare('PRAGMA table_info(cli_agent_sync_state)')
+      .all()
+      .map((c) => String(c.name))
+    expect(legacyCols).not.toContain('parser_version')
+
+    const agentId = generateUuidV7(1_000)
+    raw
+      .prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)')
+      .run(agentId, CLI_AGENT_STREAM_KIND, 1_000)
+    raw
+      .prepare('INSERT INTO events (stream_id, seq_in_stream, type, payload, at) VALUES (?, 1, ?, ?, 1000)')
+      .run(
+        agentId,
+        'agent_created',
+        JSON.stringify({
+          harnessId: 'antigravity',
+          repoPath: '/repo',
+          worktreePath: null,
+          cwd: '/repo',
+          branch: 'main',
+          task: 'Legacy antigravity task',
+          sessionName: null,
+          harnessSessionId: 'conv-legacy',
+          status: 'idle',
+          activity: null,
+        }),
+      )
+    raw
+      .prepare(
+        `INSERT INTO cli_agents (
+          id, harness_id, repo_path, cwd, task, harness_session_id, status, last_seq, created_at, updated_at
+        ) VALUES (?, 'antigravity', '/repo', '/repo', 'Legacy antigravity task', 'conv-legacy', 'idle', 1, 1000, 1000)`,
+      )
+      .run(agentId)
+    raw
+      .prepare(
+        `INSERT INTO cli_agent_sync_state (
+          agent_id, harness_id, transcript_path, byte_offset, line_count, last_turn_id, updated_at
+        ) VALUES (?, 'antigravity', '/tmp/transcript_full.jsonl', 1311185, 247, NULL, 2000)`,
+      )
+      .run(agentId)
+    raw.close()
+
+    // Upgrade v7 -> v8 via openOpengitDb.
+    const db = openOpengitDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
+
+    // Existing row is preserved with parserVersion === null.
+    const migratedSync = db.getSyncState(agentId)
+    expect(migratedSync).toEqual({
+      agentId,
+      harnessId: 'antigravity',
+      transcriptPath: '/tmp/transcript_full.jsonl',
+      byteOffset: 1311185,
+      lineCount: 247,
+      lastTurnId: null,
+      parserVersion: null,
+      updatedAt: 2000,
+    })
+
+    // Round-trip writing an integer parserVersion and null.
+    db.upsertSyncState({ ...migratedSync!, parserVersion: 2, updatedAt: 3000 })
+    expect(db.getSyncState(agentId)?.parserVersion).toBe(2)
+    expect(db.listSyncStates()[0]?.parserVersion).toBe(2)
+
+    // rebuildCliAgentProjections preserves parserVersion.
+    db.rebuildCliAgentProjections()
+    expect(db.getSyncState(agentId)?.parserVersion).toBe(2)
+
+    // Migration v8 is replay-safe / idempotent if invoked again when parser_version already exists.
+    const v8Migration = OPENGIT_MIGRATIONS.find((m) => m.version === 8)!
+    expect(() => v8Migration.up({ db: db.rawDb, fromVersion: 7, toVersion: 8, log: () => undefined })).not.toThrow()
+    expect(db.getSyncState(agentId)?.parserVersion).toBe(2)
+
+    // Round-trip explicit 0 and null.
+    db.upsertSyncState({ ...migratedSync!, parserVersion: 0, updatedAt: 4000 })
+    expect(db.getSyncState(agentId)?.parserVersion).toBe(0)
+    db.upsertSyncState({ ...migratedSync!, parserVersion: null, updatedAt: 5000 })
+    expect(db.getSyncState(agentId)?.parserVersion).toBeNull()
   })
 })
 

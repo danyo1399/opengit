@@ -14,8 +14,10 @@ import { generateUuidV7 } from '../src/shared/uuid'
 import { activityLog, clearActivity } from '../src/main/activity'
 import {
   getTranscriptAdapter,
+  getTranscriptParserVersion,
   listRegisteredTranscriptAdapters,
   readTranscriptIncremental,
+  TRANSCRIPT_PARSER_VERSIONS,
 } from '../src/main/cliAgentTranscript'
 import { createCliAgentsService } from '../src/main/cliAgents'
 import { clearDatabaseAlerts } from '../src/main/db/alerts'
@@ -1277,5 +1279,360 @@ describe('cliAgentsService conversation sync, dedupe, fallback, and preferences 
     ])
     expect(ocMsgs[3]).toMatchObject({ toolName: 'read', toolCallId: 'call_1', toolInput: '{"filePath":"README.md"}' })
     expect(ocMsgs[4]).toMatchObject({ toolCallId: 'call_1', toolOutput: '# opengit', status: 'done' })
+  })
+
+  it('backfills EOF-watermarked pre-fix Antigravity transcripts on parser version mismatch (null/0) without duplicates and is a no-op thereafter', async () => {
+    const dir = await makeTempDir('opengit-reparse-agy-')
+    const logsDirNull = path.join(dir, 'brain', 'conv-130-null', '.system_generated', 'logs')
+    const logsDirZero = path.join(dir, 'brain', 'conv-130-zero', '.system_generated', 'logs')
+    await fs.mkdir(logsDirNull, { recursive: true })
+    await fs.mkdir(logsDirZero, { recursive: true })
+    const fullPathNull = path.join(logsDirNull, 'transcript_full.jsonl')
+    const fullPathZero = path.join(logsDirZero, 'transcript_full.jsonl')
+
+    const stepLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-26T00:10:00Z',
+        content: '<USER_REQUEST>\nImplement issue #130\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:10:02Z',
+        thinking: 'Inspecting repository structure.',
+        content: 'Reading the implementation files.',
+        tool_calls: [
+          { name: 'read_file', args: { Path: 'src/index.ts' } },
+          { name: 'run_command', args: { CommandLine: 'pnpm test' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        exit_code: 0,
+        created_at: '2026-12-26T00:10:03Z',
+        content: 'export const version = 1',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        exit_code: 1,
+        created_at: '2026-12-26T00:10:04Z',
+        content: '1 failing test',
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:10:05Z',
+        content: 'System housekeeping note',
+      }),
+      JSON.stringify({
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:10:06Z',
+        content: 'Fixed the failure and all tests pass.',
+      }),
+    ]
+    const rawContent = `${stepLines.join('\n')}\n`
+    await fs.writeFile(fullPathNull, rawContent)
+    await fs.writeFile(fullPathZero, rawContent)
+    const eofBytes = Buffer.byteLength(rawContent, 'utf8')
+
+    // Seed an existing ended Antigravity session (and a second with parser_version = 0)
+    // whose watermark is already at EOF with only `initial-task` and an empty `Turn done` marker.
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const seedDb = openOpengitDb(dbPath)
+    const endedAgentNullId = generateUuidV7(1_000)
+    const endedAgentZeroId = generateUuidV7(2_000)
+    for (const [id, storedVersion, transcriptPath] of [
+      [endedAgentNullId, null, fullPathNull],
+      [endedAgentZeroId, 0, fullPathZero],
+    ] as const) {
+      seedDb.appendEvents({
+        streamId: id,
+        kind: CLI_AGENT_STREAM_KIND,
+        events: [
+          {
+            type: 'agent_created',
+            payload: {
+              harnessId: 'antigravity',
+              repoPath: '/repo',
+              worktreePath: null,
+              cwd: '/repo',
+              branch: 'issue-130',
+              task: 'Implement issue #130',
+              sessionName: null,
+              harnessSessionId: `conv-130-${id}`,
+              status: 'idle',
+              activity: null,
+            },
+            at: 1_000,
+          },
+          { type: 'agent_started', payload: {}, at: 1_001 },
+          {
+            type: 'agent_user_message',
+            payload: { text: 'Implement issue #130', turnId: 'initial-task', sourceKey: 'initial-task' },
+            at: 1_001,
+          },
+          { type: 'agent_turn_completed', payload: { turnId: null, status: 'done' }, at: 1_500 },
+          { type: 'agent_exited', payload: { exitCode: 0 }, at: 2_000 },
+        ],
+      })
+      seedDb.upsertSyncState({
+        agentId: id,
+        harnessId: 'antigravity',
+        transcriptPath,
+        byteOffset: eofBytes,
+        lineCount: stepLines.length,
+        lastTurnId: null,
+        parserVersion: storedVersion,
+        updatedAt: 2_000,
+      })
+    }
+    seedDb.close()
+
+    // Startup syncAllPersistedTranscripts catches up both ended outdated sessions.
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => 10_000,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+    await service.syncAllPersistedTranscripts()
+
+    for (const id of [endedAgentNullId, endedAgentZeroId]) {
+      const page = await service.cliAgentsApi.messages(id)
+      expect(page.messages.map((m) => [m.role, m.kind])).toEqual([
+        ['user', 'text'],
+        ['assistant', 'thinking'],
+        ['assistant', 'text'],
+        ['assistant', 'tool_call'],
+        ['assistant', 'tool_call'],
+        ['tool', 'tool_result'],
+        ['tool', 'tool_result'],
+        ['assistant', 'text'],
+      ])
+      // Initial task was NOT duplicated.
+      expect(page.messages.filter((m) => m.role === 'user')).toHaveLength(1)
+      expect(page.messages[0]).toMatchObject({ sourceKey: 'initial-task', text: 'Implement issue #130' })
+      expect(page.messages[5]).toMatchObject({ toolName: 'read_file', toolOutput: 'export const version = 1', status: 'done' })
+      expect(page.messages[6]).toMatchObject({ toolName: 'run_command', toolOutput: '1 failing test', status: 'error' })
+      expect(page.messages[7]).toMatchObject({ text: 'Fixed the failure and all tests pass.' })
+      // Single turn completion preserved without duplicates.
+      expect(page.turnCompletions).toHaveLength(1)
+      // Unique source keys.
+      const sourceKeys = page.messages.map((m) => m.sourceKey)
+      expect(new Set(sourceKeys).size).toBe(sourceKeys.length)
+      // Persisted parser version updated to current Antigravity version.
+      expect(service.getSyncStateInfo(id)).toMatchObject({
+        hasTranscript: true,
+        lineCount: stepLines.length,
+        parserVersion: TRANSCRIPT_PARSER_VERSIONS.antigravity,
+      })
+    }
+
+    // Re-running sync at current version is a no-op (no duplicates, no timestamp churn).
+    const eventsBefore = (await service.eventsApi.streamEvents(endedAgentNullId)).length
+    await service.syncAgentTranscript(endedAgentNullId, { isFinal: true })
+    await service.syncAllPersistedTranscripts()
+    expect((await service.eventsApi.streamEvents(endedAgentNullId)).length).toBe(eventsBefore)
+    expect((await service.cliAgentsApi.messages(endedAgentNullId)).messages).toHaveLength(8)
+    expect(service.getSyncStateInfo(endedAgentNullId)?.updatedAt).toBe(10_000)
+  })
+
+  it('reparses only the bumped harness on a simulated parser version bump without duplicating messages, initial task, or turn completions', async () => {
+    const dir = await makeTempDir('opengit-reparse-bump-')
+    const codexPath = path.join(dir, 'codex-rollout.jsonl')
+    const piPath = path.join(dir, 'pi-session.jsonl')
+
+    await fs.writeFile(
+      codexPath,
+      [
+        JSON.stringify({ timestamp: 1_766_000_001, type: 'response_item', payload: { id: 'u1', type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Fix lint' }] } }),
+        JSON.stringify({ timestamp: 1_766_000_002, type: 'response_item', payload: { id: 'a1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Lint fixed.' }] } }),
+        JSON.stringify({ timestamp: 1_766_000_003, type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } }),
+        JSON.stringify({ timestamp: 1_766_000_004, type: 'response_item', payload: { id: 'u2', type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run tests too' }] } }),
+        JSON.stringify({ timestamp: 1_766_000_005, type: 'response_item', payload: { id: 'a2', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Tests pass.' }] } }),
+        JSON.stringify({ timestamp: 1_766_000_006, type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-2' } }),
+      ].join('\n') + '\n',
+    )
+    await fs.writeFile(
+      piPath,
+      [
+        JSON.stringify({ type: 'message', id: 'pm1', timestamp: '2026-12-25T10:00:01Z', message: { role: 'user', content: [{ type: 'text', text: 'Check pi' }] } }),
+        JSON.stringify({ type: 'message', id: 'pm2', timestamp: '2026-12-25T10:00:02Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Pi ok.' }] } }),
+      ].join('\n') + '\n',
+    )
+
+    // Run 1: record both codex and pi sessions at baseline version 1.
+    const service1 = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => 5_000,
+    })
+    closeables.push(() => service1.shutdown())
+    service1.open()
+
+    const codexAgent = service1.terminalHooks.createFromTerminal('term-codex', {
+      harnessId: 'codex',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Fix lint',
+    })!
+    service1.handleHookNote('term-codex', {
+      status: { activity: 'working', detail: 'On: Fix lint', at: 5_001 },
+      agentName: 'Codex',
+      sessionId: 'codex-s1',
+      rawNote: { hook_event_name: 'UserPromptSubmit', transcript_path: codexPath, prompt: 'Fix lint' },
+    })
+    await service1.syncAgentTranscript(codexAgent.id)
+
+    const piAgent = service1.terminalHooks.createFromTerminal('term-pi', {
+      harnessId: 'pi',
+      repoPath: '/repo',
+      worktreePath: null,
+      cwd: '/repo',
+      branch: 'main',
+      task: 'Check pi',
+    })!
+    service1.handleHookNote('term-pi', {
+      status: { activity: 'working', detail: 'On: Check pi', at: 5_002 },
+      agentName: 'pi',
+      sessionId: 'pi-s1',
+      rawNote: { hook_event_name: 'UserPromptSubmit', transcript_path: piPath, prompt: 'Check pi' },
+    })
+    await service1.syncAgentTranscript(piAgent.id)
+
+    expect(service1.getSyncStateInfo(codexAgent.id)).toMatchObject({ parserVersion: 1, updatedAt: 5_000 })
+    expect(service1.getSyncStateInfo(piAgent.id)).toMatchObject({ parserVersion: 1, updatedAt: 5_000 })
+    expect((await service1.cliAgentsApi.messages(codexAgent.id)).messages).toHaveLength(4)
+    expect((await service1.cliAgentsApi.messages(codexAgent.id)).turnCompletions).toHaveLength(2)
+    service1.shutdown()
+
+    // Run 2 (simulated restart + codex parser version bump 1 -> 2, while pi stays at 1).
+    const service2 = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => 20_000,
+      getParserVersion: (harnessId) => (harnessId === 'codex' ? 2 : getTranscriptParserVersion(harnessId)),
+    })
+    closeables.push(() => service2.shutdown())
+    service2.open()
+    await service2.syncAllPersistedTranscripts()
+
+    // Codex re-read and bumped to v2 with ZERO duplicate messages, initial task, or turn completions.
+    const codexPage = await service2.cliAgentsApi.messages(codexAgent.id)
+    expect(codexPage.messages.map((m) => [m.role, m.text])).toEqual([
+      ['user', 'Fix lint'],
+      ['assistant', 'Lint fixed.'],
+      ['user', 'Run tests too'],
+      ['assistant', 'Tests pass.'],
+    ])
+    expect(codexPage.turnCompletions).toHaveLength(2)
+    expect(service2.getSyncStateInfo(codexAgent.id)).toMatchObject({ parserVersion: 2, updatedAt: 20_000 })
+
+    // Unrelated harness (pi) stayed at v1 and was NOT reset (updatedAt untouched at 5_000).
+    expect(service2.getSyncStateInfo(piAgent.id)).toMatchObject({ parserVersion: 1, updatedAt: 5_000 })
+    expect((await service2.cliAgentsApi.messages(piAgent.id)).messages.map((m) => m.text)).toEqual(['Check pi', 'Pi ok.'])
+  })
+
+  it('preserves existing recordings safely when an outdated sync state points to a missing, corrupt, or truncated transcript', async () => {
+    const dir = await makeTempDir('opengit-reparse-safe-')
+    const missingPath = path.join(dir, 'gone.jsonl')
+    const corruptPath = path.join(dir, 'corrupt.jsonl')
+    const truncatedPath = path.join(dir, 'truncated.jsonl')
+    await fs.writeFile(corruptPath, '{not valid json\nstill broken\n')
+    await fs.writeFile(
+      truncatedPath,
+      `${JSON.stringify({ uuid: 'u1', type: 'user', message: { role: 'user', content: 'Keep me' } })}\n`,
+    )
+
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const seedDb = openOpengitDb(dbPath)
+    const seedAgent = (transcriptPath: string, byteOffset: number): string => {
+      const id = generateUuidV7()
+      seedDb.appendEvents({
+        streamId: id,
+        kind: CLI_AGENT_STREAM_KIND,
+        events: [
+          {
+            type: 'agent_created',
+            payload: {
+              harnessId: 'claude',
+              repoPath: '/repo',
+              worktreePath: null,
+              cwd: '/repo',
+              branch: 'main',
+              task: 'Keep me',
+              sessionName: null,
+              harnessSessionId: null,
+              status: 'idle',
+              activity: null,
+            },
+            at: 1_000,
+          },
+          { type: 'agent_user_message', payload: { text: 'Keep me', turnId: 'initial-task', sourceKey: 'initial-task' }, at: 1_001 },
+          { type: 'agent_assistant_message', payload: { text: 'Existing reply', turnId: 'initial-task', sourceKey: 'claude:old:assistant:0' }, at: 1_002 },
+          { type: 'agent_exited', payload: { exitCode: 0 }, at: 1_003 },
+        ],
+      })
+      seedDb.upsertSyncState({
+        agentId: id,
+        harnessId: 'claude',
+        transcriptPath,
+        byteOffset,
+        lineCount: 20,
+        lastTurnId: 'old',
+        parserVersion: null,
+        updatedAt: 1_003,
+      })
+      return id
+    }
+
+    const missingId = seedAgent(missingPath, 500)
+    const corruptId = seedAgent(corruptPath, 500)
+    const truncatedId = seedAgent(truncatedPath, 9_999)
+    seedDb.close()
+
+    const service = createCliAgentsService({
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+      now: () => 5_000,
+    })
+    closeables.push(() => service.shutdown())
+    service.open()
+
+    // Missing transcript: existing messages and outdated sync state preserved safely.
+    await service.syncAgentTranscript(missingId, { isFinal: true })
+    expect((await service.cliAgentsApi.messages(missingId)).messages.map((m) => m.text)).toEqual(['Keep me', 'Existing reply'])
+    expect(service.getSyncStateInfo(missingId)?.parserVersion).toBeNull()
+
+    // Corrupt transcript: existing messages preserved, error logged, sync state stays outdated for future retry.
+    await service.syncAgentTranscript(corruptId, { isFinal: true })
+    expect((await service.cliAgentsApi.messages(corruptId)).messages.map((m) => m.text)).toEqual(['Keep me', 'Existing reply'])
+    expect(service.getSyncStateInfo(corruptId)?.parserVersion).toBeNull()
+    expect(activityLog('application').some((e) => !e.ok && e.label === 'CLI agent transcript')).toBe(true)
+
+    // Truncated valid transcript: existing messages preserved without duplicating initial-task, version updated.
+    await service.syncAgentTranscript(truncatedId, { isFinal: true })
+    expect((await service.cliAgentsApi.messages(truncatedId)).messages.map((m) => m.text)).toEqual(['Keep me', 'Existing reply'])
+    expect(service.getSyncStateInfo(truncatedId)?.parserVersion).toBe(TRANSCRIPT_PARSER_VERSIONS.claude)
   })
 })

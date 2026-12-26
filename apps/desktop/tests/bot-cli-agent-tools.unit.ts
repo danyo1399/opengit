@@ -22,6 +22,10 @@ import {
   type BotToolAuditInput,
   type BotToolContext,
 } from '../src/main/botToolRegistry'
+import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
+import { generateUuidV7 } from '../src/shared/uuid'
+import { TRANSCRIPT_PARSER_VERSIONS } from '../src/main/cliAgentTranscript'
+import { openOpengitDb } from '../src/main/db/opengitDb'
 import { createCliAgentsService } from '../src/main/cliAgents'
 import { createCliAgentRuntime } from '../src/main/cliAgentRuntime'
 import { createEventBus } from '../src/main/events'
@@ -206,6 +210,7 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
   })
 
   return {
+    dataDir,
     repoDir: realRepoDir,
     cliAgents,
     runtime,
@@ -728,5 +733,144 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(waitDisabled.isError).toBeFalsy()
     expect(waitDisabled.text).toContain('conversation recording is currently disabled')
     expect(waitDisabled.details).toMatchObject({ recordingEnabled: false, recordingDisabled: true })
+  })
+
+  it('backfills legacy EOF-watermarked Antigravity step sessions on read_cli_agent_messages and wait_cli_agent', async () => {
+    const h = await setupToolPlatform()
+    const logsDirRead = path.join(h.dataDir, 'brain', 'issue-130-read', '.system_generated', 'logs')
+    const logsDirWait = path.join(h.dataDir, 'brain', 'issue-130-wait', '.system_generated', 'logs')
+    await fs.mkdir(logsDirRead, { recursive: true })
+    await fs.mkdir(logsDirWait, { recursive: true })
+    const readTranscriptPath = path.join(logsDirRead, 'transcript_full.jsonl')
+    const waitTranscriptPath = path.join(logsDirWait, 'transcript_full.jsonl')
+
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-26T00:40:00Z',
+        content: '<USER_REQUEST>\nComplete issue #130\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:40:02Z',
+        thinking: 'Checking git diff and running tests.',
+        content: 'Running the unit test suite now.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        exit_code: 0,
+        created_at: '2026-12-26T00:40:04Z',
+        content: 'All 42 tests passed.',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-26T00:40:05Z',
+        content: 'Completed issue #130 and verified all tests pass.',
+      }),
+    ]
+    const raw = `${lines.join('\n')}\n`
+    await fs.writeFile(readTranscriptPath, raw)
+    await fs.writeFile(waitTranscriptPath, raw)
+    const eofOffset = Buffer.byteLength(raw, 'utf8')
+
+    // Seed two legacy ended Antigravity sessions whose sync watermarks sit at EOF with parser_version = NULL
+    // and only the initial-task + empty turn completion recorded (reproducing issue #130 / #134).
+    const db = openOpengitDb(path.join(h.dataDir, 'opengit.sqlite'))
+    const seedLegacySession = (suffix: string, transcriptPath: string): string => {
+      const id = generateUuidV7()
+      db.appendEvents({
+        streamId: id,
+        kind: CLI_AGENT_STREAM_KIND,
+        events: [
+          {
+            type: 'agent_created',
+            payload: {
+              harnessId: 'antigravity',
+              repoPath: h.repoDir,
+              worktreePath: null,
+              cwd: h.repoDir,
+              branch: 'main',
+              task: 'Complete issue #130',
+              sessionName: null,
+              harnessSessionId: `conv-130-${suffix}`,
+              status: 'idle',
+              activity: null,
+            },
+            at: 1_000,
+          },
+          { type: 'agent_started', payload: {}, at: 1_001 },
+          {
+            type: 'agent_user_message',
+            payload: { text: 'Complete issue #130', turnId: 'initial-task', sourceKey: 'initial-task' },
+            at: 1_001,
+          },
+          { type: 'agent_turn_completed', payload: { turnId: null, status: 'done' }, at: 1_500 },
+          { type: 'agent_exited', payload: { exitCode: 0 }, at: 2_000 },
+        ],
+      })
+      db.upsertSyncState({
+        agentId: id,
+        harnessId: 'antigravity',
+        transcriptPath,
+        byteOffset: eofOffset,
+        lineCount: lines.length,
+        lastTurnId: null,
+        parserVersion: null,
+        updatedAt: 2_000,
+      })
+      return id
+    }
+    const readSessionId = seedLegacySession('read', readTranscriptPath)
+    const waitSessionId = seedLegacySession('wait', waitTranscriptPath)
+    db.close()
+
+    // 1. read_cli_agent_messages triggers reparse and returns full assistant/thinking/tool history without duplicates.
+    const readRes = await h.exec('read_cli_agent_messages', { cliAgentId: readSessionId, limit: 20 })
+    expect(readRes.isError).toBeFalsy()
+    expect(readRes.text).toContain('Completed issue #130 and verified all tests pass.')
+    expect(readRes.text).toContain('tool_call run_command')
+    expect(readRes.text).toContain('tool_result run_command (done)')
+    const readDetails = readRes.details as {
+      messages: Array<{ role: string; kind: string; text: string }>
+      turnCompletions: Array<{ status: string }>
+    }
+    expect(readDetails.messages.map((m) => [m.role, m.kind])).toEqual([
+      ['user', 'text'],
+      ['assistant', 'thinking'],
+      ['assistant', 'text'],
+      ['assistant', 'tool_call'],
+      ['tool', 'tool_result'],
+      ['assistant', 'text'],
+    ])
+    expect(readDetails.turnCompletions).toHaveLength(1)
+    expect(h.cliAgents.getSyncStateInfo(readSessionId)?.parserVersion).toBe(TRANSCRIPT_PARSER_VERSIONS.antigravity)
+
+    // 2. wait_cli_agent triggers reparse and surfaces backfilled assistant/tool messages immediately.
+    const waitRes = await h.exec('wait_cli_agent', { cliAgentId: waitSessionId, timeoutSeconds: 2 })
+    expect(waitRes.isError).toBeFalsy()
+    expect(waitRes.text).toContain('Completed issue #130 and verified all tests pass.')
+    const waitDetails = waitRes.details as {
+      lifecycle: string
+      messageCount: number
+      recentMessages: Array<{ role: string; kind: string; text: string }>
+    }
+    expect(waitDetails.lifecycle).toBe('ended')
+    expect(waitDetails.messageCount).toBe(6)
+    expect(waitDetails.recentMessages.some((m) => m.role === 'assistant' && m.text.includes('Completed issue #130'))).toBe(true)
+    expect(waitDetails.recentMessages.some((m) => m.kind === 'tool_result')).toBe(true)
+    expect(h.cliAgents.getSyncStateInfo(waitSessionId)?.parserVersion).toBe(TRANSCRIPT_PARSER_VERSIONS.antigravity)
   })
 })
