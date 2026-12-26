@@ -1211,7 +1211,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     )
 
     expect(emitted).toEqual([
-      { type: 'notice', tone: 'info', text: 'Compacting the conversation…' },
+      { type: 'notice', tone: 'info', text: 'Compacting the conversation…', transient: true },
       { type: 'notice', tone: 'info', text: 'Compacted conversation (~12.4k → ~3.1k tokens).' },
       { type: 'notice', tone: 'info', text: 'Compacted conversation (from ~800 tokens).' },
       { type: 'notice', tone: 'info', text: 'Compaction cancelled.' },
@@ -1363,6 +1363,19 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     const detail = await manager.api.open(bot.id)
     expect(detail.transcript.items.some((item) => item.kind === 'user' && item.text.includes('ORION-9942'))).toBe(true)
     expect(detail.transcript.items.some((item) => item.kind === 'notice' && item.text.startsWith('Compacted conversation'))).toBe(true)
+
+    // SQLite bot_messages persists only the terminal compaction notice, never the transient start notice.
+    const verifyDb = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    try {
+      const persistedNotices = verifyDb
+        .listMessages(bot.id)
+        .filter((row) => row.kind === 'notice')
+        .map((row) => JSON.parse(row.payload).text as string)
+      expect(persistedNotices).not.toContain('Compacting the conversation…')
+      expect(persistedNotices.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
+    } finally {
+      verifyDb.close()
+    }
   })
 
   it('does not auto-compact a ~27k-token 128k conversation mid-turn with Pi SDK defaults and supports manual compact on short sessions', async () => {
@@ -2410,10 +2423,14 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     expect(events.some((e) => e.type === 'queued')).toBe(true)
     expect(events.some((e) => e.type === 'queued_removed')).toBe(true)
     expect(fake.receivedPrompts.length).toBe(promptsBefore)
+    const noticeTexts = events
+      .filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+      .map((e) => e.text)
+    expect(noticeTexts).toEqual(['Compacting the conversation…', 'Compaction cancelled.'])
   })
 
   it('never blocks the user prompt when resume compaction fails (fake backend and real piBackend failing summarization endpoint)', async () => {
-    // 1. Fake backend throwing during compact().
+    // 1. Fake backend throwing during compact() after emitting start notice without compaction_end.
     const dataDir1 = await makeTempDir()
     let clock1 = 1_700_000_000_000
     let hasHistory = false
@@ -2425,19 +2442,25 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
       },
-      onCompact: () => {
+      onCompact: (_instructions, emit) => {
+        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…', transient: true })
         throw new Error('summarizer unavailable')
       },
     })
     const settled1: Array<() => void> = []
+    const events1: AgentChatEvent[] = []
     const mgrFake = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir1,
       initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
       now: () => clock1,
       emitEvent: (ev, payload) => {
-        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
-          for (const done of settled1.splice(0)) done()
+        if (ev === 'bots:event') {
+          const event = (payload as AppEvents['bots:event']).event
+          events1.push(event)
+          if (event.type === 'settled') {
+            for (const done of settled1.splice(0)) done()
+          }
         }
       },
     })
@@ -2449,6 +2472,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     await w1
 
     clock1 += 75 * 60 * 1_000
+    events1.length = 0
     const w2 = new Promise<void>((r) => settled1.push(r))
     await mgrFake.api.prompt(bot1.id, 'Must still be answered')
     await w2
@@ -2457,6 +2481,25 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     expect(fake.receivedPrompts.at(-1)?.message).toBe('Must still be answered')
     const detail1 = await mgrFake.api.open(bot1.id)
     expect(detail1.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Normal reply after failed compact'))).toBe(true)
+
+    // Live events included the transient start + one terminal failure notice; SQLite persisted only the terminal failure notice.
+    const liveNotices1 = events1.filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+    expect(liveNotices1.map((n) => ({ tone: n.tone, text: n.text }))).toEqual([
+      { tone: 'info', text: 'Compacting the conversation…' },
+      { tone: 'error', text: 'Compaction failed: summarizer unavailable' },
+    ])
+    const db1 = openBotsDb(path.join(dataDir1, 'bots.sqlite'))
+    try {
+      const storedNotices1 = db1
+        .listMessages(bot1.id)
+        .filter((row) => row.kind === 'notice')
+        .map((row) => JSON.parse(row.payload) as { text: string; tone: string })
+      expect(storedNotices1).toEqual([
+        expect.objectContaining({ tone: 'error', text: 'Compaction failed: summarizer unavailable' }),
+      ])
+    } finally {
+      db1.close()
+    }
 
     // 2. Real piBackend against a failing HTTP 400 summarization endpoint.
     const dataDir2 = await makeTempDir()
@@ -2498,6 +2541,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
         initialSettings: aiSettings,
       })
       const waiters: Array<() => void> = []
+      const events: AgentChatEvent[] = []
       const manager = createBotsApi({
         backend,
         dataDir: () => dataDir2,
@@ -2510,12 +2554,16 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
         },
         now: () => clock2,
         emitEvent: (ev, payload) => {
-          if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
-            for (const done of waiters.splice(0)) done()
+          if (ev === 'bots:event') {
+            const event = (payload as AppEvents['bots:event']).event
+            events.push(event)
+            if (event.type === 'settled') {
+              for (const done of waiters.splice(0)) done()
+            }
           }
         },
       })
-      return { manager, waitSettled: () => new Promise<void>((r) => waiters.push(r)) }
+      return { manager, events, waitSettled: () => new Promise<void>((r) => waiters.push(r)) }
     }
 
     const run1 = startReal()
@@ -2544,6 +2592,286 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     expect(
       detail2.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Delivered despite failed compaction!')),
     ).toBe(true)
+    const realErrorNotices = run2.events.filter(
+      (e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice' && e.tone === 'error',
+    )
+    expect(realErrorNotices).toHaveLength(1)
+    const db2 = openBotsDb(path.join(dataDir2, 'bots.sqlite'))
+    try {
+      const persisted2 = db2
+        .listMessages(bot2.id)
+        .filter((row) => row.kind === 'notice')
+        .map((row) => JSON.parse(row.payload) as { text: string; tone: string })
+      expect(persisted2.some((n) => n.text === 'Compacting the conversation…')).toBe(false)
+      expect(persisted2.filter((n) => n.tone === 'error')).toHaveLength(1)
+    } finally {
+      db2.close()
+    }
+  })
+
+  it('does not persist stale compaction start across mid-compaction shutdown and avoids duplicate failure notices on manual compact', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+    let compactStartedResolve: (() => void) | null = null
+    const compactStarted = new Promise<void>((r) => {
+      compactStartedResolve = r
+    })
+    let mode: 'hang' | 'succeed' | 'throw-no-end' | 'throw-with-end' = 'hang'
+    let alreadyCompacted = false
+
+    const makeManager = () => {
+      const fake = createFakeBackend({
+        getContextStats: () => ({ estimatedTokens: 110_000, alreadyCompacted, hasHistory: true }),
+        onPrompt: (_msg, emit) => {
+          alreadyCompacted = false
+          emit({ type: 'text', delta: 'Reply' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+        },
+        onCompact: (_instructions, emit) => {
+          emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…', transient: true })
+          if (mode === 'hang') {
+            compactStartedResolve?.()
+            return new Promise<BotCompactionResult>(() => undefined)
+          }
+          if (mode === 'throw-no-end') {
+            throw new Error('backend crashed')
+          }
+          if (mode === 'throw-with-end') {
+            emit({ type: 'notice', tone: 'error', text: 'Compaction failed: Already compacted' })
+            throw new Error('Already compacted')
+          }
+          alreadyCompacted = true
+          emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~110k → ~10k tokens).' })
+          return { summary: 'Done', tokensBefore: 110_000, estimatedTokensAfter: 10_000 }
+        },
+      })
+      const events: AgentChatEvent[] = []
+      const settledWaiters: Array<() => void> = []
+      const manager = createBotsApi({
+        backend: fake.backend,
+        dataDir: () => dataDir,
+        initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
+        now: () => clock,
+        emitEvent: (ev, payload) => {
+          if (ev === 'bots:event') {
+            const event = (payload as AppEvents['bots:event']).event
+            events.push(event)
+            if (event.type === 'settled') {
+              for (const done of settledWaiters.splice(0)) done()
+            }
+          }
+        },
+      })
+      return { manager, events, waitSettled: () => new Promise<void>((r) => settledWaiters.push(r)) }
+    }
+
+    // 1. Start compaction, shut down while still in flight.
+    const run1 = makeManager()
+    const bot = await run1.manager.api.create({ name: 'ShutdownSafe', profile: 'Be concise.' })
+    const s1 = run1.waitSettled()
+    await run1.manager.api.prompt(bot.id, 'Initial turn')
+    await s1
+
+    clock += 70 * 60 * 1_000
+    await run1.manager.api.prompt(bot.id, 'Triggers hanging resume compact')
+    await compactStarted
+    run1.manager.shutdown()
+
+    // 2. Restart: hydrated transcript must have NO stale "Compacting the conversation…".
+    mode = 'succeed'
+    const run2 = makeManager()
+    closeables.push(() => run2.manager.shutdown())
+    const reopened = await run2.manager.api.open(bot.id)
+    expect(
+      reopened.transcript.items.some((i) => i.kind === 'notice' && i.text === 'Compacting the conversation…'),
+    ).toBe(false)
+
+    // 3. Sending after long idle emits exactly ONE live start notice and ONE terminal compacted notice; SQLite persists only the terminal notice.
+    const s2 = run2.waitSettled()
+    await run2.manager.api.prompt(bot.id, 'Resume cleanly after restart')
+    await s2
+    const run2Notices = run2.events
+      .filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+      .map((e) => e.text)
+    expect(run2Notices).toEqual([
+      'Compacting the conversation…',
+      'Compacted conversation (~110k → ~10k tokens).',
+    ])
+
+    // 4. Manual compact that throws without compaction_end emits one terminal failure notice.
+    run2.events.length = 0
+    mode = 'throw-no-end'
+    await expect(run2.manager.api.compact(bot.id)).rejects.toThrow('backend crashed')
+    expect(
+      run2.events
+        .filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+        .map((e) => ({ tone: e.tone, text: e.text })),
+    ).toEqual([
+      { tone: 'info', text: 'Compacting the conversation…' },
+      { tone: 'error', text: 'Compaction failed: backend crashed' },
+    ])
+
+    // 5. Manual compact that already emitted compaction_end before throwing does not duplicate the terminal error notice.
+    run2.events.length = 0
+    mode = 'throw-with-end'
+    await expect(run2.manager.api.compact(bot.id)).rejects.toThrow('Already compacted')
+    expect(
+      run2.events
+        .filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+        .map((e) => ({ tone: e.tone, text: e.text })),
+    ).toEqual([
+      { tone: 'info', text: 'Compacting the conversation…' },
+      { tone: 'error', text: 'Compaction failed: Already compacted' },
+    ])
+
+    // SQLite contains zero transient start notices across all runs.
+    const verifyDb = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    try {
+      const persisted = verifyDb
+        .listMessages(bot.id)
+        .filter((row) => row.kind === 'notice')
+        .map((row) => JSON.parse(row.payload).text as string)
+      expect(persisted).toEqual([
+        'Compacted conversation (~110k → ~10k tokens).',
+        'Compaction failed: backend crashed',
+        'Compaction failed: Already compacted',
+      ])
+    } finally {
+      verifyDb.close()
+    }
+  })
+
+  it('normalizes legacy unmatched compaction start notices on hydration, history reads, and subsequent idle resume', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+
+    // Seed a bot and legacy bot_messages rows matching a pre-fix interrupted compaction.
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    const botId = 'bot-legacy1180'
+    db.insertBot({
+      id: botId,
+      name: 'LegacyCompactor',
+      createdAt: clock,
+      updatedAt: clock,
+      profile: 'Be helpful.',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: 'chat-history.jsonl',
+      greeted: true,
+      lastMessage: 'Earlier reply',
+      lastMessageAt: clock,
+      unread: 0,
+    })
+    db.insertMessage(botId, { kind: 'user', text: 'Earlier message', at: clock }, clock)
+    db.insertMessage(botId, { kind: 'assistant', text: 'Earlier reply', thinking: '', streaming: false, at: clock + 10 }, clock + 10)
+    // Historical completed pair (must remain intact).
+    const pairedStartId = db.insertMessage(
+      botId,
+      { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: clock + 20 },
+      clock + 20,
+    )
+    db.insertMessage(
+      botId,
+      { kind: 'notice', text: 'Compacted conversation (~20k → ~4k tokens).', tone: 'info', at: clock + 30 },
+      clock + 30,
+    )
+    // Legacy unmatched trailing start notice (simulating shutdown/crash before compaction_end).
+    const staleStartId = db.insertMessage(
+      botId,
+      { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: clock + 3_600_000 },
+      clock + 3_600_000,
+    )
+
+    // Before hydration, bot_read_message and filter-only bot_search_history must already normalize the unmatched row without touching the paired row.
+    expect(db.readMessage(botId, pairedStartId)?.text).toBe('Compacting the conversation…')
+    expect(db.readMessage(botId, staleStartId)?.text).toBe('Compaction interrupted.')
+    const noticeHits = db.searchMessages(botId, { kind: 'notice' })
+    expect(noticeHits.find((h) => h.id === staleStartId)?.excerpt).toBe('Compaction interrupted.')
+    expect(noticeHits.find((h) => h.id === pairedStartId)?.excerpt).toBe('Compacting the conversation…')
+    db.close()
+
+    // Restart after idle threshold: open() normalizes the legacy unmatched row.
+    clock += 2 * 3_600_000
+    const makeResumeManager = () => {
+      const fake = createFakeBackend({
+        getContextStats: () => ({ estimatedTokens: 110_000, alreadyCompacted: false, hasHistory: true }),
+        onPrompt: (_msg, emit) => {
+          emit({ type: 'text', delta: 'Resumed after legacy cleanup' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+        },
+        onCompact: (_instructions, emit) => {
+          emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…', transient: true })
+          emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~110k → ~9k tokens).' })
+          return { summary: 'Fresh summary', tokensBefore: 110_000, estimatedTokensAfter: 9_000 }
+        },
+      })
+      const events: AgentChatEvent[] = []
+      const settledWaiters: Array<() => void> = []
+      const manager = createBotsApi({
+        backend: fake.backend,
+        dataDir: () => dataDir,
+        initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
+        now: () => clock,
+        emitEvent: (ev, payload) => {
+          if (ev === 'bots:event') {
+            const event = (payload as AppEvents['bots:event']).event
+            events.push(event)
+            if (event.type === 'settled') {
+              for (const done of settledWaiters.splice(0)) done()
+            }
+          }
+        },
+      })
+      return { manager, events, waitSettled: () => new Promise<void>((r) => settledWaiters.push(r)) }
+    }
+
+    const run1 = makeResumeManager()
+    const opened = await run1.manager.api.open(botId)
+    expect(
+      opened.transcript.items
+        .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
+        .map((i) => i.text),
+    ).toEqual([
+      'Compacting the conversation…',
+      'Compacted conversation (~20k → ~4k tokens).',
+      'Compaction interrupted.',
+    ])
+
+    // Sending a prompt after idle triggers exactly one live start + one terminal result (never two consecutive start notices).
+    const s1 = run1.waitSettled()
+    await run1.manager.api.prompt(botId, 'Next message after idle')
+    await s1
+    const afterResume = await run1.manager.api.open(botId)
+    expect(
+      afterResume.transcript.items
+        .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
+        .map((i) => i.text),
+    ).toEqual([
+      'Compacting the conversation…',
+      'Compacted conversation (~20k → ~4k tokens).',
+      'Compaction interrupted.',
+      'Compacting the conversation…',
+      'Compacted conversation (~110k → ~9k tokens).',
+    ])
+    run1.manager.shutdown()
+
+    // Restarting again keeps the healed interrupted row distinct from the later successful compaction.
+    const run2 = makeResumeManager()
+    closeables.push(() => run2.manager.shutdown())
+    const afterSecondRestart = await run2.manager.api.open(botId)
+    expect(
+      afterSecondRestart.transcript.items
+        .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
+        .map((i) => i.text),
+    ).toEqual([
+      'Compacting the conversation…',
+      'Compacted conversation (~20k → ~4k tokens).',
+      'Compaction interrupted.',
+      'Compacted conversation (~110k → ~9k tokens).',
+    ])
   })
 
   it('compacts real piBackend session after restart + >30 min idle before sending the resuming turn, preserving SQLite history', async () => {

@@ -1063,6 +1063,86 @@ describe('multi-session helpers', () => {
     })
   })
 
+  it('normalizes unmatched compaction start notices during transcript sanitization while preserving completed pairs idempotently', () => {
+    // 1. Unmatched trailing start notice -> Compaction interrupted.
+    const trailing: AgentTranscript = {
+      busy: false,
+      items: [
+        { kind: 'user', text: 'hello', at: 100 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', transient: true, at: 200 },
+      ],
+    }
+    const cleanTrailing = sanitizePersistedTranscript(trailing)
+    expect(cleanTrailing.items).toEqual([
+      { kind: 'user', text: 'hello', at: 100 },
+      { kind: 'notice', text: 'Compaction interrupted.', tone: 'info', at: 200 },
+    ])
+    expect(sanitizePersistedTranscript(cleanTrailing)).toEqual(cleanTrailing)
+
+    // 2. Unmatched start followed by another start + success result -> first becomes interrupted, second stays paired.
+    const doubleStart: AgentTranscript = {
+      busy: false,
+      items: [
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 100 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 200 },
+        { kind: 'notice', text: 'Compacted conversation (~12k → ~3k tokens).', tone: 'info', at: 210 },
+      ],
+    }
+    const cleanDouble = sanitizePersistedTranscript(doubleStart)
+    expect(cleanDouble.items).toEqual([
+      { kind: 'notice', text: 'Compaction interrupted.', tone: 'info', at: 100 },
+      { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 200 },
+      { kind: 'notice', text: 'Compacted conversation (~12k → ~3k tokens).', tone: 'info', at: 210 },
+    ])
+    expect(sanitizePersistedTranscript(cleanDouble)).toEqual(cleanDouble)
+
+    // 3. Unmatched starts followed by user, assistant, tool, or Stopped. -> become interrupted.
+    const followedByItems: AgentTranscript = {
+      busy: false,
+      items: [
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 10 },
+        { kind: 'user', text: 'next question', at: 20 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 30 },
+        { kind: 'assistant', text: 'reply', thinking: '', streaming: false, at: 40 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 50 },
+        { kind: 'tool', id: 't1', name: 'read', summary: 'a.txt', status: 'done', output: 'ok', at: 60 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 70 },
+        { kind: 'notice', text: 'Stopped.', tone: 'info', at: 80 },
+      ],
+    }
+    const cleanFollowed = sanitizePersistedTranscript(followedByItems)
+    expect(
+      cleanFollowed.items
+        .filter((item): item is Extract<typeof item, { kind: 'notice' }> => item.kind === 'notice')
+        .map((item) => item.text),
+    ).toEqual([
+      'Compaction interrupted.',
+      'Compaction interrupted.',
+      'Compaction interrupted.',
+      'Compaction interrupted.',
+      'Stopped.',
+    ])
+    expect(sanitizePersistedTranscript(cleanFollowed)).toEqual(cleanFollowed)
+
+    // 4. Completed pairs (success, short success, cancelled, failed/error) stay intact and are idempotent.
+    const completedPairs: AgentTranscript = {
+      busy: false,
+      items: [
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 100 },
+        { kind: 'notice', text: 'Compacted conversation (~25k → ~4k tokens).', tone: 'info', at: 105 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 200 },
+        { kind: 'notice', text: 'Conversation compacted.', tone: 'info', at: 205 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 300 },
+        { kind: 'notice', text: 'Compaction cancelled.', tone: 'info', at: 305 },
+        { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 400 },
+        { kind: 'notice', text: 'Compaction failed: upstream error', tone: 'error', at: 405 },
+      ],
+    }
+    const cleanPairs = sanitizePersistedTranscript(completedPairs)
+    expect(cleanPairs.items).toEqual(completedPairs.items)
+    expect(sanitizePersistedTranscript(cleanPairs)).toEqual(cleanPairs)
+  })
+
   it('formats relative session timestamps and date buckets', () => {
     const now = new Date(2026, 11, 5, 13, 0, 0).getTime()
     expect(formatSessionRelativeTime(now - 10_000, now)).toBe('now')

@@ -11,7 +11,11 @@ import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import {
   applyAgentChatEvent,
+  COMPACTION_INTERRUPTED_NOTICE_TEXT,
   hasPendingApproval,
+  isCompactionStartNotice,
+  isTerminalCompactionNotice,
+  isTransientNotice,
   toolInput,
   type AgentApproval,
   type AgentAttachmentInfo,
@@ -214,6 +218,10 @@ interface LiveBotSession {
   pendingBuiltinAudit: Map<string, PendingBuiltinAudit>
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
+  /** True while an unmatched live compaction-start notice is awaiting a terminal compaction notice. */
+  hasPendingCompactionStart: boolean
+  /** True once a terminal compaction notice has been emitted for the current compaction run. */
+  compactionTerminalEmitted: boolean
   /** Deferred shell tool update queued while a turn or compaction is active. */
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
@@ -332,6 +340,25 @@ function resolveInside(root: string, relativePath: string): string | null {
   if (resolved === resolvedRoot) return null
   const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
   return resolved.startsWith(prefix) ? resolved : null
+}
+
+function isCompactionAbortError(error: unknown): boolean {
+  if (!error) return false
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') return true
+    return /\b(abort(ed)?|cancel(l?ed)?)\b/i.test(error.message)
+  }
+  if (typeof error === 'string') {
+    return /\b(abort(ed)?|cancel(l?ed)?)\b/i.test(error)
+  }
+  return false
+}
+
+function formatCompactionFailureNotice(error: unknown): string {
+  const detail = (error instanceof Error ? error.message : String(error ?? '')).trim()
+  if (!detail) return 'Compaction failed.'
+  if (/^compaction failed\b/i.test(detail)) return detail
+  return `Compaction failed: ${detail}`
 }
 
 function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt: number): { text: string; at: number } | null {
@@ -2033,20 +2060,41 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (closed || session.disposed || !session.handle.compact) return
     const startToken = session.runToken
     session.compacting = true
+    session.hasPendingCompactionStart = false
+    session.compactionTerminalEmitted = false
     broadcastList()
     try {
       await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
     } catch (error: unknown) {
-      if (!closed && !session.disposed && session.runToken === startToken) {
-        log.warn(
-          reason === 'resume'
-            ? 'resume compaction failed; proceeding with normal prompt'
-            : 'proactive idle compaction failed',
-          { botId: session.botId, error },
-        )
+      if (!closed && !session.disposed) {
+        if (session.runToken === startToken) {
+          log.warn(
+            reason === 'resume'
+              ? 'resume compaction failed; proceeding with normal prompt'
+              : 'proactive idle compaction failed',
+            { botId: session.botId, error },
+          )
+        }
+        if (!session.compactionTerminalEmitted) {
+          if (session.runToken !== startToken || isCompactionAbortError(error)) {
+            if (session.hasPendingCompactionStart) {
+              emit(session, { type: 'notice', tone: 'info', text: 'Compaction cancelled.' })
+            }
+          } else {
+            emit(session, { type: 'notice', tone: 'error', text: formatCompactionFailureNotice(error) })
+          }
+        }
       }
     } finally {
+      if (!closed && !session.disposed && session.hasPendingCompactionStart && !session.compactionTerminalEmitted) {
+        emit(session, {
+          type: 'notice',
+          tone: 'info',
+          text: session.runToken !== startToken ? 'Compaction cancelled.' : COMPACTION_INTERRUPTED_NOTICE_TEXT,
+        })
+      }
+      session.hasPendingCompactionStart = false
       session.compacting = false
       applyPendingShellTool(session)
       if (!closed) broadcastList()
@@ -2110,6 +2158,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function persistItemAt(session: LiveBotSession, index: number, at: number): number | null {
     const item = session.transcript.items[index]
     if (!item || closed) return null
+    if (item.kind === 'notice' && isTransientNotice(item)) return null
     const store = ensureDb()
     const existingRowId = session.itemRowIds.get(index)
     if (existingRowId !== undefined) {
@@ -2277,12 +2326,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     if (stamped.type === 'notice') {
-      if (items.length > prevLength) persistItemAt(session, items.length - 1, at)
+      if (isCompactionStartNotice(stamped)) {
+        session.hasPendingCompactionStart = true
+      } else if (isTerminalCompactionNotice(stamped)) {
+        session.hasPendingCompactionStart = false
+        session.compactionTerminalEmitted = true
+      }
+      if (items.length > prevLength && !isTransientNotice(stamped)) persistItemAt(session, items.length - 1, at)
       emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
       return
     }
 
     if (stamped.type === 'settled') {
+      if (!session.compacting) {
+        session.hasPendingCompactionStart = false
+      }
       // Flush any unfinished mutating built-in tool audits if the run settled early (e.g. aborted).
       for (const pendingAudit of session.pendingBuiltinAudit.values()) {
         recordBotToolActivity({
@@ -2304,6 +2362,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       let updatedItems: AgentTranscriptItem[] | null = null
       for (let i = 0; i < items.length; i++) {
         const item = items[i]
+        if (item.kind === 'notice' && isTransientNotice(item)) continue
         const alreadyPersisted = session.itemRowIds.has(i)
         if (!alreadyPersisted || item.kind === 'tool' || item.kind === 'assistant') {
           const rowId = persistItemAt(session, i, item.at ?? at)
@@ -2770,6 +2829,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       runToken: 0,
       pendingBuiltinAudit: new Map(),
       compacting: false,
+      hasPendingCompactionStart: false,
+      compactionTerminalEmitted: false,
       pendingShellTool: null,
       pendingMcpReload: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
@@ -3198,15 +3259,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const startToken = live.runToken
       live.compacting = true
+      live.hasPendingCompactionStart = false
+      live.compactionTerminalEmitted = false
       broadcastList()
       try {
         const result = await live.handle.compact(customInstructions)
         syncPiSessionFile(botId, homeDir, live.handle)
         return result
+      } catch (error: unknown) {
+        if (!closed && !live.disposed && !live.compactionTerminalEmitted) {
+          if (live.runToken !== startToken || isCompactionAbortError(error)) {
+            if (live.hasPendingCompactionStart) {
+              emit(live, { type: 'notice', tone: 'info', text: 'Compaction cancelled.' })
+            }
+          } else {
+            emit(live, { type: 'notice', tone: 'error', text: formatCompactionFailureNotice(error) })
+          }
+        }
+        throw error
       } finally {
+        if (!closed && !live.disposed && live.hasPendingCompactionStart && !live.compactionTerminalEmitted) {
+          emit(live, {
+            type: 'notice',
+            tone: 'info',
+            text: live.runToken !== startToken ? 'Compaction cancelled.' : COMPACTION_INTERRUPTED_NOTICE_TEXT,
+          })
+        }
+        live.hasPendingCompactionStart = false
         live.compacting = false
-        broadcastList()
-        drainQueuedPrompt(live, startToken)
+        applyPendingShellTool(live)
+        if (!closed) broadcastList()
+        if (!drainQueuedPrompt(live, startToken)) {
+          applyPendingMcpReload(live)
+        }
       }
     },
 

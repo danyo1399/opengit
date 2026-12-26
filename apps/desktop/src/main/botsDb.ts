@@ -11,7 +11,11 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import {
+  COMPACTION_INTERRUPTED_NOTICE_TEXT,
   EMPTY_TRANSCRIPT,
+  hasMatchingTerminalCompactionNotice,
+  isCompactionStartNotice,
+  isTerminalCompactionNotice,
   sanitizePersistedTranscript,
   type AgentApprovalState,
   type AgentAttachmentInfo,
@@ -1378,6 +1382,28 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetMessageForBot = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
   )
+  const stmtListFollowingMessages = db.prepare(
+    'SELECT id, kind, payload, at FROM bot_messages WHERE bot_id = ? AND id > ? ORDER BY id ASC LIMIT 32',
+  )
+
+  function normalizeLegacyNoticeItem(botId: string, rowId: number, item: AgentTranscriptItem): AgentTranscriptItem {
+    if (item.kind !== 'notice' || !isCompactionStartNotice(item)) return item
+    const followingRows = stmtListFollowingMessages.all(botId, rowId)
+    const sequence: AgentTranscriptItem[] = [item]
+    for (const nextRow of followingRows) {
+      if (nextRow.kind !== 'notice') break
+      const parsed = parsePersistedItem({
+        id: Number(nextRow.id),
+        payload: String(nextRow.payload ?? ''),
+        at: Number(nextRow.at),
+      })
+      if (!parsed) break
+      sequence.push(parsed)
+      if (parsed.kind !== 'notice' || isCompactionStartNotice(parsed) || isTerminalCompactionNotice(parsed)) break
+    }
+    if (hasMatchingTerminalCompactionNotice(sequence, 0)) return item
+    return { ...item, tone: 'info', text: COMPACTION_INTERRUPTED_NOTICE_TEXT }
+  }
   const stmtInsertMessagePin = db.prepare(`
     INSERT INTO bot_message_pins (bot_id, message_id, pinned_at, pinned_by_kind, pinned_by_bot_id, pinned_by_name)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -1992,9 +2018,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
                   ? `${parsed.tool}: ${parsed.summary} (${parsed.answer})`
                   : `${parsed.tool} (${parsed.answer})`
                 break
-              case 'notice':
-                excerptRaw = parsed.text
+              case 'notice': {
+                const normalized = normalizeLegacyNoticeItem(botId, Number(row.id), parsed)
+                excerptRaw = normalized.kind === 'notice' ? normalized.text : parsed.text
                 break
+              }
               case 'tool':
                 excerptRaw = parsed.summary ? `${parsed.name}: ${parsed.summary}` : parsed.name
                 break
@@ -2141,14 +2169,16 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             at: row.at,
             text: `${item.tool}: ${item.summary} (${item.answer})`,
           }
-        case 'notice':
+        case 'notice': {
+          const normalized = normalizeLegacyNoticeItem(botId, row.id, item)
           return {
             id: row.id,
             role: row.role,
             kind: row.kind,
             at: row.at,
-            text: item.text,
+            text: normalized.kind === 'notice' ? normalized.text : item.text,
           }
+        }
       }
     },
     pinMessage(botId, messageId, by, now = Date.now()) {
@@ -2988,8 +3018,29 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         rowIds.set(items.length, row.id)
         items.push(parsed)
       }
+      const transcript = sanitizePersistedTranscript({ items, busy: false })
+      for (let i = 0; i < items.length; i++) {
+        const rawItem = items[i]
+        const cleanItem = transcript.items[i]
+        if (
+          rawItem?.kind === 'notice' &&
+          cleanItem?.kind === 'notice' &&
+          rawItem.text !== cleanItem.text
+        ) {
+          const rowId = rowIds.get(i)
+          if (rowId !== undefined) {
+            try {
+              const { role, kind, toolName } = classifyTranscriptItem(cleanItem)
+              const at = cleanItem.at ?? rawItem.at ?? Date.now()
+              stmtUpdateMessage.run(role, kind, toolName, JSON.stringify(cleanItem), '', at, rowId)
+            } catch {
+              // Best-effort legacy row normalization; keep the sanitized transcript in memory.
+            }
+          }
+        }
+      }
       return {
-        transcript: sanitizePersistedTranscript({ items, busy: false }),
+        transcript,
         rowIds,
       }
     },

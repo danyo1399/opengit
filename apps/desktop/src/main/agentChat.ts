@@ -12,6 +12,7 @@ import {
   forkedSessionTitle,
   hasPendingApproval,
   isToolBlocked,
+  isTransientNotice,
   requiresApproval,
   sanitizePersistedTranscript,
   toolInput,
@@ -635,6 +636,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
     } else if (stamped.type === 'message_end' || stamped.type === 'tool_end' || stamped.type === 'notice') {
       if (session.committed) {
+        if (stamped.type === 'notice' && isTransientNotice(stamped)) return
         session.updatedAt = stamped.at ?? Date.now()
         syncRecord(session)
         saveTranscript(session)

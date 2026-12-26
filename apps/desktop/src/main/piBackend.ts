@@ -8,7 +8,7 @@
 import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { COMPACTION_START_NOTICE_TEXT, toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
 import { formatMcpToolLabel, isMcpResourceToolName, isMcpToolName } from '../shared/mcp'
 import {
   clampReasoningEffort,
@@ -483,7 +483,7 @@ export function forwardAgentSessionEvent(
       emit({ type: 'notice', tone: 'info', text: `Retrying (${event.attempt} of ${event.maxAttempts}): ${event.errorMessage}` })
       break
     case 'compaction_start':
-      emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+      emit({ type: 'notice', tone: 'info', text: COMPACTION_START_NOTICE_TEXT, transient: true })
       break
     case 'compaction_end':
       if (event.aborted) {

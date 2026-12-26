@@ -71,7 +71,7 @@ export type AgentChatEvent =
     }
   /** The user answered, or the run ended before they did. */
   | { type: 'approval_done'; requestId: string; allowed: boolean; at?: number }
-  | { type: 'notice'; text: string; tone: 'info' | 'error'; at?: number; timestamp?: number }
+  | { type: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; at?: number; timestamp?: number }
   /** The run is over and nothing more will happen until the user writes again. */
   | { type: 'settled'; aborted: boolean; at?: number }
 
@@ -127,7 +127,7 @@ export type AgentTranscriptItem =
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
   | { kind: 'approval'; requestId: string; tool: string; summary: string; input?: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
-  | { kind: 'notice'; text: string; tone: 'info' | 'error'; at?: number }
+  | { kind: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; at?: number }
 
 export interface AgentQueuedMessage {
   id: string
@@ -736,9 +736,55 @@ export function forkedSessionTitle(title: string): string {
   return suffixed.length <= 80 ? suffixed : `${base.slice(0, 72).trimEnd()} (fork)`
 }
 
+export const COMPACTION_START_NOTICE_TEXT = 'Compacting the conversation…'
+export const COMPACTION_INTERRUPTED_NOTICE_TEXT = 'Compaction interrupted.'
+
+/** True when a notice represents an in-progress compaction start banner. */
+export function isCompactionStartNotice(notice: { text: string; tone?: 'info' | 'error' }): boolean {
+  return notice.tone !== 'error' && notice.text.trim() === COMPACTION_START_NOTICE_TEXT
+}
+
+/** True when a notice represents a terminal compaction outcome (success, cancellation, or failure). */
+export function isTerminalCompactionNotice(notice: { text: string; tone?: 'info' | 'error' }): boolean {
+  if (notice.tone === 'error') return true
+  const trimmed = notice.text.trim()
+  return (
+    trimmed.startsWith('Compacted conversation') ||
+    trimmed === 'Conversation compacted.' ||
+    trimmed === 'Compaction cancelled.' ||
+    trimmed === 'Compaction completed.' ||
+    trimmed.startsWith('Compaction failed')
+  )
+}
+
+/** True when a notice is transient/ephemeral and must not be persisted as a durable transcript row. */
+export function isTransientNotice(notice: { text: string; tone?: 'info' | 'error'; transient?: boolean }): boolean {
+  return Boolean(notice.transient) || isCompactionStartNotice(notice)
+}
+
+/**
+ * True when the compaction-start notice at `startIndex` is followed by a terminal
+ * compaction notice before another compaction start, a non-notice conversation item,
+ * a stop/interrupted notice, or the end of the transcript.
+ */
+export function hasMatchingTerminalCompactionNotice(
+  items: readonly AgentTranscriptItem[],
+  startIndex: number,
+): boolean {
+  for (let j = startIndex + 1; j < items.length; j++) {
+    const next = items[j]
+    if (next.kind !== 'notice') return false
+    if (isCompactionStartNotice(next)) return false
+    if (isTerminalCompactionNotice(next)) return true
+    const trimmed = next.text.trim()
+    if (trimmed === 'Stopped.' || trimmed === COMPACTION_INTERRUPTED_NOTICE_TEXT) return false
+  }
+  return false
+}
+
 /** Normalize a transcript loaded from disk after an app restart so nothing remains stuck streaming or running. */
 export function sanitizePersistedTranscript(transcript: AgentTranscript): AgentTranscript {
-  const items = transcript.items.map((item): AgentTranscriptItem => {
+  const items = transcript.items.map((item, index, all): AgentTranscriptItem => {
     if (item.kind === 'assistant') {
       const { thinkingActive: _ta, thinkingStartedAt: _ts, preparingTool: _pt, ...rest } = item
       return { ...rest, streaming: false }
@@ -758,6 +804,13 @@ export function sanitizePersistedTranscript(transcript: AgentTranscript): AgentT
     }
     if (item.kind === 'approval' && item.answer === 'pending') {
       return { ...item, answer: 'denied' }
+    }
+    if (item.kind === 'notice') {
+      const { transient: _transient, ...rest } = item
+      if (isCompactionStartNotice(rest) && !hasMatchingTerminalCompactionNotice(all, index)) {
+        return { ...rest, tone: 'info', text: COMPACTION_INTERRUPTED_NOTICE_TEXT }
+      }
+      return item.transient !== undefined ? rest : item
     }
     return item
   })
@@ -1549,6 +1602,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             kind: 'notice',
             text: event.text,
             tone: event.tone,
+            ...(event.transient ? { transient: true } : {}),
             ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
           },
         ],
