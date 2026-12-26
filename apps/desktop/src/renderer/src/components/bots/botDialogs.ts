@@ -4,12 +4,22 @@
 import { createElement } from 'react'
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotAttachmentRecord, type BotGroup, type BotKnowledgeItem, type BotSummary } from '@shared/bots'
+import {
+  botNameError,
+  pickNextBotAvatarDefaults,
+  type BotAttachmentRecord,
+  type BotGroup,
+  type BotKnowledgeItem,
+  type BotSummary,
+} from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
+import { errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
 import { useMcp } from '@renderer/state/mcpStore'
+import { toast } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
+import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
 import { BotMcpServersChecklist } from './BotMcpServersSection'
 
 function buildModelOptions(
@@ -52,18 +62,45 @@ function parseSelectedMcpServers(raw: unknown, fallback: readonly string[]): str
 
 /** Open the "New bot" dialog and create the bot when submitted. */
 export async function openCreateBotDialog(): Promise<BotSummary | null> {
-  const { models, defaultModel, createBot } = useBots.getState()
+  const { bots, models, defaultModel, createBot, setBotAvatarImage } = useBots.getState()
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const defaultSelected = mcpServersList
     .filter((server) => server.enabled && server.defaultForNewBots)
     .map((server) => server.name)
 
+  const suggested = pickNextBotAvatarDefaults(bots)
+  let appearanceDraft: BotAppearanceDraft = {
+    mode: 'emoji',
+    avatarColor: suggested.avatarColor,
+    avatarEmoji: suggested.avatarEmoji,
+    existingImageVersion: null,
+    removeExistingImage: false,
+    pendingImageFile: null,
+    emojiError: null,
+    imageError: null,
+  }
+  let appearanceRev = 0
+
   return prompt<BotSummary>({
     title: 'New bot',
     description: 'Create a persistent AI assistant with its own home folder in this profile.',
     icon: BotMessageSquare,
-    width: 'sm',
+    width: 'md',
+    body: (form) => {
+      // Read revision value so DialogForm re-renders when appearance state updates.
+      void form.values._appearanceRev
+      return createElement(BotAppearancePicker, {
+        botId: 'new-bot-preview',
+        botName: String(form.values.name ?? ''),
+        draft: appearanceDraft,
+        onChange: (next) => {
+          appearanceDraft = next
+          appearanceRev++
+          form.setValue('_appearanceRev', String(appearanceRev))
+        },
+      })
+    },
     fields: [
       {
         name: 'name',
@@ -97,32 +134,86 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
       })
     },
+    validate: () => {
+      if (appearanceDraft.emojiError) return appearanceDraft.emojiError
+      if (appearanceDraft.imageError) return appearanceDraft.imageError
+      return undefined
+    },
     submitLabel: 'Create bot',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, defaultSelected)
-      return createBot({
+      const created = await createBot({
         name: String(values.name ?? '').trim(),
         profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
         mcpServers: selectedMcp,
+        avatarColor: appearanceDraft.avatarColor,
+        avatarEmoji: appearanceDraft.avatarEmoji,
       })
+
+      if (appearanceDraft.mode === 'image' && appearanceDraft.pendingImageFile) {
+        try {
+          const bytes = new Uint8Array(await appearanceDraft.pendingImageFile.arrayBuffer())
+          return await setBotAvatarImage(created.id, {
+            bytes,
+            mimeType: appearanceDraft.pendingImageFile.type || undefined,
+            fileName: appearanceDraft.pendingImageFile.name || undefined,
+          })
+        } catch (cause) {
+          toast(
+            'error',
+            'Avatar image could not be uploaded',
+            `${errorMessage(cause)} "${created.name}" was created with its emoji avatar instead.`,
+          )
+          return created
+        }
+      }
+      return created
     },
   })
 }
 
-/** Open the "Edit bot" dialog to update name, bot profile, model override, or MCP servers. */
+/** Open the "Edit bot" dialog to update name, bot profile, appearance, model override, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
-  const { models, defaultModel, updateBot } = useBots.getState()
+  const { models, defaultModel, updateBot, setBotAvatarImage, removeBotAvatarImage } = useBots.getState()
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const initialSelected = [...(bot.mcpServers ?? [])]
+
+  const hadExistingImage = bot.avatarKind === 'image' && Boolean(bot.avatarImageVersion)
+  let appearanceDraft: BotAppearanceDraft = {
+    mode: hadExistingImage ? 'image' : 'emoji',
+    avatarColor: bot.avatarColor,
+    avatarEmoji: bot.avatarEmoji,
+    existingImageVersion: hadExistingImage ? bot.avatarImageVersion : null,
+    removeExistingImage: false,
+    pendingImageFile: null,
+    emojiError: null,
+    imageError: null,
+  }
+  let appearanceRev = 0
 
   return prompt<BotSummary>({
     title: 'Edit bot',
     description: 'Updates are saved to SQLite and rewrite the bot’s generated AGENTS.md file.',
     icon: BotMessageSquare,
-    width: 'sm',
+    width: 'md',
+    body: (form) => {
+      void form.values._appearanceRev
+      return createElement(BotAppearancePicker, {
+        botId: bot.id,
+        botName: String(form.values.name ?? bot.name),
+        busy: bot.busy,
+        waitingApproval: bot.waitingApproval,
+        draft: appearanceDraft,
+        onChange: (next) => {
+          appearanceDraft = next
+          appearanceRev++
+          form.setValue('_appearanceRev', String(appearanceRev))
+        },
+      })
+    },
     fields: [
       {
         name: 'name',
@@ -157,16 +248,39 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
       })
     },
+    validate: () => {
+      if (appearanceDraft.emojiError) return appearanceDraft.emojiError
+      if (appearanceDraft.imageError) return appearanceDraft.imageError
+      return undefined
+    },
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, initialSelected)
-      return updateBot(bot.id, {
+      let saved = await updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
         mcpServers: selectedMcp,
+        avatarColor: appearanceDraft.avatarColor,
+        avatarEmoji: appearanceDraft.avatarEmoji,
       })
+
+      const shouldUploadImage = appearanceDraft.mode === 'image' && Boolean(appearanceDraft.pendingImageFile)
+      const shouldRemoveImage =
+        hadExistingImage && (appearanceDraft.removeExistingImage || appearanceDraft.mode === 'emoji')
+
+      if (shouldUploadImage && appearanceDraft.pendingImageFile) {
+        const bytes = new Uint8Array(await appearanceDraft.pendingImageFile.arrayBuffer())
+        saved = await setBotAvatarImage(bot.id, {
+          bytes,
+          mimeType: appearanceDraft.pendingImageFile.type || undefined,
+          fileName: appearanceDraft.pendingImageFile.name || undefined,
+        })
+      } else if (shouldRemoveImage) {
+        saved = await removeBotAvatarImage(bot.id)
+      }
+      return saved
     },
   })
 }

@@ -49,15 +49,21 @@ import {
   formatQuotedPrompt,
   inferMimeTypeFromName,
   isBuiltinBotGroupId,
+  isValidBotAvatarColor,
+  isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
   normalizeBotSettings,
   parseMessageOrigin,
   parseMessageQuote,
+  pickNextBotAvatarDefaults,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
   sortBotSummariesForList,
+  validateBotAvatarEmoji,
   type BotAttachmentRecord,
+  type BotAvatarColorId,
+  type BotAvatarKind,
   type BotDetail,
   type BotGroup,
   type BotKnowledgeListOptions,
@@ -70,6 +76,7 @@ import {
   type MessageQuote,
   type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
+  type SetBotAvatarImageInput,
   type UpdateBotInput,
 } from '../shared/bots'
 import { formatMcpToolLabel, normalizeBotMcpServerNames } from '../shared/mcp'
@@ -142,6 +149,13 @@ import {
   validateAndResolveBotAttachmentInputs,
 } from './botAttachmentStore'
 import { registerAttachmentBotTools, type StagedBotAttachment } from './botAttachmentTools'
+import {
+  cleanupBotAvatarFiles,
+  processBotAvatarImage,
+  resolveBotAvatarImageFile,
+  saveBotAvatarImageFile,
+  type BotAvatarImageProcessor,
+} from './botAvatar'
 import {
   backfillAttachmentHashes,
   BotMediaRegistry,
@@ -283,6 +297,8 @@ export interface CreateBotsApiOptions {
   extractorTimeoutMs?: number
   /** Optional image thumbnail generator override (used in unit tests). */
   thumbnailGenerator?: ImageThumbnailGenerator
+  /** Optional avatar image processor/normalizer override (used in unit tests). */
+  avatarImageProcessor?: BotAvatarImageProcessor
   /** Optional atomic `AGENTS.md` writer override (used in unit tests to simulate write failures). */
   writeAgentsMd?: (target: string, content: string) => Promise<void>
   /** Optional session file move override (used in unit tests to simulate migration failures). */
@@ -858,6 +874,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function summaryOfRecord(record: BotRecord, models: readonly AgentModelInfo[], defaultModel: AgentModelInfo | null): BotSummary {
     const live = resolvedLive.get(record.id)
     const activeLive = live && !live.disposed ? live : null
+    const homeDir = botHomeDir(record.id)
+    const hasValidAvatarImage =
+      record.avatarKind === 'image' &&
+      record.avatarImageVersion !== null &&
+      resolveBotAvatarImageFile(homeDir, record.avatarImageVersion) !== null
     return {
       id: record.id,
       name: record.name,
@@ -871,13 +892,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       reasoningEffort: record.reasoningEffort,
       settings: record.settings,
       mcpServers: [...record.mcpServers],
-      homeDir: botHomeDir(record.id),
+      homeDir,
       piSessionFile: record.piSessionFile,
       greeted: record.greeted,
       lastMessage: record.lastMessage,
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
       pinned: record.pinned && record.parentBotId === null,
+      avatarKind: hasValidAvatarImage ? 'image' : 'emoji',
+      avatarColor: record.avatarColor,
+      avatarEmoji: record.avatarEmoji,
+      avatarImageVersion: hasValidAvatarImage ? record.avatarImageVersion : null,
       busy: activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false,
       compacting: activeLive ? activeLive.compacting : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
@@ -1894,15 +1919,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const nameError = botNameError(input.name)
     if (nameError) throw new Error(nameError)
 
+    const existingBots = store.listBots()
     const parentBotId =
       typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
     let parentRecord: BotRecord | null = null
     if (parentBotId) {
-      const check = canCreateSubBot(parentBotId, store.listBots(), maxSubBotDepth)
+      const check = canCreateSubBot(parentBotId, existingBots, maxSubBotDepth)
       if (!check.allowed) {
         throw new Error(check.reason)
       }
       parentRecord = store.getBot(parentBotId)
+    }
+
+    const autoAvatar = pickNextBotAvatarDefaults(existingBots)
+    let avatarColor: BotAvatarColorId = autoAvatar.avatarColor
+    if (input.avatarColor !== undefined) {
+      if (!isValidBotAvatarColor(input.avatarColor)) {
+        throw new Error('Invalid avatar color.')
+      }
+      avatarColor = input.avatarColor
+    }
+    let avatarEmoji: string = autoAvatar.avatarEmoji
+    if (input.avatarEmoji !== undefined) {
+      const emojiCheck = validateBotAvatarEmoji(input.avatarEmoji)
+      if (!emojiCheck.ok) {
+        throw new Error(emojiCheck.error)
+      }
+      avatarEmoji = emojiCheck.emoji
     }
 
     const mcpServers =
@@ -1933,6 +1976,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessageAt: null,
       unread: 0,
       pinned: false,
+      avatarKind: 'emoji',
+      avatarColor,
+      avatarEmoji,
+      avatarImageVersion: null,
     }
 
     const agentsMd = renderAgentsMdForRecord(record, store)
@@ -2967,6 +3014,47 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (nameError) throw new Error(nameError)
       }
 
+      let nextAvatarColor: BotAvatarColorId | undefined
+      if (patch.avatarColor !== undefined) {
+        if (!isValidBotAvatarColor(patch.avatarColor)) {
+          throw new Error('Invalid avatar color.')
+        }
+        nextAvatarColor = patch.avatarColor
+      }
+
+      let nextAvatarEmoji: string | undefined
+      if (patch.avatarEmoji !== undefined) {
+        const emojiCheck = validateBotAvatarEmoji(patch.avatarEmoji)
+        if (!emojiCheck.ok) {
+          throw new Error(emojiCheck.error)
+        }
+        nextAvatarEmoji = emojiCheck.emoji
+      }
+
+      let nextAvatarKind: BotAvatarKind | undefined
+      let nextAvatarImageVersion: string | null | undefined
+      let shouldClearAvatarFiles = false
+      if (patch.avatarKind !== undefined) {
+        if (!isValidBotAvatarKind(patch.avatarKind)) {
+          throw new Error('Invalid avatar kind.')
+        }
+        if (patch.avatarKind === 'image') {
+          const hasImage =
+            initial.avatarImageVersion !== null &&
+            resolveBotAvatarImageFile(botHomeDir(botId), initial.avatarImageVersion) !== null
+          if (!hasImage) {
+            throw new Error('Upload an avatar image before switching to image mode.')
+          }
+          nextAvatarKind = 'image'
+        } else {
+          nextAvatarKind = 'emoji'
+          if (initial.avatarImageVersion !== null) {
+            nextAvatarImageVersion = null
+            shouldClearAvatarFiles = true
+          }
+        }
+      }
+
       const needsAgentsMdRewrite =
         patch.name !== undefined || patch.profile !== undefined || patch.model !== undefined
       const nextMcpServersPatch =
@@ -3007,6 +3095,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               reasoningEffort: nextReasoning,
               settings: nextSettings,
               ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
+              ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
+              ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
+              ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
+              ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
               updatedAt: now(),
             })
             return { updated: saved, previousName: fresh.name, previousMcpServers: fresh.mcpServers }
@@ -3024,11 +3116,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               reasoningEffort: nextReasoning,
               settings: nextSettings,
               ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
+              ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
+              ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
+              ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
+              ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
               updatedAt: now(),
             })
             return { updated: saved, previousName: initial.name, previousMcpServers: initial.mcpServers }
           })()
       if (!updated) throw new Error('That bot no longer exists.')
+
+      if (shouldClearAvatarFiles) {
+        await cleanupBotAvatarFiles(botHomeDir(botId), null)
+      }
 
       const mcpServersChanged =
         nextMcpServersPatch !== undefined &&
@@ -3067,6 +3167,81 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         await reloadMcpForBots({ botIds: [botId] })
       }
 
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async setAvatarImage(botId: string, input: SetBotAvatarImageInput) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) throw new Error('That bot no longer exists.')
+      if (!input || !(input.bytes instanceof Uint8Array)) {
+        throw new Error('Avatar image data is required.')
+      }
+
+      const startedAt = now()
+      const processor = options.avatarImageProcessor ?? processBotAvatarImage
+      const normalized = await processor(Buffer.from(input.bytes))
+      const homeDir = botHomeDir(botId)
+      const savedFile = await saveBotAvatarImageFile(homeDir, normalized)
+
+      let updated: BotRecord | null = null
+      try {
+        if (closed || !db) throw new Error('Bots service has shut down.')
+        updated = store.updateBot(botId, {
+          avatarKind: 'image',
+          avatarImageVersion: savedFile.version,
+          updatedAt: now(),
+        })
+        if (!updated) throw new Error('That bot no longer exists.')
+      } catch (error) {
+        await fs.rm(savedFile.filePath, { force: true }).catch(() => undefined)
+        throw error
+      }
+
+      await cleanupBotAvatarFiles(homeDir, savedFile.version)
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Update bot avatar',
+        detail: `Updated avatar image for ${updated.name}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async removeAvatarImage(botId: string) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const updated = store.updateBot(botId, {
+        avatarKind: 'emoji',
+        avatarImageVersion: null,
+        updatedAt: now(),
+      })
+      if (!updated) throw new Error('That bot no longer exists.')
+      await cleanupBotAvatarFiles(botHomeDir(botId), null)
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Remove bot avatar',
+        detail: `Removed avatar image for ${updated.name}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
       const { models, defaultModel } = await currentModels()
       const summary = summaryOfRecord(updated, models, defaultModel)
       broadcastList()

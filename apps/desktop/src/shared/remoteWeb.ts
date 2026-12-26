@@ -231,6 +231,11 @@ export function remoteWebAttachmentContentUrl(botId: string, attachmentId: strin
   return download ? `${base}?download=1` : base
 }
 
+/** Build the authenticated, cache-busted URL for a bot's custom avatar image. */
+export function remoteWebBotAvatarUrl(botId: string, version: string): string {
+  return `/api/bots/${encodeURIComponent(botId)}/avatar?v=${encodeURIComponent(version)}`
+}
+
 /** Strip local filesystem paths (`homeDir`, `piSessionFile`) from a `BotSummary` for remote web clients. */
 export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   const { homeDir: _homeDir, piSessionFile, ...rest } = bot

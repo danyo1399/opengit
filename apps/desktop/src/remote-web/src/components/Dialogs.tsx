@@ -5,14 +5,27 @@
  * - Confirm destructive action (delete bot, attachment, knowledge)
  * - Full-screen Image Preview lightbox with download link
  */
-import { useEffect, useState, type FormEvent } from 'react'
-import { ChevronLeft, ChevronRight, Download, X } from 'lucide-react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Check, ChevronLeft, ChevronRight, Download, Image as ImageIcon, Smile, Trash2, Upload, X } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type CreateBotInput, type UpdateBotInput } from '@shared/bots'
+import {
+  BOT_AVATAR_ACCEPT_ATTR,
+  BOT_AVATAR_COLORS,
+  BOT_AVATAR_EMOJIS,
+  botNameError,
+  pickNextBotAvatarDefaults,
+  validateBotAvatarEmoji,
+  validateBotAvatarImageFile,
+  type BotAvatarColorId,
+  type BotAvatarKind,
+  type CreateBotInput,
+  type UpdateBotInput,
+} from '@shared/bots'
 import type { RemoteWebBotSummary, RemoteWebMcpServerSummary } from '@shared/remoteWeb'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
+import { cx } from '@renderer/util/cx'
 import { remoteErrorMessage } from '../api'
-import type { RemoteImagePreviewItem } from './TranscriptView'
+import { BotAvatar, type RemoteImagePreviewItem } from './TranscriptView'
 
 function useEscapeClose(onClose: () => void) {
   useEffect(() => {
@@ -29,18 +42,28 @@ function useEscapeClose(onClose: () => void) {
 
 export function BotFormDialog({
   bot,
+  existingBots,
   models,
   defaultModel,
   mcpServers,
   onClose,
-  onSave,
+  onCreate,
+  onUpdate,
+  onUploadAvatarImage,
+  onRemoveAvatarImage,
+  onCreateImageUploadError,
 }: {
   bot: RemoteWebBotSummary | null
+  existingBots: readonly RemoteWebBotSummary[]
   models: readonly AgentModelInfo[]
   defaultModel: AgentModelInfo | null
   mcpServers: readonly RemoteWebMcpServerSummary[]
   onClose: () => void
-  onSave: (data: CreateBotInput | UpdateBotInput) => Promise<void>
+  onCreate: (data: CreateBotInput) => Promise<RemoteWebBotSummary>
+  onUpdate: (botId: string, data: UpdateBotInput) => Promise<RemoteWebBotSummary>
+  onUploadAvatarImage: (botId: string, file: File) => Promise<RemoteWebBotSummary>
+  onRemoveAvatarImage: (botId: string) => Promise<RemoteWebBotSummary>
+  onCreateImageUploadError?: (botName: string, message: string) => void
 }) {
   useEscapeClose(onClose)
 
@@ -49,19 +72,127 @@ export function BotFormDialog({
     ? [...(bot.mcpServers ?? [])]
     : enabledServers.filter((s) => s.defaultForNewBots).map((s) => s.name)
 
+  const suggested = bot ? null : pickNextBotAvatarDefaults(existingBots)
+  const hadExistingImage = Boolean(bot && bot.avatarKind === 'image' && bot.avatarImageVersion)
+  const initialColor: BotAvatarColorId = bot?.avatarColor ?? suggested!.avatarColor
+  const initialEmoji: string = bot?.avatarEmoji ?? suggested!.avatarEmoji
+
   const [name, setName] = useState(bot?.name ?? '')
   const [profile, setProfile] = useState(bot?.profile ?? '')
   const [modelValue, setModelValue] = useState(bot?.model ? modelRefKey(bot.model) : '')
   const [selectedMcp, setSelectedMcp] = useState<string[]>(initialSelectedMcp)
+
+  const [avatarMode, setAvatarMode] = useState<BotAvatarKind>(hadExistingImage ? 'image' : 'emoji')
+  const [avatarColor, setAvatarColor] = useState<BotAvatarColorId>(initialColor)
+  const [avatarEmoji, setAvatarEmoji] = useState<string>(initialEmoji)
+  const [customEmoji, setCustomEmoji] = useState<string>(() =>
+    (BOT_AVATAR_EMOJIS as readonly string[]).includes(initialEmoji) ? '' : initialEmoji,
+  )
+  const [emojiError, setEmojiError] = useState<string | null>(null)
+  const [pendingImageFile, setPendingImageFile] = useState<File | null>(null)
+  const previewUrlRef = useRef<string | null>(null)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [removeExistingImage, setRemoveExistingImage] = useState(false)
+  const [imageError, setImageError] = useState<string | null>(null)
+
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const replacePreviewUrl = (nextFile: File | null) => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current)
+      previewUrlRef.current = null
+    }
+    const nextUrl = nextFile ? URL.createObjectURL(nextFile) : null
+    previewUrlRef.current = nextUrl
+    setPreviewUrl(nextUrl)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current)
+        previewUrlRef.current = null
+      }
+    }
+  }, [])
 
   const extraAssigned = selectedMcp.filter((item) => !enabledServers.some((s) => s.name === item))
+  const hasExistingImage = Boolean(hadExistingImage && !removeExistingImage)
+  const hasActiveImage = Boolean(pendingImageFile || hasExistingImage)
+  const previewKind: BotAvatarKind = avatarMode === 'image' && hasActiveImage ? 'image' : 'emoji'
 
   const toggleMcp = (serverName: string, checked: boolean) => {
     setSelectedMcp((prev) =>
       checked ? (prev.includes(serverName) ? prev : [...prev, serverName]) : prev.filter((item) => item !== serverName),
     )
+  }
+
+  const handleColorKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft' && event.key !== 'Home' && event.key !== 'End') {
+      return
+    }
+    event.preventDefault()
+    const total = BOT_AVATAR_COLORS.length
+    const nextIndex =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? total - 1
+          : event.key === 'ArrowRight'
+            ? (index + 1) % total
+            : (index - 1 + total) % total
+    setAvatarColor(BOT_AVATAR_COLORS[nextIndex].id)
+    const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    buttons?.[nextIndex]?.focus()
+  }
+
+  const handleSelectCuratedEmoji = (emoji: string) => {
+    setCustomEmoji('')
+    setAvatarEmoji(emoji)
+    setEmojiError(null)
+    setAvatarMode('emoji')
+  }
+
+  const handleCustomEmojiChange = (raw: string) => {
+    setCustomEmoji(raw)
+    if (!raw) {
+      setEmojiError(null)
+      return
+    }
+    const check = validateBotAvatarEmoji(raw)
+    if (check.ok) {
+      setAvatarEmoji(check.emoji)
+      setEmojiError(null)
+      setAvatarMode('emoji')
+    } else {
+      setEmojiError(check.error)
+    }
+  }
+
+  const handleImageFileSelected = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    const validationErr = validateBotAvatarImageFile(file)
+    if (validationErr) {
+      setAvatarMode('image')
+      setImageError(validationErr)
+      return
+    }
+    replacePreviewUrl(file)
+    setAvatarMode('image')
+    setPendingImageFile(file)
+    setRemoveExistingImage(false)
+    setImageError(null)
+  }
+
+  const handleRemoveImage = () => {
+    replacePreviewUrl(null)
+    setPendingImageFile(null)
+    if (hadExistingImage) setRemoveExistingImage(true)
+    setImageError(null)
   }
 
   const handleSubmit = async (event: FormEvent) => {
@@ -71,16 +202,52 @@ export function BotFormDialog({
       setError(validationErr)
       return
     }
+    if (emojiError) {
+      setError(emojiError)
+      return
+    }
+    if (imageError) {
+      setError(imageError)
+      return
+    }
     setSaving(true)
     setError(null)
     try {
-      await onSave({
-        name: name.trim(),
-        profile,
-        model: modelValue ? parseModelRefKey(modelValue) : null,
-        mcpServers: selectedMcp,
-      })
-      onClose()
+      if (!bot) {
+        const created = await onCreate({
+          name: name.trim(),
+          profile,
+          model: modelValue ? parseModelRefKey(modelValue) : null,
+          mcpServers: selectedMcp,
+          avatarColor,
+          avatarEmoji,
+        })
+        if (avatarMode === 'image' && pendingImageFile) {
+          try {
+            await onUploadAvatarImage(created.id, pendingImageFile)
+          } catch (uploadCause) {
+            onCreateImageUploadError?.(created.name, remoteErrorMessage(uploadCause))
+          }
+        }
+        onClose()
+      } else {
+        await onUpdate(bot.id, {
+          name: name.trim(),
+          profile,
+          model: modelValue ? parseModelRefKey(modelValue) : null,
+          mcpServers: selectedMcp,
+          avatarColor,
+          avatarEmoji,
+        })
+        const shouldUpload = avatarMode === 'image' && Boolean(pendingImageFile)
+        const shouldRemove = hadExistingImage && (removeExistingImage || avatarMode === 'emoji')
+        if (shouldUpload && pendingImageFile) {
+          await onUploadAvatarImage(bot.id, pendingImageFile)
+        } else if (shouldRemove) {
+          await onRemoveAvatarImage(bot.id)
+        }
+        onClose()
+      }
     } catch (cause) {
       setError(remoteErrorMessage(cause))
     } finally {
@@ -102,6 +269,183 @@ export function BotFormDialog({
           </button>
         </div>
         <div className="rw-sheet__body">
+          <div className="rw-appearance" data-testid="bot-appearance-picker">
+            <div className="rw-appearance__preview-row">
+              <div className="rw-appearance__preview-wrap" data-testid="bot-appearance-preview">
+                <BotAvatar
+                  bot={{
+                    id: bot?.id ?? 'new-bot-preview',
+                    name: name.trim() || 'Bot',
+                    avatarKind: previewKind,
+                    avatarColor,
+                    avatarEmoji,
+                    avatarImageVersion: hasExistingImage ? bot?.avatarImageVersion ?? null : null,
+                    avatarPreviewUrl: avatarMode === 'image' ? previewUrl : null,
+                    busy: bot?.busy ?? false,
+                    waitingApproval: bot?.waitingApproval ?? false,
+                  }}
+                  size="lg"
+                  testId="bot-appearance-preview-avatar"
+                />
+              </div>
+              <div className="rw-appearance__preview-meta">
+                <span className="rw-field__label">Appearance</span>
+                <div className="rw-appearance__modes" role="group" aria-label="Avatar type">
+                  <button
+                    type="button"
+                    className={cx('rw-btn rw-btn--sm', avatarMode === 'emoji' && 'rw-btn--active')}
+                    aria-pressed={avatarMode === 'emoji'}
+                    data-testid="bot-avatar-mode-emoji"
+                    disabled={saving}
+                    onClick={() => {
+                      setAvatarMode('emoji')
+                      setImageError(null)
+                    }}
+                  >
+                    <Smile className="rw-icon" aria-hidden />
+                    <span>Emoji</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={cx('rw-btn rw-btn--sm', avatarMode === 'image' && 'rw-btn--active')}
+                    aria-pressed={avatarMode === 'image'}
+                    data-testid="bot-avatar-mode-image"
+                    disabled={saving}
+                    onClick={() => setAvatarMode('image')}
+                  >
+                    <ImageIcon className="rw-icon" aria-hidden />
+                    <span>Image</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="rw-field">
+              <span className="rw-field__label">Color</span>
+              <div
+                className="rw-appearance__colors"
+                role="radiogroup"
+                aria-label="Avatar color"
+                data-testid="bot-avatar-color-list"
+              >
+                {BOT_AVATAR_COLORS.map((color, index) => {
+                  const selected = avatarColor === color.id
+                  return (
+                    <button
+                      key={color.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      aria-label={color.label}
+                      title={color.label}
+                      tabIndex={selected ? 0 : -1}
+                      disabled={saving}
+                      className={cx('rw-appearance__swatch', selected && 'rw-appearance__swatch--selected')}
+                      data-avatar-color={color.id}
+                      data-selected={selected ? 'true' : 'false'}
+                      data-testid={`bot-avatar-color-${color.id}`}
+                      onClick={() => setAvatarColor(color.id)}
+                      onKeyDown={(e) => handleColorKeyDown(e, index)}
+                    >
+                      {selected && <Check className="rw-appearance__swatch-check" aria-hidden />}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {avatarMode === 'emoji' ? (
+              <div className="rw-field">
+                <span className="rw-field__label">Emoji</span>
+                <div className="rw-appearance__emoji-grid" role="group" aria-label="Choose an emoji" data-testid="bot-avatar-emoji-grid">
+                  {BOT_AVATAR_EMOJIS.map((emoji) => {
+                    const selected = avatarEmoji === emoji && !emojiError
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        disabled={saving}
+                        className={cx('rw-appearance__emoji-btn', selected && 'rw-appearance__emoji-btn--selected')}
+                        aria-label={`Emoji ${emoji}`}
+                        aria-pressed={selected}
+                        data-emoji={emoji}
+                        data-testid="bot-avatar-emoji-option"
+                        onClick={() => handleSelectCuratedEmoji(emoji)}
+                      >
+                        {emoji}
+                      </button>
+                    )
+                  })}
+                </div>
+                <input
+                  type="text"
+                  className="rw-input"
+                  aria-label="Custom emoji"
+                  placeholder="Or type / paste a custom emoji…"
+                  value={customEmoji}
+                  data-testid="bot-avatar-custom-emoji"
+                  disabled={saving}
+                  onChange={(e) => handleCustomEmojiChange(e.target.value)}
+                />
+                {emojiError && (
+                  <div className="rw-form-error" role="alert" data-testid="bot-avatar-emoji-error">
+                    {emojiError}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rw-field" data-testid="bot-avatar-image-panel">
+                <span className="rw-field__label">Avatar image</span>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept={BOT_AVATAR_ACCEPT_ATTR}
+                  className="rw-file-input"
+                  data-testid="bot-avatar-image-input"
+                  disabled={saving}
+                  onChange={handleImageFileSelected}
+                />
+                <div className="rw-appearance__image-actions">
+                  <button
+                    type="button"
+                    className="rw-btn rw-btn--sm"
+                    disabled={saving}
+                    data-testid="bot-avatar-upload-btn"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload className="rw-icon" aria-hidden />
+                    <span>{hasActiveImage ? 'Replace image…' : 'Choose image…'}</span>
+                  </button>
+                  {hasActiveImage && (
+                    <button
+                      type="button"
+                      className="rw-btn rw-btn--sm"
+                      disabled={saving}
+                      data-testid="bot-avatar-remove-btn"
+                      onClick={handleRemoveImage}
+                    >
+                      <Trash2 className="rw-icon" aria-hidden />
+                      <span>Remove image</span>
+                    </button>
+                  )}
+                </div>
+                <span className="rw-field__hint">
+                  PNG, JPEG, or WebP up to 5 MB. Color remains visible behind transparent images.
+                </span>
+                {pendingImageFile && (
+                  <span className="rw-appearance__file-name" data-testid="bot-avatar-pending-file">
+                    Selected: {pendingImageFile.name}
+                  </span>
+                )}
+                {imageError && (
+                  <div className="rw-form-error" role="alert" data-testid="bot-avatar-image-error">
+                    {imageError}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <label className="rw-field">
             <span className="rw-field__label">Name</span>
             <input

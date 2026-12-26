@@ -34,16 +34,18 @@ import {
   type MessageQuote,
 } from '@shared/agentChat'
 import {
-  botInitials,
+  fallbackBotAvatarColor,
   formatBotMessageTime,
   formatPinAttributionLabel,
   makeQuoteExcerpt,
+  normalizeBotAvatarFields,
+  type BotAvatarColorId,
+  type BotAvatarKind,
   type BotMessagePin,
 } from '@shared/bots'
 import {
-  botAvatarToneIndex,
   remoteWebAttachmentContentUrl,
-  type RemoteWebBotSummary,
+  remoteWebBotAvatarUrl,
 } from '@shared/remoteWeb'
 import { cx } from '@renderer/util/cx'
 import { MarkdownContent } from './MarkdownContent'
@@ -56,20 +58,64 @@ export interface RemoteImagePreviewItem {
   detail?: string
 }
 
+export interface RemoteBotAvatarSubject {
+  id: string
+  name: string
+  avatarKind?: BotAvatarKind
+  avatarColor?: BotAvatarColorId
+  avatarEmoji?: string
+  avatarImageVersion?: string | null
+  avatarPreviewUrl?: string | null
+  busy?: boolean
+  waitingApproval?: boolean
+}
+
 export function BotAvatar({
   bot,
   size = 'md',
+  testId = 'bot-avatar',
 }: {
-  bot: Pick<RemoteWebBotSummary, 'id' | 'name' | 'busy' | 'waitingApproval'>
+  bot: RemoteBotAvatarSubject
   size?: 'sm' | 'md' | 'lg'
+  testId?: string
 }) {
+  const normalized = normalizeBotAvatarFields(
+    {
+      avatarKind: bot.avatarKind,
+      avatarColor: bot.avatarColor,
+      avatarEmoji: bot.avatarEmoji,
+      avatarImageVersion: bot.avatarImageVersion,
+    },
+    bot.id,
+  )
+
+  const imageSrc =
+    bot.avatarPreviewUrl ??
+    (normalized.avatarKind === 'image' && normalized.avatarImageVersion
+      ? remoteWebBotAvatarUrl(bot.id, normalized.avatarImageVersion)
+      : null)
+
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const showImage = Boolean(imageSrc && failedSrc !== imageSrc)
+
   return (
     <span
-      className={cx('rw-avatar', `rw-avatar--${size}`)}
-      data-avatar-tone={String(botAvatarToneIndex(bot.id))}
+      className={cx('rw-avatar', `rw-avatar--${size}`, showImage && 'rw-avatar--image')}
+      data-testid={testId}
+      data-avatar-kind={showImage ? 'image' : 'emoji'}
+      data-avatar-color={normalized.avatarColor}
       aria-hidden
     >
-      <span className="rw-avatar__initials">{botInitials(bot.name)}</span>
+      {showImage ? (
+        <img
+          className="rw-avatar__img"
+          src={imageSrc!}
+          alt=""
+          onError={() => setFailedSrc(imageSrc)}
+        />
+      ) : (
+        <span className="rw-avatar__emoji">{normalized.avatarEmoji}</span>
+      )}
       {bot.busy && (
         <span className="rw-avatar__status rw-avatar__status--busy" data-testid="bot-working-indicator">
           <LoaderCircle className="rw-spin" />
@@ -500,7 +546,9 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   showThinking,
   botId,
   botName,
+  botAvatar,
   originBotName,
+  originBotAvatar,
   pin,
   highlighted,
   liveAttachmentIds,
@@ -515,7 +563,9 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   showThinking: boolean
   botId: string
   botName: string
+  botAvatar?: RemoteBotAvatarSubject
   originBotName?: string
+  originBotAvatar?: RemoteBotAvatarSubject
   pin?: BotMessagePin
   highlighted: boolean
   liveAttachmentIds?: ReadonlySet<string>
@@ -567,6 +617,14 @@ export const TranscriptBubble = memo(function TranscriptBubble({
       const botOrigin = item.origin?.kind === 'bot' ? item.origin : null
       const isFromBot = botOrigin !== null
       const senderName = botOrigin ? (originBotName ?? botOrigin.botName ?? botOrigin.botId) : 'You'
+      const senderAvatar: RemoteBotAvatarSubject | null = botOrigin
+        ? originBotAvatar
+          ? { ...originBotAvatar, name: senderName, busy: false, waitingApproval: false }
+          : { id: botOrigin.botId, name: senderName, busy: false, waitingApproval: false }
+        : null
+      const originColor = botOrigin
+        ? (originBotAvatar?.avatarColor ?? fallbackBotAvatarColor(botOrigin.botId))
+        : undefined
       const numericId = parseNumericMessageId(item.id)
       const canQuote = Boolean(item.id && item.text.trim())
       const canPin = Boolean(numericId)
@@ -580,11 +638,14 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           )}
           data-testid="bot-message-user"
           data-origin={isFromBot ? 'bot' : 'user'}
+          data-origin-bot-id={botOrigin?.botId}
           data-message-id={item.id ?? ''}
           data-pinned={isPinned ? 'true' : 'false'}
         >
-          {isFromBot && item.origin?.kind === 'bot' && (
-            <BotAvatar bot={{ id: item.origin.botId, name: senderName, busy: false, waitingApproval: false }} size="sm" />
+          {isFromBot && senderAvatar && (
+            <span className="rw-origin-avatar" data-testid="bot-origin-avatar">
+              <BotAvatar bot={senderAvatar} size="sm" />
+            </span>
           )}
           <div
             className={cx(
@@ -592,6 +653,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
               isFromBot ? 'rw-bubble--bot-origin' : 'rw-bubble--user',
               isPinned && 'rw-bubble--pinned',
             )}
+            data-avatar-color={originColor}
           >
             {isFromBot && (
               <div className="rw-origin-head">
@@ -676,7 +738,14 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           data-message-id={item.id ?? ''}
           data-pinned={isPinned ? 'true' : 'false'}
         >
-          <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
+          <BotAvatar
+            bot={
+              botAvatar
+                ? { ...botAvatar, busy: false, waitingApproval: false }
+                : { id: botId, name: botName, busy: false, waitingApproval: false }
+            }
+            size="sm"
+          />
           <div className={cx('rw-bubble rw-bubble--bot selectable', isPinned && 'rw-bubble--pinned')}>
             {showThinking && <ThinkingBlock item={item} />}
             {item.attachments?.length ? (

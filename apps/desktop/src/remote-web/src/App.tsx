@@ -1485,6 +1485,7 @@ function BotChatPanel({
     () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_PROJECTION),
     [transcript?.items, showThinkingAndTools],
   )
+  const botById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate])), [allBots])
   const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
   const pinByMessageId = useMemo(() => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])), [pinnedMessages])
   const transcriptItemById = useMemo(() => {
@@ -1945,9 +1946,11 @@ function BotChatPanel({
               {visibleItems.map(({ item, index, showThinking }) => {
                 const hasAttachments =
                   (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                const originBot =
+                  item.kind === 'user' && item.origin?.kind === 'bot' ? botById.get(item.origin.botId) : undefined
                 const originBotName =
                   item.kind === 'user' && item.origin?.kind === 'bot'
-                    ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                    ? (originBot?.name ?? item.origin.botName ?? item.origin.botId)
                     : undefined
                 const highlighted = Boolean(
                   (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
@@ -1962,7 +1965,9 @@ function BotChatPanel({
                     showThinking={showThinking}
                     botId={bot.id}
                     botName={bot.name}
+                    botAvatar={bot}
                     originBotName={originBotName}
+                    originBotAvatar={originBot}
                     pin={pin}
                     highlighted={highlighted}
                     liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
@@ -2466,11 +2471,14 @@ export function App() {
     syncRouteFromLocation,
     createBot,
     updateBot,
+    setBotAvatarImage,
+    removeBotAvatarImage,
     deleteBot,
     deleteGroup,
     compactBot,
     deleteBotAttachment,
     deleteBotKnowledge,
+    pushToast,
     dismissToast,
   } = useRemoteBots.getState()
 
@@ -2737,17 +2745,22 @@ export function App() {
       {botDialog && (
         <BotFormDialog
           bot={botDialog.mode === 'edit' ? botDialog.bot : null}
+          existingBots={bots}
           models={models}
           defaultModel={defaultModel}
           mcpServers={mcpServers}
           onClose={() => setBotDialog(null)}
-          onSave={async (data) => {
-            if (botDialog.mode === 'create') {
-              await createBot(data as Parameters<typeof createBot>[0])
-            } else {
-              await updateBot(botDialog.bot.id, data)
-            }
-          }}
+          onCreate={(data) => createBot(data)}
+          onUpdate={(botId, data) => updateBot(botId, data)}
+          onUploadAvatarImage={(botId, file) => setBotAvatarImage(botId, file)}
+          onRemoveAvatarImage={(botId) => removeBotAvatarImage(botId)}
+          onCreateImageUploadError={(botName, message) =>
+            pushToast(
+              'error',
+              'Avatar image could not be uploaded',
+              `${message} "${botName}" was created with its emoji avatar instead.`,
+            )
+          }
         />
       )}
 

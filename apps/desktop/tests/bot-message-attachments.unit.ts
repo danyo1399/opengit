@@ -337,7 +337,7 @@ describe('schema v16 migration, bot_message_attachments, dedupe, and thumbnail c
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(BOTS_SCHEMA_VERSION).toBe(18)
     db.verifyFtsIntegrity()
 
     // Verify backfilled association in bot_message_attachments and preserved knowledge link.

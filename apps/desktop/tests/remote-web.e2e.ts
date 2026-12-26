@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { deflateSync } from 'node:zlib'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createBotsApi } from '../src/main/bots'
@@ -471,6 +472,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: Date.now() - 5_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: true,
         compacting: false,
         waitingApproval: true,
@@ -519,6 +524,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         }),
         create: async () => bot,
         update: async () => bot,
+        setAvatarImage: async () => bot,
+        removeAvatarImage: async () => bot,
         setPinned: async () => bot,
         createGroup: async () => {
           throw new Error('not used')
@@ -664,6 +671,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: now - 1_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: true,
         compacting: false,
         waitingApproval: false,
@@ -783,6 +794,8 @@ describe('Remote Access: mobile web interface E2E', () => {
           }
           return { ...bot, settings: { ...bot.settings } }
         },
+        setAvatarImage: async () => bot,
+        removeAvatarImage: async () => bot,
         setPinned: async () => bot,
         createGroup: async () => {
           throw new Error('not used')
@@ -1093,6 +1106,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: now - 1_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: false,
         compacting: false,
         waitingApproval: false,
@@ -1183,6 +1200,8 @@ describe('Remote Access: mobile web interface E2E', () => {
           }
           return { ...bot, settings: { ...bot.settings } }
         },
+        setAvatarImage: async () => bot,
+        removeAvatarImage: async () => bot,
         setPinned: async () => bot,
         createGroup: async () => {
           throw new Error('not used')
@@ -1501,6 +1520,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: now - 1_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: false,
         compacting: false,
         waitingApproval: false,
@@ -1544,6 +1567,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         }),
         create: async () => bot,
         update: async () => bot,
+        setAvatarImage: async () => bot,
+        removeAvatarImage: async () => bot,
         setPinned: async () => bot,
         createGroup: async () => {
           throw new Error('not used')
@@ -1819,6 +1844,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           await page.getByTestId('bots-new').click()
           await expect.poll(() => page.getByTestId('bot-form-dialog').isVisible()).toBe(true)
           await auditControls('create-bot-dialog', {
+            'bot-avatar-custom-emoji': 14,
             'bot-dialog-name': 14,
             'bot-dialog-profile': 14,
             'bot-dialog-model': 14,
@@ -1888,6 +1914,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           await page.getByTestId('bot-edit').click()
           await expect.poll(() => page.getByTestId('bot-form-dialog').isVisible()).toBe(true)
           await auditControls('edit-bot-dialog', {
+            'bot-avatar-custom-emoji': 14,
             'bot-dialog-name': 14,
             'bot-dialog-profile': 14,
             'bot-dialog-model': 14,
@@ -1978,6 +2005,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: now - 2_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: false,
         compacting: false,
         waitingApproval: false,
@@ -2026,6 +2057,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         }),
         create: async () => longBot,
         update: async () => longBot,
+        setAvatarImage: async () => longBot,
+        removeAvatarImage: async () => longBot,
         setPinned: async () => longBot,
         createGroup: async () => {
           throw new Error('not used')
@@ -2342,6 +2375,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: now - 1_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: false,
         compacting: false,
         waitingApproval: false,
@@ -2431,6 +2468,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         }),
         create: async () => zoomBot,
         update: async () => zoomBot,
+        setAvatarImage: async () => zoomBot,
+        removeAvatarImage: async () => zoomBot,
         setPinned: async () => zoomBot,
         createGroup: async () => {
           throw new Error('not used')
@@ -2849,6 +2888,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         lastMessageAt: 1_700_000_001_000,
         unread: 0,
         pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '🤖',
+        avatarImageVersion: null,
         busy: false,
         compacting: false,
         waitingApproval: false,
@@ -2932,6 +2975,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         }),
         create: async () => pwaBot,
         update: async () => pwaBot,
+        setAvatarImage: async () => pwaBot,
+        removeAvatarImage: async () => pwaBot,
         setPinned: async () => pwaBot,
         createGroup: async () => {
           throw new Error('not used')
@@ -3589,6 +3634,247 @@ describe('Remote Access: mobile web interface E2E', () => {
           () => document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? -1,
         )
         expect(sidebarInlineStyles).toBe(0)
+        const recordedCsp = await page.evaluate(
+          () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        )
+        expect(recordedCsp).toEqual([])
+        expect(cspViolations).toEqual([])
+      } finally {
+        await context.close()
+      }
+    },
+    90_000,
+  )
+
+  test(
+    'supports customizable bot avatars (color, curated/custom emoji, image upload/replace/remove, reload persistence, desktop↔remote sync, mobile ≥16px inputs, and strict CSP zero inline styles)',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-avatars-e2e-'))
+      const filesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-avatars-files-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+      cleanups.push(() => fs.rm(filesDir, { recursive: true, force: true }))
+
+      const crcTable = new Uint32Array(256)
+      for (let n = 0; n < 256; n++) {
+        let c = n
+        for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+        crcTable[n] = c >>> 0
+      }
+      const makePng = (w: number, h: number, rgba: [number, number, number, number]) => {
+        const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        const chunk = (type: string, data: Buffer) => {
+          const out = Buffer.alloc(12 + data.length)
+          out.writeUInt32BE(data.length, 0)
+          Buffer.from(type, 'ascii').copy(out, 4)
+          data.copy(out, 8)
+          let c = 0xffffffff
+          for (let i = 4; i < 8 + data.length; i++) c = crcTable[(c ^ out[i]) & 0xff] ^ (c >>> 8)
+          out.writeUInt32BE((c ^ 0xffffffff) >>> 0, 8 + data.length)
+          return out
+        }
+        const ihdr = Buffer.alloc(13)
+        ihdr.writeUInt32BE(w, 0)
+        ihdr.writeUInt32BE(h, 4)
+        ihdr[8] = 8
+        ihdr[9] = 6
+        const scan = Buffer.alloc((w * 4 + 1) * h)
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const off = y * (w * 4 + 1) + 1 + x * 4
+            scan[off] = rgba[0]
+            scan[off + 1] = rgba[1]
+            scan[off + 2] = rgba[2]
+            scan[off + 3] = rgba[3]
+          }
+        }
+        return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(scan)), chunk('IEND', Buffer.alloc(0))])
+      }
+
+      const png1Path = path.join(filesDir, 'remote-1.png')
+      const png2Path = path.join(filesDir, 'remote-2.png')
+      await fs.writeFile(png1Path, makePng(32, 32, [60, 140, 230, 255]))
+      await fs.writeFile(png2Path, makePng(32, 32, [230, 100, 60, 255]))
+
+      const fakeBackend: AiBackend = {
+        async listCatalogProviders() {
+          return []
+        },
+        async listAvailableModels() {
+          return []
+        },
+        async listChatModels() {
+          return [
+            {
+              provider: 'openai',
+              providerName: 'OpenAI',
+              id: 'gpt-4o',
+              name: 'GPT-4o',
+              reasoning: false,
+              images: true,
+            },
+          ]
+        },
+        async resolveModel() {
+          return null
+        },
+        async complete() {
+          throw new Error('not implemented')
+        },
+        async runReadOnlyTask() {
+          throw new Error('not implemented')
+        },
+        async syncSettings() {},
+        async createChatSession() {
+          throw new Error('not implemented')
+        },
+        shutdown() {},
+      }
+
+      const eventBus = createEventBus({ validatePayloads: false })
+      const botsMgr = createBotsApi({
+        dataDir: () => dataDir,
+        backend: fakeBackend,
+        eventBus,
+      })
+      await botsMgr.ready
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: botsMgr.api,
+        getBotHomeDir: (id) => botsMgr.getBotContext(id)?.homeDir ?? null,
+        eventBus,
+        getProfileName: () => 'AvatarsProfile',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        botsMgr.shutdown()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
+      const page = await context.newPage()
+      const cspViolations: string[] = []
+      await page.addInitScript(() => {
+        ;(window as unknown as { __cspViolations?: string[] }).__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          ;(window as unknown as { __cspViolations?: string[] }).__cspViolations?.push(
+            `${event.violatedDirective}:${event.blockedURI}`,
+          )
+        })
+      })
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspViolations.push(msg.text())
+        }
+      })
+
+      try {
+        await page.goto(baseUrl)
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await page.getByTestId('bots-new').waitFor()
+
+        // 1. Mobile viewport: create emoji bot with custom color + custom emoji; verify custom emoji input >=16px and zero inline styles!
+        await page.getByTestId('bots-new').click()
+        await page.getByTestId('bot-appearance-picker').waitFor()
+        const customEmojiFontSize = await page.getByTestId('bot-avatar-custom-emoji').evaluate((el) =>
+          parseFloat(getComputedStyle(el).fontSize),
+        )
+        expect(customEmojiFontSize).toBeGreaterThanOrEqual(16)
+        expect(
+          await page.evaluate(
+            () => document.querySelector('[data-testid="bot-form-dialog"]')?.querySelectorAll('[style]').length ?? -1,
+          ),
+        ).toBe(0)
+
+        await page.getByTestId('bot-avatar-color-pink').click()
+        await page.getByTestId('bot-avatar-custom-emoji').fill('too long')
+        await page.getByTestId('bot-avatar-emoji-error').waitFor()
+        await page.getByTestId('bot-avatar-custom-emoji').fill('🐙')
+        await expect.poll(() => page.getByTestId('bot-avatar-emoji-error').count()).toBe(0)
+
+        await page.getByTestId('bot-dialog-name').fill('Octo')
+        await page.getByTestId('bot-dialog-submit').click()
+        await page.getByTestId('bot-chat-title').waitFor()
+
+        const headerAvatar = page.locator('.rw-topbar--chat [data-testid="bot-avatar"]')
+        expect(await headerAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
+        expect(await headerAvatar.getAttribute('data-avatar-color')).toBe('pink')
+        expect(await headerAvatar.textContent()).toContain('🐙')
+
+        // 2. Switch to desktop viewport, edit Octo -> upload image + change color to blue -> verify image renders over authenticated /api/bots/:id/avatar?v=...
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await page.getByTestId('bot-menu').click()
+        await page.getByTestId('bot-edit').click()
+        await page.getByTestId('bot-appearance-picker').waitFor()
+        await page.getByTestId('bot-avatar-color-blue').click()
+        await page.getByTestId('bot-avatar-mode-image').click()
+        await page.getByTestId('bot-avatar-image-input').setInputFiles(png1Path)
+        await page.getByTestId('bot-dialog-submit').click()
+
+        await expect.poll(() => headerAvatar.getAttribute('data-avatar-kind')).toBe('image')
+        expect(await headerAvatar.getAttribute('data-avatar-color')).toBe('blue')
+        const imgSrc1 = await headerAvatar.locator('img').getAttribute('src')
+        expect(imgSrc1).toMatch(/^\/api\/bots\/[^/]+\/avatar\?v=/)
+        await expect.poll(() => headerAvatar.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+
+        // 3. Reload persistence on Remote Web.
+        await page.reload()
+        await page.getByTestId('bot-chat-title').waitFor()
+        expect(await headerAvatar.getAttribute('data-avatar-kind')).toBe('image')
+        expect(await headerAvatar.getAttribute('data-avatar-color')).toBe('blue')
+        await expect.poll(() => headerAvatar.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+
+        // 4. Desktop/main-process mutation syncs live to Remote Web via SSE!
+        const listed = await botsMgr.api.list()
+        const octoId = listed.bots.find((b) => b.name === 'Octo')!.id
+        await botsMgr.api.update(octoId, { avatarColor: 'green', avatarEmoji: '🚀' })
+        await expect.poll(() => headerAvatar.getAttribute('data-avatar-color')).toBe('green')
+        expect(await headerAvatar.getAttribute('data-avatar-kind')).toBe('image')
+
+        // 5. Replace image & remove image via Edit dialog -> verify main-process persisted changes.
+        await page.getByTestId('bot-menu').click()
+        await page.getByTestId('bot-edit').click()
+        await page.getByTestId('bot-appearance-picker').waitFor()
+        await page.getByTestId('bot-avatar-image-input').setInputFiles(png2Path)
+        await page.getByTestId('bot-dialog-submit').click()
+        await expect.poll(() => headerAvatar.locator('img').getAttribute('src')).not.toBe(imgSrc1)
+
+        await page.getByTestId('bot-menu').click()
+        await page.getByTestId('bot-edit').click()
+        await page.getByTestId('bot-appearance-picker').waitFor()
+        await page.getByTestId('bot-avatar-remove-btn').click()
+        await page.getByTestId('bot-dialog-submit').click()
+        await expect.poll(() => headerAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
+        expect(await headerAvatar.getAttribute('data-avatar-color')).toBe('green')
+        expect(await headerAvatar.textContent()).toContain('🚀')
+
+        const afterRemove = (await botsMgr.api.list()).bots.find((b) => b.id === octoId)!
+        expect(afterRemove.avatarKind).toBe('emoji')
+        expect(afterRemove.avatarColor).toBe('green')
+        expect(afterRemove.avatarEmoji).toBe('🚀')
+        expect(afterRemove.avatarImageVersion).toBeNull()
+
+        // 6. Strict CSP check: zero inline styles inside avatar/list/chat UI and zero CSP violations.
+        expect(
+          await page.evaluate(() => {
+            const listStyles =
+              document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? 0
+            const mainStyles = document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0
+            const avatarStyles = Array.from(document.querySelectorAll('[data-testid="bot-avatar"]')).filter((el) =>
+              el.hasAttribute('style'),
+            ).length
+            return listStyles + mainStyles + avatarStyles
+          }),
+        ).toBe(0)
         const recordedCsp = await page.evaluate(
           () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
         )

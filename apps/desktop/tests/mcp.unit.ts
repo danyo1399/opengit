@@ -549,7 +549,7 @@ describe('schema v11 migration, defaultForNewBots seeding, sub-bot inheritance, 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(BOTS_SCHEMA_VERSION).toBe(18)
     expect(db.getBot('existing-v10')?.mcpServers).toEqual([])
 
     const check = openSqliteConnection(dbPath)

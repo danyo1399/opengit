@@ -269,7 +269,19 @@ any custom section or pinned bot exists (preserving the flat headerless list
 when neither exists), with profile-side persisted collapse state, aggregated
 unread/busy header indicators, parent-owned sub-bots rendered beneath their
 parent within the parent's section, degraded-database write guards, and live
-`bots:list` / Remote Web SSE synchronization across desktop and Remote Web. Within each bot
+`bots:list` / Remote Web SSE synchronization across desktop and Remote Web. Each
+bot also has persisted customizable **Bot appearance** (`avatar_kind`,
+`avatar_color`, `avatar_emoji`, and `avatar_image_version` in `bots.sqlite`
+schema v18): a shared accessible 10-color palette, a curated 40-emoji grid plus
+grapheme-validated custom single-emoji input, least-used color/emoji
+auto-assignment on creation (including `create_bot` sub-bots), deterministic v18
+backfill for existing bots, and normalized static PNG/JPEG/WebP custom avatar
+images up to 5 MB (validated, resized to ≤256px, metadata-stripped, stored
+versioned under `<botHome>/avatar/` outside SQLite and attachments with cleanup
+on replace/remove/delete, served via `opengit-media://avatar/<botId>?v=<version>`
+on desktop and authenticated `/api/bots/:id/avatar?v=<version>` on Remote Web,
+with retained color backdrop and clean emoji fallback on image removal or
+missing files). Within each bot
 conversation, persisted user and assistant text messages can be pinned and
 unpinned via inline bubble actions, the transcript context menu, or the bot
 retrieval tools (`list_pinned_messages`, `pin_message`, and `unpin_message`,
@@ -324,6 +336,7 @@ stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
 rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
 stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
+`apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn, inspector views, preferences toggle, restart persistence, and log clear),
@@ -336,7 +349,8 @@ turn, inspector views, preferences toggle, restart persistence, and log clear),
 `apps/desktop/tests/bot-communication.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,
 `apps/desktop/tests/bot-opengit-tools.unit.ts`,
-`apps/desktop/tests/bot-sections.unit.ts`, and
+`apps/desktop/tests/bot-sections.unit.ts`,
+`apps/desktop/tests/bot-appearance.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 **Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,
@@ -352,7 +366,7 @@ SameSite=Lax` cookies (`__Host-` + `Secure` over HTTPS / forwarded HTTPS),
 logout and **Sign out all devices**, same-origin CSRF checks with zero CORS
 headers, strict CSP and security headers, local-path stripping from all web
 DTOs, authenticated attachment upload/preview/download, full Bots panel feature
-parity (including live SSE updates, collapsible/reorderable bot sections with
+parity (including live SSE updates, customizable bot avatars (color palette, curated/custom emoji, and authenticated PNG/JPEG/WebP image upload/replace/remove with strict zero-inline-style CSP), collapsible/reorderable bot sections with
 touch-friendly section and move-to-section sheets synchronized live with desktop,
 approvals, queueing, attachments,
 knowledge, and message pinning/search), mobile-first responsive navigation

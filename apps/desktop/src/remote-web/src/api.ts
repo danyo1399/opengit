@@ -182,6 +182,45 @@ export const remoteApi = {
     })
   },
 
+  async setBotAvatarImage(botId: string, file: File): Promise<RemoteWebBotSummary> {
+    let res: Response
+    try {
+      res = await fetch(`/api/bots/${encodeURIComponent(botId)}/avatar`, {
+        method: 'POST',
+        headers: {
+          [REMOTE_WEB_CSRF_HEADER]: '1',
+          'X-Filename': encodeURIComponent(file.name || 'avatar'),
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
+    if (!res.ok) {
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (res.status === 502 || res.status === 504 || (res.status === 503 && !contentType.includes('application/json'))) {
+        throw new RemoteNetworkError("Can't reach OpenGit desktop.", { status: res.status })
+      }
+      const err = await parseErrorResponse(res)
+      if (res.status === 401) unauthorizedHandler?.()
+      throw err
+    }
+    try {
+      return (await res.json()) as RemoteWebBotSummary
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
+  },
+
+  removeBotAvatarImage(botId: string): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/avatar`, {
+      method: 'DELETE',
+    })
+  },
+
   deleteBot(botId: string): Promise<{ ok: boolean }> {
     return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' })
   },

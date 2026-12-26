@@ -163,6 +163,8 @@ export interface RemoteBotsStore {
 
   createBot: (input: CreateBotInput) => Promise<RemoteWebBotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<RemoteWebBotSummary>
+  setBotAvatarImage: (botId: string, file: File) => Promise<RemoteWebBotSummary>
+  removeBotAvatarImage: (botId: string) => Promise<RemoteWebBotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<RemoteWebBotSummary | null>
   createGroup: (name?: string) => Promise<BotGroup | null>
   renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
@@ -690,6 +692,22 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       set((state) => ({
         bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
         botModels: { ...state.botModels, [botId]: updated.resolvedModel },
+      }))
+      return updated
+    },
+
+    setBotAvatarImage: async (botId, file) => {
+      const updated = await remoteApi.setBotAvatarImage(botId, file)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+      }))
+      return updated
+    },
+
+    removeBotAvatarImage: async (botId) => {
+      const updated = await remoteApi.removeBotAvatarImage(botId)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
       }))
       return updated
     },

@@ -29,6 +29,7 @@ import {
   type CreateBotInput,
   type MessageQuote,
   type SaveBotSkillInput,
+  type SetBotAvatarImageInput,
   type UpdateBotInput,
 } from '@shared/bots'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
@@ -90,6 +91,8 @@ export interface BotStoreState {
   observeEvent: (botId: string, event: AgentChatEvent) => void
   createBot: (input: CreateBotInput) => Promise<BotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
+  setBotAvatarImage: (botId: string, input: SetBotAvatarImageInput) => Promise<BotSummary>
+  removeBotAvatarImage: (botId: string) => Promise<BotSummary>
   setBotPinned: (botId: string, pinned: boolean) => Promise<BotSummary | null>
   createGroup: (name?: string) => Promise<BotGroup | null>
   renameGroup: (groupId: string, name: string) => Promise<BotGroup | null>
@@ -332,6 +335,22 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set((state) => ({
         bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
         botModels: { ...state.botModels, [botId]: updated.resolvedModel },
+      }))
+      return updated
+    },
+
+    setBotAvatarImage: async (botId, input) => {
+      const updated = await api.bots.setAvatarImage(botId, input)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+      }))
+      return updated
+    },
+
+    removeBotAvatarImage: async (botId) => {
+      const updated = await api.bots.removeAvatarImage(botId)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
       }))
       return updated
     },

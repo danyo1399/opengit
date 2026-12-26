@@ -330,11 +330,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       profile: 'Updated SQLite profile.',
     })
 
-    // Return to list view and verify avatar initials, name, and last-message preview.
+    // Return to list view and verify persisted avatar, name, and last-message preview.
     await page.getByTestId('bot-back').click()
     const row = page.getByTestId('bot-row').first()
     await row.waitFor()
-    expect(await row.textContent()).toContain('DG')
+    const rowAvatar = row.getByTestId('bot-avatar')
+    expect(await rowAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
+    expect(await rowAvatar.getAttribute('data-avatar-color')).toBeTruthy()
+    expect((await rowAvatar.textContent())?.trim().length).toBeGreaterThan(0)
     expect(await row.textContent()).toContain('DB Guide')
     expect(await row.textContent()).toContain('WAL keeps readers and writers smooth.')
 
@@ -1270,7 +1273,10 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await inboundBubble.waitFor()
     expect(await inboundBubble.getAttribute('data-origin')).toBe('bot')
     expect(await inboundBubble.getByTestId('bot-message-origin').textContent()).toContain('from Architect')
-    expect(await inboundBubble.getByTestId('bot-origin-avatar').textContent()).toContain('AR')
+    const originAvatar = inboundBubble.getByTestId('bot-origin-avatar').getByTestId('bot-avatar')
+    expect(await originAvatar.getAttribute('data-avatar-kind')).toBe('emoji')
+    expect(await originAvatar.getAttribute('data-avatar-color')).toBeTruthy()
+    expect((await originAvatar.textContent())?.trim().length).toBeGreaterThan(0)
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Checklist reviewed headless: all green.' }).waitFor()
 
     // Send a system-origin message and verify distinct system styling.

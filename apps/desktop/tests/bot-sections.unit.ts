@@ -104,6 +104,10 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     lastMessageAt: null,
     unread: 0,
     pinned: false,
+    avatarKind: 'emoji',
+    avatarColor: 'blue',
+    avatarEmoji: '🤖',
+    avatarImageVersion: null,
     busy: false,
     compacting: false,
     waitingApproval: false,
@@ -317,7 +321,7 @@ describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(BOTS_SCHEMA_VERSION).toBe(18)
     expect(db.getBot('bot-lead')).toMatchObject({
       id: 'bot-lead',
       groupId: null,

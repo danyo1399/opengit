@@ -140,10 +140,291 @@ export interface BotAttachmentsListResult {
 
 export const BOT_ATTACHMENTS_DIR_NAME = 'attachments'
 export const BOT_ATTACHMENT_THUMBNAILS_DIR_NAME = 'thumbnails'
+export const BOT_AVATAR_DIR_NAME = 'avatar'
 export const BOT_MEDIA_PROTOCOL = 'opengit-media'
 export const BOT_ATTACHMENT_MAX_FILENAME_CHARS = 80
 export const BOT_ATTACHMENT_MAX_EXTRACTED_CHARS = 512_000
 export const BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS = 24_000
+export const BOT_AVATAR_MAX_BYTES = 5 * 1024 * 1024
+export const BOT_AVATAR_MAX_DIMENSION = 256
+export const BOT_AVATAR_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp'] as const
+export const BOT_AVATAR_ACCEPT_ATTR = 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
+export const BOT_AVATAR_VERSION_PATTERN = /^[a-f0-9]{12,64}$/
+
+export type BotAvatarKind = 'emoji' | 'image'
+
+export interface BotAvatarColorOption {
+  readonly id: BotAvatarColorId
+  readonly label: string
+}
+
+/**
+ * Shared accessible bot avatar color palette (10 distinct colors).
+ * The first 6 align with the legacy `--branch-0..5` tones so existing bots
+ * preserve recognizable colors across the v18 migration.
+ */
+export const BOT_AVATAR_COLORS = [
+  { id: 'green', label: 'Green' },
+  { id: 'amber', label: 'Amber' },
+  { id: 'purple', label: 'Purple' },
+  { id: 'blue', label: 'Blue' },
+  { id: 'red', label: 'Red' },
+  { id: 'teal', label: 'Teal' },
+  { id: 'pink', label: 'Pink' },
+  { id: 'orange', label: 'Orange' },
+  { id: 'indigo', label: 'Indigo' },
+  { id: 'slate', label: 'Slate' },
+] as const
+
+export type BotAvatarColorId = (typeof BOT_AVATAR_COLORS)[number]['id']
+
+export const BOT_AVATAR_COLOR_IDS: readonly BotAvatarColorId[] = BOT_AVATAR_COLORS.map((c) => c.id)
+
+const BOT_AVATAR_COLOR_SET: ReadonlySet<string> = new Set(BOT_AVATAR_COLOR_IDS)
+
+/** Legacy 6-color hash mapping matching `--branch-0..5`. */
+const LEGACY_AVATAR_COLOR_IDS: readonly BotAvatarColorId[] = [
+  'green',
+  'amber',
+  'purple',
+  'blue',
+  'red',
+  'teal',
+] as const
+
+/** Curated shared emoji set (40 distinct single-grapheme emojis) for bot avatars. */
+export const BOT_AVATAR_EMOJIS = [
+  '🤖', '🧠', '🦊', '🦉', '🐙', '🐝', '🦋', '🐢',
+  '🦁', '🐼', '🐧', '🦄', '🐳', '🐉', '🚀', '⚡',
+  '🔥', '✨', '🧭', '🔭', '🔬', '🛠️', '⚙️', '📦',
+  '📚', '📝', '💡', '🎯', '🛡️', '🔐', '🎨', '🎵',
+  '🌱', '🌵', '🌊', '☀️', '🌙', '⭐', '💎', '🧩',
+] as const
+
+export interface BotAvatarAppearance {
+  avatarKind: BotAvatarKind
+  avatarColor: BotAvatarColorId
+  avatarEmoji: string
+  avatarImageVersion: string | null
+}
+
+/** Payload for uploading or replacing a bot's custom avatar image. */
+export interface SetBotAvatarImageInput {
+  bytes: Uint8Array
+  mimeType?: string
+  fileName?: string
+}
+
+/** Build the opaque local Electron media URL for a bot's versioned custom avatar image. */
+export function botAvatarMediaUrl(botId: string, version: string): string {
+  return `${BOT_MEDIA_PROTOCOL}://avatar/${encodeURIComponent(botId)}?v=${encodeURIComponent(version)}`
+}
+
+export function isValidBotAvatarKind(value: unknown): value is BotAvatarKind {
+  return value === 'emoji' || value === 'image'
+}
+
+export function isValidBotAvatarColor(value: unknown): value is BotAvatarColorId {
+  return typeof value === 'string' && BOT_AVATAR_COLOR_SET.has(value)
+}
+
+export function isValidBotAvatarImageVersion(value: unknown): value is string {
+  return typeof value === 'string' && BOT_AVATAR_VERSION_PATTERN.test(value)
+}
+
+/** Segment a string into Unicode grapheme clusters. */
+export function segmentGraphemes(input: string): string[] {
+  if (!input) return []
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    const result: string[] = []
+    for (const seg of segmenter.segment(input)) {
+      result.push(seg.segment)
+    }
+    return result
+  }
+  return Array.from(input)
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_BIDI_PATTERN = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/
+const INVISIBLE_ONLY_PATTERN = /^[\p{Cf}\p{Cc}\p{Cs}\p{Cn}\p{Mn}\p{Me}\p{Z}]+$/u
+
+/**
+ * Validate a custom or curated bot avatar emoji.
+ * Accepts exactly one visible grapheme cluster and rejects multi-character text,
+ * whitespace-only values, control/bidi characters, and pathological combining runs.
+ */
+export function validateBotAvatarEmoji(
+  value: unknown,
+): { ok: true; emoji: string } | { ok: false; error: string } {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'Enter a single emoji.' }
+  }
+  if (CONTROL_OR_BIDI_PATTERN.test(value)) {
+    return { ok: false, error: 'Emoji cannot contain control characters.' }
+  }
+  const trimmed = value.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a single emoji.' }
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: 'Enter a single emoji without spaces.' }
+  }
+  if (trimmed.length > 32) {
+    return { ok: false, error: 'Enter a single emoji.' }
+  }
+  const graphemes = segmentGraphemes(trimmed)
+  if (graphemes.length !== 1) {
+    return { ok: false, error: 'Enter exactly one emoji.' }
+  }
+  const single = graphemes[0]
+  if (INVISIBLE_ONLY_PATTERN.test(single)) {
+    return { ok: false, error: 'Enter a visible emoji.' }
+  }
+  return { ok: true, emoji: single }
+}
+
+/** Return an error string if `value` is not a valid single-grapheme bot avatar emoji, or `undefined`. */
+export function botAvatarEmojiError(value: string): string | undefined {
+  const result = validateBotAvatarEmoji(value)
+  return result.ok ? undefined : result.error
+}
+
+function hashBotId(id: string): number {
+  let hash = 0
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0
+  return hash
+}
+
+/**
+ * Deterministic palette color approximating the legacy 6-color hash (`--branch-0..5`),
+ * used for v18 migration backfill and unknown/deleted origin-bot fallback.
+ */
+export function legacyBotAvatarColorId(id: string): BotAvatarColorId {
+  return LEGACY_AVATAR_COLOR_IDS[hashBotId(id) % LEGACY_AVATAR_COLOR_IDS.length]
+}
+
+/** Deterministic fallback color for legacy null rows or deleted/unknown origin bots. */
+export function fallbackBotAvatarColor(id: string): BotAvatarColorId {
+  return legacyBotAvatarColorId(id)
+}
+
+/** Deterministic fallback emoji for legacy null rows or deleted/unknown origin bots. */
+export function fallbackBotAvatarEmoji(id: string): string {
+  return BOT_AVATAR_EMOJIS[hashBotId(id) % BOT_AVATAR_EMOJIS.length]
+}
+
+/**
+ * Normalize potentially null/legacy/invalid avatar fields into a guaranteed-valid
+ * `BotAvatarAppearance` object. Falls back to `avatarKind: 'emoji'` if `image` has no valid version.
+ */
+export function normalizeBotAvatarFields(
+  raw: {
+    avatarKind?: unknown
+    avatarColor?: unknown
+    avatarEmoji?: unknown
+    avatarImageVersion?: unknown
+  },
+  id: string,
+): BotAvatarAppearance {
+  const avatarColor = isValidBotAvatarColor(raw.avatarColor)
+    ? raw.avatarColor
+    : fallbackBotAvatarColor(id)
+  const emojiCheck = validateBotAvatarEmoji(raw.avatarEmoji)
+  const avatarEmoji = emojiCheck.ok ? emojiCheck.emoji : fallbackBotAvatarEmoji(id)
+  const avatarImageVersion = isValidBotAvatarImageVersion(raw.avatarImageVersion)
+    ? raw.avatarImageVersion
+    : null
+  const avatarKind: BotAvatarKind =
+    raw.avatarKind === 'image' && avatarImageVersion !== null ? 'image' : 'emoji'
+  return {
+    avatarKind,
+    avatarColor,
+    avatarEmoji,
+    avatarImageVersion: avatarKind === 'image' ? avatarImageVersion : null,
+  }
+}
+
+/**
+ * Pick the least-used palette color and least-used curated emoji across all existing bots
+ * in the active profile (including sub-bots), preferring unused values with deterministic
+ * palette/curated list order tie-breaking.
+ */
+export function pickNextBotAvatarDefaults(
+  existingBots: readonly { avatarColor?: string | null; avatarEmoji?: string | null }[],
+): { avatarColor: BotAvatarColorId; avatarEmoji: string } {
+  const colorCounts = new Map<BotAvatarColorId, number>()
+  for (const id of BOT_AVATAR_COLOR_IDS) colorCounts.set(id, 0)
+  for (const bot of existingBots) {
+    if (isValidBotAvatarColor(bot.avatarColor)) {
+      colorCounts.set(bot.avatarColor, (colorCounts.get(bot.avatarColor) ?? 0) + 1)
+    }
+  }
+  let bestColor: BotAvatarColorId = BOT_AVATAR_COLOR_IDS[0]
+  let bestColorCount = Infinity
+  for (const id of BOT_AVATAR_COLOR_IDS) {
+    const count = colorCounts.get(id) ?? 0
+    if (count < bestColorCount) {
+      bestColorCount = count
+      bestColor = id
+      if (count === 0) break
+    }
+  }
+
+  const emojiCounts = new Map<string, number>()
+  for (const emoji of BOT_AVATAR_EMOJIS) emojiCounts.set(emoji, 0)
+  for (const bot of existingBots) {
+    if (typeof bot.avatarEmoji === 'string' && emojiCounts.has(bot.avatarEmoji)) {
+      emojiCounts.set(bot.avatarEmoji, (emojiCounts.get(bot.avatarEmoji) ?? 0) + 1)
+    }
+  }
+  let bestEmoji: string = BOT_AVATAR_EMOJIS[0]
+  let bestEmojiCount = Infinity
+  for (const emoji of BOT_AVATAR_EMOJIS) {
+    const count = emojiCounts.get(emoji) ?? 0
+    if (count < bestEmojiCount) {
+      bestEmojiCount = count
+      bestEmoji = emoji
+      if (count === 0) break
+    }
+  }
+
+  return { avatarColor: bestColor, avatarEmoji: bestEmoji }
+}
+
+const AVATAR_ALLOWED_EXTS: ReadonlySet<string> = new Set(['.png', '.jpg', '.jpeg', '.webp'])
+const AVATAR_ALLOWED_MIME_SET: ReadonlySet<string> = new Set(BOT_AVATAR_ALLOWED_MIMES)
+
+/**
+ * Client-side pre-upload validation for bot avatar images.
+ * Main process still validates magic bytes, decoding, APNG/animated WebP, and dimensions.
+ */
+export function validateBotAvatarImageFile(file: {
+  name?: string
+  type?: string
+  size?: number
+}): string | undefined {
+  const size = typeof file.size === 'number' ? file.size : 0
+  if (size <= 0) return 'Selected image file is empty.'
+  if (size > BOT_AVATAR_MAX_BYTES) {
+    return `Avatar image must be ${formatAttachmentBytes(BOT_AVATAR_MAX_BYTES)} or smaller.`
+  }
+  const mime = (file.type ?? '').trim().toLowerCase().split(';')[0] ?? ''
+  const ext = lowercaseExt(file.name ?? '')
+  if (mime === 'image/svg+xml' || ext === '.svg') {
+    return 'SVG images are not supported for bot avatars. Choose a PNG, JPEG, or WebP image.'
+  }
+  if (mime === 'image/gif' || ext === '.gif' || ext === '.apng') {
+    return 'Animated GIF and APNG images are not supported for bot avatars. Choose a static PNG, JPEG, or WebP image.'
+  }
+  const mimeOk = mime ? AVATAR_ALLOWED_MIME_SET.has(mime) : false
+  const extOk = ext ? AVATAR_ALLOWED_EXTS.has(ext) : false
+  if ((mime && !mimeOk) || (!mime && !extOk)) {
+    return 'Unsupported image format. Choose a PNG, JPEG, or WebP image.'
+  }
+  return undefined
+}
 
 /** Build the opaque local Electron media streaming URL for a stored bot attachment. */
 export function botAttachmentMediaUrl(botId: string, attachmentId: string): string {
@@ -673,6 +954,10 @@ export interface BotSummary {
   lastMessageAt: number | null
   unread: number
   pinned: boolean
+  avatarKind: BotAvatarKind
+  avatarColor: BotAvatarColorId
+  avatarEmoji: string
+  avatarImageVersion: string | null
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
@@ -1152,6 +1437,10 @@ export interface CreateBotInput {
   settings?: BotSettingsPatch
   /** Optional explicit MCP server assignment; when omitted on a top-level bot, defaults from servers with `defaultForNewBots`. */
   mcpServers?: string[]
+  /** Optional explicit palette color ID; omitted values auto-assign the least-used color in the profile. */
+  avatarColor?: BotAvatarColorId
+  /** Optional explicit single-grapheme emoji; omitted values auto-assign the least-used curated emoji. */
+  avatarEmoji?: string
 }
 
 export interface UpdateBotInput {
@@ -1161,6 +1450,9 @@ export interface UpdateBotInput {
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
   mcpServers?: string[]
+  avatarKind?: BotAvatarKind
+  avatarColor?: BotAvatarColorId
+  avatarEmoji?: string
 }
 
 export interface BotPromptOptions {

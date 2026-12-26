@@ -201,7 +201,7 @@ describe('botsDb message pinning (schema v14)', () => {
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(17)
+    expect(BOTS_SCHEMA_VERSION).toBe(18)
 
     // Pinning leaves bot_messages.payload completely untouched.
     const res = db.pinMessage('bot-mig', msgId, { kind: 'user' }, 2000)

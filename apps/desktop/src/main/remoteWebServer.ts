@@ -24,18 +24,24 @@ import type { AgentApproval, AgentAttachment, MessageQuote } from '../shared/age
 import type { BotsApi, McpApi, RemoteWebApi } from '../shared/api'
 import {
   BOT_ATTACHMENTS_DIR_NAME,
+  BOT_AVATAR_MAX_BYTES,
   classifyAttachmentKind,
   inferMimeTypeFromName,
   isBuiltinBotGroupId,
+  isValidBotAvatarColor,
+  isValidBotAvatarImageVersion,
+  isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
   isValidBotKnowledgeKind,
   sanitizeAttachmentFilename,
+  validateBotAvatarEmoji,
   type BotAttachmentKind,
   type BotKnowledgeListOptions,
   type CreateBotInput,
   type UpdateBotInput,
 } from '../shared/bots'
+import { resolveBotAvatarImageFile } from './botAvatar'
 import {
   DEFAULT_REMOTE_WEB_SETTINGS,
   REMOTE_WEB_API_KEY_PREFIX,
@@ -410,8 +416,9 @@ function formatBindError(port: number, error: unknown): string {
 function statusCodeForBotError(error: unknown): number {
   const msg = error instanceof Error ? error.message : String(error)
   if (/no longer exists|not found/i.test(msg)) return 404
+  if (/exceeds the 5 MB|size limit/i.test(msg)) return 413
   if (
-    /required|must be|invalid|sub-bots cannot|at most|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section/i.test(
+    /required|must be|invalid|sub-bots cannot|at most|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
       msg,
     )
   ) {
@@ -1283,6 +1290,24 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           ...(Array.isArray(body.mcpServers)
             ? { mcpServers: body.mcpServers.filter((item): item is string => typeof item === 'string') }
             : {}),
+          ...(body.avatarColor !== undefined
+            ? {
+                avatarColor: isValidBotAvatarColor(body.avatarColor)
+                  ? body.avatarColor
+                  : (() => {
+                      throw new HttpError(400, 'Invalid avatar color.')
+                    })(),
+              }
+            : {}),
+          ...(body.avatarEmoji !== undefined
+            ? {
+                avatarEmoji: (() => {
+                  const check = validateBotAvatarEmoji(body.avatarEmoji)
+                  if (!check.ok) throw new HttpError(400, check.error)
+                  return check.emoji
+                })(),
+              }
+            : {}),
         }
         const created = await options.bots.create(input)
         sendJson(res, 201, sanitizeBotSummaryForWeb(created), responseHeaders)
@@ -1437,6 +1462,19 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             if (!Array.isArray(body.mcpServers)) throw new HttpError(400, 'Invalid MCP servers list.')
             patch.mcpServers = body.mcpServers.filter((item): item is string => typeof item === 'string')
           }
+          if (body.avatarKind !== undefined) {
+            if (!isValidBotAvatarKind(body.avatarKind)) throw new HttpError(400, 'Invalid avatar kind.')
+            patch.avatarKind = body.avatarKind
+          }
+          if (body.avatarColor !== undefined) {
+            if (!isValidBotAvatarColor(body.avatarColor)) throw new HttpError(400, 'Invalid avatar color.')
+            patch.avatarColor = body.avatarColor
+          }
+          if (body.avatarEmoji !== undefined) {
+            const check = validateBotAvatarEmoji(body.avatarEmoji)
+            if (!check.ok) throw new HttpError(400, check.error)
+            patch.avatarEmoji = check.emoji
+          }
           const updated = await options.bots.update(botId, patch)
           sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
           return
@@ -1451,6 +1489,117 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       }
 
       const sub = segments[3]
+
+      // Avatar image: GET/HEAD/POST/DELETE /api/bots/:botId/avatar
+      if (segments.length === 4 && sub === 'avatar') {
+        if (method === 'GET' || method === 'HEAD') {
+          const list = await options.bots.list()
+          const target = list.bots.find((b) => b.id === botId)
+          if (!target || target.avatarKind !== 'image' || !target.avatarImageVersion) {
+            throw new HttpError(404, 'Avatar image not found.')
+          }
+          const requestedVersion = searchParams.get('v')
+          if (requestedVersion !== null) {
+            if (!isValidBotAvatarImageVersion(requestedVersion) || requestedVersion !== target.avatarImageVersion) {
+              throw new HttpError(404, 'Avatar image not found.')
+            }
+          }
+          const homeDir = options.getBotHomeDir?.(botId) ?? target.homeDir
+          if (!homeDir) {
+            throw new HttpError(404, 'Avatar image not found.')
+          }
+          const resolved = resolveBotAvatarImageFile(homeDir, target.avatarImageVersion)
+          if (!resolved) {
+            throw new HttpError(404, 'Avatar image not found.')
+          }
+          const stat = await fs.stat(resolved.filePath).catch(() => null)
+          if (!stat || !stat.isFile()) {
+            throw new HttpError(404, 'Avatar image not found.')
+          }
+          const avatarHeaders: Record<string, string | string[]> = {
+            ...responseHeaders,
+            'Content-Type': resolved.mimeType,
+            'Content-Length': String(stat.size),
+            'Cache-Control':
+              requestedVersion !== null ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+            'Content-Security-Policy': 'sandbox',
+          }
+          res.writeHead(200, securityHeaders(avatarHeaders))
+          if (method === 'HEAD') {
+            res.end()
+            return
+          }
+          const stream = createReadStream(resolved.filePath)
+          stream.on('error', () => {
+            if (!res.headersSent) sendText(res, 500, 'Failed to read avatar image.')
+            else res.destroy()
+          })
+          stream.pipe(res)
+          return
+        }
+
+        if (method === 'POST') {
+          const contentLengthHeader = firstHeaderValue(req.headers['content-length'])
+          if (contentLengthHeader) {
+            const declared = Number(contentLengthHeader)
+            if (Number.isFinite(declared) && declared > BOT_AVATAR_MAX_BYTES) {
+              throw new HttpError(413, 'Avatar image exceeds the 5 MB size limit.')
+            }
+          }
+          const chunks: Buffer[] = []
+          let totalBytes = 0
+          await new Promise<void>((resolve, reject) => {
+            let settled = false
+            const fail = (err: Error) => {
+              if (settled) return
+              settled = true
+              reject(err)
+            }
+            req.on('aborted', () => fail(new HttpError(400, 'Upload aborted.')))
+            req.on('error', (err) => fail(err))
+            req.on('data', (chunk: Buffer | string) => {
+              const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+              totalBytes += buf.byteLength
+              if (totalBytes > BOT_AVATAR_MAX_BYTES) {
+                fail(new HttpError(413, 'Avatar image exceeds the 5 MB size limit.'))
+                return
+              }
+              chunks.push(buf)
+            })
+            req.on('end', () => {
+              if (!settled) {
+                settled = true
+                resolve()
+              }
+            })
+          })
+          const bytes = Buffer.concat(chunks)
+          const rawFilenameHeader = firstHeaderValue(req.headers['x-filename']) || searchParams.get('filename') || ''
+          let decodedFilename = rawFilenameHeader
+          try {
+            decodedFilename = decodeURIComponent(rawFilenameHeader)
+          } catch {
+            decodedFilename = rawFilenameHeader
+          }
+          const declaredContentType = firstHeaderValue(req.headers['content-type']).split(';')[0]?.trim() ?? ''
+          const updated = await options.bots.setAvatarImage(botId, {
+            bytes,
+            ...(declaredContentType ? { mimeType: declaredContentType } : {}),
+            ...(decodedFilename ? { fileName: decodedFilename } : {}),
+          })
+          sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
+          return
+        }
+
+        if (method === 'DELETE') {
+          const updated = await options.bots.removeAvatarImage(botId)
+          sendJson(res, 200, sanitizeBotSummaryForWeb(updated), responseHeaders)
+          return
+        }
+
+        sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD, POST, DELETE' })
+        return
+      }
 
       // POST /api/bots/:botId/pin
       if (segments.length === 4 && sub === 'pin') {

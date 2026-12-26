@@ -2,6 +2,7 @@ import { existsSync, promises as fs } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createEventBus } from '../src/main/events'
 import { redact } from '../src/main/logFile'
@@ -63,6 +64,10 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     lastMessageAt: 1_700_000_001_000,
     unread: 1,
     pinned: false,
+    avatarKind: 'emoji',
+    avatarColor: 'blue',
+    avatarEmoji: '🤖',
+    avatarImageVersion: null,
     busy: false,
     compacting: false,
     waitingApproval: false,
@@ -226,6 +231,23 @@ function makeMockBots(homeDir: string) {
         name: patch.name ?? summary.name,
         profile: patch.profile ?? summary.profile,
         settings: { ...summary.settings, ...(patch.settings ?? {}) },
+        ...(patch.avatarColor !== undefined ? { avatarColor: patch.avatarColor } : {}),
+        ...(patch.avatarEmoji !== undefined ? { avatarEmoji: patch.avatarEmoji } : {}),
+        ...(patch.avatarKind !== undefined ? { avatarKind: patch.avatarKind } : {}),
+      }),
+    ),
+    setAvatarImage: vi.fn(async () =>
+      makeBotSummary({
+        homeDir,
+        avatarKind: 'image',
+        avatarImageVersion: 'abcdef0123456789abcdef01',
+      }),
+    ),
+    removeAvatarImage: vi.fn(async () =>
+      makeBotSummary({
+        homeDir,
+        avatarKind: 'emoji',
+        avatarImageVersion: null,
       }),
     ),
     setPinned: vi.fn(async (_botId, pinned) => makeBotSummary({ homeDir, pinned })),
@@ -1169,5 +1191,224 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect(buffer).toContain('"builtinGroupCollapsed":{"pinned":true,"ungrouped":false}')
     expect(buffer).toContain('"groupId":"grp-created"')
     expect(buffer).not.toContain('Application Support')
+  })
+
+  test('serves authenticated bot avatar GET/HEAD/POST/DELETE with validation, caching, headers, SSE appearance sync, and strict CSP', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-avatar-unit-'))
+    const webDist = path.join(dir, 'web-dist')
+    await fs.mkdir(webDist, { recursive: true })
+    await fs.writeFile(path.join(webDist, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8')
+    const botHome = path.join(dir, 'bots', 'helper')
+    const avatarDir = path.join(botHome, 'avatar')
+    await fs.mkdir(avatarDir, { recursive: true })
+
+    // Minimal valid 2x2 RGBA PNG
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const crcTable = new Uint32Array(256)
+    for (let n = 0; n < 256; n++) {
+      let c = n
+      for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      crcTable[n] = c >>> 0
+    }
+    const makeChunk = (type: string, data: Buffer) => {
+      const out = Buffer.alloc(12 + data.length)
+      out.writeUInt32BE(data.length, 0)
+      Buffer.from(type, 'ascii').copy(out, 4)
+      data.copy(out, 8)
+      let c = 0xffffffff
+      for (let i = 4; i < 8 + data.length; i++) c = crcTable[(c ^ out[i]) & 0xff] ^ (c >>> 8)
+      out.writeUInt32BE((c ^ 0xffffffff) >>> 0, 8 + data.length)
+      return out
+    }
+    const ihdr = Buffer.from([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0])
+    const rawScan = Buffer.from([0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255])
+    const validPng = Buffer.concat([pngSig, makeChunk('IHDR', ihdr), makeChunk('IDAT', deflateSync(rawScan)), makeChunk('IEND', Buffer.alloc(0))])
+
+    const version = 'abcdef0123456789abcdef01'
+    let currentBot = makeBotSummary({
+      homeDir: botHome,
+      avatarKind: 'image',
+      avatarColor: 'purple',
+      avatarEmoji: '🦊',
+      avatarImageVersion: version,
+    })
+    await fs.writeFile(path.join(avatarDir, `avatar-${version}.png`), validPng)
+
+    const { bots } = makeMockBots(botHome)
+    bots.list = vi.fn(async () => ({
+      bots: [currentBot],
+      groups: [],
+      builtinGroupCollapsed: { pinned: false, ungrouped: false },
+      defaultModel: SAMPLE_MODEL,
+      defaultReasoningEffort: 'medium' as const,
+      models: [SAMPLE_MODEL],
+      degraded: null,
+    }))
+    bots.setAvatarImage = vi.fn(async (_id, input) => {
+      const buf = Buffer.from(input.bytes)
+      if (buf.toString('utf8', 0, 4) === '<svg') {
+        throw new Error('SVG images are not supported for bot avatars.')
+      }
+      const nextVersion = 'fedcba9876543210fedcba98'
+      await fs.writeFile(path.join(avatarDir, `avatar-${nextVersion}.png`), validPng)
+      currentBot = { ...currentBot, avatarKind: 'image', avatarImageVersion: nextVersion }
+      return currentBot
+    })
+    bots.removeAvatarImage = vi.fn(async () => {
+      currentBot = { ...currentBot, avatarKind: 'emoji', avatarImageVersion: null }
+      return currentBot
+    })
+
+    const eventBus = createEventBus({ validatePayloads: false })
+    const handle = createRemoteWebServer({
+      dataDir: () => dir,
+      bots,
+      getBotHomeDir: () => botHome,
+      eventBus,
+      webDistDir: webDist,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    cleanups.push(async () => {
+      await handle.close()
+      eventBus.dispose()
+      await fs.rm(dir, { recursive: true, force: true })
+    })
+    const { apiKey } = await handle.api.generateApiKey()
+    const status = await handle.start()
+    expect(status.running).toBe(true)
+
+    // Unauthenticated avatar access -> 401
+    expect((await fetch(`${status.url}/api/bots/helper/avatar?v=${version}`)).status).toBe(401)
+    expect(
+      (
+        await fetch(`${status.url}/api/bots/helper/avatar`, {
+          method: 'POST',
+          headers: { [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'image/png' },
+          body: validPng,
+        })
+      ).status,
+    ).toBe(401)
+
+    const loginRes = await fetch(`${status.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey }),
+    })
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+
+    // Strict CSP unchanged on HTML page
+    const indexRes = await fetch(`${status.url}/`, { headers: { Cookie: cookie } })
+    const csp = indexRes.headers.get('content-security-policy') ?? ''
+    expect(csp).toContain("style-src 'self'")
+    expect(csp).toContain("img-src 'self' data: blob:")
+
+    // Authenticated GET with matching version -> 200 + immutable cache + nosniff + sandbox CSP
+    const avatarRes = await fetch(`${status.url}/api/bots/helper/avatar?v=${version}`, {
+      headers: { Cookie: cookie },
+    })
+    expect(avatarRes.status).toBe(200)
+    expect(avatarRes.headers.get('content-type')).toBe('image/png')
+    expect(avatarRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(avatarRes.headers.get('content-security-policy')).toBe('sandbox')
+    expect(avatarRes.headers.get('cache-control')).toContain('immutable')
+    expect((await avatarRes.arrayBuffer()).byteLength).toBe(validPng.byteLength)
+
+    // Stale/wrong version -> 404
+    const staleRes = await fetch(`${status.url}/api/bots/helper/avatar?v=000000000000000000000000`, {
+      headers: { Cookie: cookie },
+    })
+    expect(staleRes.status).toBe(404)
+
+    // POST without CSRF header -> 403
+    const noCsrf = await fetch(`${status.url}/api/bots/helper/avatar`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'image/png' },
+      body: validPng,
+    })
+    expect(noCsrf.status).toBe(403)
+
+    // POST invalid SVG -> 400
+    const svgRes = await fetch(`${status.url}/api/bots/helper/avatar`, {
+      method: 'POST',
+      headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'image/svg+xml' },
+      body: '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    })
+    expect(svgRes.status).toBe(400)
+
+    // POST valid PNG -> 200 sanitized DTO with new version & no local paths/base64
+    const uploadRes = await fetch(`${status.url}/api/bots/helper/avatar`, {
+      method: 'POST',
+      headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'image/png', 'X-Filename': 'avatar.png' },
+      body: validPng,
+    })
+    expect(uploadRes.status).toBe(200)
+    const uploadedDto = (await uploadRes.json()) as {
+      avatarKind: string
+      avatarColor: string
+      avatarEmoji: string
+      avatarImageVersion: string | null
+      homeDir?: string
+    }
+    expect(uploadedDto.avatarKind).toBe('image')
+    expect(uploadedDto.avatarImageVersion).toBe('fedcba9876543210fedcba98')
+    expect(uploadedDto.homeDir).toBeUndefined()
+    expect(JSON.stringify(uploadedDto)).not.toContain(dir)
+    expect(JSON.stringify(uploadedDto)).not.toContain('data:image/')
+
+    // PATCH invalid appearance color/emoji -> 400
+    const badPatch = await fetch(`${status.url}/api/bots/helper`, {
+      method: 'PATCH',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatarColor: 'invalid-color' }),
+    })
+    expect(badPatch.status).toBe(400)
+
+    const badEmojiPatch = await fetch(`${status.url}/api/bots/helper`, {
+      method: 'PATCH',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatarEmoji: 'not-one-emoji' }),
+    })
+    expect(badEmojiPatch.status).toBe(400)
+
+    // DELETE avatar -> 200 reverting to emoji + retaining color
+    const delRes = await fetch(`${status.url}/api/bots/helper/avatar`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1' },
+    })
+    expect(delRes.status).toBe(200)
+    const deletedDto = (await delRes.json()) as { avatarKind: string; avatarColor: string; avatarEmoji: string; avatarImageVersion: string | null }
+    expect(deletedDto.avatarKind).toBe('emoji')
+    expect(deletedDto.avatarColor).toBe('purple')
+    expect(deletedDto.avatarEmoji).toBe('🦊')
+    expect(deletedDto.avatarImageVersion).toBeNull()
+
+    // SSE bots:list includes appearance fields and zero local paths
+    const controller = new AbortController()
+    const sseRes = await fetch(`${status.url}/api/events`, {
+      headers: { Cookie: cookie },
+      signal: controller.signal,
+    })
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    await reader.read()
+
+    eventBus.publish('bot.list', {
+      bots: [currentBot],
+      groups: [],
+      builtinGroupCollapsed: { pinned: false, ungrouped: false },
+    })
+
+    let buffer = ''
+    while (!buffer.includes('event: bots:list')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+    }
+    controller.abort()
+    expect(buffer).toContain('"avatarKind":"emoji"')
+    expect(buffer).toContain('"avatarColor":"purple"')
+    expect(buffer).toContain('"avatarEmoji":"🦊"')
+    expect(buffer).not.toContain(botHome)
   })
 })

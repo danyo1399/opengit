@@ -35,15 +35,21 @@ import {
   type BotAiExchangeSummary,
 } from '../shared/botAiExchanges'
 import {
+  BOT_AVATAR_EMOJIS,
   BOT_RULE_MAX_PER_BOT,
   botGroupNameError,
   botMessagePreview,
   defaultBotBuiltinGroupCollapseState,
   formatAttachmentSummaryPreview,
   isBuiltinBotGroupId,
+  isValidBotAvatarColor,
+  isValidBotAvatarImageVersion,
+  isValidBotAvatarKind,
   isValidBotKnowledgeKind,
   isValidCustomBotGroupId,
+  legacyBotAvatarColorId,
   nextDefaultBotGroupName,
+  normalizeBotAvatarFields,
   normalizeSkillNameKey,
   parseBotSettingsJson,
   parseMessageChain,
@@ -53,10 +59,13 @@ import {
   skillContentError,
   skillDescriptionError,
   skillNameError,
+  validateBotAvatarEmoji,
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotAttachmentSearchHit,
+  type BotAvatarColorId,
+  type BotAvatarKind,
   type BotBuiltinGroupCollapseState,
   type BotGroup,
   type BotKnowledgeItem,
@@ -113,6 +122,10 @@ export interface BotRecord {
   lastMessageAt: number | null
   unread: number
   pinned: boolean
+  avatarKind: BotAvatarKind
+  avatarColor: BotAvatarColorId
+  avatarEmoji: string
+  avatarImageVersion: string | null
 }
 
 export interface BotMessageRow {
@@ -243,7 +256,7 @@ export interface InsertBotAiExchangeInput {
   responseEstTokens: number
 }
 
-export const BOTS_SCHEMA_VERSION = 17
+export const BOTS_SCHEMA_VERSION = 18
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -283,8 +296,18 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     typeof row.parent_bot_id === 'string' && row.parent_bot_id.trim() ? row.parent_bot_id.trim() : null
   const groupId =
     parentBotId === null && typeof row.group_id === 'string' && row.group_id.trim() ? row.group_id.trim() : null
+  const id = String(row.id)
+  const avatar = normalizeBotAvatarFields(
+    {
+      avatarKind: row.avatar_kind,
+      avatarColor: row.avatar_color,
+      avatarEmoji: row.avatar_emoji,
+      avatarImageVersion: row.avatar_image_version,
+    },
+    id,
+  )
   return {
-    id: String(row.id),
+    id,
     name: String(row.name),
     parentBotId,
     groupId,
@@ -301,6 +324,10 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     lastMessageAt: row.last_message_at === null || row.last_message_at === undefined ? null : Number(row.last_message_at),
     unread: Math.max(0, Number(row.unread ?? 0) || 0),
     pinned: Number(row.pinned ?? 0) !== 0,
+    avatarKind: avatar.avatarKind,
+    avatarColor: avatar.avatarColor,
+    avatarEmoji: avatar.avatarEmoji,
+    avatarImageVersion: avatar.avatarImageVersion,
   }
 }
 
@@ -754,11 +781,18 @@ export interface BotsDb {
   listChildBots(parentBotId: string): BotRecord[]
   getBot(id: string): BotRecord | null
   insertBot(
-    bot: Omit<BotRecord, 'parentBotId' | 'groupId' | 'pinned' | 'mcpServers'> & {
+    bot: Omit<
+      BotRecord,
+      'parentBotId' | 'groupId' | 'pinned' | 'mcpServers' | 'avatarKind' | 'avatarColor' | 'avatarEmoji' | 'avatarImageVersion'
+    > & {
       parentBotId?: string | null
       groupId?: string | null
       pinned?: boolean
       mcpServers?: string[]
+      avatarKind?: BotAvatarKind
+      avatarColor?: BotAvatarColorId
+      avatarEmoji?: string
+      avatarImageVersion?: string | null
     },
   ): void
   updateBot(
@@ -775,6 +809,10 @@ export interface BotsDb {
       lastMessage?: string | null
       lastMessageAt?: number | null
       unread?: number
+      avatarKind?: BotAvatarKind
+      avatarColor?: BotAvatarColorId
+      avatarEmoji?: string
+      avatarImageVersion?: string | null
       updatedAt: number
     },
   ): BotRecord | null
@@ -1352,6 +1390,76 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       db.exec('CREATE INDEX IF NOT EXISTS idx_bots_group_id ON bots(group_id);')
     },
   },
+  {
+    version: 18,
+    description:
+      'Add persisted bot avatar columns (avatar_kind, avatar_color, avatar_emoji, avatar_image_version) and backfill existing bots',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'avatar_kind')) {
+        db.exec("ALTER TABLE bots ADD COLUMN avatar_kind TEXT NOT NULL DEFAULT 'emoji';")
+      }
+      if (!hasColumn(db, 'bots', 'avatar_color')) {
+        db.exec('ALTER TABLE bots ADD COLUMN avatar_color TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'avatar_emoji')) {
+        db.exec('ALTER TABLE bots ADD COLUMN avatar_emoji TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'avatar_image_version')) {
+        db.exec('ALTER TABLE bots ADD COLUMN avatar_image_version TEXT;')
+      }
+
+      const existingRows = db
+        .prepare(
+          'SELECT id, avatar_kind, avatar_color, avatar_emoji, avatar_image_version FROM bots ORDER BY created_at ASC, id ASC',
+        )
+        .all()
+      if (existingRows.length === 0) return
+
+      const emojiCounts = new Map<string, number>()
+      for (const emoji of BOT_AVATAR_EMOJIS) emojiCounts.set(emoji, 0)
+      for (const row of existingRows) {
+        const check = validateBotAvatarEmoji(row.avatar_emoji)
+        if (check.ok && emojiCounts.has(check.emoji)) {
+          emojiCounts.set(check.emoji, (emojiCounts.get(check.emoji) ?? 0) + 1)
+        }
+      }
+
+      const pickBackfillEmoji = (): string => {
+        let best: string = BOT_AVATAR_EMOJIS[0]
+        let bestCount = Infinity
+        for (const emoji of BOT_AVATAR_EMOJIS) {
+          const count = emojiCounts.get(emoji) ?? 0
+          if (count < bestCount) {
+            bestCount = count
+            best = emoji
+            if (count === 0) break
+          }
+        }
+        emojiCounts.set(best, (emojiCounts.get(best) ?? 0) + 1)
+        return best
+      }
+
+      const updateAvatar = db.prepare(
+        'UPDATE bots SET avatar_kind = ?, avatar_color = ?, avatar_emoji = ?, avatar_image_version = ? WHERE id = ?',
+      )
+      for (const row of existingRows) {
+        const id = String(row.id)
+        const hasValidColor = isValidBotAvatarColor(row.avatar_color)
+        const emojiCheck = validateBotAvatarEmoji(row.avatar_emoji)
+        const hasValidVersion = isValidBotAvatarImageVersion(row.avatar_image_version)
+        const hasValidKind =
+          isValidBotAvatarKind(row.avatar_kind) && (row.avatar_kind !== 'image' || hasValidVersion)
+        if (hasValidColor && emojiCheck.ok && hasValidKind) continue
+
+        const nextColor = hasValidColor ? (row.avatar_color as BotAvatarColorId) : legacyBotAvatarColorId(id)
+        const nextEmoji = emojiCheck.ok ? emojiCheck.emoji : pickBackfillEmoji()
+        const nextKind: BotAvatarKind =
+          row.avatar_kind === 'image' && hasValidVersion ? 'image' : 'emoji'
+        const nextVersion = nextKind === 'image' ? (row.avatar_image_version as string) : null
+        updateAvatar.run(nextKind, nextColor, nextEmoji, nextVersion, id)
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1409,8 +1517,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
       id, name, parent_bot_id, group_id, created_at, updated_at, profile, model, reasoning_effort,
-      settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
+      avatar_kind, avatar_color, avatar_emoji, avatar_image_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -1425,7 +1534,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       greeted = ?,
       last_message = ?,
       last_message_at = ?,
-      unread = ?
+      unread = ?,
+      avatar_kind = ?,
+      avatar_color = ?,
+      avatar_emoji = ?,
+      avatar_image_version = ?
     WHERE id = ?
   `)
   const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
@@ -1881,6 +1994,15 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     insertBot(bot) {
       const parentBotId = bot.parentBotId ?? null
       const groupId = parentBotId === null ? (bot.groupId ?? null) : null
+      const avatar = normalizeBotAvatarFields(
+        {
+          avatarKind: bot.avatarKind,
+          avatarColor: bot.avatarColor,
+          avatarEmoji: bot.avatarEmoji,
+          avatarImageVersion: bot.avatarImageVersion,
+        },
+        bot.id,
+      )
       stmtInsertBot.run(
         bot.id,
         bot.name,
@@ -1899,12 +2021,26 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         bot.lastMessageAt,
         bot.unread,
         bot.pinned ? 1 : 0,
+        avatar.avatarKind,
+        avatar.avatarColor,
+        avatar.avatarEmoji,
+        avatar.avatarImageVersion,
       )
     },
     updateBot(id, patch) {
       const existing = stmtGetBot.get(id)
       if (!existing) return null
       const current = rowToBotRecord(existing)
+      const normalizedAvatar = normalizeBotAvatarFields(
+        {
+          avatarKind: patch.avatarKind !== undefined ? patch.avatarKind : current.avatarKind,
+          avatarColor: patch.avatarColor !== undefined ? patch.avatarColor : current.avatarColor,
+          avatarEmoji: patch.avatarEmoji !== undefined ? patch.avatarEmoji : current.avatarEmoji,
+          avatarImageVersion:
+            patch.avatarImageVersion !== undefined ? patch.avatarImageVersion : current.avatarImageVersion,
+        },
+        id,
+      )
       const next: BotRecord = {
         ...current,
         ...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -1918,6 +2054,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
         ...(patch.lastMessageAt !== undefined ? { lastMessageAt: patch.lastMessageAt } : {}),
         ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
+        avatarKind: normalizedAvatar.avatarKind,
+        avatarColor: normalizedAvatar.avatarColor,
+        avatarEmoji: normalizedAvatar.avatarEmoji,
+        avatarImageVersion: normalizedAvatar.avatarImageVersion,
         updatedAt: patch.updatedAt,
       }
       const nextMcpServersJson =
@@ -1937,6 +2077,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         next.lastMessage,
         next.lastMessageAt,
         next.unread,
+        next.avatarKind,
+        next.avatarColor,
+        next.avatarEmoji,
+        next.avatarImageVersion,
         id,
       )
       return next

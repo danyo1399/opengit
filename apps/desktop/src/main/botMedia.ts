@@ -15,10 +15,12 @@ import {
   BOT_ATTACHMENT_THUMBNAILS_DIR_NAME,
   BOT_MEDIA_PROTOCOL,
   inferMimeTypeFromName,
+  isValidBotAvatarImageVersion,
   isValidBotId,
   type BotAttachmentRecord,
   type SaveBotAttachmentThumbnailInput,
 } from '../shared/bots'
+import { resolveBotAvatarImageFile } from './botAvatar'
 import type { BotsDb } from './botsDb'
 
 export const BOT_THUMBNAIL_MAX_DIMENSION = 320
@@ -568,6 +570,7 @@ export interface BotMediaRequestDeps {
 /**
  * Pure Web Request/Response handler for the `opengit-media://` custom protocol.
  * Supports:
+ * - `opengit-media://avatar/<botId>?v=<version>` (versioned custom bot avatar image)
  * - `opengit-media://attachment/<botId>/<attachmentId>` (range-capable media/file stream)
  * - `opengit-media://thumbnail/<botId>/<attachmentId>` (persisted thumbnail, lazy image backfill)
  * - `opengit-media://path/<token>` (scoped path-only media stream)
@@ -603,6 +606,43 @@ export async function handleBotMediaRequest(
       }
     })
   const rangeHeader = request.headers.get('range')
+
+  if (route === 'avatar') {
+    if (segments.length !== 1) return new Response('Not Found', { status: 404 })
+    const [botId] = segments
+    if (!isValidBotId(botId)) return new Response('Bad Request', { status: 400 })
+    const requestedVersion = url.searchParams.get('v') ?? ''
+    if (!isValidBotAvatarImageVersion(requestedVersion)) {
+      return new Response('Not Found', { status: 404 })
+    }
+    const store = deps.getDb()
+    if (!store) return new Response('Service Unavailable', { status: 503 })
+    const record = store.getBot(botId)
+    if (
+      !record ||
+      record.avatarKind !== 'image' ||
+      !record.avatarImageVersion ||
+      record.avatarImageVersion !== requestedVersion
+    ) {
+      return new Response('Not Found', { status: 404 })
+    }
+    const resolved = resolveBotAvatarImageFile(deps.getHomeDir(botId), record.avatarImageVersion)
+    if (!resolved) return new Response('Not Found', { status: 404 })
+    const stat = await fs.stat(resolved.filePath).catch(() => null)
+    if (!stat || !stat.isFile()) return new Response('Not Found', { status: 404 })
+    const headers: Record<string, string> = {
+      'Content-Type': resolved.mimeType,
+      'Content-Length': String(stat.size),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    }
+    if (method === 'HEAD') {
+      return new Response(null, { status: 200, headers })
+    }
+    const bytes = await fs.readFile(resolved.filePath).catch(() => null)
+    if (!bytes) return new Response('Not Found', { status: 404 })
+    return new Response(new Uint8Array(bytes), { status: 200, headers })
+  }
 
   if (route === 'path') {
     if (segments.length !== 1 || !segments[0]) return new Response('Not Found', { status: 404 })

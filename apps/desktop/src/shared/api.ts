@@ -179,6 +179,7 @@ import type {
   CreateBotInput,
   SaveBotAttachmentThumbnailInput,
   SaveBotSkillInput,
+  SetBotAvatarImageInput,
   UpdateBotInput,
 } from './bots'
 import type { IssueState, PullRequestState } from './github'
@@ -1032,8 +1033,12 @@ export interface BotsApi {
   list(): Promise<BotListInfo>
   /** Create a bot, its home folder, its generated `AGENTS.md`, and its SQLite row. */
   create(input: CreateBotInput): Promise<BotSummary>
-  /** Update a bot's name, profile, model, or reasoning effort (writes `AGENTS.md` first). */
+  /** Update a bot's name, profile, model, appearance, or reasoning effort (writes `AGENTS.md` first when needed). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
+  /** Upload or replace a bot's custom avatar image (PNG, JPEG, or WebP up to 5 MB). */
+  setAvatarImage(botId: string, input: SetBotAvatarImageInput): Promise<BotSummary>
+  /** Remove a bot's custom avatar image and revert to its retained emoji + color. */
+  removeAvatarImage(botId: string): Promise<BotSummary>
   /** Pin or unpin a top-level bot to the top of the Bots list. Rejects sub-bots. */
   setPinned(botId: string, pinned: boolean): Promise<BotSummary>
   /** Create a custom bot section (appended after existing custom sections; auto-names when `name` is omitted). */

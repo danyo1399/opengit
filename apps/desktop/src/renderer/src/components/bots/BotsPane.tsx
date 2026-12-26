@@ -60,12 +60,11 @@ import {
 } from '@shared/agentChat'
 import {
   BOT_GROUP_NAME_MAX_CHARS,
-  botAvatarColor,
   botGroupNameError,
-  botInitials,
   buildBotListViewModel,
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
+  fallbackBotAvatarColor,
   formatBotMessageTime,
   formatPinAttributionLabel,
   makeQuoteExcerpt,
@@ -111,6 +110,7 @@ import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
+import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
 import { BotKnowledgeView } from './BotKnowledgeView'
 import {
   confirmDeleteBot,
@@ -167,33 +167,6 @@ export function highlightSearchExcerpt(
   return parts.length > 0 ? parts : [{ text: excerpt, match: false }]
 }
 
-/** Circular initials avatar for a bot, with an optional busy/approval indicator badge. */
-function BotAvatar({
-  bot,
-  size = 'md',
-}: {
-  bot: Pick<BotSummary, 'id' | 'name' | 'busy' | 'waitingApproval'>
-  size?: 'sm' | 'md' | 'lg'
-}) {
-  return (
-    <span
-      className={cx('og-bot-avatar', `og-bot-avatar--${size}`)}
-      style={{ '--og-bot-avatar-bg': botAvatarColor(bot.id) } as React.CSSProperties}
-      aria-hidden
-    >
-      <span className="og-bot-avatar__initials">{botInitials(bot.name)}</span>
-      {bot.busy && (
-        <span className="og-bot-avatar__status og-bot-avatar__status--busy" data-testid="bot-working-indicator">
-          <LoaderCircle className="og-chat__spin" />
-        </span>
-      )}
-      {!bot.busy && bot.waitingApproval && (
-        <span className="og-bot-avatar__status og-bot-avatar__status--waiting" data-testid="bot-waiting-indicator" />
-      )}
-    </span>
-  )
-}
-
 function QuoteBlock({
   quote,
   botName,
@@ -224,8 +197,10 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   showThinking,
   botId,
   botName,
+  botAvatar,
   botHomeDir,
   originBotName,
+  originBotAvatar,
   pin,
   onTogglePin,
   onQuote,
@@ -243,8 +218,10 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   showThinking: boolean
   botId: string
   botName: string
+  botAvatar?: BotAvatarSubject
   botHomeDir: string
   originBotName?: string
+  originBotAvatar?: BotAvatarSubject
   pin?: BotMessagePin
   onTogglePin?: (messageId: number, pinned: boolean) => void
   onQuote: (quote: MessageQuote) => void
@@ -308,6 +285,10 @@ export const BotBubbleItem = memo(function BotBubbleItem({
 
       if (origin?.kind === 'bot') {
         const senderName = originBotName ?? origin.botName ?? origin.botId
+        const senderAvatar: BotAvatarSubject = originBotAvatar
+          ? { ...originBotAvatar, name: senderName, busy: false, waitingApproval: false }
+          : { id: origin.botId, name: senderName, busy: false, waitingApproval: false }
+        const originColor = originBotAvatar?.avatarColor ?? fallbackBotAvatarColor(origin.botId)
         const canQuote = Boolean(item.id && item.text.trim())
         const numericId = parseNumericMessageId(item.id)
         const canPin = Boolean(numericId && onTogglePin)
@@ -321,11 +302,11 @@ export const BotBubbleItem = memo(function BotBubbleItem({
             data-pinned={isPinned ? 'true' : 'false'}
           >
             <span className="og-bots__origin-avatar" data-testid="bot-origin-avatar">
-              <BotAvatar bot={{ id: origin.botId, name: senderName, busy: false, waitingApproval: false }} size="sm" />
+              <BotAvatar bot={senderAvatar} size="sm" />
             </span>
             <div
               className={cx('og-bots__bubble og-bots__bubble--origin-bot selectable', isPinned && 'og-bots__bubble--pinned')}
-              style={{ '--og-origin-color': botAvatarColor(origin.botId) } as React.CSSProperties}
+              data-avatar-color={originColor}
             >
               <div className="og-bots__origin-header" data-testid="bot-message-origin">
                 <span>from {senderName}</span>
@@ -504,7 +485,14 @@ export const BotBubbleItem = memo(function BotBubbleItem({
           data-message-id={item.id ?? ''}
           data-pinned={isPinned ? 'true' : 'false'}
         >
-          <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
+          <BotAvatar
+            bot={
+              botAvatar
+                ? { ...botAvatar, busy: false, waitingApproval: false }
+                : { id: botId, name: botName, busy: false, waitingApproval: false }
+            }
+            size="sm"
+          />
           <div className={cx('og-bots__bubble og-bots__bubble--bot selectable', isPinned && 'og-bots__bubble--pinned')}>
             {showThinking && <ThinkingBlock item={item} testIdPrefix="bot" />}
             {item.attachments?.length ? (
@@ -1586,6 +1574,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_BOT_PROJECTION),
     [transcript?.items, showThinkingAndTools],
   )
+  const botById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate])), [allBots])
   const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
   const pinByMessageId = useMemo(
     () => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])),
@@ -2386,9 +2375,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             {visibleItems.map(({ item, index, showThinking }) => {
               const hasAttachments =
                 (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+              const originBot =
+                item.kind === 'user' && item.origin?.kind === 'bot' ? botById.get(item.origin.botId) : undefined
               const originBotName =
                 item.kind === 'user' && item.origin?.kind === 'bot'
-                  ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                  ? (originBot?.name ?? item.origin.botName ?? item.origin.botId)
                   : undefined
               const highlighted = Boolean(
                 (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
@@ -2403,8 +2394,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                   showThinking={showThinking}
                   botId={bot.id}
                   botName={bot.name}
+                  botAvatar={bot}
                   botHomeDir={bot.homeDir}
                   originBotName={originBotName}
+                  originBotAvatar={originBot}
                   pin={pin}
                   onTogglePin={handleTogglePin}
                   onQuote={handleQuote}
