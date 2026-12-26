@@ -3,7 +3,7 @@
  * Renders GFM headings, lists, tables, blockquotes, links, and fenced code
  * blocks with copy-to-clipboard buttons. Zero Electron dependencies.
  */
-import { createContext, memo, useContext, useEffect, useRef, useState, type ComponentProps } from 'react'
+import { createContext, memo, useContext, useEffect, useRef, useState, type ComponentProps, type CSSProperties } from 'react'
 import { Check, Copy } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -70,6 +70,33 @@ function MarkdownPre({ node, children }: ComponentProps<'pre'> & { node?: HastNo
   )
 }
 
+type TableAlign = 'left' | 'center' | 'right'
+
+function extractTableAlign(
+  style: CSSProperties | undefined,
+  alignAttr: string | undefined,
+): TableAlign | undefined {
+  const align = style?.textAlign ?? alignAttr
+  if (align === 'left' || align === 'center' || align === 'right') return align
+  return undefined
+}
+
+function MarkdownTable({ children }: ComponentProps<'table'>) {
+  return (
+    <div className="rw-md__table-wrap" data-testid="markdown-table-wrap">
+      <table>{children}</table>
+    </div>
+  )
+}
+
+function MarkdownTh({ children, style, align }: ComponentProps<'th'>) {
+  return <th data-align={extractTableAlign(style, align)}>{children}</th>
+}
+
+function MarkdownTd({ children, style, align }: ComponentProps<'td'>) {
+  return <td data-align={extractTableAlign(style, align)}>{children}</td>
+}
+
 function isSafeExternalHref(href: string | undefined): boolean {
   if (!href) return false
   return /^https?:\/\//i.test(href) || /^mailto:/i.test(href)
@@ -77,6 +104,9 @@ function isSafeExternalHref(href: string | undefined): boolean {
 
 const COMPONENTS: Components = {
   pre: MarkdownPre as Components['pre'],
+  table: MarkdownTable as Components['table'],
+  th: MarkdownTh as Components['th'],
+  td: MarkdownTd as Components['td'],
   a: ({ href, children }) =>
     isSafeExternalHref(href) ? (
       <a href={href} target="_blank" rel="noopener noreferrer">

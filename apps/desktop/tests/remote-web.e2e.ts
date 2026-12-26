@@ -1023,4 +1023,391 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     60_000,
   )
+
+  test(
+    'styles GFM Markdown tables with desktop parity, horizontal scroll, intact labels, and strict CSP on mobile and desktop',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-tables-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: true,
+        images: true,
+      }
+      const now = Date.now()
+      const bot: BotSummary = {
+        id: 'tables-bot',
+        name: 'Tables Bot',
+        parentBotId: null,
+        profile: 'Reports structured capabilities in Markdown tables',
+        createdAt: now - 60_000,
+        updatedAt: now - 1_000,
+        model: null,
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: { ...defaultBotSettings(), showThinkingAndTools: false },
+        mcpServers: [],
+        homeDir: path.join(dataDir, 'bots', 'tables-bot'),
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Here is the capability summary table.',
+        lastMessageAt: now - 1_000,
+        unread: 0,
+        pinned: false,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const categoryToolsMarkdown = [
+        'Here is a summary of available tools:',
+        '',
+        '| Category | Tools |',
+        '| --- | --- |',
+        '| Shell/files | `read_file`, `write_file`, `edit_file`, `bash`, `grep`, `find_files`, `list_directory` |',
+        '| Attachments | `list_attachments`, `read_attachment`, `extract_attachment_text`, `save_attachment` |',
+        '| Workflows | `list_workflows`, `trigger_workflow`, `inspect_workflow_run`, `cancel_workflow_run` |',
+        '| Knowledge | `list_rules`, `save_skill`, `search_knowledge`, `delete_knowledge` |',
+        '',
+        'Wide matrix with alignment, links, and long unbreakable tokens:',
+        '',
+        '| Service | Status | Latency | Endpoint | Owner | Documentation |',
+        '| :--- | :---: | ---: | :--- | :--- | :--- |',
+        '| Gateway | Healthy | `12ms` | `https://api.example.com/v2/gateway/healthcheck/status/detailed` | Platform Core | [API Docs](https://example.com/docs) |',
+        '| Worker | Busy | `145ms` | `very_long_unbreakable_worker_queue_identifier_token_v2_production_cluster` | Automation Team | [Runbook](https://example.com/runbook) |',
+        '| Unsafe | Ignored | `0ms` | `short_token` | Security | [Blocked](javascript:alert(1)) |',
+        '',
+        '```ts',
+        'export const tableOk = true',
+        '```',
+      ].join('\n')
+
+      const transcriptItems: AgentTranscriptItem[] = [
+        {
+          kind: 'user',
+          id: '1',
+          text: 'List your tool categories and service matrix.',
+          at: now - 10_000,
+        },
+        {
+          kind: 'assistant',
+          id: '2',
+          text: categoryToolsMarkdown,
+          thinking: 'Organizing tool categories and service endpoints into GFM Markdown tables.',
+          streaming: false,
+          at: now - 5_000,
+          thinkingDurationMs: 320,
+        },
+        {
+          kind: 'tool',
+          id: 'tool-1',
+          name: 'list_tools',
+          summary: 'inspect registered tools',
+          input: '{}',
+          status: 'done',
+          output: 'ok',
+          at: now - 6_000,
+          durationMs: 90,
+        },
+      ]
+
+      const eventBus = createEventBus({ validatePayloads: false })
+      const makeDetail = (): BotDetail => ({
+        bot: { ...bot, settings: { ...bot.settings } },
+        transcript: {
+          ...EMPTY_TRANSCRIPT,
+          busy: false,
+          items: transcriptItems,
+        },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments: [],
+        knowledge: [],
+        pins: [],
+      })
+
+      const stubBots: BotsApi = {
+        list: async () => ({
+          bots: [{ ...bot, settings: { ...bot.settings } }],
+          defaultModel: model,
+          defaultReasoningEffort: 'medium',
+          models: [model],
+          degraded: null,
+        }),
+        create: async () => bot,
+        update: async (_id, patch) => {
+          if (typeof patch.settings?.showThinkingAndTools === 'boolean') {
+            bot.settings = { ...bot.settings, showThinkingAndTools: patch.settings.showThinkingAndTools }
+          }
+          return { ...bot, settings: { ...bot.settings } }
+        },
+        setPinned: async () => bot,
+        delete: async () => undefined,
+        open: async () => makeDetail(),
+        prompt: async () => undefined,
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async () => undefined,
+        compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        setModel: async () => makeDetail(),
+        setReasoningEffort: async () => makeDetail(),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: stubBots,
+        eventBus,
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+
+      browser = await chromium.launch({ headless: true })
+
+      const viewports = [
+        { label: 'mobile', width: 390, height: 844 },
+        { label: 'desktop', width: 1280, height: 800 },
+      ]
+
+      for (const viewport of viewports) {
+        bot.settings = { ...bot.settings, showThinkingAndTools: false }
+
+        const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } })
+        const page = await context.newPage()
+        const cspErrors: string[] = []
+        page.on('console', (msg) => {
+          if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+            cspErrors.push(msg.text())
+          }
+        })
+
+        try {
+          await page.addInitScript(() => {
+            const w = window as unknown as { __cspViolations?: string[] }
+            w.__cspViolations = []
+            document.addEventListener('securitypolicyviolation', (event) => {
+              w.__cspViolations?.push(`${event.violatedDirective}: ${event.blockedURI}`)
+            })
+          })
+
+          const docResponse = await page.goto(status.url!)
+          const cspHeader = docResponse?.headers()['content-security-policy'] ?? ''
+          expect(cspHeader, `${viewport.label}: strict CSP header`).toContain("style-src 'self'")
+          expect(cspHeader, `${viewport.label}: CSP must not allow unsafe-inline`).not.toContain('unsafe-inline')
+
+          await page.getByTestId('remote-login-key').fill(apiKey)
+          await page.getByTestId('remote-login-submit').click()
+          await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
+
+          await page.locator('[data-testid="bot-row"][data-bot-id="tables-bot"] .rw-bot-row__btn').click()
+          await expect.poll(() => page.locator('.rw-md table').count()).toBe(2)
+
+          const verifyTables = async (mode: 'compact' | 'full') => {
+            const tag = `${viewport.label}/${mode}`
+
+            // Semantic table structure, styles, label integrity, horizontal scroll, alignment, and non-table Markdown
+            const metrics = await page.evaluate(() => {
+              const transcript = document.querySelector('[data-testid="bot-transcript"]') as HTMLElement
+              const assistantBubble = document.querySelector(
+                '[data-testid="bot-message-assistant"] .rw-bubble',
+              ) as HTMLElement
+              const wraps = Array.from(assistantBubble.querySelectorAll('.rw-md__table-wrap')) as HTMLElement[]
+              const tables = wraps.map((wrap) => {
+                const table = wrap.querySelector('table') as HTMLTableElement
+                const thead = table.querySelector('thead')
+                const tbody = table.querySelector('tbody')
+                const ths = Array.from(table.querySelectorAll('thead th')) as HTMLTableCellElement[]
+                const firstRowTds = Array.from(table.querySelectorAll('tbody tr:first-child td')) as HTMLTableCellElement[]
+                const firstColCells = Array.from(table.querySelectorAll('tr > :first-child')) as HTMLTableCellElement[]
+                const allCells = Array.from(table.querySelectorAll('th, td')) as HTMLTableCellElement[]
+                const tableStyle = getComputedStyle(table)
+                const thStyle = getComputedStyle(ths[0])
+                const tdStyle = getComputedStyle(firstRowTds[0])
+                const firstColInfo = firstColCells.map((cell) => {
+                  const text = cell.textContent?.trim() ?? ''
+                  const range = document.createRange()
+                  range.selectNodeContents(cell)
+                  const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
+                  const distinctLines = new Set(rects.map((r) => Math.round(r.top))).size
+                  const box = cell.getBoundingClientRect()
+                  const cs = getComputedStyle(cell)
+                  return {
+                    text,
+                    width: box.width,
+                    height: box.height,
+                    distinctLines,
+                    wordBreak: cs.wordBreak,
+                  }
+                })
+                const inlineStyleCount =
+                  (table.hasAttribute('style') ? 1 : 0) +
+                  allCells.filter((cell) => cell.hasAttribute('style')).length
+
+                return {
+                  hasThead: Boolean(thead),
+                  hasTbody: Boolean(tbody),
+                  headerTexts: ths.map((th) => th.textContent?.trim() ?? ''),
+                  headerAligns: ths.map((th) => getComputedStyle(th).textAlign),
+                  rowCount: table.querySelectorAll('tbody tr').length,
+                  borderCollapse: tableStyle.borderCollapse,
+                  fontSize: tableStyle.fontSize,
+                  thBg: thStyle.backgroundColor,
+                  tdBg: tdStyle.backgroundColor,
+                  thColor: thStyle.color,
+                  thWeight: thStyle.fontWeight,
+                  tdPadding: `${tdStyle.paddingTop} ${tdStyle.paddingRight} ${tdStyle.paddingBottom} ${tdStyle.paddingLeft}`,
+                  tdBorderWidth: tdStyle.borderTopWidth,
+                  tdBorderStyle: tdStyle.borderTopStyle,
+                  wrapOverflowX: getComputedStyle(wrap).overflowX,
+                  wrapScrollWidth: wrap.scrollWidth,
+                  wrapClientWidth: wrap.clientWidth,
+                  wrapRectRight: wrap.getBoundingClientRect().right,
+                  firstColInfo,
+                  inlineStyleCount,
+                }
+              })
+
+              const codeInTable = assistantBubble.querySelector('.rw-md td code') as HTMLElement | null
+              const codeStyle = codeInTable ? getComputedStyle(codeInTable) : null
+              const safeLink = assistantBubble.querySelector('.rw-md td a[href="https://example.com/docs"]') as HTMLAnchorElement | null
+              const unsafeLinkCount = assistantBubble.querySelectorAll('.rw-md td a[href^="javascript:"]').length
+              const plainUnsafeLink = assistantBubble.querySelector('.rw-md td .rw-md__plain-link')?.textContent?.trim() ?? ''
+              const codeCopyCount = assistantBubble.querySelectorAll('[data-testid="markdown-code-copy"]').length
+              const bubbleRect = assistantBubble.getBoundingClientRect()
+              const transcriptRect = transcript.getBoundingClientRect()
+
+              return {
+                docScrollWidth: document.documentElement.scrollWidth,
+                docClientWidth: document.documentElement.clientWidth,
+                transcriptScrollWidth: transcript.scrollWidth,
+                transcriptClientWidth: transcript.clientWidth,
+                transcriptRight: transcriptRect.right,
+                bubbleRight: bubbleRect.right,
+                viewportWidth: window.innerWidth,
+                tables,
+                codeFontFamily: codeStyle?.fontFamily ?? '',
+                codeBg: codeStyle?.backgroundColor ?? '',
+                safeLinkTarget: safeLink?.getAttribute('target') ?? '',
+                safeLinkRel: safeLink?.getAttribute('rel') ?? '',
+                unsafeLinkCount,
+                plainUnsafeLink,
+                codeCopyCount,
+                cspViolations: ((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []).slice(),
+              }
+            })
+
+            // No page-level or transcript-level horizontal overflow; bubble fits viewport
+            expect(metrics.docScrollWidth, `${tag}: no page horizontal overflow`).toBeLessThanOrEqual(
+              metrics.docClientWidth,
+            )
+            expect(metrics.transcriptScrollWidth, `${tag}: no transcript horizontal overflow`).toBeLessThanOrEqual(
+              metrics.transcriptClientWidth,
+            )
+            expect(metrics.bubbleRight, `${tag}: bubble stays within viewport`).toBeLessThanOrEqual(
+              metrics.viewportWidth + 1,
+            )
+
+            // Both tables have semantic markup, desktop-parity styles, and zero inline style attributes
+            expect(metrics.tables).toHaveLength(2)
+            for (const [idx, tbl] of metrics.tables.entries()) {
+              expect(tbl.hasThead, `${tag} table[${idx}]: thead`).toBe(true)
+              expect(tbl.hasTbody, `${tag} table[${idx}]: tbody`).toBe(true)
+              expect(tbl.borderCollapse, `${tag} table[${idx}]: collapsed borders`).toBe('collapse')
+              expect(tbl.fontSize, `${tag} table[${idx}]: --font-size-sm`).toBe('11.5px')
+              expect(tbl.tdBorderWidth, `${tag} table[${idx}]: 1px border`).toBe('1px')
+              expect(tbl.tdBorderStyle, `${tag} table[${idx}]: solid border`).toBe('solid')
+              expect(tbl.tdPadding, `${tag} table[${idx}]: cell padding`).toBe('6px 13px 6px 13px')
+              expect(tbl.thWeight, `${tag} table[${idx}]: header font-weight`).toBe('600')
+              expect(tbl.thBg, `${tag} table[${idx}]: header bg differs from body`).not.toBe(tbl.tdBg)
+              expect(tbl.wrapOverflowX, `${tag} table[${idx}]: wrapper horizontal scroll`).toBe('auto')
+              expect(tbl.wrapRectRight, `${tag} table[${idx}]: wrapper stays in bubble/viewport`).toBeLessThanOrEqual(
+                metrics.bubbleRight + 1,
+              )
+              expect(tbl.inlineStyleCount, `${tag} table[${idx}]: zero inline style attrs`).toBe(0)
+            }
+
+            // Table 1 (Category / Tools): labels stay intact on single lines, never stacked vertically char-by-char
+            const categoryTable = metrics.tables[0]
+            expect(categoryTable.headerTexts).toEqual(['Category', 'Tools'])
+            expect(categoryTable.rowCount).toBe(4)
+            for (const cell of categoryTable.firstColInfo) {
+              expect(cell.wordBreak, `${tag} "${cell.text}" word-break`).toBe('normal')
+              expect(cell.width, `${tag} "${cell.text}" width not crushed`).toBeGreaterThanOrEqual(70)
+              expect(cell.distinctLines, `${tag} "${cell.text}" stays on a single line`).toBe(1)
+            }
+
+            // Table 2 (wide matrix): scrolls horizontally inside wrapper + CSP-safe GFM alignment
+            const wideTable = metrics.tables[1]
+            expect(wideTable.headerTexts).toEqual(['Service', 'Status', 'Latency', 'Endpoint', 'Owner', 'Documentation'])
+            expect(wideTable.headerAligns.slice(0, 3), `${tag}: GFM left/center/right alignment`).toEqual([
+              'left',
+              'center',
+              'right',
+            ])
+            expect(
+              wideTable.wrapScrollWidth,
+              `${tag}: wide table wrapper scrolls horizontally`,
+            ).toBeGreaterThan(wideTable.wrapClientWidth)
+
+            // Inline code, safe external links, blocked unsafe link, and fenced code copy button preserved
+            expect(metrics.codeFontFamily.toLowerCase(), `${tag}: inline code keeps mono font`).toMatch(/mono|menlo|consolas/)
+            expect(metrics.codeBg, `${tag}: inline code keeps background`).not.toBe('rgba(0, 0, 0, 0)')
+            expect(metrics.safeLinkTarget).toBe('_blank')
+            expect(metrics.safeLinkRel).toContain('noopener')
+            expect(metrics.unsafeLinkCount).toBe(0)
+            expect(metrics.plainUnsafeLink).toBe('Blocked')
+            expect(metrics.codeCopyCount).toBe(1)
+            expect(metrics.cspViolations, `${tag}: zero DOM CSP violations`).toEqual([])
+          }
+
+          // Verify in compact view (showThinkingAndTools: false)
+          await verifyTables('compact')
+
+          // Toggle to full thinking/tool view (showThinkingAndTools: true) and verify again
+          await page.getByTestId('bot-menu').click()
+          await page.getByTestId('bot-toggle-traces').click()
+          await expect.poll(() => page.getByTestId('bot-thinking').count()).toBe(1)
+          await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(1)
+          await verifyTables('full')
+
+          expect(cspErrors, `${viewport.label}: zero console CSP errors`).toEqual([])
+        } finally {
+          await context.close()
+        }
+      }
+    },
+    60_000,
+  )
 })

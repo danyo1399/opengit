@@ -852,6 +852,7 @@ body,
   align-items: flex-end;
   gap: 8px;
   max-width: 100%;
+  min-width: 0;
 }
 
 .rw-msg-row--user {
@@ -869,6 +870,7 @@ body,
 
 .rw-bubble {
   max-width: min(88%, 680px);
+  min-width: 0;
   padding: 9px 12px;
   border-radius: 14px;
   background: var(--bg-panel);
@@ -1185,6 +1187,8 @@ body,
 /* Markdown */
 .rw-md {
   line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .rw-md > :first-child {
@@ -1205,6 +1209,50 @@ body,
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--bg-raised);
+}
+
+.rw-md__table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0 0 1em;
+  -webkit-overflow-scrolling: touch;
+}
+
+.rw-md table {
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+
+.rw-md th,
+.rw-md td {
+  padding: 6px 13px;
+  border: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.rw-md th {
+  background: var(--bg-input);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.rw-md th[data-align='left'],
+.rw-md td[data-align='left'] {
+  text-align: left;
+}
+
+.rw-md th[data-align='center'],
+.rw-md td[data-align='center'] {
+  text-align: center;
+}
+
+.rw-md th[data-align='right'],
+.rw-md td[data-align='right'] {
+  text-align: right;
 }
 
 .rw-md__code-wrap {
