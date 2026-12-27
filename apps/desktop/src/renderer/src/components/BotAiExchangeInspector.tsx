@@ -1425,15 +1425,20 @@ export function BotAiExchangeInspectorModal({
   const [detail, setDetail] = useState<BotAiExchangeDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const loadExchangeRef = useRef(loadExchange)
+  loadExchangeRef.current = loadExchange
   const onMissingRef = useRef(onMissing)
   onMissingRef.current = onMissing
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
     setLoadError(null)
     setDetail(null)
-    loadExchange(exchangeId)
+    loadExchangeRef
+      .current(exchangeId)
       .then((result) => {
         if (cancelled) return
         if (!result) {
@@ -1455,17 +1460,17 @@ export function BotAiExchangeInspectorModal({
     return () => {
       cancelled = true
     }
-  }, [exchangeId, loadExchange])
+  }, [exchangeId])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.stopPropagation()
-      onClose()
+      onCloseRef.current()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [onClose])
+  }, [])
 
   return (
     <div

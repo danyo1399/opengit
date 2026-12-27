@@ -252,6 +252,27 @@ describe('Activity log view state preservation across view switches E2E', () => 
     await page.getByTestId('ai-exchange-inspector').waitFor()
     expect(Math.abs((await list.evaluate((el) => Math.round(el.scrollTop))) - chosenScrollTop)).toBeLessThanOrEqual(4)
 
+    // Observe the inspector drawer root to prove UI updates never unmount/remount the inspector or flash loading.
+    await page.evaluate(() => {
+      const drawer = document.querySelector('.og-ai-inspector-drawer')
+      const inspectorEl = document.querySelector('[data-testid="ai-exchange-inspector"]')
+      const holder = window as unknown as {
+        __inspectorEl?: Element | null
+        __inspectorDrawerMutations?: number
+        __inspectorObserver?: MutationObserver
+      }
+      holder.__inspectorEl = inspectorEl
+      holder.__inspectorDrawerMutations = 0
+      holder.__inspectorObserver?.disconnect()
+      if (drawer) {
+        const observer = new MutationObserver(() => {
+          holder.__inspectorDrawerMutations = (holder.__inspectorDrawerMutations ?? 0) + 1
+        })
+        observer.observe(drawer, { childList: true })
+        holder.__inspectorObserver = observer
+      }
+    })
+
     // Customize inspector UI state: switch to Raw JSON tab, collapse all, expand only Canonical context card,
     // toggle 'How to read this' legend open, and scroll the inspector body.
     await page.getByRole('radio', { name: 'Raw JSON', exact: true }).click()
@@ -280,6 +301,21 @@ describe('Activity log view state preservation across view switches E2E', () => 
       }, chosenInspectorScroll)
       await expect.poll(() => inspectorBody.evaluate((el) => Math.round(el.scrollTop))).toBe(chosenInspectorScroll)
     }
+
+    // Verify zero inspector remounts / loading flashes across tab switch, collapse all, card expand, help toggle, and scroll.
+    const stabilityCheck = await page.evaluate(() => {
+      const holder = window as unknown as {
+        __inspectorEl?: Element | null
+        __inspectorDrawerMutations?: number
+        __inspectorObserver?: MutationObserver
+      }
+      holder.__inspectorObserver?.disconnect()
+      return {
+        sameElement: document.querySelector('[data-testid="ai-exchange-inspector"]') === holder.__inspectorEl,
+        drawerMutations: holder.__inspectorDrawerMutations ?? -1,
+      }
+    })
+    expect(stabilityCheck).toEqual({ sameElement: true, drawerMutations: 0 })
 
     // Switch away to the repository tab (with inspector still open!) and trigger a new live error entry while away.
     const repoTab = page.locator('[data-tab-id^="repo:"]').first()
@@ -324,8 +360,45 @@ describe('Activity log view state preservation across view switches E2E', () => 
         .toBeGreaterThanOrEqual(chosenInspectorScroll - 4)
     }
 
-    // Also verify inspector search query survives switching away and returning.
-    await page.getByTestId('ai-inspector-search').fill('ALPHA_BOT_MARKER')
+    // Also verify inspector search query accepts sequential typing without remounting/dropping focus and survives tab switches.
+    const inspectorSearch = page.getByTestId('ai-inspector-search')
+    await page.evaluate(() => {
+      const drawer = document.querySelector('.og-ai-inspector-drawer')
+      const inspectorEl = document.querySelector('[data-testid="ai-exchange-inspector"]')
+      const holder = window as unknown as {
+        __inspectorEl?: Element | null
+        __inspectorDrawerMutations?: number
+        __inspectorObserver?: MutationObserver
+      }
+      holder.__inspectorEl = inspectorEl
+      holder.__inspectorDrawerMutations = 0
+      holder.__inspectorObserver?.disconnect()
+      if (drawer) {
+        const observer = new MutationObserver(() => {
+          holder.__inspectorDrawerMutations = (holder.__inspectorDrawerMutations ?? 0) + 1
+        })
+        observer.observe(drawer, { childList: true })
+        holder.__inspectorObserver = observer
+      }
+    })
+    await inspectorSearch.click()
+    await inspectorSearch.pressSequentially('ALPHA_BOT_MARKER')
+    expect(await inspectorSearch.inputValue()).toBe('ALPHA_BOT_MARKER')
+    const typingStability = await page.evaluate(() => {
+      const holder = window as unknown as {
+        __inspectorEl?: Element | null
+        __inspectorDrawerMutations?: number
+        __inspectorObserver?: MutationObserver
+      }
+      holder.__inspectorObserver?.disconnect()
+      const input = document.querySelector('[data-testid="ai-inspector-search"]')
+      return {
+        focused: document.activeElement === input,
+        sameElement: document.querySelector('[data-testid="ai-exchange-inspector"]') === holder.__inspectorEl,
+        drawerMutations: holder.__inspectorDrawerMutations ?? -1,
+      }
+    })
+    expect(typingStability).toEqual({ focused: true, sameElement: true, drawerMutations: 0 })
     await expect.poll(() => page.getByTestId('ai-inspector-match-count').innerText()).toContain('match')
 
     await repoTab.click()

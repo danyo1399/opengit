@@ -24,6 +24,8 @@ import '../styles/activity.css'
 
 const NONE: ActivityEntry[] = []
 const clock = (at: number): string => new Date(at).toLocaleTimeString('en-GB', { hour12: false })
+const loadAiExchange = (exchangeId: string) => api.bots.getAiExchange(exchangeId)
+const copyInspectorText = (text: string, label: string) => void copyText(text, label)
 
 export function ActivityView() {
   const tabs = useApp((state) => state.tabs)
@@ -352,11 +354,11 @@ export function ActivityView() {
       {inspectExchangeId && (
         <BotAiExchangeInspectorModal
           exchangeId={inspectExchangeId}
-          loadExchange={api.bots.getAiExchange}
+          loadExchange={loadAiExchange}
           uiState={inspector}
           onUiStateChange={updateInspectorUi}
           onMissing={restoredInspectorIdRef.current === inspectExchangeId ? closeInspector : undefined}
-          onCopyText={(text, label) => void copyText(text, label)}
+          onCopyText={copyInspectorText}
           onClose={() => {
             restoredInspectorIdRef.current = null
             closeInspector()
