@@ -1085,6 +1085,80 @@ describe('BotMetricsStore tool & skill analytics queries, idempotency, retention
     expect(skillsDash.kpis.usedRollups).toBe(true)
     expect(skillsDash.kpis.totalLookups).toBe(2)
     expect(skillsDash.kpis.lookupHitCount).toBe(2)
+
+    // Renamed-then-deleted skill spanning older pruned rollup snapshot and newer rollup/raw snapshot:
+    // latest historical snapshot name must always win deterministically regardless of SQLite GROUP BY order!
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'rename-old-1',
+      turnId: 't-ren-1',
+      traceId: 'tr-ren-1',
+      botId: 'bot-a',
+      botName: 'Alpha',
+      action: 'get_skill',
+      skillId: 77,
+      skillName: 'zz-original-name',
+      targetKey: 'id:77',
+      resolved: true,
+      outcome: 'found',
+      durationMs: 5,
+      createdAt: oldTs - 10 * DAY,
+    })
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'rename-new-2',
+      turnId: 't-ren-2',
+      traceId: 'tr-ren-2',
+      botId: 'bot-a',
+      botName: 'Alpha',
+      action: 'get_skill',
+      skillId: 77,
+      skillName: 'aa-latest-name',
+      targetKey: 'id:77',
+      resolved: true,
+      outcome: 'found',
+      durationMs: 5,
+      createdAt: oldTs - 2 * DAY,
+    })
+    db.metrics.pruneMetrics({
+      now: nowMs,
+      rawRetentionMs: BOT_METRICS_RAW_RETENTION_MS,
+      rollupRetentionMs: BOT_METRICS_ROLLUP_RETENTION_MS,
+    })
+
+    // Rollup-only query: both snapshots live only in rollups; `aa-latest-name` (later last_used_at) must win over `zz-original-name`!
+    const rollupRenamedDash = db.metrics.querySkillsDashboard({
+      from: oldTs - 15 * DAY,
+      to: oldTs,
+      bucket: 'day',
+    })
+    const renamedRow = rollupRenamedDash.skills.find((s) => s.skillId === 77)
+    expect(renamedRow?.deleted).toBe(true)
+    expect(renamedRow?.skillName).toBe('aa-latest-name')
+    expect(renamedRow?.lookups).toBe(2)
+
+    // Spanning raw + rollup query: a newer raw snapshot must NOT be overwritten by an older rollup snapshot!
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'rename-newest-3',
+      turnId: 't-ren-3',
+      traceId: 'tr-ren-3',
+      botId: 'bot-a',
+      botName: 'Alpha',
+      action: 'get_skill',
+      skillId: 77,
+      skillName: 'final-raw-name',
+      targetKey: 'id:77',
+      resolved: true,
+      outcome: 'found',
+      durationMs: 5,
+      createdAt: recentTs,
+    })
+    const spanningRenamedDash = db.metrics.querySkillsDashboard({
+      from: oldTs - 15 * DAY,
+      to: nowMs,
+      bucket: 'day',
+    })
+    const spanningRow = spanningRenamedDash.skills.find((s) => s.skillId === 77)
+    expect(spanningRow?.skillName).toBe('final-raw-name')
+    expect(spanningRow?.lookups).toBe(3)
   })
 })
 
@@ -1092,6 +1166,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
   function createInstrumentedBotsHarness(opts?: {
     initialRecordAiMetrics?: boolean
     degradedDb?: boolean
+    registerTools?: Parameters<typeof createBotsApi>[0]['registerTools']
   }) {
     const dataDir = makeTempDir('opengit-bots-tool-metrics-')
     if (opts?.degradedDb) {
@@ -1191,6 +1266,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       dataDir: () => dataDir,
       backend: mockBackend,
       eventBus,
+      ...(opts?.registerTools ? { registerTools: opts.registerTools } : {}),
       initialBotsSettings: {
         resumeCompactIdleMs: 0,
         resumeCompactMinTokens: 100_000,
@@ -1204,6 +1280,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     return {
       bots,
       dataDir,
+      eventBus,
       setActiveToolNames: (names: string[]) => {
         activeToolNames = names
       },
@@ -1413,13 +1490,73 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     expect(afterOff.kpis.totalCalls).toBe(6) // Unchanged!
   })
 
-  it('records denied and aborted tool calls accurately and isolates metrics write failures from tool execution', async () => {
-    const harness = createInstrumentedBotsHarness()
+  it('records denied and aborted tool calls accurately, avoids stale pendingToolMetrics on mid-turn toggle, and isolates metrics write failures from tool execution', async () => {
+    const harness = createInstrumentedBotsHarness({
+      registerTools: (registry) => {
+        registry.register({
+          name: 'restricted_deploy',
+          label: 'Restricted deploy',
+          description: 'Requires explicit approval',
+          category: 'opengit-action',
+          approval: 'required',
+          parameters: { type: 'object', properties: {} },
+          handler: async () => ({ text: 'deployed' }),
+        })
+      },
+    })
     const created = await harness.bots.api.create({ name: 'GuardBot', about: 'Tests denied/aborted/failure isolation' })
     const nowMs = Date.now()
 
-    // Register a custom tool with approval: 'required' to test denial? Or test aborted + metrics-failure isolation:
-    // First test aborted in-flight tool call (started without tool_end -> flushed on aborted settle!)
+    // 1. Live user denial path: approval: 'required' -> approval event -> bots.api.answer(requestId, 'deny') -> recordToolCall -> status: 'denied'
+    const pendingApprovalIds: string[] = []
+    const unsubEvents = harness.eventBus.subscribe('bot.event', (payload) => {
+      if (payload.event.type === 'approval') {
+        pendingApprovalIds.push(payload.event.requestId)
+        void harness.bots.api.answer(payload.event.requestId, 'deny')
+      }
+    })
+    cleanups.push(unsubEvents)
+
+    harness.setPromptRunner(async ({ beforeToolCall, traceSink }) => {
+      const decision = await beforeToolCall({
+        toolCallId: 'call-deny-1',
+        toolName: 'restricted_deploy',
+        input: { target: 'prod' },
+      })
+      expect(decision?.block).toBe(true)
+      traceSink.recordToolCall?.({
+        toolCallId: 'call-deny-1',
+        toolName: 'restricted_deploy',
+        startedAt: nowMs + 10,
+        completedAt: nowMs + 25,
+        durationMs: 15,
+        isError: true,
+        errorText: decision?.reason,
+        provider: 'openai',
+        model: 'gpt-test',
+      })
+    })
+
+    await harness.promptAndWait(created.id, 'Please run restricted_deploy')
+    expect(pendingApprovalIds).toHaveLength(1)
+
+    const afterDeny = await harness.bots.api.getToolsMetricsDashboard({
+      from: nowMs - 60_000,
+      to: nowMs + 60_000,
+    })
+    const deployRow = afterDeny.tools.find((r) => r.toolName === 'restricted_deploy')
+    expect(deployRow?.calls).toBe(1)
+    expect(deployRow?.deniedCount).toBe(1)
+    expect(afterDeny.kpis.deniedCount).toBe(1)
+
+    const checkRaw = openSqliteConnection(path.join(harness.dataDir, 'bots.sqlite'))
+    cleanups.push(() => checkRaw.close())
+    const denyDbRow = checkRaw
+      .prepare("SELECT status, error_category FROM bot_tool_call_metrics WHERE tool_name = 'restricted_deploy'")
+      .get() as { status: string; error_category: string } | undefined
+    expect(denyDbRow).toEqual({ status: 'denied', error_category: 'user_denied' })
+
+    // 2. Aborted in-flight tool call (started without tool_end -> flushed on aborted settle)
     harness.setPromptRunner(async ({ emit, beforeToolCall }) => {
       await beforeToolCall({ toolCallId: 'call-abort-1', toolName: 'bash', input: { command: 'sleep 99' } })
       emit({ type: 'tool_start', id: 'call-abort-1', name: 'bash', summary: 'sleep 99' })
@@ -1437,7 +1574,47 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     expect(bashRow?.calls).toBe(1)
     expect(bashRow?.abortedCount).toBe(1)
 
-    // Now test metrics failure isolation: monkey-patch db.metrics.recordToolCallMetric to throw and verify turn still succeeds!
+    // 3. Mid-turn recordAiMetrics toggle (off -> on after a tool completes) must NOT falsely record
+    //    the already-completed tool call as failed on settled!
+    harness.bots.syncBotsSettings({
+      resumeCompactIdleMs: 0,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+      recordAiExchanges: true,
+      recordAiMetrics: false,
+    })
+    harness.setPromptRunner(async ({ emit, beforeToolCall, traceSink }) => {
+      await beforeToolCall({ toolCallId: 'call-midturn-off', toolName: 'read', input: { path: 'a.txt' } })
+      emit({ type: 'tool_start', id: 'call-midturn-off', name: 'read', summary: 'a.txt' })
+      traceSink.recordToolCall?.({
+        toolCallId: 'call-midturn-off',
+        toolName: 'read',
+        startedAt: nowMs + 200,
+        completedAt: nowMs + 210,
+        durationMs: 10,
+        isError: false,
+      })
+      emit({ type: 'tool_end', id: 'call-midturn-off', isError: false, output: 'ok', durationMs: 10 })
+      // Now re-enable metrics mid-turn before settled!
+      harness.bots.syncBotsSettings({
+        resumeCompactIdleMs: 0,
+        resumeCompactMinTokens: 100_000,
+        proactiveIdleCompact: false,
+        recordAiExchanges: true,
+        recordAiMetrics: true,
+      })
+    })
+    await harness.promptAndWait(created.id, 'Mid-turn toggle turn')
+
+    const afterMidToggle = await harness.bots.api.getToolsMetricsDashboard({
+      from: nowMs - 60_000,
+      to: nowMs + 60_000,
+    })
+    const readAfterMidToggle = afterMidToggle.tools.find((r) => r.toolName === 'read')
+    expect(readAfterMidToggle?.calls ?? 0).toBe(0)
+    expect(readAfterMidToggle?.errorCount ?? 0).toBe(0)
+
+    // 4. Metrics failure isolation: monkey-patch db.metrics.recordToolCallMetric to throw and verify turn still succeeds
     const db = harness.bots.getDb()
     expect(db).not.toBeNull()
     const origRecordTool = db!.metrics.recordToolCallMetric

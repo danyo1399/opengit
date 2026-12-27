@@ -1120,14 +1120,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session: LiveBotSession | null,
     capture: AiToolCallCaptureRecord,
   ): void {
+    const pending = session?.pendingToolMetrics.get(capture.toolCallId)
+    if (pending?.recorded) return
+    if (pending) pending.recorded = true
+    session?.pendingToolMetrics.delete(capture.toolCallId)
+
     if (closed || !botsSettings.recordAiMetrics) return
     try {
       const store = tryEnsureDb()
       if (!store) return
-      const pending = session?.pendingToolMetrics.get(capture.toolCallId)
-      if (pending?.recorded) return
-      if (pending) pending.recorded = true
-      session?.pendingToolMetrics.delete(capture.toolCallId)
 
       const botName = getBotName().trim() || store.getBot(botId)?.name || botId
       const lineage =

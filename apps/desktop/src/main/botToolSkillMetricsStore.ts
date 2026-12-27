@@ -1273,6 +1273,7 @@ export function createBotToolSkillMetricsSubStore(
       targetKey: string
       skillId: number | null
       skillName: string
+      skillNameUpdatedAt: number
       botId: string | null
       botName: string | null
       deleted: boolean
@@ -1312,6 +1313,7 @@ export function createBotToolSkillMetricsSubStore(
         targetKey,
         skillId: saved.id,
         skillName: saved.name,
+        skillNameUpdatedAt: Number.MAX_SAFE_INTEGER,
         botId: saved.botId,
         botName: saved.botName,
         deleted: false,
@@ -1338,6 +1340,7 @@ export function createBotToolSkillMetricsSubStore(
       snapshotName: string | null,
       botId: string | null,
       botName: string | null,
+      sampleAt: number,
     ): SkillAcc => {
       const canonicalKey = skillId && skillId > 0 ? `id:${skillId}` : targetKey
       let acc = bySkill.get(canonicalKey)
@@ -1347,6 +1350,7 @@ export function createBotToolSkillMetricsSubStore(
           targetKey: canonicalKey,
           skillId: skillId && skillId > 0 ? skillId : null,
           skillName: current?.name || snapshotName || (skillId ? `skill-${skillId}` : targetKey),
+          skillNameUpdatedAt: current ? Number.MAX_SAFE_INTEGER : snapshotName ? sampleAt : -1,
           botId: current?.botId ?? botId,
           botName: current?.botName ?? botName,
           deleted: !current,
@@ -1366,9 +1370,10 @@ export function createBotToolSkillMetricsSubStore(
           scripts: new Map(),
         }
         bySkill.set(canonicalKey, acc)
-      } else if (!savedSkills.has(acc.skillId ?? -1) && snapshotName) {
-        // Keep latest historical snapshot name for deleted skills
+      } else if (!savedSkills.has(acc.skillId ?? -1) && snapshotName && sampleAt >= acc.skillNameUpdatedAt) {
+        // Keep latest historical snapshot name for deleted skills deterministically regardless of query order
         acc.skillName = snapshotName
+        acc.skillNameUpdatedAt = sampleAt
       }
       return acc
     }
@@ -1433,6 +1438,7 @@ export function createBotToolSkillMetricsSubStore(
             sample.skillName,
             sample.botId || null,
             sample.botName || null,
+            sample.at,
           )
           acc.lookups += sample.count
           if (sample.botId) acc.bots.add(sample.botId)
@@ -1479,6 +1485,7 @@ export function createBotToolSkillMetricsSubStore(
             sample.skillName,
             sample.botId || null,
             sample.botName || null,
+            sample.at,
           )
           acc.scriptRuns += sample.count
           acc.scriptDurationSum += sample.durationSum
@@ -1571,7 +1578,8 @@ export function createBotToolSkillMetricsSubStore(
            FROM bot_skill_metrics_rollups r
            LEFT JOIN bots b ON b.id = r.bot_id
            WHERE r.granularity = ? AND ${clause}
-           GROUP BY r.action, r.target_key, r.skill_id, r.skill_name, r.resolved, r.query_filtered, r.script_name, r.outcome, r.bot_id`,
+           GROUP BY r.action, r.target_key, r.skill_id, r.skill_name, r.resolved, r.query_filtered, r.script_name, r.outcome, r.bot_id
+           ORDER BY last_used_at ASC`,
         )
         .all(rollupGran, ...params)
 
