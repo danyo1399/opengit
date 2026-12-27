@@ -180,8 +180,12 @@ export interface CliAgentsService {
       onSessionUpdated?: (agent: CliAgentRecord, terminalId: string, note: HookNoteInput) => void
     } | null,
   ): void
+  /** Mark a live agent's startup command as issued (optionally entering `working` for task launches). */
+  markStartupIssued(agentId: string, options: { working: boolean; detail?: string }): CliAgentRecord | null
   /** Mark a live agent as working immediately after submitting a follow-up PTY prompt. */
   markPromptSubmitted(agentId: string, detail?: string): CliAgentRecord | null
+  /** Mark a live agent as idle after a turn completion is recorded without status hooks. */
+  markTurnCompleted(agentId: string, detail?: string): CliAgentRecord | null
   /** Trigger an explicit transcript sync for a single agent (awaits completion). */
   syncAgentTranscript(agentId: string, options?: { isFinal?: boolean }): Promise<void>
   /** Catch up all persisted transcript watermarks on startup or on demand. */
@@ -1465,6 +1469,29 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
     setLifecycleObserver(observer) {
       lifecycleObserver = observer
     },
+    markStartupIssued(agentId: string, startupOptions: { working: boolean; detail?: string }) {
+      const store = tryEnsureDb()
+      if (!store) return null
+      const current = store.getCliAgent(agentId)
+      if (!current || current.endedAt !== null) return current
+      const at = now()
+      const events: AppendEventInput[] = []
+      if (startupOptions.working && current.status !== 'working') {
+        events.push({ type: 'agent_started', payload: {}, at })
+      }
+      const nextActivity = normalizeOptionalText(startupOptions.detail)
+      if (nextActivity !== null && nextActivity !== current.activity) {
+        events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
+      }
+      if (events.length > 0) {
+        try {
+          commitAndBroadcast(store, agentId, events, at)
+        } catch (error) {
+          log.warn('failed to mark cli agent startup issued', { agentId, error })
+        }
+      }
+      return store.getCliAgent(agentId)
+    },
     markPromptSubmitted(agentId: string, detail?: string) {
       const store = tryEnsureDb()
       if (!store) return null
@@ -1484,6 +1511,29 @@ export function createCliAgentsService(options: CreateCliAgentsServiceOptions): 
           commitAndBroadcast(store, agentId, events, at)
         } catch (error) {
           log.warn('failed to mark cli agent prompt submitted', { agentId, error })
+        }
+      }
+      return store.getCliAgent(agentId)
+    },
+    markTurnCompleted(agentId: string, detail?: string) {
+      const store = tryEnsureDb()
+      if (!store) return null
+      const current = store.getCliAgent(agentId)
+      if (!current || current.endedAt !== null) return current
+      const at = now()
+      const events: AppendEventInput[] = []
+      if (current.status !== 'idle') {
+        events.push({ type: 'agent_status_changed', payload: { status: 'idle' }, at })
+      }
+      const nextActivity = normalizeOptionalText(detail)
+      if (nextActivity !== null && nextActivity !== current.activity) {
+        events.push({ type: 'agent_activity_updated', payload: { activity: nextActivity }, at })
+      }
+      if (events.length > 0) {
+        try {
+          commitAndBroadcast(store, agentId, events, at)
+        } catch (error) {
+          log.warn('failed to mark cli agent turn completed', { agentId, error })
         }
       }
       return store.getCliAgent(agentId)

@@ -25,7 +25,6 @@ import {
 import { toolSummary } from '../shared/agentChat'
 import {
   cliAgentLaunchedByBotIdOf,
-  cliAgentLifecycleState,
   cliAgentOriginOf,
   normalizeCliAgentRecord,
   redactCliConfigText,
@@ -43,6 +42,7 @@ import {
   CliAgentRuntimeError,
   DEFAULT_WAIT_TIMEOUT_SECONDS,
   MAX_WAIT_TIMEOUT_SECONDS,
+  deriveRuntimeSessionState,
   type CliAgentRuntime,
 } from './cliAgentRuntime'
 
@@ -244,12 +244,8 @@ function summarizeRecord(record: CliAgentRecord, runtime: CliAgentRuntime): Reco
   const liveInfo = runtime.getLiveInfo(normalized.id)
   const resumableInfo = runtime.isResumable(normalized)
   const known = findAgentById(normalized.harnessId)
-  const ended = normalized.endedAt !== null
-  const live = liveInfo.live && !ended
-  const lifecycle = cliAgentLifecycleState(normalized)
-  const status = ended ? 'idle' : normalized.status
-  const liveActivity = live ? liveInfo.liveActivity : null
-  const activity = live ? (liveInfo.liveDetail ?? normalized.activity) : normalized.activity
+  const derived = deriveRuntimeSessionState(normalized, liveInfo)
+  const ended = derived.lifecycle === 'ended'
   return {
     cliAgentId: normalized.id,
     harnessId: normalized.harnessId,
@@ -261,11 +257,12 @@ function summarizeRecord(record: CliAgentRecord, runtime: CliAgentRuntime): Reco
     cwd: normalized.cwd,
     task: sanitizeNullableText(normalized.task),
     sessionName: normalized.sessionName,
-    status,
-    lifecycle,
-    activity: sanitizeNullableText(activity),
-    liveActivity,
-    live,
+    status: derived.status,
+    lifecycle: derived.lifecycle,
+    startupState: derived.startupState,
+    activity: sanitizeNullableText(derived.activity),
+    liveActivity: derived.liveActivity,
+    live: derived.live,
     ended,
     resumable: resumableInfo.resumable,
     messageCount: normalized.messageCount,
@@ -343,16 +340,17 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         cliAgents.cliAgentsApi.list({
           ...(repoPathFilter ? { repoPath: repoPathFilter } : {}),
           ...(worktreePathFilter ? { worktreePath: worktreePathFilter } : {}),
-          ...(status ? { status } : {}),
           ...(liveOnly ? { liveOnly: true } : {}),
           ...(search ? { query: search } : {}),
         }),
         runtime.listAvailableAgents(),
       ])
 
-      const total = allMatching.length
-      const pageRecords = allMatching.slice(offset, offset + limit)
-      const summaries = pageRecords.map((rec) => summarizeRecord(rec, runtime))
+      const allSummaries = allMatching
+        .map((rec) => summarizeRecord(rec, runtime))
+        .filter((item) => (!status || item.status === status) && (!liveOnly || item.live === true))
+      const total = allSummaries.length
+      const summaries = allSummaries.slice(offset, offset + limit)
       const hasMore = offset + summaries.length < total
       const availableAgents = installedList
         .filter((a) => a.available)
@@ -368,7 +366,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           const branchPart = item.branch ? ` on ${item.branch}` : ''
           const statePart = item.ended
             ? `ended${item.exitCode !== null ? ` (exit ${item.exitCode})` : ''}${item.resumable ? ', resumable' : ''}`
-            : `${item.status}${item.live ? '' : ' (detached)'}`
+            : `${item.lifecycle}${item.live ? '' : ' (detached)'}`
           const originPart = item.origin ? ` [${item.origin}]` : ''
           lines.push(
             `- ${item.cliAgentId} | ${item.agentName} | ${statePart}${originPart} | ${title}${branchPart} | msgs: ${item.messageCount} | cwd: ${item.cwd}`,
@@ -433,19 +431,26 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const recordingEnabled = cliAgents.isRecordingEnabled()
       const known = findAgentById(record.harnessId)
       const agentName = record.config?.agentName || known?.name || record.harnessId
-      const ended = record.endedAt !== null
-      const lifecycle = cliAgentLifecycleState(record)
-      const status = ended ? 'idle' : record.status
-      const live = liveInfo.live && !ended
-      const liveActivity = live ? liveInfo.liveActivity : null
-      const activity = live ? (liveInfo.liveDetail ?? record.activity) : record.activity
+      const derived = deriveRuntimeSessionState(record, liveInfo)
+      const ended = derived.lifecycle === 'ended'
+      const lifecycle = derived.lifecycle
+      const status = derived.status
+      const live = derived.live
+      const liveActivity = derived.liveActivity
+      const startupState = derived.startupState
+      const activity = derived.activity
       const sanitizedConfig = sanitizeLaunchConfigForTool(record.config)
       const origin = cliAgentOriginOf(record)
       const launchedByBotId = cliAgentLaunchedByBotIdOf(record)
+      const liveQualifier = liveActivity
+        ? ` (${liveActivity})`
+        : startupState && startupState !== 'ready'
+          ? ` (${startupState})`
+          : ''
 
       const lines: string[] = [
         `CLI Agent ${record.id} (${agentName}, harness=${record.harnessId})`,
-        `Lifecycle: ${lifecycle} | Live terminal: ${live ? 'yes' : 'no'}${liveActivity ? ` (${liveActivity})` : ''}`,
+        `Lifecycle: ${lifecycle} | Live terminal: ${live ? 'yes' : 'no'}${liveQualifier}`,
         `Repository: ${record.repoPath}`,
         `Checkout (cwd): ${record.cwd}${record.worktreePath ? ' (linked worktree)' : ' (main checkout)'}`,
         ...(record.branch ? [`Branch: ${record.branch}`] : []),
@@ -494,6 +499,8 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           harnessSessionId: record.harnessSessionId,
           status,
           lifecycle,
+          startupState,
+          pendingTurn: derived.pendingTurn,
           activity: sanitizeNullableText(activity),
           liveActivity,
           live,
@@ -675,9 +682,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Long-poll a managed CLI agent until it becomes idle/ended or changes status (bounded timeout)',
+    promptSnippet: 'Long-poll a managed CLI agent until its pending turn finishes / becomes idle/ended, or changes status (bounded timeout)',
     description:
-      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to become idle/ended (default) or to change status/activity. Returns current status, activity, recent message excerpts, recent turn completion statuses, and a timedOut flag so you can call again without busy-looping.',
+      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
     parameters: {
       type: 'object',
       properties: {
@@ -730,8 +737,13 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           error: tc.error ? sanitizeText(tc.error) : null,
           at: tc.at,
         }))
+        const liveQualifier = result.liveActivity
+          ? ` (${result.liveActivity})`
+          : result.startupState && result.startupState !== 'ready'
+            ? ` (${result.startupState})`
+            : ''
         const lines: string[] = [
-          `CLI agent ${result.cliAgentId}: ${result.lifecycle}${result.liveActivity ? ` (${result.liveActivity})` : ''} | timedOut=${result.timedOut ? 'true' : 'false'} | changed=${result.changed ? 'true' : 'false'}`,
+          `CLI agent ${result.cliAgentId}: ${result.lifecycle}${liveQualifier} | timedOut=${result.timedOut ? 'true' : 'false'} | changed=${result.changed ? 'true' : 'false'}`,
           ...(result.activity ? [`Activity: ${sanitizeText(result.activity)}`] : []),
           ...(result.exitCode !== null || result.exitReason
             ? [`Exit: code=${result.exitCode ?? 'unknown'}${result.exitReason ? ` reason=${result.exitReason}` : ''}`]
@@ -777,9 +789,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout (optional sessionName)',
+    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout (optional sessionName; waits for shell-ready launch)',
     description:
-      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Pass optional sessionName for a clear single-line display name (otherwise derived from task). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
+      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Waits for shell readiness and writes the launch command before returning (failing clearly with cliAgentId/terminalId if the shell exits before launch). Pass optional sessionName for a clear single-line display name (otherwise derived from task). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
     parameters: {
       type: 'object',
       properties: {
@@ -920,9 +932,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Send a follow-up prompt to a live idle managed CLI agent session',
+    promptSnippet: 'Send a follow-up prompt to a live idle/ready managed CLI agent session',
     description:
-      'Send a follow-up prompt safely to a live interactive CLI agent session that is currently idle/ready. Rejects with current status if the session is actively working, waiting on interactive approval, or has ended (use wait_cli_agent first or resume_cli_agent if ended).',
+      'Send a follow-up prompt safely to a live interactive CLI agent session once it is ready/idle after startup and any pending task has settled. Rejects with structured status/startup/resumable details if the session is still starting or awaiting first readiness, actively working/settling a pending task, waiting on interactive approval, or ended (use wait_cli_agent first or resume_cli_agent if ended).',
     parameters: {
       type: 'object',
       properties: {

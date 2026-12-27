@@ -34,7 +34,7 @@ import { createGitApi } from '../src/main/git'
 import { createRepoPinsStore } from '../src/main/repoPins'
 import { RepoManager } from '../src/main/repos'
 import { createSavedAgentSessionsStore } from '../src/main/savedAgentSessions'
-import { captureLaunchConfigForTerminal, formatPtyPromptPayload } from '../src/main/terminal'
+import { captureLaunchConfigForTerminal, formatPtyPromptPayload, scheduleRunWhenReady } from '../src/main/terminal'
 
 const tempDirs: string[] = []
 const closeables: Array<() => void> = []
@@ -59,7 +59,13 @@ function gitSync(cwd: string, args: string[]): string {
   }).trim()
 }
 
-async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recordConversations?: boolean }) {
+async function setupToolPlatform(options?: {
+  maxConcurrentPerBot?: number
+  recordConversations?: boolean
+  deferRunWhenReady?: boolean
+  runWhenReadyFallbackMs?: number
+  runWhenReadySettleMs?: number
+}) {
   const dataDir = await makeTempDir('opengit-bot-cli-data-')
   const repoParent = await makeTempDir('opengit-bot-cli-repo-')
   const repoDir = path.join(repoParent, 'project')
@@ -78,13 +84,54 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
   cliAgents.open()
 
   let termSeq = 0
-  const liveTerms = new Map<string, { cwd: string; writes: string[] }>()
+  const liveTerms = new Map<
+    string,
+    {
+      cwd: string
+      writes: string[]
+      startupCommands: string[]
+      hasOutput: boolean
+      dataListeners: Set<(data: string) => void>
+      exitListeners: Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>
+    }
+  >()
+  const notifyTermExit = (
+    s: {
+      dataListeners: Set<(data: string) => void>
+      exitListeners: Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>
+    },
+    info: { exitCode?: number | null; signal?: number; reason?: string },
+  ) => {
+    for (const listener of [...s.exitListeners]) listener(info)
+    s.exitListeners.clear()
+    s.dataListeners.clear()
+  }
+  const emitTermOutput = (id: string, data: string) => {
+    const s = liveTerms.get(id)
+    if (!s) return
+    s.hasOutput = true
+    for (const listener of [...s.dataListeners]) listener(data)
+  }
+  const simulateTermExit = (id: string, exitCode: number | null, reason?: string) => {
+    const s = liveTerms.get(id)
+    if (!s) return
+    liveTerms.delete(id)
+    notifyTermExit(s, { exitCode, ...(reason ? { reason } : {}) })
+    cliAgents.terminalHooks.handleTerminalClosed(id, exitCode, reason)
+  }
   const terminal = {
     api: {
       async open(cwd: string, _size?: { cols: number; rows: number }, agent?: Parameters<typeof captureLaunchConfigForTerminal>[1]) {
         const id = `t-${++termSeq}`
         const statusSettings = agent?.hooks ? `/tmp/${id}.settings.json` : undefined
-        liveTerms.set(id, { cwd, writes: [] })
+        liveTerms.set(id, {
+          cwd,
+          writes: [],
+          startupCommands: [],
+          hasOutput: !options?.deferRunWhenReady,
+          dataListeners: new Set(),
+          exitListeners: new Set(),
+        })
         const config = agent ? captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin') : null
         const registrationInput = agent
           ? {
@@ -122,16 +169,48 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
       },
       resize: () => {},
       close: (id: string) => {
-        if (!liveTerms.delete(id)) return
+        const s = liveTerms.get(id)
+        if (!s) return
+        liveTerms.delete(id)
+        notifyTermExit(s, { exitCode: null, reason: 'terminal_closed' })
         cliAgents.terminalHooks.handleTerminalClosed(id)
       },
       clipboardFiles: async () => [],
       stageSessionFiles: async (input: { prompt?: string }) => ({ attachments: [], prompt: input.prompt ?? '' }),
     },
     isLive: (id: string) => liveTerms.has(id),
-    runWhenReady: (id: string, command: string) => {
-      liveTerms.get(id)?.writes.push(`${command}\r`)
-      return () => undefined
+    runWhenReady: (id: string, command: string, opts?: { fallbackMs?: number; settleMs?: number }) => {
+      const s = liveTerms.get(id)
+      if (!s) {
+        return {
+          promise: Promise.reject(new Error('Terminal exited before the startup command could be written.')),
+          cancel: () => undefined,
+        }
+      }
+      return scheduleRunWhenReady(
+        {
+          hasOutput: s.hasOutput,
+          isLive: () => liveTerms.get(id) === s,
+          onData: (listener) => {
+            s.dataListeners.add(listener)
+            return () => {
+              s.dataListeners.delete(listener)
+            }
+          },
+          onExit: (listener) => {
+            s.exitListeners.add(listener)
+            return () => {
+              s.exitListeners.delete(listener)
+            }
+          },
+          write: (data) => {
+            s.startupCommands.push(command)
+            s.writes.push(data)
+          },
+        },
+        command,
+        opts,
+      )
     },
     writePrompt: async (id: string, text: string) => {
       const s = liveTerms.get(id)
@@ -141,7 +220,10 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
       return true
     },
     closeWithReason: (id: string, reason?: string) => {
-      if (!liveTerms.delete(id)) return false
+      const s = liveTerms.get(id)
+      if (!s) return false
+      liveTerms.delete(id)
+      notifyTermExit(s, { exitCode: null, ...(reason ? { reason } : {}) })
       cliAgents.terminalHooks.handleTerminalClosed(id, null, reason)
       return true
     },
@@ -190,8 +272,8 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
     eventBus,
     maxConcurrentPerBot: options?.maxConcurrentPerBot ?? 5,
     timings: {
-      runWhenReadyFallbackMs: 10,
-      runWhenReadySettleMs: 0,
+      runWhenReadyFallbackMs: options?.runWhenReadyFallbackMs ?? 10,
+      runWhenReadySettleMs: options?.runWhenReadySettleMs ?? 0,
       promptSubmitDelayMs: 0,
       resumeMessageReadyTimeoutMs: 50,
       resumeMessageFallbackDelayMs: 10,
@@ -227,6 +309,8 @@ async function setupToolPlatform(options?: { maxConcurrentPerBot?: number; recor
     audits,
     ctx,
     liveTerms,
+    emitTermOutput,
+    simulateTermExit,
     exec: (name: string, args: unknown) =>
       registry.executeTool(name, args, ctx, { recordAudit: (entry) => audits.push(entry) }),
   }
@@ -1022,5 +1106,154 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(omittedNoTask.isError).toBeFalsy()
     expect(omittedNoTask.text).not.toContain('Session name:')
     expect((omittedNoTask.details as { sessionName: string | null }).sessionName).toBeNull()
+  })
+
+  it('start_cli_agent waits for shell startup command write, surfaces startup exit errors, and wait_cli_agent/send_cli_agent_message handle SessionStart ready vs task completion coherently', async () => {
+    const h = await setupToolPlatform({
+      deferRunWhenReady: true,
+      runWhenReadyFallbackMs: 500,
+      runWhenReadySettleMs: 15,
+    })
+
+    // 1. start_cli_agent does NOT return until shell emits prompt output and startup command is written.
+    let startDone = false
+    const startPromise = h
+      .exec('start_cli_agent', {
+        repoPath: h.repoDir,
+        worktreePath: h.repoDir,
+        agent: 'antigravity',
+        task: 'Investigate startup timing',
+      })
+      .then((res) => {
+        startDone = true
+        return res
+      })
+
+    const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for test condition')
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    }
+
+    await waitUntil(() => h.liveTerms.size === 1)
+    expect(startDone).toBe(false)
+    const [[termId, termState]] = [...h.liveTerms.entries()]
+    expect(termState.startupCommands).toHaveLength(0)
+
+    // While starting, get_cli_agent reports starting lifecycle and send_cli_agent_message rejects with code 'starting'.
+    const startingAgentId = h.cliAgents.getAgentIdForTerminal(termId)!
+    const getWhileStarting = await h.exec('get_cli_agent', { cliAgentId: startingAgentId })
+    expect(getWhileStarting.isError).toBeFalsy()
+    expect(getWhileStarting.text).toContain('Lifecycle: starting | Live terminal: yes (starting)')
+    expect(getWhileStarting.details).toMatchObject({
+      lifecycle: 'starting',
+      startupState: 'starting',
+      live: true,
+    })
+
+    const sendWhileStarting = await h.exec('send_cli_agent_message', {
+      cliAgentId: startingAgentId,
+      text: 'Premature prompt',
+    })
+    expect(sendWhileStarting.isError).toBe(true)
+    expect(sendWhileStarting.details).toMatchObject({
+      code: 'starting',
+      lifecycle: 'starting',
+      startupState: 'starting',
+    })
+
+    // Emit shell output -> start_cli_agent writes command and resolves!
+    h.emitTermOutput(termId, '$ ')
+    const started = await startPromise
+    expect(started.isError).toBeFalsy()
+    expect(termState.startupCommands).toHaveLength(1)
+
+    // 2. Antigravity emits SessionStart ready -> wait_cli_agent(idle_or_ended) must NOT resolve at ready,
+    // while wait_cli_agent(status_change) DOES wake on startup transitions!
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(termId, {
+        status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-tool-152',
+        rawNote: { hookEventName: 'SessionStart', conversationId: 'agy-tool-152' },
+      })
+    }, 15)
+    const statusChangeWake = await h.exec('wait_cli_agent', {
+      cliAgentId: startingAgentId,
+      until: 'status_change',
+      timeoutSeconds: 5,
+    })
+    expect(statusChangeWake.isError).toBeFalsy()
+    expect(statusChangeWake.details).toMatchObject({
+      timedOut: false,
+      changed: true,
+      liveActivity: 'ready',
+      startupState: 'ready',
+      lifecycle: 'working',
+    })
+
+    // send_cli_agent_message still rejects while initial task is pending (even after SessionStart ready).
+    const sendAtReady = await h.exec('send_cli_agent_message', {
+      cliAgentId: startingAgentId,
+      text: 'Still too early',
+    })
+    expect(sendAtReady.isError).toBe(true)
+    expect(sendAtReady.details).toMatchObject({ code: 'busy', pendingInitialTask: true })
+
+    // wait_cli_agent(idle_or_ended) waits through SessionStart ready -> PreInvocation working -> Stop done!
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(termId, {
+        status: { activity: 'working', detail: 'On: Investigate startup timing', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-tool-152',
+        rawNote: { hookEventName: 'PreInvocation', conversationId: 'agy-tool-152', lastUserInput: 'Investigate startup timing' },
+      })
+    }, 15)
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(termId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-tool-152',
+        rawNote: { hookEventName: 'Stop', conversationId: 'agy-tool-152', fullyIdle: true },
+      })
+    }, 35)
+
+    const waitCompleted = await h.exec('wait_cli_agent', {
+      cliAgentId: startingAgentId,
+      until: 'idle_or_ended',
+      timeoutSeconds: 5,
+    })
+    expect(waitCompleted.isError).toBeFalsy()
+    expect(waitCompleted.details).toMatchObject({
+      timedOut: false,
+      lifecycle: 'idle',
+      liveActivity: 'done',
+    })
+
+    // 3. Shell exit before startup command write returns structured error containing cliAgentId & terminalId.
+    const failingStartPromise = h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Will fail on shell boot',
+    })
+    await waitUntil(() => [...h.liveTerms.keys()].some((id) => id !== termId))
+    const failingTermId = [...h.liveTerms.keys()].find((id) => id !== termId)!
+    const failingAgentId = h.cliAgents.getAgentIdForTerminal(failingTermId)!
+    h.simulateTermExit(failingTermId, 1, 'shell_died')
+
+    const failedStart = await failingStartPromise
+    expect(failedStart.isError).toBe(true)
+    expect(failedStart.text).toContain(failingAgentId)
+    expect(failedStart.text).toContain(failingTermId)
+    expect(failedStart.details).toMatchObject({
+      code: 'operation_failed',
+      cliAgentId: failingAgentId,
+      terminalId: failingTermId,
+      exitCode: 1,
+      exitReason: 'shell_died',
+    })
   })
 })

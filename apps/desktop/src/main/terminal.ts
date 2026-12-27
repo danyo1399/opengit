@@ -27,6 +27,23 @@ export const DEFAULT_PROMPT_SUBMIT_DELAY_MS = 40
  * to the interface, which draws it; what is typed there is written to the shell.
  */
 
+export interface SessionExitInfo {
+  exitCode?: number | null
+  signal?: number
+  reason?: string
+}
+
+export interface RunWhenReadyResult {
+  trigger: 'output' | 'fallback'
+}
+
+export interface RunWhenReadyHandle {
+  /** Resolves once the startup command has been written to the PTY; rejects on terminal exit or cancellation before write. */
+  promise: Promise<RunWhenReadyResult>
+  /** Cancel a pending startup write (also rejects `promise` if not yet written). */
+  cancel: () => void
+}
+
 interface Session {
   pty: IPty
   /** Output not sent yet. It goes out in batches, so a flood is not one message per byte. */
@@ -34,6 +51,8 @@ interface Session {
   timer: NodeJS.Timeout | null
   /** One-shot or active main-process listeners notified synchronously on PTY output. */
   dataListeners: Set<(data: string) => void>
+  /** Listeners notified synchronously if the terminal closes or exits before teardown completes. */
+  exitListeners: Set<(info: SessionExitInfo) => void>
   /** Pending timers (e.g. `runWhenReady` fallback/settle) cleared on close/exit. */
   cleanupTimers: Set<NodeJS.Timeout>
   /** Whether the shell has already emitted at least one byte of output (prompt ready). */
@@ -63,25 +82,39 @@ export function formatPtyPromptPayload(text: string): { payload: string; normali
  * Schedule `command` to be written into a live terminal once its shell prints
  * its first output (prompt ready), or after `fallbackMs` if the shell stays silent.
  * Waits `settleMs` after the trigger so the shell's line editor is ready to read.
+ *
+ * Returns a handle whose `promise` resolves once the command has actually been
+ * written and rejects if the terminal exits/tears down or `cancel()` is called
+ * before the write completes.
  */
 export function scheduleRunWhenReady(
   target: {
     hasOutput: boolean
     isLive: () => boolean
     onData: (listener: (data: string) => void) => () => void
+    onExit?: (listener: (info?: SessionExitInfo) => void) => () => void
     write: (data: string) => void
     trackTimer?: (timer: NodeJS.Timeout) => void
     untrackTimer?: (timer: NodeJS.Timeout) => void
   },
   command: string,
   options?: { fallbackMs?: number; settleMs?: number },
-): () => void {
+): RunWhenReadyHandle {
   const fallbackMs = Math.max(0, options?.fallbackMs ?? DEFAULT_RUN_WHEN_READY_FALLBACK_MS)
   const settleMs = Math.max(0, options?.settleMs ?? DEFAULT_RUN_WHEN_READY_SETTLE_MS)
-  let done = false
+  let triggered = false
+  let settled = false
   let fallbackTimer: NodeJS.Timeout | null = null
   let settleTimer: NodeJS.Timeout | null = null
   let unsubscribeData: (() => void) | null = null
+  let unsubscribeExit: (() => void) | null = null
+
+  let resolvePromise!: (value: RunWhenReadyResult) => void
+  let rejectPromise!: (reason: Error) => void
+  const promise = new Promise<RunWhenReadyResult>((resolve, reject) => {
+    resolvePromise = resolve
+    rejectPromise = reject
+  })
 
   const clearTracked = (timer: NodeJS.Timeout | null) => {
     if (!timer) return
@@ -89,28 +122,62 @@ export function scheduleRunWhenReady(
     target.untrackTimer?.(timer)
   }
 
-  const cancel = () => {
-    if (done) return
-    done = true
+  const cleanup = () => {
     clearTracked(fallbackTimer)
     fallbackTimer = null
     clearTracked(settleTimer)
     settleTimer = null
     unsubscribeData?.()
     unsubscribeData = null
+    unsubscribeExit?.()
+    unsubscribeExit = null
   }
 
-  const triggerWrite = () => {
-    if (done) return
-    done = true
+  const fail = (error: Error) => {
+    if (settled) return
+    settled = true
+    triggered = true
+    cleanup()
+    rejectPromise(error)
+  }
+
+  const exitError = (info?: SessionExitInfo): Error => {
+    const parts: string[] = []
+    if (info?.exitCode !== undefined && info.exitCode !== null) parts.push(`exit code ${info.exitCode}`)
+    if (info?.signal !== undefined) parts.push(`signal ${info.signal}`)
+    if (info?.reason) parts.push(`reason: ${info.reason}`)
+    const suffix = parts.length > 0 ? ` (${parts.join(', ')})` : ''
+    return new Error(`Terminal exited before the startup command could be written${suffix}.`)
+  }
+
+  const cancel = () => {
+    if (settled) return
+    fail(new Error('Startup command cancelled before write.'))
+  }
+
+  const triggerWrite = (trigger: 'output' | 'fallback') => {
+    if (triggered || settled) return
+    triggered = true
     clearTracked(fallbackTimer)
     fallbackTimer = null
     unsubscribeData?.()
     unsubscribeData = null
     const doWrite = () => {
       settleTimer = null
-      if (!target.isLive()) return
-      target.write(`${command}\r`)
+      if (settled) return
+      if (!target.isLive()) {
+        fail(exitError())
+        return
+      }
+      try {
+        target.write(`${command}\r`)
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)))
+        return
+      }
+      settled = true
+      cleanup()
+      resolvePromise({ trigger })
     }
     if (settleMs === 0) {
       doWrite()
@@ -123,21 +190,32 @@ export function scheduleRunWhenReady(
     target.trackTimer?.(settleTimer)
   }
 
+  if (!target.isLive()) {
+    fail(exitError())
+    return { promise, cancel }
+  }
+
+  if (target.onExit) {
+    unsubscribeExit = target.onExit((info) => {
+      fail(exitError(info))
+    })
+  }
+
   if (target.hasOutput) {
-    triggerWrite()
-    return cancel
+    triggerWrite('output')
+    return { promise, cancel }
   }
 
   unsubscribeData = target.onData(() => {
-    triggerWrite()
+    triggerWrite('output')
   })
   fallbackTimer = setTimeout(() => {
     if (fallbackTimer) target.untrackTimer?.(fallbackTimer)
     fallbackTimer = null
-    triggerWrite()
+    triggerWrite('fallback')
   }, fallbackMs)
   target.trackTimer?.(fallbackTimer)
-  return cancel
+  return { promise, cancel }
 }
 
 /**
@@ -271,7 +349,7 @@ export interface TerminalController {
   api: TerminalApi
   shutdown: () => void
   isLive: (id: string) => boolean
-  runWhenReady: (id: string, command: string, options?: { fallbackMs?: number; settleMs?: number }) => () => void
+  runWhenReady: (id: string, command: string, options?: { fallbackMs?: number; settleMs?: number }) => RunWhenReadyHandle
   writePrompt: (id: string, text: string, options?: { submitDelayMs?: number }) => Promise<boolean>
   closeWithReason: (id: string, reason?: string, options?: { broadcastExit?: boolean }) => boolean
 }
@@ -279,16 +357,28 @@ export interface TerminalController {
 /** The terminal API, and a way to end every shell, e.g. when the app quits. */
 export function createTerminalApi(options: CreateTerminalApiOptions = {}): TerminalController {
   const cliAgents = options.cliAgents
+  const notifyExitListeners = (session: Session, info: SessionExitInfo): void => {
+    if (session.exitListeners.size === 0) return
+    for (const listener of [...session.exitListeners]) {
+      try {
+        listener(info)
+      } catch {
+        // Ignore listener errors.
+      }
+    }
+  }
   const clearSessionTimers = (session: Session): void => {
     for (const timer of session.cleanupTimers) clearTimeout(timer)
     session.cleanupTimers.clear()
     session.dataListeners.clear()
+    session.exitListeners.clear()
   }
 
   const end = (id: string, force = false, reason?: string, broadcastExit = false): boolean => {
     const session = sessions.get(id)
     if (!session) return false
     sessions.delete(id)
+    notifyExitListeners(session, { exitCode: null, ...(reason ? { reason } : {}) })
     clearSessionTimers(session)
     flush(id, session)
     // Taken off the list first, the shell's exit is not reported: so what is kept for it goes here.
@@ -319,9 +409,14 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
     id: string,
     command: string,
     opts?: { fallbackMs?: number; settleMs?: number },
-  ): (() => void) => {
+  ): RunWhenReadyHandle => {
     const session = sessions.get(id)
-    if (!session) return () => undefined
+    if (!session) {
+      return {
+        promise: Promise.reject(new Error('Terminal exited before the startup command could be written.')),
+        cancel: () => undefined,
+      }
+    }
     return scheduleRunWhenReady(
       {
         hasOutput: session.hasOutput,
@@ -330,6 +425,12 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           session.dataListeners.add(listener)
           return () => {
             session.dataListeners.delete(listener)
+          }
+        },
+        onExit: (listener) => {
+          session.exitListeners.add(listener)
+          return () => {
+            session.exitListeners.delete(listener)
           }
         },
         write: (data) => {
@@ -410,6 +511,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           pending: [],
           timer: null,
           dataListeners: new Set(),
+          exitListeners: new Set(),
           cleanupTimers: new Set(),
           hasOutput: false,
         }
@@ -461,6 +563,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           if (!sessions.has(id)) return
           log.info('terminal shell exited', { id, exitCode, signal })
           sessions.delete(id)
+          notifyExitListeners(session, { exitCode: exitCode ?? null, signal })
           clearSessionTimers(session)
           flush(id, session)
           closeAgentStatus(id)
@@ -468,7 +571,7 @@ export function createTerminalApi(options: CreateTerminalApiOptions = {}): Termi
           broadcast('terminal:exit', { id, exitCode })
         })
         if (agent?.startupCommand?.trim()) {
-          runWhenReady(id, agent.startupCommand.trim())
+          void runWhenReady(id, agent.startupCommand.trim()).promise.catch(() => undefined)
         }
         return {
           id,

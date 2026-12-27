@@ -75,7 +75,10 @@ afterEach(async () => {
 })
 
 /** Fake in-memory terminal controller that feeds `CliAgentTerminalHooks` and captures PTY writes. */
-function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgentsService>) {
+function createFakeTerminalController(
+  cliAgents: ReturnType<typeof createCliAgentsService>,
+  options?: { deferRunWhenReady?: boolean },
+) {
   let seq = 0
   const sessions = new Map<
     string,
@@ -85,11 +88,37 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
       startupCommands: string[]
       hasOutput: boolean
       dataListeners: Set<(data: string) => void>
+      exitListeners: Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>
     }
   >()
 
+  const notifyExit = (
+    session: {
+      exitListeners: Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>
+      dataListeners: Set<(data: string) => void>
+    },
+    info: { exitCode?: number | null; signal?: number; reason?: string },
+  ) => {
+    for (const listener of [...session.exitListeners]) listener(info)
+    session.exitListeners.clear()
+    session.dataListeners.clear()
+  }
+
   return {
     sessions,
+    emitOutput(id: string, data: string) {
+      const s = sessions.get(id)
+      if (!s) return
+      s.hasOutput = true
+      for (const listener of [...s.dataListeners]) listener(data)
+    },
+    simulateExit(id: string, exitCode: number | null, reason?: string) {
+      const s = sessions.get(id)
+      if (!s) return
+      sessions.delete(id)
+      notifyExit(s, { exitCode, ...(reason ? { reason } : {}) })
+      cliAgents.terminalHooks.handleTerminalClosed(id, exitCode, reason)
+    },
     api: {
       async open(cwd: string, _size?: { cols: number; rows: number }, agent?: Parameters<typeof captureLaunchConfigForTerminal>[1]) {
         const id = `term-${++seq}`
@@ -98,8 +127,9 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
           cwd,
           writes: [] as string[],
           startupCommands: [] as string[],
-          hasOutput: false,
+          hasOutput: !options?.deferRunWhenReady,
           dataListeners: new Set<(data: string) => void>(),
+          exitListeners: new Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>(),
         }
         sessions.set(id, session)
         let cliAgentId: string | undefined
@@ -138,7 +168,10 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
       },
       resize() {},
       close(id: string) {
-        if (!sessions.delete(id)) return
+        const s = sessions.get(id)
+        if (!s) return
+        sessions.delete(id)
+        notifyExit(s, { exitCode: null, reason: 'terminal_closed' })
         cliAgents.terminalHooks.handleTerminalClosed(id)
       },
       clipboardFiles: async () => [],
@@ -148,13 +181,38 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
       }),
     },
     isLive: (id: string) => sessions.has(id),
-    runWhenReady(id: string, command: string) {
+    runWhenReady(id: string, command: string, opts?: { fallbackMs?: number; settleMs?: number }) {
       const s = sessions.get(id)
-      if (s) {
-        s.startupCommands.push(command)
-        s.writes.push(`${command}\r`)
+      if (!s) {
+        return {
+          promise: Promise.reject(new Error('Terminal exited before the startup command could be written.')),
+          cancel: () => undefined,
+        }
       }
-      return () => undefined
+      return scheduleRunWhenReady(
+        {
+          hasOutput: s.hasOutput,
+          isLive: () => sessions.get(id) === s,
+          onData: (listener) => {
+            s.dataListeners.add(listener)
+            return () => {
+              s.dataListeners.delete(listener)
+            }
+          },
+          onExit: (listener) => {
+            s.exitListeners.add(listener)
+            return () => {
+              s.exitListeners.delete(listener)
+            }
+          },
+          write: (data) => {
+            s.startupCommands.push(command)
+            s.writes.push(data)
+          },
+        },
+        command,
+        opts,
+      )
     },
     async writePrompt(id: string, text: string) {
       const s = sessions.get(id)
@@ -166,7 +224,10 @@ function createFakeTerminalController(cliAgents: ReturnType<typeof createCliAgen
       return true
     },
     closeWithReason(id: string, reason?: string) {
-      if (!sessions.delete(id)) return false
+      const s = sessions.get(id)
+      if (!s) return false
+      sessions.delete(id)
+      notifyExit(s, { exitCode: null, ...(reason ? { reason } : {}) })
       cliAgents.terminalHooks.handleTerminalClosed(id, null, reason)
       return true
     },
@@ -178,13 +239,22 @@ async function createRuntimeHarness(options?: {
   installedAgents?: string[]
   maxConcurrentPerBot?: number
   repoDir?: string
+  deferRunWhenReady?: boolean
+  timings?: {
+    runWhenReadyFallbackMs?: number
+    runWhenReadySettleMs?: number
+    promptSubmitDelayMs?: number
+    resumeMessageReadyTimeoutMs?: number
+    resumeMessageFallbackDelayMs?: number
+    teardownGraceMs?: number
+  }
 }) {
   const dataDir = await makeTempDir('opengit-runtime-data-')
   const repo = options?.repoDir ? { dir: options.repoDir, remoteDir: '' } : await createGitRepo()
   const eventBus = createEventBus()
   const cliAgents = createCliAgentsService({ dataDir: () => dataDir, eventBus })
   cliAgents.open()
-  const terminal = createFakeTerminalController(cliAgents)
+  const terminal = createFakeTerminalController(cliAgents, { deferRunWhenReady: options?.deferRunWhenReady })
   const repos = new RepoManager(() => undefined)
   const git = createGitApi({ repos, onProgress: () => undefined })
   const repoPins = createRepoPinsStore({ dataDir: () => dataDir })
@@ -215,6 +285,7 @@ async function createRuntimeHarness(options?: {
     listAgents: async () => [
       { id: 'claude', name: 'Claude Code', command: 'claude', available: installedSet.has('claude') },
       { id: 'codex', name: 'Codex', command: 'codex', available: installedSet.has('codex') },
+      { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', available: installedSet.has('antigravity') },
       { id: 'pi', name: 'pi', command: 'pi', available: installedSet.has('pi') },
     ],
     agentPlugins: async () => [
@@ -269,11 +340,12 @@ async function createRuntimeHarness(options?: {
     platform: 'darwin',
     maxConcurrentPerBot: options?.maxConcurrentPerBot ?? 5,
     timings: {
-      runWhenReadyFallbackMs: 20,
-      runWhenReadySettleMs: 0,
-      promptSubmitDelayMs: 0,
-      resumeMessageReadyTimeoutMs: 100,
-      resumeMessageFallbackDelayMs: 20,
+      runWhenReadyFallbackMs: options?.timings?.runWhenReadyFallbackMs ?? 20,
+      runWhenReadySettleMs: options?.timings?.runWhenReadySettleMs ?? 0,
+      promptSubmitDelayMs: options?.timings?.promptSubmitDelayMs ?? 0,
+      resumeMessageReadyTimeoutMs: options?.timings?.resumeMessageReadyTimeoutMs ?? 100,
+      resumeMessageFallbackDelayMs: options?.timings?.resumeMessageFallbackDelayMs ?? 20,
+      ...(options?.timings?.teardownGraceMs !== undefined ? { teardownGraceMs: options.timings.teardownGraceMs } : {}),
     },
   })
 
@@ -326,10 +398,10 @@ describe('PTY prompt formatting & main-side scheduleRunWhenReady', () => {
     expect(injected.payload).toBe('\x1b[200~Line 1\nrm -rf /\nLine 2\x1b[201~')
   })
 
-  it('runs startup command after first PTY output or fallback timeout and cancels on teardown', async () => {
+  it('runs startup command after first PTY output or fallback timeout, supports cancel (including during settle), and rejects on terminal exit before write', async () => {
     const writes: string[] = []
     let listener: ((data: string) => void) | null = null
-    scheduleRunWhenReady(
+    const outputHandle = scheduleRunWhenReady(
       {
         hasOutput: false,
         isLive: () => true,
@@ -342,16 +414,17 @@ describe('PTY prompt formatting & main-side scheduleRunWhenReady', () => {
         write: (d) => writes.push(d),
       },
       'claude "hello"',
-      { fallbackMs: 500, settleMs: 10 },
+      { fallbackMs: 500, settleMs: 15 },
     )
     expect(writes).toHaveLength(0)
     listener!('% ')
-    await new Promise((r) => setTimeout(r, 30))
+    const outputRes = await outputHandle.promise
+    expect(outputRes).toEqual({ trigger: 'output' })
     expect(writes).toEqual(['claude "hello"\r'])
 
     // Fallback timeout path when shell emits nothing.
     const fallbackWrites: string[] = []
-    scheduleRunWhenReady(
+    const fallbackHandle = scheduleRunWhenReady(
       {
         hasOutput: false,
         isLive: () => true,
@@ -361,24 +434,58 @@ describe('PTY prompt formatting & main-side scheduleRunWhenReady', () => {
       'codex "fallback"',
       { fallbackMs: 25, settleMs: 0 },
     )
-    await new Promise((r) => setTimeout(r, 50))
+    const fallbackRes = await fallbackHandle.promise
+    expect(fallbackRes).toEqual({ trigger: 'fallback' })
     expect(fallbackWrites).toEqual(['codex "fallback"\r'])
 
-    // Cancellation stops write.
+    // Cancellation stops write and rejects cleanly (including during settle window).
     const cancelledWrites: string[] = []
-    const cancel = scheduleRunWhenReady(
+    let settleListener: ((data: string) => void) | null = null
+    const cancelHandle = scheduleRunWhenReady(
       {
         hasOutput: false,
         isLive: () => true,
-        onData: () => () => undefined,
+        onData: (fn) => {
+          settleListener = fn
+          return () => {
+            settleListener = null
+          }
+        },
         write: (d) => cancelledWrites.push(d),
       },
       'never-run',
-      { fallbackMs: 20, settleMs: 0 },
+      { fallbackMs: 200, settleMs: 40 },
     )
-    cancel()
-    await new Promise((r) => setTimeout(r, 40))
+    settleListener!('% ')
+    cancelHandle.cancel()
+    await expect(cancelHandle.promise).rejects.toThrow(/cancelled/i)
+    await new Promise((r) => setTimeout(r, 60))
     expect(cancelledWrites).toEqual([])
+
+    // Terminal exit before write rejects cleanly without hanging.
+    let exitListener: ((info?: { exitCode?: number | null; reason?: string }) => void) | null = null
+    let alive = true
+    const exitWrites: string[] = []
+    const exitHandle = scheduleRunWhenReady(
+      {
+        hasOutput: false,
+        isLive: () => alive,
+        onData: () => () => undefined,
+        onExit: (fn) => {
+          exitListener = fn
+          return () => {
+            exitListener = null
+          }
+        },
+        write: (d) => exitWrites.push(d),
+      },
+      'never-written',
+      { fallbackMs: 5_000, settleMs: 10 },
+    )
+    alive = false
+    exitListener!({ exitCode: 127, reason: 'shell_missing' })
+    await expect(exitHandle.promise).rejects.toThrow(/exit code 127.*shell_missing/)
+    expect(exitWrites).toEqual([])
   })
 })
 
@@ -1233,6 +1340,464 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(omittedNoTask.sessionName).toBeNull()
     expect(omittedNoTask.config?.sessionName).toBeNull()
     expect(h.terminal.sessions.get(omittedNoTask.terminalId)?.startupCommands[0] ?? '').not.toContain('--name')
+  })
+})
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for test condition')
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+
+describe('Issue #152 startup waiting, pending initial task turn, and non-hook wait semantics', () => {
+  it('awaits delayed PTY output and silent-shell fallback before startSession returns, tracks starting phase, and surfaces shell exit before write with cliAgentId/terminalId', async () => {
+    const h = await createRuntimeHarness({
+      deferRunWhenReady: true,
+      timings: {
+        runWhenReadyFallbackMs: 80,
+        runWhenReadySettleMs: 15,
+      },
+    })
+
+    // 1. Delayed PTY output: startSession must NOT resolve until PTY emits output + settle writes startupCommand.
+    let resolved = false
+    const startPromise = h.runtime
+      .startSession({
+        repoPath: h.repo.dir,
+        worktreePath: h.repo.dir,
+        agent: 'claude',
+        task: 'Wait for shell output',
+        origin: 'bot',
+        launchedByBotId: 'bot-startup',
+      })
+      .then((res) => {
+        resolved = true
+        return res
+      })
+
+    // Wait until terminal is opened (before PTY output arrives).
+    await waitUntil(() => h.terminal.sessions.size === 1)
+    expect(resolved).toBe(false)
+    expect(h.terminal.sessions.size).toBe(1)
+    const [[termId, termSession]] = [...h.terminal.sessions.entries()]
+    expect(termSession.startupCommands).toHaveLength(0)
+
+    const inFlightAgentId = h.cliAgents.getAgentIdForTerminal(termId)!
+    expect(inFlightAgentId).toBeTruthy()
+    expect(h.runtime.getLiveInfo(inFlightAgentId)).toMatchObject({
+      live: true,
+      terminalId: termId,
+      startupState: 'starting',
+      pendingTurn: true,
+    })
+    // Before startup command is issued, persisted status is NOT ordinary 'working' task execution,
+    // and sendMessage rejects with code 'starting'.
+    const preWriteRecord = await h.cliAgents.cliAgentsApi.get(inFlightAgentId)
+    expect(preWriteRecord?.status).toBe('idle')
+    await expect(h.runtime.sendMessage(inFlightAgentId, 'Too early')).rejects.toMatchObject({
+      code: 'starting',
+      details: expect.objectContaining({
+        cliAgentId: inFlightAgentId,
+        lifecycle: 'starting',
+        startupState: 'starting',
+      }),
+    })
+
+    // Now emit shell prompt output -> after settleMs, startup command is written and startSession resolves.
+    h.terminal.emitOutput(termId, '% ')
+    const started = await startPromise
+    expect(resolved).toBe(true)
+    expect(started.cliAgentId).toBe(inFlightAgentId)
+    expect(termSession.startupCommands).toHaveLength(1)
+    expect(h.runtime.getLiveInfo(started.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      pendingTurn: true,
+    })
+
+    // 2. Silent shell fallback: no output arrives -> waits for fallbackMs + settleMs before writing and resolving.
+    const t0 = Date.now()
+    const fallbackStarted = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Silent shell fallback task',
+      origin: 'bot',
+      launchedByBotId: 'bot-startup',
+    })
+    const elapsed = Date.now() - t0
+    expect(elapsed).toBeGreaterThanOrEqual(70)
+    expect(h.terminal.sessions.get(fallbackStarted.terminalId)?.startupCommands).toHaveLength(1)
+
+    // 3. Shell exits before startup command is written -> clear startup error including cliAgentId, terminalId, exit details.
+    const exitStartPromise = h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Shell exits before command',
+      origin: 'bot',
+      launchedByBotId: 'bot-startup',
+    })
+    await waitUntil(() =>
+      [...h.terminal.sessions.keys()].some((id) => id !== started.terminalId && id !== fallbackStarted.terminalId),
+    )
+    const newTermId = [...h.terminal.sessions.keys()].find((id) => id !== started.terminalId && id !== fallbackStarted.terminalId)!
+    const exitingAgentId = h.cliAgents.getAgentIdForTerminal(newTermId)!
+    h.terminal.simulateExit(newTermId, 126, 'shell_exec_error')
+
+    await expect(exitStartPromise).rejects.toMatchObject({
+      code: 'operation_failed',
+      message: expect.stringContaining(exitingAgentId),
+      details: expect.objectContaining({
+        cliAgentId: exitingAgentId,
+        terminalId: newTermId,
+        exitCode: 126,
+        exitReason: 'shell_exec_error',
+      }),
+    })
+    expect(h.runtime.getLiveInfo(exitingAgentId).live).toBe(false)
+  })
+
+  it('prevents waitSession(idle_or_ended) from resolving on boot-time SessionStart ready, resolves after working -> done, times out while working, and resolves promptly on pre-working auth failure or exit', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude', 'antigravity'] })
+
+    // 1. Hook sequence: SessionStart ready -> PreInvocation working -> Stop done
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'antigravity',
+      task: 'Implement feature 152',
+      origin: 'bot',
+      launchedByBotId: 'bot-152',
+    })
+
+    // Fire SessionStart ready BEFORE task starts: waitSession(idle_or_ended) must NOT resolve!
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+      agentName: 'Antigravity CLI',
+      sessionId: 'agy-152-1',
+      rawNote: { hookEventName: 'SessionStart', conversationId: 'agy-152-1' },
+    })
+
+    // sendMessage must STILL reject because initial task has not completed yet.
+    await expect(h.runtime.sendMessage(started.cliAgentId, 'Follow-up too soon')).rejects.toMatchObject({
+      code: 'busy',
+      details: expect.objectContaining({ pendingInitialTask: true }),
+    })
+
+    // Short wait at SessionStart ready must time out (not false-resolve!).
+    const waitAtReady = await h.runtime.waitSession(started.cliAgentId, {
+      timeoutMs: 35,
+      until: 'idle_or_ended',
+    })
+    expect(waitAtReady.timedOut).toBe(true)
+    expect(waitAtReady.lifecycle).toBe('working')
+    expect(waitAtReady.liveActivity).toBe('ready')
+
+    // Now start waitSession while PreInvocation -> Stop happens asynchronously.
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: { activity: 'working', detail: 'On: Implement feature 152', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-152-1',
+        rawNote: { hookEventName: 'PreInvocation', conversationId: 'agy-152-1', lastUserInput: 'Implement feature 152' },
+      })
+    }, 15)
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-152-1',
+        rawNote: { hookEventName: 'Stop', conversationId: 'agy-152-1', fullyIdle: true },
+      })
+    }, 45)
+
+    const waitedDone = await h.runtime.waitSession(started.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedDone.timedOut).toBe(false)
+    expect(waitedDone.lifecycle).toBe('idle')
+    expect(waitedDone.liveActivity).toBe('done')
+    expect(waitedDone.recentTurnCompletions.at(-1)?.status).toBe('done')
+
+    // Subsequent wait on an already-idle completed session resolves immediately.
+    const waitedIdleAgain = await h.runtime.waitSession(started.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedIdleAgain.timedOut).toBe(false)
+    expect(waitedIdleAgain.lifecycle).toBe('idle')
+
+    // Follow-up sendMessage now succeeds and causes an immediate waitSession to wait for follow-up completion.
+    const sent = await h.runtime.sendMessage(started.cliAgentId, 'Run tests now')
+    expect(sent.accepted).toBe(true)
+    expect(sent.status).toBe('working')
+
+    const followUpTimedOut = await h.runtime.waitSession(started.cliAgentId, {
+      timeoutMs: 30,
+      until: 'idle_or_ended',
+    })
+    expect(followUpTimedOut.timedOut).toBe(true)
+    expect(followUpTimedOut.lifecycle).toBe('working')
+
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(started.terminalId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-152-1',
+        rawNote: { hookEventName: 'Stop', conversationId: 'agy-152-1', fullyIdle: true },
+      })
+    }, 15)
+    const followUpDone = await h.runtime.waitSession(started.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(followUpDone.timedOut).toBe(false)
+    expect(followUpDone.lifecycle).toBe('idle')
+    expect(followUpDone.liveActivity).toBe('done')
+
+    // 2. Startup/auth failure hook BEFORE working (e.g. oauth_org_not_allowed) resolves promptly!
+    const authFail = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'antigravity',
+      task: 'Task hitting auth failure',
+      origin: 'bot',
+      launchedByBotId: 'bot-152',
+    })
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(authFail.terminalId, {
+        status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-auth-fail',
+        rawNote: { hookEventName: 'SessionStart', conversationId: 'agy-auth-fail' },
+      })
+    }, 10)
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(authFail.terminalId, {
+        status: { activity: 'failed', detail: 'oauth_org_not_allowed', at: Date.now() },
+        agentName: 'Antigravity CLI',
+        sessionId: 'agy-auth-fail',
+        rawNote: {
+          hookEventName: 'Stop',
+          conversationId: 'agy-auth-fail',
+          terminationReason: 'error',
+          error: 'oauth_org_not_allowed',
+          fullyIdle: true,
+        },
+      })
+    }, 25)
+
+    const waitedAuthFail = await h.runtime.waitSession(authFail.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedAuthFail.timedOut).toBe(false)
+    expect(waitedAuthFail.lifecycle).toBe('idle')
+    expect(waitedAuthFail.liveActivity).toBe('failed')
+    expect(waitedAuthFail.activity).toContain('oauth_org_not_allowed')
+    expect(waitedAuthFail.recentTurnCompletions.at(-1)).toMatchObject({
+      status: 'failed',
+      error: 'oauth_org_not_allowed',
+    })
+
+    // 3. Process exit before working resolves promptly as ended with exitCode!
+    const crashStart = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Process crashes on boot',
+      origin: 'bot',
+      launchedByBotId: 'bot-152',
+    })
+    setTimeout(() => {
+      h.terminal.simulateExit(crashStart.terminalId, 1, 'auth_failed')
+    }, 20)
+    const waitedCrash = await h.runtime.waitSession(crashStart.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedCrash.timedOut).toBe(false)
+    expect(waitedCrash.lifecycle).toBe('ended')
+    expect(waitedCrash.exitCode).toBe(1)
+    expect(waitedCrash.exitReason).toBe('auth_failed')
+  })
+
+  it('handles interactive no-task launch, status_change startup wakeups, resume-with-message readiness gating, and non-hook transcript turn_completed', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude', 'codex'] })
+
+    // 1. Interactive launch without a task: rejects sendMessage while booting, wakes status_change,
+    // resolves idle_or_ended on SessionStart ready, and accepts sendMessage afterwards.
+    const interactive = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      origin: 'bot',
+      launchedByBotId: 'bot-interactive',
+    })
+    expect(h.runtime.getLiveInfo(interactive.cliAgentId)).toMatchObject({
+      startupState: 'booting',
+      pendingTurn: false,
+    })
+    await expect(h.runtime.sendMessage(interactive.cliAgentId, 'Hello early')).rejects.toMatchObject({
+      code: 'starting',
+      details: expect.objectContaining({ lifecycle: 'starting', startupState: 'booting' }),
+    })
+
+    // status_change wakes on SessionStart ready transition.
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(interactive.terminalId, {
+        status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-interactive-1',
+        rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-interactive-1' },
+      })
+    }, 15)
+    const wokeStartup = await h.runtime.waitSession(interactive.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'status_change',
+    })
+    expect(wokeStartup.timedOut).toBe(false)
+    expect(wokeStartup.changed).toBe(true)
+    expect(wokeStartup.lifecycle).toBe('idle')
+    expect(wokeStartup.liveActivity).toBe('ready')
+    expect(wokeStartup.startupState).toBe('ready')
+
+    // idle_or_ended now resolves immediately as idle/ready.
+    const interactiveIdle = await h.runtime.waitSession(interactive.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(interactiveIdle.timedOut).toBe(false)
+    expect(interactiveIdle.lifecycle).toBe('idle')
+    expect(interactiveIdle.liveActivity).toBe('ready')
+
+    // sendMessage now succeeds!
+    const sentInteractive = await h.runtime.sendMessage(interactive.cliAgentId, 'Start auditing')
+    expect(sentInteractive.accepted).toBe(true)
+    expect(sentInteractive.status).toBe('working')
+
+    // 2. Resume with initial message waits for real SessionStart ready hook before writing message!
+    await h.runtime.stopSession(interactive.cliAgentId)
+    const hResume = await createRuntimeHarness({
+      installedAgents: ['claude'],
+      timings: { resumeMessageReadyTimeoutMs: 2_000, resumeMessageFallbackDelayMs: 500 },
+    })
+    const baseSess = await hResume.runtime.startSession({
+      repoPath: hResume.repo.dir,
+      worktreePath: hResume.repo.dir,
+      agent: 'claude',
+      origin: 'bot',
+      launchedByBotId: 'bot-resume',
+    })
+    hResume.cliAgents.handleHookNote(baseSess.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-resume-ready',
+    })
+    await hResume.runtime.stopSession(baseSess.cliAgentId)
+
+    let resumeResolved = false
+    const resumePromise = hResume.runtime
+      .resumeSession({
+        cliAgentId: baseSess.cliAgentId,
+        message: 'Deliver only after ready',
+        origin: 'bot',
+        launchedByBotId: 'bot-resume',
+      })
+      .then((res) => {
+        resumeResolved = true
+        return res
+      })
+
+    await waitUntil(() => {
+      const tid = hResume.cliAgents.getTerminalIdForAgent(baseSess.cliAgentId)
+      return Boolean(tid && hResume.terminal.sessions.get(tid)?.startupCommands.length)
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    // Must still be waiting for SessionStart ready — NOT written immediately!
+    expect(resumeResolved).toBe(false)
+    const resumeTermId = hResume.cliAgents.getTerminalIdForAgent(baseSess.cliAgentId)!
+    const resumeTerm = hResume.terminal.sessions.get(resumeTermId)!
+    expect(resumeTerm.writes.some((w) => w.includes('Deliver only after ready'))).toBe(false)
+
+    // Emit SessionStart ready -> resume writes message and resolves promptly!
+    hResume.cliAgents.handleHookNote(resumeTermId, {
+      status: { activity: 'ready', detail: 'Waiting for a task', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-resume-ready',
+      rawNote: { hook_event_name: 'SessionStart', source: 'resume', session_id: 'claude-resume-ready' },
+    })
+    const resumed = await resumePromise
+    expect(resumed.messageSent).toBe(true)
+    expect(resumeTerm.writes.some((w) => w.includes('Deliver only after ready'))).toBe(true)
+
+    // 3. Non-hook harness (codex without status hooks) resolves waitSession via transcript turn_completed!
+    const codexTranscript = path.join(h.dataDir, 'codex-session.jsonl')
+    await fs.writeFile(
+      codexTranscript,
+      `${JSON.stringify({
+        timestamp: '2026-12-27T01:00:00Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run codex check' }] },
+      })}\n`,
+    )
+    const codexStart = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'codex',
+      task: 'Run codex check',
+      origin: 'bot',
+      launchedByBotId: 'bot-codex',
+    })
+    // Register transcript path with a metadata-only hook note (no status field -> simulates non-hook transcript capture).
+    h.cliAgents.handleHookNote(codexStart.terminalId, {
+      agentName: 'Codex',
+      sessionId: 'codex-sess-1',
+      rawNote: { transcript_path: codexTranscript, session_id: 'codex-sess-1' },
+    })
+    await h.cliAgents.syncAgentTranscript(codexStart.cliAgentId)
+
+    // While turn is not yet completed in transcript, waitSession does NOT falsely resolve!
+    const codexStillRunning = await h.runtime.waitSession(codexStart.cliAgentId, {
+      timeoutMs: 35,
+      until: 'idle_or_ended',
+    })
+    expect(codexStillRunning.timedOut).toBe(true)
+    expect(codexStillRunning.lifecycle).toBe('working')
+
+    // Append assistant response + task_complete to transcript -> sync commits agent_turn_completed -> waitSession resolves!
+    setTimeout(() => {
+      void fs
+        .appendFile(
+          codexTranscript,
+          [
+            JSON.stringify({
+              timestamp: '2026-12-27T01:00:05Z',
+              type: 'response_item',
+              payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Codex finished cleanly.' }] },
+            }),
+            JSON.stringify({
+              timestamp: '2026-12-27T01:00:06Z',
+              type: 'event_msg',
+              payload: { type: 'task_complete', turn_id: 'codex-turn-1' },
+            }),
+          ].join('\n') + '\n',
+        )
+        .then(() => h.cliAgents.syncAgentTranscript(codexStart.cliAgentId))
+    }, 20)
+
+    const codexDone = await h.runtime.waitSession(codexStart.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(codexDone.timedOut).toBe(false)
+    expect(codexDone.lifecycle).toBe('idle')
+    expect(codexDone.liveActivity).toBe('done')
+    expect(codexDone.recentMessages.some((m) => m.role === 'assistant' && m.text.includes('Codex finished cleanly.'))).toBe(true)
+    expect(codexDone.recentTurnCompletions.at(-1)).toMatchObject({ status: 'done' })
   })
 })
 

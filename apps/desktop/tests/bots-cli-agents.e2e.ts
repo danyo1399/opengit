@@ -209,23 +209,29 @@ if (!isResume) {
 fireHook('SessionStart', { source: isResume ? 'resume' : 'startup' })
 
 if (!isResume && initialPrompt) {
-  appendLine({
-    uuid: 'u-' + (++msgSeq),
-    type: 'user',
-    timestamp: new Date().toISOString(),
-    message: { role: 'user', content: initialPrompt },
-  })
-  fireHook('UserPromptSubmit', { prompt: initialPrompt })
-  if (!initialPrompt.includes('HOLD_UNTIL_STOP')) {
-    const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
+  // Realistic startup pause between SessionStart(ready) and UserPromptSubmit(working)
+  // so wait_cli_agent must ignore boot-time ready and wait for the initial task turn.
+  setTimeout(() => {
     appendLine({
-      uuid: 'a-' + (++msgSeq),
-      type: 'assistant',
+      uuid: 'u-' + (++msgSeq),
+      type: 'user',
       timestamp: new Date().toISOString(),
-      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+      message: { role: 'user', content: initialPrompt },
     })
-    fireHook('Stop', { last_assistant_message: reply })
-  }
+    fireHook('UserPromptSubmit', { prompt: initialPrompt })
+    if (!initialPrompt.includes('HOLD_UNTIL_STOP')) {
+      setTimeout(() => {
+        const reply = 'E2E_INITIAL_DONE: ' + initialPrompt
+        appendLine({
+          uuid: 'a-' + (++msgSeq),
+          type: 'assistant',
+          timestamp: new Date().toISOString(),
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] },
+        })
+        fireHook('Stop', { last_assistant_message: reply })
+      }, 120)
+    }
+  }, 200)
 } else {
   fireHook('Stop', { last_assistant_message: isResume ? 'E2E_RESUMED_READY' : 'E2E_INTERACTIVE_READY' })
 }
@@ -315,14 +321,8 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
           }
         }
         if (turnStep === 3) {
-          if (!lastTool.includes('E2E_INITIAL_DONE:')) {
-            return {
-              type: 'tool_call',
-              id: `tc-3-retry-${Date.now()}`,
-              name: 'wait_cli_agent',
-              args: { cliAgentId: worktreeAgentId, timeoutSeconds: 20 },
-            }
-          }
+          // Issue #152: the very first wait_cli_agent must wait through SessionStart(ready) -> UserPromptSubmit -> Stop
+          // and return the completed initial turn without false-resolving early!
           toolResults.push({ step: 'wait_initial', text: lastTool })
           turnStep = 4
           return { type: 'tool_call', id: 'tc-4', name: 'get_cli_agent', args: { cliAgentId: worktreeAgentId } }
@@ -487,6 +487,8 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(byStep.get('list_initial')).toContain('claude (Claude Code)')
     expect(byStep.get('start_worktree')).toContain('Session name: Bot Widget Build')
     expect(byStep.get('start_worktree')).toContain("--name 'Bot Widget Build'")
+    expect(byStep.get('wait_initial')).toContain('timedOut=false')
+    expect(byStep.get('wait_initial')).toContain('E2E_INITIAL_DONE: Build initial widget')
     expect(byStep.get('get_agent')).toContain('Session name: Bot Widget Build')
     expect(byStep.get('get_agent')).toContain('Origin: bot')
     expect(byStep.get('get_agent')).toContain('model: sonnet')
