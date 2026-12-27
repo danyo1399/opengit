@@ -82,6 +82,7 @@ import {
   formatQueuedOriginLabel,
   moveBotGroupInOrder,
   reorderBotGroupIds,
+  transcriptHasMessageId,
   type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
@@ -1407,6 +1408,7 @@ function BotChatPanel({
   const defaultModel = useRemoteBots((state) => state.defaultModel)
   const defaultReasoningEffort = useRemoteBots((state) => state.defaultReasoningEffort)
   const transcript = useRemoteBots((state) => state.transcripts[bot.id] ?? null)
+  const transcriptPagination = useRemoteBots((state) => state.transcriptPagination[bot.id] ?? null)
   const botModel = useRemoteBots((state) => (bot.id in state.botModels ? state.botModels[bot.id] : bot.resolvedModel))
   const botReasoning = useRemoteBots((state) => state.botReasoningEfforts[bot.id])
   const loadingBotId = useRemoteBots((state) => state.loadingBotId)
@@ -1423,6 +1425,9 @@ function BotChatPanel({
 
   const {
     showList,
+    loadOlderMessages,
+    loadMessagesAround,
+    loadLatestMessages,
     setBotPinned,
     markRead,
     sendPrompt,
@@ -1467,7 +1472,14 @@ function BotChatPanel({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const searchSeqRef = useRef(0)
+  const jumpSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
+  const pendingPrependAnchorRef = useRef<{
+    botId: string
+    scrollHeightBefore: number
+    scrollTopBefore: number
+    prevItemsLength: number
+  } | null>(null)
   const activeSubViewRef = useRef(activeSubView)
   activeSubViewRef.current = activeSubView
   const prevSubViewRef = useRef(activeSubView)
@@ -1477,8 +1489,17 @@ function BotChatPanel({
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
 
-  const { pinned, isPinned, scheduleScroll, scrollToBottom, restore: restoreScroll, handleScroll, handleWheel } =
-    useTranscriptAutoScroll(scrollerRef)
+  const {
+    pinned,
+    isPinned,
+    setPinned,
+    scheduleScroll,
+    scrollToBottom,
+    restore: restoreScroll,
+    adjustForPrepend,
+    handleScroll,
+    handleWheel,
+  } = useTranscriptAutoScroll(scrollerRef)
 
   const releaseUploadPreviews = (items: readonly PendingUpload[]) => {
     for (const item of items) {
@@ -1489,7 +1510,10 @@ function BotChatPanel({
   useEffect(() => {
     isComposingRef.current = false
     savedScrollRef.current = null
+    pendingPrependAnchorRef.current = null
+    jumpSeqRef.current++
     setActiveSubView('chat')
+    setPendingJumpId(null)
     setMenuOpen(false)
     setPinsOpen(false)
     setSearchOpen(false)
@@ -1593,20 +1617,78 @@ function BotChatPanel({
     [isPinned],
   )
 
-  const jumpToMessage = useCallback((messageId: string) => {
-    const container = scrollerRef.current
-    if (!container) return
-    const escaped =
-      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-        ? CSS.escape(messageId)
-        : messageId.replace(/"/g, '\\"')
-    const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
-    if (!target) return
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setHighlightedId(messageId)
-    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
-  }, [])
+  const scrollAndHighlightMessage = useCallback(
+    (messageId: string): boolean => {
+      const container = scrollerRef.current
+      if (!container) return false
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(messageId)
+          : messageId.replace(/"/g, '\\"')
+      const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      if (!target) return false
+      setPinned(false)
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setHighlightedId(messageId)
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+      return true
+    },
+    [setPinned],
+  )
+
+  const handleLoadOlder = useCallback(() => {
+    const el = scrollerRef.current
+    const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
+    if (el && currentTranscript) {
+      pendingPrependAnchorRef.current = {
+        botId: bot.id,
+        scrollHeightBefore: el.scrollHeight,
+        scrollTopBefore: el.scrollTop,
+        prevItemsLength: currentTranscript.items.length,
+      }
+    }
+    setPinned(false)
+    void loadOlderMessages(bot.id).then((ok) => {
+      if (!ok && pendingPrependAnchorRef.current?.botId === bot.id) {
+        pendingPrependAnchorRef.current = null
+      }
+    })
+  }, [bot.id, loadOlderMessages, setPinned])
+
+  const handleJumpToLatest = useCallback(() => {
+    if (useRemoteBots.getState().transcriptPagination[bot.id]?.hasNewer) {
+      void loadLatestMessages(bot.id).then((ok) => {
+        if (ok && botIdRef.current === bot.id) {
+          requestAnimationFrame(() => scrollToBottom())
+        }
+      })
+    } else {
+      scrollToBottom()
+    }
+  }, [bot.id, loadLatestMessages, scrollToBottom])
+
+  const jumpToMessage = useCallback(
+    (messageId: string) => {
+      if (activeSubViewRef.current === 'chat' && scrollAndHighlightMessage(messageId)) {
+        return
+      }
+      const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
+      if (transcriptHasMessageId(currentTranscript, messageId)) {
+        setPendingJumpId(messageId)
+        return
+      }
+      const numericId = parseNumericMessageId(messageId)
+      if (numericId === null) return
+      const seq = ++jumpSeqRef.current
+      setPinned(false)
+      void loadMessagesAround(bot.id, numericId).then((loaded) => {
+        if (!loaded || jumpSeqRef.current !== seq || botIdRef.current !== bot.id) return
+        setPendingJumpId(messageId)
+      })
+    },
+    [bot.id, loadMessagesAround, scrollAndHighlightMessage, setPinned],
+  )
 
   const jumpFromOverlay = useCallback(
     (messageId: number) => {
@@ -1616,13 +1698,20 @@ function BotChatPanel({
       if (activeSubViewRef.current !== 'chat') {
         savedScrollRef.current = null
         setActiveSubView('chat')
-        setPendingJumpId(id)
-      } else {
-        jumpToMessage(id)
       }
+      jumpToMessage(id)
     },
     [jumpToMessage],
   )
+
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current
+    if (!anchor || anchor.botId !== bot.id || !transcript) return
+    if (transcript.items.length > anchor.prevItemsLength) {
+      pendingPrependAnchorRef.current = null
+      adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+    }
+  }, [transcript?.items, bot.id, adjustForPrepend])
 
   useLayoutEffect(() => {
     const prev = prevSubViewRef.current
@@ -1638,24 +1727,38 @@ function BotChatPanel({
     }
   }, [activeSubView, bot.id, pendingJumpId, restoreScroll, scrollToBottom])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!pendingJumpId || activeSubView !== 'chat') return
-    const frame = requestAnimationFrame(() => {
-      jumpToMessage(pendingJumpId)
+    const targetId = pendingJumpId
+    if (scrollAndHighlightMessage(targetId)) {
       setPendingJumpId(null)
+      return
+    }
+    const frame = requestAnimationFrame(() => {
+      if (scrollAndHighlightMessage(targetId)) {
+        setPendingJumpId(null)
+      } else {
+        const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
+        if (!transcriptHasMessageId(currentTranscript, targetId)) {
+          setPendingJumpId(null)
+        }
+      }
     })
     return () => cancelAnimationFrame(frame)
-  }, [pendingJumpId, activeSubView, jumpToMessage])
+  }, [pendingJumpId, activeSubView, transcript?.items, bot.id, scrollAndHighlightMessage])
 
   useEffect(() => {
+    if (pendingPrependAnchorRef.current) return
+    if (transcriptPagination?.hasNewer) return
     scheduleScroll()
-  }, [transcript, scheduleScroll])
+  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
 
   const showThinkingAndTools = bot.settings.showThinkingAndTools
 
   useEffect(() => {
+    if (transcriptPagination?.hasNewer) return
     scheduleScroll({ checkIfUnpinned: true })
-  }, [showThinkingAndTools, bot.id, scheduleScroll])
+  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, scheduleScroll])
 
   const { entries: visibleItems, hiddenCount } = useMemo(
     () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_PROJECTION),
@@ -2131,6 +2234,37 @@ function BotChatPanel({
                 </div>
               ) : null}
 
+              {transcriptPagination?.hasMore && (
+                <div className="rw-load-older" data-testid="bot-load-older">
+                  <button
+                    type="button"
+                    className="rw-load-older__btn"
+                    data-testid="bot-load-older-btn"
+                    disabled={
+                      transcriptPagination.loadingOlder ||
+                      transcriptPagination.loadingAround ||
+                      transcriptPagination.loadingLatest
+                    }
+                    aria-busy={transcriptPagination.loadingOlder || undefined}
+                    onClick={handleLoadOlder}
+                  >
+                    {transcriptPagination.loadingOlder ? (
+                      <>
+                        <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
+                        <span>Loading older messages…</span>
+                      </>
+                    ) : (
+                      <span>Load older messages</span>
+                    )}
+                  </button>
+                  {transcriptPagination.error && (
+                    <div className="rw-load-older__error" role="alert" data-testid="bot-load-older-error">
+                      {transcriptPagination.error}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {visibleItems.map(({ item, index, showThinking }) => {
                 const hasAttachments =
                   (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
@@ -2179,17 +2313,45 @@ function BotChatPanel({
               ) : null}
             </div>
 
-            {!pinned && (
+            {transcriptPagination?.hasNewer ? (
+              <div className="rw-jump-latest" data-testid="bot-jump-to-latest-banner">
+                <span className="rw-jump-latest__label">
+                  {transcriptPagination.liveUpdatesPending
+                    ? 'Viewing older messages · New activity'
+                    : 'Viewing older messages'}
+                </span>
+                <button
+                  type="button"
+                  className="rw-jump-latest__btn"
+                  data-testid="bot-jump-to-latest-btn"
+                  disabled={transcriptPagination.loadingLatest}
+                  aria-busy={transcriptPagination.loadingLatest || undefined}
+                  onClick={handleJumpToLatest}
+                >
+                  {transcriptPagination.loadingLatest ? (
+                    <>
+                      <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
+                      <span>Loading…</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDown className="rw-icon-xs" aria-hidden />
+                      <span>Jump to latest</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : !pinned ? (
               <button
                 type="button"
                 className="rw-scroll-bottom"
                 aria-label="Scroll to latest"
                 data-testid="bot-scroll-bottom"
-                onClick={scrollToBottom}
+                onClick={handleJumpToLatest}
               >
                 <ArrowDown className="rw-icon" aria-hidden />
               </button>
-            )}
+            ) : null}
           </div>
 
           {queuedMessages.length > 0 && (

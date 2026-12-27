@@ -552,6 +552,11 @@ describe('Remote Access: mobile web interface E2E', () => {
           openCount++
           return detail
         },
+        listMessagesPage: async () => ({
+          items: detail.transcript.items,
+          page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail.transcript.items.length },
+        }),
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async (_botId, queueId) => {
           steered.push(queueId)
@@ -833,6 +838,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => makeDetail(),
+        listMessagesPage: async () => ({
+          items: makeDetail().transcript.items,
+          page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: makeDetail().transcript.items.length },
+        }),
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -1253,6 +1263,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => makeDetail(),
+        listMessagesPage: async () => ({
+          items: makeDetail().transcript.items,
+          page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: makeDetail().transcript.items.length },
+        }),
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -1634,6 +1649,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => bot,
         delete: async () => undefined,
         open: async () => detail,
+        listMessagesPage: async () => ({
+          items: detail.transcript.items,
+          page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail.transcript.items.length },
+        }),
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -2138,6 +2158,14 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => longBot,
         delete: async () => undefined,
         open: async (id) => makeDetail(botsById.get(id) ?? longBot),
+        listMessagesPage: async (id) => {
+          const d = makeDetail(botsById.get(id) ?? longBot)
+          return {
+            items: d.transcript.items,
+            page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: d.transcript.items.length },
+          }
+        },
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -2563,6 +2591,14 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => zoomBot,
         delete: async () => undefined,
         open: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
+        listMessagesPage: async (id) => {
+          const d = makeDetail(botsById.get(id) ?? zoomBot)
+          return {
+            items: d.transcript.items,
+            page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: d.transcript.items.length },
+          }
+        },
+        getMessagesAround: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -3084,6 +3120,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => pwaBot,
         delete: async () => undefined,
         open: async () => detail(),
+        listMessagesPage: async () => ({
+          items: detail().transcript.items,
+          page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail().transcript.items.length },
+        }),
+        getMessagesAround: async () => null,
         prompt: async (_botId, text) => {
           promptTexts.push(text)
           if (promptTexts.length === 1) {
@@ -4505,6 +4546,14 @@ describe('Remote Access: mobile web interface E2E', () => {
         setBotGroup: async () => composerBot,
         delete: async () => undefined,
         open: async (botId) => detailFor(botId),
+        listMessagesPage: async (botId) => {
+          const d = detailFor(botId)
+          return {
+            items: d.transcript.items,
+            page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: d.transcript.items.length },
+          }
+        },
+        getMessagesAround: async () => null,
         prompt: async (botId, text) => {
           sentPrompts.push({ botId, text })
           const userId = String(nextId++)

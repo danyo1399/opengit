@@ -289,6 +289,20 @@ function makeMockBots(homeDir: string) {
     ),
     delete: vi.fn(async () => undefined),
     open: vi.fn(async () => detail),
+    listMessagesPage: vi.fn(async () => ({
+      items: detail.transcript.items,
+      page: { hasMore: false, hasNewer: false, oldestMessageId: 1, newestMessageId: 1, loadedCount: detail.transcript.items.length },
+      busy: false,
+    })),
+    getMessagesAround: vi.fn(async (_botId, messageId) =>
+      messageId === 1
+        ? {
+            items: detail.transcript.items,
+            page: { hasMore: false, hasNewer: false, oldestMessageId: 1, newestMessageId: 1, loadedCount: detail.transcript.items.length },
+            busy: false,
+          }
+        : null,
+    ),
     prompt: vi.fn(async () => undefined),
     steerQueued: vi.fn(async () => undefined),
     removeQueued: vi.fn(async () => undefined),

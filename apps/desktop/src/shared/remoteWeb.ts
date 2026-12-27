@@ -25,6 +25,8 @@ import {
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotSummary,
+  type BotTranscriptPageMeta,
+  type BotTranscriptPageResult,
   type BotsDatabaseDegradedInfo,
 } from './bots'
 import type { McpServerRecord } from './mcp'
@@ -157,6 +159,7 @@ export interface RemoteWebBotListResponse {
 export interface RemoteWebBotDetailResponse {
   bot: RemoteWebBotSummary
   transcript: AgentTranscript
+  transcriptPage?: BotTranscriptPageMeta
   model: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
@@ -377,6 +380,20 @@ export function sanitizeTranscriptForWeb(transcript: AgentTranscript, botId: str
     items: transcript.items.map((item) => sanitizeTranscriptItemForWeb(item, botId)),
     ...(transcript.queued?.length
       ? { queued: transcript.queued.map((item) => sanitizeQueuedMessageForWeb(item, botId)) }
+      : {}),
+  }
+}
+
+/** Sanitize a paginated `BotTranscriptPageResult` so no local filesystem paths leak over Remote Web HTTP APIs. */
+export function sanitizeTranscriptPageForWeb(
+  result: BotTranscriptPageResult,
+  botId: string,
+): BotTranscriptPageResult {
+  return {
+    ...result,
+    items: result.items.map((item) => sanitizeTranscriptItemForWeb(item, botId)),
+    ...(result.queued?.length
+      ? { queued: result.queued.map((item) => sanitizeQueuedMessageForWeb(item, botId)) }
       : {}),
   }
 }

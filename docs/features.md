@@ -352,6 +352,14 @@ background-job wakes, system wakes, and steers with ack-on-dispatch semantics,
 base64/inline-free payloads rebuilt at dispatch, startup FIFO auto-drain across
 restarts, non-live blocked no-model queued dock hydration with origin/age/remove
 and Steer gating, and Desktop Bots list queued-count badges),
+`apps/desktop/tests/bots-transcript-pagination.e2e.ts` (keyset-paginated
+transcript hydration over `(bot_id, id)` returning only the latest bounded page
+of 100 persisted items on initial open with `transcriptPage` cursor metadata,
+max 200 items per page, lazy **Load older messages** prepending without
+duplicates while preserving DOM node keys and scroll position, bounded
+around-window loading for unloaded search-result and pinned-message jumps with
+**Jump to latest** recovery, and live streaming appends after paging),
+`apps/desktop/tests/bot-transcript-pagination.unit.ts`,
 `apps/desktop/tests/bot-inbox.unit.ts`,
 `apps/desktop/tests/bot-routines.unit.ts`,
 `apps/desktop/tests/bot-attachments.unit.ts`,
@@ -410,6 +418,12 @@ Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/remote-web-inbox.e2e.ts` (durable per-bot inbox queued dock
 hydration for non-live/blocked bots, Bots list queued-count badges, live SSE
 updates on Remove and Steer, reconnect hydration, and zero CSP violations),
+`apps/desktop/tests/remote-web-transcript-pagination.e2e.ts` (keyset-paginated
+latest-page HTTP detail hydration, sanitized `/api/bots/:id/messages` and
+`/api/bots/:id/messages/around/:messageId` routes, lazy **Load older messages**
+prepend preserving scroll and keys, around-window search and pin jumps with
+**Jump to latest**, live SSE streaming after paging, and zero CSP violations on
+mobile and desktop viewports),
 `apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 

@@ -63,6 +63,7 @@ import {
   sanitizeErrorForWeb,
   sanitizeMcpServersForWeb,
   sanitizeTranscriptForWeb,
+  sanitizeTranscriptPageForWeb,
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebGenerateKeyResult,
@@ -1426,6 +1427,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           const body: RemoteWebBotDetailResponse = {
             bot: sanitizeBotSummaryForWeb(detail.bot),
             transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
+            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
             model: detail.model,
             reasoningEffort: detail.reasoningEffort,
             models: detail.models,
@@ -1734,6 +1736,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           {
             bot: sanitizeBotSummaryForWeb(detail.bot),
             transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
+            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
             model: detail.model,
             reasoningEffort: detail.reasoningEffort,
             models: detail.models,
@@ -1768,6 +1771,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           {
             bot: sanitizeBotSummaryForWeb(detail.bot),
             transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
+            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
             model: detail.model,
             reasoningEffort: detail.reasoningEffort,
             models: detail.models,
@@ -2257,21 +2261,81 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         }
       }
 
-      // Message search: GET /api/bots/:botId/messages/search?q=...&limit=...
-      if (segments.length === 5 && sub === 'messages' && segments[4] === 'search') {
-        if (method !== 'GET') {
-          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+      // Paginated transcript messages:
+      // - GET /api/bots/:botId/messages?beforeMessageId=...&limit=...
+      // - GET /api/bots/:botId/messages/around/:messageId?limit=...
+      // - GET /api/bots/:botId/messages/search?q=...&limit=...
+      if (sub === 'messages') {
+        const parsePositiveIntParam = (raw: string | null, name: string): number | undefined => {
+          if (raw === null || raw === '') return undefined
+          if (!/^\d+$/.test(raw)) {
+            throw new HttpError(400, `${name} must be a positive integer.`)
+          }
+          const num = Number(raw)
+          if (!Number.isSafeInteger(num) || num <= 0) {
+            throw new HttpError(400, `${name} must be a positive integer.`)
+          }
+          return num
+        }
+
+        if (segments.length === 4) {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          const beforeMessageId = parsePositiveIntParam(searchParams.get('beforeMessageId'), 'beforeMessageId')
+          const limit = parsePositiveIntParam(searchParams.get('limit'), 'limit')
+          const pageResult = await options.bots.listMessagesPage(botId, {
+            ...(beforeMessageId !== undefined ? { beforeMessageId } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+          sendJson(res, 200, sanitizeTranscriptPageForWeb(pageResult, botId), responseHeaders)
           return
         }
-        const query = searchParams.get('q') ?? searchParams.get('query') ?? ''
-        const rawLimit = searchParams.get('limit')
-        const parsedLimit = rawLimit ? Number(rawLimit) : undefined
-        const hits = await options.bots.searchMessages(botId, {
-          query,
-          ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
-        })
-        sendJson(res, 200, { hits }, responseHeaders)
-        return
+
+        if (segments.length === 6 && segments[4] === 'around') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          let rawTarget: string
+          try {
+            rawTarget = decodeURIComponent(segments[5])
+          } catch {
+            throw new HttpError(400, 'Invalid message ID.')
+          }
+          const targetMessageId = parsePositiveIntParam(rawTarget, 'messageId')
+          if (targetMessageId === undefined) {
+            throw new HttpError(400, 'messageId must be a positive integer.')
+          }
+          const limit = parsePositiveIntParam(searchParams.get('limit'), 'limit')
+          const pageResult = await options.bots.getMessagesAround(
+            botId,
+            targetMessageId,
+            limit !== undefined ? { limit } : undefined,
+          )
+          if (!pageResult) {
+            throw new HttpError(404, 'Message not found.')
+          }
+          sendJson(res, 200, sanitizeTranscriptPageForWeb(pageResult, botId), responseHeaders)
+          return
+        }
+
+        if (segments.length === 5 && segments[4] === 'search') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          const query = searchParams.get('q') ?? searchParams.get('query') ?? ''
+          const rawLimit = searchParams.get('limit')
+          const parsedLimit = rawLimit ? Number(rawLimit) : undefined
+          const hits = await options.bots.searchMessages(botId, {
+            query,
+            ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+          })
+          sendJson(res, 200, { hits }, responseHeaders)
+          return
+        }
       }
     }
 

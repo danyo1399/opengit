@@ -2711,3 +2711,99 @@
 .og-bots__routine-action-btn--danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
+
+/* Transcript pagination: Load older messages & Jump to latest banner */
+.og-bots__load-older {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 0 10px;
+}
+
+.og-bots__load-older-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.og-bots__load-older-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.og-bots__load-older-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.og-bots__load-older-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.og-bots__load-older-error {
+  font-size: var(--font-size-xs);
+  color: var(--danger);
+  text-align: center;
+}
+
+.og-bots__jump-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 5px 8px 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-md, 0 4px 12px rgba(0, 0, 0, 0.25));
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__jump-latest-label {
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-bots__jump-latest-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel));
+  color: var(--text-strong);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.og-bots__jump-latest-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 26%, var(--bg-panel));
+}
+
+.og-bots__jump-latest-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}

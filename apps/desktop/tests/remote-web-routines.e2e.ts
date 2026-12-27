@@ -178,6 +178,11 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
       setBotGroup: async () => makeBotSummary(),
       delete: async () => undefined,
       open: async () => makeDetail(),
+      listMessagesPage: async () => ({
+        items: makeDetail().transcript.items,
+        page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: 0 },
+      }),
+      getMessagesAround: async () => null,
       prompt: async () => undefined,
       steerQueued: async () => undefined,
       removeQueued: async () => undefined,

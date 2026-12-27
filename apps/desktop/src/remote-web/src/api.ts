@@ -11,6 +11,9 @@ import type {
   BotMessagePin,
   BotMessageSearchHit,
   BotSettingsPatch,
+  BotTranscriptAroundOptions,
+  BotTranscriptPageOptions,
+  BotTranscriptPageResult,
   CreateBotInput,
   UpdateBotInput,
 } from '@shared/bots'
@@ -458,6 +461,42 @@ export const remoteApi = {
       `/api/bots/${encodeURIComponent(botId)}/messages/search?${params.toString()}`,
     )
     return res.hits
+  },
+
+  listMessagesPage(botId: string, options?: BotTranscriptPageOptions): Promise<BotTranscriptPageResult> {
+    const params = new URLSearchParams()
+    if (options?.beforeMessageId !== undefined) {
+      params.set('beforeMessageId', String(options.beforeMessageId))
+    }
+    if (options?.limit !== undefined) {
+      params.set('limit', String(options.limit))
+    }
+    const qs = params.toString()
+    return requestJson<BotTranscriptPageResult>(
+      `/api/bots/${encodeURIComponent(botId)}/messages${qs ? `?${qs}` : ''}`,
+    )
+  },
+
+  async getMessagesAround(
+    botId: string,
+    messageId: number,
+    options?: BotTranscriptAroundOptions,
+  ): Promise<BotTranscriptPageResult | null> {
+    const params = new URLSearchParams()
+    if (options?.limit !== undefined) {
+      params.set('limit', String(options.limit))
+    }
+    const qs = params.toString()
+    try {
+      return await requestJson<BotTranscriptPageResult>(
+        `/api/bots/${encodeURIComponent(botId)}/messages/around/${encodeURIComponent(String(messageId))}${qs ? `?${qs}` : ''}`,
+      )
+    } catch (cause) {
+      if (cause instanceof RemoteApiError && cause.status === 404) {
+        return null
+      }
+      throw cause
+    }
   },
 
   async listRoutines(botId: string): Promise<{ routines: BotRoutine[]; timezone: string }> {

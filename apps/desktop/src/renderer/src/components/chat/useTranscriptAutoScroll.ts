@@ -36,6 +36,8 @@ export interface AutoScrollController {
   scrollToBottom: () => void
   /** Restore a saved scroll position and pinned state (e.g. after remounting the scroller). */
   restore: (snapshot: AutoScrollSnapshot) => void
+  /** Preserve the current viewport position after older items are prepended above it. */
+  adjustForPrepend: (scrollHeightBefore: number, scrollTopBefore: number) => void
   handleScroll: () => void
   handleWheel: (deltaY: number) => void
   dispose: () => void
@@ -154,6 +156,24 @@ export function createAutoScrollController(options: {
       setPinned(atBottom)
     },
 
+    adjustForPrepend(scrollHeightBefore, scrollTopBefore) {
+      cancelPendingFrame()
+      const el = options.getElement()
+      if (!el) {
+        setPinned(false)
+        return
+      }
+      const scrollHeightAfter = el.scrollHeight
+      const clientHeight = el.clientHeight
+      const delta = Math.max(0, scrollHeightAfter - scrollHeightBefore)
+      const maxScroll = Math.max(0, scrollHeightAfter - clientHeight)
+      const baseTop = Number.isFinite(scrollTopBefore) ? Math.max(0, scrollTopBefore) : 0
+      const targetScrollTop = Math.max(0, Math.min(baseTop + delta, maxScroll))
+      el.scrollTop = targetScrollTop
+      lastScrollTop = targetScrollTop
+      setPinned(false)
+    },
+
     handleScroll() {
       const el = options.getElement()
       if (!el) return
@@ -202,6 +222,11 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
   )
   const scrollToBottom = useCallback(() => controller.scrollToBottom(), [controller])
   const restore = useCallback((snapshot: AutoScrollSnapshot) => controller.restore(snapshot), [controller])
+  const adjustForPrepend = useCallback(
+    (scrollHeightBefore: number, scrollTopBefore: number) =>
+      controller.adjustForPrepend(scrollHeightBefore, scrollTopBefore),
+    [controller],
+  )
   const handleScroll = useCallback(() => controller.handleScroll(), [controller])
   const handleWheel = useCallback((deltaY: number) => controller.handleWheel(deltaY), [controller])
 
@@ -212,6 +237,7 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     scheduleScroll,
     scrollToBottom,
     restore,
+    adjustForPrepend,
     handleScroll,
     handleWheel,
   }

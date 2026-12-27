@@ -6,8 +6,11 @@ import { parse as parseYaml } from 'yaml'
 import type {
   AgentAttachment,
   AgentAttachmentKind,
+  AgentChatEvent,
   AgentModelInfo,
+  AgentQueuedMessage,
   AgentTranscript,
+  AgentTranscriptItem,
   MessageChainMeta,
   MessageOrigin,
   MessageQuote,
@@ -1433,9 +1436,261 @@ export interface BotListInfo {
   degraded?: BotsDatabaseDegradedInfo | null
 }
 
+export const BOT_TRANSCRIPT_MIN_PAGE_SIZE = 1
+export const BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE = 100
+export const BOT_TRANSCRIPT_MAX_PAGE_SIZE = 200
+
+/** Keyset pagination cursor metadata for a bot's loaded transcript window. */
+export interface BotTranscriptPageMeta {
+  /** True when older persisted messages exist before `oldestMessageId`. */
+  hasMore: boolean
+  /** True when newer persisted messages exist after `newestMessageId` (e.g. viewing an older jump window). */
+  hasNewer: boolean
+  /** Oldest persisted SQLite message row ID in this page/window, or `null` when empty. */
+  oldestMessageId: number | null
+  /** Newest persisted SQLite message row ID in this page/window, or `null` when empty. */
+  newestMessageId: number | null
+  /** Number of persisted transcript items in this page/window. */
+  loadedCount: number
+}
+
+export const EMPTY_BOT_TRANSCRIPT_PAGE_META: BotTranscriptPageMeta = {
+  hasMore: false,
+  hasNewer: false,
+  oldestMessageId: null,
+  newestMessageId: null,
+  loadedCount: 0,
+}
+
+/** Query options for keyset-paginated transcript reads (`latest` or `beforeMessageId`). */
+export interface BotTranscriptPageOptions {
+  /** Return persisted items strictly older than this message ID (ordered ascending). */
+  beforeMessageId?: number
+  /** Bounded page size (default 100, clamped to 1..200). */
+  limit?: number
+}
+
+/** Query options for loading a bounded transcript window centered around a target message ID. */
+export interface BotTranscriptAroundOptions {
+  /** Bounded window size (default 100, clamped to 1..200). */
+  limit?: number
+}
+
+/** Paginated transcript slice returned by Desktop IPC and Remote Web APIs. */
+export interface BotTranscriptPageResult {
+  items: AgentTranscriptItem[]
+  page: BotTranscriptPageMeta
+  /** Live session busy state when the returned window reaches the live tail (`hasNewer === false`). */
+  busy?: boolean
+  activityStartedAt?: number
+  queued?: AgentQueuedMessage[]
+}
+
+/** Client-side per-bot transcript pagination state held by Desktop and Remote Web stores. */
+export interface BotTranscriptPaginationState extends BotTranscriptPageMeta {
+  loadingOlder: boolean
+  loadingAround: boolean
+  loadingLatest: boolean
+  error: string | null
+  /** True when live streaming/message events arrived while viewing a detached historical window (`hasNewer === true`). */
+  liveUpdatesPending: boolean
+}
+
+/** Clamp a requested transcript page size to `[1, BOT_TRANSCRIPT_MAX_PAGE_SIZE]`. */
+export function clampTranscriptPageLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE
+  }
+  const rounded = Math.floor(limit)
+  if (rounded < BOT_TRANSCRIPT_MIN_PAGE_SIZE) return BOT_TRANSCRIPT_MIN_PAGE_SIZE
+  if (rounded > BOT_TRANSCRIPT_MAX_PAGE_SIZE) return BOT_TRANSCRIPT_MAX_PAGE_SIZE
+  return rounded
+}
+
+function parsePositiveIntId(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null
+  const num = Number(raw)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
+/** Infer fallback pagination metadata from a transcript when a caller/mock omits `transcriptPage`. */
+export function inferTranscriptPageMeta(transcript: AgentTranscript | null | undefined): BotTranscriptPageMeta {
+  const items = transcript?.items ?? []
+  if (items.length === 0) return { ...EMPTY_BOT_TRANSCRIPT_PAGE_META }
+  let oldest: number | null = null
+  let newest: number | null = null
+  for (const item of items) {
+    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') {
+      const id = parsePositiveIntId(item.id)
+      if (id !== null) {
+        if (oldest === null || id < oldest) oldest = id
+        if (newest === null || id > newest) newest = id
+      }
+    }
+  }
+  return {
+    hasMore: false,
+    hasNewer: false,
+    oldestMessageId: oldest,
+    newestMessageId: newest,
+    loadedCount: items.length,
+  }
+}
+
+/** Build initial client pagination state from `BotDetail.transcriptPage` (or transcript fallback). */
+export function initialBotTranscriptPaginationState(
+  meta?: BotTranscriptPageMeta | null,
+  transcript?: AgentTranscript | null,
+): BotTranscriptPaginationState {
+  const base = meta ?? inferTranscriptPageMeta(transcript)
+  return {
+    hasMore: Boolean(base.hasMore),
+    hasNewer: Boolean(base.hasNewer),
+    oldestMessageId: base.oldestMessageId ?? null,
+    newestMessageId: base.newestMessageId ?? null,
+    loadedCount: Math.max(0, Math.floor(base.loadedCount ?? 0)),
+    loadingOlder: false,
+    loadingAround: false,
+    loadingLatest: false,
+    error: null,
+    liveUpdatesPending: false,
+  }
+}
+
+/** Stable deduplication key for a persisted transcript item, or `null` if unpersisted/keyless. */
+export function transcriptItemDedupKey(item: AgentTranscriptItem): string | null {
+  switch (item.kind) {
+    case 'user':
+      return item.id ? `user:${item.id}` : null
+    case 'assistant':
+      return item.id ? `assistant:${item.id}` : null
+    case 'notice':
+      return item.id ? `notice:${item.id}` : null
+    case 'tool':
+      return item.id ? `tool:${item.id}` : null
+    case 'approval':
+      return item.requestId ? `approval:${item.requestId}` : null
+  }
+}
+
+/**
+ * Prepend older transcript items before `existing` without duplicating already-loaded items,
+ * preserving exact object references of all items in `existing`.
+ */
+export function prependOlderTranscriptItems(
+  existing: readonly AgentTranscriptItem[],
+  older: readonly AgentTranscriptItem[],
+): { items: AgentTranscriptItem[]; addedCount: number } {
+  if (older.length === 0) {
+    return { items: existing as AgentTranscriptItem[], addedCount: 0 }
+  }
+  const seen = new Set<string>()
+  for (const item of existing) {
+    const key = transcriptItemDedupKey(item)
+    if (key) seen.add(key)
+  }
+  const toPrepend: AgentTranscriptItem[] = []
+  for (const item of older) {
+    const key = transcriptItemDedupKey(item)
+    if (key) {
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
+    toPrepend.push(item)
+  }
+  if (toPrepend.length === 0) {
+    return { items: existing as AgentTranscriptItem[], addedCount: 0 }
+  }
+  return {
+    items: [...toPrepend, ...existing],
+    addedCount: toPrepend.length,
+  }
+}
+
+/** Merge pagination metadata after prepending an older page into the current window. */
+export function mergeOlderTranscriptPageState(
+  current: BotTranscriptPaginationState,
+  olderMeta: BotTranscriptPageMeta,
+  addedCount: number,
+  receivedCount: number,
+): BotTranscriptPaginationState {
+  const nextOldest =
+    olderMeta.oldestMessageId !== null
+      ? current.oldestMessageId === null
+        ? olderMeta.oldestMessageId
+        : Math.min(current.oldestMessageId, olderMeta.oldestMessageId)
+      : current.oldestMessageId
+  const nextNewest =
+    current.newestMessageId !== null ? current.newestMessageId : olderMeta.newestMessageId
+  return {
+    ...current,
+    hasMore: receivedCount === 0 ? false : Boolean(olderMeta.hasMore),
+    oldestMessageId: nextOldest,
+    newestMessageId: nextNewest,
+    loadedCount: current.loadedCount + addedCount,
+    loadingOlder: false,
+    error: null,
+  }
+}
+
+/** Advance pagination cursors when live persisted events append to an anchored latest window (`hasNewer === false`). */
+export function applyLiveEventsToPaginationState(
+  current: BotTranscriptPaginationState,
+  events: readonly AgentChatEvent[],
+  existingItemCount?: number,
+): BotTranscriptPaginationState {
+  let oldest = current.oldestMessageId
+  let newest = current.newestMessageId
+  let changed = false
+  for (const event of events) {
+    if (event.type === 'user' || event.type === 'message_end' || event.type === 'notice') {
+      const id = parsePositiveIntId(event.messageId)
+      if (id !== null) {
+        if (oldest === null || id < oldest) {
+          oldest = id
+          changed = true
+        }
+        if (newest === null || id > newest) {
+          newest = id
+          changed = true
+        }
+      }
+    }
+  }
+  const nextLoadedCount =
+    existingItemCount !== undefined && existingItemCount > current.loadedCount
+      ? existingItemCount
+      : current.loadedCount
+  if (!changed && nextLoadedCount === current.loadedCount) return current
+  return {
+    ...current,
+    oldestMessageId: oldest,
+    newestMessageId: newest,
+    loadedCount: nextLoadedCount,
+  }
+}
+
+/** Check whether a target persisted message ID is present in the currently loaded transcript window. */
+export function transcriptHasMessageId(
+  transcript: AgentTranscript | null | undefined,
+  messageId: string | number,
+): boolean {
+  if (!transcript || transcript.items.length === 0) return false
+  const target = String(messageId)
+  if (!target) return false
+  for (const item of transcript.items) {
+    if ((item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') && item.id === target) {
+      return true
+    }
+  }
+  return false
+}
+
 export interface BotDetail {
   bot: BotSummary
   transcript: AgentTranscript
+  /** Keyset pagination metadata for the initial latest transcript page in `transcript`. */
+  transcriptPage?: BotTranscriptPageMeta
   model: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]

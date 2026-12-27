@@ -14,10 +14,15 @@ import {
   type AgentTranscript,
 } from '@shared/agentChat'
 import {
+  applyLiveEventsToPaginationState,
   defaultBotBuiltinGroupCollapseState,
+  initialBotTranscriptPaginationState,
   isBuiltinBotGroupId,
+  mergeOlderTranscriptPageState,
+  prependOlderTranscriptItems,
   sortBotGroups,
   sortBotSummariesForList,
+  transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
   type BotDetail,
@@ -25,6 +30,7 @@ import {
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotSummary,
+  type BotTranscriptPaginationState,
   type BotsDatabaseDegradedInfo,
   type CreateBotInput,
   type MessageQuote,
@@ -57,6 +63,8 @@ export interface BotStoreState {
   defaultReasoningEffort: AiReasoningEffort
   /** Hydrated & live-updated transcripts keyed by `botId`. */
   transcripts: Record<string, AgentTranscript>
+  /** Keyset pagination state for each opened bot's loaded transcript window. */
+  transcriptPagination: Record<string, BotTranscriptPaginationState>
   /** Resolved effective model per opened bot. */
   botModels: Record<string, AgentModelInfo | null>
   /** Effective reasoning effort per opened bot. */
@@ -86,6 +94,9 @@ export interface BotStoreState {
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
   openBot: (botId: string) => Promise<BotDetail | null>
+  loadOlderMessages: (botId: string) => Promise<boolean>
+  loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
+  loadLatestMessages: (botId: string) => Promise<boolean>
   showList: () => void
   syncBots: (payload: {
     bots: BotSummary[]
@@ -152,6 +163,7 @@ const INITIAL_STATE = {
   defaultModel: null as AgentModelInfo | null,
   defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
   transcripts: {} as Record<string, AgentTranscript>,
+  transcriptPagination: {} as Record<string, BotTranscriptPaginationState>,
   botModels: {} as Record<string, AgentModelInfo | null>,
   botReasoningEfforts: {} as Record<string, AiReasoningEffort>,
   loadingBotId: null as string | null,
@@ -168,17 +180,75 @@ const INITIAL_STATE = {
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
+  const paginationGeneration = new Map<string, number>()
+  const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
+  const bumpGen = (botId: string): number => {
+    const next = getGen(botId) + 1
+    paginationGeneration.set(botId, next)
+    return next
+  }
+
   const eventBatcher = createStreamEventBatcher<string>((botId, events) => {
     set((current) => {
       const existing = current.transcripts[botId]
       if (!existing) return current
+      const pageState = current.transcriptPagination[botId]
+      if (pageState?.hasNewer) {
+        // Detached historical window: keep queued dock and busy state in sync without creating gaps in items.
+        let nextQueued = existing.queued
+        let nextBusy = existing.busy
+        let livePending = pageState.liveUpdatesPending
+        for (const event of events) {
+          if (event.type === 'queued' || event.type === 'queued_steering' || event.type === 'queued_removed') {
+            const folded = applyAgentChatEvents({ items: [], busy: nextBusy, ...(nextQueued ? { queued: nextQueued } : {}) }, [event])
+            nextQueued = folded.queued
+          } else if (event.type === 'settled') {
+            nextBusy = false
+            if (!event.aborted) livePending = true
+          } else {
+            if (event.type === 'user') nextBusy = true
+            livePending = true
+          }
+        }
+        const transcriptChanged = nextQueued !== existing.queued || nextBusy !== existing.busy
+        const pageChanged = livePending !== pageState.liveUpdatesPending
+        if (!transcriptChanged && !pageChanged) return current
+        const nextTranscript: AgentTranscript = transcriptChanged
+          ? (() => {
+              const base: AgentTranscript = { ...existing, busy: nextBusy }
+              if (nextQueued?.length) return { ...base, queued: nextQueued }
+              const { queued: _q, ...rest } = base
+              return rest
+            })()
+          : existing
+        return {
+          ...(transcriptChanged ? { transcripts: { ...current.transcripts, [botId]: nextTranscript } } : {}),
+          ...(pageChanged
+            ? {
+                transcriptPagination: {
+                  ...current.transcriptPagination,
+                  [botId]: { ...pageState, liveUpdatesPending: livePending },
+                },
+              }
+            : {}),
+        }
+      }
       const nextTranscript = applyAgentChatEvents(existing, events)
       if (nextTranscript === existing) return current
-      return { transcripts: { ...current.transcripts, [botId]: nextTranscript } }
+      const nextPageState = pageState
+        ? applyLiveEventsToPaginationState(pageState, events, nextTranscript.items.length)
+        : undefined
+      return {
+        transcripts: { ...current.transcripts, [botId]: nextTranscript },
+        ...(nextPageState && nextPageState !== pageState
+          ? { transcriptPagination: { ...current.transcriptPagination, [botId]: nextPageState } }
+          : {}),
+      }
     })
   })
 
   function adoptDetail(detail: BotDetail): void {
+    bumpGen(detail.bot.id)
     eventBatcher.clear(detail.bot.id)
     set((state) => {
       const exists = state.bots.some((item) => item.id === detail.bot.id)
@@ -189,6 +259,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
         bots,
         models: detail.models,
         transcripts: { ...state.transcripts, [detail.bot.id]: detail.transcript },
+        transcriptPagination: {
+          ...state.transcriptPagination,
+          [detail.bot.id]: initialBotTranscriptPaginationState(detail.transcriptPage, detail.transcript),
+        },
         botModels: { ...state.botModels, [detail.bot.id]: detail.model },
         botReasoningEfforts: { ...state.botReasoningEfforts, [detail.bot.id]: detail.reasoningEffort },
         loadingBotId: state.loadingBotId === detail.bot.id ? null : state.loadingBotId,
@@ -292,6 +366,192 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
+    loadOlderMessages: async (botId) => {
+      const pageState = get().transcriptPagination[botId]
+      if (
+        !pageState ||
+        !pageState.hasMore ||
+        pageState.oldestMessageId === null ||
+        pageState.loadingOlder ||
+        pageState.loadingAround ||
+        pageState.loadingLatest
+      ) {
+        return false
+      }
+      const beforeMessageId = pageState.oldestMessageId
+      const gen = getGen(botId)
+      set((state) => {
+        const cur = state.transcriptPagination[botId]
+        if (!cur) return state
+        return {
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [botId]: { ...cur, loadingOlder: true, error: null },
+          },
+        }
+      })
+      try {
+        const result = await api.bots.listMessagesPage(botId, { beforeMessageId })
+        if (getGen(botId) !== gen) return false
+        set((state) => {
+          const existing = state.transcripts[botId]
+          const curPage = state.transcriptPagination[botId]
+          if (!existing || !curPage) return state
+          const merged = prependOlderTranscriptItems(existing.items, result.items)
+          const nextTranscript: AgentTranscript =
+            merged.addedCount > 0 ? { ...existing, items: merged.items } : existing
+          const nextPage = mergeOlderTranscriptPageState(
+            curPage,
+            result.page,
+            merged.addedCount,
+            result.items.length,
+          )
+          return {
+            transcripts: { ...state.transcripts, [botId]: nextTranscript },
+            transcriptPagination: { ...state.transcriptPagination, [botId]: nextPage },
+          }
+        })
+        return true
+      } catch (cause) {
+        if (getGen(botId) !== gen) return false
+        const message = errorMessage(cause)
+        set((state) => {
+          const cur = state.transcriptPagination[botId]
+          if (!cur) return state
+          return {
+            transcriptPagination: {
+              ...state.transcriptPagination,
+              [botId]: { ...cur, loadingOlder: false, error: message },
+            },
+          }
+        })
+        return false
+      }
+    },
+
+    loadMessagesAround: async (botId, messageId) => {
+      if (transcriptHasMessageId(get().transcripts[botId], messageId)) {
+        return true
+      }
+      const gen = bumpGen(botId)
+      eventBatcher.clear(botId)
+      set((state) => {
+        const cur = state.transcriptPagination[botId] ?? initialBotTranscriptPaginationState(null, state.transcripts[botId])
+        return {
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [botId]: { ...cur, loadingAround: true, loadingOlder: false, error: null },
+          },
+        }
+      })
+      try {
+        const result = await api.bots.getMessagesAround(botId, messageId)
+        if (getGen(botId) !== gen) return false
+        if (!result) {
+          set((state) => {
+            const cur = state.transcriptPagination[botId]
+            if (!cur) return state
+            return {
+              transcriptPagination: {
+                ...state.transcriptPagination,
+                [botId]: { ...cur, loadingAround: false },
+              },
+            }
+          })
+          toast('error', 'Message not found', 'That message is no longer in this conversation.')
+          return false
+        }
+        set((state) => {
+          const existing = state.transcripts[botId]
+          const nextTranscript: AgentTranscript = result.page.hasNewer
+            ? {
+                items: result.items,
+                busy: existing?.busy ?? false,
+                ...(existing?.activityStartedAt !== undefined ? { activityStartedAt: existing.activityStartedAt } : {}),
+                ...(existing?.queued?.length ? { queued: existing.queued } : {}),
+              }
+            : {
+                items: result.items,
+                busy: result.busy ?? existing?.busy ?? false,
+                ...(result.activityStartedAt !== undefined ? { activityStartedAt: result.activityStartedAt } : {}),
+                ...(result.queued?.length ? { queued: result.queued } : {}),
+              }
+          return {
+            transcripts: { ...state.transcripts, [botId]: nextTranscript },
+            transcriptPagination: {
+              ...state.transcriptPagination,
+              [botId]: initialBotTranscriptPaginationState(result.page, nextTranscript),
+            },
+          }
+        })
+        return true
+      } catch (cause) {
+        if (getGen(botId) !== gen) return false
+        const message = errorMessage(cause)
+        set((state) => {
+          const cur = state.transcriptPagination[botId]
+          if (!cur) return state
+          return {
+            transcriptPagination: {
+              ...state.transcriptPagination,
+              [botId]: { ...cur, loadingAround: false, error: message },
+            },
+          }
+        })
+        toast('error', 'Could not jump to message', message)
+        return false
+      }
+    },
+
+    loadLatestMessages: async (botId) => {
+      const gen = bumpGen(botId)
+      eventBatcher.clear(botId)
+      set((state) => {
+        const cur = state.transcriptPagination[botId] ?? initialBotTranscriptPaginationState(null, state.transcripts[botId])
+        return {
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [botId]: { ...cur, loadingLatest: true, loadingOlder: false, error: null },
+          },
+        }
+      })
+      try {
+        const result = await api.bots.listMessagesPage(botId)
+        if (getGen(botId) !== gen) return false
+        set((state) => {
+          const nextTranscript: AgentTranscript = {
+            items: result.items,
+            busy: result.busy ?? false,
+            ...(result.activityStartedAt !== undefined ? { activityStartedAt: result.activityStartedAt } : {}),
+            ...(result.queued?.length ? { queued: result.queued } : {}),
+          }
+          return {
+            transcripts: { ...state.transcripts, [botId]: nextTranscript },
+            transcriptPagination: {
+              ...state.transcriptPagination,
+              [botId]: initialBotTranscriptPaginationState(result.page, nextTranscript),
+            },
+          }
+        })
+        return true
+      } catch (cause) {
+        if (getGen(botId) !== gen) return false
+        const message = errorMessage(cause)
+        set((state) => {
+          const cur = state.transcriptPagination[botId]
+          if (!cur) return state
+          return {
+            transcriptPagination: {
+              ...state.transcriptPagination,
+              [botId]: { ...cur, loadingLatest: false, error: message },
+            },
+          }
+        })
+        toast('error', 'Could not load latest messages', message)
+        return false
+      }
+    },
+
     showList: () => set({ activeBotId: null, error: null }),
 
     syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, degraded }) => {
@@ -342,6 +602,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set((state) => ({
         bots: sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)]),
         transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
+        transcriptPagination: {
+          ...state.transcriptPagination,
+          [created.id]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
+        },
         botModels: { ...state.botModels, [created.id]: created.resolvedModel },
         paneOpen: true,
         activeBotId: created.id,
@@ -513,9 +777,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     deleteBot: async (botId) => {
       await api.bots.delete(botId)
+      paginationGeneration.delete(botId)
       eventBatcher.clear(botId)
       set((state) => {
         const transcripts = { ...state.transcripts }
+        const transcriptPagination = { ...state.transcriptPagination }
         const botModels = { ...state.botModels }
         const botReasoningEfforts = { ...state.botReasoningEfforts }
         const pendingQuotes = { ...state.pendingQuotes }
@@ -529,6 +795,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const routinesByBot = { ...state.routinesByBot }
         const routinesLoadedByBot = { ...state.routinesLoadedByBot }
         delete transcripts[botId]
+        delete transcriptPagination[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
         delete pendingQuotes[botId]
@@ -544,6 +811,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
+          transcriptPagination,
           botModels,
           botReasoningEfforts,
           pendingQuotes,
@@ -565,6 +833,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
       const trimmed = text.trim()
       const hasAttachments = Boolean(attachments?.length)
       if (!trimmed && !hasAttachments) return false
+      if (get().transcriptPagination[botId]?.hasNewer) {
+        await get().loadLatestMessages(botId)
+      }
       const quote = get().pendingQuotes[botId] ?? undefined
       const prevDraft = get().drafts[botId] ?? ''
       set((state) => ({
@@ -864,6 +1135,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       })),
 
     reset: () => {
+      paginationGeneration.clear()
       eventBatcher.clearAll()
       set({ ...INITIAL_STATE })
     },

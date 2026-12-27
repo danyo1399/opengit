@@ -73,6 +73,7 @@ import {
   makeQuoteExcerpt,
   moveBotGroupInOrder,
   reorderBotGroupIds,
+  transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotGroup,
   type BotMessagePin,
@@ -1458,6 +1459,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const defaultModel = useBots((state) => state.defaultModel)
   const defaultReasoningEffort = useBots((state) => state.defaultReasoningEffort)
   const transcript = useBots((state) => state.transcripts[bot.id] ?? null)
+  const transcriptPagination = useBots((state) => state.transcriptPagination[bot.id] ?? null)
   const botModel = useBots((state) => (bot.id in state.botModels ? state.botModels[bot.id] : bot.resolvedModel))
   const botReasoning = useBots((state) => state.botReasoningEfforts[bot.id])
   const loadingBotId = useBots((state) => state.loadingBotId)
@@ -1471,6 +1473,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const {
     showList,
+    loadOlderMessages,
+    loadMessagesAround,
+    loadLatestMessages,
     sendPrompt,
     steerQueuedMessage,
     removeQueuedMessage,
@@ -1509,7 +1514,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const searchInputRef = useRef<HTMLInputElement>(null)
   const pinsAnchorRef = useRef<HTMLDivElement>(null)
   const searchSeqRef = useRef(0)
+  const jumpSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
+  const pendingPrependAnchorRef = useRef<{
+    botId: string
+    scrollHeightBefore: number
+    scrollTopBefore: number
+    prevItemsLength: number
+  } | null>(null)
   const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
   activeSubViewRef.current = activeSubView
   const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
@@ -1519,9 +1531,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const {
     pinned,
     isPinned,
+    setPinned,
     scheduleScroll,
     scrollToBottom,
     restore: restoreScroll,
+    adjustForPrepend,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -1579,6 +1593,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   useEffect(() => {
     savedScrollRef.current = null
+    pendingPrependAnchorRef.current = null
+    jumpSeqRef.current++
     activeSubViewRef.current = 'chat'
     setActiveSubView('chat')
     setImagePreview(null)
@@ -1744,13 +1760,25 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setPinsPopoverOpen(true)
   }, [switchSubView])
 
-  useEffect(() => {
-    scheduleScroll()
-  }, [transcript, scheduleScroll])
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current
+    if (!anchor || anchor.botId !== bot.id || !transcript) return
+    if (transcript.items.length > anchor.prevItemsLength) {
+      pendingPrependAnchorRef.current = null
+      adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+    }
+  }, [transcript?.items, bot.id, adjustForPrepend])
 
   useEffect(() => {
+    if (pendingPrependAnchorRef.current) return
+    if (transcriptPagination?.hasNewer) return
+    scheduleScroll()
+  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
+
+  useEffect(() => {
+    if (transcriptPagination?.hasNewer) return
     scheduleScroll({ checkIfUnpinned: true })
-  }, [showThinkingAndTools, bot.id, scheduleScroll])
+  }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, scheduleScroll])
 
   const syncInputHeight = () => {
     const el = inputRef.current
@@ -1784,14 +1812,45 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     }
   }, [activeSubView, bot.id, pendingJumpMessageId, restoreScroll, scrollToBottom])
 
-  useEffect(() => {
+  const scrollAndHighlightMessage = useCallback(
+    (messageId: string): boolean => {
+      const container = scrollerRef.current
+      if (!container) return false
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(messageId)
+          : messageId.replace(/"/g, '\\"')
+      const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      if (!target) return false
+      setPinned(false)
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setHighlightedId(messageId)
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+      return true
+    },
+    [setPinned],
+  )
+
+  useLayoutEffect(() => {
     if (!pendingJumpMessageId || activeSubView !== 'chat') return
-    const frame = requestAnimationFrame(() => {
-      jumpToMessage(pendingJumpMessageId)
+    const targetId = pendingJumpMessageId
+    if (scrollAndHighlightMessage(targetId)) {
       setPendingJumpMessageId(null)
+      return
+    }
+    const frame = requestAnimationFrame(() => {
+      if (scrollAndHighlightMessage(targetId)) {
+        setPendingJumpMessageId(null)
+      } else {
+        const currentTranscript = useBots.getState().transcripts[bot.id]
+        if (!transcriptHasMessageId(currentTranscript, targetId)) {
+          setPendingJumpMessageId(null)
+        }
+      }
     })
     return () => cancelAnimationFrame(frame)
-  }, [pendingJumpMessageId, activeSubView])
+  }, [pendingJumpMessageId, activeSubView, transcript?.items, bot.id, scrollAndHighlightMessage])
 
   useEffect(() => {
     requestAnimationFrame(() => inputRef.current?.focus())
@@ -1805,17 +1864,58 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [bot.id, setPendingQuote],
   )
 
-  const jumpToMessage = useCallback((messageId: string) => {
-    const container = scrollerRef.current
-    if (!container) return
-    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"')
-    const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
-    if (!target) return
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setHighlightedId(messageId)
-    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
-    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
-  }, [])
+  const handleLoadOlder = useCallback(() => {
+    const el = scrollerRef.current
+    const currentTranscript = useBots.getState().transcripts[bot.id]
+    if (el && currentTranscript) {
+      pendingPrependAnchorRef.current = {
+        botId: bot.id,
+        scrollHeightBefore: el.scrollHeight,
+        scrollTopBefore: el.scrollTop,
+        prevItemsLength: currentTranscript.items.length,
+      }
+    }
+    setPinned(false)
+    void loadOlderMessages(bot.id).then((ok) => {
+      if (!ok && pendingPrependAnchorRef.current?.botId === bot.id) {
+        pendingPrependAnchorRef.current = null
+      }
+    })
+  }, [bot.id, loadOlderMessages, setPinned])
+
+  const handleJumpToLatest = useCallback(() => {
+    if (useBots.getState().transcriptPagination[bot.id]?.hasNewer) {
+      void loadLatestMessages(bot.id).then((ok) => {
+        if (ok && botIdRef.current === bot.id) {
+          requestAnimationFrame(() => scrollToBottom())
+        }
+      })
+    } else {
+      scrollToBottom()
+    }
+  }, [bot.id, loadLatestMessages, scrollToBottom])
+
+  const jumpToMessage = useCallback(
+    (messageId: string) => {
+      if (activeSubViewRef.current === 'chat' && scrollAndHighlightMessage(messageId)) {
+        return
+      }
+      const currentTranscript = useBots.getState().transcripts[bot.id]
+      if (transcriptHasMessageId(currentTranscript, messageId)) {
+        setPendingJumpMessageId(messageId)
+        return
+      }
+      const numericId = parseNumericMessageId(messageId)
+      if (numericId === null) return
+      const seq = ++jumpSeqRef.current
+      setPinned(false)
+      void loadMessagesAround(bot.id, numericId).then((loaded) => {
+        if (!loaded || jumpSeqRef.current !== seq || botIdRef.current !== bot.id) return
+        setPendingJumpMessageId(messageId)
+      })
+    },
+    [bot.id, loadMessagesAround, scrollAndHighlightMessage, setPinned],
+  )
 
   const jumpToMessageFromOverlay = useCallback(
     (messageId: number) => {
@@ -1825,10 +1925,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       if (activeSubViewRef.current !== 'chat') {
         savedScrollRef.current = null
         switchSubView('chat')
-        setPendingJumpMessageId(targetId)
-      } else {
-        jumpToMessage(targetId)
       }
+      jumpToMessage(targetId)
     },
     [jumpToMessage, switchSubView],
   )
@@ -2207,22 +2305,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         <BotAttachmentsView
           bot={bot}
           onBack={() => switchSubView('chat')}
-          onJumpToMessage={(messageId) => {
-            savedScrollRef.current = null
-            switchSubView('chat')
-            setPendingJumpMessageId(String(messageId))
-          }}
+          onJumpToMessage={(messageId) => jumpToMessageFromOverlay(messageId)}
           onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
         />
       ) : activeSubView === 'knowledge' ? (
         <BotKnowledgeView
           bot={bot}
           onBack={() => switchSubView('chat')}
-          onJumpToMessage={(messageId) => {
-            savedScrollRef.current = null
-            switchSubView('chat')
-            setPendingJumpMessageId(String(messageId))
-          }}
+          onJumpToMessage={(messageId) => jumpToMessageFromOverlay(messageId)}
         />
       ) : activeSubView === 'routines' ? (
         <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
@@ -2497,6 +2587,37 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               </div>
             ) : null}
 
+            {transcriptPagination?.hasMore && (
+              <div className="og-bots__load-older" data-testid="bot-load-older">
+                <button
+                  type="button"
+                  className="og-bots__load-older-btn"
+                  data-testid="bot-load-older-btn"
+                  disabled={
+                    transcriptPagination.loadingOlder ||
+                    transcriptPagination.loadingAround ||
+                    transcriptPagination.loadingLatest
+                  }
+                  aria-busy={transcriptPagination.loadingOlder || undefined}
+                  onClick={handleLoadOlder}
+                >
+                  {transcriptPagination.loadingOlder ? (
+                    <>
+                      <LoaderCircle className="og-chat__spin og-bots__load-older-icon" aria-hidden />
+                      <span>Loading older messages…</span>
+                    </>
+                  ) : (
+                    <span>Load older messages</span>
+                  )}
+                </button>
+                {transcriptPagination.error && (
+                  <div className="og-bots__load-older-error" role="alert" data-testid="bot-load-older-error">
+                    {transcriptPagination.error}
+                  </div>
+                )}
+              </div>
+            )}
+
             {visibleItems.map(({ item, index, showThinking }) => {
               const hasAttachments =
                 (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
@@ -2546,18 +2667,46 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             ) : null}
           </div>
 
-          {!pinned && (
+          {transcriptPagination?.hasNewer ? (
+            <div className="og-bots__jump-latest" data-testid="bot-jump-to-latest-banner">
+              <span className="og-bots__jump-latest-label">
+                {transcriptPagination.liveUpdatesPending
+                  ? 'Viewing older messages · New activity'
+                  : 'Viewing older messages'}
+              </span>
+              <button
+                type="button"
+                className="og-bots__jump-latest-btn"
+                data-testid="bot-jump-to-latest-btn"
+                disabled={transcriptPagination.loadingLatest}
+                aria-busy={transcriptPagination.loadingLatest || undefined}
+                onClick={handleJumpToLatest}
+              >
+                {transcriptPagination.loadingLatest ? (
+                  <>
+                    <LoaderCircle className="og-chat__spin og-bots__load-older-icon" aria-hidden />
+                    <span>Loading…</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowDown className="og-bots__load-older-icon" aria-hidden />
+                    <span>Jump to latest</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : !pinned ? (
             <button
               type="button"
               className="og-chat__jump"
               aria-label="Scroll to latest"
               title="Scroll to latest"
               data-testid="bot-scroll-bottom"
-              onClick={scrollToBottom}
+              onClick={handleJumpToLatest}
             >
               <ArrowDown className="og-btn__icon" aria-hidden />
             </button>
-          )}
+          ) : null}
         </div>
 
         {queuedMessages.length > 0 && (

@@ -103,7 +103,7 @@ export type AgentChatEvent =
     }
   /** The user answered, or the run ended before they did. */
   | { type: 'approval_done'; requestId: string; allowed: boolean; at?: number }
-  | { type: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; at?: number; timestamp?: number }
+  | { type: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; messageId?: string; at?: number; timestamp?: number }
   /** The run is over and nothing more will happen until the user writes again. */
   | { type: 'settled'; aborted: boolean; at?: number }
 
@@ -160,7 +160,7 @@ export type AgentTranscriptItem =
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
   | { kind: 'approval'; requestId: string; tool: string; summary: string; input?: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
-  | { kind: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; at?: number }
+  | { kind: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; id?: string; at?: number }
 
 export interface AgentQueuedMessage {
   id: string
@@ -1805,6 +1805,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             text: event.text,
             tone: event.tone,
             ...(event.transient ? { transient: true } : {}),
+            ...(event.messageId ? { id: event.messageId } : {}),
             ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
           },
         ],
@@ -1849,7 +1850,7 @@ export function transcriptItemKey(item: AgentTranscriptItem, index: number): str
     case 'approval':
       return item.requestId ? `approval:${item.requestId}` : `approval:${index}`
     case 'notice':
-      return `notice:${index}`
+      return item.id ? `notice:${item.id}` : `notice:${index}`
   }
 }
 

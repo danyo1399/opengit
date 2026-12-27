@@ -39,7 +39,9 @@ import {
   BOT_RULE_MAX_PER_BOT,
   botGroupNameError,
   botMessagePreview,
+  clampTranscriptPageLimit,
   defaultBotBuiltinGroupCollapseState,
+  EMPTY_BOT_TRANSCRIPT_PAGE_META,
   formatAttachmentSummaryPreview,
   isBuiltinBotGroupId,
   isValidBotAvatarColor,
@@ -78,6 +80,7 @@ import {
   type BotMessageSearchKind,
   type BotRuleItem,
   type BotSettings,
+  type BotTranscriptPageMeta,
 } from '../shared/bots'
 import { normalizeBotMcpServerNames } from '../shared/mcp'
 import {
@@ -839,10 +842,17 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       kind: 'notice',
       text: typeof obj.text === 'string' ? obj.text : '',
       tone,
+      id: String(row.id),
       at: row.at,
     }
   }
   return null
+}
+
+export interface HydratedTranscriptPage {
+  transcript: AgentTranscript
+  rowIds: Map<number, number>
+  page: BotTranscriptPageMeta
 }
 
 export interface BotsDb {
@@ -1057,7 +1067,19 @@ export interface BotsDb {
     routineId: string,
     options?: { maxPerRoutine?: number; maxAgeMs?: number; now?: number },
   ): number
-  hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
+  hasOlderMessages(botId: string, beforeMessageId: number): boolean
+  hasNewerMessages(botId: string, afterMessageId: number): boolean
+  findPathOnlyAttachmentMime(botId: string, resolvedPath: string): string | null
+  hydrateTranscriptPage(
+    botId: string,
+    options?: { beforeMessageId?: number; limit?: number },
+  ): HydratedTranscriptPage
+  hydrateTranscriptAround(
+    botId: string,
+    messageId: number,
+    options?: { limit?: number },
+  ): HydratedTranscriptPage | null
+  hydrateTranscript(botId: string, options?: { limit?: number }): HydratedTranscriptPage
   close(): void
 }
 
@@ -1872,6 +1894,23 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   )
   const stmtListMessages = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC',
+  )
+  const stmtListLatestMessages = db.prepare(
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id DESC LIMIT ?',
+  )
+  const stmtListOlderMessages = db.prepare(
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
+  )
+  const stmtListMessagesAtOrBefore = db.prepare(
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id <= ? ORDER BY id DESC LIMIT ?',
+  )
+  const stmtListMessagesAfter = db.prepare(
+    'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id > ? ORDER BY id ASC LIMIT ?',
+  )
+  const stmtHasOlderMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id < ? LIMIT 1')
+  const stmtHasNewerMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? LIMIT 1')
+  const stmtListPathAttachmentCandidates = db.prepare(
+    `SELECT id, payload, at FROM bot_messages WHERE bot_id = ? AND kind = 'text' AND payload LIKE '%"attachments"%' ORDER BY id DESC`,
   )
   const stmtFindMessageByInboxId = db.prepare(
     "SELECT id FROM bot_messages WHERE bot_id = ? AND json_extract(payload, '$.inboxMessageId') = ? LIMIT 1",
@@ -3850,21 +3889,166 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         return removed
       })
     },
-    hydrateTranscript(botId) {
-      const rows = stmtListMessages.all(botId).map(rowToMessageRow)
-      if (rows.length === 0) return { transcript: EMPTY_TRANSCRIPT, rowIds: new Map() }
+    hasOlderMessages(botId, beforeMessageId) {
+      if (!Number.isInteger(beforeMessageId) || beforeMessageId <= 0) return false
+      return Boolean(stmtHasOlderMessage.get(botId, beforeMessageId))
+    },
+    hasNewerMessages(botId, afterMessageId) {
+      if (!Number.isInteger(afterMessageId) || afterMessageId <= 0) return false
+      return Boolean(stmtHasNewerMessage.get(botId, afterMessageId))
+    },
+    findPathOnlyAttachmentMime(botId, resolvedPath) {
+      const rows = stmtListPathAttachmentCandidates.all(botId)
+      for (const row of rows) {
+        const parsed = parsePersistedItem({
+          id: Number(row.id),
+          payload: String(row.payload ?? ''),
+          at: Number(row.at ?? 0),
+        })
+        if (!parsed || (parsed.kind !== 'user' && parsed.kind !== 'assistant') || !parsed.attachments?.length) {
+          continue
+        }
+        for (const att of parsed.attachments) {
+          if (!att.attachmentId && att.path && path.resolve(att.path) === resolvedPath) {
+            return att.mimeType ?? ''
+          }
+        }
+      }
+      return null
+    },
+    hydrateTranscriptPage(botId, options = {}) {
+      const limit = clampTranscriptPageLimit(options.limit)
+      const hydrateAscendingRows = (
+        ascendingRows: BotMessageRow[],
+        hasMore: boolean,
+        hasNewer: boolean,
+      ): HydratedTranscriptPage => {
+        if (ascendingRows.length === 0) {
+          return {
+            transcript: EMPTY_TRANSCRIPT,
+            rowIds: new Map(),
+            page: { ...EMPTY_BOT_TRANSCRIPT_PAGE_META, hasMore, hasNewer },
+          }
+        }
+        const items: AgentTranscriptItem[] = []
+        const rowIds = new Map<number, number>()
+        for (const row of ascendingRows) {
+          const parsed = parsePersistedItem(row)
+          if (!parsed) continue
+          rowIds.set(items.length, row.id)
+          items.push(parsed)
+        }
+        const sanitized = sanitizePersistedTranscript({ items, busy: false })
+        let finalItems: AgentTranscriptItem[] | null = null
+        for (let i = 0; i < items.length; i++) {
+          const rawItem = items[i]
+          const cleanItem = sanitized.items[i]
+          if (
+            rawItem?.kind === 'notice' &&
+            cleanItem?.kind === 'notice' &&
+            rawItem.text !== cleanItem.text
+          ) {
+            const rowId = rowIds.get(i)
+            if (rowId !== undefined) {
+              // When newer pages exist outside this slice, verify against SQLite whether
+              // a matching terminal notice follows right after this page boundary.
+              if (hasNewer && isCompactionStartNotice(rawItem)) {
+                const checked = normalizeLegacyNoticeItem(botId, rowId, rawItem)
+                if (checked === rawItem) {
+                  if (!finalItems) finalItems = [...sanitized.items]
+                  finalItems[i] = rawItem
+                  continue
+                }
+              }
+              try {
+                const { role, kind, toolName } = classifyTranscriptItem(cleanItem)
+                const at = cleanItem.at ?? rawItem.at ?? Date.now()
+                stmtUpdateMessage.run(role, kind, toolName, JSON.stringify(cleanItem), '', at, rowId)
+              } catch {
+                // Best-effort legacy row normalization; keep the sanitized transcript in memory.
+              }
+            }
+          }
+        }
+        const transcript: AgentTranscript = finalItems ? { ...sanitized, items: finalItems } : sanitized
+        return {
+          transcript,
+          rowIds,
+          page: {
+            hasMore,
+            hasNewer,
+            oldestMessageId: ascendingRows[0].id,
+            newestMessageId: ascendingRows[ascendingRows.length - 1].id,
+            loadedCount: transcript.items.length,
+          },
+        }
+      }
+
+      if (options.beforeMessageId !== undefined) {
+        const beforeId = Math.floor(options.beforeMessageId)
+        if (!Number.isSafeInteger(beforeId) || beforeId <= 0) {
+          return {
+            transcript: EMPTY_TRANSCRIPT,
+            rowIds: new Map(),
+            page: { ...EMPTY_BOT_TRANSCRIPT_PAGE_META },
+          }
+        }
+        const rowsDesc = stmtListOlderMessages.all(botId, beforeId, limit + 1).map(rowToMessageRow)
+        const hasMore = rowsDesc.length > limit
+        const sliceDesc = hasMore ? rowsDesc.slice(0, limit) : rowsDesc
+        const ascending = sliceDesc.reverse()
+        const hasNewer =
+          ascending.length > 0 ? Boolean(stmtHasNewerMessage.get(botId, ascending[ascending.length - 1].id)) : false
+        return hydrateAscendingRows(ascending, hasMore, hasNewer)
+      }
+
+      const rowsDesc = stmtListLatestMessages.all(botId, limit + 1).map(rowToMessageRow)
+      const hasMore = rowsDesc.length > limit
+      const sliceDesc = hasMore ? rowsDesc.slice(0, limit) : rowsDesc
+      const ascending = sliceDesc.reverse()
+      return hydrateAscendingRows(ascending, hasMore, false)
+    },
+    hydrateTranscriptAround(botId, messageId, options = {}) {
+      const targetId = Math.floor(messageId)
+      if (!Number.isSafeInteger(targetId) || targetId <= 0) return null
+      if (!stmtGetMessageForBot.get(targetId, botId)) return null
+
+      const limit = clampTranscriptPageLimit(options.limit)
+      const initialAfterBudget = Math.floor(limit / 2)
+
+      const newerProbe = stmtListMessagesAfter.all(botId, targetId, Math.max(1, initialAfterBudget + 1)).map(rowToMessageRow)
+      let hasNewer = newerProbe.length > initialAfterBudget
+      let newerRows = initialAfterBudget > 0 ? newerProbe.slice(0, initialAfterBudget) : []
+
+      const beforeBudget = Math.max(1, limit - newerRows.length)
+      const olderDescAll = stmtListMessagesAtOrBefore.all(botId, targetId, beforeBudget + 1).map(rowToMessageRow)
+      const hasMore = olderDescAll.length > beforeBudget
+      const olderRows = (hasMore ? olderDescAll.slice(0, beforeBudget) : olderDescAll).reverse()
+
+      const remainingForNewer = limit - olderRows.length - newerRows.length
+      if (remainingForNewer > 0 && hasNewer) {
+        const expandedNewerBudget = newerRows.length + remainingForNewer
+        const expandedNewer = stmtListMessagesAfter.all(botId, targetId, expandedNewerBudget + 1).map(rowToMessageRow)
+        hasNewer = expandedNewer.length > expandedNewerBudget
+        newerRows = expandedNewer.slice(0, expandedNewerBudget)
+      }
+
+      const combined = [...olderRows, ...newerRows]
+      if (combined.length === 0) return null
+
       const items: AgentTranscriptItem[] = []
       const rowIds = new Map<number, number>()
-      for (const row of rows) {
+      for (const row of combined) {
         const parsed = parsePersistedItem(row)
         if (!parsed) continue
         rowIds.set(items.length, row.id)
         items.push(parsed)
       }
-      const transcript = sanitizePersistedTranscript({ items, busy: false })
+      const sanitized = sanitizePersistedTranscript({ items, busy: false })
+      let finalItems: AgentTranscriptItem[] | null = null
       for (let i = 0; i < items.length; i++) {
         const rawItem = items[i]
-        const cleanItem = transcript.items[i]
+        const cleanItem = sanitized.items[i]
         if (
           rawItem?.kind === 'notice' &&
           cleanItem?.kind === 'notice' &&
@@ -3872,20 +4056,39 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ) {
           const rowId = rowIds.get(i)
           if (rowId !== undefined) {
+            if (hasNewer && isCompactionStartNotice(rawItem)) {
+              const checked = normalizeLegacyNoticeItem(botId, rowId, rawItem)
+              if (checked === rawItem) {
+                if (!finalItems) finalItems = [...sanitized.items]
+                finalItems[i] = rawItem
+                continue
+              }
+            }
             try {
               const { role, kind, toolName } = classifyTranscriptItem(cleanItem)
               const at = cleanItem.at ?? rawItem.at ?? Date.now()
               stmtUpdateMessage.run(role, kind, toolName, JSON.stringify(cleanItem), '', at, rowId)
             } catch {
-              // Best-effort legacy row normalization; keep the sanitized transcript in memory.
+              // Best-effort legacy row normalization.
             }
           }
         }
       }
+      const transcript: AgentTranscript = finalItems ? { ...sanitized, items: finalItems } : sanitized
       return {
         transcript,
         rowIds,
+        page: {
+          hasMore,
+          hasNewer,
+          oldestMessageId: combined[0].id,
+          newestMessageId: combined[combined.length - 1].id,
+          loadedCount: transcript.items.length,
+        },
       }
+    },
+    hydrateTranscript(botId, options = {}) {
+      return this.hydrateTranscriptPage(botId, options)
     },
     close() {
       db.close()

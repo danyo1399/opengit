@@ -182,6 +182,9 @@ import type {
   BotPromptOptions,
   BotRuleItem,
   BotSummary,
+  BotTranscriptAroundOptions,
+  BotTranscriptPageOptions,
+  BotTranscriptPageResult,
   CreateBotInput,
   SaveBotAttachmentThumbnailInput,
   SaveBotSkillInput,
@@ -1065,8 +1068,16 @@ export interface BotsApi {
   setBotGroup(botId: string, groupId: string | null, options?: { unpin?: boolean }): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>
-  /** Open a bot's conversation, returning its persisted transcript and effective model/settings. */
+  /** Open a bot's conversation, returning its latest paginated transcript slice and effective model/settings. */
   open(botId: string): Promise<BotDetail>
+  /** Load the latest or an older keyset-paginated slice of persisted transcript items for a bot. */
+  listMessagesPage(botId: string, options?: BotTranscriptPageOptions): Promise<BotTranscriptPageResult>
+  /** Load a bounded transcript window centered around a specific message ID (for search/pin/quote jumps), or `null` if missing. */
+  getMessagesAround(
+    botId: string,
+    messageId: number,
+    options?: BotTranscriptAroundOptions,
+  ): Promise<BotTranscriptPageResult | null>
   /** Send a message to a bot (lazily creating its pi session on the first message). */
   prompt(botId: string, text: string, options?: BotPromptOptions): Promise<void>
   /** Promote a queued bot message to steer the active run after the current step. */

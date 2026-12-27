@@ -40,12 +40,15 @@ import {
   BOT_INBOX_PAYLOAD_VERSION,
   BOT_INBOX_QUEUE_NAME,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
+  BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
   botAttachmentMediaUrl,
   botInboxPartitionKey,
   botMessagePreview,
   botNameError,
+  clampTranscriptPageLimit,
   defaultBotBuiltinGroupCollapseState,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
+  EMPTY_BOT_TRANSCRIPT_PAGE_META,
   estimatePromptTokens,
   evaluateResumeCompaction,
   formatAttachmentBytes,
@@ -65,6 +68,7 @@ import {
   parseMessageOrigin,
   parseMessageQuote,
   pickNextBotAvatarDefaults,
+  prependOlderTranscriptItems,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
   sortBotSummariesForList,
@@ -82,6 +86,10 @@ import {
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
+  type BotTranscriptAroundOptions,
+  type BotTranscriptPageMeta,
+  type BotTranscriptPageOptions,
+  type BotTranscriptPageResult,
   type CreateBotInput,
   type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
@@ -3581,8 +3589,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (stamped.tone === 'error' && stamped.text.trim() && !session.activeTurnError) {
         session.activeTurnError = stamped.text.trim()
       }
-      if (items.length > prevLength && !isTransientNotice(stamped)) persistItemAt(session, items.length - 1, at)
-      emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
+      let messageId: string | undefined
+      if (items.length > prevLength && !isTransientNotice(stamped)) {
+        const idx = items.length - 1
+        const rowId = persistItemAt(session, idx, at)
+        if (rowId !== null) {
+          messageId = String(rowId)
+          const currentItem = items[idx]
+          if (currentItem?.kind === 'notice') {
+            const nextItem: AgentTranscriptItem = { ...currentItem, id: messageId, at }
+            session.transcript = {
+              ...session.transcript,
+              items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+            }
+            store.updateMessage(rowId, nextItem, at)
+          }
+        }
+      }
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: { ...stamped, ...(messageId ? { messageId } : {}), timestamp: at },
+      })
       return
     }
 
@@ -3615,7 +3642,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const alreadyPersisted = session.itemRowIds.has(i)
         if (!alreadyPersisted || item.kind === 'tool' || item.kind === 'assistant') {
           const rowId = persistItemAt(session, i, item.at ?? at)
-          if (rowId !== null && (item.kind === 'assistant' || item.kind === 'user') && !item.id) {
+          if (rowId !== null && (item.kind === 'assistant' || item.kind === 'user' || item.kind === 'notice') && !item.id) {
             const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }
             if (!updatedItems) updatedItems = [...items]
             updatedItems[i] = nextItem
@@ -4012,7 +4039,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const latestRecord = store.getBot(record.id) ?? record
     const personaPrompt = buildPersonaPromptForRecord()
 
-    const { transcript, rowIds } = store.hydrateTranscript(record.id)
+    const { transcript, rowIds } = store.hydrateTranscriptPage(record.id, {
+      limit: BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
+    })
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
     let session: LiveBotSession | null = null
 
@@ -4355,6 +4384,80 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function projectLatestTranscriptPage(
+    botId: string,
+    store: BotsDb,
+    activeLive: LiveBotSession | null,
+    limit: number,
+  ): { transcript: AgentTranscript; page: BotTranscriptPageMeta } {
+    const clamped = clampTranscriptPageLimit(limit)
+    if (!activeLive) {
+      const hydrated = store.hydrateTranscriptPage(botId, { limit: clamped })
+      return { transcript: hydrated.transcript, page: hydrated.page }
+    }
+
+    const items = activeLive.transcript.items
+    let persistedCount = 0
+    let startIdx = 0
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (activeLive.itemRowIds.has(i)) {
+        persistedCount++
+        if (persistedCount === clamped) {
+          startIdx = i
+          break
+        }
+      }
+    }
+
+    let sliceItems = startIdx > 0 ? items.slice(startIdx) : items
+    let oldestMessageId: number | null = null
+    let newestMessageId: number | null = null
+    let loadedPersistedCount = 0
+    for (let i = startIdx; i < items.length; i++) {
+      const rowId = activeLive.itemRowIds.get(i)
+      if (rowId !== undefined) {
+        if (oldestMessageId === null || rowId < oldestMessageId) oldestMessageId = rowId
+        if (newestMessageId === null || rowId > newestMessageId) newestMessageId = rowId
+        loadedPersistedCount++
+      }
+    }
+
+    let hasMore = oldestMessageId !== null ? store.hasOlderMessages(botId, oldestMessageId) : false
+
+    // If caller requested a larger limit than currently kept in the live session tail, backfill from SQLite.
+    if (loadedPersistedCount < clamped && hasMore && oldestMessageId !== null) {
+      const older = store.hydrateTranscriptPage(botId, {
+        beforeMessageId: oldestMessageId,
+        limit: clamped - loadedPersistedCount,
+      })
+      if (older.transcript.items.length > 0) {
+        const merged = prependOlderTranscriptItems(sliceItems, older.transcript.items)
+        sliceItems = merged.items
+        loadedPersistedCount += merged.addedCount
+        if (older.page.oldestMessageId !== null) {
+          oldestMessageId = older.page.oldestMessageId
+        }
+        hasMore = older.page.hasMore
+      } else {
+        hasMore = false
+      }
+    }
+
+    const transcript: AgentTranscript =
+      sliceItems === items ? activeLive.transcript : { ...activeLive.transcript, items: sliceItems }
+    const page: BotTranscriptPageMeta =
+      oldestMessageId === null && newestMessageId === null
+        ? { ...EMPTY_BOT_TRANSCRIPT_PAGE_META }
+        : {
+            hasMore,
+            hasNewer: false,
+            oldestMessageId,
+            newestMessageId,
+            loadedCount: loadedPersistedCount,
+          }
+    return { transcript, page }
+  }
+
   async function buildBotDetail(botId: string): Promise<BotDetail> {
     const store = ensureDb()
     const record = store.getBot(botId)
@@ -4362,7 +4465,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { models, defaultModel } = await currentModels()
     const live = resolvedLive.get(botId)
     const activeLive = live && !live.disposed ? live : null
-    const baseTranscript = activeLive ? activeLive.transcript : store.hydrateTranscript(botId).transcript
+    const { transcript: baseTranscript, page: transcriptPage } = projectLatestTranscriptPage(
+      botId,
+      store,
+      activeLive,
+      BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
+    )
     const model = resolveModelForRecord(record, models, defaultModel)
     const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
     const transcript: AgentTranscript =
@@ -4378,6 +4486,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return {
       bot: summaryOfRecord(record, models, defaultModel),
       transcript,
+      transcriptPage,
       model,
       reasoningEffort,
       models,
@@ -4878,6 +4987,109 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return buildBotDetail(botId)
     },
 
+    async listMessagesPage(botId: string, pageOptions?: BotTranscriptPageOptions): Promise<BotTranscriptPageResult> {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+      const limit = clampTranscriptPageLimit(pageOptions?.limit)
+      if (pageOptions?.beforeMessageId !== undefined) {
+        const beforeId = pageOptions.beforeMessageId
+        if (!Number.isInteger(beforeId) || beforeId <= 0) {
+          throw new Error('Invalid beforeMessageId cursor.')
+        }
+        const hydrated = store.hydrateTranscriptPage(botId, { beforeMessageId: beforeId, limit })
+        return {
+          items: hydrated.transcript.items,
+          page: hydrated.page,
+        }
+      }
+
+      const { models, defaultModel } = await currentModels()
+      const live = resolvedLive.get(botId)
+      const activeLive = live && !live.disposed ? live : null
+      const { transcript: baseTranscript, page } = projectLatestTranscriptPage(botId, store, activeLive, limit)
+      const model = resolveModelForRecord(record, models, defaultModel)
+      const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
+      return {
+        items: baseTranscript.items,
+        page,
+        busy: baseTranscript.busy,
+        ...(baseTranscript.activityStartedAt !== undefined
+          ? { activityStartedAt: baseTranscript.activityStartedAt }
+          : {}),
+        ...(durableQueued.length > 0 ? { queued: durableQueued } : {}),
+      }
+    },
+
+    async getMessagesAround(
+      botId: string,
+      messageId: number,
+      aroundOptions?: BotTranscriptAroundOptions,
+    ): Promise<BotTranscriptPageResult | null> {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+      if (!Number.isInteger(messageId) || messageId <= 0) {
+        throw new Error('Invalid message ID.')
+      }
+      const limit = clampTranscriptPageLimit(aroundOptions?.limit)
+      const around = store.hydrateTranscriptAround(botId, messageId, { limit })
+      if (!around) return null
+
+      if (!around.page.hasNewer) {
+        const { models, defaultModel } = await currentModels()
+        const live = resolvedLive.get(botId)
+        const activeLive = live && !live.disposed ? live : null
+        const model = resolveModelForRecord(record, models, defaultModel)
+        const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
+
+        let items = around.transcript.items
+        const page = { ...around.page }
+        if (activeLive) {
+          const tailItems: AgentTranscriptItem[] = []
+          const newestRowId = page.newestMessageId ?? 0
+          for (let i = 0; i < activeLive.transcript.items.length; i++) {
+            const rowId = activeLive.itemRowIds.get(i)
+            if (rowId === undefined) {
+              // Include trailing unpersisted live items (streaming assistant reply / transient notices)
+              // that appear after the newest persisted row.
+              const hasLaterPersisted = (() => {
+                for (let j = i + 1; j < activeLive.transcript.items.length; j++) {
+                  const laterId = activeLive.itemRowIds.get(j)
+                  if (laterId !== undefined && laterId <= newestRowId) return true
+                }
+                return false
+              })()
+              if (!hasLaterPersisted) {
+                tailItems.push(activeLive.transcript.items[i])
+              }
+            } else if (rowId > newestRowId) {
+              tailItems.push(activeLive.transcript.items[i])
+              page.newestMessageId = Math.max(page.newestMessageId ?? rowId, rowId)
+              page.loadedCount++
+            }
+          }
+          if (tailItems.length > 0) {
+            items = [...items, ...tailItems]
+          }
+        }
+        return {
+          items,
+          page,
+          busy: activeLive ? activeLive.transcript.busy : false,
+          ...(activeLive?.transcript.activityStartedAt !== undefined
+            ? { activityStartedAt: activeLive.transcript.activityStartedAt }
+            : {}),
+          ...(durableQueued.length > 0 ? { queued: durableQueued } : {}),
+        }
+      }
+
+      return {
+        items: around.transcript.items,
+        page: around.page,
+      }
+    },
+
     async prompt(botId: string, text: string, promptOptions?: BotPromptOptions) {
       const origin = parseMessageOrigin(promptOptions?.origin)
       if (origin?.kind === 'system') {
@@ -5362,20 +5574,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const resolved = path.resolve(rawPath)
       // Security: only mint an opaque path token if this exact path is attached to a message in this bot's transcript.
       const live = resolvedLive.get(botId)
-      const items = live && !live.disposed ? live.transcript.items : store.hydrateTranscript(botId).transcript.items
       let matchedMime: string | undefined
       let found = false
-      for (const item of items) {
-        if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
-          for (const att of item.attachments) {
-            if (!att.attachmentId && att.path && path.resolve(att.path) === resolved) {
-              found = true
-              matchedMime = att.mimeType
-              break
+      if (live && !live.disposed) {
+        for (const item of live.transcript.items) {
+          if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+            for (const att of item.attachments) {
+              if (!att.attachmentId && att.path && path.resolve(att.path) === resolved) {
+                found = true
+                matchedMime = att.mimeType
+                break
+              }
             }
           }
+          if (found) break
         }
-        if (found) break
+      }
+      if (!found) {
+        const dbMime = store.findPathOnlyAttachmentMime(botId, resolved)
+        if (dbMime !== null) {
+          found = true
+          matchedMime = dbMime || undefined
+        }
       }
       if (!found) return null
       return mediaRegistry.registerPath(botId, resolved, matchedMime || inferMimeTypeFromName(resolved))
