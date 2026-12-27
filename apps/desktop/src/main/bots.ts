@@ -613,7 +613,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   syncUserContext: (next: UserContextSettings) => Promise<void>
-  shutdown: () => void
+  /** Synchronously stop timers, sessions, and databases, and return a promise that resolves once in-flight background work settles. */
+  shutdown: () => Promise<void>
 } {
   let aiSettings: AiSettings | undefined = options.initialSettings
   let botsSettings: BotsSettings = normalizeBotsSettings(options.initialBotsSettings)
@@ -692,6 +693,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   const liveSessions = new Map<string, Promise<LiveBotSession>>()
   const resolvedLive = new Map<string, LiveBotSession>()
+  const deletingBots = new Map<string, Promise<void>>()
+  const backgroundTasks = new Set<Promise<void>>()
+  const botBackgroundTasks = new Map<string, Set<Promise<void>>>()
   const approvals = new Map<string, PendingBotApproval>()
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const idleDisposeTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -704,6 +708,61 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const blockedBots = new Map<string, string>()
   const dispatchedInboxIds = new Set<string>()
   let inboxConsumer: QueueConsumerHandle | null = null
+  let shutdownPromise: Promise<void> | null = null
+
+  function trackBackgroundTask<T>(promise: Promise<T>, botId?: string): Promise<T> {
+    let tracked!: Promise<void>
+    tracked = promise
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        backgroundTasks.delete(tracked)
+        if (botId) {
+          const set = botBackgroundTasks.get(botId)
+          if (set) {
+            set.delete(tracked)
+            if (set.size === 0) botBackgroundTasks.delete(botId)
+          }
+        }
+      })
+    backgroundTasks.add(tracked)
+    if (botId) {
+      let set = botBackgroundTasks.get(botId)
+      if (!set) {
+        set = new Set()
+        botBackgroundTasks.set(botId, set)
+      }
+      set.add(tracked)
+    }
+    return promise
+  }
+
+  async function waitForBotBackgroundTasks(botId: string): Promise<void> {
+    for (let pass = 0; pass < 8; pass++) {
+      const set = botBackgroundTasks.get(botId)
+      if (!set || set.size === 0) return
+      await Promise.allSettled([...set])
+    }
+  }
+
+  function isBotUnavailable(botId: string): boolean {
+    if (closed || deletingBots.has(botId) || !db) return true
+    try {
+      return !db.getBot(botId)
+    } catch {
+      return true
+    }
+  }
+
+  function assertBotStartable(botId: string): BotRecord {
+    if (closed || !db) throw new Error('Bots service has shut down.')
+    if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
+    const current = db.getBot(botId)
+    if (!current) throw new Error('That bot no longer exists.')
+    return current
+  }
 
   let internalOpengitDb: SharedOpengitDb | null = null
   let internalQueues: QueuesService | null = null
@@ -919,6 +978,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       return excluded
     }
+    for (const botId of deletingBots.keys()) {
+      excluded.add(botInboxPartitionKey(botId))
+    }
     for (const botId of dispatchingBots) {
       excluded.add(botInboxPartitionKey(botId))
     }
@@ -935,20 +997,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function scheduleHashBackfill(botId: string): void {
-    if (closed || !db || activeHashBackfills.has(botId)) return
+    if (closed || !db || deletingBots.has(botId) || activeHashBackfills.has(botId)) return
     const store = db
     activeHashBackfills.add(botId)
-    queueMicrotask(() => {
-      if (closed || !db) {
+    const task = Promise.resolve()
+      .then(async () => {
+        if (closed || !db || deletingBots.has(botId)) return
+        await backfillAttachmentHashes(store, botId, { isAborted: () => closed || !db || deletingBots.has(botId) })
+      })
+      .catch(() => undefined)
+      .finally(() => {
         activeHashBackfills.delete(botId)
-        return
-      }
-      void backfillAttachmentHashes(store, botId, { isAborted: () => closed || !db })
-        .catch(() => undefined)
-        .finally(() => {
-          activeHashBackfills.delete(botId)
-        })
-    })
+      })
+    trackBackgroundTask(task, botId)
   }
 
   async function withAgentsMdLock<T>(botId: string, fn: () => Promise<T>): Promise<T> {
@@ -1588,7 +1649,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const homeDir = botHomeDir(record.id)
       const canonicalAgentsPath = botAgentsMdPath(record.id)
       const legacyAgentsPath = botLegacyAgentsMdPath(record.id)
-      if (closed || !db) return { agentsMdPath: canonicalAgentsPath, written: false }
+      if (closed || !db || deletingBots.has(record.id)) return { agentsMdPath: canonicalAgentsPath, written: false }
 
       const freshRecord = store.getBot(record.id)
       if (!freshRecord) return { agentsMdPath: canonicalAgentsPath, written: false }
@@ -1607,7 +1668,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
-      if (closed || !db) return { agentsMdPath: canonicalAgentsPath, written: false }
+      if (closed || !db || deletingBots.has(record.id)) return { agentsMdPath: canonicalAgentsPath, written: false }
 
       try {
         await fs.mkdir(homeDir, { recursive: true })
@@ -1698,11 +1759,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   async function ensureBotHomeLayout(record: BotRecord): Promise<{ agentsMdPath: string; sessionFile: string }> {
+    const canonicalSessionPath = botChatHistoryPath(record.id)
+    if (closed || !db || deletingBots.has(record.id)) {
+      return { agentsMdPath: botAgentsMdPath(record.id), sessionFile: canonicalSessionPath }
+    }
     const store = ensureDb()
     const homeDir = botHomeDir(record.id)
     const { agentsMdPath } = await syncBotAgentsMd(record, store)
-    const canonicalSessionPath = botChatHistoryPath(record.id)
-    if (closed || !db) return { agentsMdPath, sessionFile: canonicalSessionPath }
+    if (closed || !db || deletingBots.has(record.id)) return { agentsMdPath, sessionFile: canonicalSessionPath }
 
     const freshRecord = store.getBot(record.id)
     if (!freshRecord) return { agentsMdPath, sessionFile: canonicalSessionPath }
@@ -1717,7 +1781,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (recordedPath && existsSync(recordedPath)) {
         try {
           await moveSession(recordedPath, canonicalSessionPath)
-          if (!closed && db) {
+          if (!closed && db && !deletingBots.has(freshRecord.id)) {
             store.updateBot(freshRecord.id, { piSessionFile: BOT_CHAT_HISTORY_FILENAME, updatedAt: now() })
           }
           const legacyPiDir = path.join(homeDir, 'pi')
@@ -1867,23 +1931,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function broadcastList(): void {
     if (closed) return
-    void buildListInfo()
-      .then((info) => {
-        if (!closed) {
-          emitAppEvent('bots:list', {
-            bots: info.bots,
-            groups: info.groups,
-            builtinGroupCollapsed: info.builtinGroupCollapsed,
-            models: info.models,
-            defaultModel: info.defaultModel,
-            defaultReasoningEffort: info.defaultReasoningEffort,
-            ...(info.degraded !== undefined ? { degraded: info.degraded } : {}),
-          })
-        }
-      })
-      .catch((error: unknown) => {
-        log.warn('failed to broadcast bots list', { error })
-      })
+    trackBackgroundTask(
+      buildListInfo()
+        .then((info) => {
+          if (!closed) {
+            emitAppEvent('bots:list', {
+              bots: info.bots,
+              groups: info.groups,
+              builtinGroupCollapsed: info.builtinGroupCollapsed,
+              models: info.models,
+              defaultModel: info.defaultModel,
+              defaultReasoningEffort: info.defaultReasoningEffort,
+              ...(info.degraded !== undefined ? { degraded: info.degraded } : {}),
+            })
+          }
+        })
+        .catch((error: unknown) => {
+          if (!closed) log.warn('failed to broadcast bots list', { error })
+        }),
+    )
   }
 
   function syncPiSessionFile(botId: string, homeDir: string, handle: AgentChatSessionHandle): void {
@@ -2286,9 +2352,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         store.countAttachmentMessageRefs(botId, attachmentId) === 0
       ) {
         deletedAny = true
-        void hardDeleteBotAttachment(store, botId, attachmentId).then(() => {
-          broadcastAttachments(botId)
-        })
+        trackBackgroundTask(
+          hardDeleteBotAttachment(store, botId, attachmentId).then(() => {
+            broadcastAttachments(botId)
+          }),
+          botId,
+        )
       }
     }
     if (deletedAny) broadcastAttachments(botId)
@@ -2412,7 +2481,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function runBackgroundExtraction(botId: string, record: BotAttachmentRecord): void {
-    if (closed || record.kind === 'video' || record.kind === 'audio' || record.kind === 'image') return
+    if (closed || deletingBots.has(botId) || record.kind === 'video' || record.kind === 'audio' || record.kind === 'image') return
     abortExtraction(record.id)
     const controller = new AbortController()
     activeExtractions.set(record.id, controller)
@@ -2428,36 +2497,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return
       }
     }
-    void extractAttachmentContent(record, {
-      binaryPath: options.extractorBinary,
-      timeoutMs: options.extractorTimeoutMs,
-      signal: controller.signal,
-    })
-      .then((result) => {
-        if (activeExtractions.get(record.id) === controller) activeExtractions.delete(record.id)
-        if (closed || controller.signal.aborted || !db) return
-        if (!db.getAttachment(botId, record.id)) return
-        db.updateAttachmentExtraction(botId, record.id, {
-          extractionStatus: result.status,
-          extractionError: result.error ?? null,
-          ...(result.text !== undefined ? { extractedText: result.text } : {}),
-        })
-        broadcastAttachments(botId)
+    trackBackgroundTask(
+      extractAttachmentContent(record, {
+        binaryPath: options.extractorBinary,
+        timeoutMs: options.extractorTimeoutMs,
+        signal: controller.signal,
       })
-      .catch((error: unknown) => {
-        if (activeExtractions.get(record.id) === controller) activeExtractions.delete(record.id)
-        if (closed || controller.signal.aborted || !db) return
-        if (!db.getAttachment(botId, record.id)) return
-        try {
+        .then((result) => {
+          if (activeExtractions.get(record.id) === controller) activeExtractions.delete(record.id)
+          if (closed || deletingBots.has(botId) || controller.signal.aborted || !db) return
+          if (!db.getAttachment(botId, record.id)) return
           db.updateAttachmentExtraction(botId, record.id, {
-            extractionStatus: 'failed',
-            extractionError: error instanceof Error ? error.message : String(error),
+            extractionStatus: result.status,
+            extractionError: result.error ?? null,
+            ...(result.text !== undefined ? { extractedText: result.text } : {}),
           })
           broadcastAttachments(botId)
-        } catch {
-          // Ignore teardown errors.
-        }
-      })
+        })
+        .catch((error: unknown) => {
+          if (activeExtractions.get(record.id) === controller) activeExtractions.delete(record.id)
+          if (closed || deletingBots.has(botId) || controller.signal.aborted || !db) return
+          if (!db.getAttachment(botId, record.id)) return
+          try {
+            db.updateAttachmentExtraction(botId, record.id, {
+              extractionStatus: 'failed',
+              extractionError: error instanceof Error ? error.message : String(error),
+            })
+            broadcastAttachments(botId)
+          } catch {
+            // Ignore teardown errors.
+          }
+        }),
+      botId,
+    )
   }
 
   function runBackgroundImageDescriptions(
@@ -2684,8 +2756,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function applyPendingMcpReload(session: LiveBotSession): void {
-    if (closed || session.disposed || !session.pendingMcpReload) return
-    void reloadLiveBotMcp(session)
+    if (closed || session.disposed || deletingBots.has(session.botId) || !session.pendingMcpReload) return
+    trackBackgroundTask(reloadLiveBotMcp(session), session.botId)
   }
 
   async function reloadMcpForBots(filter?: {
@@ -2974,6 +3046,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   ): Promise<{ dispatched: boolean; messageId?: string; blocked?: boolean; compacting?: boolean }> {
     const item = msg.payload
     const botId = item.botId
+    if (closed) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+    if (deletingBots.has(botId)) {
+      ackClaim()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+      return { dispatched: false }
+    }
     const store = tryEnsureDb()
     if (!store) {
       const reason = 'Bots database is unavailable (degraded mode).'
@@ -3018,6 +3099,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const { models, defaultModel } = await currentModels()
+    if (closed) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+    if (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+      ackClaim()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+      return { dispatched: false }
+    }
     const resolvedModel = resolveModelForRecord(record, models, defaultModel)
     if (!resolvedModel) {
       blockedBots.set(botId, BOT_INBOX_NO_MODEL_REASON)
@@ -3037,12 +3127,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     blockedBots.delete(botId)
     clearAllIdleTimers(botId)
     const dbLastMessageAt = record.lastMessageAt
-    const live = await ensureLiveSession(botId)
+    let live: LiveBotSession
+    try {
+      live = await ensureLiveSession(botId)
+    } catch (error) {
+      if (closed) {
+        releaseClaimWithoutPenalty()
+        return { dispatched: false }
+      }
+      if (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
+        ackClaim()
+        cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
+        return { dispatched: false }
+      }
+      throw error
+    }
     if (closed) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
-    if (live.disposed || !store.getBot(botId)) {
+    if (live.disposed || deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
       ackClaim()
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
@@ -3118,7 +3222,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
-    if (live.disposed || !store.getBot(botId)) {
+    if (live.disposed || deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId)) {
       ackClaim()
       cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
       return { dispatched: false }
@@ -3145,6 +3249,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return
     }
     const botId = message.payload.botId
+    if (deletingBots.has(botId)) {
+      ctx.ack()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(message.payload), message.id)
+      return
+    }
     if (dispatchingBots.has(botId)) {
       ctx.release({ decrementAttempt: true })
       return
@@ -3152,23 +3261,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     dispatchingBots.add(botId)
     currentlyDispatchingInboxIds.add(message.id)
-    try {
-      await dispatchClaimedInboxMessage(
-        message,
-        () => {
-          ctx.ack()
-        },
-        (releaseOpts) => {
-          ctx.release({
-            decrementAttempt: true,
-            ...(releaseOpts?.payload ? { payload: releaseOpts.payload } : {}),
-          })
-        },
-      )
-    } finally {
-      currentlyDispatchingInboxIds.delete(message.id)
-      finishBotDispatch(botId)
-    }
+    const task = (async () => {
+      try {
+        await dispatchClaimedInboxMessage(
+          message,
+          () => {
+            ctx.ack()
+          },
+          (releaseOpts) => {
+            ctx.release({
+              decrementAttempt: true,
+              ...(releaseOpts?.payload ? { payload: releaseOpts.payload } : {}),
+            })
+          },
+        )
+      } finally {
+        currentlyDispatchingInboxIds.delete(message.id)
+        finishBotDispatch(botId)
+      }
+    })()
+    await trackBackgroundTask(task, botId)
   }
 
   async function enqueueInboxItemAndMaybeDispatch(
@@ -3179,6 +3291,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       allowQueueWhenBusy?: boolean
     },
   ): Promise<{ queued: boolean; inboxId: string; messageId?: string }> {
+    if (closed) {
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      throw new Error('Bots service has shut down.')
+    }
+    if (deletingBots.has(botId)) {
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      throw new Error('That bot no longer exists.')
+    }
     const store = ensureDb()
     const existingLive = resolvedLive.get(botId)
     const activeLive = existingLive && !existingLive.disposed ? existingLive : null
@@ -3310,6 +3430,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       allowQueueWhenBusy?: boolean
     },
   ): Promise<{ queued: boolean; messageId?: string }> {
+    if (closed) throw new Error('Bots service has shut down.')
+    if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
     const store = ensureDb()
     const record = store.getBot(botId)
     if (!record) throw new Error('That bot no longer exists.')
@@ -3351,11 +3473,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             now,
           })
         : null
-    if (closed || live.disposed || !store.getBot(botId)) {
+    if (closed || deletingBots.has(botId) || live.disposed || !tryEnsureDb()?.getBot(botId)) {
       if (copied?.newlyCreatedIds.length) {
         cleanupUnlinkedAttachments(botId, copied.newlyCreatedIds)
       }
-      if (!closed && !store.getBot(botId)) {
+      if (!closed && (deletingBots.has(botId) || !tryEnsureDb()?.getBot(botId))) {
         throw new Error('That bot no longer exists.')
       }
       return { queued: false }
@@ -3782,8 +3904,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     activeChain: MessageChainMeta | null
     childLineage?: BotTurnLineage | null
   }): Promise<void> {
-    if (closed) return
-    const store = ensureDb()
+    if (closed || deletingBots.has(input.parentId)) return
+    const store = tryEnsureDb()
+    if (!store) return
     const parent = store.getBot(input.parentId)
     if (!parent) return
 
@@ -3806,8 +3929,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return
     }
 
-    const parentLive = await ensureLiveSession(input.parentId)
-    if (!parentLive.handle.model || closed) return
+    let parentLive: LiveBotSession
+    try {
+      parentLive = await ensureLiveSession(input.parentId)
+    } catch (error) {
+      if (isBotUnavailable(input.parentId)) return
+      throw error
+    }
+    if (!parentLive.handle.model || parentLive.disposed || isBotUnavailable(input.parentId)) return
 
     const committed = communicationGuard.checkAndRecordCall({
       senderBotId: input.childId,
@@ -3837,13 +3966,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       now: now(),
     })
 
-    await enqueueOrDispatchPrompt(input.parentId, {
-      text: input.summaryText,
-      origin: { kind: 'system', source: 'sub-bot-settle', label: `Sub-bot ${input.childName}` },
-      chain: committed.nextChain,
-      lineage: settleLineage,
-      allowQueueWhenBusy: true,
-    })
+    if (isBotUnavailable(input.parentId)) return
+    try {
+      await enqueueOrDispatchPrompt(input.parentId, {
+        text: input.summaryText,
+        origin: { kind: 'system', source: 'sub-bot-settle', label: `Sub-bot ${input.childName}` },
+        chain: committed.nextChain,
+        lineage: settleLineage,
+        allowQueueWhenBusy: true,
+      })
+    } catch (error) {
+      if (isBotUnavailable(input.parentId)) return
+      throw error
+    }
   }
 
   function tryCoalesceBackgroundWakeInDurableInbox(
@@ -5330,7 +5465,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             currentlyDispatchingInboxIds.add(firstSteer.inboxId)
             queueMicrotask(() => {
               try {
-                if (session.disposed || closed || session.runToken !== token) {
+                if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
                   try {
                     inboxQueues.releaseClaim<BotInboxItem>(firstSteer.inboxId, {
                       claimedBy: firstSteer.claimedBy,
@@ -5387,10 +5522,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (record) {
             dispatchingBots.add(session.botId)
             currentlyDispatchingInboxIds.add(nextClaimed.id)
-            queueMicrotask(() => {
-              void (async () => {
+            const nextTurnTask = Promise.resolve().then(async () => {
                 try {
-                  if (session.disposed || closed || session.runToken !== token) {
+                  if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
                     try {
                       inboxQueues.releaseClaim(nextClaimed.id, {
                         claimedBy: nextClaimed.claimedBy ?? undefined,
@@ -5419,7 +5553,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       ? { ...nextClaimed.payload, steering: false, blockedReason: null }
                       : nextClaimed.payload
                   const prepared = await prepareInboxItemForDispatch(session, nextClaimed.id, cleanItem)
-                  if (session.disposed || closed || session.runToken !== token) {
+                  if (session.disposed || closed || deletingBots.has(session.botId) || session.runToken !== token) {
                     try {
                       inboxQueues.releaseClaim(nextClaimed.id, {
                         claimedBy: nextClaimed.claimedBy ?? undefined,
@@ -5451,15 +5585,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   } catch {
                     // Ignore.
                   }
-                  if (!session.disposed && !closed) {
+                  if (!session.disposed && !closed && !deletingBots.has(session.botId)) {
                     emit(session, event)
                   }
                 } finally {
                   currentlyDispatchingInboxIds.delete(nextClaimed.id)
                   finishBotDispatch(session.botId)
                 }
-              })()
             })
+            trackBackgroundTask(nextTurnTask, session.botId)
             return
           }
           try {
@@ -5477,8 +5611,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit(session, event)
       notifyRoutineSettled()
       applyPendingMcpReload(session)
-      const record = ensureDb().getBot(session.botId)
-      if (record?.parentBotId) {
+      const record =
+        !closed && !session.disposed && !deletingBots.has(session.botId)
+          ? (tryEnsureDb()?.getBot(session.botId) ?? null)
+          : null
+      if (record?.parentBotId && !deletingBots.has(record.parentBotId)) {
+        const parentId = record.parentBotId
         let replyText = settledReplyText.trim()
         let errorText = ''
         if (!replyText) {
@@ -5498,34 +5636,43 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           replyText,
           errorText,
         })
-        void dispatchSystemNotification({
-          childId: record.id,
-          childName: record.name,
-          parentId: record.parentBotId,
-          summaryText,
-          activeChain: settledChain,
-          childLineage: settledLineage,
-        }).catch((error: unknown) => {
-          log.warn('sub-bot settle notification failed', {
-            botId: record.id,
-            parentBotId: record.parentBotId,
-            error,
-          })
-        })
+        trackBackgroundTask(
+          dispatchSystemNotification({
+            childId: record.id,
+            childName: record.name,
+            parentId,
+            summaryText,
+            activeChain: settledChain,
+            childLineage: settledLineage,
+          }).catch((error: unknown) => {
+            if (closed || deletingBots.has(parentId)) return
+            log.warn('sub-bot settle notification failed', {
+              botId: record.id,
+              parentBotId: parentId,
+              error,
+            })
+          }),
+          parentId,
+        )
       }
-      if (record) armIdleTimer(session.botId, record, session)
-      armIdleDisposeTimer(session.botId, session)
-      evictLruIdleLiveSessions()
+      if (record && !closed && !session.disposed && !deletingBots.has(session.botId)) {
+        armIdleTimer(session.botId, record, session)
+      }
+      if (!closed && !session.disposed && !deletingBots.has(session.botId)) {
+        armIdleDisposeTimer(session.botId, session)
+        evictLruIdleLiveSessions()
+      }
       return
     }
     emit(session, event)
   }
 
   async function startLiveSession(record: BotRecord): Promise<LiveBotSession> {
+    assertBotStartable(record.id)
     const homeDir = botHomeDir(record.id)
     const layout = await ensureBotHomeLayout(record)
+    const latestRecord = assertBotStartable(record.id)
     const store = ensureDb()
-    const latestRecord = store.getBot(record.id) ?? record
     const personaPrompt = buildPersonaPromptForRecord()
 
     const initialHydrateLimit = Math.min(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE, liveTranscriptWindowLimit)
@@ -5565,7 +5712,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         onKnowledgeChanged: async (id, _kind, meta) => {
           broadcastKnowledge(id)
           if (meta?.metadataChanged === false) return
-          if (closed || !db) return
+          if (closed || !db || deletingBots.has(id)) return
           const current = db.getBot(id)
           if (current) {
             await syncBotAgentsMd(current, db)
@@ -5665,6 +5812,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
 
     const resolvedMcp = options.mcp ? await options.mcp.resolveBotMcpConfig(latestRecord.mcpServers) : null
+    assertBotStartable(record.id)
 
     const handle = await options.backend.createChatSession({
       cwd: homeDir,
@@ -5804,6 +5952,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
     })
 
+    if (isBotUnavailable(record.id)) {
+      await abortHandle(handle)
+      handle.dispose()
+      throw new Error(closed || !db ? 'Bots service has shut down.' : 'That bot no longer exists.')
+    }
+
     const hydratedQueued = projectDurableQueuedForBot(record.id, store, null, handle.model)
     const initialTranscript: AgentTranscript =
       hydratedQueued.length > 0 ? { ...transcript, queued: hydratedQueued } : transcript
@@ -5865,6 +6019,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   /** Obtain or lazily create the single live session for `botId`. */
   async function ensureLiveSession(botId: string): Promise<LiveBotSession> {
+    if (closed) throw new Error('Bots service has shut down.')
+    if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
     const existing = liveSessions.get(botId)
     if (existing) {
       const resolved = resolvedLive.get(botId)
@@ -5874,16 +6030,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return existing
     }
 
-    const record = ensureDb().getBot(botId)
-    if (!record) throw new Error('That bot no longer exists.')
+    const record = assertBotStartable(botId)
 
     // Enforce bounded live-session LRU cap before starting a new live handle.
     if (maxLiveSessions > 0 && liveSessions.size >= maxLiveSessions) {
       evictLruIdleLiveSessions({ excludeBotId: botId, targetCount: Math.max(0, maxLiveSessions - 1) })
     }
 
-    const pending = startLiveSession(record).catch((error) => {
-      liveSessions.delete(botId)
+    let pending!: Promise<LiveBotSession>
+    pending = startLiveSession(record).catch((error) => {
+      if (liveSessions.get(botId) === pending) {
+        liveSessions.delete(botId)
+      }
       throw error
     })
     liveSessions.set(botId, pending)
@@ -6198,6 +6356,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const { updated, previousName, previousMcpServers } = needsAgentsMdRewrite
         ? await withAgentsMdLock(botId, async () => {
             if (closed || !db) throw new Error('Bots service has shut down.')
+            if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
             const fresh = store.getBot(botId)
             if (!fresh) throw new Error('That bot no longer exists.')
 
@@ -6303,7 +6462,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         await reloadMcpForBots({ botIds: [botId] })
       }
       if (patch.model !== undefined) {
-        void unblockAndDrainInbox([botId])
+        trackBackgroundTask(unblockAndDrainInbox([botId]), botId)
       }
 
       const { models, defaultModel } = await currentModels()
@@ -6554,32 +6713,47 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async delete(botId: string) {
+      const inFlightDelete = deletingBots.get(botId)
+      if (inFlightDelete) return inFlightDelete
       const store = ensureDb()
       const existing = store.getBot(botId)
       if (!existing) return
-      const homeDir = botHomeDir(botId)
-      const descendantIds = collectBotAndDescendantIds([botId], store).filter((id) => id !== botId)
-      abortAllExtractionsForBot(botId)
-      mediaRegistry.clearBot(botId)
-      options.getRoutineService?.()?.onBotDeleted(botId)
-      options.getWorkflowsService?.()?.onBotDeleted(botId)
-      options.onBotDeleted?.(botId)
-      botEventCoalescer.clear(botId)
-      await disposeLiveSession(botId)
-      communicationGuard.reset(botId)
-      await withAgentsMdLock(botId, async () => {
-        if (closed || !db) return
-        await fs.rm(homeDir, { recursive: true, force: true })
-        if (!closed && db) store.deleteBot(botId)
+      let releaseDelete!: () => void
+      const deleteGate = new Promise<void>((resolve) => {
+        releaseDelete = resolve
       })
-      if (!closed && db) {
-        for (const descendantId of descendantIds) {
-          if (closed || !db) break
-          const descendant = store.getBot(descendantId)
-          if (descendant) await syncBotAgentsMd(descendant, store)
+      deletingBots.set(botId, deleteGate)
+      try {
+        const homeDir = botHomeDir(botId)
+        const descendantIds = collectBotAndDescendantIds([botId], store).filter((id) => id !== botId)
+        abortAllExtractionsForBot(botId)
+        mediaRegistry.clearBot(botId)
+        options.getRoutineService?.()?.onBotDeleted(botId)
+        options.getWorkflowsService?.()?.onBotDeleted(botId)
+        options.onBotDeleted?.(botId)
+        botEventCoalescer.clear(botId)
+        await disposeLiveSession(botId)
+        await waitForBotBackgroundTasks(botId)
+        communicationGuard.reset(botId)
+        await withAgentsMdLock(botId, async () => {
+          if (closed || !db) return
+          await fs.rm(homeDir, { recursive: true, force: true })
+          if (!closed && db) store.deleteBot(botId)
+        })
+        if (!closed && db) {
+          for (const descendantId of descendantIds) {
+            if (closed || !db) break
+            const descendant = store.getBot(descendantId)
+            if (descendant) await syncBotAgentsMd(descendant, store)
+          }
         }
+        broadcastList()
+      } finally {
+        if (deletingBots.get(botId) === deleteGate) {
+          deletingBots.delete(botId)
+        }
+        releaseDelete()
       }
-      broadcastList()
     },
 
     async open(botId: string) {
@@ -7107,6 +7281,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       await withAgentsMdLock(botId, async () => {
         if (closed || !db) throw new Error('Bots service has shut down.')
+        if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
         const fresh = store.getBot(botId)
         if (!fresh) throw new Error('That bot no longer exists.')
 
@@ -7886,7 +8061,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       onKnowledgeChanged: async (id, _kind, meta) => {
         broadcastKnowledge(id)
         if (meta?.metadataChanged === false) return
-        if (closed || !db) return
+        if (closed || !db || deletingBots.has(id)) return
         const current = db.getBot(id)
         if (current) {
           await syncBotAgentsMd(current, db)
@@ -8126,7 +8301,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed) return
       await refreshAllAgentsMd()
     },
-    shutdown() {
+    shutdown(): Promise<void> {
+      if (shutdownPromise) return shutdownPromise
       botEventCoalescer.flush()
       botEventCoalescer.clearAll()
       closed = true
@@ -8134,11 +8310,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         clearInterval(metricsPruneTimer)
         metricsPruneTimer = null
       }
-      if (inboxConsumer) {
-        const consumer = inboxConsumer
-        inboxConsumer = null
-        void consumer.stop({ waitForInFlight: false, releaseInFlight: true }).catch(() => undefined)
-      }
+      const stopConsumerPromise = inboxConsumer
+        ? (() => {
+            const consumer = inboxConsumer
+            inboxConsumer = null
+            return consumer.stop({ waitForInFlight: false, releaseInFlight: true }).catch(() => undefined)
+          })()
+        : Promise.resolve()
       for (const timer of idleTimers.values()) clearTimeout(timer)
       idleTimers.clear()
       for (const timer of idleDisposeTimers.values()) clearTimeout(timer)
@@ -8147,6 +8325,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeExtractions.clear()
       for (const pending of [...approvals.values()]) pending.resolve('deny')
       approvals.clear()
+
+      const pendingSessionPromises = [...liveSessions.values()]
+      const pendingAgentsMdPromises = [...agentsMdLocks.values()]
+      const pendingDeletePromises = [...deletingBots.values()]
+      const abortPromises: Array<Promise<void>> = []
+
       for (const live of resolvedLive.values()) {
         live.runToken++
         // Graceful shutdown preserves pending durable `bot.inbox` items and releases any
@@ -8169,7 +8353,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         live.handle.clearQueue?.()
         live.disposed = true
         live.unsubscribe()
-        void live.handle.abort().catch(() => undefined)
+        abortPromises.push(abortHandle(live.handle))
         live.handle.dispose()
       }
       resolvedLive.clear()
@@ -8200,6 +8384,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         // Ignore close errors during shutdown.
       }
       db = null
+
+      shutdownPromise = (async () => {
+        await Promise.allSettled([
+          startupRefresh,
+          stopConsumerPromise,
+          ...abortPromises,
+          ...pendingDeletePromises,
+          ...pendingAgentsMdPromises,
+          ...pendingSessionPromises.map((p) =>
+            p
+              .then(async (started) => {
+                if (started && !started.disposed) {
+                  started.runToken++
+                  started.disposed = true
+                  started.unsubscribe()
+                  await abortHandle(started.handle)
+                  started.handle.dispose()
+                }
+              })
+              .catch(() => undefined),
+          ),
+        ])
+        for (let pass = 0; pass < 8; pass++) {
+          const remaining: Array<Promise<unknown>> = [
+            ...backgroundTasks,
+            ...agentsMdLocks.values(),
+            ...liveSessions.values(),
+          ]
+          if (remaining.length === 0) break
+          await Promise.allSettled(remaining)
+        }
+      })()
+      return shutdownPromise
     },
   }
 }

@@ -86,7 +86,7 @@ afterEach(async () => {
     await close()
   }
   for (const dir of tempDirs.splice(0)) {
-    await fs.rm(dir, { recursive: true, force: true })
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
@@ -4382,7 +4382,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const parentAgentsPath = path.join(dataDir, 'bots', parent.id, 'AGENTS.md')
     const childAgentsPath = path.join(dataDir, 'bots', child.id, 'AGENTS.md')
     expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
-    mgr1.shutdown()
+    await mgr1.shutdown()
 
     // 2. Simulate an older app version's AGENTS.md on parent (missing static guidance), while leaving child up to date.
     const staleContent = `---\nid: ${parent.id}\nname: Lead Bot\ncreated: ${new Date(parent.createdAt).toISOString().slice(0, 10)}\n---\n\nYou are "Lead Bot", a persistent AI assistant inside opengit.\n\n## Profile\n\nLead profile.\n\n## Chat history\n\nYour conversation history is stored in the \`chat-history.jsonl\` file in your home folder.\n`
@@ -4419,7 +4419,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     await mgr2.api.open(parent.id)
     await mgr2.api.open(child.id)
     expect(writtenTargets).toEqual([])
-    mgr2.shutdown()
+    await mgr2.shutdown()
 
     // 4. Restarting when all files are already up to date produces zero writes (no startup churn).
     const churnTargets: string[] = []
@@ -4435,7 +4435,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     })
     await mgr3.ready
     expect(churnTargets).toEqual([])
-    mgr3.shutdown()
+    await mgr3.shutdown()
 
     // 5. A failed rewrite on startup or open leaves the SQLite record and existing file intact.
     await fs.writeFile(parentAgentsPath, staleContent, 'utf8')
@@ -4454,7 +4454,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(openedOnFailure.bot.name).toBe('Lead Bot')
     expect(openedOnFailure.bot.about).toBe('Lead profile.')
     expect(await fs.readFile(parentAgentsPath, 'utf8')).toBe(staleContent)
-    mgr4.shutdown()
+    await mgr4.shutdown()
 
     // 6. Live session picks up an AGENTS.md refreshed via ensureBotHomeLayout / parent rename on the next turn without restart.
     const settledWaiters: Array<() => void> = []
@@ -4464,7 +4464,8 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       dataDir: () => dataDir,
       initialSettings: aiSettings,
       emitEvent: (event, payload) => {
-        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+        const botEvent = payload as AppEvents['bots:event']
+        if (event === 'bots:event' && botEvent.botId === child.id && botEvent.event.type === 'settled') {
           for (const done of settledWaiters.splice(0)) done()
         }
       },
@@ -4472,14 +4473,28 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     closeables.push(() => mgr5.shutdown())
     await mgr5.ready
 
+    const systemPromptForTurn = (turnPrompt: string): string => {
+      const req = [...server.requests]
+        .reverse()
+        .find((candidate) =>
+          (candidate.messages ?? []).some(
+            (m) =>
+              m.role === 'user' &&
+              (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).includes(turnPrompt),
+          ),
+        )
+      expect(req).toBeDefined()
+      return (req!.messages ?? [])
+        .filter((m) => m.role === 'system' || m.role === 'developer')
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .join('\n')
+    }
+
     // Start a live session for child.
     const s1 = waitSettled()
     await mgr5.api.prompt(child.id, 'Turn 1')
     await s1
-    const sys1 = (server.requests.at(-1)!.messages ?? [])
-      .filter((m) => m.role === 'system' || m.role === 'developer')
-      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
-      .join('\n')
+    const sys1 = systemPromptForTurn('Turn 1')
     expect(sys1).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
 
     // Overwrite child's AGENTS.md on disk with stale content, then trigger ensureBotHomeLayout via open().
@@ -4493,10 +4508,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const s2 = waitSettled()
     await mgr5.api.prompt(child.id, 'Turn 2')
     await s2
-    const sys2 = (server.requests.at(-1)!.messages ?? [])
-      .filter((m) => m.role === 'system' || m.role === 'developer')
-      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
-      .join('\n')
+    const sys2 = systemPromptForTurn('Turn 2')
     expect(sys2).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
 
     // 7. Deleting the parent detaches the child (ON DELETE SET NULL), refreshes its AGENTS.md to remove parent
@@ -4508,10 +4520,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const s3 = waitSettled()
     await mgr5.api.prompt(child.id, 'Turn 3')
     await s3
-    const sys3 = (server.requests.at(-1)!.messages ?? [])
-      .filter((m) => m.role === 'system' || m.role === 'developer')
-      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
-      .join('\n')
+    const sys3 = systemPromptForTurn('Turn 3')
     expect(sys3).not.toContain('You are a sub-bot')
   })
 
@@ -4522,12 +4531,177 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const parent = await setup.api.create({ name: 'Parent', about: 'Lead.' })
     const child = await setup.api.create({ name: 'Child', about: 'Work.', parentBotId: parent.id })
     await fs.writeFile(path.join(dataDir, 'bots', child.id, 'AGENTS.md'), 'STALE_CHILD\n', 'utf8')
-    setup.shutdown()
+    await setup.shutdown()
 
     // Start a fresh manager and shut it down immediately before startup refresh settles.
     const racing = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
-    racing.shutdown()
+    const shutdownDone = racing.shutdown()
     await expect(racing.ready).resolves.toBeUndefined()
+    await expect(shutdownDone).resolves.toBeUndefined()
+  })
+
+  it('does not recreate deleted parent directory or leak handles when sub-bot settle notification races with delete', async () => {
+    const dataDir = await makeTempDir('opengit-bot-subbot-delete-race-')
+    const baseFake = createFakeBackend()
+    let parentId = ''
+    let parentCreateEntered!: () => void
+    const onParentCreateEntered = new Promise<void>((resolve) => {
+      parentCreateEntered = resolve
+    })
+    let releaseParentCreate!: () => void
+    const parentCreateGate = new Promise<void>((resolve) => {
+      releaseParentCreate = resolve
+    })
+    let parentDisposedCount = 0
+
+    const racingBackend: AiBackend = {
+      ...baseFake.backend,
+      async createChatSession(sessionOptions) {
+        if (sessionOptions.sessionId === parentId) {
+          parentCreateEntered()
+          await parentCreateGate
+        }
+        const handle = await baseFake.backend.createChatSession(sessionOptions)
+        if (sessionOptions.sessionId === parentId) {
+          const origDispose = handle.dispose.bind(handle)
+          handle.dispose = () => {
+            parentDisposedCount++
+            origDispose()
+          }
+        }
+        return handle
+      },
+    }
+
+    const childSettledWaiters: Array<() => void> = []
+    let childId = ''
+    const mgr = createBotsApi({
+      backend: racingBackend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        const botEvent = payload as AppEvents['bots:event']
+        if (event === 'bots:event' && botEvent.botId === childId && botEvent.event.type === 'settled') {
+          for (const done of childSettledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgr.shutdown())
+    await mgr.ready
+
+    const parent = await mgr.api.create({ name: 'Parent Race', about: 'Lead.' })
+    const child = await mgr.api.create({ name: 'Child Race', about: 'Worker.', parentBotId: parent.id })
+    parentId = parent.id
+    childId = child.id
+
+    // Child settles -> triggers background dispatchSystemNotification -> enters createChatSession(parent).
+    const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
+    await mgr.api.prompt(child.id, 'Work item')
+    await childSettled
+    await onParentCreateEntered
+
+    // Delete parent while its background live-session creation is still in flight.
+    let deleteResolved = false
+    const deletePromise = mgr.api.delete(parent.id).then(() => {
+      deleteResolved = true
+    })
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 15))
+    expect(deleteResolved).toBe(false)
+
+    // Attempting to prompt the deleting parent must fail cleanly without creating another session.
+    await expect(mgr.api.prompt(parent.id, 'Late prompt')).rejects.toThrow(/no longer exists/i)
+
+    // Unblock the in-flight createChatSession(parent) (which calls fs.mkdir on parent home dir).
+    releaseParentCreate()
+    await deletePromise
+
+    // Parent handle must be disposed (no leak), directory removed (not recreated), and no live/pending session left.
+    expect(parentDisposedCount).toBe(1)
+    expect(existsSync(path.join(dataDir, 'bots', parent.id))).toBe(false)
+    const stats = mgr.getLiveSessionStats()
+    expect(stats.sessions.some((s) => s.botId === parent.id)).toBe(false)
+    expect(stats.pendingCount).toBe(stats.activeCount)
+  })
+
+  it('awaits in-flight background sub-bot notification and live-session creation on shutdown and disposes late handles', async () => {
+    const dataDir = await makeTempDir('opengit-bot-subbot-shutdown-race-')
+    const baseFake = createFakeBackend()
+    let parentId = ''
+    let parentCreateEntered!: () => void
+    const onParentCreateEntered = new Promise<void>((resolve) => {
+      parentCreateEntered = resolve
+    })
+    let releaseParentCreate!: () => void
+    const parentCreateGate = new Promise<void>((resolve) => {
+      releaseParentCreate = resolve
+    })
+    let parentDisposedCount = 0
+
+    const racingBackend: AiBackend = {
+      ...baseFake.backend,
+      async createChatSession(sessionOptions) {
+        if (sessionOptions.sessionId === parentId) {
+          parentCreateEntered()
+          await parentCreateGate
+          // Simulate piBackend.ts writing into the parent session dir right as createChatSession finishes.
+          await fs.mkdir(path.join(sessionOptions.cwd, 'late-session-dir'), { recursive: true })
+          await fs.writeFile(path.join(sessionOptions.cwd, 'late-session-dir', 'marker.txt'), 'late', 'utf8')
+        }
+        const handle = await baseFake.backend.createChatSession(sessionOptions)
+        if (sessionOptions.sessionId === parentId) {
+          const origDispose = handle.dispose.bind(handle)
+          handle.dispose = () => {
+            parentDisposedCount++
+            origDispose()
+          }
+        }
+        return handle
+      },
+    }
+
+    const childSettledWaiters: Array<() => void> = []
+    let childId = ''
+    const mgr = createBotsApi({
+      backend: racingBackend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        const botEvent = payload as AppEvents['bots:event']
+        if (event === 'bots:event' && botEvent.botId === childId && botEvent.event.type === 'settled') {
+          for (const done of childSettledWaiters.splice(0)) done()
+        }
+      },
+    })
+    await mgr.ready
+
+    const parent = await mgr.api.create({ name: 'Shutdown Parent', about: 'Lead.' })
+    const child = await mgr.api.create({ name: 'Shutdown Child', about: 'Worker.', parentBotId: parent.id })
+    parentId = parent.id
+    childId = child.id
+
+    const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
+    await mgr.api.prompt(child.id, 'Finish work')
+    await childSettled
+    await onParentCreateEntered
+
+    let shutdownResolved = false
+    const shutdownPromise = mgr.shutdown().then(() => {
+      shutdownResolved = true
+    })
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 15))
+    expect(shutdownResolved).toBe(false)
+
+    // Once the in-flight createChatSession completes, shutdown finishes draining and disposes the late handle.
+    releaseParentCreate()
+    await shutdownPromise
+    expect(shutdownResolved).toBe(true)
+    expect(parentDisposedCount).toBe(1)
+    expect(mgr.getLiveSessionStats().activeCount).toBe(0)
+    expect(mgr.getLiveSessionStats().pendingCount).toBe(0)
+
+    // Removing the temp dir immediately after awaiting shutdown must succeed cleanly without retries.
+    await expect(fs.rm(dataDir, { recursive: true, force: true })).resolves.toBeUndefined()
+    expect(existsSync(dataDir)).toBe(false)
   })
 
   it('includes profile userContext on create/update/startup/open, syncs AGENTS.md content-diffed on userContext change only, isolates write failures, and updates live sessions next turn', async () => {
