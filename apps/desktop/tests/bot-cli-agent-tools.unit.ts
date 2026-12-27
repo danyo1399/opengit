@@ -541,10 +541,28 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(inspectedAfterResume.details).toMatchObject({
       cliAgentId: startDetails.cliAgentId,
       live: true,
-      lifecycle: 'idle',
+      lifecycle: 'working',
       exitCode: null,
       exitReason: null,
     })
+
+    const resumedTerminalId = (resumed.details as { terminalId: string }).terminalId
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(resumedTerminalId, {
+        status: { activity: 'working', detail: 'On: Verify status', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-42',
+        rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'claude-42', prompt: 'Verify status' },
+      })
+    }, 10)
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(resumedTerminalId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-42',
+        rawNote: { hook_event_name: 'Stop', session_id: 'claude-42', last_assistant_message: 'Status verified.' },
+      })
+    }, 25)
 
     const waitedAfterResume = await h.exec('wait_cli_agent', {
       cliAgentId: startDetails.cliAgentId,
@@ -556,6 +574,7 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       cliAgentId: startDetails.cliAgentId,
       live: true,
       lifecycle: 'idle',
+      liveActivity: 'done',
     })
 
     // 9. remove_cli_worktree refuses while resumed agent is still live, succeeds with force: true.

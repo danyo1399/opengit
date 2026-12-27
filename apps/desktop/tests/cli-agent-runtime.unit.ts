@@ -766,7 +766,8 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(reopened?.endedAt).toBeNull()
     expect(reopened?.exitCode).toBeNull()
     expect(reopened?.exitReason).toBeNull()
-    expect(reopened?.status).toBe('idle')
+    expect(reopened?.status).toBe('working')
+    expect(resumed.status).toBe('working')
     expect(reopened?.config?.resumed).toBe(true)
     expect(reopened?.messageCount).toBe(1)
     expect((await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)).messages).toHaveLength(1)
@@ -1732,7 +1733,48 @@ describe('Issue #152 startup waiting, pending initial task turn, and non-hook wa
     })
     const resumed = await resumePromise
     expect(resumed.messageSent).toBe(true)
+    expect(resumed.status).toBe('working')
     expect(resumeTerm.writes.some((w) => w.includes('Deliver only after ready'))).toBe(true)
+
+    // Immediate waitSession(idle_or_ended) must NOT false-resolve before the resumed follow-up turn finishes,
+    // and sendMessage must reject as busy while the resumed follow-up turn is pending.
+    await expect(hResume.runtime.sendMessage(baseSess.cliAgentId, 'Concurrent follow-up')).rejects.toMatchObject({
+      code: 'busy',
+    })
+    const waitWhileResumedTurnPending = await hResume.runtime.waitSession(baseSess.cliAgentId, {
+      timeoutMs: 35,
+      until: 'idle_or_ended',
+    })
+    expect(waitWhileResumedTurnPending.timedOut).toBe(true)
+    expect(waitWhileResumedTurnPending.lifecycle).toBe('working')
+    expect(waitWhileResumedTurnPending.status).toBe('working')
+
+    // Once the resumed follow-up turn runs (UserPromptSubmit -> Stop), waitSession resolves cleanly.
+    setTimeout(() => {
+      hResume.cliAgents.handleHookNote(resumeTermId, {
+        status: { activity: 'working', detail: 'On: Deliver only after ready', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-resume-ready',
+        rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'claude-resume-ready', prompt: 'Deliver only after ready' },
+      })
+    }, 10)
+    setTimeout(() => {
+      hResume.cliAgents.handleHookNote(resumeTermId, {
+        status: { activity: 'done', detail: 'Finished', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-resume-ready',
+        rawNote: { hook_event_name: 'Stop', session_id: 'claude-resume-ready', last_assistant_message: 'Resumed follow-up complete.' },
+      })
+    }, 25)
+
+    const waitedResumedDone = await hResume.runtime.waitSession(baseSess.cliAgentId, {
+      timeoutMs: 2_000,
+      until: 'idle_or_ended',
+    })
+    expect(waitedResumedDone.timedOut).toBe(false)
+    expect(waitedResumedDone.lifecycle).toBe('idle')
+    expect(waitedResumedDone.liveActivity).toBe('done')
+    expect(waitedResumedDone.recentTurnCompletions.at(-1)?.status).toBe('done')
 
     // 3. Non-hook harness (codex without status hooks) resolves waitSession via transcript turn_completed!
     const codexTranscript = path.join(h.dataDir, 'codex-session.jsonl')

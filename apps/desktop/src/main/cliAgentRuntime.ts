@@ -33,7 +33,6 @@ import {
   cliAgentLifecycleState,
   cliAgentOriginOf,
   normalizeCliAgentRecord,
-  normalizeCliAgentStatus,
   type CliAgentLaunchEvent,
   type CliAgentLaunchOrigin,
   type CliAgentLaunchResult,
@@ -1741,16 +1740,44 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         deps.timings?.resumeMessageFallbackDelayMs ?? 400,
       )
       if (deps.terminal.isLive(handle.id)) {
+        const latestTurn = await latestTurnCompletionOf(cliAgentId)
+        if (latestTurn && latestTurn.eventSeq > binding.turnBaselineSeq) {
+          binding.turnBaselineSeq = latestTurn.eventSeq
+        }
+        if (binding.latestTurnCompletedSeq > binding.turnBaselineSeq) {
+          binding.turnBaselineSeq = binding.latestTurnCompletedSeq
+        }
         if (binding.startupState !== 'ready') {
           binding.startupState = 'ready'
         }
+        // Mark working BEFORE writing to PTY so a fast harness reply cannot race
+        // ahead of markPromptSubmitted and so an immediate wait_cli_agent always waits.
+        binding.pendingFollowUpTurn = true
+        binding.followUpTurnStarted = false
+        binding.liveActivity = 'working'
+        binding.liveDetail = 'Prompt submitted'
+        binding.liveUpdatedAt = now()
+        deps.cliAgents.markPromptSubmitted(cliAgentId, 'Prompt submitted')
         messageSent = await deps.terminal.writePrompt(handle.id, input.message!, {
           submitDelayMs: deps.timings?.promptSubmitDelayMs,
         })
+        if (!messageSent) {
+          binding.pendingFollowUpTurn = false
+        }
       }
     }
 
     const record = await deps.cliAgents.cliAgentsApi.get(cliAgentId)
+    const stillLive = isLiveTerminal(cliAgentId) !== null
+    const derived = record
+      ? deriveRuntimeSessionState(record, {
+          live: stillLive,
+          liveActivity: stillLive ? binding.liveActivity : null,
+          liveDetail: stillLive ? binding.liveDetail : null,
+          startupState: stillLive ? binding.startupState : null,
+          pendingTurn: stillLive ? (binding.pendingInitialTask || binding.pendingFollowUpTurn) : false,
+        })
+      : null
     return {
       cliAgentId,
       terminalId: handle.id,
@@ -1764,8 +1791,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       task: record?.task ?? (task || null),
       sessionName: record?.sessionName ?? sessionName ?? null,
       harnessSessionId: record?.harnessSessionId ?? harnessSessionId,
-      status: record ? normalizeCliAgentStatus(record) : 'idle',
-      activity: record?.activity ?? resumedStatus.detail,
+      status: derived ? derived.status : messageSent ? 'working' : 'idle',
+      activity: derived ? derived.activity : record?.activity ?? resumedStatus.detail,
       origin,
       launchedByBotId,
       resumed: true,
