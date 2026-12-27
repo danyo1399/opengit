@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 10
+export const OPENGIT_SCHEMA_VERSION = 11
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -383,6 +383,40 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
           AND author_bot_id IS NOT NULL
           AND TRIM(author_bot_id) != ''
           AND owner_bot_id IS NULL;
+      `)
+    },
+  },
+  {
+    version: 11,
+    description: 'Create push_devices table and indexes for profile-scoped Web Push device subscriptions',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS push_devices (
+          id                TEXT PRIMARY KEY,
+          session_id        TEXT NOT NULL,
+          name              TEXT NOT NULL,
+          user_agent        TEXT,
+          browser           TEXT,
+          os                TEXT,
+          platform          TEXT,
+          standalone        INTEGER NOT NULL DEFAULT 0,
+          endpoint          TEXT NOT NULL UNIQUE,
+          endpoint_hash     TEXT NOT NULL,
+          p256dh            TEXT NOT NULL,
+          auth              TEXT NOT NULL,
+          subscription_json TEXT NOT NULL,
+          enabled           INTEGER NOT NULL DEFAULT 1,
+          revoked_at        INTEGER,
+          created_at        INTEGER NOT NULL,
+          last_seen_at      INTEGER NOT NULL,
+          last_pushed_at    INTEGER,
+          last_error        TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_push_devices_session
+          ON push_devices(session_id)
+          WHERE revoked_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_push_devices_active
+          ON push_devices(enabled, revoked_at, last_seen_at DESC);
       `)
     },
   },

@@ -25,6 +25,7 @@ import {
   type AgentQueuedMessage,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type BotNotificationPushSummary,
   type MessageChainMeta,
   type MessageOrigin,
 } from '../shared/agentChat'
@@ -213,6 +214,7 @@ import type { EventPublisher } from './events'
 import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
 import { createQueuesService, type QueueConsumeContext, type QueueConsumerHandle, type QueuesService } from './queues'
 import { broadcast } from './rpc'
+import type { DispatchPushNotificationInput } from './webPush'
 
 const log = logger('bots')
 const ABORT_TIMEOUT_MS = 5_000
@@ -410,6 +412,8 @@ export interface CreateBotsApiOptions {
   idleSessionDisposeMs?: number
   /** Maximum number of concurrent live sessions before LRU eviction of eligible idle sessions (`0` disables cap; default 8). */
   maxLiveSessions?: number
+  /** Optional Web Push dispatcher invoked after durable `notify_user` persistence (failure must never fail chat notification). */
+  dispatchPushNotification?: (input: DispatchPushNotificationInput) => Promise<BotNotificationPushSummary>
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -2803,6 +2807,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     botId: string
     title?: string
     message: string
+    push?: boolean
   }): Promise<DeliverUserNotificationResult> {
     if (closed) {
       return { ok: false, code: 'failed', reason: 'Bots service is closed.' }
@@ -2819,7 +2824,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const notificationId = `notif_${randomUUID().replace(/-/g, '').slice(0, 16)}`
     const title = input.title?.trim() || undefined
     const message = input.message.trim()
-    const meta = { source: 'notify_user' as const }
+    const pushRequested = input.push !== false
+    const meta = { source: 'notify_user' as const, pushRequested }
     const event: Extract<AgentChatEvent, { type: 'notification' }> = {
       type: 'notification',
       notificationId,
@@ -2831,51 +2837,73 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       at,
     }
 
+    let messageId: string | undefined
     const live = resolvedLive.get(record.id)
     if (live && !live.disposed) {
-      const messageId = emit(live, event)
-      return {
-        ok: true,
+      messageId = emit(live, event)
+    } else {
+      const item: Extract<AgentTranscriptItem, { kind: 'notification' }> = {
+        kind: 'notification',
         notificationId,
         botId: record.id,
         botName: record.name,
-        ...(messageId ? { messageId } : {}),
+        ...(title ? { title } : {}),
+        message,
         at,
+        meta,
+      }
+      const rowId = store.insertMessage(record.id, item, at)
+      messageId = String(rowId)
+      store.updateMessage(rowId, { ...item, id: messageId }, at)
+      const preview = formatBotNotificationPreview(title, message)
+      store.updateBot(record.id, {
+        ...(preview ? { lastMessage: preview } : {}),
+        lastMessageAt: at,
+        unread: record.unread + 1,
+        updatedAt: at,
+      })
+      emitAppEvent('bots:event', {
+        botId: record.id,
+        event: { ...event, messageId, timestamp: at },
+      })
+      broadcastList()
+    }
+
+    let pushSummary: BotNotificationPushSummary
+    if (!pushRequested) {
+      pushSummary = { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'opt_out' }
+    } else if (!options.dispatchPushNotification) {
+      pushSummary = { attempted: 0, delivered: 0, failed: 0, removed: 0, skippedReason: 'no_devices' }
+    } else {
+      try {
+        pushSummary = await options.dispatchPushNotification({
+          notificationId,
+          botId: record.id,
+          botName: record.name,
+          ...(title ? { title } : {}),
+          message,
+          ...(messageId ? { messageId } : {}),
+          at,
+        })
+      } catch (error) {
+        log.warn('Web Push delivery failed after durable notify_user persistence', {
+          botId: record.id,
+          notificationId,
+          error,
+        })
+        pushSummary = { attempted: 0, delivered: 0, failed: 1, removed: 0 }
       }
     }
 
-    const item: Extract<AgentTranscriptItem, { kind: 'notification' }> = {
-      kind: 'notification',
-      notificationId,
-      botId: record.id,
-      botName: record.name,
-      ...(title ? { title } : {}),
-      message,
-      at,
-      meta,
-    }
-    const rowId = store.insertMessage(record.id, item, at)
-    const messageId = String(rowId)
-    store.updateMessage(rowId, { ...item, id: messageId }, at)
-    const preview = formatBotNotificationPreview(title, message)
-    store.updateBot(record.id, {
-      ...(preview ? { lastMessage: preview } : {}),
-      lastMessageAt: at,
-      unread: record.unread + 1,
-      updatedAt: at,
-    })
-    emitAppEvent('bots:event', {
-      botId: record.id,
-      event: { ...event, messageId, timestamp: at },
-    })
-    broadcastList()
     return {
       ok: true,
       notificationId,
       botId: record.id,
       botName: record.name,
-      messageId,
+      ...(messageId ? { messageId } : {}),
       at,
+      pushRequested,
+      pushSummary,
     }
   }
 

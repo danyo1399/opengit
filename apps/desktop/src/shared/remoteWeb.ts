@@ -89,6 +89,59 @@ export const REMOTE_WEB_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 /** Default SSE heartbeat interval in milliseconds. */
 export const REMOTE_WEB_SSE_HEARTBEAT_MS = 20_000
 
+/** Maximum allowed length for a user-editable push notification device name. */
+export const PUSH_DEVICE_NAME_MAX_CHARS = 80
+
+/** Maximum allowed length for a Web Push endpoint URL. */
+export const PUSH_ENDPOINT_MAX_CHARS = 2048
+
+/** Maximum allowed length for a Web Push key (`p256dh` or `auth`). */
+export const PUSH_KEY_MAX_CHARS = 512
+
+/** Maximum allowed length for a stored User-Agent string. */
+export const PUSH_UA_MAX_CHARS = 300
+
+/** Maximum allowed length for a platform label string. */
+export const PUSH_PLATFORM_MAX_CHARS = 80
+
+/** Public/non-secret metadata for an enlisted Web Push notification device (never contains endpoint or keys). */
+export interface RemoteWebPushDeviceSummary {
+  id: string
+  name: string
+  browser: string | null
+  os: string | null
+  platform: string | null
+  standalone: boolean
+  enabled: boolean
+  createdAt: number
+  lastSeenAt: number
+  lastPushedAt: number | null
+  lastError: string | null
+}
+
+/** Desktop IPC response listing profile-scoped Web Push notification devices (metadata only). */
+export interface RemoteWebPushDevicesListResult {
+  configured: boolean
+  devices: RemoteWebPushDeviceSummary[]
+}
+
+/** Browser PushSubscription JSON payload sent by Remote Web when enrolling a device. */
+export interface RemoteWebPushSubscriptionInput {
+  endpoint: string
+  keys: {
+    p256dh: string
+    auth: string
+  }
+  expirationTime?: number | null
+}
+
+/** Authenticated Remote Web response for `GET /api/push/device` (scoped strictly to the current session). */
+export interface RemoteWebPushDeviceStateResponse {
+  supported: boolean
+  vapidPublicKey: string | null
+  device: RemoteWebPushDeviceSummary | null
+}
+
 /** Profile-level configuration persisted in `settings.json` (never holds secrets or sessions). */
 export interface RemoteWebSettings {
   /** Whether the built-in loopback remote web server is enabled (default `false`). */
@@ -116,6 +169,8 @@ export interface RemoteWebStatus {
   apiKeyCreatedAt: number | null
   activeSessionCount: number
   startedAt: number | null
+  pushConfigured?: boolean
+  pushDeviceCount?: number
 }
 
 /** One-time result of generating or regenerating the profile's remote API key. */
@@ -796,5 +851,167 @@ export function sanitizeWorkflowRunDetailForWeb(
       waitState: run.waitState ? (sanitizeUnknownForWeb(run.waitState) as WorkflowWaitState) : null,
     },
     steps: steps.map(sanitizeWorkflowStepForWeb),
+  }
+}
+
+// eslint-disable-next-line no-control-regex
+const PUSH_CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+={0,2}$/
+
+/** Validate and normalize a user-editable push notification device name. */
+export function validatePushDeviceName(
+  raw: unknown,
+): { ok: true; name: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Device name must be a string.' }
+  }
+  if (PUSH_CONTROL_CHARS.test(raw)) {
+    return { ok: false, error: 'Device name cannot contain control characters.' }
+  }
+  const normalized = raw.replace(/\s+/g, ' ').trim()
+  if (!normalized) {
+    return { ok: false, error: 'Enter a name for this device.' }
+  }
+  if (normalized.length > PUSH_DEVICE_NAME_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Device name must be at most ${PUSH_DEVICE_NAME_MAX_CHARS} characters.`,
+    }
+  }
+  return { ok: true, name: normalized }
+}
+
+/** Extract non-sensitive browser/OS/platform labels from a User-Agent string. */
+export function parseUserAgentSummary(
+  ua: string | undefined,
+  explicitPlatform?: string | null,
+): { browser: string | null; os: string | null; platform: string | null } {
+  const cleanUa = typeof ua === 'string' ? ua.trim().slice(0, PUSH_UA_MAX_CHARS) : ''
+  let browser: string | null = null
+  if (/Edg(?:A|iOS)?\//i.test(cleanUa)) browser = 'Edge'
+  else if (/Firefox\/|FxiOS\//i.test(cleanUa)) browser = 'Firefox'
+  else if (/OPR\/|Opera/i.test(cleanUa)) browser = 'Opera'
+  else if (/CriOS\/|Chrome\//i.test(cleanUa)) browser = 'Chrome'
+  else if (/Safari\//i.test(cleanUa)) browser = 'Safari'
+
+  let os: string | null = null
+  if (/iPhone/i.test(cleanUa)) os = 'iPhone'
+  else if (/iPad/i.test(cleanUa)) os = 'iPad'
+  else if (/iPod/i.test(cleanUa)) os = 'iPod'
+  else if (/Android/i.test(cleanUa)) os = 'Android'
+  else if (/Mac OS X|Macintosh/i.test(cleanUa)) os = 'macOS'
+  else if (/Windows/i.test(cleanUa)) os = 'Windows'
+  else if (/CrOS/i.test(cleanUa)) os = 'ChromeOS'
+  else if (/Linux/i.test(cleanUa)) os = 'Linux'
+
+  const cleanPlatform =
+    typeof explicitPlatform === 'string' && !PUSH_CONTROL_CHARS.test(explicitPlatform)
+      ? explicitPlatform.replace(/\s+/g, ' ').trim().slice(0, PUSH_PLATFORM_MAX_CHARS) || null
+      : null
+
+  return {
+    browser,
+    os,
+    platform: cleanPlatform ?? os,
+  }
+}
+
+/** Generate a readable default device name from browser, OS, and standalone PWA state. */
+export function defaultPushDeviceName(info: {
+  browser?: string | null
+  os?: string | null
+  standalone?: boolean
+}): string {
+  const browser = info.browser?.trim() || ''
+  const os = info.os?.trim() || ''
+  const base =
+    browser && os ? `${browser} on ${os}` : os || browser || 'Browser device'
+  const suffix = info.standalone ? ' (App)' : ''
+  const combined = `${base}${suffix}`
+  return combined.length > PUSH_DEVICE_NAME_MAX_CHARS
+    ? combined.slice(0, PUSH_DEVICE_NAME_MAX_CHARS).trim()
+    : combined
+}
+
+/** Validate a Web Push subscription object received from a browser client. */
+export function validatePushSubscriptionInput(
+  raw: unknown,
+  options?: { allowLoopbackHttp?: boolean },
+): { ok: true; subscription: RemoteWebPushSubscriptionInput } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Push subscription object is required.' }
+  }
+  const obj = raw as Record<string, unknown>
+  const endpoint = typeof obj.endpoint === 'string' ? obj.endpoint.trim() : ''
+  if (!endpoint || endpoint.length > PUSH_ENDPOINT_MAX_CHARS) {
+    return { ok: false, error: 'Invalid push subscription endpoint.' }
+  }
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(endpoint)
+  } catch {
+    return { ok: false, error: 'Invalid push subscription endpoint URL.' }
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    return { ok: false, error: 'Push subscription endpoint must not contain credentials.' }
+  }
+  const isLoopbackHttp =
+    parsedUrl.protocol === 'http:' &&
+    (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '::1')
+  if (parsedUrl.protocol !== 'https:' && !(options?.allowLoopbackHttp && isLoopbackHttp)) {
+    return { ok: false, error: 'Push subscription endpoint must use HTTPS.' }
+  }
+
+  const keys = obj.keys
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) {
+    return { ok: false, error: 'Push subscription keys (p256dh and auth) are required.' }
+  }
+  const keysObj = keys as Record<string, unknown>
+  const p256dh = typeof keysObj.p256dh === 'string' ? keysObj.p256dh.trim() : ''
+  const auth = typeof keysObj.auth === 'string' ? keysObj.auth.trim() : ''
+  if (
+    !p256dh ||
+    p256dh.length < 32 ||
+    p256dh.length > PUSH_KEY_MAX_CHARS ||
+    !BASE64URL_PATTERN.test(p256dh)
+  ) {
+    return { ok: false, error: 'Invalid push subscription p256dh key.' }
+  }
+  if (
+    !auth ||
+    auth.length < 16 ||
+    auth.length > PUSH_KEY_MAX_CHARS ||
+    !BASE64URL_PATTERN.test(auth)
+  ) {
+    return { ok: false, error: 'Invalid push subscription auth key.' }
+  }
+
+  let expirationTime: number | null | undefined
+  if (obj.expirationTime !== undefined && obj.expirationTime !== null) {
+    if (typeof obj.expirationTime !== 'number' || !Number.isFinite(obj.expirationTime)) {
+      return { ok: false, error: 'Invalid push subscription expirationTime.' }
+    }
+    expirationTime = obj.expirationTime
+  } else if (obj.expirationTime === null) {
+    expirationTime = null
+  }
+
+  return {
+    ok: true,
+    subscription: {
+      endpoint: parsedUrl.toString(),
+      keys: { p256dh, auth },
+      ...(expirationTime !== undefined ? { expirationTime } : {}),
+    },
+  }
+}
+
+/** Redact sensitive token/path material from a Web Push endpoint URL for safe logging. */
+export function redactPushEndpoint(endpoint: string): string {
+  try {
+    const parsed = new URL(endpoint)
+    return `${parsed.origin}/[redacted-push-endpoint]`
+  } catch {
+    return '[redacted-push-endpoint]'
   }
 }

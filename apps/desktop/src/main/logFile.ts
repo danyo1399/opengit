@@ -41,15 +41,18 @@ export function timestamp(date: Date): string {
 // ---------------------------------------------------------------------------
 
 /** Names of fields whose values are never written down. */
-const SECRET_KEY = /(token|password|passwd|secret|passphrase|api[-_]?key|authorization|credential|cookie|private[-_]?key|^auth$|^pat$|^key$)/i
+const SECRET_KEY = /(token|password|passwd|secret|passphrase|api[-_]?key|authorization|credential|cookie|private[-_]?key|p256dh|vapid[-_]?private|push[-_]?endpoint|subscription[-_]?json|^auth$|^pat$|^key$)/i
 
 /** Patterns of secrets in free text, each with what stands in for it. */
 const SECRET_TEXT: readonly [RegExp, string][] = [
   // https://user:token@host and https://token@host
   [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(:[^\s/@]*)?@/gi, '$1[redacted]@'],
-  // Authorization: Bearer abc, Basic abc, token abc
-  [/\b(authorization\s*[:=]\s*)(bearer|basic|token)?\s*[^\s"',]+/gi, '$1$2 [redacted]'],
+  // Authorization: Bearer abc, Basic abc, token abc, vapid t=..., k=...
+  [/\b(authorization\s*[:=]\s*)(bearer|basic|token|vapid)?\s*[^\s"',]+(?:,\s*k=[^\s"',]+)?/gi, '$1$2 [redacted]'],
+  [/\b(vapid)\s+t=[A-Za-z0-9_.-]+(?:,\s*k=[A-Za-z0-9_-]+)?/gi, '$1 [redacted]'],
   [/\b(bearer)\s+[a-z0-9._~+/=-]{8,}/gi, '$1 [redacted]'],
+  // Browser Web Push endpoint URLs (contain bearer-like subscription tokens in path/query)
+  [/\b(https:\/\/(?:fcm\.googleapis\.com\/fcm\/send|fcm\.googleapis\.com\/wp|updates\.push\.services\.mozilla\.com\/wpush|web\.push\.apple\.com|[^/\s]+\.push\.apple\.com|[^/\s]+\.notify\.windows\.com)\/)[^\s"'<>)]+/gi, '$1[redacted]'],
   // Basic and base64 with a digit or a sign in it, so that "Basic configuration" stays.
   [/\b(Basic)\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{12,}={0,2}/g, '$1 [redacted]'],
   // token=, key=, password=... in query strings and key=value text

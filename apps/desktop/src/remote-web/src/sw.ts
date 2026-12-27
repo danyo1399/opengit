@@ -18,6 +18,14 @@ import {
   makeShellCacheName,
   type SwCacheableStrategy,
 } from './swPolicy'
+import {
+  handleNotificationClick,
+  handlePushNotification,
+  handlePushSubscriptionChange,
+  type SwNotificationLike,
+  type SwPushDataReader,
+  type SwPushScopeLike,
+} from './swPush'
 
 declare const __OPENGIT_SW_CACHE_VERSION__: string
 declare const __OPENGIT_SW_PRECACHE_URLS__: string[]
@@ -35,14 +43,25 @@ interface SwMessageEvent extends Event {
   readonly data: unknown
 }
 
-interface SwGlobalScope {
+interface SwPushEvent extends SwExtendableEvent {
+  readonly data: SwPushDataReader | null
+}
+
+interface SwNotificationClickEvent extends SwExtendableEvent {
+  readonly notification: SwNotificationLike
+}
+
+interface SwGlobalScope extends SwPushScopeLike {
   readonly location: Location
-  readonly clients: { claim(): Promise<void> }
+  readonly clients: SwPushScopeLike['clients'] & { claim(): Promise<void> }
   skipWaiting(): Promise<void>
   addEventListener(type: 'install', listener: (event: SwExtendableEvent) => void): void
   addEventListener(type: 'activate', listener: (event: SwExtendableEvent) => void): void
   addEventListener(type: 'fetch', listener: (event: SwFetchEvent) => void): void
   addEventListener(type: 'message', listener: (event: SwMessageEvent) => void): void
+  addEventListener(type: 'push', listener: (event: SwPushEvent) => void): void
+  addEventListener(type: 'notificationclick', listener: (event: SwNotificationClickEvent) => void): void
+  addEventListener(type: 'pushsubscriptionchange', listener: (event: SwExtendableEvent) => void): void
 }
 
 const sw = globalThis as unknown as SwGlobalScope
@@ -205,4 +224,16 @@ sw.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(handleStaticShell(req, strategy, cacheKey))
+})
+
+sw.addEventListener('push', (event) => {
+  event.waitUntil(handlePushNotification(sw, event.data))
+})
+
+sw.addEventListener('notificationclick', (event) => {
+  event.waitUntil(handleNotificationClick(sw, event.notification))
+})
+
+sw.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(handlePushSubscriptionChange(sw))
 })

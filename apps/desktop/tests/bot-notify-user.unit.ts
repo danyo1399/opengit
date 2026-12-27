@@ -154,10 +154,17 @@ describe('notify_user validation, formatting, and transcript helpers', () => {
       ok: true,
       title: 'Deploy Ready',
       message: 'Line 1\nLine 2\tindented',
+      push: true,
     })
 
     const noTitle = validateBotUserNotificationInput({ title: '   ', message: 'Hello user' })
-    expect(noTitle).toEqual({ ok: true, message: 'Hello user' })
+    expect(noTitle).toEqual({ ok: true, message: 'Hello user', push: true })
+
+    const quiet = validateBotUserNotificationInput({ message: 'Quiet update', push: false })
+    expect(quiet).toEqual({ ok: true, message: 'Quiet update', push: false })
+
+    const invalidPush = validateBotUserNotificationInput({ message: 'Hello', push: 'yes' })
+    expect(invalidPush.ok).toBe(false)
 
     expect(validateBotUserNotificationInput({ message: '   ' })).toMatchObject({ ok: false })
     expect(validateBotUserNotificationInput({ message: 123 })).toMatchObject({ ok: false })
@@ -170,6 +177,7 @@ describe('notify_user validation, formatting, and transcript helpers', () => {
       ok: true,
       title: maxTitle,
       message: maxMessage,
+      push: true,
     })
     expect(validateBotUserNotificationInput({ title: `${maxTitle}x`, message: 'ok' })).toEqual({
       ok: false,

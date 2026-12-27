@@ -70,6 +70,9 @@ import {
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebGenerateKeyResult,
+  type RemoteWebPushDeviceStateResponse,
+  type RemoteWebPushDeviceSummary,
+  type RemoteWebPushDevicesListResult,
   type RemoteWebSessionResponse,
   type RemoteWebSettings,
   type RemoteWebSseEventMap,
@@ -86,6 +89,7 @@ import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { EventBus, Unsubscribe } from './events'
 import { mimeTypeForPath } from './liveServer'
 import { logger } from './log'
+import type { WebPushService } from './webPush'
 
 const log = logger('remoteWeb')
 
@@ -224,6 +228,8 @@ export interface CreateRemoteWebServerOptions {
   rateLimit?: RemoteWebRateLimitOptions
   /** Allow port 0 (ephemeral OS-assigned port) for isolated unit tests. */
   allowEphemeralPort?: boolean
+  /** Optional profile-scoped Web Push service for device subscriptions and delivery. */
+  webPush?: WebPushService
 }
 
 export interface RemoteWebServerHandle {
@@ -428,7 +434,7 @@ function statusCodeForBotError(error: unknown): number {
   if (/no longer exists|not found/i.test(msg)) return 404
   if (/exceeds the 5 MB|size limit/i.test(msg)) return 413
   if (
-    /required|must be|invalid|sub-bots cannot|at most|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
+    /required|must be|invalid|sub-bots cannot|at most|maximum of|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
       msg,
     )
   ) {
@@ -486,9 +492,13 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
 
   const pruneExpiredSessionsInMemory = (): boolean => {
     const t = now()
-    const before = storeState.sessions.length
+    const expired = storeState.sessions.filter((session) => session.expiresAt <= t)
+    if (expired.length === 0) return false
     storeState.sessions = storeState.sessions.filter((session) => session.expiresAt > t)
-    return storeState.sessions.length !== before
+    for (const session of expired) {
+      options.webPush?.removeDevicesForSession(session.id)
+    }
+    return true
   }
 
   const buildStatus = (): RemoteWebStatus => {
@@ -505,6 +515,8 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       apiKeyCreatedAt: storeState.apiKey?.createdAt ?? null,
       activeSessionCount: storeState.sessions.length,
       startedAt,
+      pushConfigured: Boolean(options.webPush),
+      pushDeviceCount: options.webPush ? options.webPush.countActiveDevices() : 0,
     }
   }
 
@@ -858,6 +870,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       storeState.sessions.splice(index, 1)
       closeSseClientsForSession(session.id)
       removeStagedUploadsForSession(session.id)
+      options.webPush?.removeDevicesForSession(session.id)
       void persistStore().catch(() => undefined)
       emitStatus()
       return null
@@ -880,6 +893,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
     if (!session) return false
     if (session.expiresAt <= t) {
       storeState.sessions = storeState.sessions.filter((item) => item.id !== sessionId)
+      options.webPush?.removeDevicesForSession(sessionId)
       void persistStore().catch(() => undefined)
       emitStatus()
       return false
@@ -1168,6 +1182,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         for (const old of evicted) {
           closeSseClientsForSession(old.id)
           removeStagedUploadsForSession(old.id)
+          options.webPush?.removeDevicesForSession(old.id)
         }
       }
       await persistStore()
@@ -1225,6 +1240,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       storeState.sessions = storeState.sessions.filter((item) => item.id !== session.id)
       closeSseClientsForSession(session.id)
       removeStagedUploadsForSession(session.id)
+      options.webPush?.removeDevicesForSession(session.id)
       await persistStore()
       emitStatus()
       recordActivity({
@@ -1238,6 +1254,77 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         error: '',
       })
       sendJson(res, 200, { ok: true }, { 'Set-Cookie': formatClearSessionCookies(secure) })
+      return
+    }
+
+    // 3b. Current-device Web Push subscription management (strictly scoped to this session)
+    if (pathname === '/api/push/device') {
+      if (!options.webPush) {
+        if (method === 'GET') {
+          const empty: RemoteWebPushDeviceStateResponse = {
+            supported: false,
+            vapidPublicKey: null,
+            device: null,
+          }
+          sendJson(res, 200, empty, responseHeaders)
+          return
+        }
+        sendJson(res, 503, { error: 'Web Push notifications are not available on this desktop instance.' }, responseHeaders)
+        return
+      }
+
+      if (method === 'GET') {
+        const vapidPublicKey = await options.webPush.getVapidPublicKey()
+        options.webPush.touchSessionDevice(session.id)
+        const device = options.webPush.getDeviceForSession(session.id)
+        const payload: RemoteWebPushDeviceStateResponse = {
+          supported: Boolean(vapidPublicKey),
+          vapidPublicKey,
+          device,
+        }
+        sendJson(res, 200, payload, responseHeaders)
+        return
+      }
+
+      if (method === 'POST') {
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+        const vapidPublicKey = await options.webPush.getVapidPublicKey()
+        if (!vapidPublicKey) {
+          throw new HttpError(503, 'Web Push is currently unavailable.')
+        }
+        const device = options.webPush.enrollDevice({
+          sessionId: session.id,
+          subscription: body.subscription,
+          name: body.name,
+          userAgent: firstHeaderValue(req.headers['user-agent']),
+          platform: body.platform,
+          standalone: body.standalone,
+        })
+        emitStatus()
+        sendJson(res, 201, { device }, responseHeaders)
+        return
+      }
+
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+        const updated = options.webPush.renameSessionDevice(session.id, body.name)
+        if (!updated) {
+          throw new HttpError(404, 'This device is not currently subscribed to push notifications.')
+        }
+        sendJson(res, 200, { device: updated }, responseHeaders)
+        return
+      }
+
+      if (method === 'DELETE') {
+        const removedCount = options.webPush.removeDevicesForSession(session.id)
+        emitStatus()
+        sendJson(res, 200, { ok: true, removed: removedCount > 0 }, responseHeaders)
+        return
+      }
+
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST, PATCH, DELETE' })
       return
     }
 
@@ -2859,6 +2946,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         globalLoginFailures = []
         closeAllSseClients()
         clearAllStagedUploads()
+        options.webPush?.removeAllDevices()
         await persistStore()
 
         recordActivity({
@@ -2890,6 +2978,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         storeState.sessions = []
         closeAllSseClients()
         clearAllStagedUploads()
+        options.webPush?.removeAllDevices()
         await persistStore()
 
         recordActivity({
@@ -2917,6 +3006,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         storeState.sessions = []
         closeAllSseClients()
         clearAllStagedUploads()
+        options.webPush?.removeAllDevices()
         await persistStore()
 
         recordActivity({
@@ -2932,6 +3022,29 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
 
         return emitStatus()
       })
+    },
+
+    async listPushDevices(): Promise<RemoteWebPushDevicesListResult> {
+      if (!options.webPush) {
+        return { configured: false, devices: [] }
+      }
+      return options.webPush.listDevices()
+    },
+
+    async renamePushDevice(deviceId: string, name: string): Promise<RemoteWebPushDeviceSummary> {
+      if (!options.webPush) {
+        throw new Error('Web Push notifications are not available.')
+      }
+      return options.webPush.renameDeviceById(deviceId, name)
+    },
+
+    async removePushDevice(deviceId: string): Promise<RemoteWebPushDevicesListResult> {
+      if (!options.webPush) {
+        return { configured: false, devices: [] }
+      }
+      const result = await options.webPush.removeDeviceById(deviceId)
+      emitStatus()
+      return result
     },
   }
 

@@ -44,11 +44,22 @@ export interface MessageChainMeta {
   path: string[]
 }
 
+/** Sanitized Web Push dispatch summary attached to a `notify_user` notification (never contains endpoints or keys). */
+export interface BotNotificationPushSummary {
+  attempted: number
+  delivered: number
+  failed: number
+  removed: number
+  skippedReason?: 'opt_out' | 'no_devices' | 'unconfigured'
+}
+
 /** Durable metadata attached to a user-visible bot chat notification (`notify_user`). */
 export interface BotNotificationMeta {
   source: 'notify_user'
-  /** Reserved for follow-up Web Push delivery tracking. */
+  /** Whether Web Push delivery was requested for this notification (defaults to true). */
   pushRequested?: boolean
+  /** Sanitized summary of Web Push delivery outcome (when evaluated). */
+  pushSummary?: BotNotificationPushSummary
 }
 
 /** What the main process tells the chat view about a session as it works. */
@@ -1151,7 +1162,8 @@ export function toolSummary(tool: string, args: unknown): string {
       const title = text('title').replace(/\s+/g, ' ').trim()
       const message = text('message').replace(/\s+/g, ' ').trim()
       const combined = title && message ? `${title}: ${message}` : title || message
-      return combined.length > 100 ? `${combined.slice(0, 99).trimEnd()}…` : combined
+      const base = combined.length > 100 ? `${combined.slice(0, 99).trimEnd()}…` : combined
+      return input.push === false && base ? `${base} (quiet)` : base
     }
     case 'create_bot':
       return text('name')

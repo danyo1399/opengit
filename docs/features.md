@@ -339,7 +339,7 @@ deduplicated per bot by SHA-256 `content_hash` (skipping skill-owned records,
 with non-blocking lazy backfill), persist image and lazily captured video poster
 thumbnails under `attachments/thumbnails/` alongside media duration/dimensions,
 and stream local audio/video/images via a scoped HTTP-range `opengit-media://`
-protocol without base64 A/V payloads. Bots can also proactively notify the logged-in user via `notify_user({ title?, message })` (`communication` category, `scope: 'bot'`, `approval: 'none'`, `mutating: true`, `readOnlySafe: false`, `botEligible: true`, `workflowEligible: false`, available to all bots including sub-bots and exempt from bot-to-bot hop/budget caps, with bounded/control-validated inputs and redacted `scope: 'bot'` activity auditing), persisting durable `kind: 'notification'` transcript cards in `bots.sqlite` (without appending synthetic assistant messages to `chat-history.jsonl`), rendering visibly distinct Markdown-safe notification cards always shown even in simplified view (`showThinkingAndTools === false`) across Desktop Bots pane and Remote Web (with live SSE updates, allowlisted DTO sanitization, in-chat search, reload persistence, and zero CSP violations), updating unread counts and list previews, and creating Desktop notification bell entries (`bot-notification`) with OS alert suppression while the bot chat is visible and click navigation back to that bot chat.
+protocol without base64 A/V payloads. Bots can also proactively notify the logged-in user via `notify_user({ title?, message, push? })` (`communication` category, `scope: 'bot'`, `approval: 'none'`, `mutating: true`, `readOnlySafe: false`, `botEligible: true`, `workflowEligible: false`, available to all bots including sub-bots and exempt from bot-to-bot hop/budget caps, with bounded/control-validated inputs, optional `push` boolean defaulting to `true`, and redacted `scope: 'bot'` activity auditing), persisting durable `kind: 'notification'` transcript cards in `bots.sqlite` (without appending synthetic assistant messages to `chat-history.jsonl`), rendering visibly distinct Markdown-safe notification cards always shown even in simplified view (`showThinkingAndTools === false`) across Desktop Bots pane and Remote Web (with live SSE updates, allowlisted DTO sanitization, in-chat search, reload persistence, and zero CSP violations), updating unread counts and list previews, creating Desktop notification bell entries (`bot-notification`) with OS alert suppression while the bot chat is visible and click navigation back to that bot chat, and dispatching RFC 8291 `aes128gcm` / RFC 8292 VAPID Web Push notifications to all enrolled Remote Web devices (skipping on `push: false` or zero devices, cleaning up `404`/`410` expired subscriptions, isolating transient errors, and never failing or rolling back the durable chat notification).
 Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-attachments.e2e.ts`
 (3 tests), `apps/desktop/tests/bots-message-attachments.e2e.ts` (1 test,
@@ -469,8 +469,21 @@ CSP-safe, browser-persisted global display zoom control (80%–150% in 10% steps
 with reset to 100%) reachable from both the Bots list and bot chat views, and
 mobile-safe composer ergonomics (IME-safe Enter submission with
 `enterKeyHint="send"` and Shift+Enter newlines, plus CSP-safe removal of
-redundant bottom safe-area padding while the on-screen keyboard is open).
+redundant bottom safe-area padding while the on-screen keyboard is open), and
+profile-scoped browser notification device subscriptions with Web Push delivery
+for `notify_user` (`opengit.sqlite` schema v11 `push_devices`, OS-keychain-encrypted
+profile VAPID keys in `0600` `remote-push-vapid.json`, session-scoped CSRF-protected
+`/api/push/device` routes with zero raw endpoints/keys exposed, Remote Web
+**Notifications on this device** sheet with explicit HTTPS/iOS Home Screen PWA
+capability guidance, enrollment, rename, unsubscribe, re-enable, and sign-out
+cleanup, Desktop **Preferences › Remote Access → Notification devices** live
+list with rename and confirmed removal, RFC 8291 `aes128gcm` + RFC 8292 VAPID
+multi-device fan-out with `404`/`410` auto-cleanup and failure isolation, and
+service worker `push`/`notificationclick`/`pushsubscriptionchange` handlers with
+focused-chat duplicate suppression, tag dedupe, and `/b/:botId` deep-link
+navigation).
 Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
+`apps/desktop/tests/web-push.unit.ts`,
 `apps/desktop/tests/remote-web-pwa.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
 `apps/desktop/tests/remote-web-display-zoom.unit.ts`,
@@ -498,7 +511,8 @@ on lightbox open, on-demand cached `/messages/:id/output` expansion, lazy
 cached loading of Pins/Attachments/Knowledge/Routines including transient error
 and Retry recovery, and zero CSP violations on mobile and desktop viewports),
 `apps/desktop/tests/remote-web-routines.e2e.ts`,
-`apps/desktop/tests/remote-web-workflows.e2e.ts`, and
+`apps/desktop/tests/remote-web-workflows.e2e.ts`,
+`apps/desktop/tests/remote-web-push.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 
 ## Agent workflows

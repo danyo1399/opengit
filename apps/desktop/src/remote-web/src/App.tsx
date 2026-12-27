@@ -24,6 +24,8 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
+  BellRing,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -115,6 +117,7 @@ import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
+import { PushNotificationSheet } from './components/PushNotificationSheet'
 import { RoutinesSubView } from './components/RoutinesSubView'
 import { WorkflowsSubView } from './components/WorkflowsSubView'
 import {
@@ -136,6 +139,7 @@ import {
   shouldSubmitComposerKeyDown,
 } from './mobileComposer'
 import { usePwaInstall } from './pwa'
+import { SW_OPEN_BOT_CHAT_MESSAGE, SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE } from './swPush'
 import {
   applySidebarWidthProperty,
   clampSidebarWidth,
@@ -565,7 +569,10 @@ function BotListPanel({
   sidebarRef,
   showRowActions,
   zoomSheetOpen,
+  pushSheetOpen,
+  pushDeviceActive,
   onOpenZoom,
+  onOpenPush,
   onNewBot,
   onEditBot,
   onDeleteBot,
@@ -575,7 +582,10 @@ function BotListPanel({
   sidebarRef?: RefObject<HTMLElement | null>
   showRowActions: boolean
   zoomSheetOpen: boolean
+  pushSheetOpen: boolean
+  pushDeviceActive: boolean
   onOpenZoom: () => void
+  onOpenPush: () => void
   onNewBot: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
@@ -1064,6 +1074,18 @@ function BotListPanel({
           )}
           <button
             type="button"
+            className={cx('rw-icon-btn', (pushDeviceActive || pushSheetOpen) && 'rw-icon-btn--active')}
+            aria-label={pushDeviceActive ? 'Notifications on this device (enabled)' : 'Notifications on this device'}
+            aria-expanded={pushSheetOpen}
+            title={pushDeviceActive ? 'Notifications enabled on this device' : 'Notifications on this device'}
+            data-testid="remote-push-toggle"
+            data-push-enabled={pushDeviceActive ? 'true' : 'false'}
+            onClick={onOpenPush}
+          >
+            {pushDeviceActive ? <BellRing className="rw-icon" aria-hidden /> : <Bell className="rw-icon" aria-hidden />}
+          </button>
+          <button
+            type="button"
             className={cx('rw-icon-btn', (!isDefaultZoom(zoomPercent) || zoomSheetOpen) && 'rw-icon-btn--active')}
             aria-label={zoomLabel}
             aria-expanded={zoomSheetOpen}
@@ -1392,6 +1414,8 @@ function BotListPanel({
 
 function BotChatPanel({
   bot,
+  pushDeviceActive,
+  onOpenPush,
   onEditBot,
   onMoveBotToSection,
   onCompactBot,
@@ -1400,6 +1424,8 @@ function BotChatPanel({
   onRequestDeleteKnowledge,
 }: {
   bot: RemoteWebBotSummary
+  pushDeviceActive: boolean
+  onOpenPush: () => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onMoveBotToSection: (bot: RemoteWebBotSummary) => void
   onCompactBot: (bot: RemoteWebBotSummary) => void
@@ -3012,6 +3038,18 @@ function BotChatPanel({
               </button>
               <hr className="rw-menu-sep" />
               <DisplayZoomControl variant="menu" />
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-push"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onOpenPush()
+                }}
+              >
+                {pushDeviceActive ? <BellRing className="rw-icon" aria-hidden /> : <Bell className="rw-icon" aria-hidden />}
+                <span>{pushDeviceActive ? 'Notifications on this device (On)' : 'Notifications on this device'}</span>
+              </button>
               {canInstall && (
                 <button
                   type="button"
@@ -3239,6 +3277,7 @@ export function App() {
 
   const {
     bootstrap,
+    openBot,
     syncRouteFromLocation,
     createBot,
     updateBot,
@@ -3263,6 +3302,8 @@ export function App() {
   const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
   const [zoomSheetOpen, setZoomSheetOpen] = useState(false)
+  const [pushSheetOpen, setPushSheetOpen] = useState(false)
+  const [pushDeviceActive, setPushDeviceActive] = useState(false)
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>(() => readStoredSidebarWidth())
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -3299,9 +3340,46 @@ export function App() {
       sidebarDragRef.current = null
       setIsResizingSidebar(false)
       setZoomSheetOpen(false)
+      setPushSheetOpen(false)
+      setPushDeviceActive(false)
       setMoveBotTargetId(null)
+      return
+    }
+    let active = true
+    void remoteApi
+      .getPushDeviceState()
+      .then((res) => {
+        if (active) setPushDeviceActive(Boolean(res.device?.enabled))
+      })
+      .catch(() => {
+        // Non-fatal: push status will load when sheet opens.
+      })
+    return () => {
+      active = false
     }
   }, [authStatus])
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !navigator.serviceWorker) return
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; botId?: unknown } | null
+      if (!data || typeof data !== 'object') return
+      if (data.type === SW_OPEN_BOT_CHAT_MESSAGE && typeof data.botId === 'string' && data.botId.trim()) {
+        void openBot(data.botId.trim())
+        return
+      }
+      if (data.type === SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE && authStatus === 'authenticated') {
+        void remoteApi
+          .getPushDeviceState()
+          .then((res) => setPushDeviceActive(Boolean(res.device?.enabled)))
+          .catch(() => undefined)
+      }
+    }
+    navigator.serviceWorker.addEventListener('message', onSwMessage)
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage)
+    }
+  }, [authStatus, openBot])
 
   useEffect(() => {
     if (!moveBotTargetId) return
@@ -3483,7 +3561,10 @@ export function App() {
             sidebarRef={sidebarRef}
             showRowActions={isDesktopSplitPane}
             zoomSheetOpen={zoomSheetOpen}
+            pushSheetOpen={pushSheetOpen}
+            pushDeviceActive={pushDeviceActive}
             onOpenZoom={() => setZoomSheetOpen(true)}
+            onOpenPush={() => setPushSheetOpen(true)}
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
@@ -3514,6 +3595,8 @@ export function App() {
             {activeBot ? (
               <BotChatPanel
                 bot={activeBot}
+                pushDeviceActive={pushDeviceActive}
+                onOpenPush={() => setPushSheetOpen(true)}
                 onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
                 onMoveBotToSection={(bot) => setMoveBotTargetId(bot.id)}
                 onCompactBot={(bot) => setCompactTarget(bot)}
@@ -3575,6 +3658,13 @@ export function App() {
       )}
 
       {zoomSheetOpen && <DisplayZoomSheet onClose={() => setZoomSheetOpen(false)} />}
+
+      {pushSheetOpen && (
+        <PushNotificationSheet
+          onClose={() => setPushSheetOpen(false)}
+          onDeviceChange={(next) => setPushDeviceActive(Boolean(next?.enabled))}
+        />
+      )}
 
       {moveBotTarget && (
         <MoveBotSectionSheet

@@ -5,7 +5,7 @@
  * `'communication'` category.
  */
 import { randomUUID } from 'node:crypto'
-import { toolSummary, type MessageChainMeta } from '../shared/agentChat'
+import { toolSummary, type BotNotificationPushSummary, type MessageChainMeta } from '../shared/agentChat'
 import {
   BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
   BOT_NOTIFICATION_TITLE_MAX_CHARS,
@@ -400,6 +400,8 @@ export type DeliverUserNotificationResult =
       botName: string
       messageId?: string
       at: number
+      pushRequested?: boolean
+      pushSummary?: BotNotificationPushSummary
     }
   | {
       ok: false
@@ -418,6 +420,7 @@ export interface CreateCommunicationBotToolsOptions {
     botId: string
     title?: string
     message: string
+    push?: boolean
   }) => Promise<DeliverUserNotificationResult>
 }
 
@@ -551,7 +554,25 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
   }
 }
 
-/** Build the `notify_user({ title?, message })` tool registered under category `'communication'`. */
+/** Format a concise, endpoint/key-free summary of Web Push delivery for tool results and audit logs. */
+function formatPushOutcomeSummary(summary: BotNotificationPushSummary | undefined, pushRequested: boolean): string {
+  if (!pushRequested || summary?.skippedReason === 'opt_out') {
+    return 'device push skipped (push=false)'
+  }
+  if (!summary) return ''
+  if (summary.skippedReason === 'no_devices' || summary.attempted === 0) {
+    return 'no subscribed push devices'
+  }
+  if (summary.skippedReason === 'unconfigured') {
+    return 'device push unavailable'
+  }
+  const parts = [`pushed to ${summary.delivered}/${summary.attempted} ${summary.attempted === 1 ? 'device' : 'devices'}`]
+  if (summary.failed > 0) parts.push(`${summary.failed} failed`)
+  if (summary.removed > 0) parts.push(`${summary.removed} expired removed`)
+  return parts.join(', ')
+}
+
+/** Build the `notify_user({ title?, message, push? })` tool registered under category `'communication'`. */
 export function createNotifyUserTool(options: {
   notifyUser: NonNullable<CreateCommunicationBotToolsOptions['notifyUser']>
 }): BotTool {
@@ -566,9 +587,9 @@ export function createNotifyUserTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Post a durable notification card for the user in this bot’s chat and desktop notification bell (not for messaging other bots)',
+      'Post a durable notification card for the user in this bot’s chat, desktop notification bell, and subscribed Remote Web devices (not for messaging other bots)',
     description:
-      'Send a durable, user-visible notification card into this bot’s own chat window and the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Use this to notify the logged-in user directly; use message_bot to message another bot instead.',
+      'Send a durable, user-visible notification card into this bot’s own chat window, the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open), and enrolled Remote Web push devices (when push is not false and at least one device is subscribed). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Pass push: false for quiet chat/desktop-only notifications. Use this to notify the logged-in user directly; use message_bot to message another bot instead.',
     parameters: {
       type: 'object',
       properties: {
@@ -582,6 +603,11 @@ export function createNotifyUserTool(options: {
           description: `Required notification body shown to the user in this bot’s chat (1–${BOT_NOTIFICATION_MESSAGE_MAX_CHARS} characters).`,
           minLength: 1,
           maxLength: BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
+        },
+        push: {
+          type: 'boolean',
+          description:
+            'Whether to also send a Web Push notification to enrolled Remote Web devices (defaults to true when devices are subscribed; pass false for quiet chat/desktop-only notifications).',
         },
       },
       required: ['message'],
@@ -603,6 +629,7 @@ export function createNotifyUserTool(options: {
       const validated = validateBotUserNotificationInput({
         title: params.title,
         message: params.message,
+        push: params.push,
       })
       if (!validated.ok) {
         const rawPreview = redact(
@@ -624,6 +651,7 @@ export function createNotifyUserTool(options: {
         botId: ctx.botId,
         ...(validated.title ? { title: validated.title } : {}),
         message: validated.message,
+        push: validated.push,
       })
       const preview = formatBotNotificationPreview(validated.title, validated.message, 160)
 
@@ -636,11 +664,12 @@ export function createNotifyUserTool(options: {
         }
       }
 
-      const auditDetail = redact(
-        preview ? `[${result.notificationId}] ${preview}` : `[${result.notificationId}] Notification sent`,
-      )
+      const pushRequested = result.pushRequested ?? validated.push
+      const pushNote = formatPushOutcomeSummary(result.pushSummary, pushRequested)
+      const auditBase = preview ? `[${result.notificationId}] ${preview}` : `[${result.notificationId}] Notification sent`
+      const auditDetail = redact(pushNote ? `${auditBase} (${pushNote})` : auditBase)
       return {
-        text: `Notification sent to user in "${result.botName}" (${result.botId}) chat (notificationId: ${result.notificationId}${result.messageId ? `, messageId: #${result.messageId}` : ''}).`,
+        text: `Notification sent to user in "${result.botName}" (${result.botId}) chat (notificationId: ${result.notificationId}${result.messageId ? `, messageId: #${result.messageId}` : ''}${pushNote ? `; ${pushNote}` : ''}).`,
         activityDetail: auditDetail,
         details: {
           notified: true,
@@ -653,6 +682,8 @@ export function createNotifyUserTool(options: {
             ...(result.messageId ? { messageId: result.messageId } : {}),
           },
           ...(validated.title ? { title: validated.title } : {}),
+          pushRequested,
+          ...(result.pushSummary ? { pushSummary: result.pushSummary } : {}),
           at: result.at,
         },
       }

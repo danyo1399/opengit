@@ -351,7 +351,30 @@ body,
   }
 }
 
-@container (max-width: 260px) {
+@container (max-width: 290px) {
+  .rw-topbar {
+    gap: 4px;
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+
+  .rw-topbar__actions {
+    gap: 1px;
+  }
+
+  .rw-topbar__actions .rw-icon-btn,
+  .rw-topbar > .rw-icon-btn {
+    min-width: 26px;
+    min-height: 28px;
+    padding: 0 4px;
+  }
+
+  .rw-topbar__actions .rw-btn--sm {
+    min-height: 28px;
+    padding: 0 6px;
+    gap: 0;
+  }
+
   .rw-topbar__actions .rw-btn--sm span {
     display: none;
   }
@@ -3763,4 +3786,130 @@ body,
 
 .rw-workflows__inline-state--error {
   color: var(--danger);
+}
+
+/* Push notifications on this device sheet */
+.rw-push-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rw-push-sheet__loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.rw-push-sheet__hint {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.rw-push-sheet__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.rw-push-unavailable {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-app);
+}
+
+.rw-push-unavailable__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-strong);
+  font-size: var(--font-size-sm);
+}
+
+.rw-push-unavailable__copy {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.rw-push-enrolled,
+.rw-push-enroll-form,
+.rw-push-rename-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rw-push-enrolled__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rw-push-enrolled__meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.rw-push-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+
+.rw-push-badge--enabled {
+  background: var(--success-soft, color-mix(in srgb, var(--success) 16%, transparent));
+  color: var(--success);
+}
+
+.rw-push-badge--warn {
+  background: color-mix(in srgb, var(--warn, #e5a93b) 18%, transparent);
+  color: var(--warn, #e5a93b);
+}
+
+.rw-push-device-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-app);
+}
+
+.rw-push-device-card__info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rw-push-device-card__name {
+  color: var(--text-strong);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.rw-push-device-card__meta {
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
 }

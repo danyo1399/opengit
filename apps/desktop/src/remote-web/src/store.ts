@@ -65,6 +65,7 @@ import {
   stepZoomPercent,
   writeStoredZoomPercent,
 } from './displayZoom'
+import { bestEffortUnsubscribeBrowserPush } from './pushNotifications'
 
 export type AuthStatus = 'checking' | 'offline' | 'unauthenticated' | 'authenticated'
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
@@ -955,6 +956,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       } catch {
         // Always clear local state even if server already expired the session.
       }
+      await bestEffortUnsubscribeBrowserPush()
       set({
         authStatus: 'unauthenticated',
         sessionNotice: null,
@@ -967,6 +969,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
 
     handleUnauthorized: (notice) => {
       disconnectSse()
+      void bestEffortUnsubscribeBrowserPush()
       paginationGeneration.clear()
       inflightAttachments.clear()
       inflightKnowledge.clear()

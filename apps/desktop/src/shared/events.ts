@@ -99,6 +99,7 @@ export interface EventMap {
   'mcp.changed': AppEvents['mcp:changed']
   'liveServer.changed': AppEvents['liveServer:changed']
   'remoteWeb.status': AppEvents['remoteWeb:status']
+  'remoteWeb.pushDevices': AppEvents['remoteWeb:pushDevices']
   'update.state': AppEvents['update:state']
 
   // CLI Agents & Terminal Agent Status

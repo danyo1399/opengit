@@ -91,13 +91,13 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v10', async () => {
+  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows, push_devices tables, and required indexes via migrateDatabase() v11', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(10)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(11)
     expect(handle.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(handle.getJournalMode()).toBe('wal')
 
@@ -115,6 +115,7 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'event_streams',
       'events',
       'jobs',
+      'push_devices',
       'queue_messages',
       'workflow_actions',
       'workflow_revisions',
@@ -143,6 +144,8 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'idx_jobs_mutex_running',
       'idx_jobs_scheduler_queued',
       'idx_jobs_scheduler_running',
+      'idx_push_devices_active',
+      'idx_push_devices_session',
       'idx_queue_claim',
       'idx_queue_dedupe_active',
       'idx_queue_mutex_claimed',

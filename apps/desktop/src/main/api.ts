@@ -32,7 +32,8 @@ import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
 import { createRepoPinsStore } from './repoPins'
 import { createLiveServerApi } from './liveServer'
-import { createRemoteWebServer } from './remoteWebServer'
+import { createRemoteWebServer, type RemoteWebServerHandle } from './remoteWebServer'
+import { createWebPushService } from './webPush'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
 import { createCliAgentRuntime } from './cliAgentRuntime'
@@ -540,6 +541,17 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   let routineServiceRef: RoutineService | null = null
   let workflowsServiceRef: WorkflowsService | null = null
+  let remoteWebRef: RemoteWebServerHandle | null = null
+  const webPush = createWebPushService({
+    dataDir: () => activeProfileDataDir(),
+    sharedDb: sharedOpengitDb,
+    onDevicesChanged: (result) => {
+      events.publish('remoteWeb.pushDevices', result)
+      if (remoteWebRef) {
+        events.publish('remoteWeb.status', remoteWebRef.getStatus())
+      }
+    },
+  })
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
@@ -553,6 +565,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     eventBus: events,
     getRoutineService: () => routineServiceRef,
     getWorkflowsService: () => workflowsServiceRef,
+    dispatchPushNotification: (input) => webPush.dispatchNotification(input),
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
     },
@@ -610,8 +623,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getProfileName: () => activeProfile().name,
     getTheme: () => currentTheme,
     initialSettings: initialSettings.remoteWeb,
+    webPush,
     onStatusChanged: (status) => events.publish('remoteWeb.status', status),
   })
+  remoteWebRef = remoteWeb
 
   const workflows = createWorkflowsService({
     sharedDb: sharedOpengitDb,

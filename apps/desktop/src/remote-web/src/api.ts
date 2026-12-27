@@ -25,6 +25,9 @@ import {
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebBotSummary,
+  type RemoteWebPushDeviceStateResponse,
+  type RemoteWebPushDeviceSummary,
+  type RemoteWebPushSubscriptionInput,
   type RemoteWebSessionResponse,
   type RemoteWebSseEventMap,
   type RemoteWebUploadedAttachment,
@@ -168,6 +171,35 @@ export const remoteApi = {
     return requestJson<{ ok: boolean }>('/api/auth/logout', {
       method: 'POST',
       notifyUnauthorized: false,
+    })
+  },
+
+  getPushDeviceState(): Promise<RemoteWebPushDeviceStateResponse> {
+    return requestJson<RemoteWebPushDeviceStateResponse>('/api/push/device')
+  },
+
+  enrollPushDevice(input: {
+    subscription: RemoteWebPushSubscriptionInput
+    name?: string
+    standalone?: boolean
+    platform?: string
+  }): Promise<{ device: RemoteWebPushDeviceSummary }> {
+    return requestJson<{ device: RemoteWebPushDeviceSummary }>('/api/push/device', {
+      method: 'POST',
+      body: input,
+    })
+  },
+
+  renamePushDevice(name: string): Promise<{ device: RemoteWebPushDeviceSummary }> {
+    return requestJson<{ device: RemoteWebPushDeviceSummary }>('/api/push/device', {
+      method: 'PATCH',
+      body: { name },
+    })
+  },
+
+  removePushDevice(): Promise<{ ok: boolean; removed: boolean }> {
+    return requestJson<{ ok: boolean; removed: boolean }>('/api/push/device', {
+      method: 'DELETE',
     })
   },
 

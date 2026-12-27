@@ -132,7 +132,12 @@ import type {
   WorktreeEntry,
 } from './types'
 import type { RepoLink } from './links'
-import type { RemoteWebGenerateKeyResult, RemoteWebStatus } from './remoteWeb'
+import type {
+  RemoteWebGenerateKeyResult,
+  RemoteWebPushDeviceSummary,
+  RemoteWebPushDevicesListResult,
+  RemoteWebStatus,
+} from './remoteWeb'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
@@ -1291,6 +1296,12 @@ export interface RemoteWebApi {
   revokeApiKey(): Promise<RemoteWebStatus>
   /** Sign out all active remote web sessions and close their SSE streams while keeping the API key. */
   signOutAll(): Promise<RemoteWebStatus>
+  /** List enrolled Web Push notification devices for this profile (metadata only; never returns endpoints or keys). */
+  listPushDevices(): Promise<RemoteWebPushDevicesListResult>
+  /** Rename an enrolled Web Push notification device by ID. */
+  renamePushDevice(deviceId: string, name: string): Promise<RemoteWebPushDeviceSummary>
+  /** Unsubscribe and remove an enrolled Web Push notification device by ID. */
+  removePushDevice(deviceId: string): Promise<RemoteWebPushDevicesListResult>
 }
 
 export interface OpenGitApi {

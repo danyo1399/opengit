@@ -1518,6 +1518,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'mcp.changed': 'mcp:changed',
   'liveServer.changed': 'liveServer:changed',
   'remoteWeb.status': 'remoteWeb:status',
+  'remoteWeb.pushDevices': 'remoteWeb:pushDevices',
   'update.state': 'update:state',
   'agent.status': 'agent:status',
   'cliAgent.events': 'events:batch',

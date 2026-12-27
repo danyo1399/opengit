@@ -40,11 +40,23 @@ import type {
 import type { McpListResult } from './mcp'
 import type { JobsChangedPayload } from './jobs'
 import type { RepoPinsChangedPayload, RepoPinsStoreData } from './repoPins'
-import type { RemoteWebSettings, RemoteWebStatus } from './remoteWeb'
+import type {
+  RemoteWebPushDevicesListResult,
+  RemoteWebPushDeviceSummary,
+  RemoteWebSettings,
+  RemoteWebStatus,
+} from './remoteWeb'
 import type { BotRoutineFailureNotification, BotRoutinesChangedPayload } from './routines'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
 
-export type { RemoteWebSettings, RemoteWebStatus, RepoPinsChangedPayload, RepoPinsStoreData }
+export type {
+  RemoteWebPushDevicesListResult,
+  RemoteWebPushDeviceSummary,
+  RemoteWebSettings,
+  RemoteWebStatus,
+  RepoPinsChangedPayload,
+  RepoPinsStoreData,
+}
 
 export type {
   GitHubIssueFilter,
@@ -1235,6 +1247,8 @@ export interface AppEvents {
   'liveServer:changed': { servers: LiveServerInfo[] }
   /** Built-in remote web server status or auth state changed (never includes secrets). */
   'remoteWeb:status': RemoteWebStatus
+  /** Enrolled Web Push notification devices changed in the active profile (metadata only; never includes endpoints or keys). */
+  'remoteWeb:pushDevices': RemoteWebPushDevicesListResult
   /** Electron emitted a context-menu event over an editable text input or textarea. */
   'context-menu:editable': EditableContextMenuPayload
   /** Saved prompt library entries changed in the active profile. */

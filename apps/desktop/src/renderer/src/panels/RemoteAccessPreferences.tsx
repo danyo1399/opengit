@@ -3,13 +3,16 @@
  * remote web server for the AI Bots panel, single revocable profile API key
  * (show-once), active session revocation, and Cloudflare Tunnel guidance.
  */
-import { useEffect, useState } from 'react'
-import { Copy, KeyRound, LogOut, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { AlertTriangle, Bell, Check, Copy, KeyRound, LogOut, Pencil, RefreshCw, ShieldAlert, Smartphone, Trash2, X } from 'lucide-react'
 import {
+  PUSH_DEVICE_NAME_MAX_CHARS,
   REMOTE_WEB_DEFAULT_PORT,
   REMOTE_WEB_HOST,
   normalizeRemoteWebPort,
   remoteWebPortError,
+  validatePushDeviceName,
+  type RemoteWebPushDeviceSummary,
   type RemoteWebStatus,
 } from '@shared/remoteWeb'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
@@ -32,6 +35,28 @@ export function RemoteAccessPreferences() {
   const [portError, setPortError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [revealedKey, setRevealedKey] = useState<string | null>(null)
+  const [pushConfigured, setPushConfigured] = useState<boolean | null>(null)
+  const [pushDevices, setPushDevices] = useState<RemoteWebPushDeviceSummary[]>([])
+  const [pushLoading, setPushLoading] = useState(true)
+  const [pushError, setPushError] = useState<string | null>(null)
+  const [pushActionBusyId, setPushActionBusyId] = useState<string | null>(null)
+  const [renamingDeviceId, setRenamingDeviceId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
+
+  const loadPushDevices = useCallback(async () => {
+    setPushLoading(true)
+    setPushError(null)
+    try {
+      const result = await api.remoteWeb.listPushDevices()
+      setPushConfigured(result.configured)
+      setPushDevices(result.devices)
+    } catch (cause) {
+      setPushError(errorMessage(cause))
+    } finally {
+      setPushLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
     setPortInput(String(settings.remoteWeb?.port ?? REMOTE_WEB_DEFAULT_PORT))
@@ -47,13 +72,26 @@ export function RemoteAccessPreferences() {
       .catch((cause) => {
         if (active) toast('error', 'Could not load Remote Access status', errorMessage(cause))
       })
+    void loadPushDevices()
     return () => {
       active = false
     }
-  }, [])
+  }, [loadPushDevices])
 
   useAppEvent('remoteWeb:status', (next) => {
     setStatus(next)
+  })
+
+  useAppEvent('remoteWeb:pushDevices', (next) => {
+    setPushConfigured(next.configured)
+    setPushDevices(next.devices)
+    setPushLoading(false)
+    setPushError(null)
+    if (renamingDeviceId && !next.devices.some((d) => d.id === renamingDeviceId)) {
+      setRenamingDeviceId(null)
+      setRenameDraft('')
+      setRenameError(null)
+    }
   })
 
   const enabled = settings.remoteWeb?.enabled ?? false
@@ -161,6 +199,61 @@ export function RemoteAccessPreferences() {
       toast('error', 'Could not sign out remote devices', errorMessage(cause))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleStartRenameDevice = (device: RemoteWebPushDeviceSummary) => {
+    setRenamingDeviceId(device.id)
+    setRenameDraft(device.name)
+    setRenameError(null)
+  }
+
+  const handleCancelRenameDevice = () => {
+    setRenamingDeviceId(null)
+    setRenameDraft('')
+    setRenameError(null)
+  }
+
+  const handleCommitRenameDevice = async (deviceId: string) => {
+    const check = validatePushDeviceName(renameDraft)
+    if (!check.ok) {
+      setRenameError(check.error)
+      return
+    }
+    setPushActionBusyId(deviceId)
+    setRenameError(null)
+    try {
+      const updated = await api.remoteWeb.renamePushDevice(deviceId, check.name)
+      setPushDevices((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+      setRenamingDeviceId(null)
+      setRenameDraft('')
+      toast('info', `Renamed device to "${updated.name}"`)
+    } catch (cause) {
+      setRenameError(errorMessage(cause))
+    } finally {
+      setPushActionBusyId(null)
+    }
+  }
+
+  const handleRemoveDevice = async (device: RemoteWebPushDeviceSummary) => {
+    const ok = await confirm({
+      title: `Unsubscribe "${device.name}"?`,
+      description:
+        'This device will stop receiving Web Push notifications from bots. You can re-enable notifications from Remote Web on that device later.',
+      confirmLabel: 'Unsubscribe device',
+      danger: true,
+    })
+    if (!ok) return
+    setPushActionBusyId(device.id)
+    try {
+      const next = await api.remoteWeb.removePushDevice(device.id)
+      setPushConfigured(next.configured)
+      setPushDevices(next.devices)
+      toast('info', `Unsubscribed "${device.name}"`)
+    } catch (cause) {
+      toast('error', 'Could not unsubscribe device', errorMessage(cause))
+    } finally {
+      setPushActionBusyId(null)
     }
   }
 
@@ -423,6 +516,215 @@ export function RemoteAccessPreferences() {
               Sign out all devices
             </Button>
           </div>
+        </div>
+      </section>
+
+      <section className="og-pref__group" data-testid="remote-web-push-devices-section">
+        <h2>Notification devices</h2>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Web Push delivery</div>
+            <div className="og-hint" data-testid="remote-web-push-status-hint">
+              {pushConfigured === false
+                ? 'Web Push keys are unavailable while the profile database is degraded.'
+                : 'VAPID keys are managed automatically per profile. Background browser push requires opening Remote Web over HTTPS (or localhost); on iOS, install Remote Web to the Home Screen first, then enable Notifications on this device in Remote Web.'}
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <span
+              className={cx(
+                'og-remote-access__badge',
+                pushConfigured === false
+                  ? 'og-remote-access__badge--error'
+                  : 'og-remote-access__badge--running',
+              )}
+              data-testid="remote-web-push-configured"
+            >
+              {pushConfigured === false ? 'Unavailable' : 'Ready'}
+            </span>
+          </div>
+        </div>
+
+        <div className="og-pref__row og-pref__row--stack">
+          <div className="og-pref__label">
+            <div>Enlisted devices</div>
+            <div className="og-hint">
+              Devices subscribed to receive <code>notify_user</code> alerts from bots. Signing out a device or signing
+              out all devices removes its push subscription.
+            </div>
+          </div>
+
+          {pushLoading ? (
+            <div className="og-remote-access__devices-state" data-testid="remote-web-push-devices-loading">
+              Loading notification devices…
+            </div>
+          ) : pushError ? (
+            <div className="og-remote-access__devices-error" role="alert" data-testid="remote-web-push-devices-error">
+              <AlertTriangle size={14} aria-hidden />
+              <span>{pushError}</span>
+              <Button size="sm" onClick={() => void loadPushDevices()} data-testid="remote-web-push-devices-retry">
+                Retry
+              </Button>
+            </div>
+          ) : pushDevices.length === 0 ? (
+            <div className="og-remote-access__devices-empty" data-testid="remote-web-push-devices-empty">
+              <Bell size={15} aria-hidden />
+              <span>
+                No notification devices enlisted yet. Open Remote Web on a device and click the bell button (
+                <strong>Notifications on this device</strong>) to subscribe.
+              </span>
+            </div>
+          ) : (
+            <ul className="og-remote-access__devices" data-testid="remote-web-push-devices-list">
+              {pushDevices.map((device) => {
+                const isRenaming = renamingDeviceId === device.id
+                const isBusy = pushActionBusyId === device.id
+                const platformBits = [device.browser, device.os, device.standalone ? 'Installed App' : 'Browser'].filter(
+                  Boolean,
+                )
+                return (
+                  <li
+                    key={device.id}
+                    className="og-remote-access__device-row"
+                    data-testid="remote-web-push-device"
+                    data-device-id={device.id}
+                  >
+                    <div className="og-remote-access__device-main">
+                      {isRenaming ? (
+                        <div className="og-remote-access__device-rename">
+                          <input
+                            type="text"
+                            className="og-input og-remote-access__device-rename-input"
+                            aria-label="Device name"
+                            value={renameDraft}
+                            maxLength={PUSH_DEVICE_NAME_MAX_CHARS}
+                            disabled={isBusy}
+                            autoFocus
+                            data-testid="remote-web-push-device-rename-input"
+                            onChange={(e) => {
+                              setRenameDraft(e.target.value)
+                              if (renameError) setRenameError(null)
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void handleCommitRenameDevice(device.id)
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                handleCancelRenameDevice()
+                              }
+                            }}
+                          />
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            icon={Check}
+                            disabled={isBusy}
+                            data-testid="remote-web-push-device-rename-save"
+                            onClick={() => void handleCommitRenameDevice(device.id)}
+                          >
+                            Save
+                          </Button>
+                          <Button
+                            size="sm"
+                            icon={X}
+                            disabled={isBusy}
+                            data-testid="remote-web-push-device-rename-cancel"
+                            onClick={handleCancelRenameDevice}
+                          >
+                            Cancel
+                          </Button>
+                          {renameError && (
+                            <div
+                              className="og-remote-access__field-error"
+                              role="alert"
+                              data-testid="remote-web-push-device-rename-error"
+                            >
+                              {renameError}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="og-remote-access__device-head">
+                            {device.standalone ? (
+                              <Smartphone size={14} className="og-remote-access__device-icon" aria-hidden />
+                            ) : (
+                              <Bell size={14} className="og-remote-access__device-icon" aria-hidden />
+                            )}
+                            <strong className="og-remote-access__device-name" data-testid="remote-web-push-device-name">
+                              {device.name}
+                            </strong>
+                            <span
+                              className={cx(
+                                'og-remote-access__badge',
+                                device.enabled
+                                  ? 'og-remote-access__badge--running'
+                                  : 'og-remote-access__badge--stopped',
+                              )}
+                              data-testid="remote-web-push-device-status"
+                            >
+                              {device.enabled ? 'Enabled' : 'Disabled'}
+                            </span>
+                          </div>
+                          <div className="og-remote-access__device-meta">
+                            {platformBits.length > 0 && <span>{platformBits.join(' · ')}</span>}
+                            <span title={fullDateTime(device.createdAt)}>
+                              Added {relativeTime(device.createdAt)}
+                            </span>
+                            <span title={fullDateTime(device.lastSeenAt)}>
+                              Seen {relativeTime(device.lastSeenAt)}
+                            </span>
+                            {device.lastPushedAt ? (
+                              <span title={fullDateTime(device.lastPushedAt)}>
+                                Last push {relativeTime(device.lastPushedAt)}
+                              </span>
+                            ) : (
+                              <span>No pushes yet</span>
+                            )}
+                          </div>
+                          {device.lastError && (
+                            <div
+                              className="og-remote-access__device-warning"
+                              data-testid="remote-web-push-device-error"
+                            >
+                              <AlertTriangle size={12} aria-hidden />
+                              <span>Last delivery issue: {device.lastError}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {!isRenaming && (
+                      <div className="og-remote-access__device-actions">
+                        <Button
+                          size="sm"
+                          icon={Pencil}
+                          disabled={isBusy}
+                          data-testid="remote-web-push-device-rename"
+                          onClick={() => handleStartRenameDevice(device)}
+                        >
+                          Rename
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          icon={Trash2}
+                          disabled={isBusy}
+                          data-testid="remote-web-push-device-remove"
+                          onClick={() => void handleRemoveDevice(device)}
+                        >
+                          Unsubscribe
+                        </Button>
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
         </div>
       </section>
     </div>

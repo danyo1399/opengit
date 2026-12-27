@@ -62,18 +62,20 @@ export const BOT_NOTIFICATION_MESSAGE_MAX_CHARS = 4_000
 const BOT_NOTIFICATION_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/
 
 export type ValidatedBotUserNotificationInput =
-  | { ok: true; title?: string; message: string }
+  | { ok: true; title?: string; message: string; push: boolean }
   | { ok: false; error: string }
 
 /**
- * Validate and normalize `notify_user({ title?, message })` arguments:
+ * Validate and normalize `notify_user({ title?, message, push? })` arguments:
  * - requires a non-empty trimmed string `message` (<= 4,000 chars)
  * - allows an optional short single-line `title` (<= 120 chars; blank treated as omitted)
+ * - allows an optional boolean `push` (defaults to `true` when omitted)
  * - rejects disallowed control characters and bidi overrides with actionable errors.
  */
 export function validateBotUserNotificationInput(raw: {
   title?: unknown
   message?: unknown
+  push?: unknown
 }): ValidatedBotUserNotificationInput {
   let normalizedTitle: string | undefined
   if (raw.title !== undefined && raw.title !== null) {
@@ -96,6 +98,14 @@ export function validateBotUserNotificationInput(raw: {
     if (collapsed.length > 0) {
       normalizedTitle = collapsed
     }
+  }
+
+  let push = true
+  if (raw.push !== undefined && raw.push !== null) {
+    if (typeof raw.push !== 'boolean') {
+      return { ok: false, error: 'Invalid push option: expected a boolean.' }
+    }
+    push = raw.push
   }
 
   if (typeof raw.message !== 'string') {
@@ -122,17 +132,43 @@ export function validateBotUserNotificationInput(raw: {
     ok: true,
     ...(normalizedTitle ? { title: normalizedTitle } : {}),
     message: normalizedMessage,
+    push,
+  }
+}
+
+function parseBotNotificationPushSummary(raw: unknown): BotNotificationMeta['pushSummary'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Record<string, unknown>
+  const toCount = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 10_000 ? v : null
+  const attempted = toCount(obj.attempted)
+  const delivered = toCount(obj.delivered)
+  const failed = toCount(obj.failed)
+  const removed = toCount(obj.removed)
+  if (attempted === null || delivered === null || failed === null || removed === null) return undefined
+  const skippedReason =
+    obj.skippedReason === 'opt_out' || obj.skippedReason === 'no_devices' || obj.skippedReason === 'unconfigured'
+      ? obj.skippedReason
+      : undefined
+  return {
+    attempted,
+    delivered,
+    failed,
+    removed,
+    ...(skippedReason ? { skippedReason } : {}),
   }
 }
 
 /** Validate and normalize persisted `meta` on a durable bot notification transcript item. */
 export function parseBotNotificationMeta(raw: unknown): BotNotificationMeta | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const obj = raw as { source?: unknown; pushRequested?: unknown }
+  const obj = raw as { source?: unknown; pushRequested?: unknown; pushSummary?: unknown }
   if (obj.source !== 'notify_user') return undefined
+  const pushSummary = parseBotNotificationPushSummary(obj.pushSummary)
   return {
     source: 'notify_user',
     ...(typeof obj.pushRequested === 'boolean' ? { pushRequested: obj.pushRequested } : {}),
+    ...(pushSummary ? { pushSummary } : {}),
   }
 }
 
