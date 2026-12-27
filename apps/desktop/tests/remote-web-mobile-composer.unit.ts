@@ -2,19 +2,229 @@ import { describe, expect, it } from 'vitest'
 import {
   applyKeyboardViewportState,
   evaluateKeyboardViewport,
+  getComposerEnterKeyHint,
   IME_PROCESS_KEY_CODE,
   isEditableElement,
+  isMobileComposerPlatform,
   REMOTE_KEYBOARD_MIN_SHRINK_PX,
   REMOTE_KEYBOARD_OPEN_ATTR,
   REMOTE_VIEWPORT_HEIGHT_CSS_VAR,
+  resolveComposerKeyDown,
   shouldSubmitComposerKeyDown,
   type KeyboardViewportTarget,
 } from '../src/remote-web/src/mobileComposer'
 
-describe('remote-web mobile composer Enter submission logic', () => {
-  it('submits on unmodified Enter when not in an active composition session', () => {
+describe('remote-web mobile composer platform detection', () => {
+  it('detects iPhone, iPad, iPadOS desktop-mode (MacIntel + multi-touch), Android, and mobile standalone PWAs', () => {
+    // iPhone Safari
     expect(
-      shouldSubmitComposerKeyDown({
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+        standalone: false,
+      }),
+    ).toBe(true)
+
+    // iPhone standalone Home Screen PWA
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+        standalone: true,
+        displayModeStandalone: true,
+      }),
+    ).toBe(true)
+
+    // Classic iPad UA
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        platform: 'iPad',
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true)
+
+    // iPadOS desktop-mode Safari (MacIntel + maxTouchPoints > 1)
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        standalone: false,
+      }),
+    ).toBe(true)
+
+    // Android phone Chrome
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        userAgentDataMobile: true,
+        userAgentDataPlatform: 'Android',
+      }),
+    ).toBe(true)
+
+    // Android tablet Chrome (no "Mobile" token in UA)
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        platform: 'Linux aarch64',
+        maxTouchPoints: 5,
+        userAgentDataMobile: false,
+        userAgentDataPlatform: 'Android',
+      }),
+    ).toBe(true)
+
+    // Android standalone PWA
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        displayModeStandalone: true,
+        coarsePointer: true,
+      }),
+    ).toBe(true)
+
+    // Direct iOS navigator.standalone PWA signal (even with minimal UA)
+    expect(isMobileComposerPlatform({ standalone: true })).toBe(true)
+
+    // Masked-UA touch-primary standalone PWA
+    expect(
+      isMobileComposerPlatform({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        platform: 'Linux x86_64',
+        maxTouchPoints: 5,
+        displayModeStandalone: true,
+        coarsePointer: true,
+      }),
+    ).toBe(true)
+  })
+
+  it('does not treat macOS, Windows, Linux, narrow desktop windows, desktop PWAs, or Electron as mobile', () => {
+    // macOS desktop Safari / Chrome (including narrow desktop responsive windows)
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        standalone: false,
+        displayModeStandalone: false,
+        coarsePointer: false,
+      }),
+    ).toBe(false)
+
+    // macOS desktop installed PWA ("Add to Dock" / Chrome Install App)
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        standalone: false,
+        displayModeStandalone: true,
+        coarsePointer: false,
+      }),
+    ).toBe(false)
+
+    // Windows desktop (including touchscreen laptop with fine primary pointer)
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        platform: 'Win32',
+        maxTouchPoints: 10,
+        standalone: false,
+        displayModeStandalone: true,
+        userAgentDataMobile: false,
+        userAgentDataPlatform: 'Windows',
+        coarsePointer: false,
+      }),
+    ).toBe(false)
+
+    // Linux desktop Firefox/Chrome
+    expect(
+      isMobileComposerPlatform({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0',
+        platform: 'Linux x86_64',
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false)
+
+    // Electron desktop (macOS/Windows/Linux) is never mobile even with touch points
+    expect(
+      isMobileComposerPlatform({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) opengit/0.1.0 Chrome/131.0.0.0 Electron/33.0.0 Safari/537.36',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        standalone: true,
+      }),
+    ).toBe(false)
+
+    // Empty / SSR environment defaults to desktop
+    expect(isMobileComposerPlatform({})).toBe(false)
+  })
+})
+
+describe('remote-web composer enterKeyHint contract', () => {
+  it('never advertises "send" on mobile platforms and keeps "send" on desktop', () => {
+    const mobileHint = getComposerEnterKeyHint(true)
+    expect(mobileHint).toBe('enter')
+    expect(mobileHint).not.toBe('send')
+
+    expect(getComposerEnterKeyHint(false)).toBe('send')
+  })
+})
+
+describe('remote-web mobile and desktop composer Enter key resolution', () => {
+  it('inserts a newline (never submits) on unmodified Enter on mobile platforms', () => {
+    const input = {
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposingSession: false,
+      keyCode: 13,
+      which: 13,
+      isMobilePlatform: true,
+    }
+    expect(resolveComposerKeyDown(input)).toBe('newline')
+    expect(shouldSubmitComposerKeyDown(input)).toBe(false)
+  })
+
+  it('inserts a newline on Shift+Enter on both mobile and desktop platforms', () => {
+    for (const isMobilePlatform of [true, false]) {
+      const input = {
+        key: 'Enter',
+        shiftKey: true,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        isComposingSession: false,
+        keyCode: 13,
+        isMobilePlatform,
+      }
+      expect(resolveComposerKeyDown(input)).toBe('newline')
+      expect(shouldSubmitComposerKeyDown(input)).toBe(false)
+    }
+  })
+
+  it('submits on unmodified Enter on desktop/non-mobile platforms (explicit false or omitted)', () => {
+    for (const isMobilePlatform of [false, undefined]) {
+      const input = {
         key: 'Enter',
         shiftKey: false,
         ctrlKey: false,
@@ -23,70 +233,92 @@ describe('remote-web mobile composer Enter submission logic', () => {
         isComposingSession: false,
         keyCode: 13,
         which: 13,
-      }),
-    ).toBe(true)
+        ...(isMobilePlatform !== undefined ? { isMobilePlatform } : {}),
+      }
+      expect(resolveComposerKeyDown(input)).toBe('submit')
+      expect(shouldSubmitComposerKeyDown(input)).toBe(true)
+    }
   })
 
-  it('does not submit on Shift+Enter, Ctrl+Enter, Alt+Enter, or Meta+Enter', () => {
-    for (const modifiers of [
-      { shiftKey: true, ctrlKey: false, altKey: false, metaKey: false },
-      { shiftKey: false, ctrlKey: true, altKey: false, metaKey: false },
-      { shiftKey: false, ctrlKey: false, altKey: true, metaKey: false },
-      { shiftKey: false, ctrlKey: false, altKey: false, metaKey: true },
-    ]) {
-      expect(
-        shouldSubmitComposerKeyDown({
+  it('does not submit on Ctrl+Enter, Alt+Enter, or Meta+Enter on any platform', () => {
+    for (const isMobilePlatform of [true, false]) {
+      for (const modifiers of [
+        { shiftKey: false, ctrlKey: true, altKey: false, metaKey: false },
+        { shiftKey: false, ctrlKey: false, altKey: true, metaKey: false },
+        { shiftKey: false, ctrlKey: false, altKey: false, metaKey: true },
+      ]) {
+        const input = {
           key: 'Enter',
           ...modifiers,
           isComposingSession: false,
           keyCode: 13,
-        }),
-      ).toBe(false)
+          isMobilePlatform,
+        }
+        expect(resolveComposerKeyDown(input)).toBe('ignore')
+        expect(shouldSubmitComposerKeyDown(input)).toBe(false)
+      }
     }
   })
 
-  it('blocks Enter during an active compositionstart/compositionend session and for keyCode/which 229 fallback', () => {
-    expect(
-      shouldSubmitComposerKeyDown({
-        key: 'Enter',
-        shiftKey: false,
-        ctrlKey: false,
-        altKey: false,
-        metaKey: false,
-        isComposingSession: true,
-        keyCode: 13,
-      }),
-    ).toBe(false)
-
-    expect(
-      shouldSubmitComposerKeyDown({
-        key: 'Enter',
-        shiftKey: false,
-        ctrlKey: false,
-        altKey: false,
-        metaKey: false,
-        isComposingSession: false,
-        keyCode: IME_PROCESS_KEY_CODE,
-      }),
-    ).toBe(false)
-
-    expect(
-      shouldSubmitComposerKeyDown({
-        key: 'Enter',
-        shiftKey: false,
-        ctrlKey: false,
-        altKey: false,
-        metaKey: false,
-        isComposingSession: false,
-        which: IME_PROCESS_KEY_CODE,
-      }),
-    ).toBe(false)
-  })
-
-  it('ignores non-Enter keys including Process', () => {
-    for (const key of ['a', 'Escape', 'Tab', 'Process', 'ArrowUp', ' ']) {
+  it('blocks Enter submission during active compositionstart/compositionend and keyCode/which 229 on all platforms', () => {
+    for (const isMobilePlatform of [true, false]) {
+      expect(
+        resolveComposerKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposingSession: true,
+          keyCode: 13,
+          isMobilePlatform,
+        }),
+      ).toBe('ignore')
       expect(
         shouldSubmitComposerKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposingSession: true,
+          keyCode: 13,
+          isMobilePlatform,
+        }),
+      ).toBe(false)
+
+      expect(
+        resolveComposerKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposingSession: false,
+          keyCode: IME_PROCESS_KEY_CODE,
+          isMobilePlatform,
+        }),
+      ).toBe('ignore')
+
+      expect(
+        resolveComposerKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposingSession: false,
+          which: IME_PROCESS_KEY_CODE,
+          isMobilePlatform,
+        }),
+      ).toBe('ignore')
+    }
+  })
+
+  it('ignores non-Enter keys including Process on all platforms', () => {
+    for (const isMobilePlatform of [true, false]) {
+      for (const key of ['a', 'Escape', 'Tab', 'Process', 'ArrowUp', ' ']) {
+        const input = {
           key,
           shiftKey: false,
           ctrlKey: false,
@@ -94,8 +326,11 @@ describe('remote-web mobile composer Enter submission logic', () => {
           metaKey: false,
           isComposingSession: false,
           keyCode: 13,
-        }),
-      ).toBe(false)
+          isMobilePlatform,
+        }
+        expect(resolveComposerKeyDown(input)).toBe('ignore')
+        expect(shouldSubmitComposerKeyDown(input)).toBe(false)
+      }
     }
   })
 })

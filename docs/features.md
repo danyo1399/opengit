@@ -476,9 +476,13 @@ guidance), a CSP-safe, keyboard-accessible,
 browser-persisted resizable Bots sidebar in the desktop split-pane layout, a
 CSP-safe, browser-persisted global display zoom control (80%–150% in 10% steps
 with reset to 100%) reachable from both the Bots list and bot chat views, and
-mobile-safe composer ergonomics (IME-safe Enter submission with
-`enterKeyHint="send"` and Shift+Enter newlines, plus CSP-safe removal of
-redundant bottom safe-area padding while the on-screen keyboard is open), and
+platform-aware mobile-safe composer ergonomics (on iOS/iPadOS, Android, and
+mobile standalone PWAs, unmodified Return inserts a newline with
+`enterKeyHint="enter"` while the Send button submits — superseding #140's mobile
+Enter-to-submit — whereas desktop and narrow desktop browsers keep IME-safe
+unmodified Enter-to-send with `enterKeyHint="send"`, Shift+Enter newlines on all
+platforms, active IME composition / `keyCode` 229 guards, and CSP-safe removal
+of redundant bottom safe-area padding while the on-screen keyboard is open), and
 profile-scoped browser notification device subscriptions with Web Push delivery
 for `notify_user` (`opengit.sqlite` schema v11 `push_devices`, OS-keychain-encrypted
 profile VAPID keys in `0600` `remote-push-vapid.json`, session-scoped CSRF-protected

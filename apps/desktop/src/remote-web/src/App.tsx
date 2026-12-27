@@ -135,8 +135,10 @@ import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './display
 import {
   applyKeyboardViewportState,
   evaluateKeyboardViewport,
+  getComposerEnterKeyHint,
   isEditableElement,
-  shouldSubmitComposerKeyDown,
+  isMobileComposerPlatform,
+  resolveComposerKeyDown,
 } from './mobileComposer'
 import { usePwaInstall } from './pwa'
 import { SW_OPEN_BOT_CHAT_MESSAGE, SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE } from './swPush'
@@ -2834,7 +2836,7 @@ function BotChatPanel({
                 ref={inputRef}
                 className="rw-composer__textarea"
                 rows={2}
-                enterKeyHint="send"
+                enterKeyHint={getComposerEnterKeyHint(isMobileComposerPlatform())}
                 placeholder={
                   recall.isActive
                     ? ''
@@ -2868,7 +2870,7 @@ function BotChatPanel({
                     return
                   }
                   if (
-                    shouldSubmitComposerKeyDown({
+                    resolveComposerKeyDown({
                       key: e.key,
                       shiftKey: e.shiftKey,
                       ctrlKey: e.ctrlKey,
@@ -2877,7 +2879,8 @@ function BotChatPanel({
                       isComposingSession: isComposingRef.current,
                       keyCode: e.nativeEvent?.keyCode ?? e.keyCode,
                       which: e.nativeEvent?.which ?? e.which,
-                    })
+                      isMobilePlatform: isMobileComposerPlatform(),
+                    }) === 'submit'
                   ) {
                     e.preventDefault()
                     handleSend()

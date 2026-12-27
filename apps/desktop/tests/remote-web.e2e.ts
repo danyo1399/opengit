@@ -4493,7 +4493,7 @@ describe('Remote Access: mobile web interface E2E', () => {
   )
 
   test(
-    'submits mobile composer on Enter (IME-safe with Shift+Enter newline and enterKeyHint=send) and removes extra keyboard-open bottom gap without CSP violations',
+    'inserts newline on mobile Enter (iOS Safari/PWA & Android) while preserving Send submission, desktop Enter-to-send, IME guards, and keyboard-open safe-area fix without CSP violations',
     async () => {
       const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-mobile-composer-e2e-'))
       cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
@@ -4514,7 +4514,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         groupId: null,
         createdAt: 1_700_000_000_000,
         updatedAt: 1_700_000_001_000,
-        about: 'Tests mobile composer Enter submission and keyboard safe-area behavior',
+        about: 'Tests mobile composer Enter newline, desktop Enter submission, and keyboard safe-area behavior',
         model: { provider: model.provider, id: model.id },
         resolvedModel: model,
         reasoningEffort: 'medium',
@@ -4707,9 +4707,23 @@ describe('Remote Access: mobile web interface E2E', () => {
       const { apiKey } = await server.api.generateApiKey()
       const baseUrl = status.url!
 
+      const IOS_SAFARI_UA =
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+      const ANDROID_CHROME_UA =
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+      const DESKTOP_CHROME_UA =
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
       browser = await chromium.launch({ headless: true })
-      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
-      const page = await context.newPage()
+
+      // === Context 1: iOS Safari / standalone PWA mobile viewport ===
+      const iosContext = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        userAgent: IOS_SAFARI_UA,
+      })
+      const page = await iosContext.newPage()
       const cspConsoleErrors: string[] = []
       await page.addInitScript(() => {
         const w = window as unknown as {
@@ -4718,6 +4732,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         }
         w.__cspViolations = []
         w.__simVv = { height: null, scale: 1 }
+        Object.defineProperty(navigator, 'standalone', { value: true, configurable: true })
         document.addEventListener('securitypolicyviolation', (event) => {
           w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
         })
@@ -4753,56 +4768,28 @@ describe('Remote Access: mobile web interface E2E', () => {
         await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
 
         const input = page.getByTestId('bot-input')
+        const sendBtn = page.getByTestId('bot-send')
 
-        // 1. Assert enterKeyHint="send" on the composer textarea
-        expect(await input.getAttribute('enterkeyhint')).toBe('send')
+        // 1. iOS Safari/PWA must not advertise enterKeyHint="send"
+        const iosHint = await input.getAttribute('enterkeyhint')
+        expect(iosHint).toBe('enter')
+        expect(iosHint).not.toBe('send')
 
-        // 2. Enter submits the draft, clears input, and does not insert a newline
-        await input.fill('Hello mobile enter')
-        await input.press('Enter')
-        await expect.poll(() => sentPrompts.length).toBe(1)
-        expect(sentPrompts[0]).toEqual({ botId: 'composer-bot', text: 'Hello mobile enter' })
-        await expect.poll(() => input.inputValue()).toBe('')
-
-        // 3. iOS Safari quirk: Enter with stuck nativeEvent.isComposing=true (outside compositionstart) still submits
-        await input.fill('iOS stuck isComposing')
-        await input.evaluate((el: HTMLTextAreaElement) => {
-          el.focus()
-          const evt = new KeyboardEvent('keydown', {
-            key: 'Enter',
-            code: 'Enter',
-            isComposing: true,
-            bubbles: true,
-            cancelable: true,
-          })
-          Object.defineProperty(evt, 'keyCode', { value: 13 })
-          Object.defineProperty(evt, 'which', { value: 13 })
-          el.dispatchEvent(evt)
-        })
-        await expect.poll(() => sentPrompts.length).toBe(2)
-        expect(sentPrompts[1]).toEqual({ botId: 'composer-bot', text: 'iOS stuck isComposing' })
-        await expect.poll(() => input.inputValue()).toBe('')
-
-        // 4. Shift+Enter inserts a newline without submitting; subsequent Enter submits multiline draft
+        // 2. Unmodified Enter on mobile inserts a newline and does NOT submit
         await input.focus()
-        await page.keyboard.type('First line')
+        await page.keyboard.type('First iOS line')
+        await page.keyboard.press('Enter')
+        await page.keyboard.type('Second iOS line')
+        expect(sentPrompts.length).toBe(0)
+        expect(await input.inputValue()).toBe('First iOS line\nSecond iOS line')
+
+        // 3. Shift+Enter also inserts a newline without submitting
         await page.keyboard.press('Shift+Enter')
-        await page.keyboard.type('Second line')
-        expect(sentPrompts.length).toBe(2)
-        expect(await input.inputValue()).toBe('First line\nSecond line')
-        await input.press('Enter')
-        await expect.poll(() => sentPrompts.length).toBe(3)
-        expect(sentPrompts[2]).toEqual({ botId: 'composer-bot', text: 'First line\nSecond line' })
-        await expect.poll(() => input.inputValue()).toBe('')
+        await page.keyboard.type('Third iOS line')
+        expect(sentPrompts.length).toBe(0)
+        expect(await input.inputValue()).toBe('First iOS line\nSecond iOS line\nThird iOS line')
 
-        // 5. Enter with empty draft neither submits nor inserts a stray newline
-        await input.focus()
-        await input.press('Enter')
-        expect(sentPrompts.length).toBe(3)
-        expect(await input.inputValue()).toBe('')
-
-        // 6. Active IME composition (compositionstart -> Enter -> compositionend) does not submit during composition
-        await input.fill('にほんご')
+        // 4. Active IME composition and keyCode 229 never submit on mobile
         await input.evaluate((el: HTMLTextAreaElement) => {
           el.focus()
           el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'にほんご' }))
@@ -4814,12 +4801,6 @@ describe('Remote Access: mobile web interface E2E', () => {
           })
           Object.defineProperty(composingEnter, 'keyCode', { value: 13 })
           el.dispatchEvent(composingEnter)
-        })
-        expect(sentPrompts.length).toBe(3)
-        expect(await input.inputValue()).toBe('にほんご')
-
-        // 7. keyCode 229 fallback after compositionend also does not submit
-        await input.evaluate((el: HTMLTextAreaElement) => {
           el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語' }))
           const ime229Enter = new KeyboardEvent('keydown', {
             key: 'Enter',
@@ -4831,15 +4812,26 @@ describe('Remote Access: mobile web interface E2E', () => {
           Object.defineProperty(ime229Enter, 'which', { value: 229 })
           el.dispatchEvent(ime229Enter)
         })
-        expect(sentPrompts.length).toBe(3)
+        expect(sentPrompts.length).toBe(0)
 
-        // Pressing normal Enter after composition has ended submits
-        await input.press('Enter')
-        await expect.poll(() => sentPrompts.length).toBe(4)
-        expect(sentPrompts[3]).toEqual({ botId: 'composer-bot', text: 'にほんご' })
+        // 5. Pressing Send submits the multiline draft exactly once and clears draft
+        await sendBtn.click()
+        await expect.poll(() => sentPrompts.length).toBe(1)
+        expect(sentPrompts[0]).toEqual({
+          botId: 'composer-bot',
+          text: 'First iOS line\nSecond iOS line\nThird iOS line',
+        })
         await expect.poll(() => input.inputValue()).toBe('')
 
-        // 8. No-model bot: composer cannot send and Enter neither submits nor inserts a newline
+        // 6. Empty draft Enter on mobile inserts a newline without submitting; Send stays disabled for whitespace-only
+        await input.focus()
+        await page.keyboard.press('Enter')
+        expect(sentPrompts.length).toBe(1)
+        expect(await input.inputValue()).toBe('\n')
+        expect(await sendBtn.isDisabled()).toBe(true)
+        await input.fill('')
+
+        // 7. No-model bot: composer disabled and Enter does not submit
         await page.getByTestId('bot-back').click()
         await page.locator('[data-testid="bot-row"][data-bot-id="nomodel-bot"] .rw-bot-row__btn').click()
         await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('No Model Bot')
@@ -4847,15 +4839,15 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.getByTestId('bot-input').evaluate((el: HTMLTextAreaElement) => {
           el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
         })
-        expect(sentPrompts.length).toBe(4)
+        expect(sentPrompts.length).toBe(1)
         expect(await page.getByTestId('bot-input').inputValue()).toBe('')
 
-        // Return to composer-bot for keyboard-open gap checks
+        // Return to composer-bot for keyboard-open gap & first-tap Send checks
         await page.getByTestId('bot-back').click()
         await page.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
         await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
 
-        // 9. Keyboard-open bottom gap checks with simulated standalone PWA safe-area inset (34px)
+        // 8. Keyboard-open bottom gap checks with simulated standalone PWA safe-area inset (34px)
         const setSimulatedViewport = async (height: number | null, scale = 1) => {
           await page.evaluate(
             ({ nextHeight, nextScale }) => {
@@ -4907,6 +4899,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(openMetrics.composerTop).toBeGreaterThanOrEqual(openMetrics.transcriptBottom - 1)
         expect(openMetrics.docScrollWidth).toBeLessThanOrEqual(openMetrics.docClientWidth)
 
+        // First-tap Send while keyboard is open submits once and clears draft
+        await page.keyboard.type('Sent with keyboard open')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(2)
+        expect(sentPrompts[1]).toEqual({ botId: 'composer-bot', text: 'Sent with keyboard open' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
         // Sheet/dialog safe-area padding remains intact while keyboard-open is active
         await page.getByTestId('bot-menu').click()
         await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
@@ -4931,7 +4930,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(restoredMetrics.composerPaddingBottom).toBe(42)
         expect(Math.abs(restoredMetrics.composerBottom - 844)).toBeLessThanOrEqual(1)
 
-        // 10. Mobile landscape (844x390): keyboard shrink (125px keyboard -> 265px visible) drops safe-area extra cleanly without overflow
+        // 9. Mobile landscape (844x390): keyboard shrink (125px keyboard -> 265px visible) drops safe-area extra cleanly without overflow
         await page.setViewportSize({ width: 844, height: 390 })
         await setSimulatedViewport(390, 1)
         expect((await readLayout()).keyboardOpenAttr).toBeNull()
@@ -4945,7 +4944,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(landscapeOpen.docScrollWidth).toBeLessThanOrEqual(landscapeOpen.docClientWidth)
         await setSimulatedViewport(390, 1)
 
-        // 10b. Display zoom (120%) + mobile portrait keyboard-open keeps composer inside viewport without overflow
+        // 10. Display zoom (120%) + mobile portrait keyboard-open keeps composer inside viewport without overflow
         await page.setViewportSize({ width: 390, height: 844 })
         await setSimulatedViewport(844, 1)
         await page.getByTestId('bot-menu').click()
@@ -4966,16 +4965,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.keyboard.press('Escape')
         await expect.poll(() => page.getByTestId('bot-overflow-sheet').count()).toBe(0)
 
-        // 11. Desktop split pane (1280x800): keyboard-open stays inactive, no overflow, sidebar + chat visible
-        await page.setViewportSize({ width: 1280, height: 800 })
-        await setSimulatedViewport(null, 1)
-        await page.getByTestId('bot-input').focus()
-        const desktopMetrics = await readLayout()
-        expect(desktopMetrics.keyboardOpenAttr).toBeNull()
-        expect(desktopMetrics.docScrollWidth).toBeLessThanOrEqual(desktopMetrics.docClientWidth)
-        expect(await page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
-
-        // 12. Strict CSP verification: zero inline styles inside list/main and zero CSP violations
+        // 11. Strict CSP verification on iOS mobile context
         const inlineStyleCount = await page.evaluate(() => {
           const listStyles =
             document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? 0
@@ -4989,7 +4979,222 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(recordedCsp).toEqual([])
         expect(cspConsoleErrors).toEqual([])
       } finally {
-        await context.close()
+        await iosContext.close()
+      }
+
+      // === Context 2: Android mobile viewport ===
+      const androidContext = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        userAgent: ANDROID_CHROME_UA,
+      })
+      const androidPage = await androidContext.newPage()
+      const androidCspErrors: string[] = []
+      await androidPage.addInitScript(() => {
+        const w = window as unknown as { __cspViolations?: string[] }
+        w.__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
+        })
+      })
+      androidPage.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          androidCspErrors.push(msg.text())
+        }
+      })
+
+      try {
+        await androidPage.goto(baseUrl)
+        await androidPage.getByTestId('remote-login-key').fill(apiKey)
+        await androidPage.getByTestId('remote-login-submit').click()
+        await expect.poll(() => androidPage.getByTestId('bot-row').count()).toBe(2)
+
+        await androidPage.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => androidPage.getByTestId('bot-input').isVisible()).toBe(true)
+
+        const androidInput = androidPage.getByTestId('bot-input')
+        const androidHint = await androidInput.getAttribute('enterkeyhint')
+        expect(androidHint).toBe('enter')
+        expect(androidHint).not.toBe('send')
+
+        await androidInput.focus()
+        await androidPage.keyboard.type('Android line 1')
+        await androidPage.keyboard.press('Enter')
+        await androidPage.keyboard.type('Android line 2')
+        expect(sentPrompts.length).toBe(2)
+        expect(await androidInput.inputValue()).toBe('Android line 1\nAndroid line 2')
+
+        await androidPage.getByTestId('bot-send').tap()
+        await expect.poll(() => sentPrompts.length).toBe(3)
+        expect(sentPrompts[2]).toEqual({ botId: 'composer-bot', text: 'Android line 1\nAndroid line 2' })
+        await expect.poll(() => androidInput.inputValue()).toBe('')
+
+        const androidOverflow = await androidPage.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        )
+        expect(androidOverflow).toBe(true)
+        expect(
+          await androidPage.evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        ).toEqual([])
+        expect(androidCspErrors).toEqual([])
+      } finally {
+        await androidContext.close()
+      }
+
+      // === Context 3: Desktop viewport (wide split pane + narrow desktop browser window) ===
+      const desktopContext = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        hasTouch: false,
+        isMobile: false,
+        userAgent: DESKTOP_CHROME_UA,
+      })
+      const desktopPage = await desktopContext.newPage()
+      const desktopCspErrors: string[] = []
+      await desktopPage.addInitScript(() => {
+        const w = window as unknown as { __cspViolations?: string[] }
+        w.__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
+        })
+      })
+      desktopPage.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          desktopCspErrors.push(msg.text())
+        }
+      })
+
+      try {
+        await desktopPage.goto(baseUrl)
+        await desktopPage.getByTestId('remote-login-key').fill(apiKey)
+        await desktopPage.getByTestId('remote-login-submit').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-row').count()).toBe(2)
+
+        await desktopPage.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-input').isVisible()).toBe(true)
+
+        const desktopInput = desktopPage.getByTestId('bot-input')
+
+        // Desktop keeps enterKeyHint="send"
+        expect(await desktopInput.getAttribute('enterkeyhint')).toBe('send')
+
+        // Unmodified Enter submits and clears draft without inserting a newline
+        await desktopInput.fill('Hello desktop enter')
+        await desktopInput.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(4)
+        expect(sentPrompts[3]).toEqual({ botId: 'composer-bot', text: 'Hello desktop enter' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Stuck nativeEvent.isComposing=true outside compositionstart still submits on desktop (#140 IME fix)
+        await desktopInput.fill('Desktop stuck isComposing')
+        await desktopInput.evaluate((el: HTMLTextAreaElement) => {
+          el.focus()
+          const evt = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            isComposing: true,
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(evt, 'keyCode', { value: 13 })
+          Object.defineProperty(evt, 'which', { value: 13 })
+          el.dispatchEvent(evt)
+        })
+        await expect.poll(() => sentPrompts.length).toBe(5)
+        expect(sentPrompts[4]).toEqual({ botId: 'composer-bot', text: 'Desktop stuck isComposing' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Shift+Enter inserts a newline without submitting; subsequent Enter submits multiline draft
+        await desktopInput.focus()
+        await desktopPage.keyboard.type('Desktop line 1')
+        await desktopPage.keyboard.press('Shift+Enter')
+        await desktopPage.keyboard.type('Desktop line 2')
+        expect(sentPrompts.length).toBe(5)
+        expect(await desktopInput.inputValue()).toBe('Desktop line 1\nDesktop line 2')
+        await desktopInput.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(6)
+        expect(sentPrompts[5]).toEqual({ botId: 'composer-bot', text: 'Desktop line 1\nDesktop line 2' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Empty draft Enter on desktop neither submits nor inserts a stray newline
+        await desktopInput.focus()
+        await desktopInput.press('Enter')
+        expect(sentPrompts.length).toBe(6)
+        expect(await desktopInput.inputValue()).toBe('')
+
+        // Active IME composition and keyCode 229 do not submit on desktop; Enter after compositionend submits
+        await desktopInput.fill('にほんご')
+        await desktopInput.evaluate((el: HTMLTextAreaElement) => {
+          el.focus()
+          el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'にほんご' }))
+          const composingEnter = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(composingEnter, 'keyCode', { value: 13 })
+          el.dispatchEvent(composingEnter)
+        })
+        expect(sentPrompts.length).toBe(6)
+        expect(await desktopInput.inputValue()).toBe('にほんご')
+
+        await desktopInput.evaluate((el: HTMLTextAreaElement) => {
+          el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語' }))
+          const ime229Enter = new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          })
+          Object.defineProperty(ime229Enter, 'keyCode', { value: 229 })
+          Object.defineProperty(ime229Enter, 'which', { value: 229 })
+          el.dispatchEvent(ime229Enter)
+        })
+        expect(sentPrompts.length).toBe(6)
+
+        await desktopInput.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(7)
+        expect(sentPrompts[6]).toEqual({ botId: 'composer-bot', text: 'にほんご' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Narrow responsive desktop window (390x844, non-touch desktop browser) still submits on Enter
+        await desktopPage.setViewportSize({ width: 390, height: 844 })
+        expect(await desktopInput.getAttribute('enterkeyhint')).toBe('send')
+        await desktopInput.fill('Narrow desktop window')
+        await desktopInput.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(8)
+        expect(sentPrompts[7]).toEqual({ botId: 'composer-bot', text: 'Narrow desktop window' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Desktop split pane (1280x800): no-model bot neither submits nor inserts a stray newline; keyboard-open stays inactive
+        await desktopPage.setViewportSize({ width: 1280, height: 800 })
+        await desktopPage.locator('[data-testid="bot-row"][data-bot-id="nomodel-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-chat-title').textContent()).toBe('No Model Bot')
+        expect(await desktopPage.getByTestId('bot-input').isDisabled()).toBe(true)
+        await desktopPage.getByTestId('bot-input').evaluate((el: HTMLTextAreaElement) => {
+          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        })
+        expect(sentPrompts.length).toBe(8)
+        expect(await desktopPage.getByTestId('bot-input').inputValue()).toBe('')
+
+        await desktopPage.locator('[data-testid="bot-row"][data-bot-id="composer-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-chat-title').textContent()).toBe('Composer Bot')
+        await desktopInput.focus()
+        const desktopMetrics = await desktopPage.evaluate(() => ({
+          keyboardOpenAttr: document.documentElement.getAttribute('data-keyboard-open'),
+          docScrollWidth: document.documentElement.scrollWidth,
+          docClientWidth: document.documentElement.clientWidth,
+        }))
+        expect(desktopMetrics.keyboardOpenAttr).toBeNull()
+        expect(desktopMetrics.docScrollWidth).toBeLessThanOrEqual(desktopMetrics.docClientWidth)
+        expect(await desktopPage.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
+        expect(
+          await desktopPage.evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        ).toEqual([])
+        expect(desktopCspErrors).toEqual([])
+      } finally {
+        await desktopContext.close()
       }
     },
     90_000,
