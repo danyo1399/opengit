@@ -3751,7 +3751,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           }
           if (att.messageId !== null || (att.messageIds && att.messageIds.length > 0)) {
             throw new Error(
-              `Attachment "${attachmentId}" (${att.originalName}) is owned by a chat message and cannot be moved to a skill. Create an unattached copy with bot_attachment_add first.`,
+              `Attachment "${attachmentId}" (${att.originalName}) is owned by a chat message and cannot be moved to a skill. Create an unattached copy with bot_attachment_add(..., dedupe: false) first.`,
             )
           }
           toLink.push(att)

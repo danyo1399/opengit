@@ -484,7 +484,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Copy a file from disk into this bot’s durable, searchable attachment store',
     description:
-      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store (deduplicated by SHA-256 content hash) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]). Starts best-effort content extraction/indexing asynchronously.',
+      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store (deduplicated by SHA-256 content hash by default) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]); when copying an existing message-owned attachment into an unattached entry for a skill, pass dedupe: false so a distinct unattached copy is created instead of reusing the message-owned record. Starts best-effort content extraction/indexing asynchronously.',
     parameters: {
       type: 'object',
       properties: {
@@ -495,6 +495,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         name: {
           type: 'string',
           description: 'Optional display filename override.',
+        },
+        dedupe: {
+          type: 'boolean',
+          description:
+            'Optional SHA-256 content-hash deduplication flag (default true). Pass false to force creating a fresh unattached copy (for example, when copying a message-owned file to link to a skill via add_skill).',
         },
       },
       required: ['path'],
@@ -513,6 +518,10 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       if (!sourcePath) {
         return { text: 'Provide a non-empty file path.', details: { added: false }, isError: true }
       }
+      if (params.dedupe !== undefined && typeof params.dedupe !== 'boolean') {
+        return { text: 'Invalid dedupe option: expected a boolean.', details: { added: false }, isError: true }
+      }
+      const dedupe = params.dedupe !== false
       const displayName = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : undefined
       const imported = await importFileToBotAttachmentStore({
         botId: ctx.botId,
@@ -521,7 +530,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         displayName,
         messageId: null,
         store: getDb(),
-        dedupe: true,
+        dedupe,
         thumbnailGenerator,
         now,
       })

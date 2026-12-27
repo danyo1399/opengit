@@ -132,6 +132,8 @@ export interface ToolResult extends AgentCustomToolResult {
   repoPath?: string | null
   /** Optional concise detail line override for the activity log when mutating. */
   activityDetail?: string
+  /** Optional concise, secret-safe error override for the activity log when `isError` is true. */
+  activityError?: string
 }
 
 /** Formal tool declaration registered in `ToolCatalog`. */
@@ -969,7 +971,7 @@ export class ToolCatalog {
           at: startedAt,
           durationMs: Date.now() - startedAt,
           ok: !result.isError,
-          error: result.isError ? result.text : '',
+          error: result.isError ? (result.activityError ?? result.text) : '',
         })
       }
       return result

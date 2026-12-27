@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { activityLog, clearActivity } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
+import { registerAttachmentBotTools } from '../src/main/botAttachmentTools'
+import { importFileToBotAttachmentStore } from '../src/main/botAttachmentStore'
 import {
   buildSkillScriptEnv,
   registerSkillScriptBotTools,
@@ -543,6 +545,83 @@ describe('bot-managed skill attachments via add_skill and shared saveSkill API',
     ).rejects.toThrow(/was not found/)
     expect(db.getKnowledge(bot.id, { id: saved.id, kind: 'skill' })?.name).toBe('shared-check')
   })
+
+  it('supports copying a message-owned attachment via bot_attachment_add(..., dedupe: false) and linking it with add_skill(attachmentIds)', async () => {
+    const dir = await makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    seedBot(db, 'bot-a', 'Bot A')
+
+    const msgId = db.insertMessage('bot-a', { kind: 'user', text: 'Attached a script in chat', at: 1_500 }, 1_500)
+    const srcScript = path.join(dir, 'incoming.mjs')
+    await fs.writeFile(srcScript, 'console.log("from-chat-script");\n', 'utf8')
+
+    // Import as a message-owned attachment (with SHA-256 content hash recorded).
+    const msgImported = await importFileToBotAttachmentStore({
+      botId: 'bot-a',
+      homeDir: dir,
+      sourcePath: srcScript,
+      messageId: msgId,
+      store: db,
+      dedupe: true,
+    })
+    const msgAtt = msgImported.record
+    expect(msgAtt.messageId).toBe(msgId)
+    expect(msgAtt.contentHash).toBeTruthy()
+
+    const registry = new BotToolRegistry()
+    registerRetrievalBotTools(registry, { getDb: () => db, getLatestMessageId: () => msgId })
+    registerAttachmentBotTools(registry, {
+      getDb: () => db,
+      getHomeDir: () => dir,
+      activeModelSupportsImages: () => false,
+    })
+    const tools = registry.buildSessionToolSet({ botId: 'bot-a', botName: 'Bot A', homeDir: dir }).customTools
+    const addAttachment = tools.find((t) => t.name === 'bot_attachment_add')!
+    const addSkill = tools.find((t) => t.name === 'add_skill')!
+
+    // 1. Linking the message-owned attachment directly is rejected with dedupe: false guidance.
+    const directAttempt = await addSkill.execute({
+      name: 'chat-script',
+      description: 'Run script received from chat',
+      content: 'Run incoming.mjs',
+      attachmentIds: [msgAtt.id],
+    })
+    expect(directAttempt.isError).toBe(true)
+    expect(directAttempt.text).toContain('dedupe: false')
+
+    // 2. Default bot_attachment_add (dedupe: true) preserves FR-6 dedupe and reuses the existing message-owned record.
+    const deduped = await addAttachment.execute({ path: msgAtt.storedPath })
+    expect(deduped.isError).toBeUndefined()
+    expect((deduped.details as { reused: boolean; attachmentId: string }).reused).toBe(true)
+    expect((deduped.details as { attachmentId: string }).attachmentId).toBe(msgAtt.id)
+
+    // Invalid non-boolean dedupe is rejected cleanly.
+    const badDedupe = await addAttachment.execute({ path: msgAtt.storedPath, dedupe: 'no' })
+    expect(badDedupe.isError).toBe(true)
+
+    // 3. bot_attachment_add(..., dedupe: false) creates a distinct unattached copy.
+    const copied = await addAttachment.execute({ path: msgAtt.storedPath, name: 'incoming.mjs', dedupe: false })
+    expect(copied.isError).toBeUndefined()
+    const copiedDetails = copied.details as { reused: boolean; attachmentId: string; storedPath: string }
+    expect(copiedDetails.reused).toBe(false)
+    expect(copiedDetails.attachmentId).not.toBe(msgAtt.id)
+    expect(db.getAttachment('bot-a', copiedDetails.attachmentId)?.messageId).toBeNull()
+
+    // 4. add_skill(attachmentIds: [copiedId]) links the unattached copy cleanly while leaving the message-owned record intact.
+    const linked = await addSkill.execute({
+      name: 'chat-script',
+      description: 'Run script received from chat',
+      content: 'Run incoming.mjs',
+      attachmentIds: [copiedDetails.attachmentId],
+    })
+    expect(linked.isError).toBeUndefined()
+    const skillId = (linked.details as { skill: { id: number } }).skill.id
+    expect(db.getAttachment('bot-a', copiedDetails.attachmentId)?.knowledgeId).toBe(skillId)
+    expect(db.getAttachment('bot-a', msgAtt.id)?.knowledgeId).toBeNull()
+    expect(db.getAttachment('bot-a', msgAtt.id)?.messageId).toBe(msgId)
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+  })
 })
 
 describe('run_skill_script tool execution, isolation, limits, and auditing', () => {
@@ -1021,5 +1100,75 @@ describe('run_skill_script tool execution, isolation, limits, and auditing', () 
     // Switching back and forth exercises setReadOnly without error.
     session.setReadOnly?.(false)
     session.setReadOnly?.(true)
+  })
+
+  it('does not leak raw stdout, stderr, or custom secrets into activity log detail or error on failing scripts', async () => {
+    const dir = await makeTempDir()
+    const tempRunsDir = await makeTempDir('opengit-skill-audit-secret-')
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    seedBot(db, 'bot-audit', 'Audit Bot')
+
+    const skill = db.upsertKnowledge('bot-audit', {
+      kind: 'skill',
+      name: 'secret-fail',
+      description: 'Failing script that echoes secrets',
+      content: 'Run leaky.mjs',
+    }).item
+
+    const customSecretStdout = 'CUSTOM_UNREDACTED_STDOUT_SECRET_98765'
+    const customSecretStderr = 'CUSTOM_UNREDACTED_STDERR_SECRET_54321'
+    const customSecretArg = 'CUSTOM_SECRET_ARG_11223'
+
+    await seedAttachment(db, dir, {
+      id: 'leaky-script-id',
+      botId: 'bot-audit',
+      originalName: 'leaky.mjs',
+      content: [
+        `console.log("OUT:" + ${JSON.stringify(customSecretStdout)} + ":" + process.argv[2]);`,
+        `console.error("ERR:" + ${JSON.stringify(customSecretStderr)});`,
+        'process.exit(3);',
+      ].join('\n'),
+      knowledgeId: skill.id,
+    })
+
+    const registry = new BotToolRegistry()
+    registerSkillScriptBotTools(registry, {
+      getDb: () => db,
+      tempBaseDir: tempRunsDir,
+    })
+    const runTool = registry.buildSessionToolSet({
+      botId: 'bot-audit',
+      botName: 'Audit Bot',
+      homeDir: dir,
+    }).customTools[0]
+
+    clearActivity('bot')
+    const res = await runTool.execute({
+      skill: 'secret-fail',
+      script: 'leaky.mjs',
+      args: [customSecretArg],
+    })
+    expect(res.isError).toBe(true)
+    // Tool result still returns bounded stdout/stderr to the calling bot.
+    expect(res.text).toContain(customSecretStdout)
+    expect(res.text).toContain(customSecretStderr)
+
+    // Activity log entry must record concise failure metadata without raw stdout/stderr or secrets.
+    const auditEntry = activityLog('bot').find((entry) => entry.label.includes('Run skill script'))
+    expect(auditEntry).toBeDefined()
+    expect(auditEntry?.ok).toBe(false)
+    expect(auditEntry?.detail).toContain('secret-fail')
+    expect(auditEntry?.detail).toContain('leaky.mjs')
+    expect(auditEntry?.detail).toContain('runtime=node')
+    expect(auditEntry?.detail).toContain('exit=3')
+    expect(auditEntry?.error).toContain('leaky.mjs')
+    expect(auditEntry?.error).toContain('exit code 3')
+
+    for (const secret of [customSecretStdout, customSecretStderr, customSecretArg]) {
+      expect(auditEntry?.detail).not.toContain(secret)
+      expect(auditEntry?.error).not.toContain(secret)
+    }
+    expect(await fs.readdir(tempRunsDir)).toEqual([])
   })
 })

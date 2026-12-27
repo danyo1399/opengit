@@ -654,6 +654,7 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
         return {
           text: 'Skill script execution cancelled before starting.',
           activityDetail: 'cancelled before start',
+          activityError: 'Skill script execution cancelled before starting.',
           details: { ok: false, cancelled: true, timedOut: false, exitCode: null, signal: null, durationMs: 0 },
           isError: true,
         }
@@ -792,6 +793,7 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
         return {
           text: runtimeResolution.error,
           activityDetail: `skill "${skillName}" (#${skill.id}) · script "${targetAttachment.originalName}" (${targetAttachment.id}) · runtime=${runtime} · unavailable`,
+          activityError: runtimeResolution.error,
           details: {
             ok: false,
             runtimeUnavailable: true,
@@ -948,20 +950,20 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
         const isError =
           spawnErr !== null || timedOut || cancelled || outcome.exitCode !== 0 || outcome.signal !== null
 
+        const statusSummary = timedOut
+          ? `timed out after ${timeoutMs}ms (duration: ${durationMs}ms)`
+          : cancelled
+            ? `cancelled (duration: ${durationMs}ms)`
+            : spawnErr
+              ? `failed to execute (${redact((spawnErr as Error).message)})`
+              : outcome.signal
+                ? `terminated by signal ${outcome.signal} (duration: ${durationMs}ms)`
+                : `exit code ${outcome.exitCode} (duration: ${durationMs}ms)`
+
         const lines: string[] = [
           `Skill script "${targetAttachment.originalName}" (skill: "${skillName}" #${skill.id}, runtime: ${runtime})`,
+          `Status: ${statusSummary}`,
         ]
-        if (timedOut) {
-          lines.push(`Status: timed out after ${timeoutMs}ms (duration: ${durationMs}ms)`)
-        } else if (cancelled) {
-          lines.push(`Status: cancelled (duration: ${durationMs}ms)`)
-        } else if (spawnErr) {
-          lines.push(`Status: failed to execute (${redact((spawnErr as Error).message)})`)
-        } else if (outcome.signal) {
-          lines.push(`Status: terminated by signal ${outcome.signal} (duration: ${durationMs}ms)`)
-        } else {
-          lines.push(`Status: exit code ${outcome.exitCode} (duration: ${durationMs}ms)`)
-        }
 
         if (out.text || out.truncated) {
           const marker = out.truncated
@@ -996,10 +998,14 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
           `${durationMs}ms`,
           ...(truncated ? ['truncated'] : []),
         ].join(' · ')
+        const activityError = isError
+          ? `Skill script "${targetAttachment.originalName}" (${runtime}) failed: ${statusSummary}`
+          : undefined
 
         return {
           text: lines.join('\n\n'),
           activityDetail,
+          ...(activityError ? { activityError } : {}),
           ...(isError ? { isError: true } : {}),
           details: {
             ok: !isError,
