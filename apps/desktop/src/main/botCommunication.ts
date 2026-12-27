@@ -7,13 +7,18 @@
 import { randomUUID } from 'node:crypto'
 import { toolSummary, type MessageChainMeta } from '../shared/agentChat'
 import {
+  BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
+  BOT_NOTIFICATION_TITLE_MAX_CHARS,
   DEFAULT_BOT_BUDGET_WINDOW_MS,
   DEFAULT_BOT_HOURLY_CALL_BUDGET,
   DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
+  formatBotNotificationPreview,
+  validateBotUserNotificationInput,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { BotToolRegistry, BotTool, BotToolContext } from './botToolRegistry'
+import { redact } from './logFile'
 
 export type BotCommunicationRefusalCode =
   | 'self_message'
@@ -387,6 +392,21 @@ export type DispatchBotMessageResult =
       reason: string
     }
 
+export type DeliverUserNotificationResult =
+  | {
+      ok: true
+      notificationId: string
+      botId: string
+      botName: string
+      messageId?: string
+      at: number
+    }
+  | {
+      ok: false
+      code: 'not_found' | 'invalid_args' | 'degraded' | 'failed'
+      reason: string
+    }
+
 export interface CreateCommunicationBotToolsOptions {
   dispatchMessage: (input: {
     senderBotId: string
@@ -394,9 +414,14 @@ export interface CreateCommunicationBotToolsOptions {
     text: string
     attachments?: readonly unknown[]
   }) => Promise<DispatchBotMessageResult>
+  notifyUser?: (input: {
+    botId: string
+    title?: string
+    message: string
+  }) => Promise<DeliverUserNotificationResult>
 }
 
-export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot']
+export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot', 'notify_user']
 
 /** Build the `message_bot(botId, text, attachments?)` tool registered under category `'communication'`. */
 export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
@@ -526,10 +551,122 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
   }
 }
 
-/** Register bot-to-bot communication tools into `registry`. */
+/** Build the `notify_user({ title?, message })` tool registered under category `'communication'`. */
+export function createNotifyUserTool(options: {
+  notifyUser: NonNullable<CreateCommunicationBotToolsOptions['notifyUser']>
+}): BotTool {
+  return {
+    name: 'notify_user',
+    label: 'Notify user',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet:
+      'Post a durable notification card for the user in this bot’s chat and desktop notification bell (not for messaging other bots)',
+    description:
+      'Send a durable, user-visible notification card into this bot’s own chat window and the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Use this to notify the logged-in user directly; use message_bot to message another bot instead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: `Optional short single-line notification title (up to ${BOT_NOTIFICATION_TITLE_MAX_CHARS} characters).`,
+          maxLength: BOT_NOTIFICATION_TITLE_MAX_CHARS,
+        },
+        message: {
+          type: 'string',
+          description: `Required notification body shown to the user in this bot’s chat (1–${BOT_NOTIFICATION_MESSAGE_MAX_CHARS} characters).`,
+          minLength: 1,
+          maxLength: BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
+        },
+      },
+      required: ['message'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return redact(toolSummary('notify_user', args))
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return {
+          text: 'Aborted.',
+          activityDetail: 'Aborted',
+          details: { notified: false, aborted: true },
+          isError: true,
+        }
+      }
+      const params = asRecord(args)
+      const validated = validateBotUserNotificationInput({
+        title: params.title,
+        message: params.message,
+      })
+      if (!validated.ok) {
+        const rawPreview = redact(
+          formatBotNotificationPreview(
+            typeof params.title === 'string' ? params.title : undefined,
+            typeof params.message === 'string' ? params.message : undefined,
+            120,
+          ),
+        )
+        return {
+          text: validated.error,
+          activityDetail: rawPreview ? `Invalid notification: ${rawPreview}` : 'Invalid notification input',
+          details: { notified: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const result = await options.notifyUser({
+        botId: ctx.botId,
+        ...(validated.title ? { title: validated.title } : {}),
+        message: validated.message,
+      })
+      const preview = formatBotNotificationPreview(validated.title, validated.message, 160)
+
+      if (!result.ok) {
+        return {
+          text: result.reason,
+          activityDetail: redact(preview || 'Notification failed'),
+          details: { notified: false, code: result.code, reason: result.reason },
+          isError: true,
+        }
+      }
+
+      const auditDetail = redact(
+        preview ? `[${result.notificationId}] ${preview}` : `[${result.notificationId}] Notification sent`,
+      )
+      return {
+        text: `Notification sent to user in "${result.botName}" (${result.botId}) chat (notificationId: ${result.notificationId}${result.messageId ? `, messageId: #${result.messageId}` : ''}).`,
+        activityDetail: auditDetail,
+        details: {
+          notified: true,
+          notificationId: result.notificationId,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+          botId: result.botId,
+          botName: result.botName,
+          chatRef: {
+            botId: result.botId,
+            ...(result.messageId ? { messageId: result.messageId } : {}),
+          },
+          ...(validated.title ? { title: validated.title } : {}),
+          at: result.at,
+        },
+      }
+    },
+  }
+}
+
+/** Register bot communication tools (`message_bot` and, when configured, `notify_user`) into `registry`. */
 export function registerCommunicationBotTools(
   registry: BotToolRegistry,
   options: CreateCommunicationBotToolsOptions,
 ): void {
   registry.register(createMessageBotTool(options))
+  if (options.notifyUser) {
+    registry.register(createNotifyUserTool({ notifyUser: options.notifyUser }))
+  }
 }

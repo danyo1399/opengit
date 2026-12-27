@@ -689,7 +689,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           if (state.transcripts[data.botId]) {
             eventBatcher.push(data.botId, data.event)
           }
-          if (data.event.type === 'settled' && !data.event.aborted && state.activeBotId === data.botId) {
+          if (
+            ((data.event.type === 'settled' && !data.event.aborted) || data.event.type === 'notification') &&
+            state.activeBotId === data.botId
+          ) {
             void remoteApi.markRead(data.botId).catch(() => undefined)
           }
           return

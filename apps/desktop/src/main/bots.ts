@@ -60,6 +60,7 @@ import {
   evaluateResumeCompaction,
   formatAttachmentBytes,
   formatAttachmentSummaryPreview,
+  formatBotNotificationPreview,
   formatOriginPrompt,
   formatQuotedPrompt,
   inboxPromptKindFromOrigin,
@@ -148,6 +149,7 @@ import {
   BotCommunicationGuard,
   registerCommunicationBotTools,
   type BotCommunicationGuardConfig,
+  type DeliverUserNotificationResult,
   type DispatchBotMessageResult,
 } from './botCommunication'
 import {
@@ -481,6 +483,10 @@ function formatCompactionFailureNotice(error: unknown): string {
 function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt: number): { text: string; at: number } | null {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
+    if (item.kind === 'notification') {
+      const text = formatBotNotificationPreview(item.title, item.message)
+      if (text) return { text, at: item.at ?? fallbackAt }
+    }
     if (item.kind === 'assistant') {
       if (item.text.trim()) return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
       if (item.attachments?.length) return { text: formatAttachmentSummaryPreview(item.attachments), at: item.at ?? fallbackAt }
@@ -1425,6 +1431,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return item.id ? `assistant:${item.id}` : null
       case 'notice':
         return item.id ? `notice:${item.id}` : null
+      case 'notification':
+        return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
       case 'tool':
         return item.id ? `tool:${item.id}` : null
       case 'approval':
@@ -1444,7 +1452,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const mapped = session.rowIdByKey.get(key)
       if (mapped !== undefined) return mapped
     }
-    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') {
+    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') {
       const numeric = parseNumericId(item.id)
       if (numeric !== undefined) return numeric
     }
@@ -2791,6 +2799,86 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { queued: result.queued, ...(result.messageId ? { messageId: result.messageId } : {}) }
   }
 
+  async function deliverUserNotification(input: {
+    botId: string
+    title?: string
+    message: string
+  }): Promise<DeliverUserNotificationResult> {
+    if (closed) {
+      return { ok: false, code: 'failed', reason: 'Bots service is closed.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable in degraded mode.' }
+    }
+    const record = store.getBot(input.botId)
+    if (!record) {
+      return { ok: false, code: 'not_found', reason: `Bot "${input.botId}" does not exist.` }
+    }
+    const at = now()
+    const notificationId = `notif_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const title = input.title?.trim() || undefined
+    const message = input.message.trim()
+    const meta = { source: 'notify_user' as const }
+    const event: Extract<AgentChatEvent, { type: 'notification' }> = {
+      type: 'notification',
+      notificationId,
+      botId: record.id,
+      botName: record.name,
+      ...(title ? { title } : {}),
+      message,
+      meta,
+      at,
+    }
+
+    const live = resolvedLive.get(record.id)
+    if (live && !live.disposed) {
+      const messageId = emit(live, event)
+      return {
+        ok: true,
+        notificationId,
+        botId: record.id,
+        botName: record.name,
+        ...(messageId ? { messageId } : {}),
+        at,
+      }
+    }
+
+    const item: Extract<AgentTranscriptItem, { kind: 'notification' }> = {
+      kind: 'notification',
+      notificationId,
+      botId: record.id,
+      botName: record.name,
+      ...(title ? { title } : {}),
+      message,
+      at,
+      meta,
+    }
+    const rowId = store.insertMessage(record.id, item, at)
+    const messageId = String(rowId)
+    store.updateMessage(rowId, { ...item, id: messageId }, at)
+    const preview = formatBotNotificationPreview(title, message)
+    store.updateBot(record.id, {
+      ...(preview ? { lastMessage: preview } : {}),
+      lastMessageAt: at,
+      unread: record.unread + 1,
+      updatedAt: at,
+    })
+    emitAppEvent('bots:event', {
+      botId: record.id,
+      event: { ...event, messageId, timestamp: at },
+    })
+    broadcastList()
+    return {
+      ok: true,
+      notificationId,
+      botId: record.id,
+      botName: record.name,
+      messageId,
+      at,
+    }
+  }
+
   async function dispatchBotMessage(input: {
     senderBotId: string
     targetBotId: string
@@ -4029,6 +4117,46 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return
     }
 
+    if (stamped.type === 'notification') {
+      const idx = items.length - 1
+      let messageId: string | undefined
+      const rowId = persistItemAt(session, idx, at)
+      if (rowId !== null) {
+        messageId = String(rowId)
+        const currentItem = items[idx]
+        if (currentItem?.kind === 'notification') {
+          const nextItem: AgentTranscriptItem = { ...currentItem, id: messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
+          session.transcript = {
+            ...session.transcript,
+            items: nextItems,
+          }
+          setItemRowId(session, nextItem, rowId)
+          store.updateMessage(rowId, nextItem, at)
+        }
+      }
+      const preview = formatBotNotificationPreview(stamped.title, stamped.message)
+      const record = store.getBot(session.botId)
+      if (record) {
+        store.updateBot(session.botId, {
+          ...(preview ? { lastMessage: preview } : {}),
+          lastMessageAt: at,
+          unread: record.unread + 1,
+          updatedAt: at,
+        })
+      }
+      if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
+        trimLiveTranscriptWindow(session, { allowDuringTurn: true })
+      }
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: { ...stamped, ...(messageId ? { messageId } : {}), timestamp: at },
+      })
+      broadcastList()
+      return messageId
+    }
+
     if (stamped.type === 'settled') {
       if (!session.compacting) {
         session.hasPendingCompactionStart = false
@@ -4059,7 +4187,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const changedOnSettle = i >= prevItems.length || items[i] !== prevItems[i]
         if (!alreadyPersisted || changedOnSettle) {
           const rowId = persistItemAt(session, i, item.at ?? at)
-          if (rowId !== null && (item.kind === 'assistant' || item.kind === 'user' || item.kind === 'notice') && !item.id) {
+          if (
+            rowId !== null &&
+            (item.kind === 'assistant' || item.kind === 'user' || item.kind === 'notice' || item.kind === 'notification') &&
+            !item.id
+          ) {
             const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }
             if (!updatedItems) updatedItems = items.slice()
             updatedItems[i] = nextItem
@@ -4572,6 +4704,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       registerCommunicationBotTools(registry, {
         dispatchMessage: dispatchBotMessage,
+        notifyUser: deliverUserNotification,
       })
       registerSubBotTools(registry, {
         maxDepth: maxSubBotDepth,
@@ -6365,7 +6498,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         query,
         limit,
         roles: ['user', 'assistant'],
-        kind: 'text',
+        kinds: ['text', 'notification'],
         snippetMarkers: ['', ''],
       })
     },
@@ -6511,6 +6644,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     registerCommunicationBotTools(sharedCatalog, {
       dispatchMessage: dispatchBotMessage,
+      notifyUser: deliverUserNotification,
     })
     registerSubBotTools(sharedCatalog, {
       maxDepth: maxSubBotDepth,

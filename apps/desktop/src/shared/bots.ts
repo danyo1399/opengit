@@ -11,6 +11,7 @@ import type {
   AgentQueuedMessage,
   AgentTranscript,
   AgentTranscriptItem,
+  BotNotificationMeta,
   MessageChainMeta,
   MessageOrigin,
   MessageQuote,
@@ -35,7 +36,7 @@ export {
   type BotInboxRoutineMeta,
 } from './botInbox'
 
-export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
+export type { AgentAttachmentKind, BotNotificationMeta, MessageChainMeta, MessageOrigin, MessageQuote }
 
 export type BotAttachmentKind = AgentAttachmentKind
 
@@ -48,8 +49,107 @@ export type BotAttachmentExtractionStatus =
   | 'unavailable'
 
 export type BotMessageRole = 'user' | 'assistant' | 'system'
-export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice'
+export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice' | 'notification'
 export type BotMessageSearchKind = Exclude<BotMessageKind, 'thinking'>
+
+/** Maximum allowed length for a `notify_user` notification title. */
+export const BOT_NOTIFICATION_TITLE_MAX_CHARS = 120
+/** Maximum allowed length for a `notify_user` notification message body. */
+export const BOT_NOTIFICATION_MESSAGE_MAX_CHARS = 4_000
+
+// Disallow C0/C1 control characters (except tab, LF, CR) and Unicode bidi override/isolate controls.
+// eslint-disable-next-line no-control-regex
+const BOT_NOTIFICATION_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/
+
+export type ValidatedBotUserNotificationInput =
+  | { ok: true; title?: string; message: string }
+  | { ok: false; error: string }
+
+/**
+ * Validate and normalize `notify_user({ title?, message })` arguments:
+ * - requires a non-empty trimmed string `message` (<= 4,000 chars)
+ * - allows an optional short single-line `title` (<= 120 chars; blank treated as omitted)
+ * - rejects disallowed control characters and bidi overrides with actionable errors.
+ */
+export function validateBotUserNotificationInput(raw: {
+  title?: unknown
+  message?: unknown
+}): ValidatedBotUserNotificationInput {
+  let normalizedTitle: string | undefined
+  if (raw.title !== undefined && raw.title !== null) {
+    if (typeof raw.title !== 'string') {
+      return { ok: false, error: 'Invalid title: expected a string.' }
+    }
+    if (BOT_NOTIFICATION_CONTROL_PATTERN.test(raw.title)) {
+      return {
+        ok: false,
+        error: 'Invalid title: control characters and bidirectional overrides are not allowed.',
+      }
+    }
+    const collapsed = raw.title.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (collapsed.length > BOT_NOTIFICATION_TITLE_MAX_CHARS) {
+      return {
+        ok: false,
+        error: `Title is too long (${collapsed.length} characters); maximum is ${BOT_NOTIFICATION_TITLE_MAX_CHARS} characters.`,
+      }
+    }
+    if (collapsed.length > 0) {
+      normalizedTitle = collapsed
+    }
+  }
+
+  if (typeof raw.message !== 'string') {
+    return { ok: false, error: 'Invalid message: provide a non-empty message string.' }
+  }
+  if (BOT_NOTIFICATION_CONTROL_PATTERN.test(raw.message)) {
+    return {
+      ok: false,
+      error: 'Invalid message: control characters and bidirectional overrides are not allowed.',
+    }
+  }
+  const normalizedMessage = raw.message.replace(/\r\n?/g, '\n').trim()
+  if (!normalizedMessage) {
+    return { ok: false, error: 'Provide a non-empty message for the notification.' }
+  }
+  if (normalizedMessage.length > BOT_NOTIFICATION_MESSAGE_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Message is too long (${normalizedMessage.length} characters); maximum is ${BOT_NOTIFICATION_MESSAGE_MAX_CHARS} characters.`,
+    }
+  }
+
+  return {
+    ok: true,
+    ...(normalizedTitle ? { title: normalizedTitle } : {}),
+    message: normalizedMessage,
+  }
+}
+
+/** Validate and normalize persisted `meta` on a durable bot notification transcript item. */
+export function parseBotNotificationMeta(raw: unknown): BotNotificationMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as { source?: unknown; pushRequested?: unknown }
+  if (obj.source !== 'notify_user') return undefined
+  return {
+    source: 'notify_user',
+    ...(typeof obj.pushRequested === 'boolean' ? { pushRequested: obj.pushRequested } : {}),
+  }
+}
+
+/** Format a concise single-line preview for bot list rows and audit summaries from a notification's title/body. */
+export function formatBotNotificationPreview(
+  title: string | undefined,
+  message: string | undefined,
+  maxChars = 120,
+): string {
+  const cleanTitle = (title ?? '').replace(/\s+/g, ' ').trim()
+  const cleanMessage = (message ?? '').replace(/\s+/g, ' ').trim()
+  const combined =
+    cleanTitle && cleanMessage
+      ? `${cleanTitle}: ${cleanMessage}`
+      : cleanTitle || cleanMessage
+  return botMessagePreview(combined, maxChars)
+}
 
 /** Attribution recorded on a pinned bot chat message. */
 export type BotMessagePinAttribution =
@@ -1554,7 +1654,7 @@ export function inferTranscriptPageMeta(transcript: AgentTranscript | null | und
   let oldest: number | null = null
   let newest: number | null = null
   for (const item of items) {
-    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') {
+    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') {
       const id = parsePositiveIntId(item.id)
       if (id !== null) {
         if (oldest === null || id < oldest) oldest = id
@@ -1601,6 +1701,8 @@ export function transcriptItemDedupKey(item: AgentTranscriptItem): string | null
       return item.id ? `assistant:${item.id}` : null
     case 'notice':
       return item.id ? `notice:${item.id}` : null
+    case 'notification':
+      return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
     case 'tool':
       return item.id ? `tool:${item.id}` : null
     case 'approval':
@@ -1681,7 +1783,7 @@ export function applyLiveEventsToPaginationState(
   let newest = current.newestMessageId
   let changed = false
   for (const event of events) {
-    if (event.type === 'user' || event.type === 'message_end' || event.type === 'notice') {
+    if (event.type === 'user' || event.type === 'message_end' || event.type === 'notice' || event.type === 'notification') {
       const id = parsePositiveIntId(event.messageId)
       if (id !== null) {
         if (oldest === null || id < oldest) {
@@ -1717,7 +1819,10 @@ export function transcriptHasMessageId(
   const target = String(messageId)
   if (!target) return false
   for (const item of transcript.items) {
-    if ((item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') && item.id === target) {
+    if (
+      (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') &&
+      item.id === target
+    ) {
       return true
     }
   }

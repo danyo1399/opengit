@@ -140,9 +140,11 @@ export function NotificationBell() {
                       ? Database
                       : item.source.kind === 'agent-chat'
                         ? Bot
-                        : item.source.kind === 'bot'
-                          ? BotMessageSquare
-                          : Terminal
+                        : item.kind === 'bot-notification'
+                          ? Bell
+                          : item.source.kind === 'bot'
+                            ? BotMessageSquare
+                            : Terminal
                   return (
                     <div
                       key={item.id}

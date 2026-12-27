@@ -59,7 +59,7 @@ function optionalInt(value: unknown): number | undefined {
 }
 
 const VALID_SEARCH_ROLES: ReadonlySet<BotMessageRole> = new Set(['user', 'assistant', 'system'])
-const VALID_SEARCH_KINDS: ReadonlySet<BotMessageSearchKind> = new Set(['text', 'tool', 'approval', 'notice'])
+const VALID_SEARCH_KINDS: ReadonlySet<BotMessageSearchKind> = new Set(['text', 'tool', 'approval', 'notice', 'notification'])
 const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
 const ISO_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$/
@@ -199,9 +199,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         },
         kind: {
           type: 'string',
-          enum: ['text', 'tool', 'approval', 'notice'],
+          enum: ['text', 'tool', 'approval', 'notice', 'notification'],
           description:
-            'Optional filter by message kind (text, tool, approval, or notice; thinking is excluded). Suppresses attachment hits.',
+            'Optional filter by message kind (text, tool, approval, notice, or notification; thinking is excluded). Suppresses attachment hits.',
         },
         toolName: {
           type: 'string',
@@ -249,7 +249,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (params.kind !== undefined) {
         if (typeof params.kind !== 'string' || !VALID_SEARCH_KINDS.has(params.kind as BotMessageSearchKind)) {
           return {
-            text: `Invalid kind "${String(params.kind)}". Expected one of: text, tool, approval, notice.`,
+            text: `Invalid kind "${String(params.kind)}". Expected one of: text, tool, approval, notice, notification.`,
             details: { count: 0, hits: [] },
             isError: true,
           }
@@ -364,7 +364,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
               ? hit.toolName
                 ? `${hit.role} tool (${hit.toolName})`
                 : `${hit.role} tool`
-              : hit.role
+              : hit.kind === 'notification'
+                ? `${hit.role} notification`
+                : hit.role
           const excerpt = hit.excerpt.replace(/\s+/g, ' ').trim()
           return `- id: ${hit.id} | ${ts} | ${label}: ${excerpt}`
         })
@@ -451,6 +453,10 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         )
         if (message.tool.summary) sections.push(`Summary: ${message.tool.summary}`)
         sections.push(`Output:\n${message.tool.output || '(no output)'}`)
+      } else if (message.notification) {
+        sections.push(`Notification ID: ${message.notification.notificationId}`)
+        if (message.notification.title) sections.push(`Title: ${message.notification.title}`)
+        if (message.notification.message) sections.push(message.notification.message)
       } else {
         if (message.text) sections.push(message.text)
         if (message.error) sections.push(`Error: ${message.error}`)

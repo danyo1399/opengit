@@ -5,7 +5,12 @@
 import type { AgentChatEvent, MessageOrigin } from './agentChat'
 import type { AgentActivity, AgentStatus } from './agentStatus'
 
-export type NotificationKind = 'agent-complete' | 'agent-chat-complete' | 'bot-message' | 'database'
+export type NotificationKind =
+  | 'agent-complete'
+  | 'agent-chat-complete'
+  | 'bot-message'
+  | 'bot-notification'
+  | 'database'
 
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
@@ -224,6 +229,7 @@ interface BotTrackerState {
   currentText: string
   lastText: string
   lastError: string
+  notifiedUser: boolean
 }
 
 /**
@@ -242,8 +248,14 @@ export class BotCompletionTracker {
           currentText: '',
           lastText: '',
           lastError: '',
+          notifiedUser: false,
         })
         return null
+      case 'notification': {
+        const state = this.bots.get(botId)
+        if (state) state.notifiedUser = true
+        return null
+      }
       case 'text': {
         const state = this.bots.get(botId)
         if (state) state.currentText += event.delta
@@ -266,7 +278,11 @@ export class BotCompletionTracker {
         const state = this.bots.get(botId)
         this.bots.delete(botId)
         if (!state?.running || event.aborted) return null
-        const failed = Boolean(state.lastError && !state.currentText.trim() && !state.lastText.trim())
+        const hasText = Boolean(state.currentText.trim() || state.lastText.trim())
+        const failed = Boolean(state.lastError && !hasText)
+        // If this turn only sent explicit user notification(s) with no assistant reply or error,
+        // skip emitting a redundant generic "Response ready" settle notification.
+        if (state.notifiedUser && !hasText && !failed) return null
         const body =
           firstNonEmptyLine(state.currentText || state.lastText || state.lastError) ||
           (failed ? 'The run failed' : 'Response ready')

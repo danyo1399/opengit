@@ -1009,6 +1009,86 @@
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+.og-bots__row--notification {
+  justify-content: flex-start;
+  align-items: flex-start;
+}
+
+.og-bots__notification-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  max-width: 92%;
+  padding: 9px 12px 7px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border-soft));
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
+  color: var(--text);
+  font-size: var(--font-size-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.og-bots__notification-card:hover .og-bots__bubble-actions,
+.og-bots__notification-card:focus-within .og-bots__bubble-actions {
+  opacity: 1;
+}
+
+.og-bots__notification-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__notification-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.og-bots__notification-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.og-bots__notification-sender {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bots__notification-title {
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.35;
+}
+
+.og-bots__notification-body .og-markdown {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+}
+
+.og-bots__notification-body .og-markdown > :first-child {
+  margin-top: 0;
+}
+
+.og-bots__notification-body .og-markdown > :last-child {
+  margin-bottom: 0;
+}
+
 .og-bots__msg-pin-badge {
   display: inline-flex;
   align-items: center;

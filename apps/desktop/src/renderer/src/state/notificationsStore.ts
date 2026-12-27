@@ -9,6 +9,7 @@ import type { BotRoutineFailureNotification } from '@shared/routines'
 import {
   BotCompletionTracker,
   ChatCompletionTracker,
+  firstNonEmptyLine,
   formatSystemNotificationBody,
   markAllNotificationsRead,
   markNotificationRead,
@@ -242,10 +243,30 @@ export function notifyAgentChatEvent(cwd: string, sessionId: string, event: Agen
   )
 }
 
-/** Feed a global `bots:event` into the bot completion tracker and notify on background/headless completion. */
+/** Feed a global `bots:event` into the bot completion tracker and notify on background/headless completion or explicit `notify_user`. */
 export function notifyBotEvent(botId: string, event: AgentChatEvent): void {
   if (event.type === 'user' && (!event.origin || event.origin.kind === 'user')) {
     recordBotInteraction(botId)
+  }
+  if (event.type === 'notification') {
+    botTracker.observe(botId, event)
+    const { bots } = useBots.getState()
+    const botName = bots.find((bot) => bot.id === botId)?.name ?? event.botName ?? botId
+    const trimmedTitle = event.title?.trim() ?? ''
+    const title = trimmedTitle || botName
+    const context = trimmedTitle ? botName : 'Bot notification'
+    const body = firstNonEmptyLine(event.message, 240) || event.message.trim()
+    useNotifications.getState().add(
+      {
+        kind: 'bot-notification',
+        title,
+        body,
+        context,
+        source: { kind: 'bot', botId },
+      },
+      { failed: false },
+    )
+    return
   }
   const completion = botTracker.observe(botId, event)
   if (!completion) return

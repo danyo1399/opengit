@@ -21,6 +21,7 @@ import {
   type AgentAttachmentInfo,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type BotNotificationMeta,
   type MessageChainMeta,
   type MessageOrigin,
   type MessageQuote,
@@ -44,6 +45,7 @@ import {
   defaultBotBuiltinGroupCollapseState,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
   formatAttachmentSummaryPreview,
+  formatBotNotificationPreview,
   isBuiltinBotGroupId,
   isValidBotAvatarColor,
   isValidBotAvatarImageVersion,
@@ -54,6 +56,7 @@ import {
   nextDefaultBotGroupName,
   normalizeBotAvatarFields,
   normalizeSkillNameKey,
+  parseBotNotificationMeta,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
@@ -163,6 +166,8 @@ export interface BotMessageSearchOptions {
   /** Optional whitelist of message roles (e.g. `['user', 'assistant']` for visible chat search). */
   roles?: readonly BotMessageRole[]
   kind?: BotMessageSearchKind
+  /** Optional whitelist of message kinds (e.g. `['text', 'notification']` for visible chat search). */
+  kinds?: readonly BotMessageSearchKind[]
   toolName?: string
   from?: number
   to?: number
@@ -201,6 +206,12 @@ export interface BotReadableMessage {
     status: 'running' | 'done' | 'error'
     output: string
     durationMs?: number
+  }
+  notification?: {
+    notificationId: string
+    title?: string
+    message: string
+    meta?: BotNotificationMeta
   }
 }
 
@@ -427,7 +438,12 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
     id: Number(row.id),
     botId: String(row.bot_id),
     role: (row.role === 'user' || row.role === 'assistant' || row.role === 'system' ? row.role : 'system') as BotMessageRole,
-    kind: (row.kind === 'text' || row.kind === 'thinking' || row.kind === 'tool' || row.kind === 'approval' || row.kind === 'notice'
+    kind: (row.kind === 'text' ||
+      row.kind === 'thinking' ||
+      row.kind === 'tool' ||
+      row.kind === 'approval' ||
+      row.kind === 'notice' ||
+      row.kind === 'notification'
       ? row.kind
       : 'notice') as BotMessageKind,
     toolName: typeof row.tool_name === 'string' && row.tool_name.trim() ? row.tool_name.trim() : null,
@@ -683,6 +699,8 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): {
       return { role: 'system', kind: 'approval', toolName: null }
     case 'notice':
       return { role: 'system', kind: 'notice', toolName: null }
+    case 'notification':
+      return { role: 'assistant', kind: 'notification', toolName: null }
   }
 }
 
@@ -727,6 +745,8 @@ export function extractMessageSearchText(item: AgentTranscriptItem): string {
     case 'approval':
     case 'notice':
       return ''
+    case 'notification':
+      return [item.title?.trim(), item.message.trim()].filter(Boolean).join(' ')
   }
 }
 
@@ -850,6 +870,28 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       tone,
       id: String(row.id),
       at: row.at,
+    }
+  }
+  if (kind === 'notification') {
+    const notificationId =
+      typeof obj.notificationId === 'string' && obj.notificationId.trim()
+        ? obj.notificationId.trim()
+        : `notif-${row.id}`
+    const botId = typeof obj.botId === 'string' ? obj.botId.trim() : ''
+    const botName = typeof obj.botName === 'string' && obj.botName.trim() ? obj.botName.trim() : undefined
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : undefined
+    const message = typeof obj.message === 'string' ? obj.message : ''
+    const meta = parseBotNotificationMeta(obj.meta)
+    return {
+      kind: 'notification',
+      notificationId,
+      id: String(row.id),
+      botId,
+      ...(botName ? { botName } : {}),
+      ...(title ? { title } : {}),
+      message,
+      at: row.at,
+      ...(meta ? { meta } : {}),
     }
   }
   return null
@@ -2740,12 +2782,23 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           options.kind !== 'text' &&
           options.kind !== 'tool' &&
           options.kind !== 'approval' &&
-          options.kind !== 'notice'
+          options.kind !== 'notice' &&
+          options.kind !== 'notification'
         ) {
           return []
         }
         filterClauses.push('m.kind = ?')
         filterParams.push(options.kind)
+        hasFilterOrBound = true
+      }
+      if (options.kinds !== undefined) {
+        const validKinds = options.kinds.filter(
+          (k): k is BotMessageSearchKind =>
+            k === 'text' || k === 'tool' || k === 'approval' || k === 'notice' || k === 'notification',
+        )
+        if (validKinds.length === 0) return []
+        filterClauses.push(`m.kind IN (${validKinds.map(() => '?').join(', ')})`)
+        filterParams.push(...validKinds)
         hasFilterOrBound = true
       }
       const trimmedToolName = typeof options.toolName === 'string' ? options.toolName.trim() : ''
@@ -2774,7 +2827,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           row.kind === 'thinking' ||
           row.kind === 'tool' ||
           row.kind === 'approval' ||
-          row.kind === 'notice'
+          row.kind === 'notice' ||
+          row.kind === 'notification'
             ? row.kind
             : 'notice'
         ) as BotMessageKind
@@ -2815,6 +2869,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
                 break
               case 'assistant':
                 excerptRaw = parsed.text || parsed.error || formatAttachmentSummaryPreview(parsed.attachments)
+                break
+              case 'notification':
+                excerptRaw = formatBotNotificationPreview(parsed.title, parsed.message, 400)
                 break
             }
           }
@@ -2963,6 +3020,20 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             text: normalized.kind === 'notice' ? normalized.text : item.text,
           }
         }
+        case 'notification':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.title ? `${item.title}\n\n${item.message}` : item.message,
+            notification: {
+              notificationId: item.notificationId,
+              ...(item.title ? { title: item.title } : {}),
+              message: item.message,
+              ...(item.meta ? { meta: item.meta } : {}),
+            },
+          }
       }
     },
     pinMessage(botId, messageId, by, now = Date.now()) {

@@ -826,7 +826,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
       if (state.transcripts[botId]) {
         eventBatcher.push(botId, event)
       }
-      if (event.type === 'settled' && !event.aborted && state.paneOpen && state.activeBotId === botId) {
+      if (
+        ((event.type === 'settled' && !event.aborted) || event.type === 'notification') &&
+        state.paneOpen &&
+        state.activeBotId === botId
+      ) {
         void api.bots.markRead(botId).catch(() => undefined)
       }
     },

@@ -19,6 +19,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -693,6 +694,66 @@ export const BotBubbleItem = memo(function BotBubbleItem({
           {item.text}
         </div>
       )
+    case 'notification': {
+      const senderName = botName || item.botName || item.botId
+      const copyText = item.title ? `${item.title}\n\n${item.message}` : item.message
+      return (
+        <div
+          className={cx('og-bots__row og-bots__row--notification', highlighted && 'og-bots__row--highlight')}
+          data-testid="bot-message-notification"
+          data-notification-id={item.notificationId}
+          data-message-id={item.id ?? ''}
+        >
+          <BotAvatar
+            bot={
+              botAvatar
+                ? { ...botAvatar, busy: false, waitingApproval: false }
+                : { id: item.botId || botId, name: senderName, busy: false, waitingApproval: false }
+            }
+            size="sm"
+          />
+          <div
+            className="og-bots__notification-card selectable"
+            role="region"
+            aria-label={item.title ? `Notification: ${item.title}` : `Notification from ${senderName}`}
+          >
+            <div className="og-bots__notification-head">
+              <span className="og-bots__notification-badge">
+                <Bell className="og-bots__notification-icon" aria-hidden />
+                <span>Notification</span>
+              </span>
+              <span className="og-bots__notification-sender" data-testid="bot-notification-sender">
+                {senderName}
+              </span>
+            </div>
+            {item.title && (
+              <div className="og-bots__notification-title" data-testid="bot-notification-title">
+                {item.title}
+              </div>
+            )}
+            <div className="og-bots__notification-body" data-testid="bot-notification-body">
+              <MarkdownView
+                source={item.message}
+                path=""
+                repoPath={botHomeDir}
+                onOpenFile={onOpenFile}
+                copyCodeBlocks
+              />
+            </div>
+            {item.at !== undefined && (
+              <div className="og-bots__bubble-meta">
+                <time className="og-bots__timestamp" data-testid="bot-message-time">
+                  {formatBotMessageTime(item.at)}
+                </time>
+              </div>
+            )}
+            <div className="og-bots__bubble-actions">
+              <CopyButton text={copyText} className="og-bots__action-copy" testId="bot-copy-btn" />
+            </div>
+          </div>
+        </div>
+      )
+    }
   }
 })
 
@@ -2646,7 +2707,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               ) : searchResults.length > 0 ? (
                 <ul className="og-bots__search-results" role="listbox" data-testid="bot-search-results">
                   {searchResults.map((hit, index) => {
-                    const authorLabel = resolveMessageAuthor(hit.id, hit.role)
+                    const authorLabel =
+                      hit.kind === 'notification'
+                        ? `${bot.name} · Notification`
+                        : resolveMessageAuthor(hit.id, hit.role)
                     const hitPin = pinByMessageId.get(hit.id)
                     const active = index === searchActiveIndex
                     const parts = highlightSearchExcerpt(hit.excerpt, searchCommittedQuery || searchQuery)
@@ -2916,7 +2980,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                           ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                           : undefined
                       const highlighted = Boolean(
-                        (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
+                        (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
+                          item.id &&
+                          highlightedId === item.id,
                       )
                       const numericMessageId =
                         item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null

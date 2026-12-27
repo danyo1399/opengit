@@ -44,6 +44,13 @@ export interface MessageChainMeta {
   path: string[]
 }
 
+/** Durable metadata attached to a user-visible bot chat notification (`notify_user`). */
+export interface BotNotificationMeta {
+  source: 'notify_user'
+  /** Reserved for follow-up Web Push delivery tracking. */
+  pushRequested?: boolean
+}
+
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
   | {
@@ -106,6 +113,18 @@ export type AgentChatEvent =
   /** The user answered, or the run ended before they did. */
   | { type: 'approval_done'; requestId: string; allowed: boolean; at?: number }
   | { type: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; messageId?: string; at?: number; timestamp?: number }
+  | {
+      type: 'notification'
+      notificationId: string
+      botId: string
+      botName?: string
+      title?: string
+      message: string
+      messageId?: string
+      meta?: BotNotificationMeta
+      at?: number
+      timestamp?: number
+    }
   /** The run is over and nothing more will happen until the user writes again. */
   | { type: 'settled'; aborted: boolean; at?: number }
 
@@ -173,6 +192,17 @@ export type AgentTranscriptItem =
   /** A tool call that waits for the user before the harness has reported it as started. */
   | { kind: 'approval'; requestId: string; tool: string; summary: string; input?: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
   | { kind: 'notice'; text: string; tone: 'info' | 'error'; transient?: boolean; id?: string; at?: number }
+  | {
+      kind: 'notification'
+      notificationId: string
+      id?: string
+      botId: string
+      botName?: string
+      title?: string
+      message: string
+      at?: number
+      meta?: BotNotificationMeta
+    }
 
 export interface AgentQueuedMessage {
   id: string
@@ -1117,6 +1147,12 @@ export function toolSummary(tool: string, args: unknown): string {
       if (target && attSuffix) return `to ${target}${attSuffix}`
       return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
     }
+    case 'notify_user': {
+      const title = text('title').replace(/\s+/g, ' ').trim()
+      const message = text('message').replace(/\s+/g, ' ').trim()
+      const combined = title && message ? `${title}: ${message}` : title || message
+      return combined.length > 100 ? `${combined.slice(0, 99).trimEnd()}…` : combined
+    }
     case 'create_bot':
       return text('name')
     case 'bot_status':
@@ -1401,6 +1437,12 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
             ? `to ${target}`
             : body
       const full = attLines.length > 0 ? [head, `Attachments:\n${attLines.join('\n')}`].filter(Boolean).join('\n\n') : head
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'notify_user': {
+      const title = text('title').trim()
+      const message = text('message').trim()
+      const full = title && message ? `${title}\n\n${message}` : title || message
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'comment_on_issue': {
@@ -1842,6 +1884,25 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
         }),
       }
+    case 'notification':
+      return {
+        ...transcript,
+        items: appendItem({
+          kind: 'notification',
+          notificationId: event.notificationId,
+          botId: event.botId,
+          ...(event.botName ? { botName: event.botName } : {}),
+          ...(event.title ? { title: event.title } : {}),
+          message: event.message,
+          ...(event.messageId ? { id: event.messageId } : {}),
+          ...(event.timestamp !== undefined
+            ? { at: event.timestamp }
+            : event.at !== undefined
+              ? { at: event.at }
+              : {}),
+          ...(event.meta ? { meta: event.meta } : {}),
+        }),
+      }
     case 'settled': {
       // Whatever was still going is over: a message left open, a tool that never reported back.
       let firstChanged = -1
@@ -1933,6 +1994,8 @@ export function transcriptItemKey(item: AgentTranscriptItem, index: number): str
       return item.requestId ? `approval:${item.requestId}` : `approval:${index}`
     case 'notice':
       return item.id ? `notice:${item.id}` : `notice:${index}`
+    case 'notification':
+      return item.id ? `notification:${item.id}` : `notification:${item.notificationId}`
   }
 }
 
@@ -1965,6 +2028,7 @@ export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], mi
     switch (item.kind) {
       case 'user':
       case 'notice':
+      case 'notification':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {
@@ -2025,6 +2089,7 @@ export function visibleBotTranscriptItems(
         }
         break
       case 'notice':
+      case 'notification':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {

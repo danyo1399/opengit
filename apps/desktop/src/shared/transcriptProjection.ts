@@ -119,11 +119,14 @@ function isItemRunningTool(item: AgentTranscriptItem): boolean {
 }
 
 function getLookupId(item: AgentTranscriptItem): string | null {
-  return (item.kind === 'user' || item.kind === 'assistant') && item.id ? item.id : null
+  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') && item.id ? item.id : null
 }
 
 function getVisibleMessageId(item: AgentTranscriptItem): string | null {
-  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') && item.id ? item.id : null
+  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') &&
+    item.id
+    ? item.id
+    : null
 }
 
 interface SingleItemProjection {
@@ -161,6 +164,7 @@ function projectBotSingleItem(
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'notice':
+    case 'notification':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {
@@ -217,6 +221,7 @@ function projectAgentSingleItem(
   switch (item.kind) {
     case 'user':
     case 'notice':
+    case 'notification':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {

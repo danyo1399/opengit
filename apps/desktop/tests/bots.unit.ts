@@ -1350,6 +1350,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_attachment_add',
       'bot_attachment_delete',
       'message_bot',
+      'notify_user',
       'create_bot',
       'bot_status',
       'list_bots',

@@ -6,6 +6,7 @@
  */
 import { memo, useEffect, useRef, useState } from 'react'
 import {
+  Bell,
   CalendarClock,
   Check,
   ChevronRight,
@@ -1016,6 +1017,58 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           {item.text}
         </div>
       )
+    case 'notification': {
+      const senderName = botName || item.botName || item.botId
+      const copyText = item.title ? `${item.title}\n\n${item.message}` : item.message
+      return (
+        <div
+          className={cx('rw-msg-row rw-msg-row--notification', highlighted && 'rw-msg-row--highlight')}
+          data-testid="bot-message-notification"
+          data-notification-id={item.notificationId}
+          data-message-id={item.id ?? ''}
+        >
+          <BotAvatar
+            bot={
+              botAvatar
+                ? { ...botAvatar, busy: false, waitingApproval: false }
+                : { id: item.botId || botId, name: senderName, busy: false, waitingApproval: false }
+            }
+            size="sm"
+          />
+          <div
+            className="rw-notification-card selectable"
+            role="region"
+            aria-label={item.title ? `Notification: ${item.title}` : `Notification from ${senderName}`}
+          >
+            <div className="rw-notification-head">
+              <span className="rw-notification-badge">
+                <Bell className="rw-icon-xs" aria-hidden />
+                <span>Notification</span>
+              </span>
+              <span className="rw-notification-sender" data-testid="bot-notification-sender">
+                {senderName}
+              </span>
+            </div>
+            {item.title && (
+              <div className="rw-notification-title" data-testid="bot-notification-title">
+                {item.title}
+              </div>
+            )}
+            <div className="rw-notification-body" data-testid="bot-notification-body">
+              <MarkdownContent source={item.message} />
+            </div>
+            <div className="rw-bubble__footer">
+              <div className="rw-bubble__meta">
+                {item.at !== undefined && <time>{formatBotMessageTime(item.at)}</time>}
+              </div>
+              <div className="rw-bubble__actions">
+                <CopyButton text={copyText} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )
+    }
   }
 })
 

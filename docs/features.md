@@ -339,7 +339,8 @@ deduplicated per bot by SHA-256 `content_hash` (skipping skill-owned records,
 with non-blocking lazy backfill), persist image and lazily captured video poster
 thumbnails under `attachments/thumbnails/` alongside media duration/dimensions,
 and stream local audio/video/images via a scoped HTTP-range `opengit-media://`
-protocol without base64 A/V payloads. Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
+protocol without base64 A/V payloads. Bots can also proactively notify the logged-in user via `notify_user({ title?, message })` (`communication` category, `scope: 'bot'`, `approval: 'none'`, `mutating: true`, `readOnlySafe: false`, `botEligible: true`, `workflowEligible: false`, available to all bots including sub-bots and exempt from bot-to-bot hop/budget caps, with bounded/control-validated inputs and redacted `scope: 'bot'` activity auditing), persisting durable `kind: 'notification'` transcript cards in `bots.sqlite` (without appending synthetic assistant messages to `chat-history.jsonl`), rendering visibly distinct Markdown-safe notification cards always shown even in simplified view (`showThinkingAndTools === false`) across Desktop Bots pane and Remote Web (with live SSE updates, allowlisted DTO sanitization, in-chat search, reload persistence, and zero CSP violations), updating unread counts and list previews, and creating Desktop notification bell entries (`bot-notification`) with OS alert suppression while the bot chat is visible and click navigation back to that bot chat.
+Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-attachments.e2e.ts`
 (3 tests), `apps/desktop/tests/bots-message-attachments.e2e.ts` (1 test,
 covering `bot_attach_files`, `attachmentId` reuse, image/video/audio thumbnails
@@ -401,6 +402,11 @@ sub-views load, `loading="lazy"` thumbnail rendering with on-demand full-size
 lightbox media, collapsed truncated tool outputs expanding on demand via
 `bots.getToolOutput`, and lazy loading of Pinned messages, Attachments,
 Knowledge, and Routines),
+`apps/desktop/tests/bots-notify-user.e2e.ts` (Desktop + Remote Web `notify_user`
+durable notification cards, simplified-view visibility, Pi JSONL non-duplication,
+unread/list-preview updates, notification bell & OS alert suppression/emission,
+click navigation, mark-read/Show all filters, in-chat search, restart
+persistence, mobile layout, and zero CSP violations),
 `apps/desktop/tests/bot-memory-and-lazy-loading.unit.ts` (bounded live-session
 in-memory transcript window and stable row-ID mapping across multi-turn
 tool/approval/marathon streams, idle live-session disposal and LRU eviction cap
@@ -421,6 +427,7 @@ guardrails),
 `apps/desktop/tests/bot-message-pins.unit.ts`, `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
+`apps/desktop/tests/bot-notify-user.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,
 `apps/desktop/tests/bot-opengit-tools.unit.ts`,
 `apps/desktop/tests/bot-sections.unit.ts`,

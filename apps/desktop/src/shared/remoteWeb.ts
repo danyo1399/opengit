@@ -31,6 +31,7 @@ import type {
 } from './workflows'
 import {
   formatAttachmentBytes,
+  parseBotNotificationMeta,
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
@@ -472,6 +473,20 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
       attachments: item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
     }
   }
+  if (item.kind === 'notification') {
+    const safeMeta = parseBotNotificationMeta(item.meta)
+    return {
+      kind: 'notification',
+      notificationId: item.notificationId,
+      botId: item.botId,
+      ...(item.botName ? { botName: item.botName } : {}),
+      ...(item.title ? { title: item.title } : {}),
+      message: item.message,
+      ...(item.id ? { id: item.id } : {}),
+      ...(item.at !== undefined ? { at: item.at } : {}),
+      ...(safeMeta ? { meta: safeMeta } : {}),
+    }
+  }
   return item
 }
 
@@ -574,6 +589,21 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
     return {
       ...event,
       attachments: event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
+    }
+  }
+  if (event.type === 'notification') {
+    const safeMeta = parseBotNotificationMeta(event.meta)
+    return {
+      type: 'notification',
+      notificationId: event.notificationId,
+      botId: event.botId,
+      ...(event.botName ? { botName: event.botName } : {}),
+      ...(event.title ? { title: event.title } : {}),
+      message: event.message,
+      ...(event.messageId ? { messageId: event.messageId } : {}),
+      ...(safeMeta ? { meta: safeMeta } : {}),
+      ...(event.at !== undefined ? { at: event.at } : {}),
+      ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
     }
   }
   return event

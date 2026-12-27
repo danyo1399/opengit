@@ -2383,7 +2383,10 @@ function BotChatPanel({
                 ) : (
                   <ul className="rw-search-results" role="listbox" data-testid="bot-search-results">
                     {searchResults.map((hit, idx) => {
-                      const author = resolveMessageAuthor(hit.id, hit.role)
+                      const author =
+                        hit.kind === 'notification'
+                          ? `${bot.name} · Notification`
+                          : resolveMessageAuthor(hit.id, hit.role)
                       const hitPin = pinByMessageId.get(hit.id)
                       const parts = highlightSearchExcerpt(hit.excerpt, searchCommitted || searchQuery)
                       return (
@@ -2534,7 +2537,9 @@ function BotChatPanel({
                             ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                             : undefined
                         const highlighted = Boolean(
-                          (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
+                          (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
+                            item.id &&
+                            highlightedId === item.id,
                         )
                         const numericId =
                           item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null

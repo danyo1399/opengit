@@ -147,6 +147,12 @@ export const AgentChatTranscriptItem = memo(function Item({
       return <ApprovalItem item={item} onAnswer={answerChatApproval} />
     case 'notice':
       return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
+    case 'notification':
+      return (
+        <div className="og-chat__notice selectable">
+          {item.title ? `${item.title}: ${item.message}` : item.message}
+        </div>
+      )
   }
 })
 
