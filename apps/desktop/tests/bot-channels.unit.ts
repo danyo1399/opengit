@@ -77,10 +77,12 @@ function createFakeChannelBackend(options: {
     sessionId: string
     message: string
     personaPrompt: string
+    sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<FakeToolResult>
   }) => Promise<void> | void
 }) {
+  const createdSessions: CreateChatSessionOptions[] = []
   const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
   let tcSeq = 0
 
@@ -105,6 +107,7 @@ function createFakeChannelBackend(options: {
     },
     async syncSettings() {},
     async createChatSession(sessionOptions: CreateChatSessionOptions) {
+      createdSessions.push(sessionOptions)
       const sessionId = sessionOptions.sessionId ?? 'session'
       let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
@@ -169,6 +172,7 @@ function createFakeChannelBackend(options: {
                 sessionId,
                 message,
                 personaPrompt: currentPersona,
+                sessionOptions,
                 emit,
                 callTool,
               })
@@ -201,7 +205,7 @@ function createFakeChannelBackend(options: {
     shutdown() {},
   }
 
-  return { backend, promptCalls }
+  return { backend, createdSessions, promptCalls }
 }
 
 async function waitFor<T>(fn: () => T | Promise<T>, predicate: (value: T) => boolean, timeoutMs = 4_000): Promise<T> {
@@ -549,28 +553,28 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
         onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
           receivedPrompts.push({ sessionId, message, personaPrompt })
           if (message === 'MENTION_WORKER_A') {
-            toolResults.mentionA = await callTool('message_bot', {
+            toolResults.mentionA = await callTool('post_channel_message', {
               mention: '@Worker A',
               text: 'Please analyze module X',
             })
             // Try invalid self-mention and unknown mention -> must NOT append channel events.
-            toolResults.selfMention = await callTool('message_bot', {
+            toolResults.selfMention = await callTool('post_channel_message', {
               mention: '@Coordinator',
               text: 'Talking to myself',
             })
-            toolResults.unknownMention = await callTool('message_bot', {
+            toolResults.unknownMention = await callTool('post_channel_message', {
               mention: '@Nobody',
               text: 'Hello?',
             })
-            // Cross-channel top-level peer message -> accepted, NOT in family channel stream.
+            // Cross-channel top-level peer message -> accepted via message_bot, NOT in family channel stream.
             toolResults.peerMsg = await callTool('message_bot', {
               botId: peerRootId,
               text: 'Cross-channel ping',
             })
           } else if (sessionId === workerAId && message.includes('Please analyze module X')) {
             toolResults.workerACatchUp = await callTool('read_channel', {})
-            // Sibling-to-sibling mention inside same flat channel!
-            toolResults.siblingMsg = await callTool('message_bot', {
+            // Sibling-to-sibling mention inside same flat channel via post_channel_message!
+            toolResults.siblingMsg = await callTool('post_channel_message', {
               mention: '@Worker B',
               text: 'Cross-check module X results',
             })
@@ -604,9 +608,19 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     closeables.push(() => mgr1.shutdown())
 
-    // Verify read_channel registered in tool catalog with expected category and auditing behavior.
+    // Verify read_channel and post_channel_message registered in tool catalog with expected category and auditing behavior.
     const readChannelEntry = sharedCatalog.get('read_channel')
     expect(readChannelEntry).toMatchObject({
+      category: 'communication',
+      approval: 'none',
+      readOnlySafe: true,
+      mutating: false,
+      scope: 'bot',
+      botEligible: true,
+      workflowEligible: false,
+    })
+    const postChannelEntry = sharedCatalog.get('post_channel_message')
+    expect(postChannelEntry).toMatchObject({
       category: 'communication',
       approval: 'none',
       readOnlySafe: true,
@@ -643,13 +657,14 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(toolResults.subStop.isError).toBe(true)
     expect(toolResults.subStatus.isError).toBe(false)
 
-    // Verify mention wake-up prompt included channel/seq metadata and read_channel instruction.
+    // Verify mention wake-up prompt included channel/seq metadata and read_channel instruction (without mentioning message_bot).
     const workerAWake = receivedPrompts.find(
       (p) => p.sessionId === workerAId && p.message.includes('Please analyze module X'),
     )
     expect(workerAWake?.message).toContain(`channel: ${ownerId}`)
     expect(workerAWake?.message).toContain('read_channel')
     expect(workerAWake?.personaPrompt).toContain('read_channel')
+    expect(workerAWake?.personaPrompt).not.toContain('message_bot')
 
     // Verify Worker A's catch-up saw the message.posted event targeting it.
     expect(toolResults.workerACatchUp.isError).toBe(false)
@@ -828,6 +843,16 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
         queued: true,
         messageId: 'm1',
       }),
+      postChannelMessage: async () => ({
+        ok: true,
+        targetBotId: 'b',
+        targetBotName: 'B',
+        chain: { chainId: 'c1', hops: 1, path: ['a', 'b'] },
+        queued: true,
+        messageId: 'm2',
+        channelId: 'root-1',
+        channelSeq: 4,
+      }),
       notifyUser: async () => ({
         ok: true,
         notificationId: 'n1',
@@ -848,6 +873,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
 
     const readEntry = registry.get('read_channel')
     const msgEntry = registry.get('message_bot')
+    const postEntry = registry.get('post_channel_message')
 
     const atMaxDepth = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', { limit: 20 }, {
       botId: 'sub-1',
@@ -867,17 +893,342 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
     expect(bothExhausted.decision).toBe('allow')
 
-    // Outbound message_bot remains subject to communicationLimits.
+    // Outbound message_bot and post_channel_message remain subject to communicationLimits.
     const msgBlockedDepth = evaluateRegisteredBotToolPolicy(msgEntry, 'message_bot', { botId: 'root-1', text: 'hi' }, {
-      botId: 'sub-1',
+      botId: 'root-2',
       communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
     })
     expect(msgBlockedDepth.decision).toBe('block')
 
     const msgBlockedBudget = evaluateRegisteredBotToolPolicy(msgEntry, 'message_bot', { botId: 'root-1', text: 'hi' }, {
-      botId: 'sub-1',
+      botId: 'root-2',
       communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
     })
     expect(msgBlockedBudget.decision).toBe('block')
+
+    const postBlockedDepth = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { mention: '@Owner', text: 'hi' }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
+    })
+    expect(postBlockedDepth.decision).toBe('block')
+
+    const postBlockedBudget = evaluateRegisteredBotToolPolicy(postEntry, 'post_channel_message', { mention: '@Owner', text: 'hi' }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
+    })
+    expect(postBlockedBudget.decision).toBe('block')
+  })
+})
+
+describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no duplicate message.posted, and canonical settle wake', () => {
+  it('omits message_bot from sub-bot tool catalog, rejects sub-bot message_bot calls server-side (policy + direct bypass) with zero delivery/wake, and rejects owner message_bot targeting sub-bots', async () => {
+    const dir = await makeTempDir('opengit-ch-only-')
+    const sharedCatalog = new BotToolRegistry()
+    const toolResults: Record<string, FakeToolResult> = {}
+    const wokenBots: string[] = []
+    let ownerId = ''
+    let subAId = ''
+    let subBId = ''
+    let otherOwnerId = ''
+    let otherSubId = ''
+
+    const fake = createFakeChannelBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        wokenBots.push(sessionId)
+        if (sessionId === ownerId && message === 'OWNER_TESTS') {
+          // Owner trying message_bot targeting own sub-bot -> rejected!
+          toolResults.ownerMsgOwnSub = await callTool('message_bot', {
+            botId: subAId,
+            text: 'Should be rejected for own sub-bot',
+          })
+          // Owner trying message_bot targeting another channel's sub-bot -> rejected!
+          toolResults.ownerMsgOtherSub = await callTool('message_bot', {
+            botId: otherSubId,
+            text: 'Should be rejected for foreign sub-bot',
+          })
+          // Owner trying message_bot with @mention -> rejected!
+          toolResults.ownerMsgMention = await callTool('message_bot', {
+            mention: '@Sub A',
+            text: 'Should be rejected mention compat',
+          })
+          // Owner trying post_channel_message targeting cross-channel top-level peer -> rejected!
+          toolResults.ownerPostToPeer = await callTool('post_channel_message', {
+            botId: otherOwnerId,
+            text: 'Should not cross channels',
+          })
+          // Owner calling message_bot targeting top-level peer -> succeeds, zero message.posted!
+          toolResults.ownerMsgPeer = await callTool('message_bot', {
+            botId: otherOwnerId,
+            text: 'Hello top-level peer',
+          })
+        } else if (sessionId === subAId && message === 'SUB_TESTS') {
+          // Sub-bot attempting message_bot (even via policy/hallucinated call) -> rejected server-side!
+          toolResults.subMsgOwner = await callTool('message_bot', {
+            botId: ownerId,
+            text: 'Sub trying message_bot to owner',
+          })
+          toolResults.subMsgSibling = await callTool('message_bot', {
+            botId: subBId,
+            text: 'Sub trying message_bot to sibling',
+          })
+          toolResults.subMsgPeer = await callTool('message_bot', {
+            botId: otherOwnerId,
+            text: 'Sub trying message_bot to peer',
+          })
+          // Sub-bot using post_channel_message to sibling -> succeeds!
+          toolResults.subPostSibling = await callTool('post_channel_message', {
+            mention: '@Sub B',
+            text: 'Channel-only hello to Sub B',
+          })
+        }
+        emit({ type: 'text', delta: `Done ${sessionId}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      toolCatalog: sharedCatalog,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const owner = await mgr.api.create({ name: 'Owner One', about: 'Root.' })
+    const subA = await mgr.api.create({ name: 'Sub A', about: 'Worker A.', parentBotId: owner.id })
+    const subB = await mgr.api.create({ name: 'Sub B', about: 'Worker B.', parentBotId: owner.id })
+    const otherOwner = await mgr.api.create({ name: 'Owner Two', about: 'Peer root.' })
+    const otherSub = await mgr.api.create({ name: 'Foreign Sub', about: 'Other worker.', parentBotId: otherOwner.id })
+    ownerId = owner.id
+    subAId = subA.id
+    subBId = subB.id
+    otherOwnerId = otherOwner.id
+    otherSubId = otherSub.id
+
+    // Verify AGENTS.md guidance differs cleanly for top-level owner vs sub-bot.
+    const ownerAgentsMd = await fs.readFile(path.join(owner.homeDir, 'AGENTS.md'), 'utf8')
+    const subAgentsMd = await fs.readFile(path.join(subA.homeDir, 'AGENTS.md'), 'utf8')
+    expect(ownerAgentsMd).toContain('post_channel_message')
+    expect(ownerAgentsMd).toContain('use `message_bot` only for top-level peers')
+    expect(subAgentsMd).toContain('You cannot use `message_bot`')
+    expect(subAgentsMd).toContain('post_channel_message')
+    expect(subAgentsMd).toContain('read_channel')
+
+    // 1. Run owner tests
+    await mgr.api.prompt(owner.id, 'OWNER_TESTS')
+    await waitFor(() => Boolean(toolResults.ownerMsgPeer && wokenBots.includes(otherOwnerId)), (v) => v)
+
+    expect(toolResults.ownerMsgOwnSub.isError).toBe(true)
+    expect(toolResults.ownerMsgOwnSub.text).toMatch(/post_channel_message/i)
+    expect(toolResults.ownerMsgOtherSub.isError).toBe(true)
+    expect(toolResults.ownerMsgMention.isError).toBe(true)
+    expect(toolResults.ownerPostToPeer.isError).toBe(true)
+    expect(toolResults.ownerPostToPeer.text).toMatch(/message_bot/i)
+    expect(toolResults.ownerMsgPeer.isError).toBe(false)
+
+    // Verify owner session toolSet HAS message_bot, post_channel_message, and read_channel.
+    const ownerSession = fake.createdSessions.find((s) => s.sessionId === owner.id)!
+    expect(ownerSession.toolSet?.activeTools).toContain('message_bot')
+    expect(ownerSession.toolSet?.activeTools).toContain('post_channel_message')
+    expect(ownerSession.toolSet?.activeTools).toContain('read_channel')
+    expect(ownerSession.toolSet?.customTools.some((t) => t.name === 'message_bot')).toBe(true)
+
+    // Neither owner's nor peer's channel has any message.posted from message_bot!
+    const ownerChannelAfterPeer = await mgr.api.getChannel(owner.id)
+    const peerChannelAfterPeer = await mgr.api.getChannel(otherOwner.id)
+    expect(ownerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
+    expect(peerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
+    // Sub A and Foreign Sub were never woken by rejected message_bot calls!
+    expect(wokenBots).not.toContain(subAId)
+    expect(wokenBots).not.toContain(otherSubId)
+
+    // 2. Run sub-bot tests
+    await mgr.api.prompt(subA.id, 'SUB_TESTS')
+    await waitFor(() => Boolean(toolResults.subPostSibling && wokenBots.includes(subBId)), (v) => v)
+
+    // Verify sub-bot session toolSet OMITS message_bot from activeTools, readOnlyTools, and customTools,
+    // while keeping post_channel_message, read_channel, and notify_user!
+    const subASession = fake.createdSessions.find((s) => s.sessionId === subA.id)!
+    expect(subASession.toolSet?.activeTools).not.toContain('message_bot')
+    expect(subASession.toolSet?.readOnlyTools).not.toContain('message_bot')
+    expect(subASession.toolSet?.customTools.some((t) => t.name === 'message_bot')).toBe(false)
+    expect(subASession.toolSet?.activeTools).toContain('post_channel_message')
+    expect(subASession.toolSet?.activeTools).toContain('read_channel')
+    expect(subASession.toolSet?.activeTools).toContain('notify_user')
+
+    // All three sub-bot message_bot attempts were rejected server-side.
+    expect(toolResults.subMsgOwner.isError).toBe(true)
+    expect(toolResults.subMsgOwner.text).toMatch(/Sub-bots cannot use message_bot/i)
+    expect(toolResults.subMsgSibling.isError).toBe(true)
+    expect(toolResults.subMsgPeer.isError).toBe(true)
+
+    // Direct bypass of catalog filtering and beforeToolCall: invoking message_bot directly on sharedCatalog
+    // as a sub-bot or from owner targeting a sub-bot MUST still fail server-side with zero delivery or wake!
+    const wokenBeforeBypass = wokenBots.length
+    const directSubBypass = await sharedCatalog.executeCatalogTool(
+      'message_bot',
+      { botId: otherOwner.id, text: 'Bypass attempt' },
+      {
+        botId: subA.id,
+        botName: subA.name,
+        profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 't@example.com' },
+      },
+      { enforceWorkflowEligible: false },
+    )
+    expect(directSubBypass.isError).toBe(true)
+    expect(directSubBypass.text).toMatch(/Sub-bots cannot use message_bot/i)
+    expect(directSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
+
+    const directOwnerSubBypass = await sharedCatalog.executeCatalogTool(
+      'message_bot',
+      { botId: subB.id, text: 'Owner bypass to sub-bot' },
+      {
+        botId: owner.id,
+        botName: owner.name,
+        profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 't@example.com' },
+      },
+      { enforceWorkflowEligible: false },
+    )
+    expect(directOwnerSubBypass.isError).toBe(true)
+    expect(directOwnerSubBypass.text).toMatch(/post_channel_message/i)
+    expect(directOwnerSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
+
+    await new Promise((r) => setTimeout(r, 50))
+    expect(wokenBots.length).toBe(wokenBeforeBypass)
+
+    // Exactly ONE message.posted event exists in owner's channel (from subA's post_channel_message to subB — zero duplicates!).
+    const ownerChannelFinal = await mgr.api.getChannel(owner.id)
+    const postedEvents = ownerChannelFinal.events.filter((e) => e.type === 'message.posted')
+    expect(postedEvents).toHaveLength(1)
+    expect(postedEvents[0].type === 'message.posted' && postedEvents[0].payload.text).toBe('Channel-only hello to Sub B')
+  })
+
+  it('emits canonical bounded bot.turn.settled event + durable channel-settle owner wake with seq metadata (no direct sub-bot-settle summary outside channel) and continues cursor catch-up', async () => {
+    const dir = await makeTempDir('opengit-ch-settle-')
+    const ownerWakes: Array<{ message: string; personaPrompt: string }> = []
+    let ownerReadAfterSettle: FakeToolResult | null = null
+    let ownerReadSecondPass: FakeToolResult | null = null
+    let ownerId = ''
+    let workerId = ''
+
+    const fake = createFakeChannelBackend({
+      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+        if (sessionId === ownerId && message === 'START_TASK') {
+          const postRes = await callTool('post_channel_message', {
+            mention: '@Worker',
+            text: 'Inspect deployment logs',
+          })
+          expect(postRes.isError).toBe(false)
+          emit({ type: 'text', delta: 'Delegated via channel.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === workerId && message.includes('Inspect deployment logs')) {
+          // Emit hidden thinking + bulky tool output + concise final reply to prove thinking/tool output stay out of bot.turn.settled.
+          emit({ type: 'thinking', delta: 'SECRET_HIDDEN_THINKING_999' })
+          emit({ type: 'tool_start', id: 'tc-worker-1', name: 'read', summary: 'deploy.log' })
+          emit({ type: 'tool_end', id: 'tc-worker-1', isError: false, output: 'SECRET_FULL_TOOL_OUTPUT_888' })
+          emit({ type: 'text', delta: 'SETTLE_SUMMARY_TOKEN_777: deployment healthy.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === ownerId && message.includes('Call read_channel')) {
+          ownerWakes.push({ message, personaPrompt })
+          ownerReadAfterSettle = await callTool('read_channel', {})
+          emit({ type: 'text', delta: 'Read channel settle event.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === ownerId && message === 'READ_AGAIN') {
+          ownerReadSecondPass = await callTool('read_channel', {})
+          emit({ type: 'text', delta: 'Checked again.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+        }
+      },
+    })
+
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const owner = await mgr.api.create({ name: 'Lead', about: 'Owner.' })
+    const worker = await mgr.api.create({ name: 'Worker', about: 'Sub.', parentBotId: owner.id })
+    ownerId = owner.id
+    workerId = worker.id
+
+    await mgr.api.prompt(owner.id, 'START_TASK')
+    await waitFor(() => Boolean(ownerReadAfterSettle), (v) => v)
+
+    // 1. Canonical bot.turn.settled event in channel stream has bounded summary and NO thinking or tool output.
+    const channel = await mgr.api.getChannel(owner.id)
+    const settleEvent = channel.events.find((e) => e.type === 'bot.turn.settled')
+    expect(settleEvent).toBeDefined()
+    if (settleEvent?.type === 'bot.turn.settled') {
+      expect(settleEvent.payload.botId).toBe(worker.id)
+      expect(settleEvent.payload.status).toBe('completed')
+      expect(settleEvent.payload.summary).toContain('SETTLE_SUMMARY_TOKEN_777')
+      expect(settleEvent.payload.summary).not.toContain('SECRET_HIDDEN_THINKING_999')
+      expect(settleEvent.payload.summary).not.toContain('SECRET_FULL_TOOL_OUTPUT_888')
+    }
+
+    // 2. Owner wake carried channel/seq metadata and read_channel instruction, WITHOUT the settlement summary text!
+    expect(ownerWakes).toHaveLength(1)
+    expect(ownerWakes[0].message).toContain(`channel ${owner.id}`)
+    expect(ownerWakes[0].message).toContain(`seq #${settleEvent!.seq}`)
+    expect(ownerWakes[0].message).toContain('read_channel')
+    expect(ownerWakes[0].message).not.toContain('SETTLE_SUMMARY_TOKEN_777')
+    expect(ownerWakes[0].personaPrompt).toContain('Active turn: channel settle wake')
+    expect(ownerWakes[0].personaPrompt).toContain('read_channel')
+
+    // 3. No direct `sub-bot-settle` system message containing the settlement summary exists in owner's bot_messages!
+    const db = mgr.getDb()!
+    const ownerMessages = db.listMessages(owner.id)
+    expect(ownerMessages.some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
+    const systemRows = ownerMessages.filter((m) => m.role === 'system')
+    expect(systemRows).toHaveLength(1)
+    expect(systemRows[0].payload).not.toContain('SETTLE_SUMMARY_TOKEN_777')
+    const wakePayload = JSON.parse(systemRows[0].payload) as {
+      origin?: { kind: string; source?: string; channelId?: string; channelSeq?: number }
+    }
+    expect(wakePayload.origin).toMatchObject({
+      kind: 'system',
+      source: 'channel-settle',
+      channelId: owner.id,
+      channelSeq: settleEvent!.seq,
+    })
+
+    // 4. Catch-up/read cursor behavior continues cleanly after settle wake!
+    expect(ownerReadAfterSettle!.isError).toBe(false)
+    expect(ownerReadAfterSettle!.text).toContain('SETTLE_SUMMARY_TOKEN_777')
+    const readDetails = ownerReadAfterSettle!.details as { highWaterMark: number; latestSeq: number }
+    expect(readDetails.highWaterMark).toBe(settleEvent!.seq)
+    expect(db.getChannelCursor(owner.id, owner.id)?.lastSeenSeq).toBe(settleEvent!.seq)
+
+    // Append another channel event after catch-up and verify cursor resumes from settleEvent.seq without replaying earlier events.
+    const nextEv = db.appendChannelEvent({
+      channelId: owner.id,
+      type: 'bot.renamed',
+      actorBotId: worker.id,
+      payload: { botId: worker.id, previousName: 'Worker', newName: 'Worker V2' },
+      at: Date.now(),
+    })
+    await mgr.api.prompt(owner.id, 'READ_AGAIN')
+    await waitFor(() => Boolean(ownerReadSecondPass), (v) => v)
+    const secondDetails = ownerReadSecondPass!.details as {
+      previousHighWaterMark: number
+      highWaterMark: number
+      events: Array<{ seq: number; type: string }>
+    }
+    expect(secondDetails.previousHighWaterMark).toBe(settleEvent!.seq)
+    expect(secondDetails.highWaterMark).toBe(nextEv.seq)
+    expect(secondDetails.events.map((e) => e.seq)).toEqual([nextEv.seq])
   })
 })

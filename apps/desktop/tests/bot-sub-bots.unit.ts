@@ -24,9 +24,12 @@ import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { defaultBotProfileIdentity } from '../src/main/toolCatalog'
 import {
   canBotManageDescendant,
+  canBotMessagePeer,
   canBotMessageTarget,
+  canBotPostToChannelTarget,
   canCreateSubBot,
   createSubBotTools,
+  formatChannelSettleWakeText,
   formatSubBotSettleSummary,
   getBotDepth,
   isDescendantBot,
@@ -396,7 +399,9 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       maxSubBotDepth: 3,
     })
     expect(childWithoutParentName).not.toContain('create_bot')
-    expect(childWithoutParentName).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
+    expect(childWithoutParentName).toContain('bot.turn.settled')
+    expect(childWithoutParentName).toContain('You cannot use `message_bot`')
+    expect(childWithoutParentName).toContain('post_channel_message')
     expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
   })
 })
@@ -473,6 +478,22 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(canBotMessageTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessageTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessageTarget('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+
+    // Peer-only message_bot permissions: top-level -> top-level ONLY; sub-bot callers and sub-bot targets rejected.
+    expect(canBotMessagePeer('root-a', 'root-b', tree)).toEqual({ allowed: true })
+    expect(canBotMessagePeer('root-a', 'child-a1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'root-a', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'child-a2', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+
+    // Channel-only post_channel_message permissions: same flat channel ONLY; cross-channel targets rejected.
+    expect(canBotPostToChannelTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
+    expect(canBotPostToChannelTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
+    expect(canBotPostToChannelTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
+    expect(canBotPostToChannelTarget('root-a', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotPostToChannelTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotPostToChannelTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
   })
 
   it('applies depth cap, cycle detection, sender budget, target token budget, and system-inbound budgets to system-origin messages', () => {
@@ -558,6 +579,17 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(summary).toContain('Sub-bot "Helper" (c1) finished its run.')
     expect(summary).toContain('All checks passed.')
 
+    const wakeText = formatChannelSettleWakeText({
+      channelId: 'p1',
+      channelSeq: 7,
+      childId: 'c1',
+      childName: 'Helper',
+      status: 'completed',
+    })
+    expect(wakeText).toContain('channel p1')
+    expect(wakeText).toContain('seq #7')
+    expect(wakeText).toContain('read_channel')
+
     const childAgentsMd = renderBotAgentsMd({
       id: 'c1',
       name: 'Helper',
@@ -567,7 +599,9 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
       parentBotName: 'Lead',
     })
     expect(childAgentsMd).toContain('## Sub-bots and monitoring')
-    expect(childAgentsMd).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
+    expect(childAgentsMd).toContain('bot.turn.settled')
+    expect(childAgentsMd).toContain('You cannot use `message_bot`')
+    expect(childAgentsMd).toContain('post_channel_message')
     expect(childAgentsMd).not.toContain('create_bot')
     expect(childAgentsMd).not.toMatch(/approval required|approval-gated/i)
     expect(childAgentsMd).toContain('You are a sub-bot of "Lead" (id: p1).')
@@ -575,9 +609,10 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(childAgentsMd).not.toContain('Available peer bots:')
 
     const prompt = renderBotPersonaPrompt({
-      activeSystemOrigin: { source: 'sub-bot-settle', label: 'Sub-bot Helper', hops: 2, maxHops: 5 },
+      activeSystemOrigin: { source: 'channel-settle', label: 'Channel · Helper', hops: 2, maxHops: 5, channelId: 'p1', channelSeq: 7 },
     })
-    expect(prompt).toContain('## Active turn: system notification')
+    expect(prompt).toContain('## Active turn: channel settle wake')
+    expect(prompt).toContain('read_channel')
     expect(prompt).not.toContain('## Sub-bots and monitoring')
     expect(prompt).not.toContain('You are a sub-bot of')
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
@@ -845,23 +880,25 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.stopOther.text).toMatch(/not a sub-bot in this channel/i)
     expect(results.statusOther.blocked).toBe(true)
 
-    // Aborted child run must NOT auto-notify its parent.
+    // Aborted child run must NOT append bot.turn.settled or emit a channel settle wake.
     await new Promise((resolve) => setTimeout(resolve, 60))
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
-    expect(db.listMessages(parentA.id).some((m) => m.role === 'system' && m.payload.includes('sub-bot-settle'))).toBe(false)
+    expect(db.listMessages(parentA.id).some((m) => m.role === 'system')).toBe(false)
+    expect(db.listChannelEventsPage(parentA.id).events.some((e) => e.type === 'bot.turn.settled')).toBe(false)
   })
 
-  it('auto-notifies parent via system-origin message on child settle and enforces guards on settle notifications', async () => {
+  it('appends canonical bot.turn.settled and emits durable channel-settle owner wake on child settle while enforcing guards', async () => {
     const dataDir = await makeTempDir()
     const parentSystemMessages: string[] = []
+    let ownerReadResult: FakeToolResult | null = null
     let leadId = ''
     let childId = ''
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
         if (sessionId === leadId && message.includes('DISPATCH')) {
-          await callTool('message_bot', { botId: childId, text: 'Run smoke audit.' })
+          await callTool('post_channel_message', { botId: childId, text: 'Run smoke audit.' })
           emit({ type: 'text', delta: 'Delegated to child.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
@@ -873,9 +910,10 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
           emit({ type: 'settled', aborted: false })
           return
         }
-        if (message.includes('AUDIT_RESULT: all green.')) {
-          expect(personaPrompt).toContain('Active turn: system notification')
+        if (sessionId === leadId && message.includes('Call read_channel')) {
+          expect(personaPrompt).toContain('Active turn: channel settle wake')
           parentSystemMessages.push(message)
+          ownerReadResult = await callTool('read_channel', {})
           emit({ type: 'text', delta: 'Noted child completion.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
@@ -897,26 +935,31 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     childId = worker.id
 
     await manager.api.prompt(lead.id, 'DISPATCH')
-    await waitFor(() => parentSystemMessages.length, (n) => n >= 1)
+    await waitFor(() => Boolean(ownerReadResult && parentSystemMessages.length >= 1), (done) => done)
 
-    expect(parentSystemMessages[0]).toContain('System message (Sub-bot Worker)')
-    expect(parentSystemMessages[0]).toContain('AUDIT_RESULT: all green.')
+    expect(parentSystemMessages[0]).toContain('System message (Channel · Worker)')
+    expect(parentSystemMessages[0]).toContain('read_channel')
+    // Settlement summary is canonical in the channel stream, NOT duplicated in the wake message outside the stream.
+    expect(parentSystemMessages[0]).not.toContain('AUDIT_RESULT: all green.')
+    expect(ownerReadResult!.text).toContain('AUDIT_RESULT: all green.')
 
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
-    const sysRow = db.listMessages(lead.id).find((m) => m.role === 'system' && m.payload.includes('sub-bot-settle'))
+    expect(db.listMessages(lead.id).some((m) => m.payload.includes('sub-bot-settle'))).toBe(false)
+    const sysRow = db.listMessages(lead.id).find((m) => m.role === 'system' && m.payload.includes('channel-settle'))
     expect(sysRow).toBeDefined()
+    expect(sysRow!.payload).not.toContain('AUDIT_RESULT: all green.')
     const payload = JSON.parse(sysRow!.payload) as {
-      origin?: { kind: string; source?: string; label?: string }
+      origin?: { kind: string; source?: string; label?: string; channelId?: string; channelSeq?: number }
       chain?: { hops: number; path: string[] }
     }
     expect(payload.origin).toMatchObject({
       kind: 'system',
-      source: 'sub-bot-settle',
-      label: 'Sub-bot Worker',
+      source: 'channel-settle',
+      label: 'Channel · Worker',
       channelId: lead.id,
     })
-    expect(typeof (payload.origin as { channelSeq?: number }).channelSeq).toBe('number')
+    expect(typeof payload.origin?.channelSeq).toBe('number')
     expect(payload.chain?.hops).toBe(2)
     expect(payload.chain?.path).toEqual([lead.id, worker.id, lead.id])
 

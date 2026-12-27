@@ -250,7 +250,7 @@ describe('Bots: sub-bots and monitoring', () => {
     expect(await childParticipant.textContent()).toContain('Docs Worker')
   })
 
-  test('settled child run auto-notifies its parent with a system-origin summary message', async () => {
+  test('settled child run appends bot.turn.settled and emits durable channel-settle wake instructing read_channel (no message_bot for sub-bot)', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# notify-on-settle demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -260,26 +260,38 @@ describe('Bots: sub-bots and monitoring', () => {
 
     let childId = ''
     let parentNotified = false
+    const runnerOfferedTools: string[][] = []
+    const coordinatorOfferedTools: string[][] = []
     const endpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (req.system.includes('You are "Coordinator"')) {
+        coordinatorOfferedTools.push([...req.tools])
         if (last?.role === 'tool') {
+          if (last.text.includes('SUBBOT_DONE_TOKEN_99')) {
+            parentNotified = true
+            return 'Received summary from Runner.'
+          }
           return 'Task assigned to Runner.'
         }
-        if (req.lastUser.includes('SUBBOT_DONE_TOKEN_99')) {
-          parentNotified = true
-          return 'Received summary from Runner.'
+        if (req.lastUser.includes('Call read_channel')) {
+          return {
+            type: 'tool_call',
+            id: 'call-owner-read-settle',
+            name: 'read_channel',
+            args: {},
+          }
         }
         if (req.lastUser.includes('Delegate audit')) {
           return {
             type: 'tool_call',
             id: 'call-msg-child',
-            name: 'message_bot',
+            name: 'post_channel_message',
             args: { botId: childId, text: 'Run audit check.' },
           }
         }
       }
       if (req.system.includes('You are "Runner"') && req.lastUser.includes('Run audit check.')) {
+        runnerOfferedTools.push([...req.tools])
         return 'SUBBOT_DONE_TOKEN_99: all suites green.'
       }
       return 'Idle.'
@@ -308,14 +320,44 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.evaluate((pid: string) => window.opengit.invoke('bots.prompt', [pid, 'Delegate audit']), parentId)
     await expect.poll(() => parentNotified, { timeout: 20_000 }).toBe(true)
 
+    // Sub-bot NEVER has message_bot offered in its tool catalog; owner has message_bot + post_channel_message + read_channel.
+    expect(runnerOfferedTools.length).toBeGreaterThan(0)
+    for (const offered of runnerOfferedTools) {
+      expect(offered).not.toContain('message_bot')
+      expect(offered).toContain('post_channel_message')
+      expect(offered).toContain('read_channel')
+    }
+    expect(coordinatorOfferedTools[0]).toContain('message_bot')
+    expect(coordinatorOfferedTools[0]).toContain('post_channel_message')
+
     const sqlite = require('node:sqlite') as { DatabaseSync: new (file: string) => { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }; close: () => void } }
     const db = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
     try {
       const rows = db.prepare('SELECT role, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC').all(parentId)
-      const sysMsg = rows.find((r) => r.role === 'system' && String(r.payload).includes('SUBBOT_DONE_TOKEN_99'))
+      // No direct sub-bot-settle summary system message outside the channel stream!
+      expect(rows.some((r) => String(r.payload).includes('sub-bot-settle'))).toBe(false)
+      const sysMsg = rows.find((r) => r.role === 'system' && String(r.payload).includes('channel-settle'))
       expect(sysMsg).toBeDefined()
-      const payload = JSON.parse(String(sysMsg!.payload)) as { origin?: { kind: string; source?: string; label?: string } }
-      expect(payload.origin).toMatchObject({ kind: 'system', source: 'sub-bot-settle', label: 'Sub-bot Runner' })
+      expect(String(sysMsg!.payload)).not.toContain('SUBBOT_DONE_TOKEN_99')
+      const payload = JSON.parse(String(sysMsg!.payload)) as {
+        origin?: { kind: string; source?: string; label?: string; channelId?: string; channelSeq?: number }
+      }
+      expect(payload.origin).toMatchObject({
+        kind: 'system',
+        source: 'channel-settle',
+        label: 'Channel · Runner',
+        channelId: parentId,
+      })
+      expect(typeof payload.origin?.channelSeq).toBe('number')
+
+      // Canonical bot.turn.settled event in channel stream holds the bounded summary.
+      const channelRows = db
+        .prepare('SELECT seq, type, payload FROM bot_channel_events WHERE channel_id = ? ORDER BY seq ASC')
+        .all(parentId)
+      const settleRow = channelRows.find((r) => r.type === 'bot.turn.settled')
+      expect(settleRow).toBeDefined()
+      expect(String(settleRow!.payload)).toContain('SUBBOT_DONE_TOKEN_99')
+      expect(settleRow!.seq).toBe(payload.origin?.channelSeq)
     } finally {
       db.close()
     }
@@ -325,8 +367,9 @@ describe('Bots: sub-bots and monitoring', () => {
     const systemBubble = page.getByTestId('bot-message-system').first()
     await systemBubble.waitFor()
     expect(await systemBubble.getAttribute('data-origin')).toBe('system')
-    expect(await systemBubble.getByTestId('bot-message-origin').textContent()).toContain('System · Sub-bot Runner')
-    expect(await systemBubble.textContent()).toContain('SUBBOT_DONE_TOKEN_99')
+    expect(await systemBubble.getByTestId('bot-message-origin').textContent()).toContain('System · Channel · Runner')
+    expect(await systemBubble.textContent()).toContain('read_channel')
+    expect(await systemBubble.textContent()).not.toContain('SUBBOT_DONE_TOKEN_99')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Received summary from Runner.' }).waitFor()
   })
 

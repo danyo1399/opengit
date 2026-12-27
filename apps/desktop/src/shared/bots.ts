@@ -308,7 +308,7 @@ export interface BotAttachmentRecord {
   createdAt: number
 }
 
-/** Input item accepted by `bot_attach_files` and `message_bot` `attachments[]`. */
+/** Input item accepted by `bot_attach_files`, `post_channel_message`, and `message_bot` `attachments[]`. */
 export interface BotMessageAttachmentInput {
   attachmentId?: string
   path?: string
@@ -2373,24 +2373,30 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     ].join('\n'),
   )
   sections.push(
-    [
-      '## Bot-to-bot messaging',
-      '',
-      '- Use `message_bot` with `@<name>` (or `botId`) in your flat channel and call `read_channel` to catch up from your cursor. On bot-origin messages, answer once directly in your response without ping-pong loops.',
-    ].join('\n'),
+    parentId
+      ? [
+          '## Bot-to-bot messaging',
+          '',
+          '- You cannot use `message_bot`. Post to your channel via `post_channel_message` (`@<name>`) and catch up via `read_channel`; answer once directly in your response without ping-pong loops.',
+        ].join('\n')
+      : [
+          '## Bot-to-bot messaging',
+          '',
+          '- Use `post_channel_message` (`@<name>`) and `read_channel` with sub-bots; use `message_bot` only for top-level peers (never sub-bots); answer once directly in your response without ping-pong loops.',
+        ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
-    '- Channels are flat (sub-bots cannot create sub-bots). When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
+    '- Channels are flat (sub-bots cannot create sub-bots). Settled sub-bot turns append `bot.turn.settled` and wake the owner to call `read_channel`.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
     subBotLines.push(
       '',
       parentName
-        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). When you finish a run, a summary of your response is automatically sent to your parent.`
-        : `You are a sub-bot (parent id: ${parentId}). When you finish a run, a summary of your response is automatically sent to your parent.`,
+        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Use \`post_channel_message\`/\`read_channel\` only (never \`message_bot\`); settled turns append \`bot.turn.settled\` and wake your parent.`
+        : `You are a sub-bot (parent id: ${parentId}). Use \`post_channel_message\`/\`read_channel\` only (never \`message_bot\`); settled turns append \`bot.turn.settled\` and wake your parent.`,
     )
   }
   sections.push(subBotLines.join('\n'))
@@ -2665,11 +2671,15 @@ export function renderBotPersonaPrompt(
       `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
     ]
     if (bot.activeBotOrigin.channelId) {
-      lines.push('Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.')
+      lines.push(
+        'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.',
+        'Answer once directly in your response. Do NOT call `post_channel_message` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+      )
+    } else {
+      lines.push(
+        'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+      )
     }
-    lines.push(
-      'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
-    )
     sections.push(lines.join('\n'))
   } else if (bot.activeSystemOrigin) {
     const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
@@ -2696,6 +2706,23 @@ export function renderBotPersonaPrompt(
           `This turn was triggered by a scheduled routine (${label}).`,
           'Follow the routine instructions carefully. If this is a retry attempt, inspect prior work and conversation history before repeating non-idempotent side effects.',
           'Before finishing your turn, you MUST call `complete_routine` with the exact `routineId`, `runId`, and `outcome` (`"success"` or `"failed"`). Schedule any follow-up or reschedule via `update_routine` / `create_routine` BEFORE calling `complete_routine`.',
+        ].join('\n'),
+      )
+    } else if (bot.activeSystemOrigin.source === 'channel-settle') {
+      const hopSuffix =
+        typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
+          ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
+          : ''
+      const channelSuffix =
+        bot.activeSystemOrigin.channelId && typeof bot.activeSystemOrigin.channelSeq === 'number'
+          ? `, channel ${bot.activeSystemOrigin.channelId} seq ${bot.activeSystemOrigin.channelSeq}`
+          : ''
+      sections.push(
+        [
+          '## Active turn: channel settle wake',
+          `This message is a channel wake notification (${label}${hopSuffix}${channelSuffix}).`,
+          'Call `read_channel` to read the canonical `bot.turn.settled` event and catch up on unseen channel activity from your high-water mark before responding.',
+          'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to sub-bots.',
         ].join('\n'),
       )
     } else {

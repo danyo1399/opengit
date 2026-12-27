@@ -60,7 +60,7 @@ import type {
 import { activityLog } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
 import { createAttachmentBotTools } from '../src/main/botAttachmentTools'
-import { createMessageBotTool } from '../src/main/botCommunication'
+import { createMessageBotTool, createPostChannelMessageTool } from '../src/main/botCommunication'
 import { createOpenGitBotTools, type CreateOpenGitBotToolsOptions } from '../src/main/botOpenGitTools'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
 import { createSubBotTools } from '../src/main/botSubBots'
@@ -398,9 +398,11 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('Document text is never auto-inlined unless it is a small plain-text file')
     expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')
     expect(rendered).toContain('answer once directly in your response')
+    expect(rendered).toContain('post_channel_message')
     expect(rendered).toContain('message_bot')
     expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
-    expect(rendered).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
+    expect(rendered).toContain('bot.turn.settled')
+    expect(rendered).toContain('read_channel')
     expect(rendered).toContain('\n\n## OpenGit tools\n\n')
     expect(rendered).toContain('list_repositories')
     expect(rendered).toContain('\n\n## Scheduled routines\n\n')
@@ -635,7 +637,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       'You are "Release Helper", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
     )
     expect(groupedSub).toContain(
-      'You are a sub-bot of "Release Bot" (id: bot-rel001). When you finish a run, a summary of your response is automatically sent to your parent.',
+      'You are a sub-bot of "Release Bot" (id: bot-rel001). Use `post_channel_message`/`read_channel` only (never `message_bot`); settled turns append `bot.turn.settled` and wake your parent.',
     )
     expect(parseBotAgentsMd(groupedSub)).toEqual({
       id: 'bot-sub222',
@@ -760,6 +762,9 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       createMessageBotTool({
         dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
       }),
+      createPostChannelMessageTool({
+        postChannelMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      }),
       ...createSubBotTools({
         maxDepth: 2,
         createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
@@ -809,13 +814,18 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(deleteAttachment.description).toMatch(/hard-delete/i)
     expect(deleteAttachment.description).toMatch(/audit-logged/i)
 
-    // Communication tool details dropped from AGENTS.md live in message_bot and list_bots.
+    // Communication tool details dropped from AGENTS.md live in message_bot, post_channel_message, and list_bots.
     const messageBot = toolOf('message_bot')
     expect(messageBot.description).toMatch(/list_bots.*peers.*all/i)
     expect(messageBot.description).toMatch(/hop limit/i)
     expect(messageBot.description).toMatch(/cycle detection/i)
     expect(messageBot.description).toMatch(/hourly per-bot budget/i)
-    expect(messageBot.description).toMatch(/all channel members/i)
+    expect(messageBot.description).toMatch(/top-level peer/i)
+    expect(messageBot.description).toMatch(/post_channel_message/i)
+
+    const postChannel = toolOf('post_channel_message')
+    expect(postChannel.description).toMatch(/all channel members/i)
+    expect(postChannel.description).toMatch(/read_channel/i)
 
     // Sub-bot tool details dropped from AGENTS.md live in agent-management tool metadata.
     const createBot = toolOf('create_bot')
@@ -1503,6 +1513,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_attachment_add',
       'bot_attachment_delete',
       'message_bot',
+      'post_channel_message',
       'read_channel',
       'notify_user',
       'create_bot',

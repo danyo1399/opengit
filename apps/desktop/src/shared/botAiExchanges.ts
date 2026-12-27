@@ -110,7 +110,7 @@ export interface BotAiExchangeTrigger {
   kind: BotAiExchangeTriggerKind
   /** Concise human-readable trigger title (e.g. "User prompt", "Tool continuation", "Routine wake", "Compaction summarization"). */
   label: string
-  /** Optional origin subtype for system/bot wakes (e.g. "routine", "background-job", "sub-bot-settle", "bot", "system"). */
+  /** Optional origin subtype for system/bot wakes (e.g. "routine", "background-job", "channel-settle", "sub-bot-settle", "bot", "system"). */
   originKind?: string
   /** Optional human-readable origin label (e.g. "Routine: Daily check", "Background job", "Sub-bot Worker", "Bot: Reviewer"). */
   originLabel?: string
@@ -1104,7 +1104,7 @@ function classifyOriginFromMessageAndMeta(
   const originText = originPart?.text?.trim() ?? ''
 
   // 1. Explicit [Message from bot "...":] wrapper in message text
-  const botMatch = /^\[Message from bot "([^"]+)"(?:\s*\(id:\s*([^,)]+)[^)]*\))?:\]$/.exec(originText)
+  const botMatch = /^\[Message from bot "([^"]+)"(?:\s*\(id:\s*([^,)]+)[^)]*\))?:[^\]]*\]$/.exec(originText)
   if (botMatch) {
     const senderName = botMatch[1].trim()
     return {
@@ -1115,7 +1115,7 @@ function classifyOriginFromMessageAndMeta(
   }
 
   // 2. Explicit [System message (...):] wrapper in message text
-  const sysMatch = /^\[System message(?:\s*\(([^)]+)\))?:\]$/.exec(originText)
+  const sysMatch = /^\[System message(?:\s*\(([^)]+)\))?(?:\s*—\s*[^\]]+)?:\]$/.exec(originText)
   if (sysMatch) {
     const rawLabel = sysMatch[1]?.trim() || 'System'
     const lower = rawLabel.toLowerCase()
@@ -1123,11 +1123,13 @@ function classifyOriginFromMessageAndMeta(
       ? 'background-job'
       : lower.includes('cli agent')
         ? 'cli-agent-watch'
-        : lower.includes('sub-bot')
-          ? 'sub-bot-settle'
-          : lower.includes('routine')
-            ? 'routine'
-            : 'system'
+        : lower.startsWith('channel')
+          ? 'channel-settle'
+          : lower.includes('sub-bot')
+            ? 'sub-bot-settle'
+            : lower.includes('routine')
+              ? 'routine'
+              : 'system'
     return {
       kind: 'system',
       originKind,
@@ -1170,9 +1172,11 @@ function classifyOriginFromMessageAndMeta(
           ? 'Background job'
           : originKind === 'cli-agent-watch'
             ? 'CLI agent'
-            : originKind === 'sub-bot-settle'
-              ? 'Sub-bot settle'
-              : 'System')
+            : originKind === 'channel-settle'
+              ? 'Channel settle'
+              : originKind === 'sub-bot-settle'
+                ? 'Sub-bot settle'
+                : 'System')
     return {
       kind: 'system',
       originKind,
@@ -1191,6 +1195,8 @@ function formatSystemTriggerLabel(originKind?: string): string {
       return 'Background job wake'
     case 'cli-agent-watch':
       return 'CLI agent watch wake'
+    case 'channel-settle':
+      return 'Channel settle wake'
     case 'sub-bot-settle':
       return 'Sub-bot settle wake'
     default:

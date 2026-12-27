@@ -166,6 +166,8 @@ export interface BuildSessionToolSetOptions {
   emit?: (event: AgentChatEvent) => void
   /** Optional audit sink override; defaults to `recordBotToolActivity` (`recordActivity` with `scope: 'bot'`). */
   recordAudit?: BotToolAuditSink
+  /** Optional tool names to omit from this bot session's active/readOnly/custom tool lists. */
+  excludeTools?: ReadonlySet<string>
 }
 
 /** Evaluate permission and approval policy for one registered tool entry. */
@@ -284,6 +286,7 @@ export class BotToolRegistry extends ToolCatalog {
       getProfileIdentity: options.getProfileIdentity,
       emit: options.emit,
       recordAudit: wrappedAudit,
+      excludeTools: options.excludeTools,
     })
   }
 }

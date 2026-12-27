@@ -322,10 +322,120 @@ export function canBotManageDescendant(
 }
 
 /**
- * Enforce flat channel messaging permissions:
- * - All members of the same channel (owner + direct sub-bots) can message each other symmetrically.
- * - Top-level bots may also message other top-level peer bots across channels.
- * - Sub-bots cannot message bots outside their own channel, and top-level bots cannot message another channel's sub-bots.
+ * Enforce top-level peer-only permissions for `message_bot`:
+ * - Sub-bots cannot call `message_bot` at all (must use `post_channel_message`).
+ * - Top-level bots cannot target sub-bots (`parentBotId !== null`) via `message_bot`.
+ * - Top-level bots may message other top-level peer bots across separate channels.
+ */
+export function canBotMessagePeer(
+  senderBotId: string,
+  targetBotId: string,
+  bots: ReadonlyArray<BotParentageNode>,
+): BotAccessCheckResult {
+  const byId = buildNodeMap(bots)
+  const sender = byId.get(senderBotId)
+  if (!sender) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Sender bot "${senderBotId}" does not exist.`,
+    }
+  }
+  if (sender.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason:
+        'Sub-bots cannot use message_bot. Use post_channel_message to communicate with members of your channel.',
+    }
+  }
+  const target = byId.get(targetBotId)
+  if (!target) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Target bot "${targetBotId}" does not exist.`,
+    }
+  }
+  if (senderBotId === targetBotId) {
+    return { allowed: true }
+  }
+  if (target.parentBotId !== null) {
+    if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
+      return {
+        allowed: false,
+        code: 'access_denied',
+        reason: `Cannot use message_bot to message sub-bot "${target.name || targetBotId}" (${targetBotId}). Use post_channel_message to communicate with sub-bots in your channel.`,
+      }
+    }
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) via message_bot because sub-bots are only reachable inside their own channel.`,
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Enforce strictly same-channel permissions for `post_channel_message`:
+ * - Any channel member (owner or direct sub-bot) may message another member of the same flat channel.
+ * - Cross-channel targets (other top-level peers or other channels' sub-bots) are rejected.
+ */
+export function canBotPostToChannelTarget(
+  senderBotId: string,
+  targetBotId: string,
+  bots: ReadonlyArray<BotParentageNode>,
+): BotAccessCheckResult {
+  const byId = buildNodeMap(bots)
+  const sender = byId.get(senderBotId)
+  if (!sender) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Sender bot "${senderBotId}" does not exist.`,
+    }
+  }
+  const target = byId.get(targetBotId)
+  if (!target) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Target bot "${targetBotId}" does not exist.`,
+    }
+  }
+  if (senderBotId === targetBotId) {
+    return { allowed: true }
+  }
+  if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
+    return { allowed: true }
+  }
+  if (sender.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel via post_channel_message, not "${target.name || targetBotId}" (${targetBotId}).`,
+    }
+  }
+  if (target.parentBotId === null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: "${target.name || targetBotId}" (${targetBotId}) is not a member of this channel. Use message_bot to message another top-level peer bot.`,
+    }
+  }
+  return {
+    allowed: false,
+    code: 'access_denied',
+    reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
+  }
+}
+
+/**
+ * Enforce overall bot-to-bot reachability (used by `list_bots` scope `'all'`):
+ * - All members of the same channel (owner + direct sub-bots) can communicate via `post_channel_message`.
+ * - Top-level bots may also message other top-level peer bots across channels via `message_bot`.
+ * - Sub-bots cannot reach bots outside their own channel, and top-level bots cannot reach another channel's sub-bots.
  */
 export function canBotMessageTarget(
   senderBotId: string,
@@ -373,6 +483,22 @@ export function canBotMessageTarget(
     }
   }
   return { allowed: true }
+}
+
+/**
+ * Format a durable owner inbox wake prompt when a sub-bot settles a turn on the channel.
+ * Carries channel/event sequence metadata and instructs the owner to call `read_channel`
+ * without duplicating the canonical settlement summary outside the channel stream.
+ */
+export function formatChannelSettleWakeText(input: {
+  channelId: string
+  channelSeq: number
+  childId: string
+  childName: string
+  status: 'completed' | 'error'
+}): string {
+  const outcome = input.status === 'error' ? 'ended with an error' : 'finished its turn'
+  return `Channel update (channel ${input.channelId}, seq #${input.channelSeq}): sub-bot "${input.childName}" (${input.childId}) ${outcome}. Call read_channel to read the bot.turn.settled event and catch up on channel activity.`
 }
 
 /** Format a bounded summary notification sent to a parent bot when a child finishes a run. */
@@ -661,7 +787,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: false,
     promptSnippet: 'List channel members (owner/sub-bots) or messageable top-level peer bots and their status',
     description:
-      'List bots visible to this caller by scope: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots for top-level callers; same-channel peers for sub-bots with zero cross-channel discovery), or "all" (all messageable bots). Shows ID, name, role, running/idle state, waiting-approval tag, unread count, and last message.',
+      'List bots visible to this caller by scope: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Shows ID, name, role, running/idle state, waiting-approval tag, unread count, and last message.',
     parameters: {
       type: 'object',
       properties: {

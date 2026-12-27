@@ -1367,10 +1367,10 @@ describe('correlation/causation lineage propagation across inbox, message_bot, s
                 }
               }
               if (msg.includes('DELEGATE_TO_SUB') && subBotId) {
-                const msgBotTool = opts.customTools?.find((t) => t.name === 'message_bot')
-                if (msgBotTool) {
-                  emitEv({ type: 'tool_start', id: 'tc-msg-sub', name: 'message_bot', summary: 'WorkerSub' })
-                  const res = await msgBotTool.execute({ botId: subBotId, text: 'Do sub task and report back' })
+                const postChTool = opts.customTools?.find((t) => t.name === 'post_channel_message')
+                if (postChTool) {
+                  emitEv({ type: 'tool_start', id: 'tc-msg-sub', name: 'post_channel_message', summary: 'WorkerSub' })
+                  const res = await postChTool.execute({ botId: subBotId, text: 'Do sub task and report back' })
                   emitEv({ type: 'tool_end', id: 'tc-msg-sub', isError: Boolean(res.isError), output: res.text })
                 }
               }

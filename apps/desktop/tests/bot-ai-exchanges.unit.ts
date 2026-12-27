@@ -1199,6 +1199,19 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(tSubBot.originLabel).toBe('Sub-bot Research Worker')
     expect(tSubBot.label).toBe('Sub-bot settle wake')
 
+    const chSettleMsgs = msg([
+      {
+        role: 'user',
+        content:
+          '[System message (Channel · Research Worker) — channel bot-owner seq 9:]\n\nChannel update (channel bot-owner, seq #9): sub-bot "Research Worker" (bot-sub) finished its turn. Call read_channel to read the bot.turn.settled event and catch up on channel activity.',
+      },
+    ])
+    const tChSettle = deriveBotAiExchangeTrigger({ source: 'chat', messages: chSettleMsgs })
+    expect(tChSettle.kind).toBe('system')
+    expect(tChSettle.originKind).toBe('channel-settle')
+    expect(tChSettle.originLabel).toBe('Channel · Research Worker')
+    expect(tChSettle.label).toBe('Channel settle wake')
+
     const botMsgs = msg([
       { role: 'user', content: '[Message from bot "Reviewer Bot" (id: bot-rev, hop 1/5):]\n\nPlease inspect PR #42.' },
     ])

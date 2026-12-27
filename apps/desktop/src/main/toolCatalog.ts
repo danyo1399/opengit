@@ -445,6 +445,8 @@ export interface BuildBotSessionToolSetOptions {
   shellTool?: AiWindowsShellTool
   /** Whether to include built-in sandbox descriptors if not already registered on this catalog instance. */
   includeBuiltinSandbox?: boolean
+  /** Optional tool names to omit from this bot session's active/readOnly/custom tool lists (e.g. `message_bot` for sub-bots). */
+  excludeTools?: ReadonlySet<string>
 }
 
 export function evaluateRegisteredToolPolicy(
@@ -1029,15 +1031,18 @@ export class ToolCatalog {
       }
     }
 
+    const excluded = options.excludeTools
     if (!hasBuiltinSandbox && options.includeBuiltinSandbox) {
       const normalActiveSet = sandboxNormalActiveTools(options.shellTool ?? effectivePiShellTool(undefined))
       for (const name of SANDBOX_BUILTIN_TOOL_NAMES) {
+        if (excluded?.has(name)) continue
         if (normalActiveSet.has(name)) activeTools.push(name)
         if (SANDBOX_READ_ONLY_SET.has(name)) readOnlyTools.push(name)
       }
     }
 
     for (const entry of allEntries.values()) {
+      if (excluded?.has(entry.name)) continue
       if (entry.kind === 'custom' && !entry.botEligible) continue
       if (entry.activeInNormal) activeTools.push(entry.name)
       if (entry.activeInReadOnly) readOnlyTools.push(entry.name)

@@ -446,6 +446,12 @@ export type DeliverUserNotificationResult =
 export interface CreateCommunicationBotToolsOptions {
   dispatchMessage: (input: {
     senderBotId: string
+    targetBotId: string
+    text: string
+    attachments?: readonly unknown[]
+  }) => Promise<DispatchBotMessageResult>
+  postChannelMessage?: (input: {
+    senderBotId: string
     targetBotId?: string
     mention?: string
     text: string
@@ -463,9 +469,38 @@ export interface CreateCommunicationBotToolsOptions {
   }) => Promise<DeliverUserNotificationResult>
 }
 
-export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot', 'read_channel', 'notify_user']
+export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = [
+  'message_bot',
+  'post_channel_message',
+  'read_channel',
+  'notify_user',
+]
 
-/** Build the `message_bot` tool registered under category `'communication'`. */
+const ATTACHMENT_ITEMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    attachmentId: {
+      type: 'string',
+      description: 'UUID of an existing attachment in the sender bot’s store.',
+    },
+    path: {
+      type: 'string',
+      description: 'Absolute or sender-home-relative path to a local file.',
+    },
+    name: {
+      type: 'string',
+      description: 'Optional display filename override for the recipient message.',
+    },
+    store: {
+      type: 'boolean',
+      description:
+        'True (default) copies into the recipient bot’s durable Attachments store (deduped); false delivers a path-only reference without adding a recipient list row.',
+    },
+  },
+  additionalProperties: false,
+} as const
+
+/** Build the `message_bot` tool registered under category `'communication'` (top-level peer bots only). */
 export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
   return {
     name: 'message_bot',
@@ -475,26 +510,21 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Send a message to a channel member by @<name> mention or botId (or to a top-level peer bot) and wake it to run headless',
+      'Send a message to another top-level peer bot across channels by botId and wake it to run headless (top-level bots only; use post_channel_message for sub-bots)',
     description:
-      'Send a message (and optionally 1–20 file attachments) to another bot and wake it to run headless. Inside your flat channel, address a member with mention: "@<name>" (or include @<name> in text, or pass explicit botId); all channel members (owner and direct sub-bots) can mention each other symmetrically. One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds). Top-level bots may also message other top-level peers across channels by botId (kept outside the channel stream). Use list_bots (scope: "channel", "peers", or "all") to discover bot IDs and names. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a message (and optionally 1–20 file attachments) to another top-level peer bot in a separate channel by botId and wake it to run headless. Top-level peer messaging only: sub-bots cannot call message_bot, and message_bot rejects sub-bot targets. To communicate with sub-bots or other members of your flat channel, use post_channel_message instead. Use list_bots (scope: "peers" or "all") to discover top-level peer bot IDs. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Explicit target bot ID (canonical identity; required for cross-channel top-level peers or disambiguating duplicate names; may also accept "@<name>" for same-channel mentions).',
-        },
-        mention: {
-          type: 'string',
-          description:
-            'Optional same-channel recipient addressed by "@<name>" (resolved at send time against current channel members).',
+            'Target top-level peer bot ID (cannot target sub-bots; use post_channel_message for channel members).',
         },
         text: {
           type: 'string',
           description:
-            'The message text to send (may include @<name> when botId and mention are omitted; may be empty only when attachments and a target are provided).',
+            'The message text to send (may be empty only when attachments are provided).',
         },
         attachments: {
           type: 'array',
@@ -502,36 +532,153 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           maxItems: MAX_ATTACHMENTS,
           description:
             'Optional 1–20 attachments resolved on the recipient side (each with attachmentId XOR path, optional name, and store default true).',
-          items: {
-            type: 'object',
-            properties: {
-              attachmentId: {
-                type: 'string',
-                description: 'UUID of an existing attachment in the sender bot’s store.',
-              },
-              path: {
-                type: 'string',
-                description: 'Absolute or sender-home-relative path to a local file.',
-              },
-              name: {
-                type: 'string',
-                description: 'Optional display filename override for the recipient message.',
-              },
-              store: {
-                type: 'boolean',
-                description:
-                  'True (default) copies into the recipient bot’s durable Attachments store (deduped); false delivers a path-only reference without adding a recipient list row.',
-              },
-            },
-            additionalProperties: false,
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
+      },
+      required: ['botId', 'text'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('message_bot', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { delivered: false, aborted: true }, isError: true }
+      }
+      const params = asRecord(args)
+      const rawBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
+      const rawMention = typeof params.mention === 'string' ? params.mention.trim() : ''
+      const text = typeof params.text === 'string' ? params.text.trim() : ''
+      const hasAttachmentsParam = params.attachments !== undefined
+      if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
+        return {
+          text: 'Invalid attachments parameter: expected an array of attachment objects.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const attachments = Array.isArray(params.attachments) ? params.attachments : undefined
+      if (hasAttachmentsParam && attachments && attachments.length === 0) {
+        return {
+          text: 'Provide at least one attachment when passing the attachments array, or omit it.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (rawMention || rawBotId.startsWith('@')) {
+        return {
+          text: 'message_bot is for top-level peer bots by botId only. Use post_channel_message for @<name> channel mentions.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (!rawBotId) {
+        return {
+          text: 'Provide a non-empty target top-level peer botId.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (!text && (!attachments || attachments.length === 0)) {
+        return {
+          text: 'Provide non-empty message text (or attachments).',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const result = await options.dispatchMessage({
+        senderBotId: ctx.botId,
+        targetBotId: rawBotId,
+        text,
+        ...(attachments?.length ? { attachments } : {}),
+      })
+
+      if (!result.ok) {
+        return {
+          text: result.reason,
+          details: {
+            delivered: false,
+            code: result.code,
+            reason: result.reason,
+            ...(result.candidates ? { candidates: result.candidates } : {}),
           },
+          isError: true,
+        }
+      }
+
+      const deliveryMode = result.queued ? 'queued behind its active run' : 'delivered and woke the target bot'
+      const attNote =
+        result.attachmentCount && result.attachmentCount > 0
+          ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
+          : ''
+      return {
+        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        details: {
+          delivered: true,
+          targetBotId: result.targetBotId,
+          targetBotName: result.targetBotName,
+          chain: result.chain,
+          queued: result.queued,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
+          ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
+        },
+      }
+    },
+  }
+}
+
+/** Build the `post_channel_message` tool registered under category `'communication'` (channel-only family messaging). */
+export function createPostChannelMessageTool(options: {
+  postChannelMessage: NonNullable<CreateCommunicationBotToolsOptions['postChannelMessage']>
+}): BotTool {
+  return {
+    name: 'post_channel_message',
+    label: 'Post channel message',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet:
+      'Post a message to your flat bot channel addressing a member by @<name> mention (or same-channel botId) and wake them',
+    description:
+      'Post a message (and optionally 1–20 file attachments) to your flat bot channel, appending a canonical message.posted event and durably waking the mentioned channel member with channel/sequence metadata so it can catch up via read_channel. This is the sole bot-to-bot messaging tool for all channel members (owner ↔ sub-bot and sub-bot ↔ sub-bot). Address a channel member via mention: "@<name>", inline @<name> in text, or same-channel botId (for disambiguating duplicate names). One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds; targets outside your channel are rejected). Use list_bots (scope: "channel") to discover channel members. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a channel message, answer once directly rather than continuing a loop.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mention: {
+          type: 'string',
+          description:
+            'Same-channel recipient addressed by "@<name>" (resolved at send time against current channel members).',
+        },
+        botId: {
+          type: 'string',
+          description:
+            'Optional explicit same-channel target bot ID (canonical identity for disambiguating duplicate names; may also accept "@<name>").',
+        },
+        text: {
+          type: 'string',
+          description:
+            'The message text to post to the channel (may include @<name> when mention and botId are omitted; may be empty only when attachments and a target are provided).',
+        },
+        attachments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ATTACHMENTS,
+          description:
+            'Optional 1–20 attachments resolved on the recipient side (each with attachmentId XOR path, optional name, and store default true).',
+          items: ATTACHMENT_ITEMS_SCHEMA,
         },
       },
       required: ['text'],
       additionalProperties: false,
     },
     summarize(args) {
-      return toolSummary('message_bot', args)
+      return toolSummary('post_channel_message', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -566,13 +713,13 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       }
       if (!rawBotId && !rawMention && !text.includes('@')) {
         return {
-          text: 'Provide a target botId, mention ("@<name>"), or include an @<name> mention in text.',
+          text: 'Provide a same-channel mention ("@<name>"), botId, or include an @<name> mention in text.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
       }
 
-      const result = await options.dispatchMessage({
+      const result = await options.postChannelMessage({
         senderBotId: ctx.botId,
         ...(rawBotId ? { targetBotId: rawBotId } : {}),
         ...(rawMention ? { mention: rawMention } : {}),
@@ -603,7 +750,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           ? `, channel seq #${result.channelSeq}`
           : ''
       return {
-        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}${channelNote}).`,
+        text: `Channel message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}${channelNote}).`,
         details: {
           delivered: true,
           targetBotId: result.targetBotId,
@@ -752,7 +899,7 @@ export function createNotifyUserTool(options: {
     promptSnippet:
       'Post a durable notification card for the user in this bot’s chat, desktop notification bell, and subscribed Remote Web devices (not for messaging other bots)',
     description:
-      'Send a durable, user-visible notification card into this bot’s own chat window, the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open), and enrolled Remote Web push devices (when push is not false and at least one device is subscribed). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Pass push: false for quiet chat/desktop-only notifications. Use this to notify the logged-in user directly; use message_bot to message another bot instead.',
+      'Send a durable, user-visible notification card into this bot’s own chat window, the Desktop notification bell (plus an OS alert when system notifications are enabled and this chat is not open), and enrolled Remote Web push devices (when push is not false and at least one device is subscribed). Sends as the calling bot’s identity without messaging or waking other bots and without starting a new turn. Pass push: false for quiet chat/desktop-only notifications. Use this to notify the logged-in user directly; use post_channel_message to message members of your channel (or message_bot for top-level peer bots) instead.',
     parameters: {
       type: 'object',
       properties: {
@@ -854,12 +1001,15 @@ export function createNotifyUserTool(options: {
   }
 }
 
-/** Register bot communication tools (`message_bot`, `read_channel`, and `notify_user`) into `registry`. */
+/** Register bot communication tools (`message_bot`, `post_channel_message`, `read_channel`, and `notify_user`) into `registry`. */
 export function registerCommunicationBotTools(
   registry: BotToolRegistry,
   options: CreateCommunicationBotToolsOptions,
 ): void {
   registry.register(createMessageBotTool(options))
+  if (options.postChannelMessage) {
+    registry.register(createPostChannelMessageTool({ postChannelMessage: options.postChannelMessage }))
+  }
   if (options.readChannel) {
     registry.register(createReadChannelTool({ readChannel: options.readChannel }))
   }

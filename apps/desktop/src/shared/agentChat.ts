@@ -1165,6 +1165,16 @@ export function toolSummary(tool: string, args: unknown): string {
       return [skill, script].filter(Boolean).join(' · ')
     }
     case 'message_bot': {
+      const target = text('botId')
+      const body = text('text').replace(/\s+/g, ' ').trim()
+      const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
+      const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      if (target && snippet) return `to ${target}: ${snippet}${attSuffix}`
+      if (target && attSuffix) return `to ${target}${attSuffix}`
+      return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
+    }
+    case 'post_channel_message': {
       const target = text('mention') || text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
@@ -1463,8 +1473,10 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const full = parts.join('\n\n')
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
-    case 'message_bot': {
-      const target = text('mention').trim() || text('botId').trim()
+    case 'message_bot':
+    case 'post_channel_message': {
+      const target =
+        tool === 'post_channel_message' ? text('mention').trim() || text('botId').trim() : text('botId').trim()
       const body = text('text').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments : []
       const attLines = atts

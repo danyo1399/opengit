@@ -10,6 +10,7 @@
  */
 import { existsSync, promises as fs } from 'node:fs'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { chromium, type Browser } from 'playwright-core'
@@ -21,6 +22,8 @@ import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import { cleanupFixtures, createFixture } from './fixture'
 import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
+
+const require = createRequire(import.meta.url)
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -39,6 +42,7 @@ interface RecordedChatRequest {
   system: string
   messages: Array<{ role: string; text: string }>
   lastUser: string
+  tools: string[]
 }
 
 type FakeAiReply =
@@ -77,6 +81,7 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiReply
       }
       const parsed = JSON.parse(raw) as {
         messages?: Array<{ role?: string; content?: unknown }>
+        tools?: Array<{ function?: { name?: string }; name?: string }>
         stream?: boolean
       }
       const msgs = (parsed.messages ?? []).map((m) => ({
@@ -88,10 +93,14 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiReply
         .map((m) => m.text)
         .join('\n')
       const userMsgs = msgs.filter((m) => m.role === 'user')
+      const tools = (parsed.tools ?? [])
+        .map((t) => t.function?.name ?? t.name ?? '')
+        .filter((name): name is string => Boolean(name))
       const record: RecordedChatRequest = {
         system,
         messages: msgs,
         lastUser: userMsgs.at(-1)?.text ?? '',
+        tools,
       }
       requests.push(record)
       const rawReply = reply(record)
@@ -169,21 +178,35 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
     let toolSeq = 0
+    const analystOfferedToolSets: string[][] = []
+    const ownerOfferedToolSets: string[][] = []
+    let ownerSawAnalystSummaryViaReadChannel = false
     const endpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (req.system.includes('You are "Channel Owner"')) {
+        ownerOfferedToolSets.push([...req.tools])
         if (last?.role === 'tool') {
+          if (last.text.includes('ANALYST_SETTLE_TOKEN_42')) {
+            ownerSawAnalystSummaryViaReadChannel = true
+            return 'Owner acknowledged Analyst completion.'
+          }
           return 'Dispatched mention to Analyst.'
         }
-        if (req.lastUser.includes('ANALYST_SETTLE_TOKEN_42')) {
-          return 'Owner acknowledged Analyst completion.'
+        if (req.lastUser.includes('Call read_channel')) {
+          toolSeq++
+          return {
+            type: 'tool_call',
+            id: `call-owner-read-${toolSeq}`,
+            name: 'read_channel',
+            args: {},
+          }
         }
         if (req.lastUser.includes('Ask Analyst')) {
           toolSeq++
           return {
             type: 'tool_call',
             id: `call-mention-${toolSeq}`,
-            name: 'message_bot',
+            name: 'post_channel_message',
             args: {
               mention: '@Analyst',
               text: 'CHANNEL_TASK_TOKEN_77: review release checklist.',
@@ -192,6 +215,7 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
         }
       }
       if (req.system.includes('You are "Analyst"')) {
+        analystOfferedToolSets.push([...req.tools])
         if (last?.role === 'tool') {
           return 'ANALYST_SETTLE_TOKEN_42: release checklist verified.'
         }
@@ -257,6 +281,38 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       timeout: 15_000,
     })
 
+    // Verify sub-bot NEVER received message_bot in offered tools and used channel-only communication,
+    // while owner received channel tools + peer message_bot and caught up via read_channel (with no direct sub-bot-settle summary).
+    expect(ownerSawAnalystSummaryViaReadChannel).toBe(true)
+    expect(ownerOfferedToolSets.length).toBeGreaterThan(0)
+    expect(ownerOfferedToolSets[0]).toContain('post_channel_message')
+    expect(ownerOfferedToolSets[0]).toContain('read_channel')
+    expect(ownerOfferedToolSets[0]).toContain('message_bot')
+
+    expect(analystOfferedToolSets.length).toBeGreaterThan(0)
+    for (const offered of analystOfferedToolSets) {
+      expect(offered).not.toContain('message_bot')
+      expect(offered).toContain('post_channel_message')
+      expect(offered).toContain('read_channel')
+    }
+
+    const sqlite = require('node:sqlite') as {
+      DatabaseSync: new (file: string) => {
+        prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }
+        close: () => void
+      }
+    }
+    const checkDb = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const ownerRows = checkDb.prepare('SELECT role, payload FROM bot_messages WHERE bot_id = ?').all(ownerId)
+      expect(ownerRows.some((r) => String(r.payload).includes('sub-bot-settle'))).toBe(false)
+      const sysWake = ownerRows.find((r) => r.role === 'system' && String(r.payload).includes('channel-settle'))
+      expect(sysWake).toBeDefined()
+      expect(String(sysWake!.payload)).not.toContain('ANALYST_SETTLE_TOKEN_42')
+    } finally {
+      checkDb.close()
+    }
+
     // 3. Open the Channel sub-view from the root bot header button.
     await page.getByTestId('bot-channel-toggle').click()
     await page.getByTestId('bot-channel-view').waitFor()
@@ -296,13 +352,14 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('bot-channel-search').fill('')
     await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(5)
 
-    // 5. Clicking Analyst opens its individual read-only/debug transcript drawer.
+    // 5. Clicking Analyst opens its individual read-only/debug transcript drawer showing channel-only activity (no message_bot).
     const analystParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${analystId}"]`)
     await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
     const drawer = page.getByTestId('bot-channel-transcript-drawer')
     await drawer.waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Analyst')
     await expect.poll(async () => (await drawer.textContent()) ?? '').toContain('ANALYST_SETTLE_TOKEN_42')
+    expect((await drawer.textContent()) ?? '').not.toContain('message_bot')
     await drawer.getByTestId('bot-channel-drawer-close').click()
     await expect.poll(() => page.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
 

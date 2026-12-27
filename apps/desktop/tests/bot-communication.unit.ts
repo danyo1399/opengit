@@ -370,7 +370,8 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(msgTool.description).toMatch(/hop limit/i)
     expect(msgTool.description).toMatch(/cycle detection/i)
     expect(msgTool.description).toMatch(/hourly per-bot budget/i)
-    expect(msgTool.description).toMatch(/all channel members/i)
+    expect(msgTool.description).toMatch(/top-level peer/i)
+    expect(msgTool.description).toMatch(/post_channel_message/i)
 
     const replyPrompt = renderBotPersonaPrompt({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },

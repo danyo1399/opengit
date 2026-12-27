@@ -1173,13 +1173,12 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       writeFileSync(path.join(dataDir, 'bots.sqlite'), 'NOT_A_VALID_SQLITE_DATABASE_HEADER')
     }
     const eventBus = createEventBus()
-    let traceSinkRef: AiExchangeTraceSink | null = null
-    let beforeToolCallRef: ((call: { toolCallId: string; toolName: string; input: unknown }) => Promise<{ block: true; reason: string } | undefined>) | null = null
-    let sessionListener: ((event: AgentChatSessionEvent) => void) | null = null
     let activeToolNames = ['read', 'write', 'bash', 'list_skills', 'get_skill', 'run_skill_script', 'mcp__docs__search']
     let nextPromptRunner: ((ctx: {
+      botId: string
+      sessionOptions: Parameters<AiBackend['createChatSession']>[0]
       emit: (ev: AgentChatSessionEvent) => void
-      beforeToolCall: NonNullable<typeof beforeToolCallRef>
+      beforeToolCall: Parameters<AiBackend['createChatSession']>[0]['beforeToolCall']
       traceSink: AiExchangeTraceSink
     }) => Promise<void>) | null = null
 
@@ -1218,29 +1217,32 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       }),
       syncSettings: async () => undefined,
       createChatSession: async (sessionOpts) => {
-        traceSinkRef = sessionOpts.traceSink ?? null
-        beforeToolCallRef = sessionOpts.beforeToolCall
+        const localTraceSink = sessionOpts.traceSink ?? null
+        const localBeforeToolCall = sessionOpts.beforeToolCall
+        let localListener: ((event: AgentChatSessionEvent) => void) | null = null
         const handle: AgentChatSessionHandle = {
           model: { provider: 'openai', providerName: 'OpenAI', id: 'gpt-test', name: 'GPT Test', images: false, reasoning: false },
           reasoningEffort: 'off',
           isStreaming: false,
           subscribe(listener) {
-            sessionListener = listener
+            localListener = listener
             return () => {
-              sessionListener = null
+              localListener = null
             }
           },
           prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
           getActiveToolNames: () => [...activeToolNames],
           async prompt() {
-            if (nextPromptRunner && sessionListener && beforeToolCallRef && traceSinkRef) {
+            if (nextPromptRunner && localListener && localTraceSink) {
               await nextPromptRunner({
-                emit: sessionListener,
-                beforeToolCall: beforeToolCallRef,
-                traceSink: traceSinkRef,
+                botId: sessionOpts.sessionId ?? '',
+                sessionOptions: sessionOpts,
+                emit: localListener,
+                beforeToolCall: localBeforeToolCall,
+                traceSink: localTraceSink,
               })
             }
-            sessionListener?.({ type: 'settled', aborted: false })
+            localListener?.({ type: 'settled', aborted: false })
             activeSettledResolve?.()
             activeSettledResolve = null
           },
@@ -1640,6 +1642,122 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     } finally {
       db!.metrics.recordToolCallMetric = origRecordTool
     }
+  })
+
+  it('records sub-bot message_bot as not offered and blocked when attempted, while tracking post_channel_message normally', async () => {
+    const harness = createInstrumentedBotsHarness()
+    const nowMs = Date.now()
+    const owner = await harness.bots.api.create({ name: 'Channel Owner', about: 'Root bot.' })
+    const sub = await harness.bots.api.create({ name: 'Sub Worker', about: 'Child bot.', parentBotId: owner.id })
+
+    let capturedSubOffered: string[] = []
+    harness.setPromptRunner(async ({ botId, beforeToolCall, traceSink, sessionOptions }) => {
+      const activeTools = sessionOptions.toolSet?.activeTools ?? []
+      if (botId === sub.id) {
+        capturedSubOffered = [...activeTools]
+        traceSink.recordExchange({
+          source: 'chat',
+          sessionId: sub.id,
+          provider: 'openai',
+          model: 'gpt-test',
+          api: 'openai-completions',
+          reasoningLevel: 'off',
+          status: 'ok',
+          createdAt: nowMs,
+          completedAt: nowMs + 80,
+          durationMs: 80,
+          httpStatuses: [{ attempt: 1, status: 200, at: nowMs + 70 }],
+          canonicalContext: { messages: [{ role: 'user', content: 'channel check' }] },
+          providerPayload: {},
+          response: { usage: { input: 80, output: 20, totalTokens: 100 } },
+          offeredTools: activeTools,
+        })
+
+        // 1. Sub-bot attempts message_bot -> blocked server-side and recorded as blocked!
+        const blockedRes = await beforeToolCall({
+          toolCallId: 'call-sub-msgbot',
+          toolName: 'message_bot',
+          input: { botId: owner.id, text: 'Not allowed' },
+        })
+        expect(blockedRes?.block).toBe(true)
+        traceSink.recordToolCall?.({
+          toolCallId: 'call-sub-msgbot',
+          toolName: 'message_bot',
+          startedAt: nowMs + 10,
+          completedAt: nowMs + 12,
+          durationMs: 2,
+          isError: true,
+          errorText: blockedRes?.reason,
+          provider: 'openai',
+          model: 'gpt-test',
+        })
+
+        // 2. Sub-bot uses post_channel_message -> allowed and recorded as ok!
+        const allowedRes = await beforeToolCall({
+          toolCallId: 'call-sub-postch',
+          toolName: 'post_channel_message',
+          input: { mention: '@Channel Owner', text: 'Status update via channel' },
+        })
+        expect(allowedRes?.block).toBeFalsy()
+        traceSink.recordToolCall?.({
+          toolCallId: 'call-sub-postch',
+          toolName: 'post_channel_message',
+          startedAt: nowMs + 20,
+          completedAt: nowMs + 35,
+          durationMs: 15,
+          isError: false,
+          provider: 'openai',
+          model: 'gpt-test',
+        })
+      }
+    })
+
+    await harness.promptAndWait(sub.id, 'Report status')
+
+    // message_bot is NOT offered in sub-bot toolSet, whereas post_channel_message and read_channel ARE offered.
+    expect(capturedSubOffered).not.toContain('message_bot')
+    expect(capturedSubOffered).toContain('post_channel_message')
+    expect(capturedSubOffered).toContain('read_channel')
+
+    const subToolsDash = await harness.bots.api.getToolsMetricsDashboard({
+      from: nowMs - 60_000,
+      to: nowMs + 60_000,
+      botIds: [sub.id],
+    })
+    expect(subToolsDash.degraded).toBe(false)
+    expect(subToolsDash.kpis.totalCalls).toBe(2)
+    expect(subToolsDash.kpis.okCount).toBe(1)
+    expect(subToolsDash.kpis.blockedCount).toBe(1)
+
+    const msgBotRow = subToolsDash.tools.find((r) => r.toolName === 'message_bot')
+    expect(msgBotRow).toMatchObject({
+      toolName: 'message_bot',
+      category: 'communication',
+      calls: 1,
+      okCount: 0,
+      blockedCount: 1,
+    })
+
+    const postChannelRow = subToolsDash.tools.find((r) => r.toolName === 'post_channel_message')
+    expect(postChannelRow).toMatchObject({
+      toolName: 'post_channel_message',
+      category: 'communication',
+      calls: 1,
+      okCount: 1,
+      blockedCount: 0,
+    })
+
+    // Confirm bot_turn_offered_tools recorded post_channel_message & read_channel, and NEVER recorded message_bot for the sub-bot.
+    const raw = openSqliteConnection(path.join(harness.dataDir, 'bots.sqlite'))
+    cleanups.push(() => raw.close())
+    const offeredNames = (
+      raw.prepare('SELECT tool_name FROM bot_turn_offered_tools WHERE bot_id = ?').all(sub.id) as Array<{
+        tool_name: string
+      }>
+    ).map((r) => r.tool_name)
+    expect(offeredNames).toContain('post_channel_message')
+    expect(offeredNames).toContain('read_channel')
+    expect(offeredNames).not.toContain('message_bot')
   })
 
   it('handles degraded bots.sqlite cleanly without throwing on Tools and Skills dashboard queries', async () => {
