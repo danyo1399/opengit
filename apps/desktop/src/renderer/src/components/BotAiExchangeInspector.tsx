@@ -10,7 +10,7 @@
  *   arguments, transcript tool results, usage, stop reason, errors)
  * - Complete untruncated Raw JSON views with search, copy, and JSON download.
  */
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowDownRight,
   Bot,
@@ -51,6 +51,18 @@ import { cx } from '@renderer/util/cx'
 import { fullDateTime } from '@renderer/util/format'
 
 export type InspectorTab = 'request' | 'response' | 'raw'
+
+export interface InspectorUiState {
+  tab: InspectorTab
+  search: string
+  openMap: Record<string, boolean>
+  defaultExpanded: boolean
+  earlierContextExpanded: boolean
+  helpOpen: boolean
+  scrollTop: number
+}
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 const GROUP_META: ReadonlyArray<{ group: InspectorSystemGroup; title: string; testId: string }> = [
   { group: 'system', title: 'System prompt sections', testId: 'ai-inspector-group-system' },
@@ -208,6 +220,9 @@ export interface BotAiExchangeInspectorContentProps {
   initialSearch?: string
   initialEarlierContextExpanded?: boolean
   initialHelpOpen?: boolean
+  /** Optional externally persisted UI state (keeps tab, search, cards, and body scroll across remounts). */
+  uiState?: InspectorUiState
+  onUiStateChange?: (patch: Partial<InspectorUiState>) => void
   onCopyText?: (text: string, label: string) => void
   onDownloadJson?: (filename: string, content: string) => void
   onClose?: () => void
@@ -220,19 +235,93 @@ export function BotAiExchangeInspectorContent({
   initialSearch = '',
   initialEarlierContextExpanded = false,
   initialHelpOpen = false,
+  uiState,
+  onUiStateChange,
   onCopyText,
   onDownloadJson,
   onClose,
 }: BotAiExchangeInspectorContentProps) {
-  const [tab, setTab] = useState<InspectorTab>(initialTab)
-  const [search, setSearch] = useState(initialSearch)
-  const [openMap, setOpenMap] = useState<Record<string, boolean>>({})
-  const [defaultExpanded, setDefaultExpanded] = useState(true)
-  const [earlierContextExpanded, setEarlierContextExpanded] = useState(initialEarlierContextExpanded)
-  const [helpOpen, setHelpOpen] = useState(initialHelpOpen)
+  const [localTab, setLocalTab] = useState<InspectorTab>(initialTab)
+  const [localSearch, setLocalSearch] = useState(initialSearch)
+  const [localOpenMap, setLocalOpenMap] = useState<Record<string, boolean>>({})
+  const [localDefaultExpanded, setLocalDefaultExpanded] = useState(true)
+  const [localEarlierContextExpanded, setLocalEarlierContextExpanded] = useState(initialEarlierContextExpanded)
+  const [localHelpOpen, setLocalHelpOpen] = useState(initialHelpOpen)
   const [pendingScrollMsgIdx, setPendingScrollMsgIdx] = useState<number | null>(null)
   const [highlightedMsgIdx, setHighlightedMsgIdx] = useState<number | null>(null)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const initialScrollTopRef = useRef(uiState?.scrollTop ?? 0)
+  const restoredBodyScrollRef = useRef(false)
+  const programmaticBodyScrollRef = useRef<number | null>(null)
+
+  const tab = uiState?.tab ?? localTab
+  const search = uiState?.search ?? localSearch
+  const openMap = uiState?.openMap ?? localOpenMap
+  const defaultExpanded = uiState?.defaultExpanded ?? localDefaultExpanded
+  const earlierContextExpanded = uiState?.earlierContextExpanded ?? localEarlierContextExpanded
+  const helpOpen = uiState?.helpOpen ?? localHelpOpen
+
+  const setTab = (next: InspectorTab) => {
+    if (next === tab) return
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0
+      programmaticBodyScrollRef.current = 0
+      requestAnimationFrame(() => {
+        programmaticBodyScrollRef.current = null
+      })
+    }
+    if (onUiStateChange) onUiStateChange({ tab: next, scrollTop: 0 })
+    else setLocalTab(next)
+  }
+
+  const setSearch = (next: string) => {
+    if (onUiStateChange) onUiStateChange({ search: next })
+    else setLocalSearch(next)
+  }
+
+  const setEarlierContextExpanded = (next: boolean | ((value: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(earlierContextExpanded) : next
+    if (onUiStateChange) onUiStateChange({ earlierContextExpanded: resolved })
+    else setLocalEarlierContextExpanded(resolved)
+  }
+
+  const setHelpOpen = (next: boolean | ((value: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(helpOpen) : next
+    if (onUiStateChange) onUiStateChange({ helpOpen: resolved })
+    else setLocalHelpOpen(resolved)
+  }
+
+  useIsomorphicLayoutEffect(() => {
+    const el = bodyRef.current
+    if (!el) return
+    const target = initialScrollTopRef.current
+    if (target > 0) {
+      el.scrollTop = target
+      programmaticBodyScrollRef.current = el.scrollTop
+      const frame = requestAnimationFrame(() => {
+        programmaticBodyScrollRef.current = null
+      })
+      restoredBodyScrollRef.current = true
+      return () => cancelAnimationFrame(frame)
+    }
+    restoredBodyScrollRef.current = true
+    return undefined
+  }, [])
+
+  const handleBodyScroll = () => {
+    if (!restoredBodyScrollRef.current || !bodyRef.current || !onUiStateChange) return
+    const currentTop = bodyRef.current.scrollTop
+    if (
+      programmaticBodyScrollRef.current !== null &&
+      Math.abs(currentTop - programmaticBodyScrollRef.current) <= 1
+    ) {
+      programmaticBodyScrollRef.current = null
+      return
+    }
+    programmaticBodyScrollRef.current = null
+    onUiStateChange({ scrollTop: currentTop })
+  }
 
   const parsed = useMemo(() => parseExchangeForInspector(detail), [detail])
   const trigger = parsed.trigger
@@ -343,30 +432,51 @@ export function BotAiExchangeInspectorContent({
   }
 
   const toggleCard = (id: string) => {
-    setOpenMap((current) => ({ ...current, [id]: !isOpen(id) }))
+    const nextOpenMap = { ...openMap, [id]: !isOpen(id) }
+    if (onUiStateChange) onUiStateChange({ openMap: nextOpenMap })
+    else setLocalOpenMap(nextOpenMap)
   }
 
   const expandAll = () => {
-    setDefaultExpanded(true)
-    setEarlierContextExpanded(true)
-    setOpenMap({})
+    if (onUiStateChange) {
+      onUiStateChange({ defaultExpanded: true, earlierContextExpanded: true, openMap: {} })
+    } else {
+      setLocalDefaultExpanded(true)
+      setLocalEarlierContextExpanded(true)
+      setLocalOpenMap({})
+    }
   }
 
   const collapseAll = () => {
-    setDefaultExpanded(false)
-    setEarlierContextExpanded(false)
-    setOpenMap({})
+    if (onUiStateChange) {
+      onUiStateChange({ defaultExpanded: false, earlierContextExpanded: false, openMap: {} })
+    } else {
+      setLocalDefaultExpanded(false)
+      setLocalEarlierContextExpanded(false)
+      setLocalOpenMap({})
+    }
   }
 
   const jumpToMessage = (msgIndex: number) => {
     const target = parsed.messages[msgIndex]
     if (!target) return
-    if (queryLower && !messageMatches(target)) setSearch('')
-    if (tab !== 'request') setTab('request')
-    if (splitMessages && msgIndex < trigger.newMessageStartIndex) {
-      setEarlierContextExpanded(true)
+    const nextOpenMap = { ...openMap, [target.id]: true }
+    if (onUiStateChange) {
+      const patch: Partial<InspectorUiState> = { openMap: nextOpenMap }
+      if (queryLower && !messageMatches(target)) patch.search = ''
+      if (tab !== 'request') patch.tab = 'request'
+      if (splitMessages && msgIndex < trigger.newMessageStartIndex) {
+        patch.earlierContextExpanded = true
+      }
+      onUiStateChange(patch)
+    } else {
+      if (queryLower && !messageMatches(target)) setLocalSearch('')
+      if (tab !== 'request') setLocalTab('request')
+      if (splitMessages && msgIndex < trigger.newMessageStartIndex) {
+        setLocalEarlierContextExpanded(true)
+      }
+      setLocalOpenMap(nextOpenMap)
     }
-    setOpenMap((current) => ({ ...current, [target.id]: true }))
     setHighlightedMsgIdx(msgIndex)
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
     highlightTimerRef.current = setTimeout(() => setHighlightedMsgIdx(null), 1800)
@@ -866,7 +976,7 @@ export function BotAiExchangeInspectorContent({
         </Button>
       </div>
 
-      <div className="og-ai-inspector__body">
+      <div className="og-ai-inspector__body" ref={bodyRef} onScroll={handleBodyScroll} data-testid="ai-inspector-body">
         {tab === 'request' && (
           <div className="og-ai-inspector__section-stack" data-testid="ai-inspector-request">
             {GROUP_META.map(({ group, title, testId }) => {
@@ -1297,17 +1407,26 @@ export function BotAiExchangeInspectorContent({
 export function BotAiExchangeInspectorModal({
   exchangeId,
   loadExchange,
+  uiState,
+  onUiStateChange,
+  onMissing,
   onCopyText,
   onClose,
 }: {
   exchangeId: string
   loadExchange: (exchangeId: string) => Promise<BotAiExchangeDetail | null>
+  uiState?: InspectorUiState
+  onUiStateChange?: (patch: Partial<InspectorUiState>) => void
+  /** Optional handler invoked when the exchange no longer exists (e.g. close gracefully when restoring). */
+  onMissing?: () => void
   onCopyText?: (text: string, label: string) => void
   onClose: () => void
 }) {
   const [detail, setDetail] = useState<BotAiExchangeDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const onMissingRef = useRef(onMissing)
+  onMissingRef.current = onMissing
 
   useEffect(() => {
     let cancelled = false
@@ -1318,6 +1437,10 @@ export function BotAiExchangeInspectorModal({
       .then((result) => {
         if (cancelled) return
         if (!result) {
+          if (onMissingRef.current) {
+            onMissingRef.current()
+            return
+          }
           setLoadError('This AI exchange is no longer stored (it may have been pruned or cleared).')
         } else {
           setDetail(result)
@@ -1369,7 +1492,14 @@ export function BotAiExchangeInspectorModal({
           </div>
         )}
         {!loading && detail && (
-          <BotAiExchangeInspectorContent detail={detail} onCopyText={onCopyText} onClose={onClose} />
+          <BotAiExchangeInspectorContent
+            key={detail.id}
+            detail={detail}
+            uiState={uiState}
+            onUiStateChange={onUiStateChange}
+            onCopyText={onCopyText}
+            onClose={onClose}
+          />
         )}
       </div>
     </div>

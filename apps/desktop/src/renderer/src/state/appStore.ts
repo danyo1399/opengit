@@ -22,6 +22,7 @@ import { migrateLegacyLocalStoragePins } from '@renderer/state/repoPinsMigration
 import { adoptCliAgentSession, adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
+import { useActivity } from '@renderer/state/activityStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
@@ -437,6 +438,7 @@ export const useApp = create<AppState>()((set, get) => ({
       if (migrated) repoPins = migrated
     }
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers, repoPins })
+    useActivity.getState().syncProfile(profiles.current)
     useRunningChats.getState().hydrate(runningChats)
     for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
     void useBots.getState().hydrate()
@@ -852,7 +854,13 @@ export const useApp = create<AppState>()((set, get) => ({
 
   refreshProfiles: async () => {
     try {
-      set({ profiles: await api.app.listProfiles() })
+      const profiles = await api.app.listProfiles()
+      const previousProfileId = get().profiles.current
+      set(() => ({
+        profiles,
+        ...(profiles.current !== previousProfileId ? { activityRepoPath: null } : {}),
+      }))
+      useActivity.getState().syncProfile(profiles.current)
     } catch (error) {
       toast('error', 'Could not read the profiles', errorMessage(error))
     }
@@ -861,10 +869,13 @@ export const useApp = create<AppState>()((set, get) => ({
   showActivity: () =>
     set((state) => {
       const active = state.tabs.find((tab) => tab.id === state.activeTabId)
+      const hasActivityTab = state.tabs.some((tab) => tab.id === ACTIVITY_TAB.id)
       return {
-        tabs: state.tabs.some((tab) => tab.id === ACTIVITY_TAB.id) ? state.tabs : [...state.tabs, ACTIVITY_TAB],
+        tabs: hasActivityTab ? state.tabs : [...state.tabs, ACTIVITY_TAB],
         activeTabId: ACTIVITY_TAB.id,
-        ...(active?.kind === 'repo' ? { activityRepoPath: active.repoPath } : {}),
+        ...(!hasActivityTab && !state.activityRepoPath && active?.kind === 'repo'
+          ? { activityRepoPath: active.repoPath }
+          : {}),
       }
     }),
 

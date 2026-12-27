@@ -2,6 +2,7 @@
 import type { Profile, ProfileInput } from '@shared/profiles'
 import { profileInputError } from '@shared/profiles'
 import { api, errorMessage } from '@renderer/api/client'
+import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
 import { toast } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -95,6 +96,8 @@ export async function switchProfile(profile: Profile): Promise<void> {
   if (!confirmed) return
   try {
     await api.app.switchProfile(profile.id)
+    useActivity.getState().syncProfile(profile.id)
+    useApp.getState().setActivityRepoPath(null)
   } catch (cause) {
     toast('error', 'Could not switch profile', errorMessage(cause))
   }

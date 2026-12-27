@@ -1,6 +1,7 @@
 /* The activity log: a tab listing what the app did, the newest last. */
 
 .og-activity {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -159,7 +160,7 @@
 /* AI Exchange Inspector drawer */
 
 .og-ai-inspector-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 60;
   display: flex;

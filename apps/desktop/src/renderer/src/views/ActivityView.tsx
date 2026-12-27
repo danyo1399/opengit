@@ -1,5 +1,5 @@
 /** The activity log: what the app did, and what it had git do, as it happened. */
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { Eraser, FileCode2, Search } from 'lucide-react'
 import type { ActivityEntry, ActivityScope } from '@shared/activity'
 import { activityRepoOptions, activityText } from '@shared/activity'
@@ -7,7 +7,13 @@ import { toolTooltipPreview } from '@shared/agentChat'
 import { BotAiExchangeInspectorModal } from '@renderer/components/BotAiExchangeInspector'
 import { api } from '@renderer/api/client'
 import { copyText } from '@renderer/state/actions/repository'
-import { useActivity } from '@renderer/state/activityStore'
+import {
+  DEFAULT_ACTIVITY_SCROLL,
+  activityLogKey,
+  activityScrollKey,
+  resolveActivityScope,
+  useActivity,
+} from '@renderer/state/activityStore'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
@@ -24,8 +30,25 @@ export function ActivityView() {
   const activityRepoPath = useApp((state) => state.activityRepoPath)
   const setActivityRepoPath = useApp((state) => state.setActivityRepoPath)
   const loggedRepoPaths = useActivity((state) => state.repoPaths)
+  const reposLoaded = useActivity((state) => state.reposLoaded)
   const loadRepos = useActivity((state) => state.loadRepos)
   const setViewing = useActivity((state) => state.setViewing)
+
+  const chosenScope = useActivity((state) => state.scope)
+  const setScope = useActivity((state) => state.setScope)
+  const filter = useActivity((state) => state.filter)
+  const setFilter = useActivity((state) => state.setFilter)
+  const errorsOnly = useActivity((state) => state.errorsOnly)
+  const toggleErrorsOnly = useActivity((state) => state.toggleErrorsOnly)
+  const expandedId = useActivity((state) => state.expandedId)
+  const toggleExpandedId = useActivity((state) => state.toggleExpandedId)
+  const selectedBotId = useActivity((state) => state.selectedBotId)
+  const setSelectedBotId = useActivity((state) => state.setSelectedBotId)
+  const inspector = useActivity((state) => state.inspector)
+  const openInspector = useActivity((state) => state.openInspector)
+  const updateInspectorUi = useActivity((state) => state.updateInspectorUi)
+  const closeInspector = useActivity((state) => state.closeInspector)
+  const setScrollState = useActivity((state) => state.setScrollState)
 
   const openRepoTabs = tabs.filter((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')
   const repoOptions = activityRepoOptions(openRepoTabs, loggedRepoPaths)
@@ -35,8 +58,11 @@ export function ActivityView() {
     repoOptions[0]
   const repoPath = selectedOption?.repoPath
 
-  const [chosen, setChosen] = useState<ActivityScope>(repoPath ? 'repository' : 'application')
-  const scope: ActivityScope = chosen === 'bot' ? 'bot' : chosen === 'repository' && repoPath ? 'repository' : 'application'
+  const scope: ActivityScope = resolveActivityScope(chosenScope, Boolean(repoPath))
+  const logKey = activityLogKey(scope, repoPath)
+  const scrollKey = activityScrollKey(scope, repoPath, selectedBotId)
+  const isLogLoaded = useActivity((state) => Boolean(state.loadedLogs[logKey]))
+
   const entries = useActivity((state) => {
     if (scope === 'application') return state.application
     if (scope === 'bot') return state.bot
@@ -47,11 +73,10 @@ export function ActivityView() {
   })
   const load = useActivity((state) => state.load)
   const clear = useActivity((state) => state.clear)
-  const [filter, setFilter] = useState('')
-  const [errorsOnly, setErrorsOnly] = useState(false)
-  const [expandedId, setExpandedId] = useState<number | null>(null)
-  const [selectedBotId, setSelectedBotId] = useState<string>('')
-  const [inspectExchangeId, setInspectExchangeId] = useState<string | null>(null)
+
+  // Remember whether the currently open inspector was restored on mount (vs freshly clicked),
+  // so a restored exchange that was deleted/cleared while away closes gracefully.
+  const restoredInspectorIdRef = useRef<string | null>(inspector.exchangeId)
 
   const botOptions = useMemo(() => {
     if (scope !== 'bot') return []
@@ -67,14 +92,25 @@ export function ActivityView() {
   }, [scope, entries])
 
   useEffect(() => {
-    if (scope !== 'bot') setInspectExchangeId(null)
-  }, [scope])
+    if (scope !== 'bot' && inspector.exchangeId !== null) closeInspector()
+  }, [scope, inspector.exchangeId, closeInspector])
 
+  // Reconcile stale repository selection once logged repo paths have loaded.
   useEffect(() => {
-    if (selectedBotId && !botOptions.some((b) => b.id === selectedBotId)) {
+    if (!reposLoaded || !activityRepoPath) return
+    if (!repoOptions.some((option) => samePath(option.repoPath, activityRepoPath))) {
+      setActivityRepoPath(selectedOption?.repoPath ?? null)
+    }
+  }, [reposLoaded, activityRepoPath, repoOptions, selectedOption, setActivityRepoPath])
+
+  // Reconcile stale bot filter once bot entries have loaded.
+  useEffect(() => {
+    if (scope !== 'bot' || !selectedBotId) return
+    if (!isLogLoaded && entries.length === 0) return
+    if (!botOptions.some((b) => b.id === selectedBotId)) {
       setSelectedBotId('')
     }
-  }, [botOptions, selectedBotId])
+  }, [scope, isLogLoaded, entries.length, botOptions, selectedBotId, setSelectedBotId])
 
   useEffect(() => {
     setViewing(true)
@@ -86,17 +122,6 @@ export function ActivityView() {
     void load(scope, scope === 'repository' ? repoPath : undefined)
   }, [scope, repoPath, load])
 
-  // The newest is last: the list stays at its end as lines come in, unless the reader has scrolled up.
-  const list = useRef<HTMLDivElement | null>(null)
-  const atEnd = useRef(true)
-  useEffect(() => {
-    if (atEnd.current && list.current) list.current.scrollTop = list.current.scrollHeight
-  }, [entries])
-  const onScroll = () => {
-    const element = list.current
-    if (element) atEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32
-  }
-
   const words = filter.trim().toLowerCase()
   const scopedEntries =
     scope === 'bot' && selectedBotId ? entries.filter((entry) => entry.botId === selectedBotId) : entries
@@ -107,13 +132,74 @@ export function ActivityView() {
   })
   const failed = shown.filter((entry) => !entry.ok).length
 
+  // Preserve scroll offset & live-follow anchor per scope/log across unmount/remount and switches.
+  // Restore before paint once scoped entries have loaded/rendered; only auto-follow when atEnd is true.
+  const list = useRef<HTMLDivElement | null>(null)
+  const needsRestoreRef = useRef(true)
+  const lastScrollKeyRef = useRef(scrollKey)
+  const programmaticScrollTopRef = useRef<number | null>(null)
+
+  if (lastScrollKeyRef.current !== scrollKey) {
+    lastScrollKeyRef.current = scrollKey
+    needsRestoreRef.current = true
+    programmaticScrollTopRef.current = null
+  }
+
+  useLayoutEffect(() => {
+    const element = list.current
+    if (!element) return
+    const saved = useActivity.getState().scrollByLog[scrollKey] ?? DEFAULT_ACTIVITY_SCROLL
+    if (needsRestoreRef.current) {
+      if (
+        !isLogLoaded &&
+        (shown.length === 0 || (!saved.atEnd && element.scrollHeight - element.clientHeight < saved.scrollTop))
+      ) {
+        return
+      }
+      element.scrollTop = saved.atEnd ? element.scrollHeight : saved.scrollTop
+      programmaticScrollTopRef.current = element.scrollTop
+      needsRestoreRef.current = false
+      const frame = requestAnimationFrame(() => {
+        programmaticScrollTopRef.current = null
+      })
+      return () => cancelAnimationFrame(frame)
+    }
+    if (saved.atEnd) {
+      element.scrollTop = element.scrollHeight
+      programmaticScrollTopRef.current = element.scrollTop
+      const frame = requestAnimationFrame(() => {
+        programmaticScrollTopRef.current = null
+      })
+      return () => cancelAnimationFrame(frame)
+    }
+    return undefined
+  }, [scrollKey, isLogLoaded, entries, shown.length])
+
+  const onScroll = () => {
+    const element = list.current
+    if (!element || needsRestoreRef.current) return
+    if (
+      programmaticScrollTopRef.current !== null &&
+      Math.abs(element.scrollTop - programmaticScrollTopRef.current) <= 1
+    ) {
+      programmaticScrollTopRef.current = null
+      return
+    }
+    programmaticScrollTopRef.current = null
+    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+    const atEnd = maxScroll - element.scrollTop < 32
+    setScrollState(scrollKey, { scrollTop: element.scrollTop, atEnd })
+  }
+
+  const inspectExchangeId = scope === 'bot' ? inspector.exchangeId : null
+
   return (
     <div className="og-activity" data-testid="activity-view">
       <div className="og-activity__bar">
         <SegmentedControl
           label="Activity log of"
           value={scope}
-          onChange={setChosen}
+          onChange={setScope}
           options={[
             { value: 'application', label: 'Application' },
             { value: 'repository', label: 'Repository' },
@@ -165,7 +251,7 @@ export function ActivityView() {
           size="sm"
           variant={errorsOnly ? 'primary' : 'default'}
           aria-pressed={errorsOnly}
-          onClick={() => setErrorsOnly((value) => !value)}
+          onClick={toggleErrorsOnly}
           data-testid="activity-errors-only"
         >
           Errors only
@@ -182,12 +268,14 @@ export function ActivityView() {
           tip={scope === 'bot' && selectedBotId ? 'Clear this bot’s log' : 'Clear this log'}
           size="sm"
           onClick={() => {
-            setInspectExchangeId(null)
+            restoredInspectorIdRef.current = null
+            const targetBotId = scope === 'bot' && selectedBotId ? selectedBotId : undefined
+            closeInspector()
             void clear(
               scope,
-              scope === 'repository' ? repoPath : scope === 'bot' && selectedBotId ? selectedBotId : undefined,
+              scope === 'repository' ? repoPath : targetBotId,
             ).then(() => {
-              if (scope === 'bot' && selectedBotId) void load('bot')
+              if (scope === 'bot' && targetBotId) void load('bot')
             })
           }}
           data-testid="activity-clear"
@@ -213,14 +301,16 @@ export function ActivityView() {
                   isAiExchange && 'og-activity__row--exchange',
                 )}
                 data-testid="activity-entry"
+                data-entry-id={entry.id}
                 data-ok={entry.ok ? 'true' : 'false'}
                 data-ai-exchange-id={entry.aiExchangeId ?? undefined}
                 data-tip={fullDateTime(entry.at)}
                 onClick={() => {
                   if (isAiExchange && entry.aiExchangeId) {
-                    setInspectExchangeId(entry.aiExchangeId)
+                    restoredInspectorIdRef.current = null
+                    openInspector(entry.aiExchangeId)
                   } else if (expandable) {
-                    setExpandedId((current) => (current === entry.id ? null : entry.id))
+                    toggleExpandedId(entry.id)
                   }
                 }}
               >
@@ -263,8 +353,14 @@ export function ActivityView() {
         <BotAiExchangeInspectorModal
           exchangeId={inspectExchangeId}
           loadExchange={api.bots.getAiExchange}
+          uiState={inspector}
+          onUiStateChange={updateInspectorUi}
+          onMissing={restoredInspectorIdRef.current === inspectExchangeId ? closeInspector : undefined}
           onCopyText={(text, label) => void copyText(text, label)}
-          onClose={() => setInspectExchangeId(null)}
+          onClose={() => {
+            restoredInspectorIdRef.current = null
+            closeInspector()
+          }}
         />
       )}
     </div>

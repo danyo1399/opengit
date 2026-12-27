@@ -70,7 +70,7 @@ touches your own.
 | Feature | State | Evidence and notes |
 | --- | --- | --- |
 | Open, clone, initialize | **Tested** | `repository` (3 tests), from the welcome screen. |
-| Activity log | **Tested** | `activity`: opened from the status bar; each operation on the repository is listed as it happens with the time, what it was on and how long it took; a call that fails is listed with what went wrong; the application's own doings in their own log; the filter, the copy and the clearing; with the extended setting on, the calls that only read are listed too. What a call is called: `apps/desktop/tests/activity.unit.ts` (6). |
+| Activity log | **Tested** | `activity`, `activity-view-state`: opened from the status bar; each operation on the repository is listed as it happens with the time, what it was on and how long it took; a call that fails is listed with what went wrong; the application's own doings in their own log; the filter, Errors only toggle, row expansion, copy and clearing; with the extended setting on, the calls that only read are listed too. View state (selected scope, repository, bot filter, filter text, Errors only, expanded entry, per-log scroll offset and live-follow anchor, and open AI Request Inspector state) persists across tab switches within the active profile session without yanking scroll on live appends when scrolled up, reconciles stale selections gracefully, cleans up on clear/close, and resets cleanly on profile switch. Unit coverage: `apps/desktop/tests/activity.unit.ts` (6), `apps/desktop/tests/activity-store.unit.ts` (8). |
 | Background jobs | **Tested** | `jobs` (4 tests): durable SQLite-backed background jobs service (`opengit.sqlite` schema v9 `jobs` table with nullable `created_by_kind`/`created_by_bot_id`/`created_by_name` provenance columns and creator indexes, preserving v8 data and deriving legacy rows) built on the shared durable queue core (`apps/desktop/tests/jobs.unit.ts`, `apps/desktop/tests/opengit-db.unit.ts`), plus the live **Background jobs** tab opened from the View menu next to Activity log (`Running`, `Queued`, and `Recent` sections, `All · Queued · Running · Failed` filter chips, **Show internal jobs** toggle defaulting off to hide internal `workflow.advance` slices with a hidden-internal empty-state hint and non-internal `bot.command`/`routine.fire` jobs visible by default, job descriptions, creator provenance `Created by <bot>` / `Created by you` / `Created by system` with long-name tooltips and deleted-bot/legacy fallbacks, descriptive workflow targets with unique run suffixes, readable redacted workflow failure summaries with warning-tone distinction, waiting reasons for scheduled/mutex jobs, and live Cancel/Retry actions over `jobs:changed`), with cross-restart queued survival, orphaned running job recovery, and graceful shutdown requeue. |
 | Main-process event bus | **Tested** | `events` (2 tests): typed dot-namespaced main-process publish/subscribe event bus with wildcard patterns, per-topic ordered async delivery, subscriber error isolation with secret redaction, `once`/`waitFor`, bounded `recent()` inspection, opt-in SQLite durable topics and persistent `event_cursors` (`opengit.sqlite` schema v5) with restart catch-up, at-least-once cursor advancement, retention pruning, and a single explicit whitelist renderer bridge preserving existing `AppEvents` payloads (`repo:changed`, `bots:list`, `events:batch`, `jobs:changed`, etc.). Unit and bridge coverage: `apps/desktop/tests/events.unit.ts` (16 tests). |
 | Status bar | **Tested** | `status-bar` (2 tests): the activity log, the keyboard shortcuts and the about box opened from it, and the version shown; the zoom picked from its menu, which rises above the bar with the current zoom checked, stepped with `⌘=` and `⌘-`, reset from the View menu, and kept for the next start. |
@@ -323,7 +323,9 @@ rendering, and user-prompt additions breakdown with per-section character and
 estimated-token counts, structured Response view with thinking, tool calls,
 transcript tool results, usage, stop reason, and errors, complete untruncated
 Raw JSON views, in-viewer search with new/earlier match breakdown, copy, and
-JSON download), and are controlled by the **Record full AI requests and
+JSON download; open inspector exchange, tab, search, expanded/collapsed cards,
+help legend, and body scroll position persist across Activity tab switches and
+reset on explicit close, scope change, clear, or profile switch), and are controlled by the **Record full AI requests and
 responses** toggle in **Preferences › Bots › Diagnostics** (enabled by default;
 disabling suppresses new captures while preserving existing exchanges). Bots can also attach 1–20 files to their own final assistant replies
 via `bot_attach_files` (including attachment-only replies, atomic validation,
@@ -360,6 +362,11 @@ results, manual compaction helper call, Triggered-by summary cards, jump to
 triggering message, New-in-this-request vs collapsible/searchable Earlier
 context, inline help legend, inspector structured/raw views, preferences toggle,
 restart persistence, and log clear),
+`apps/desktop/tests/activity-view-state.e2e.ts` (1 test, preserving Activity log
+Bots scope, bot filter, text filter, Errors only, expanded entry, scrolled-up
+position, and open AI Request Inspector tab/search/cards/help/scroll across tab
+switches with non-yanking live appends, explicit close, clear-log cleanup, and
+profile-switch reset),
 `apps/desktop/tests/bots-routines.e2e.ts` (scheduled one-off and 5-field cron
 routines, tool creation, collapsed thinking-style trigger blocks hidden in
 simplified view, Routines sub-view toggle/Run now/delete/timezone link, dynamic
