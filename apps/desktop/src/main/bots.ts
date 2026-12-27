@@ -1271,6 +1271,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
     const rules = store.listKnowledgeForAgentsMd(record.id)
+    const skills = store.listSkillsForAgentsMd(record.id)
     return renderBotAgentsMd({
       id: record.id,
       name: overrides?.name ?? record.name,
@@ -1282,6 +1283,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       maxSubBotDepth,
       model: overrides && 'model' in overrides ? overrides.model : record.model,
       rules,
+      skills,
       userContext,
     })
   }
@@ -5193,9 +5195,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       registerRetrievalBotTools(registry, {
         getDb: ensureDb,
         getLatestMessageId: latestMessageIdFor,
-        onKnowledgeChanged: async (id, kind) => {
+        onKnowledgeChanged: async (id) => {
           broadcastKnowledge(id)
-          if (kind !== 'rule' || closed || !db) return
+          if (closed || !db) return
           const current = db.getBot(id)
           if (current) {
             await syncBotAgentsMd(current, db)
@@ -6952,6 +6954,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       broadcastKnowledge(botId)
       if (attachmentsChanged) broadcastAttachments(botId)
+      await syncBotAgentsMd(botRecord, store)
       return result.item
     },
 
@@ -6981,9 +6984,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       broadcastKnowledge(botId)
       if (removed.removedAttachments.length > 0) broadcastAttachments(botId)
-      if (!isSkill) {
-        await syncBotAgentsMd(botRecord, store)
-      }
+      await syncBotAgentsMd(botRecord, store)
       return true
     },
 
@@ -7279,9 +7280,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(sharedCatalog, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageIdForBot,
-      onKnowledgeChanged: async (id, kind) => {
+      onKnowledgeChanged: async (id) => {
         broadcastKnowledge(id)
-        if (kind !== 'rule' || closed || !db) return
+        if (closed || !db) return
         const current = db.getBot(id)
         if (current) {
           await syncBotAgentsMd(current, db)

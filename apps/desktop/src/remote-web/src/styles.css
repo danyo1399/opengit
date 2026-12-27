@@ -484,15 +484,42 @@ body,
   gap: 6px;
 }
 
+.rw-field__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .rw-field__label {
   font-size: var(--font-size-sm);
   font-weight: 600;
   color: var(--text-strong);
 }
 
+.rw-field__counter {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.rw-field__counter--over {
+  font-weight: 600;
+  color: var(--danger);
+}
+
 .rw-field__hint {
   font-size: var(--font-size-xs);
   color: var(--text-muted);
+}
+
+.rw-field__warning {
+  font-size: var(--font-size-xs);
+  color: var(--danger);
+}
+
+.rw-input--invalid {
+  border-color: var(--danger);
 }
 
 .rw-input,

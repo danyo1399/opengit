@@ -17,8 +17,8 @@ import { formatBotSearchHistorySummary } from '../shared/agentChat'
 import {
   formatAttachmentBytes,
   skillContentError,
-  skillDescriptionError,
   skillNameError,
+  validateSkillDescription,
   type BotAttachmentRecord,
   type BotKnowledgeKind,
   type BotMessagePinAttribution,
@@ -142,7 +142,7 @@ export interface CreateRetrievalBotToolsOptions {
   getLatestMessageId?: (botId?: string) => number | null
   /** Optional callback fired after rules are added, updated, or removed (compatibility hook). */
   onRulesChanged?: (botId: string) => void | Promise<void>
-  /** Optional callback fired after rules or skills change so UI panes refresh (and `AGENTS.md` refreshes for rules). */
+  /** Optional callback fired after rules or skills change so UI panes and `AGENTS.md` refresh. */
   onKnowledgeChanged?: (botId: string, kind: BotKnowledgeKind) => void | Promise<void>
   /** Optional callback fired when deleting a knowledge entry cascades stored attachments. */
   onAttachmentsRemoved?: (botId: string, attachments: BotAttachmentRecord[]) => void
@@ -1006,9 +1006,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Save or update a reusable skill (name slug, description, and Markdown instructions)',
+    promptSnippet: 'Save or update a reusable skill (name slug, ≤200-char description, and Markdown instructions)',
     description:
-      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is required (≤1024 chars) explaining when to use the skill, and content is the Markdown instructions.',
+      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions.',
     parameters: {
       type: 'object',
       properties: {
@@ -1018,7 +1018,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         },
         description: {
           type: 'string',
-          description: 'Concise description of what the skill does and when to use it (required, ≤1024 chars).',
+          description: 'Concise single-line routing summary of what the skill does and when to use it (required, ≤200 chars; rendered verbatim in AGENTS.md).',
         },
         content: {
           type: 'string',
@@ -1043,12 +1043,14 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
       const name = typeof params.name === 'string' ? params.name.trim() : ''
-      const description = typeof params.description === 'string' ? params.description.trim() : ''
+      const rawDescription = typeof params.description === 'string' ? params.description : ''
       const content = typeof params.content === 'string' ? params.content.trim() : ''
 
-      const validationError = skillNameError(name) ?? skillDescriptionError(description) ?? skillContentError(content)
-      if (validationError) {
-        return { text: validationError, details: { saved: false }, isError: true }
+      const descResult = validateSkillDescription(rawDescription)
+      const validationError =
+        skillNameError(name) ?? (descResult.ok ? undefined : descResult.error) ?? skillContentError(content)
+      if (validationError || !descResult.ok) {
+        return { text: validationError ?? 'Skill description is required.', details: { saved: false }, isError: true }
       }
 
       const explicitSource = optionalInt(params.sourceMessageId)
@@ -1056,7 +1058,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const result = getDb().upsertKnowledge(ctx.botId, {
         kind: 'skill',
         name,
-        description,
+        description: descResult.description,
         content,
         sourceMessageId,
       })

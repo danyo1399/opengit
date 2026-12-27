@@ -949,9 +949,13 @@ export interface SaveBotSkillInput {
 }
 
 export const BOT_SKILL_NAME_MAX_CHARS = 64
-export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 1024
+export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 200
 /** Agent Skills convention: lowercase ASCII letters, digits, and single internal hyphens (1–64 chars). */
 export const BOT_SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+// Disallow C0/C1 control characters (except tab, LF, CR which normalize to single spaces) and Unicode bidi overrides/isolates.
+// eslint-disable-next-line no-control-regex
+const BOT_SKILL_DESCRIPTION_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/
 
 /** Normalize a skill name for case-, whitespace-, and punctuation-insensitive lookup/upsert matching. */
 export function normalizeSkillNameKey(name: string): string {
@@ -960,6 +964,48 @@ export function normalizeSkillNameKey(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
+}
+
+/**
+ * Normalize a skill description to a trimmed single-line summary by collapsing
+ * whitespace runs (including line breaks and tabs) to single spaces.
+ */
+export function normalizeSkillDescription(description: string): string {
+  return description
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[ \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g, ' ')
+    .trim()
+}
+
+export type ValidatedSkillDescription =
+  | { ok: true; description: string }
+  | { ok: false; error: string; normalized: string }
+
+/**
+ * Validate and normalize a skill's concise single-line routing description:
+ * - collapses whitespace runs (including line breaks and tabs) to single spaces and trims
+ * - rejects remaining control characters / bidi overrides
+ * - requires non-empty text of at most `BOT_SKILL_DESCRIPTION_MAX_CHARS` (200) characters.
+ */
+export function validateSkillDescription(description: unknown): ValidatedSkillDescription {
+  if (typeof description !== 'string') {
+    return { ok: false, error: 'Skill description is required.', normalized: '' }
+  }
+  const normalized = normalizeSkillDescription(description)
+  if (BOT_SKILL_DESCRIPTION_CONTROL_PATTERN.test(description)) {
+    return { ok: false, error: 'Skill description cannot contain control characters.', normalized }
+  }
+  if (!normalized) {
+    return { ok: false, error: 'Skill description is required.', normalized: '' }
+  }
+  if (normalized.length > BOT_SKILL_DESCRIPTION_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `Skill description must be ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters or fewer (${normalized.length}/${BOT_SKILL_DESCRIPTION_MAX_CHARS}).`,
+      normalized,
+    }
+  }
+  return { ok: true, description: normalized }
 }
 
 /** Validate a skill's slug name; returns an error message or undefined. */
@@ -977,12 +1023,8 @@ export function skillNameError(name: string): string | undefined {
 
 /** Validate a skill's description; returns an error message or undefined. */
 export function skillDescriptionError(description: string): string | undefined {
-  const trimmed = description.trim()
-  if (!trimmed) return 'Skill description is required.'
-  if (trimmed.length > BOT_SKILL_DESCRIPTION_MAX_CHARS) {
-    return `Skill description must be ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters or fewer.`
-  }
-  return undefined
+  const result = validateSkillDescription(description)
+  return result.ok ? undefined : result.error
 }
 
 /** Validate a skill's markdown instructions; returns an error message or undefined. */
@@ -1005,6 +1047,11 @@ export interface BotPromptRule {
   content: string
 }
 
+export interface BotPromptSkill {
+  name: string | null
+  description: string | null
+}
+
 export const BOT_CHAT_HISTORY_FILENAME = 'chat-history.jsonl'
 
 export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
@@ -1018,6 +1065,8 @@ export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
 export const BOT_RULE_MAX_PER_BOT = 500
 export const BOT_RULE_PROMPT_MAX_ITEMS = 50
 export const BOT_RULE_PROMPT_MAX_TOKENS = 4_000
+export const BOT_SKILL_PROMPT_MAX_ITEMS = 50
+export const BOT_SKILL_PROMPT_MAX_TOKENS = 4_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
 export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 2
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
@@ -2119,6 +2168,7 @@ export interface BotAgentsMdData {
   maxSubBotDepth?: number
   model?: AiModelRef | null
   rules?: readonly BotPromptRule[]
+  skills?: readonly BotPromptSkill[]
   userContext?: UserContextSettings
 }
 
@@ -2165,7 +2215,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '',
       '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
       '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; clean with `list_rules`/`remove_rule`.',
-      '- Skills are reusable, on-demand instructions (and optional attached reference files or scripts) stored separately from rules and never listed in this file; search them with `list_skills`, load with `get_skill`, save taught repeatable procedures with `add_skill`, and remove obsolete ones with `remove_skill`.',
+      '- Skills are reusable procedures listed under `## Skills`; load full instructions and attachments with `get_skill`, search with `list_skills`, save taught procedures with `add_skill`, and remove obsolete ones with `remove_skill`.',
     ].join('\n'),
   )
   sections.push(
@@ -2215,6 +2265,10 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
   if (rulesSection) {
     sections.push(rulesSection)
+  }
+  const skillsSection = bot.skills?.length ? renderBotSkillsSection(bot.skills) : ''
+  if (skillsSection) {
+    sections.push(skillsSection)
   }
   return `${lines.join('\n')}\n\n${sections.join('\n\n')}\n`
 }
@@ -2351,8 +2405,69 @@ export function renderBotRulesSection(
 }
 
 /**
+ * Render the `## Skills` catalog section for `AGENTS.md` from pre-ordered skills,
+ * capped by both item count (default 50) and token budget (default 4,000 tokens).
+ * Included skill descriptions are rendered verbatim and never truncated; stops before
+ * any line that would exceed the budget and appends an overflow note counting that skill
+ * plus all remaining skills.
+ */
+export function renderBotSkillsSection(
+  skills: readonly BotPromptSkill[],
+  options: { maxItems?: number; maxTokens?: number; totalCount?: number } = {},
+): string {
+  const maxItems = Math.max(0, options.maxItems ?? BOT_SKILL_PROMPT_MAX_ITEMS)
+  const maxTokens = Math.max(0, options.maxTokens ?? BOT_SKILL_PROMPT_MAX_TOKENS)
+  const formattedLines = skills
+    .map((skill) => {
+      const name = (skill.name ?? '').trim()
+      if (!name) return ''
+      const description = normalizeSkillDescription(skill.description ?? '')
+      return description ? `- ${name}: ${description}` : `- ${name}`
+    })
+    .filter((line) => line.length > 0)
+  if (formattedLines.length === 0 || maxItems === 0 || maxTokens === 0) return ''
+
+  const totalCount = Math.max(formattedLines.length, Math.floor(options.totalCount ?? 0))
+  const header = '## Skills\n\n'
+  const formatNote = (omitted: number): string =>
+    `…and ${omitted} more ${omitted === 1 ? 'skill' : 'skills'}; use \`list_skills\` and \`get_skill\`.`
+  const renderCandidate = (included: readonly string[], omittedCount: number): string => {
+    const body = included.join('\n')
+    if (omittedCount > 0) {
+      const note = formatNote(omittedCount)
+      return body ? `${header}${body}\n\n${note}` : `${header}${note}`
+    }
+    return body ? `${header}${body}` : ''
+  }
+
+  // Fast path: if all skills fit within both item count and token budget, render all verbatim with no overflow note.
+  if (totalCount <= maxItems && formattedLines.length === totalCount) {
+    const full = renderCandidate(formattedLines, 0)
+    if (estimatePromptTokens(full) <= maxTokens) {
+      return full
+    }
+  }
+
+  const included: string[] = []
+  for (const line of formattedLines) {
+    if (included.length >= maxItems) break
+    const nextIncluded = [...included, line]
+    const nextOmitted = Math.max(0, totalCount - nextIncluded.length)
+    const candidate = renderCandidate(nextIncluded, nextOmitted)
+    if (estimatePromptTokens(candidate) > maxTokens) {
+      break
+    }
+    included.push(line)
+  }
+
+  const omitted = Math.max(0, totalCount - included.length)
+  if (included.length === 0 && omitted === 0) return ''
+  return renderCandidate(included, omitted)
+}
+
+/**
  * Render dynamic per-turn prompt additions (active-turn origin and system-notification guidance).
- * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` live solely in `AGENTS.md`.
+ * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live solely in `AGENTS.md`.
  */
 export function renderBotPersonaPrompt(
   bot: {

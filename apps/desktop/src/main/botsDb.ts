@@ -63,9 +63,9 @@ import {
   parseMessageQuote,
   serializeBotSettingsJson,
   skillContentError,
-  skillDescriptionError,
   skillNameError,
   validateBotAvatarEmoji,
+  validateSkillDescription,
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
   type BotAttachmentRecord,
@@ -989,6 +989,7 @@ export interface BotsDb {
     options?: { kind?: BotKnowledgeKind; query?: string; limit?: number },
   ): BotKnowledgeItem[]
   listKnowledgeForAgentsMd(botId: string): BotKnowledgeItem[]
+  listSkillsForAgentsMd(botId: string): BotKnowledgeItem[]
   getKnowledge(
     botId: string,
     options: { id?: number; name?: string; kind?: BotKnowledgeKind; touch?: boolean; now?: number },
@@ -2318,6 +2319,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListKnowledgeForAgentsMd = db.prepare(
     "SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = 'rule' ORDER BY updated_at DESC, id DESC",
   )
+  const stmtListSkillsForAgentsMd = db.prepare(
+    "SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = 'skill' ORDER BY updated_at DESC, id DESC",
+  )
   const stmtGetKnowledgeForBot = db.prepare(
     'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE id = ? AND bot_id = ?',
   )
@@ -3407,6 +3411,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     listKnowledgeForAgentsMd(botId) {
       return stmtListKnowledgeForAgentsMd.all(botId).map(rowToKnowledgeItem)
     },
+    listSkillsForAgentsMd(botId) {
+      return stmtListSkillsForAgentsMd.all(botId).map(rowToKnowledgeItem)
+    },
     getKnowledge(botId, options) {
       const kind = options.kind
       if (kind !== undefined && !isValidBotKnowledgeKind(kind)) {
@@ -3508,13 +3515,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       // Skill upsert
       const nameErr = skillNameError(input.name ?? '')
       if (nameErr) throw new Error(nameErr)
-      const descErr = skillDescriptionError(input.description ?? '')
-      if (descErr) throw new Error(descErr)
+      const descResult = validateSkillDescription(input.description ?? '')
+      if (!descResult.ok) throw new Error(descResult.error)
       const contentErr = skillContentError(input.content)
       if (contentErr) throw new Error(contentErr)
 
       const name = (input.name ?? '').trim()
-      const description = (input.description ?? '').trim()
+      const description = descResult.description
       const content = input.content.trim()
       const normalizedKey = normalizeSkillNameKey(name)
 

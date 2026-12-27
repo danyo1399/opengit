@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
+import { openSqliteConnection } from '../src/main/db/sqlite'
 import { AI_KEY, launchApp, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
@@ -334,9 +335,12 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('bot-skill-save').click()
     await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
 
-    // Skill appears in Knowledge panel (6 items total: 5 rules + 1 skill), never listed in AGENTS.md.
+    // Skill appears in Knowledge panel (6 items total: 5 rules + 1 skill) and in AGENTS.md ## Skills catalog (without instructions or attachment list).
     await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('6 items')
-    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('deploy-checklist')
+    const agentsAfterSkillCreate = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterSkillCreate).toContain('## Skills\n\n- deploy-checklist: Safe production deployment checklist\n')
+    expect(agentsAfterSkillCreate).not.toContain('Run canary smoke test')
+    expect(agentsAfterSkillCreate).not.toContain('deploy-notes.txt')
 
     // Filter chips: Skills shows only deploy-checklist, Rules shows only rules.
     await page.getByTestId('bot-knowledge-filter-skill').click()
@@ -362,6 +366,9 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await expect
       .poll(async () => await page.getByTestId('bot-knowledge-description').first().textContent())
       .toBe('Updated production deploy checklist')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(
+      '## Skills\n\n- deploy-checklist: Updated production deploy checklist\n',
+    )
 
     // Attachments panel labels the skill-owned attachment.
     await page.getByTestId('bot-attachments-toggle').click()
@@ -389,6 +396,10 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('bot-knowledge-toggle').click()
     await page.getByTestId('bot-knowledge-view').waitFor()
     await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('7 items')
+    const agentsAfterBotSkill = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterBotSkill).toContain('- bug-triage: Triage incoming GitHub issues consistently')
+    expect(agentsAfterBotSkill).toContain('- deploy-checklist: Updated production deploy checklist')
+    expect(agentsAfterBotSkill).not.toContain('Check reproduction steps')
 
     // Search FTS across All / Skills.
     await page.getByTestId('bot-knowledge-search').fill('triage')
@@ -415,6 +426,9 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await confirmSkillDialog.getByRole('button', { name: 'Remove skill' }).click()
 
     await expect.poll(async () => await page.getByTestId('bot-knowledge-item').count()).toBe(1)
+    const agentsAfterSkillDelete = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterSkillDelete).not.toContain('deploy-checklist')
+    expect(agentsAfterSkillDelete).toContain('- bug-triage: Triage incoming GitHub issues consistently')
     await page.getByTestId('bot-attachments-toggle').click()
     await page.getByTestId('bot-attachments-view').waitFor()
     await page.getByText('No attachments yet').waitFor()
@@ -836,5 +850,286 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(
       await page.getByTestId('bot-knowledge-item').filter({ hasText: 'release-guide-v2' }).count(),
     ).toBe(0)
+  })
+
+  test('renders bounded ## Skills catalog in AGENTS.md and model context without list_skills, enforces 200-char editor counter/warnings and legacy retention, and updates on bot add_skill/remove_skill', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-skill-catalog-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let capturedCatalogSystemPrompt = ''
+    const directTurnTools: string[] = []
+    let directTurnStage = 0
+    let botAddSkillDone = false
+    let botRemoveSkillDone = false
+
+    const ai = await startKnowledgeAiServer((req) => {
+      const systemPrompt = req.messages
+        .filter((m) => m.role === 'system' || m.role === 'developer')
+        .map((m) => m.text)
+        .join('\n')
+
+      if (req.lastUser.includes('Use the release skill directly')) {
+        if (directTurnStage === 0) {
+          capturedCatalogSystemPrompt = systemPrompt
+          directTurnStage = 1
+          directTurnTools.push('get_skill')
+          // Model sees ## Skills in AGENTS.md system prompt and calls get_skill directly without list_skills.
+          return {
+            type: 'tool_call',
+            id: 'call-direct-get-skill',
+            name: 'get_skill',
+            args: { name: 'release-playbook' },
+          }
+        }
+        const lastMsg = req.messages.at(-1)
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('CANARY-PLAYBOOK-STEP')) {
+          return 'Loaded release-playbook directly from AGENTS.md catalog.'
+        }
+        return 'Missing skill content.'
+      }
+
+      if (req.lastUser.includes('Add bot-managed skill')) {
+        if (!botAddSkillDone) {
+          botAddSkillDone = true
+          return {
+            type: 'tool_call',
+            id: 'call-bot-add-skill',
+            name: 'add_skill',
+            args: {
+              name: 'incident-triage',
+              description: 'Guide severity classification and escalation for incidents',
+              content: '1. Confirm impact\n2. Page on-call',
+            },
+          }
+        }
+        return 'Saved incident-triage skill.'
+      }
+
+      if (req.lastUser.includes('Remove bot-managed skill')) {
+        if (!botRemoveSkillDone) {
+          botRemoveSkillDone = true
+          return {
+            type: 'tool_call',
+            id: 'call-bot-remove-skill',
+            name: 'remove_skill',
+            args: { name: 'incident-triage' },
+          }
+        }
+        return 'Removed incident-triage skill.'
+      }
+
+      return 'OK'
+    })
+    cleanups.push(() => ai.close())
+
+    await fs.writeFile(
+      path.join(userDataDir, 'settings.json'),
+      JSON.stringify({
+        ai: {
+          providers: [
+            {
+              id: 'custom-standin',
+              kind: 'custom',
+              name: 'Stand-in',
+              api: 'openai-completions',
+              baseUrl: ai.url,
+              apiKey: AI_KEY,
+              enabled: true,
+              models: [{ id: 'knowledge-standin', name: 'Knowledge Stand-in', images: false, reasoning: false }],
+            },
+          ],
+          defaultModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatDisabledModels: [],
+        },
+      }),
+      'utf8',
+    )
+
+    app = await launchApp({ userDataDir })
+    let { page } = app
+
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-pane').waitFor()
+
+    await page.getByTestId('bots-new').click()
+    await page.getByLabel('Name').fill('Catalog Bot')
+    await page.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
+
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botId] = await fs.readdir(botsDir)
+    const agentsMdPath = path.join(botsDir, botId, 'AGENTS.md')
+
+    // Initially no skills -> ## Skills section omitted, guidance points to ## Skills and not "never listed".
+    const initialAgents = await fs.readFile(agentsMdPath, 'utf8')
+    expect(initialAgents).not.toContain('\n## Skills\n')
+    expect(initialAgents).not.toContain('never listed in this file')
+    expect(initialAgents).toContain('listed under `## Skills`')
+
+    // Open Knowledge -> New skill: verify live character counter & 200-char rejection.
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    await page.getByTestId('bot-knowledge-new-skill').click()
+    await page.getByTestId('bot-skill-editor').waitFor()
+
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('0 / 200')
+    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
+
+    await page.getByTestId('bot-skill-name').fill('release-playbook')
+    const tooLongDesc = 'x'.repeat(205)
+    await page.getByTestId('bot-skill-description').fill(tooLongDesc)
+    await page.getByTestId('bot-skill-content').fill('CANARY-PLAYBOOK-STEP: verify release build')
+
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('205 / 200')
+    await page.getByTestId('bot-skill-description-warning').waitFor()
+    await page.getByTestId('bot-skill-save').click()
+    await page.getByTestId('bot-skill-error').waitFor()
+    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('200')
+    expect(await page.getByTestId('bot-skill-editor').isVisible()).toBe(true)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('release-playbook')
+
+    // Shorten to <=200 chars -> warning clears, save succeeds, AGENTS.md updates immediately.
+    const conciseDesc = 'Verify release builds, changelog entries, and canary rollout steps'
+    await page.getByTestId('bot-skill-description').fill(conciseDesc)
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe(`${conciseDesc.length} / 200`)
+    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
+    await page.getByTestId('bot-skill-save').click()
+    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+
+    const afterCreateAgents = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterCreateAgents).toContain(`## Skills\n\n- release-playbook: ${conciseDesc}\n`)
+    expect(afterCreateAgents).not.toContain('CANARY-PLAYBOOK-STEP')
+
+    // Return to chat: verify model request context includes ## Skills entry without calling list_skills.
+    await page.getByTestId('bot-knowledge-back').click()
+    await page.getByTestId('bot-input').fill('Use the release skill directly')
+    await page.getByTestId('bot-input').press('Enter')
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Loaded release-playbook directly from AGENTS.md catalog.' })
+      .waitFor()
+    expect(capturedCatalogSystemPrompt).toContain('## Skills')
+    expect(capturedCatalogSystemPrompt).toContain(`- release-playbook: ${conciseDesc}`)
+    expect(capturedCatalogSystemPrompt).not.toContain('CANARY-PLAYBOOK-STEP')
+    expect(directTurnTools).toEqual(['get_skill'])
+
+    // Bot add_skill updates AGENTS.md; bot remove_skill removes it from AGENTS.md.
+    await page.getByTestId('bot-input').fill('Add bot-managed skill')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved incident-triage skill.' }).waitFor()
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(
+      '- incident-triage: Guide severity classification and escalation for incidents',
+    )
+
+    await page.getByTestId('bot-input').fill('Remove bot-managed skill')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Removed incident-triage skill.' }).waitFor()
+    const afterBotRemove = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterBotRemove).not.toContain('incident-triage')
+    expect(afterBotRemove).toContain(`- release-playbook: ${conciseDesc}`)
+
+    // Edit/rename and delete in UI update AGENTS.md.
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    await page
+      .getByTestId('bot-knowledge-item')
+      .filter({ hasText: 'release-playbook' })
+      .getByTestId('bot-knowledge-open')
+      .click()
+    await page.getByTestId('bot-skill-detail-edit').click()
+    await page.getByTestId('bot-skill-name').fill('release-playbook-v2')
+    await page.getByTestId('bot-skill-description').fill('Updated v2 release verification steps')
+    await page.getByTestId('bot-skill-save').click()
+    await page.getByTestId('bot-skill-detail').waitFor()
+    const afterRenameAgents = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterRenameAgents).toContain('## Skills\n\n- release-playbook-v2: Updated v2 release verification steps\n')
+    expect(afterRenameAgents).not.toContain('release-playbook:')
+
+    await page.getByTestId('bot-skill-detail-remove').click()
+    const confirmDelete = page.getByRole('dialog', { name: 'Remove skill?' })
+    await confirmDelete.waitFor()
+    await confirmDelete.getByRole('button', { name: 'Remove skill' }).click()
+    await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Skills\n')
+
+    // Close app, seed a legacy >200-char skill + 51 additional skills in bots.sqlite (52 total -> overflow of 2),
+    // then relaunch to verify startup retention, overflow note, editor legacy warning, rejection, and fix-on-save.
+    await app.close()
+    app = null
+
+    const legacyDesc = `Legacy stored summary over 200 characters: ${'L'.repeat(197)}`
+    expect(legacyDesc.length).toBe(240)
+    const db = openSqliteConnection(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const insertStmt = db.prepare(
+        `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at, last_used_at)
+         VALUES (?, 'skill', ?, ?, ?, ?, ?, ?)`,
+      )
+      for (let i = 1; i <= 51; i++) {
+        const ts = 10_000 + i
+        insertStmt.run(botId, `catalog-skill-${String(i).padStart(2, '0')}`, `Summary for skill ${i}`, `Steps ${i}`, ts, ts, ts)
+      }
+      // Insert legacy >200-char skill with newest timestamp so it appears first in AGENTS.md and Knowledge list.
+      insertStmt.run(botId, 'legacy-long-skill', legacyDesc, '# Legacy Skill\n\nStill readable.', 99_999, 99_999, 99_999)
+      db.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
+    } finally {
+      db.close()
+    }
+
+    app = await launchApp({ userDataDir })
+    page = app.page
+
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-pane').waitFor()
+
+    // Startup refresh rendered 50 whole skills (including the full legacy >200-char description) + overflow of 2.
+    await expect.poll(async () => await fs.readFile(agentsMdPath, 'utf8')).toContain('…and 2 more skills; use `list_skills` and `get_skill`.')
+    const relaunchedAgents = await fs.readFile(agentsMdPath, 'utf8')
+    expect(relaunchedAgents).toContain(`- legacy-long-skill: ${legacyDesc}`)
+    const skillSectionStart = relaunchedAgents.indexOf('## Skills\n\n')
+    const skillBullets = relaunchedAgents
+      .slice(skillSectionStart)
+      .split('\n')
+      .filter((line) => line.startsWith('- '))
+    expect(skillBullets).toHaveLength(50)
+
+    // Open bot -> Knowledge -> verify legacy skill is readable in list and detail view.
+    await page.getByTestId('bot-row').filter({ hasText: 'Catalog Bot' }).click()
+    await page.getByTestId('bot-chat-title').filter({ hasText: 'Catalog Bot' }).waitFor()
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    const legacyRow = page.getByTestId('bot-knowledge-item').filter({ hasText: 'legacy-long-skill' })
+    await legacyRow.waitFor()
+    expect(await legacyRow.getByTestId('bot-knowledge-description').textContent()).toBe(legacyDesc)
+
+    await legacyRow.getByTestId('bot-knowledge-open').click()
+    await page.getByTestId('bot-skill-detail').waitFor()
+    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(legacyDesc)
+
+    // Opening in editor shows immediate legacy >200 warning and blocks save until shortened.
+    await page.getByTestId('bot-skill-detail-edit').click()
+    await page.getByTestId('bot-skill-editor').waitFor()
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('240 / 200')
+    const legacyWarning = page.getByTestId('bot-skill-description-warning')
+    await legacyWarning.waitFor()
+    expect(await legacyWarning.textContent()).toContain('200')
+
+    await page.getByTestId('bot-skill-save').click()
+    await page.getByTestId('bot-skill-error').waitFor()
+    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('200')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-long-skill: ${legacyDesc}`)
+
+    // Shortening the legacy description clears the warning, saves cleanly, and updates AGENTS.md.
+    await page.getByTestId('bot-skill-description').fill('Shortened legacy skill summary')
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('30 / 200')
+    expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
+    await page.getByTestId('bot-skill-save').click()
+    await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
+    await page.getByTestId('bot-skill-detail').waitFor()
+    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe('Shortened legacy skill summary')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('- legacy-long-skill: Shortened legacy skill summary')
   })
 })

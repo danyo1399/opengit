@@ -847,7 +847,25 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect((await fetch(`${status.url}/api/bots/helper/attachments/att-png`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/attachments/att-png`, { method: 'DELETE', headers })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/knowledge?kind=rule&query=concise`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
-    expect((await fetch(`${status.url}/api/bots/helper/knowledge/skills`, { method: 'POST', headers, body: JSON.stringify({ name: 'deploy', description: 'Deploy steps', content: '1. Build' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/knowledge/skills`, { method: 'POST', headers, body: JSON.stringify({ name: 'deploy', description: '  Deploy\n\tsteps  ', content: '1. Build' }) })).status).toBe(200)
+    expect(bots.saveSkill).toHaveBeenCalledWith(
+      'helper',
+      expect.objectContaining({ name: 'deploy', description: 'Deploy steps', content: '1. Build' }),
+    )
+    const overLimitSkillRes = await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'too-long', description: 'x'.repeat(201), content: '1. Build' }),
+    })
+    expect(overLimitSkillRes.status).toBe(400)
+    expect(((await overLimitSkillRes.json()) as { error: string }).error).toContain('200')
+    const controlCharSkillRes = await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'bad-ctrl', description: 'bad\u0007desc', content: '1. Build' }),
+    })
+    expect(controlCharSkillRes.status).toBe(400)
+    expect(((await controlCharSkillRes.json()) as { error: string }).error).toMatch(/control/i)
     expect((await fetch(`${status.url}/api/bots/helper/knowledge/1`, { method: 'DELETE', headers })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/pins`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
     expect((await fetch(`${status.url}/api/bots/helper/pins`, { method: 'POST', headers, body: JSON.stringify({ messageId: 10, pinned: true }) })).status).toBe(200)

@@ -1666,25 +1666,28 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const toolsB = registry.buildSessionToolSet({ botId: 'bot-b', botName: 'Bot B', homeDir: dir }).customTools
     const addSkillB = toolsB.find((t) => t.name === 'add_skill')!
 
-    // Validation: invalid slug, overly long name/description, missing content.
+    // Validation: invalid slug, overly long name/description (>200), control characters, missing content.
     expect((await addSkillA.execute({ name: 'BadSlug', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: '-leading', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'trailing-', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'double--hyphen', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'a'.repeat(65), description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'ok-slug', description: '', content: 'steps' })).isError).toBe(true)
-    expect((await addSkillA.execute({ name: 'ok-slug', description: 'x'.repeat(1025), content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: '   \n\t  ', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: 'x'.repeat(201), content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: 'bad\u0007desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'ok-slug', description: 'desc', content: '   ' })).isError).toBe(true)
     expect(changes).toEqual([])
 
-    // Save skill + upsert by normalized name.
+    // Save skill (normalizing multiline/tab whitespace to single line) + upsert by normalized name.
     const saved = await addSkillA.execute({
       name: 'release-checklist',
-      description: 'Release verification workflow',
+      description: '  Release\n\tverification   workflow  ',
       content: '## Steps\n1. Run tests\n2. Tag release',
     })
     expect(saved.isError).toBeUndefined()
     expect(saved.text).toContain('Saved skill "release-checklist"')
+    expect((saved.details as { skill: { description: string } }).skill.description).toBe('Release verification workflow')
     const skillId = (saved.details as { skill: { id: number; sourceMessageId: number | null } }).skill.id
     expect((saved.details as { skill: { sourceMessageId: number | null } }).skill.sourceMessageId).toBe(42)
 
@@ -1696,6 +1699,17 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(upserted.isError).toBeUndefined()
     expect(upserted.text).toContain('Updated skill "release-checklist"')
     expect((upserted.details as { skill: { id: number } }).skill.id).toBe(skillId)
+
+    // Exact 200-char description is accepted.
+    const exact200 = 'd'.repeat(200)
+    const saved200 = await addSkillA.execute({
+      name: 'exact-200',
+      description: `  ${exact200}\n`,
+      content: 'Exact 200 steps',
+    })
+    expect(saved200.isError).toBeUndefined()
+    expect((saved200.details as { skill: { description: string } }).skill.description).toBe(exact200)
+    await removeSkillA.execute({ name: 'exact-200' })
 
     // Bot B can have its own skill with the same slug (bot-scoped unique index).
     const savedB = await addSkillB.execute({

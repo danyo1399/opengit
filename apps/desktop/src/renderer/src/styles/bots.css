@@ -2093,6 +2093,13 @@
   flex: none;
 }
 
+.og-bots__skill-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .og-bots__skill-label {
   flex: none;
   font-size: var(--font-size-xs);
@@ -2100,9 +2107,34 @@
   color: var(--text-muted);
 }
 
+.og-bots__skill-char-count {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.og-bots__skill-char-count--over {
+  font-weight: 600;
+  color: var(--danger);
+}
+
 .og-bots__skill-hint {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.og-bots__skill-field-warning {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+.og-bots__skill-input--invalid {
+  border-color: var(--danger);
+}
+
+.og-bots__skill-input--invalid:focus {
+  border-color: var(--danger);
 }
 
 .og-bots__skill-input,

@@ -19,10 +19,12 @@ import {
   X,
 } from 'lucide-react'
 import {
+  BOT_SKILL_DESCRIPTION_MAX_CHARS,
   formatAttachmentBytes,
+  normalizeSkillDescription,
   skillContentError,
-  skillDescriptionError,
   skillNameError,
+  validateSkillDescription,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
 } from '@shared/bots'
@@ -83,6 +85,14 @@ function SkillEditorForm({
     [existingAttachments, removedAttachmentIds],
   )
 
+  const normalizedDescription = useMemo(() => normalizeSkillDescription(description), [description])
+  const descriptionLength = normalizedDescription.length
+  const descriptionOverLimit = descriptionLength > BOT_SKILL_DESCRIPTION_MAX_CHARS
+  const legacyDescriptionOverLimit = useMemo(
+    () => normalizeSkillDescription(skill?.description ?? '').length > BOT_SKILL_DESCRIPTION_MAX_CHARS,
+    [skill?.description],
+  )
+
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? [])
     event.target.value = ''
@@ -110,10 +120,11 @@ function SkillEditorForm({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
+    const descResult = validateSkillDescription(description)
     const validationErr =
-      skillNameError(name) ?? skillDescriptionError(description) ?? skillContentError(content)
-    if (validationErr) {
-      setError(validationErr)
+      skillNameError(name) ?? (descResult.ok ? undefined : descResult.error) ?? skillContentError(content)
+    if (validationErr || !descResult.ok) {
+      setError(validationErr ?? 'Skill description is required.')
       return
     }
     setSaving(true)
@@ -123,7 +134,7 @@ function SkillEditorForm({
       await saveBotSkill(botId, {
         ...(skill ? { id: skill.id } : {}),
         name: name.trim(),
-        description: description.trim(),
+        description: descResult.description,
         content: content.trim(),
         ...(uploadIds.length > 0 ? { addUploadIds: uploadIds } : {}),
         ...(removedAttachmentIds.length > 0 ? { removeAttachmentIds: removedAttachmentIds } : {}),
@@ -159,17 +170,36 @@ function SkillEditorForm({
       </label>
 
       <label className="rw-field">
-        <span className="rw-field__label">Description</span>
+        <span className="rw-field__label-row">
+          <span className="rw-field__label">Description</span>
+          <span
+            className={cx('rw-field__counter', descriptionOverLimit && 'rw-field__counter--over')}
+            data-testid="bot-skill-description-count"
+          >
+            {descriptionLength} / {BOT_SKILL_DESCRIPTION_MAX_CHARS}
+          </span>
+        </span>
         <input
           type="text"
-          className="rw-input"
+          className={cx('rw-input', descriptionOverLimit && 'rw-input--invalid')}
           data-testid="bot-skill-description"
+          aria-invalid={descriptionOverLimit || undefined}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
-          placeholder="Describe what this skill does and when to use it"
-          maxLength={1024}
+          placeholder="Concise summary shown in AGENTS.md (when to use this skill)"
           disabled={saving}
         />
+        {descriptionOverLimit ? (
+          <span className="rw-field__warning" role="alert" data-testid="bot-skill-description-warning">
+            {legacyDescriptionOverLimit
+              ? `Existing description exceeds ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters (${descriptionLength}/${BOT_SKILL_DESCRIPTION_MAX_CHARS}). Shorten it to ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters or fewer to save.`
+              : `Description must be ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters or fewer (${descriptionLength}/${BOT_SKILL_DESCRIPTION_MAX_CHARS}).`}
+          </span>
+        ) : (
+          <span className="rw-field__hint">
+            Single-line summary rendered verbatim in AGENTS.md (≤{BOT_SKILL_DESCRIPTION_MAX_CHARS} chars).
+          </span>
+        )}
       </label>
 
       <label className="rw-field">

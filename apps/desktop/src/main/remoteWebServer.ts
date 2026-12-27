@@ -35,7 +35,10 @@ import {
   isValidBotId,
   isValidBotKnowledgeKind,
   sanitizeAttachmentFilename,
+  skillContentError,
+  skillNameError,
   validateBotAvatarEmoji,
+  validateSkillDescription,
   type BotAttachmentKind,
   type BotKnowledgeListOptions,
   type CreateBotInput,
@@ -2273,8 +2276,14 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
                   })()
               : undefined
           const name = typeof body.name === 'string' ? body.name : ''
-          const description = typeof body.description === 'string' ? body.description : ''
+          const rawDescription = typeof body.description === 'string' ? body.description : ''
           const content = typeof body.content === 'string' ? body.content : ''
+          const descResult = validateSkillDescription(rawDescription)
+          const validationErr =
+            skillNameError(name) ?? (descResult.ok ? undefined : descResult.error) ?? skillContentError(content)
+          if (validationErr || !descResult.ok) {
+            throw new HttpError(400, validationErr ?? 'Skill description is required.')
+          }
           const addUploadIds = Array.isArray(body.addUploadIds)
             ? body.addUploadIds.filter((item): item is string => typeof item === 'string')
             : []
@@ -2285,9 +2294,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           try {
             const saved = await options.bots.saveSkill(botId, {
               ...(id !== undefined ? { id } : {}),
-              name,
-              description,
-              content,
+              name: name.trim(),
+              description: descResult.description,
+              content: content.trim(),
               ...(staged ? { addAttachments: staged.attachments } : {}),
               ...(removeAttachmentIds.length > 0 ? { removeAttachmentIds } : {}),
             })

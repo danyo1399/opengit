@@ -202,12 +202,17 @@ agent-driven rule tools (`add_rule` with upsert deduplication and
 `remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
 (capped at 50 items and 4,000 tokens with a truncation note) into each bot's
 `AGENTS.md` `## Rules` section and refresh the file best-effort on rule
-changes, while on-demand skill tools (`list_skills`, `get_skill` with attachment
-manifest, `add_skill` with Agent Skills slug/description/content validation and
+changes, while skill tools (`list_skills`, `get_skill` with attachment
+manifest, `add_skill` with shared Agent Skills slug, single-line ≤200-char
+description normalization/validation, and content validation plus
 upsert-by-name, and `remove_skill`, audited in the activity log) store reusable
-skills (never listed in `AGENTS.md`, which carries only a short discovery
-bullet) with optional skill-owned attachments (`bot_attachments.knowledge_id`
-with cascade file cleanup); users can search, filter (`All · Rules · Skills`),
+skills whose concise descriptions render verbatim into each bot's `AGENTS.md`
+`## Skills` catalog (`updated_at DESC, id DESC`, capped at 50 skills / 4,000
+estimated tokens with whole-line inclusion and an overflow note, refreshing
+best-effort on UI, Remote Web, and bot skill mutations while keeping full
+instructions and optional skill-owned attachments in `bot_attachments.knowledge_id`
+on demand via `get_skill` with cascade file cleanup and retaining legacy >200-char
+descriptions with an editor warning until shortened); users can search, filter (`All · Rules · Skills`),
 open skills in a rendered GFM Markdown detail view (via clickable/keyboard-accessible
 skill rows or the `…` **View** action, showing description, linked attachments,
 safe Markdown rendering, **Back to Knowledge** preserving list filter/search/expanded
@@ -349,11 +354,15 @@ path-only references, `message_bot` attachments, and hard-delete-everywhere),
 `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI branch/worktree pinning persisted in main-process `repo-pins.json`, default branch override across all 4 repository/Git tools, aliases, favorites/workspaces, repo settings, and sanitized remotes across restart without an open repo tab), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
-stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (2 tests: Knowledge panel,
-rules regression, skills authoring/attachments, `list_skills` → `get_skill`
-stand-in model flow, rendered Markdown skill detail view with row-click/keyboard/`View`
-navigation, Back list-state preservation, Edit-to-detail save flow, Remove
-confirmation, and full-height skill editor layout/overflow/scroll checks), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
+stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (3 tests: Knowledge panel,
+rules regression, skills authoring/attachments, `AGENTS.md` bounded `## Skills`
+catalog rendering/overflow and model context discovery without `list_skills`,
+editor 200-char description counter/rejection and legacy long-description
+retention/warning, bot `add_skill`/`remove_skill` `AGENTS.md` refresh,
+`list_skills` → `get_skill` stand-in model flow, rendered Markdown skill detail
+view with row-click/keyboard/`View` navigation, Back list-state preservation,
+Edit-to-detail save flow, Remove confirmation, and full-height skill editor
+layout/overflow/scroll checks), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
 `apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),

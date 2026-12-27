@@ -16,6 +16,9 @@ import {
 import {
   BOT_RULE_MAX_PER_BOT,
   BOT_RULE_PROMPT_MAX_TOKENS,
+  BOT_SKILL_DESCRIPTION_MAX_CHARS,
+  BOT_SKILL_PROMPT_MAX_ITEMS,
+  BOT_SKILL_PROMPT_MAX_TOKENS,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botInitials,
   botMessagePreview,
@@ -31,13 +34,17 @@ import {
   isValidBotId,
   makeQuoteExcerpt,
   normalizeBotSettings,
+  normalizeSkillDescription,
   parseBotAgentsMd,
   parseBotSettingsJson,
   parseMessageQuote,
   renderBotAgentsMd,
   renderBotRulesSection,
+  renderBotSkillsSection,
   renderBotPersonaPrompt,
   serializeBotSettingsJson,
+  skillDescriptionError,
+  validateSkillDescription,
   type BotCompactionResult,
   type MessageQuote,
 } from '../src/shared/bots'
@@ -370,6 +377,12 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('issues/docs/attachments')
     expect(rendered).toContain('never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure)')
     expect(rendered).toContain('Listed under `## Rules`; clean with `list_rules`/`remove_rule`.')
+    expect(rendered).toContain('listed under `## Skills`')
+    expect(rendered).toContain('`get_skill`')
+    expect(rendered).toContain('`list_skills`')
+    expect(rendered).toContain('`add_skill`')
+    expect(rendered).toContain('`remove_skill`')
+    expect(rendered).not.toContain('never listed in this file')
     expect(rendered).not.toContain('remember durable context')
     expect(rendered).not.toContain('project decisions')
 
@@ -5124,7 +5137,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     expect(() => db.verifyFtsIntegrity()).not.toThrow()
   })
 
-  it('renders AGENTS.md with rules only (never skills) plus skills guidance bullet, supports saveSkill attachments and cascade delete, and keeps knowledge-linked attachments during unlinked cleanup', async () => {
+  it('renders AGENTS.md with ## Skills catalog and skills guidance bullet, supports saveSkill attachments and cascade delete, and keeps knowledge-linked attachments during unlinked cleanup', async () => {
     const dataDir = await makeTempDir('opengit-bot-skills-mgr-')
     const fixtureFile = path.join(dataDir, 'guide.txt')
     await fs.writeFile(fixtureFile, 'Deploy checklist reference content', 'utf8')
@@ -5156,6 +5169,9 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     expect(initialAgentsMd).toContain('get_skill')
     expect(initialAgentsMd).toContain('add_skill')
     expect(initialAgentsMd).toContain('remove_skill')
+    expect(initialAgentsMd).toContain('## Skills')
+    expect(initialAgentsMd).not.toContain('never listed in this file')
+    expect(initialAgentsMd).not.toContain('\n## Skills\n')
 
     const writesBeforeSkill = writeCount
     const saved = await mgr.api.saveSkill(bot.id, {
@@ -5166,9 +5182,12 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     })
     expect(saved.kind).toBe('skill')
     expect(saved.name).toBe('deploy-runbook')
-    // Skill changes broadcast bots:knowledge but MUST NOT rewrite AGENTS.md.
-    expect(writeCount).toBe(writesBeforeSkill)
-    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('deploy-runbook')
+    // Skill creation refreshes AGENTS.md with the ## Skills catalog entry (without full content or attachment lists).
+    expect(writeCount).toBe(writesBeforeSkill + 1)
+    const afterSaveAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterSaveAgentsMd).toContain('\n\n## Skills\n\n- deploy-runbook: How to deploy safely to production\n')
+    expect(afterSaveAgentsMd).not.toContain('Run deploy script')
+    expect(afterSaveAgentsMd).not.toContain('guide.txt')
     expect(broadcasts.at(-1)?.items.some((i) => i.id === saved.id && i.kind === 'skill')).toBe(true)
 
     // Attachment is stored on disk with knowledgeId set and messageId null.
@@ -5179,7 +5198,8 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const storedPath = attList.attachments[0].storedPath
     await expect(fs.stat(storedPath)).resolves.toBeDefined()
 
-    // Duplicate name on new skill (no id) is rejected cleanly.
+    // Duplicate name on new skill (no id) is rejected cleanly without rewriting AGENTS.md.
+    const writesAfterSave = writeCount
     await expect(
       mgr.api.saveSkill(bot.id, {
         name: 'deploy-runbook',
@@ -5187,22 +5207,434 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
         content: 'Duplicate',
       }),
     ).rejects.toThrow(/already exists/)
+    expect(writeCount).toBe(writesAfterSave)
 
-    // listKnowledge supports kind filter and FTS query without touching last_used_at.
+    // listKnowledge supports kind filter and FTS query without touching last_used_at or rewriting AGENTS.md.
     const beforeSearch = (await mgr.api.listKnowledge(bot.id, { kind: 'skill' }))[0]
     const searched = await mgr.api.listKnowledge(bot.id, { kind: 'skill', query: 'production' })
     expect(searched.map((i) => i.id)).toEqual([saved.id])
     expect((await mgr.api.listKnowledge(bot.id, { kind: 'skill' }))[0].lastUsedAt).toBe(beforeSearch.lastUsedAt)
     expect(await mgr.api.listKnowledge(bot.id, { kind: 'rule', query: 'production' })).toEqual([])
+    expect(writeCount).toBe(writesAfterSave)
 
-    // Deleting the skill cascades attachment DB/FTS rows and deletes the stored file on disk without rewriting AGENTS.md.
+    // Deleting the skill cascades attachment DB/FTS rows, deletes the stored file on disk, and refreshes AGENTS.md.
     expect(await mgr.api.deleteKnowledge(bot.id, saved.id)).toBe(true)
-    expect(writeCount).toBe(writesBeforeSkill)
+    expect(writeCount).toBe(writesAfterSave + 1)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Skills\n')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('deploy-runbook')
     expect((await mgr.api.listAttachments(bot.id)).attachments).toEqual([])
     await expect(fs.stat(storedPath)).rejects.toThrow()
     const botActivity = activityLog('bot', bot.id)
     expect(botActivity.some((e) => e.label === 'User: Add bot skill' && e.ok)).toBe(true)
     expect(botActivity.some((e) => e.label === 'User: Remove bot skill' && e.ok)).toBe(true)
+  })
+})
+
+describe('bounded skill catalog in AGENTS.md and concise skill description validation', () => {
+  it('validates and normalizes skill descriptions at 0/1/200/201 chars, collapses multiline whitespace, and rejects control characters', () => {
+    expect(BOT_SKILL_DESCRIPTION_MAX_CHARS).toBe(200)
+    expect(BOT_SKILL_PROMPT_MAX_ITEMS).toBe(50)
+    expect(BOT_SKILL_PROMPT_MAX_TOKENS).toBe(4_000)
+
+    // Empty and whitespace-only rejected.
+    expect(validateSkillDescription('')).toEqual({ ok: false, error: 'Skill description is required.', normalized: '' })
+    expect(validateSkillDescription('   \n\t\r\n  ')).toEqual({
+      ok: false,
+      error: 'Skill description is required.',
+      normalized: '',
+    })
+    expect(skillDescriptionError('')).toBe('Skill description is required.')
+    expect(validateSkillDescription(null as unknown as string).ok).toBe(false)
+
+    // 1 char and exact 200 chars accepted.
+    expect(validateSkillDescription('x')).toEqual({ ok: true, description: 'x' })
+    const exact200 = 'a'.repeat(200)
+    expect(validateSkillDescription(exact200)).toEqual({ ok: true, description: exact200 })
+    expect(skillDescriptionError(exact200)).toBeUndefined()
+
+    // 201 chars rejected with clear message.
+    const over201 = 'a'.repeat(201)
+    const res201 = validateSkillDescription(over201)
+    expect(res201.ok).toBe(false)
+    if (!res201.ok) {
+      expect(res201.error).toContain('200')
+      expect(res201.error).toContain('201')
+    }
+    expect(skillDescriptionError(over201)).toContain('200')
+
+    // Multiline, tabs, and repeated spaces collapse to single spaces before length check.
+    expect(normalizeSkillDescription('  First line\n\tSecond   line\r\n  Third  ')).toBe(
+      'First line Second line Third',
+    )
+    const padded200 = `  \n\t${'b'.repeat(100)}\n\n   \t${'c'.repeat(99)}  \r\n`
+    expect(validateSkillDescription(padded200)).toEqual({
+      ok: true,
+      description: `${'b'.repeat(100)} ${'c'.repeat(99)}`,
+    })
+    const padded201 = `  ${'b'.repeat(100)}\n${'c'.repeat(100)}  `
+    expect(validateSkillDescription(padded201).ok).toBe(false)
+
+    // Remaining control characters and bidi overrides are rejected.
+    for (const bad of ['bad\u0000desc', 'bad\u0007desc', 'bad\u000Bdesc', 'bad\u000Cdesc', 'bad\u001Bdesc', 'bad\u007Fdesc', 'bad\u202Edesc']) {
+      const checked = validateSkillDescription(bad)
+      expect(checked.ok).toBe(false)
+      if (!checked.ok) {
+        expect(checked.error).toMatch(/control/i)
+      }
+    }
+  })
+
+  it('renders ## Skills in AGENTS.md with verbatim descriptions, deterministic placement, and whole-line 50-item / 4,000-token budgets', () => {
+    // Omitted when empty.
+    expect(renderBotSkillsSection([])).toBe('')
+    const withoutSkills = renderBotAgentsMd({
+      id: 'bot-noskills',
+      name: 'Plain Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Plain helper.',
+      rules: [{ content: 'Prefer strict TypeScript.' }],
+    })
+    expect(withoutSkills).not.toContain('\n## Skills\n')
+
+    // Verbatim rendering, placement after ## OpenGit tools / ## Scheduled routines / ## Rules, and parseBotAgentsMd compat.
+    const exact200Desc = `Use for end-to-end release checks: ${'r'.repeat(200 - 35)}`
+    expect(exact200Desc.length).toBe(200)
+    const withRulesAndSkills = renderBotAgentsMd({
+      id: 'bot-catalog',
+      name: 'Catalog Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Catalog helper.',
+      rules: [{ content: 'Prefer pnpm.' }],
+      skills: [
+        { name: 'release-check', description: exact200Desc },
+        { name: 'bug-triage', description: 'Triage incoming bug reports and apply labels.' },
+      ],
+    })
+    expect(withRulesAndSkills).toContain(
+      `\n\n## Skills\n\n- release-check: ${exact200Desc}\n- bug-triage: Triage incoming bug reports and apply labels.\n`,
+    )
+    expect(withRulesAndSkills.indexOf('\n## OpenGit tools\n')).toBeLessThan(
+      withRulesAndSkills.indexOf('\n## Rules\n'),
+    )
+    expect(withRulesAndSkills.indexOf('\n## Rules\n')).toBeLessThan(
+      withRulesAndSkills.indexOf('\n## Skills\n'),
+    )
+    expect(parseBotAgentsMd(withRulesAndSkills).about).toBe('Catalog helper.')
+
+    // Exact 50 skills: all included, no overflow note.
+    const exact50 = Array.from({ length: 50 }, (_, i) => ({
+      name: `skill-${i}`,
+      description: `Concise summary #${i}`,
+    }))
+    const sectionExact50 = renderBotSkillsSection(exact50)
+    expect(sectionExact50.startsWith('## Skills\n\n')).toBe(true)
+    expect(sectionExact50.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(50)
+    expect(sectionExact50).not.toContain('list_skills')
+
+    // 51 skills: 50 included + singular overflow note.
+    const skills51 = Array.from({ length: 51 }, (_, i) => ({
+      name: `skill-${i}`,
+      description: `Concise summary #${i}`,
+    }))
+    const section51 = renderBotSkillsSection(skills51)
+    expect(section51.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(50)
+    expect(section51).toContain('\n\n…and 1 more skill; use `list_skills` and `get_skill`.')
+
+    // 80 skills: 50 included + plural overflow note.
+    const skills80 = Array.from({ length: 80 }, (_, i) => ({
+      name: `skill-${i}`,
+      description: `Concise summary #${i}`,
+    }))
+    const section80 = renderBotSkillsSection(skills80)
+    expect(section80.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(50)
+    expect(section80).toContain('\n\n…and 30 more skills; use `list_skills` and `get_skill`.')
+
+    // 4,000-token budget: whole-line inclusion only (never truncates a description), stops before exceeding line, accurate overflow count.
+    const legacyLongSkills = Array.from({ length: 40 }, (_, i) => ({
+      name: `legacy-skill-${i}`,
+      description: `Legacy summary ${i}: ${'w'.repeat(480)}`,
+    }))
+    const sectionBudgeted = renderBotSkillsSection(legacyLongSkills)
+    const budgetedBullets = sectionBudgeted.split('\n').filter((line) => line.startsWith('- '))
+    expect(budgetedBullets.length).toBeGreaterThan(20)
+    expect(budgetedBullets.length).toBeLessThan(40)
+    expect(estimatePromptTokens(sectionBudgeted)).toBeLessThanOrEqual(4_000)
+    for (let i = 0; i < budgetedBullets.length; i++) {
+      expect(budgetedBullets[i]).toBe(`- ${legacyLongSkills[i].name}: ${legacyLongSkills[i].description}`)
+    }
+    expect(sectionBudgeted).toContain(
+      `\n\n…and ${40 - budgetedBullets.length} more skills; use \`list_skills\` and \`get_skill\`.`,
+    )
+
+    // Single oversized legacy skill exceeding token budget: never truncated, emits only overflow note counting it.
+    const hugeLegacy = [{ name: 'huge-legacy', description: 'z'.repeat(17_000) }]
+    const sectionHuge = renderBotSkillsSection(hugeLegacy)
+    expect(sectionHuge).toBe('## Skills\n\n…and 1 more skill; use `list_skills` and `get_skill`.')
+    expect(sectionHuge).not.toContain('zzz')
+
+    // Persona prompt never contains ## Skills.
+    expect(renderBotPersonaPrompt()).not.toContain('## Skills')
+  })
+
+  it('retains legacy >200-char skills without silent truncation, renders them in AGENTS.md when in budget, and blocks edit save until shortened', async () => {
+    const dataDir = await makeTempDir('opengit-bot-legacy-skill-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+    const legacyDesc = `Legacy stored summary exceeding two hundred characters: ${'L'.repeat(210)}`
+    expect(legacyDesc.length).toBeGreaterThan(200)
+
+    // Seed a bot and a legacy >200-char skill directly in SQLite (simulating pre-#158 stored data).
+    const seedDb = openBotsDb(dbPath)
+    seedDb.insertBot({
+      id: 'legacy-skill-bot',
+      name: 'Legacy Skill Bot',
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      about: 'Keep legacy data intact.',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    seedDb.close()
+
+    const raw = openSqliteConnection(dbPath)
+    let legacySkillId = 0
+    try {
+      const inserted = raw
+        .prepare(
+          `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at, last_used_at)
+           VALUES (?, 'skill', ?, ?, ?, 1500, 1500, 1500)`,
+        )
+        .run('legacy-skill-bot', 'legacy-deploy', legacyDesc, '## Steps\n1. Run legacy steps')
+      legacySkillId = Number(inserted.lastInsertRowid)
+      raw.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
+    } finally {
+      raw.close()
+    }
+
+    // Starting the bots manager triggers startup AGENTS.md refresh: must NOT truncate SQLite or AGENTS.md.
+    const fake = createFakeBackend()
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      extractorBinary: null,
+    })
+    closeables.push(() => mgr.shutdown())
+    await mgr.ready
+
+    const listed = await mgr.api.listKnowledge('legacy-skill-bot', { kind: 'skill' })
+    expect(listed).toHaveLength(1)
+    expect(listed[0].description).toBe(legacyDesc)
+
+    const agentsMdPath = path.join(dataDir, 'bots', 'legacy-skill-bot', 'AGENTS.md')
+    const startupAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(startupAgentsMd).toContain(`## Skills\n\n- legacy-deploy: ${legacyDesc}\n`)
+    expect(startupAgentsMd).not.toContain('Run legacy steps')
+
+    // Attempting to save an edit while description is still >200 chars is rejected without mutating SQLite or AGENTS.md.
+    await expect(
+      mgr.api.saveSkill('legacy-skill-bot', {
+        id: legacySkillId,
+        name: 'legacy-deploy',
+        description: legacyDesc,
+        content: '## Steps\n1. Modified steps that should not save',
+      }),
+    ).rejects.toThrow(/200/)
+
+    const afterRejected = await mgr.api.listKnowledge('legacy-skill-bot', { kind: 'skill' })
+    expect(afterRejected[0].description).toBe(legacyDesc)
+    expect(afterRejected[0].content).toBe('## Steps\n1. Run legacy steps')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(startupAgentsMd)
+
+    // Shortening to <=200 chars succeeds and updates AGENTS.md.
+    const shortened = await mgr.api.saveSkill('legacy-skill-bot', {
+      id: legacySkillId,
+      name: 'legacy-deploy',
+      description: 'Shortened   deploy\n\tchecklist',
+      content: '## Steps\n1. Updated steps',
+    })
+    expect(shortened.description).toBe('Shortened deploy checklist')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('## Skills\n\n- legacy-deploy: Shortened deploy checklist\n')
+  })
+
+  it('refreshes AGENTS.md on UI and bot skill mutations in stable updated_at DESC order, skips reads/unchanged, and isolates write failures', async () => {
+    const dataDir = await makeTempDir('opengit-bot-skills-refresh-')
+    let failWrites = false
+    let writeCount = 0
+    const writeSpy = async (target: string, content: string) => {
+      writeCount++
+      if (failWrites) throw new Error('simulated ENOSPC')
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, content, 'utf8')
+    }
+
+    let turn = 0
+    const fake1 = createFakeBackend({
+      onPrompt: async (_msg, emit, sessionOptions) => {
+        turn++
+        const addSkill = sessionOptions.customTools?.find((t) => t.name === 'add_skill')
+        const listSkills = sessionOptions.customTools?.find((t) => t.name === 'list_skills')
+        const getSkill = sessionOptions.customTools?.find((t) => t.name === 'get_skill')
+        const removeSkill = sessionOptions.customTools?.find((t) => t.name === 'remove_skill')
+        if (turn === 1) {
+          await addSkill?.execute({
+            name: 'triage-bugs',
+            description: 'Triage\n\tincoming   issues',
+            content: '1. Inspect repro\n2. Label issue',
+          })
+          emit({ type: 'text', delta: 'Added skill.' })
+        } else if (turn === 2) {
+          // Read-only list_skills + get_skill touch last_used_at, must NOT rewrite or reorder AGENTS.md.
+          await listSkills?.execute({ query: 'deploy' })
+          await getSkill?.execute({ name: 'deploy-app' })
+          emit({ type: 'text', delta: 'Read skill.' })
+        } else if (turn === 3) {
+          await addSkill?.execute({
+            name: 'triage-bugs',
+            description: 'Updated bug triage summary',
+            content: '1. Inspect repro\n2. Label issue\n3. Assign milestone',
+          })
+          emit({ type: 'text', delta: 'Upserted skill.' })
+        } else if (turn === 4) {
+          await removeSkill?.execute({ name: 'triage-bugs' })
+          emit({ type: 'text', delta: 'Removed skill.' })
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    let clock = 10_000
+    const settledWaiters: Array<() => void> = []
+    const mgr1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dataDir,
+      now: () => (clock += 100),
+      writeAgentsMd: writeSpy,
+      extractorBinary: null,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+
+    const bot = await mgr1.api.create({ name: 'SkillSyncBot', about: 'Sync skills.' })
+    const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'AGENTS.md')
+
+    // 1. UI create skill refreshes AGENTS.md.
+    const uiSkill = await mgr1.api.saveSkill(bot.id, {
+      name: 'deploy-app',
+      description: 'Safe production deployment steps',
+      content: 'SECRET-INSTRUCTIONS-MUST-NOT-LEAK',
+    })
+    let agentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMd).toContain('## Skills\n\n- deploy-app: Safe production deployment steps\n')
+    expect(agentsMd).not.toContain('SECRET-INSTRUCTIONS-MUST-NOT-LEAK')
+
+    // 2. UI edit + rename skill refreshes AGENTS.md.
+    await mgr1.api.saveSkill(bot.id, {
+      id: uiSkill.id,
+      name: 'deploy-app-v2',
+      description: 'Updated production deployment steps',
+      content: 'SECRET-INSTRUCTIONS-V2',
+    })
+    agentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMd).toContain('## Skills\n\n- deploy-app-v2: Updated production deployment steps\n')
+    expect(agentsMd).not.toContain('deploy-app:')
+
+    // 3. Bot add_skill (normalizing multiline description) refreshes AGENTS.md in updated_at DESC order.
+    const p1 = new Promise<void>((r) => settledWaiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Add triage skill')
+    await p1
+    agentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMd).toContain(
+      '## Skills\n\n- triage-bugs: Triage incoming issues\n- deploy-app-v2: Updated production deployment steps\n',
+    )
+
+    // 4. Skill reads (listKnowledge, list_skills, get_skill) do NOT rewrite AGENTS.md or change order.
+    const writesBeforeReads = writeCount
+    await mgr1.api.listKnowledge(bot.id, { kind: 'skill', query: 'deploy' })
+    const p2 = new Promise<void>((r) => settledWaiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Inspect deploy skill')
+    await p2
+    expect(writeCount).toBe(writesBeforeReads)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(agentsMd)
+
+    // 5. Bot add_skill upsert refreshes AGENTS.md.
+    const p3 = new Promise<void>((r) => settledWaiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Update triage skill')
+    await p3
+    agentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMd).toContain(
+      '## Skills\n\n- triage-bugs: Updated bug triage summary\n- deploy-app-v2: Updated production deployment steps\n',
+    )
+
+    // 6. Bot remove_skill refreshes AGENTS.md.
+    const p4 = new Promise<void>((r) => settledWaiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Remove triage skill')
+    await p4
+    agentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMd).toContain('## Skills\n\n- deploy-app-v2: Updated production deployment steps\n')
+    expect(agentsMd).not.toContain('triage-bugs')
+
+    // 7. Content-diff skip: saving identical rendered content (only skill body changed) skips disk write!
+    const writesBeforeNoopSave = writeCount
+    await mgr1.api.saveSkill(bot.id, {
+      id: uiSkill.id,
+      name: 'deploy-app-v2',
+      description: 'Updated production deployment steps',
+      content: 'SECRET-INSTRUCTIONS-V3',
+    })
+    expect(writeCount).toBe(writesBeforeNoopSave)
+
+    // 8. Refresh failure isolation: write error does NOT block saveSkill or corrupt SQLite, and keeps old AGENTS.md intact.
+    failWrites = true
+    const savedDuringFailure = await mgr1.api.saveSkill(bot.id, {
+      name: 'rollback-guide',
+      description: 'How to roll back a bad release',
+      content: '1. Revert commit\n2. Redeploy',
+    })
+    expect(savedDuringFailure.name).toBe('rollback-guide')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(agentsMd)
+    expect((await mgr1.api.listKnowledge(bot.id, { kind: 'skill' })).some((s) => s.name === 'rollback-guide')).toBe(true)
+    failWrites = false
+    mgr1.shutdown()
+
+    // 9. Restart reconciles the missed skill into AGENTS.md; a second restart skips unchanged write.
+    let restartWrites = 0
+    const restartWriteSpy = async (target: string, content: string) => {
+      restartWrites++
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, content, 'utf8')
+    }
+    const mgr2 = createBotsApi({
+      backend: createFakeBackend().backend,
+      dataDir: () => dataDir,
+      writeAgentsMd: restartWriteSpy,
+      extractorBinary: null,
+    })
+    await mgr2.ready
+    expect(restartWrites).toBe(1)
+    const afterRestart = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterRestart).toContain(
+      '## Skills\n\n- rollback-guide: How to roll back a bad release\n- deploy-app-v2: Updated production deployment steps\n',
+    )
+    mgr2.shutdown()
+
+    const mgr3 = createBotsApi({
+      backend: createFakeBackend().backend,
+      dataDir: () => dataDir,
+      writeAgentsMd: restartWriteSpy,
+      extractorBinary: null,
+    })
+    closeables.push(() => mgr3.shutdown())
+    await mgr3.ready
+    expect(restartWrites).toBe(1)
   })
 })
 

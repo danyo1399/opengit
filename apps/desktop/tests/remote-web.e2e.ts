@@ -370,12 +370,20 @@ describe('Remote Access: mobile web interface E2E', () => {
       await expect.poll(() => webPage.getByTestId('bot-attachment-item').count()).toBe(0)
       await webPage.getByTestId('bot-attachments-back').click()
 
-      // Knowledge subview: create skill with uploaded attachment, search, and delete
+      // Knowledge subview: verify 200-char counter/validation, create skill with uploaded attachment, search, and delete
       await webPage.getByTestId('bot-knowledge-toggle').click()
       await webPage.getByTestId('bot-knowledge-new-skill').click()
       await webPage.getByTestId('bot-skill-name').fill('deploy-guide')
-      await webPage.getByTestId('bot-skill-description').fill('Steps to deploy safely')
+      await webPage.getByTestId('bot-skill-description').fill('x'.repeat(205))
       await webPage.getByTestId('bot-skill-content').fill('1. Run unit tests\n2. Build bundle')
+      expect(await webPage.getByTestId('bot-skill-description-count').textContent()).toBe('205 / 200')
+      await webPage.getByTestId('bot-skill-description-warning').waitFor()
+      await webPage.getByTestId('bot-skill-save').click()
+      await webPage.getByTestId('bot-skill-error').waitFor()
+      expect(await webPage.getByTestId('bot-skill-error').textContent()).toContain('200')
+      await webPage.getByTestId('bot-skill-description').fill('Steps to deploy safely')
+      expect(await webPage.getByTestId('bot-skill-description-count').textContent()).toBe('22 / 200')
+      expect(await webPage.getByTestId('bot-skill-description-warning').count()).toBe(0)
       await webPage.getByTestId('bot-skill-file-input').setInputFiles(txtPath)
       await expect.poll(() => webPage.getByTestId('bot-skill-attachment-pending').count()).toBe(1)
       await webPage.getByTestId('bot-skill-save').click()

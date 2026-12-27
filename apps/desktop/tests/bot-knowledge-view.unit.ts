@@ -88,6 +88,10 @@ describe('Skill detail and full-height editor layout contracts', () => {
     join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'bots', 'BotKnowledgeView.tsx'),
     'utf8',
   )
+  const remoteKnowledgeTsx = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'components', 'KnowledgeSubView.tsx'),
+    'utf8',
+  )
 
   function cssBlock(selector: string): string {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -144,5 +148,16 @@ describe('Skill detail and full-height editor layout contracts', () => {
     expect(detailList).toContain('max-height: none;')
     expect(detailList).toContain('margin-top: 0;')
     expect(detailList).toContain('overflow-y: visible;')
+  })
+
+  it('uses shared 200-char description validation, live counter, and legacy over-limit warnings in both Desktop and Remote Web editors without silent maxLength clipping', () => {
+    for (const source of [knowledgeTsx, remoteKnowledgeTsx]) {
+      expect(source).toContain('BOT_SKILL_DESCRIPTION_MAX_CHARS')
+      expect(source).toContain('validateSkillDescription')
+      expect(source).toContain('normalizeSkillDescription')
+      expect(source).toContain('data-testid="bot-skill-description-count"')
+      expect(source).toContain('data-testid="bot-skill-description-warning"')
+      expect(source).not.toContain('maxLength={1024}')
+    }
   })
 })
