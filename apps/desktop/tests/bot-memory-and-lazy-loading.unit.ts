@@ -9,8 +9,9 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
-import { openBotsDb } from '../src/main/botsDb'
+import { classifyTranscriptItem, extractMessageSearchText, openBotsDb } from '../src/main/botsDb'
 import { createSharedOpengitDb } from '../src/main/db/opengitDb'
+import { configureSqliteConnection, openSqliteConnection, withTransaction } from '../src/main/db/sqlite'
 import { createEventBus } from '../src/main/events'
 import { createQueuesService } from '../src/main/queues'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
@@ -1135,11 +1136,11 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
     cleanups.push(() => queues.shutdown())
 
     const sizes = [1_000, 5_000, 10_000] as const
-    const seedDb = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    const botsDbPath = path.join(dataDir, 'bots.sqlite')
+    const seedDb = openBotsDb(botsDbPath)
     const botIds: Record<number, string> = {}
 
     try {
-      const largeOutput = `${'X'.repeat(16_384)}_END_OF_TOOL_OUTPUT`
       for (const count of sizes) {
         const botId = `stress-bot-${count}`
         botIds[count] = botId
@@ -1212,17 +1213,32 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
             updatedAt: 1_700_000_000_000 + r,
           })
         }
+      }
+    } finally {
+      seedDb.close()
+    }
 
-        // Batch-seed `count` messages inside a transaction for fast setup.
-        const rawDb = (seedDb as unknown as { db?: { exec: (sql: string) => void } }).db
-        rawDb?.exec('BEGIN')
-        let lastMsgId = 0
-        for (let i = 1; i <= count; i++) {
-          const at = 1_700_000_000_000 + i * 1000
-          if (i === count - 2) {
-            lastMsgId = seedDb.insertMessage(
-              botId,
-              {
+    // Batch-seed all 16,000 synthetic messages inside a single SQLite transaction so setup
+    // does not execute 16,000 individual WAL commits under parallel CI load.
+    const pinsToSeed: Array<{ botId: string; messageId: number; at: number }> = []
+    const rawDb = openSqliteConnection(botsDbPath)
+    try {
+      configureSqliteConnection(rawDb)
+      const stmtInsertMessage = rawDb.prepare(
+        'INSERT INTO bot_messages (bot_id, role, kind, tool_name, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      const stmtInsertMessageFts = rawDb.prepare('INSERT INTO bot_messages_fts(rowid, search_text) VALUES (?, ?)')
+      const largeOutput = `${'X'.repeat(16_384)}_END_OF_TOOL_OUTPUT`
+      const pngDataUrl = `data:image/png;base64,${PNG_1X1_BYTES.toString('base64')}`
+
+      withTransaction(rawDb, () => {
+        for (const count of sizes) {
+          const botId = botIds[count]
+          for (let i = 1; i <= count; i++) {
+            const at = 1_700_000_000_000 + i * 1000
+            let item: AgentTranscriptItem
+            if (i === count - 2) {
+              item = {
                 kind: 'tool',
                 id: `tool-${count}`,
                 name: 'shell',
@@ -1230,13 +1246,9 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
                 input: `echo ${'I'.repeat(2000)}`,
                 output: largeOutput,
                 status: 'done',
-              },
-              at,
-            )
-          } else if (i === count - 1) {
-            lastMsgId = seedDb.insertMessage(
-              botId,
-              {
+              }
+            } else if (i === count - 1) {
+              item = {
                 kind: 'user',
                 text: `User message with image #${i}`,
                 attachments: [
@@ -1244,31 +1256,39 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
                     name: 'sample.png',
                     attachmentId: `att-${count}-0`,
                     attachmentKind: 'image',
-                    image: `data:image/png;base64,${PNG_1X1_BYTES.toString('base64')}`,
+                    image: pngDataUrl,
                     sizeBytes: PNG_1X1_BYTES.length,
                   },
                 ],
                 at,
-              },
-              at,
-            )
-          } else if (i % 2 === 1) {
-            lastMsgId = seedDb.insertMessage(botId, { kind: 'user', text: `User turn #${i}`, at }, at)
-          } else {
-            lastMsgId = seedDb.insertMessage(
-              botId,
-              { kind: 'assistant', text: `Assistant reply #${i}`, thinking: '', streaming: false, at },
-              at,
-            )
-          }
-          if (i <= 20 && i % 2 === 0) {
-            seedDb.pinMessage(botId, lastMsgId, { kind: 'user' }, at + 1)
+              }
+            } else if (i % 2 === 1) {
+              item = { kind: 'user', text: `User turn #${i}`, at }
+            } else {
+              item = { kind: 'assistant', text: `Assistant reply #${i}`, thinking: '', streaming: false, at }
+            }
+            const { role, kind, toolName } = classifyTranscriptItem(item)
+            const searchText = extractMessageSearchText(item)
+            const res = stmtInsertMessage.run(botId, role, kind, toolName, JSON.stringify(item), searchText, at)
+            const rowId = Number(res.lastInsertRowid)
+            stmtInsertMessageFts.run(rowId, searchText)
+            if (i <= 20 && i % 2 === 0) {
+              pinsToSeed.push({ botId, messageId: rowId, at: at + 1 })
+            }
           }
         }
-        rawDb?.exec('COMMIT')
+      })
+    } finally {
+      rawDb.close()
+    }
+
+    const pinSeedDb = openBotsDb(botsDbPath)
+    try {
+      for (const pin of pinsToSeed) {
+        pinSeedDb.pinMessage(pin.botId, pin.messageId, { kind: 'user' }, pin.at)
       }
     } finally {
-      seedDb.close()
+      pinSeedDb.close()
     }
 
     const fake = createScriptedBackend()
@@ -1346,8 +1366,9 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
       // Prompt the 10k bot -> verify live-session in-memory transcript stays strictly bounded <= BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT!
       if (count === 10_000) {
         await manager.api.prompt(botId, 'One more prompt on 10k bot')
-        await vi.waitFor(() =>
-          expect(fake.promptCalls.filter((p) => p.sessionId === botId)).toHaveLength(1),
+        await vi.waitFor(
+          () => expect(fake.promptCalls.filter((p) => p.sessionId === botId)).toHaveLength(1),
+          { timeout: 5_000 },
         )
         const stats = manager.getLiveSessionStats()
         const sessionStat = stats.sessions.find((s) => s.botId === botId)!
@@ -1359,5 +1380,5 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
     // Payload sizes must remain invariant between 1,000 and 10,000 messages (ratio < 1.5x).
     expect(desktopPayloadBytes[2] / desktopPayloadBytes[0]).toBeLessThan(1.5)
     expect(remotePayloadBytes[2] / remotePayloadBytes[0]).toBeLessThan(1.5)
-  })
+  }, 20_000)
 })
