@@ -32,6 +32,12 @@ export const DEFAULT_JOB_RETENTION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 /** Default maximum retained terminal (`done` / `failed` / `cancelled`) jobs per kind. */
 export const DEFAULT_JOB_RETENTION_MAX_PER_KIND = 500
 
+/** Default upper bound when listing background jobs without an explicit limit. */
+export const DEFAULT_JOB_LIST_LIMIT = 200
+
+/** Semantic tone for a completed job's result (`warning`/`danger` when an inner task failed). */
+export type JobResultTone = 'default' | 'warning' | 'danger'
+
 export function isJobState(value: unknown): value is JobState {
   return value === 'queued' || value === 'running' || value === 'done' || value === 'failed' || value === 'cancelled'
 }
@@ -98,6 +104,8 @@ export interface JobSummary {
   kind: string
   label: string
   description: string | null
+  /** Whether this job kind is an internal engine job hidden by default in Background jobs. */
+  internal: boolean
   target: string | null
   uniqueKey: string | null
   schedulerKey: string | null
@@ -111,6 +119,8 @@ export interface JobSummary {
   finishedAt: number | null
   lastError: string | null
   resultSummary: string | null
+  /** Semantic tone for `resultSummary` (`warning`/`danger` when the job completed but its inner task failed). */
+  resultTone: JobResultTone
   waitingReason: JobWaitingReason | null
   createdAt: number
   updatedAt: number
@@ -120,6 +130,8 @@ export interface JobSummary {
 export interface JobListOptions {
   states?: readonly JobState[]
   kinds?: readonly string[]
+  /** Whether to include internal job kinds (default `true` for backward compatibility). */
+  includeInternal?: boolean
   limit?: number
 }
 

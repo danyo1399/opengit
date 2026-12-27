@@ -3,10 +3,11 @@
  * durable background jobs with filter chips and cancel/retry actions.
  */
 import { useEffect, useState } from 'react'
-import { Clock, Layers, RefreshCw, RotateCcw, XCircle } from 'lucide-react'
+import { AlertTriangle, Clock, Layers, RefreshCw, RotateCcw, XCircle } from 'lucide-react'
 import { isTerminalJobState, type JobSummary, type JobWaitingReason } from '@shared/jobs'
 import { useJobs, type JobFilterChip } from '@renderer/state/jobsStore'
 import { Button, IconButton } from '@renderer/ui/Button'
+import { Toggle } from '@renderer/ui/Field'
 import { Banner, EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { formatDuration, fullDateTime, relativeTime } from '@renderer/util/format'
@@ -112,6 +113,12 @@ function JobRow({
   const canCancel = job.state === 'queued' || job.state === 'running'
   const canRetry = isTerminalJobState(job.state)
   const hasDetail = Boolean(job.lastError || job.resultSummary)
+  const resultTone = job.resultTone ?? 'default'
+  const hasAlertResult = job.state === 'done' && (resultTone === 'warning' || resultTone === 'danger')
+  const badgeToneClass = hasAlertResult ? `og-jobs__badge--${resultTone}` : `og-jobs__badge--${job.state}`
+  const badgeTip = hasAlertResult
+    ? 'Job completed, but the workflow run failed. Inspect or retry the run in the Workflows view.'
+    : undefined
 
   return (
     <div
@@ -120,6 +127,8 @@ function JobRow({
       data-job-id={job.id}
       data-job-state={job.state}
       data-job-kind={job.kind}
+      data-job-internal={job.internal ? 'true' : 'false'}
+      data-job-result-tone={resultTone}
     >
       <div
         className="og-jobs__row-main"
@@ -127,8 +136,14 @@ function JobRow({
           if (hasDetail) setExpanded((v) => !v)
         }}
       >
-        <span className={cx('og-jobs__badge', `og-jobs__badge--${job.state}`)} data-testid="job-state-badge">
+        <span
+          className={cx('og-jobs__badge', badgeToneClass)}
+          data-testid="job-state-badge"
+          data-tone={hasAlertResult ? resultTone : job.state}
+          data-tip={badgeTip}
+        >
           {job.state === 'running' && <span className="og-spinner og-jobs__spinner" aria-hidden />}
+          {hasAlertResult && <AlertTriangle className="og-jobs__badge-icon" aria-hidden />}
           {formatStateLabel(job.state)}
         </span>
 
@@ -143,6 +158,15 @@ function JobRow({
               </span>
             )}
           </div>
+          {job.description && (
+            <div
+              className="og-jobs__description og-truncate"
+              data-testid="job-description"
+              data-tip={job.description}
+            >
+              {job.description}
+            </div>
+          )}
           <div className="og-jobs__meta-line">
             <span className="og-jobs__attempts mono" data-testid="job-attempts">
               Attempt {job.attempts}/{job.maxAttempts}
@@ -157,7 +181,15 @@ function JobRow({
               </span>
             )}
             {!expanded && job.resultSummary && (
-              <span className="og-jobs__result og-truncate" data-testid="job-result" data-tip={job.resultSummary}>
+              <span
+                className={cx(
+                  'og-jobs__result og-truncate',
+                  resultTone !== 'default' && `og-jobs__result--${resultTone}`,
+                )}
+                data-testid="job-result"
+                data-tone={resultTone}
+                data-tip={job.resultSummary}
+              >
                 {job.resultSummary}
               </span>
             )}
@@ -203,7 +235,13 @@ function JobRow({
       {expanded && hasDetail && (
         <div className="og-jobs__details">
           {job.resultSummary && (
-            <pre className="og-jobs__detail-box selectable" data-testid="job-result-full">
+            <pre
+              className={cx(
+                'og-jobs__detail-box selectable',
+                resultTone !== 'default' && `og-jobs__detail-box--${resultTone}`,
+              )}
+              data-testid="job-result-full"
+            >
               {job.resultSummary}
             </pre>
           )}
@@ -260,11 +298,15 @@ function JobSection({
 
 export function BackgroundJobsView() {
   const jobs = useJobs((state) => state.jobs)
+  const showInternal = useJobs((state) => state.showInternal)
+  const hasHiddenInternal = useJobs((state) => state.hasHiddenInternal)
   const loaded = useJobs((state) => state.loaded)
   const loading = useJobs((state) => state.loading)
   const error = useJobs((state) => state.error)
   const busyIds = useJobs((state) => state.busyIds)
   const load = useJobs((state) => state.load)
+  const setShowInternal = useJobs((state) => state.setShowInternal)
+  const resetView = useJobs((state) => state.resetView)
   const cancel = useJobs((state) => state.cancel)
   const retry = useJobs((state) => state.retry)
 
@@ -272,8 +314,10 @@ export function BackgroundJobsView() {
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
-    void load()
-  }, [load])
+    resetView()
+    void load(false)
+    return () => resetView()
+  }, [load, resetView])
 
   const hasActive = jobs.some((job) => job.state === 'running' || job.state === 'queued')
   useEffect(() => {
@@ -321,20 +365,30 @@ export function BackgroundJobsView() {
             )
           })}
         </div>
-        <span className="og-jobs__spacer" />
-        <span className="og-faint og-jobs__summary" data-testid="jobs-summary">
-          {runningAll.length > 0 ? `${runningAll.length} running` : 'Idle'}
-          {queuedAll.length > 0 ? ` · ${queuedAll.length} queued` : ''}
-        </span>
-        <IconButton
-          icon={RefreshCw}
-          label="Refresh background jobs"
-          tip="Refresh background jobs"
-          size="sm"
-          disabled={loading}
-          onClick={() => void load()}
-          data-testid="jobs-refresh"
-        />
+        <div className="og-jobs__controls">
+          <label className="og-jobs__toggle">
+            <Toggle
+              checked={showInternal}
+              onChange={(next) => void setShowInternal(next)}
+              label="Show internal jobs"
+              testId="jobs-show-internal"
+            />
+            <span className="og-jobs__toggle-label">Show internal jobs</span>
+          </label>
+          <span className="og-faint og-jobs__summary" data-testid="jobs-summary">
+            {runningAll.length > 0 ? `${runningAll.length} running` : 'Idle'}
+            {queuedAll.length > 0 ? ` · ${queuedAll.length} queued` : ''}
+          </span>
+          <IconButton
+            icon={RefreshCw}
+            label="Refresh background jobs"
+            tip="Refresh background jobs"
+            size="sm"
+            disabled={loading}
+            onClick={() => void load()}
+            data-testid="jobs-refresh"
+          />
+        </div>
       </div>
 
       {error && (
@@ -344,7 +398,22 @@ export function BackgroundJobsView() {
       )}
 
       <div className="og-jobs__body" data-testid="jobs-list">
-        {loaded && jobs.length === 0 && !error && (
+        {loaded && jobs.length === 0 && !error && !showInternal && hasHiddenInternal && (
+          <div data-testid="jobs-empty-hidden-internal">
+            <EmptyState
+              icon={Layers}
+              title="Internal workflow jobs are hidden"
+              actions={
+                <Button size="sm" onClick={() => void setShowInternal(true)}>
+                  Show internal jobs
+                </Button>
+              }
+            >
+              No user-facing background jobs to show. Turn on <strong>Show internal jobs</strong> to inspect hidden internal workflow runs.
+            </EmptyState>
+          </div>
+        )}
+        {loaded && jobs.length === 0 && !error && (showInternal || !hasHiddenInternal) && (
           <EmptyState icon={Layers} title="No background jobs yet">
             Durable background tasks will appear here as they run.
           </EmptyState>

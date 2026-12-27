@@ -11,7 +11,8 @@
 .og-jobs__bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   flex: none;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-soft);
@@ -20,6 +21,7 @@
 .og-jobs__chips {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -57,12 +59,36 @@
   color: var(--accent);
 }
 
-.og-jobs__spacer {
-  flex: 1;
+.og-jobs__controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-left: auto;
+}
+
+.og-jobs__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.og-jobs__toggle:hover {
+  color: var(--text-strong);
+}
+
+.og-jobs__toggle-label {
+  line-height: 1;
 }
 
 .og-jobs__summary {
   font-size: var(--font-size-sm);
+  white-space: nowrap;
 }
 
 .og-jobs__body {
@@ -164,6 +190,16 @@
   color: var(--success);
 }
 
+.og-jobs__badge--warning {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+
+.og-jobs__badge--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .og-jobs__badge--failed {
   background: var(--danger-soft);
   color: var(--danger);
@@ -172,6 +208,12 @@
 .og-jobs__badge--cancelled {
   background: var(--bg-hover);
   color: var(--text-faint);
+}
+
+.og-jobs__badge-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
 }
 
 .og-jobs__spinner {
@@ -204,6 +246,13 @@
   flex: 1;
   min-width: 0;
   color: var(--text-muted);
+}
+
+.og-jobs__description {
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+  min-width: 0;
+  line-height: 1.35;
 }
 
 .og-jobs__meta-line {
@@ -243,6 +292,14 @@
   color: var(--text-muted);
 }
 
+.og-jobs__result--warning {
+  color: var(--warning);
+}
+
+.og-jobs__result--danger {
+  color: var(--danger);
+}
+
 .og-jobs__error {
   flex: 1;
   min-width: 0;
@@ -274,6 +331,18 @@
   word-break: break-word;
   font-family: var(--font-mono);
   font-size: var(--font-size-mono);
+}
+
+.og-jobs__detail-box--warning {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning);
+}
+
+.og-jobs__detail-box--danger {
+  border-color: transparent;
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .og-jobs__error-box {

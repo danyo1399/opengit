@@ -8,6 +8,7 @@ import {
   SYSTEM_ASSIGN_ACTION_ID,
   SYSTEM_ASSIGN_WORKFLOW_ID,
   toWorkflowToolIdentifier,
+  WORKFLOW_ADVANCE_JOB_KIND,
   WORKFLOW_INBOX_QUEUE,
   type WorkflowHostActionEvent,
 } from '../src/shared/workflows'
@@ -28,7 +29,14 @@ import { createAssignIssueToAgentSeed, registerWorkflowCapabilityTools } from '.
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { ToolCatalog, type ToolAuditInput } from '../src/main/toolCatalog'
 import { registerWorkflowBotTools } from '../src/main/workflowBotTools'
-import { createWorkflowsService, type CreateWorkflowsServiceOptions } from '../src/main/workflows'
+import {
+  createWorkflowsService,
+  formatWorkflowAdvanceResult,
+  formatWorkflowAdvanceTarget,
+  shortWorkflowRunSuffix,
+  type CreateWorkflowsServiceOptions,
+  type WorkflowAdvanceJobPayload,
+} from '../src/main/workflows'
 import { validateWorkflowCode } from '../src/main/workflowSandbox'
 
 const tempDirs: string[] = []
@@ -1285,5 +1293,186 @@ describe('Dogfooding: Assign to Agent system workflow parity', () => {
     releaseEarly()
     await inFlightEarly
     expect(hostActions).toEqual([])
+  })
+
+  it('registers workflow.advance as internal with enriched non-secret targets, unique run suffixes, legacy fallbacks, and redacted failure results', async () => {
+    const h = await createTestHarness({
+      systemWorkflows: [createAssignIssueToAgentSeed()],
+    })
+    registerWorkflowCapabilityTools(h.catalog, {
+      loadSettings: async () => DEFAULT_SETTINGS,
+      ai: { summarizeIssue: async () => ({ status: 'unconfigured' }) },
+      emitHostAction: () => undefined,
+    })
+
+    // 1. Trigger Assign to Agent action on an issue and verify enriched payload & descriptive target.
+    const issueInput = buildWorkflowIssueInput({
+      repoPath: '/tmp/secret-local-path/opengit',
+      repoSlug: 'danyo/opengit',
+      provider: 'github',
+      issue: {
+        number: 115,
+        title: 'Secret title ghp_1234567890abcdefghijklmnop1234567890',
+        state: 'open',
+        labels: ['bug'],
+        url: 'https://github.com/danyo/opengit/issues/115',
+      },
+      details: {
+        body: 'Sensitive issue body with token ghp_1234567890abcdefghijklmnop1234567890',
+        comments: [],
+      },
+    })
+    const run1 = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, issueInput)
+    // Start a second run at the exact same timestamp to verify unique tail suffix vs shared UUIDv7 prefix.
+    const run2 = await h.workflows.api.invokeAction(SYSTEM_ASSIGN_ACTION_ID, issueInput)
+    expect(run1.id.slice(0, 8)).toBe(run2.id.slice(0, 8))
+
+    await h.pumpAll()
+
+    const allJobs = h.jobs.list({ kinds: [WORKFLOW_ADVANCE_JOB_KIND] })
+    expect(allJobs).toHaveLength(2)
+    const job1 = allJobs.find((j) => (j.payload as WorkflowAdvanceJobPayload).runId === run1.id)!
+    const job2 = allJobs.find((j) => (j.payload as WorkflowAdvanceJobPayload).runId === run2.id)!
+
+    // Payload carries safe display context and never copies issue body/title/repoPath/secrets.
+    expect(job1.payload).toEqual({
+      runId: run1.id,
+      workflowId: SYSTEM_ASSIGN_WORKFLOW_ID,
+      workflowName: 'Assign to Agent',
+      triggerKind: 'action',
+      actionName: 'Assign to agent…',
+      placement: 'issue.context-menu',
+      repoSlug: 'danyo/opengit',
+      issueRef: '#115',
+    })
+    expect(JSON.stringify(job1.payload)).not.toContain('ghp_')
+    expect(JSON.stringify(job1.payload)).not.toContain('secret-local-path')
+
+    // Internal classification + filtering.
+    expect(h.jobs.listSummaries({ includeInternal: false })).toEqual([])
+    const summaries = h.jobs.listSummaries({ includeInternal: true })
+    const summary1 = summaries.find((s) => s.id === job1.id)!
+    const summary2 = summaries.find((s) => s.id === job2.id)!
+    expect(summary1.internal).toBe(true)
+    expect(summary1.label).toBe('Workflow')
+    expect(summary1.description).toBe('Execute one durable workflow slice')
+    expect(summary1.target).toBe(`Assign to Agent · danyo/opengit#115 · ${shortWorkflowRunSuffix(run1.id)}`)
+    expect(summary2.target).toBe(`Assign to Agent · danyo/opengit#115 · ${shortWorkflowRunSuffix(run2.id)}`)
+    expect(summary1.target).not.toBe(summary2.target)
+    expect(summary1.target).not.toContain(`run:${run1.id.slice(0, 8)}`)
+    expect(summary1.resultSummary).toBe('Workflow succeeded')
+    expect(summary1.resultTone).toBe('default')
+
+    // 2. Custom action with distinct name includes workflow name + action name + context.
+    const helperWf = await h.workflows.api.create({
+      name: 'Issue Helper',
+      code: 'return { ok: true };',
+      enabled: true,
+    })
+    const customAction = await h.workflows.api.createAction({
+      name: 'Quick Triage',
+      placement: 'issue.context-menu',
+      workflowId: helperWf.id,
+      enabled: true,
+    })
+    const customRun = await h.workflows.api.invokeAction(customAction.id, {
+      repoSlug: 'octocat/demo',
+      provider: 'jira',
+      issue: { key: 'PROJ-42', title: 'Investigate' },
+    })
+    await h.pumpAll()
+    const customSummary = h.jobs
+      .listSummaries({ includeInternal: true })
+      .find((s) => s.mutexKey === `workflow.run:${customRun.id}`)!
+    expect(customSummary.target).toBe(`Issue Helper · Quick Triage · octocat/demo · PROJ-42 · ${shortWorkflowRunSuffix(customRun.id)}`)
+
+    // 3. Failed workflow slice preserves redacted error, readable summary, warning tone, and done state (no job retry).
+    const failingWf = await h.workflows.api.create({
+      name: 'Failing Pipeline',
+      code: 'throw new Error("Upstream auth failed with token ghp_1234567890abcdefghijklmnop1234567890");',
+      enabled: true,
+    })
+    const failedRun = await h.workflows.api.run(failingWf.id, { repoSlug: 'danyo/opengit', issue: { number: 99 } })
+    await h.pumpAll()
+    const failedJobRecord = h.jobs
+      .list({ kinds: [WORKFLOW_ADVANCE_JOB_KIND] })
+      .find((j) => j.mutexKey === `workflow.run:${failedRun.id}`)!
+    const failedSummary = h.jobs
+      .listSummaries({ includeInternal: true })
+      .find((s) => s.id === failedJobRecord.id)!
+
+    expect(failedJobRecord.state).toBe('done')
+    expect(failedJobRecord.attempts).toBe(1)
+    expect(failedJobRecord.result).toMatchObject({ status: 'failed' })
+    expect(String((failedJobRecord.result as { error?: string }).error)).not.toContain('ghp_1234567890')
+    expect(failedSummary.resultSummary).toMatch(/^Workflow failed: Upstream auth failed/)
+    expect(failedSummary.resultSummary).not.toContain('ghp_1234567890')
+    expect(failedSummary.resultTone).toBe('warning')
+    expect(failedSummary.target).toBe(`Failing Pipeline · danyo/opengit#99 · ${shortWorkflowRunSuffix(failedRun.id)}`)
+
+    // 4. Waiting workflow slice produces readable "Waiting to resume" outcome.
+    const sleepingWf = await h.workflows.api.create({
+      name: 'Sleepy Workflow',
+      code: 'await ctx.sleep(60_000); return { ok: true };',
+      enabled: true,
+    })
+    const sleepRun = await h.workflows.api.run(sleepingWf.id, {})
+    await h.pumpAll()
+    const sleepSummary = h.jobs
+      .listSummaries({ includeInternal: true })
+      .find((s) => s.mutexKey === `workflow.run:${sleepRun.id}`)!
+    expect(sleepSummary.resultSummary).toBe('Waiting to resume')
+    expect(sleepSummary.resultTone).toBe('default')
+
+    // 5. Legacy workflow.advance rows without enriched metadata:
+    //    - resolvable runId in DB recovers workflow name & failed run error
+    //    - unresolvable runId falls back cleanly to "Workflow run · …<tail8>"
+    const legacyMissingId = '01a2b182-1234-7000-8000-0000c62c7f57'
+    h.dbHandle.rawDb
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, unique_key, scheduler_key, mutex_key,
+          state, priority, attempts, max_attempts, run_at,
+          started_at, finished_at, last_error, result,
+          lease_until, claimed_by, created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, NULL, NULL, 'done', 0, 1, 3, 1, 1, 2, NULL, ?, NULL, NULL, 1, 2)
+      `)
+      .run(
+        'legacy-job-resolvable',
+        WORKFLOW_ADVANCE_JOB_KIND,
+        JSON.stringify({ runId: failedRun.id }),
+        JSON.stringify({ status: 'failed' }),
+      )
+    h.dbHandle.rawDb
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, unique_key, scheduler_key, mutex_key,
+          state, priority, attempts, max_attempts, run_at,
+          started_at, finished_at, last_error, result,
+          lease_until, claimed_by, created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, NULL, NULL, 'done', 0, 1, 3, 1, 1, 2, NULL, ?, NULL, NULL, 1, 2)
+      `)
+      .run(
+        'legacy-job-missing',
+        WORKFLOW_ADVANCE_JOB_KIND,
+        JSON.stringify({ runId: legacyMissingId }),
+        JSON.stringify({ status: 'failed' }),
+      )
+
+    const legacyResolvable = h.jobs.listSummaries({ includeInternal: true }).find((s) => s.id === 'legacy-job-resolvable')!
+    expect(legacyResolvable.target).toBe(`Failing Pipeline · danyo/opengit#99 · ${shortWorkflowRunSuffix(failedRun.id)}`)
+    expect(legacyResolvable.resultSummary).toMatch(/^Workflow failed: Upstream auth failed/)
+    expect(legacyResolvable.resultTone).toBe('warning')
+
+    const legacyMissing = h.jobs.listSummaries({ includeInternal: true }).find((s) => s.id === 'legacy-job-missing')!
+    expect(legacyMissing.target).toBe('Workflow run · …c62c7f57')
+    expect(legacyMissing.resultSummary).toBe('Workflow failed')
+    expect(legacyMissing.resultTone).toBe('warning')
+
+    // 6. Direct formatter checks for skipped / terminal statuses.
+    expect(formatWorkflowAdvanceResult({ status: 'paused', skipped: true })).toBe('Skipped (workflow paused)')
+    expect(formatWorkflowAdvanceResult({ status: 'missing', skipped: true })).toBe('Skipped (run not found)')
+    expect(formatWorkflowAdvanceResult({ status: 'succeeded' })).toBe('Workflow succeeded')
+    expect(formatWorkflowAdvanceTarget({ runId: legacyMissingId })).toBe('Workflow run · …c62c7f57')
   })
 })

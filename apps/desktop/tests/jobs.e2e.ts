@@ -428,4 +428,238 @@ describe('background jobs service and Background jobs view E2E', () => {
       verify.close()
     }
   })
+
+  test('hides internal workflow.advance jobs by default, reveals descriptive rows via toggle, respects live updates, and keeps user-facing jobs visible', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-jobs-internal-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    const dbPath = path.join(userDataDir, 'opengit.sqlite')
+
+    app = await launchApp({ userDataDir })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    await waitFor(() => existsSync(dbPath), (ok) => ok, 'opengit.sqlite to exist')
+
+    // Create two durable workflows: one that succeeds and one that fails with a clear error message.
+    const okWf = await page.evaluate(() =>
+      window.opengit.invoke<{ id: string }>('workflows.create', [
+        {
+          name: 'Assign Issue Demo',
+          description: 'Succeeds cleanly',
+          code: 'return { done: true };',
+          enabled: true,
+        },
+      ]),
+    )
+    expect(okWf.ok).toBe(true)
+    const okWfId = okWf.ok ? okWf.value.id : ''
+
+    const failWf = await page.evaluate(() =>
+      window.opengit.invoke<{ id: string }>('workflows.create', [
+        {
+          name: 'Timeout Demo Workflow',
+          description: 'Fails with explicit error',
+          code: 'throw new Error("Workflow slice timed out after 30000ms");',
+          enabled: true,
+        },
+      ]),
+    )
+    expect(failWf.ok).toBe(true)
+    const failWfId = failWf.ok ? failWf.value.id : ''
+
+    // Run both workflows with repoSlug + issue number context.
+    const okRunRes = await page.evaluate(
+      (workflowId) =>
+        window.opengit.invoke<{ id: string }>('workflows.run', [
+          workflowId,
+          { repoSlug: 'danyo/opengit', provider: 'github', issue: { number: 115, title: 'Fix internal jobs' } },
+        ]),
+      okWfId,
+    )
+    expect(okRunRes.ok).toBe(true)
+    const okRunId = okRunRes.ok ? okRunRes.value.id : ''
+
+    const failRunRes = await page.evaluate(
+      (workflowId) =>
+        window.opengit.invoke<{ id: string }>('workflows.run', [
+          workflowId,
+          { repoSlug: 'danyo/opengit', provider: 'github', issue: { number: 141, title: 'Failure case' } },
+        ]),
+      failWfId,
+    )
+    expect(failRunRes.ok).toBe(true)
+    const failRunId = failRunRes.ok ? failRunRes.value.id : ''
+
+    // Wait for both workflow runs to reach terminal states.
+    await waitFor(
+      async () => {
+        const [a, b] = await Promise.all([
+          page.evaluate((id) => window.opengit.invoke<{ run: { status: string } }>('workflows.getRun', [id]), okRunId),
+          page.evaluate((id) => window.opengit.invoke<{ run: { status: string } }>('workflows.getRun', [id]), failRunId),
+        ])
+        return {
+          a: a.ok ? a.value.run.status : null,
+          b: b.ok ? b.value.run.status : null,
+        }
+      },
+      (res) => res.a === 'succeeded' && res.b === 'failed',
+      'both workflows to settle',
+      15_000,
+    )
+
+    // Open Background jobs view: toggle defaults OFF, internal rows hidden, chip counts 0, empty hint shown.
+    await openBackgroundJobsView(app)
+    const toggle = page.getByTestId('jobs-show-internal')
+    await toggle.waitFor()
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+    expect(await page.locator('[data-testid="job-row"]').count()).toBe(0)
+    expect(await page.getByTestId('jobs-filter-all').innerText()).toContain('0')
+    expect(await page.getByTestId('jobs-summary').innerText()).toBe('Idle')
+    const hiddenEmpty = page.getByTestId('jobs-empty-hidden-internal')
+    await hiddenEmpty.waitFor()
+    expect(await hiddenEmpty.innerText()).toContain('Internal workflow jobs are hidden')
+    expect(await hiddenEmpty.innerText()).toContain('Show internal jobs')
+
+    // Trigger a LIVE internal workflow run while the toggle is OFF -> live jobs:changed must NOT leak it!
+    const liveHiddenRunRes = await page.evaluate(
+      (workflowId) =>
+        window.opengit.invoke<{ id: string }>('workflows.run', [
+          workflowId,
+          { repoSlug: 'danyo/opengit', provider: 'github', issue: { number: 142, title: 'Live hidden' } },
+        ]),
+      okWfId,
+    )
+    expect(liveHiddenRunRes.ok).toBe(true)
+    const liveHiddenRunId = liveHiddenRunRes.ok ? liveHiddenRunRes.value.id : ''
+    await waitFor(
+      async () => {
+        const res = await page.evaluate(
+          (id) => window.opengit.invoke<{ run: { status: string } }>('workflows.getRun', [id]),
+          liveHiddenRunId,
+        )
+        return res.ok ? res.value.run.status : null
+      },
+      (status) => status === 'succeeded',
+      'live hidden workflow run to finish',
+      15_000,
+    )
+    expect(await page.locator('[data-testid="job-row"]').count()).toBe(0)
+    expect(await page.getByTestId('jobs-filter-all').innerText()).toContain('0')
+
+    // Toggle Show internal jobs ON -> all 3 internal workflow rows appear with descriptive details.
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => page.locator('[data-testid="job-row"][data-job-kind="workflow.advance"]').count()).toBe(3)
+    expect(await page.getByTestId('jobs-filter-all').innerText()).toContain('3')
+
+    const okSuffix = `…${okRunId.slice(-8)}`
+    const failSuffix = `…${failRunId.slice(-8)}`
+    const okRow = page.locator('[data-testid="job-row"]').filter({ hasText: okSuffix })
+    const failRow = page.locator('[data-testid="job-row"]').filter({ hasText: failSuffix })
+    await okRow.waitFor()
+    await failRow.waitFor()
+
+    expect(await okRow.getByTestId('job-label').innerText()).toBe('Workflow')
+    expect(await okRow.getByTestId('job-target').innerText()).toBe(`Assign Issue Demo · danyo/opengit#115 · ${okSuffix}`)
+    expect(await okRow.getByTestId('job-description').innerText()).toBe('Execute one durable workflow slice')
+    expect(await okRow.getByTestId('job-result').innerText()).toBe('Workflow succeeded')
+    expect(await okRow.getByTestId('job-state-badge').getAttribute('data-tone')).toBe('done')
+
+    expect(await failRow.getAttribute('data-job-state')).toBe('done')
+    expect(await failRow.getByTestId('job-target').innerText()).toBe(`Timeout Demo Workflow · danyo/opengit#141 · ${failSuffix}`)
+    expect(await failRow.getByTestId('job-description').innerText()).toBe('Execute one durable workflow slice')
+    expect(await failRow.getByTestId('job-result').innerText()).toBe(
+      'Workflow failed: Workflow slice timed out after 30000ms',
+    )
+    expect(await failRow.getByTestId('job-result').getAttribute('data-tone')).toBe('warning')
+    expect(await failRow.getByTestId('job-state-badge').getAttribute('data-tone')).toBe('warning')
+
+    // Live workflow run while toggle is ON appears automatically via jobs:changed.
+    const liveShownRunRes = await page.evaluate(
+      (workflowId) =>
+        window.opengit.invoke<{ id: string }>('workflows.run', [
+          workflowId,
+          { repoSlug: 'danyo/opengit', provider: 'github', issue: { number: 143, title: 'Live shown' } },
+        ]),
+      okWfId,
+    )
+    expect(liveShownRunRes.ok).toBe(true)
+    const liveShownRunId = liveShownRunRes.ok ? liveShownRunRes.value.id : ''
+    const liveShownSuffix = `…${liveShownRunId.slice(-8)}`
+    await page.locator('[data-testid="job-row"]').filter({ hasText: liveShownSuffix }).waitFor({ timeout: 15_000 })
+    await expect.poll(() => page.getByTestId('jobs-filter-all').innerText()).toContain('4')
+
+    // Toggling OFF removes internal rows immediately and restores the hidden-internal empty state.
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('false')
+    expect(await page.locator('[data-testid="job-row"]').count()).toBe(0)
+    await hiddenEmpty.waitFor()
+
+    // Turning ON, closing the tab, and reopening Background jobs resets the toggle back to OFF.
+    await toggle.click()
+    await expect.poll(() => page.locator('[data-testid="job-row"]').count()).toBe(4)
+    await page.getByRole('button', { name: 'Close Background jobs' }).click()
+    await openBackgroundJobsView(app)
+    expect(await page.getByTestId('jobs-show-internal').getAttribute('aria-checked')).toBe('false')
+    expect(await page.locator('[data-testid="job-row"]').count()).toBe(0)
+
+    // Close app, seed non-internal `bot.command` and `routine.fire` jobs alongside the internal jobs, and relaunch.
+    await app.close()
+    app = null
+
+    const now = Date.now()
+    const botJobId = generateUuidV7(now - 20)
+    const routineJobId = generateUuidV7(now - 10)
+    const seed = openSqliteConnection(dbPath)
+    try {
+      const insert = seed.prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, unique_key, scheduler_key, mutex_key,
+          state, priority, attempts, max_attempts, run_at,
+          started_at, finished_at, last_error, result,
+          lease_until, claimed_by, created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, NULL, NULL, 'done', 0, 1, 1, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?)
+      `)
+      insert.run(
+        botJobId,
+        'bot.command',
+        JSON.stringify({ botId: 'bot-1', botName: 'Ops Bot', command: 'echo hello', cwd: '/tmp' }),
+        now - 20,
+        now - 20,
+        now - 18,
+        JSON.stringify({ exitCode: 0, timedOut: false, aborted: false, outputPath: '/tmp/out.log', summary: 'Exited 0' }),
+        now - 20,
+        now - 18,
+      )
+      insert.run(
+        routineJobId,
+        'routine.fire',
+        JSON.stringify({ botId: 'bot-1', routineId: 'routine-daily', scheduledFor: now - 10, attempt: 1 }),
+        now - 10,
+        now - 10,
+        now - 8,
+        JSON.stringify({ runId: 'r-1', status: 'dispatched' }),
+        now - 10,
+        now - 8,
+      )
+      seed.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+    } finally {
+      seed.close()
+    }
+
+    app = await launchApp({ userDataDir })
+    await app.page.getByTestId('welcome-view').waitFor()
+    await openBackgroundJobsView(app)
+
+    // Non-internal bot.command and routine.fire rows remain visible by default; internal rows remain hidden.
+    await expect.poll(() => app!.page.locator('[data-testid="job-row"]').count()).toBe(2)
+    expect(await app!.page.locator(`[data-testid="job-row"][data-job-id="${botJobId}"]`).isVisible()).toBe(true)
+    expect(await app!.page.locator(`[data-testid="job-row"][data-job-id="${routineJobId}"]`).isVisible()).toBe(true)
+    expect(await app!.page.locator('[data-testid="job-row"][data-job-kind="workflow.advance"]').count()).toBe(0)
+    expect(await app!.page.getByTestId('jobs-filter-all').innerText()).toContain('2')
+
+    // Toggling Show internal jobs ON reveals internal rows alongside the non-internal ones (2 + 4 = 6).
+    await app.page.getByTestId('jobs-show-internal').click()
+    await expect.poll(() => app!.page.locator('[data-testid="job-row"]').count()).toBe(6)
+    expect(await app!.page.getByTestId('jobs-filter-all').innerText()).toContain('6')
+  })
 })

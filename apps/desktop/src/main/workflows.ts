@@ -75,6 +75,180 @@ import {
 
 const log = logger('workflows')
 
+/** Safe, non-secret display metadata carried on `workflow.advance` background job payloads. */
+export interface WorkflowAdvanceJobPayload {
+  runId: string
+  workflowId?: string
+  workflowName?: string
+  triggerKind?: WorkflowTrigger['kind']
+  actionName?: string
+  placement?: WorkflowPlacement
+  repoSlug?: string
+  issueRef?: string
+}
+
+/** Structured outcome returned by a `workflow.advance` background job slice. */
+export interface WorkflowAdvanceJobResult {
+  status: string
+  skipped?: boolean
+  error?: string
+}
+
+function sanitizeDisplayText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = redact(value).replace(/\s+/g, ' ').trim()
+  if (!cleaned) return undefined
+  if (cleaned.length <= maxLen) return cleaned
+  return `${cleaned.slice(0, maxLen - 1)}…`
+}
+
+function extractInputDisplayContext(input: unknown): { repoSlug?: string; issueRef?: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
+  const rec = input as Record<string, unknown>
+  const repoSlug = sanitizeDisplayText(rec.repoSlug, 120)
+
+  let issueRef: string | undefined
+  if (rec.issue && typeof rec.issue === 'object' && !Array.isArray(rec.issue)) {
+    const issue = rec.issue as Record<string, unknown>
+    const key = sanitizeDisplayText(issue.key, 48)
+    if (key) {
+      issueRef = key
+    } else if (typeof issue.number === 'number' && Number.isFinite(issue.number) && issue.number > 0) {
+      issueRef = `#${Math.trunc(issue.number)}`
+    } else {
+      issueRef = sanitizeDisplayText(issue.id, 48)
+    }
+  } else if (typeof rec.issueRef === 'string') {
+    issueRef = sanitizeDisplayText(rec.issueRef, 48)
+  } else if (typeof rec.issueNumber === 'number' && Number.isFinite(rec.issueNumber) && rec.issueNumber > 0) {
+    issueRef = `#${Math.trunc(rec.issueNumber)}`
+  }
+
+  return {
+    ...(repoSlug ? { repoSlug } : {}),
+    ...(issueRef ? { issueRef } : {}),
+  }
+}
+
+/** Build safe, non-secret display metadata for a `workflow.advance` background job payload. */
+export function buildWorkflowAdvancePayload(
+  runId: string,
+  run: WorkflowRunRecord | null,
+): WorkflowAdvanceJobPayload {
+  if (!run) return { runId }
+  const workflowName = sanitizeDisplayText(run.workflowName, 120)
+  const triggerKind = run.trigger?.kind
+  const actionName = triggerKind === 'action' ? sanitizeDisplayText(run.trigger.actionName, 120) : undefined
+  const placement = triggerKind === 'action' ? run.trigger.placement : undefined
+  const { repoSlug, issueRef } = extractInputDisplayContext(run.input)
+  return {
+    runId,
+    workflowId: run.workflowId,
+    ...(workflowName ? { workflowName } : {}),
+    ...(triggerKind ? { triggerKind } : {}),
+    ...(actionName ? { actionName } : {}),
+    ...(placement ? { placement } : {}),
+    ...(repoSlug ? { repoSlug } : {}),
+    ...(issueRef ? { issueRef } : {}),
+  }
+}
+
+/** Format a unique short suffix for a workflow run ID (tail characters, never the shared UUIDv7 timestamp prefix). */
+export function shortWorkflowRunSuffix(runId: string): string {
+  const trimmed = runId.trim()
+  if (!trimmed) return ''
+  return trimmed.length > 8 ? `…${trimmed.slice(-8)}` : trimmed
+}
+
+function normalizeComparableTitle(text: string): string {
+  return text.toLowerCase().replace(/(?:\.{3}|…)+$/g, '').replace(/\s+/g, ' ').trim()
+}
+
+/** Format a descriptive target string for a `workflow.advance` job (with graceful legacy fallback). */
+export function formatWorkflowAdvanceTarget(
+  payload: WorkflowAdvanceJobPayload | null | undefined,
+  fallbackRun?: WorkflowRunRecord | null,
+): string {
+  const runId = typeof payload?.runId === 'string' ? payload.runId.trim() : ''
+  const fallback = fallbackRun ? buildWorkflowAdvancePayload(runId || fallbackRun.id, fallbackRun) : null
+  const workflowName = sanitizeDisplayText(payload?.workflowName, 120) ?? fallback?.workflowName
+  const actionName = sanitizeDisplayText(payload?.actionName, 120) ?? fallback?.actionName
+  const repoSlug = sanitizeDisplayText(payload?.repoSlug, 120) ?? fallback?.repoSlug
+  const issueRef = sanitizeDisplayText(payload?.issueRef, 48) ?? fallback?.issueRef
+
+  const primary = workflowName || 'Workflow run'
+  const parts: string[] = [primary]
+
+  if (actionName && normalizeComparableTitle(actionName) !== normalizeComparableTitle(primary)) {
+    parts.push(actionName)
+  }
+
+  if (repoSlug && issueRef) {
+    parts.push(issueRef.startsWith('#') ? `${repoSlug}${issueRef}` : `${repoSlug} · ${issueRef}`)
+  } else if (repoSlug) {
+    parts.push(repoSlug)
+  } else if (issueRef) {
+    parts.push(issueRef)
+  }
+
+  const suffix = shortWorkflowRunSuffix(runId)
+  if (suffix) parts.push(suffix)
+
+  return parts.join(' · ')
+}
+
+/** Format a readable outcome summary for a `workflow.advance` job result (redacting any failure text). */
+export function formatWorkflowAdvanceResult(result: unknown, fallbackError?: string | null): string | null {
+  if (!result || typeof result !== 'object') return null
+  const rec = result as Partial<WorkflowAdvanceJobResult>
+  const status = typeof rec.status === 'string' ? rec.status.trim() : ''
+
+  if (rec.skipped === true) {
+    switch (status) {
+      case 'shutdown':
+        return 'Skipped (shutting down)'
+      case 'degraded':
+        return 'Skipped (database unavailable)'
+      case 'missing':
+        return 'Skipped (run not found)'
+      case 'invalid':
+        return 'Skipped (invalid payload)'
+      case 'paused':
+        return 'Skipped (workflow paused)'
+      case 'waiting':
+        return 'Skipped (already waiting)'
+      case 'succeeded':
+        return 'Skipped (already succeeded)'
+      case 'failed':
+        return 'Skipped (already failed)'
+      case 'cancelled':
+        return 'Skipped (workflow cancelled)'
+      default:
+        return status ? `Skipped (${status})` : 'Skipped'
+    }
+  }
+
+  switch (status) {
+    case 'succeeded':
+      return 'Workflow succeeded'
+    case 'waiting':
+      return 'Waiting to resume'
+    case 'paused':
+      return 'Workflow paused'
+    case 'cancelled':
+      return 'Workflow cancelled'
+    case 'aborted':
+      return 'Slice interrupted'
+    case 'failed': {
+      const rawError = typeof rec.error === 'string' && rec.error.trim() ? rec.error : fallbackError ?? null
+      const safeError = rawError ? sanitizeDisplayText(rawError, 180) : undefined
+      return safeError ? `Workflow failed: ${safeError}` : 'Workflow failed'
+    }
+    default:
+      return status || null
+  }
+}
+
 export type WorkflowInboxMessage =
   | { type: 'start'; runId: string }
   | { type: 'timer_fired'; runId: string; waitSeq: number; reason?: 'sleep' | 'timeout' }
@@ -395,9 +569,12 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
   function scheduleAdvanceJob(runId: string): void {
     if (shutDown) return
     try {
+      const db = tryGetDb()
+      const run = db ? loadRunRow(db, runId) : null
+      const payload = buildWorkflowAdvancePayload(runId, run)
       options.jobs.schedule(
         WORKFLOW_ADVANCE_JOB_KIND,
-        { runId },
+        payload,
         {
           schedulerKey: `workflow.advance:${runId}`,
           mutexKey: `workflow.run:${runId}`,
@@ -872,7 +1049,10 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
   }
 
   /** Execute one durable workflow advance slice inside #105 `workflow.advance`. */
-  async function executeAdvanceJob(payload: { runId: string }, jobSignal: AbortSignal): Promise<{ status: string; skipped?: boolean }> {
+  async function executeAdvanceJob(
+    payload: WorkflowAdvanceJobPayload,
+    jobSignal: AbortSignal,
+  ): Promise<WorkflowAdvanceJobResult> {
     if (shutDown) return { status: 'shutdown', skipped: true }
     const db = tryGetDb()
     if (!db) return { status: 'degraded', skipped: true }
@@ -1114,7 +1294,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         error: new Error(safeError),
       })
       emitChange({ kind: 'run', workflowId: run.workflowId, runId: run.id, status: 'failed' })
-      return { status: 'failed' }
+      return { status: 'failed', error: safeError }
     } finally {
       if (!sliceController.signal.aborted) {
         sliceController.abort()
@@ -1715,19 +1895,46 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         },
       )
 
-      options.jobs.register<{ runId: string }>(WORKFLOW_ADVANCE_JOB_KIND, {
-        label: 'Workflow advance',
+      options.jobs.register<WorkflowAdvanceJobPayload, WorkflowAdvanceJobResult>(WORKFLOW_ADVANCE_JOB_KIND, {
+        label: 'Workflow',
         description: 'Execute one durable workflow slice',
+        internal: true,
         concurrency: 4,
         maxAttempts: 3,
         leaseMs: 60_000,
         mutexKey: (payload) => (payload?.runId ? `workflow.run:${payload.runId}` : null),
-        describeTarget: (payload) => (payload?.runId ? `run:${payload.runId.slice(0, 8)}` : null),
-        describeResult: (result: unknown) => {
-          if (result && typeof result === 'object' && 'status' in result) {
-            return String((result as { status: unknown }).status)
+        describeTarget: (payload) => {
+          const runId = typeof payload?.runId === 'string' ? payload.runId.trim() : ''
+          const needsFallback = Boolean(runId) && !payload?.workflowName
+          const fallbackRun = needsFallback
+            ? (() => {
+                const db = tryGetDb()
+                return db ? loadRunRow(db, runId) : null
+              })()
+            : null
+          return formatWorkflowAdvanceTarget(payload, fallbackRun)
+        },
+        describeResult: (result, payload) => {
+          let fallbackError: string | null = null
+          if (
+            result &&
+            typeof result === 'object' &&
+            !result.skipped &&
+            result.status === 'failed' &&
+            !(typeof result.error === 'string' && result.error.trim()) &&
+            typeof payload?.runId === 'string' &&
+            payload.runId.trim()
+          ) {
+            const db = tryGetDb()
+            fallbackError = db ? loadRunRow(db, payload.runId.trim())?.error ?? null : null
           }
-          return null
+          return formatWorkflowAdvanceResult(result, fallbackError)
+        },
+        describeResultTone: (result) => {
+          if (result && typeof result === 'object' && !result.skipped && result.status === 'failed') {
+            return 'warning'
+          }
+          return 'default'
         },
         handler: async (payload, ctx) => executeAdvanceJob(payload, ctx.signal),
       })

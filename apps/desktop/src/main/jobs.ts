@@ -15,6 +15,7 @@ import {
   DEFAULT_JOB_CONCURRENCY,
   DEFAULT_JOB_GLOBAL_CONCURRENCY,
   DEFAULT_JOB_LEASE_MS,
+  DEFAULT_JOB_LIST_LIMIT,
   DEFAULT_JOB_MAX_ATTEMPTS,
   DEFAULT_JOB_RETENTION_MAX_AGE_MS,
   DEFAULT_JOB_RETENTION_MAX_PER_KIND,
@@ -25,6 +26,7 @@ import {
   type JobEventType,
   type JobListOptions,
   type JobRecord,
+  type JobResultTone,
   type JobsApi,
   type JobsChangedPayload,
   type JobState,
@@ -56,9 +58,6 @@ const log = logger('jobs')
 /** Periodic retention pruning cadence while the service is running (1 hour). */
 export const DEFAULT_JOB_RETENTION_INTERVAL_MS = 60 * 60 * 1000
 
-/** Default upper bound when listing jobs without an explicit limit. */
-const DEFAULT_JOB_LIST_LIMIT = 200
-
 /**
  * Threshold above which `ctx.defer(runAtOrDelayMs)` is treated as an absolute
  * epoch millisecond timestamp (Sep 2001+) rather than a relative delay in ms.
@@ -87,6 +86,8 @@ export interface JobKindDefinition<TPayload = unknown, TResult = unknown> {
   label: string
   /** Optional short description for the job kind. */
   description?: string
+  /** Whether this job kind is an internal engine job hidden by default in Background jobs (default: false). */
+  internal?: boolean
   /** Per-kind concurrency cap (default: 1). */
   concurrency?: number
   /** Optional per-key concurrency grouping (e.g. per-bot cap) allowing up to `concurrencyPerKey` running jobs per key. */
@@ -104,7 +105,9 @@ export interface JobKindDefinition<TPayload = unknown, TResult = unknown> {
   /** Optional helper deriving a concise target label from payload (e.g. "Bot Name · report.pdf"). */
   describeTarget?: (payload: TPayload) => string | null | undefined
   /** Optional helper formatting a short user-facing summary of `result`. */
-  describeResult?: (result: TResult) => string | null | undefined
+  describeResult?: (result: TResult, payload: TPayload) => string | null | undefined
+  /** Optional helper classifying the outcome tone of `result` (e.g. `'warning'` when a `done` job reports an inner failure). */
+  describeResultTone?: (result: TResult, payload: TPayload) => JobResultTone | null | undefined
   /** Handler executing one job attempt. Must be idempotent (at-least-once delivery). */
   handler: (payload: TPayload, ctx: JobHandlerContext) => TResult | Promise<TResult>
 }
@@ -277,6 +280,7 @@ interface NormalizedHandler {
   kind: string
   label: string
   description: string | null
+  internal: boolean
   concurrency: number
   concurrencyKey?: (payload: unknown) => string | null | undefined
   concurrencyPerKey: number | null
@@ -285,7 +289,8 @@ interface NormalizedHandler {
   leaseMs: number
   mutexKey?: string | ((payload: unknown) => string | null | undefined)
   describeTarget?: (payload: unknown) => string | null | undefined
-  describeResult?: (result: unknown) => string | null | undefined
+  describeResult?: (result: unknown, payload: unknown) => string | null | undefined
+  describeResultTone?: (result: unknown, payload: unknown) => JobResultTone | null | undefined
   handler: (payload: unknown, ctx: JobHandlerContext) => unknown | Promise<unknown>
 }
 
@@ -618,16 +623,27 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
     }
 
     let resultSummary: string | null = null
+    let resultTone: JobResultTone = 'default'
     if (job.result !== null && job.result !== undefined) {
       if (def?.describeResult) {
         try {
-          const described = def.describeResult(job.result)
+          const described = def.describeResult(job.result, job.payload)
           resultSummary = typeof described === 'string' && described.trim() ? truncateText(described) : null
         } catch {
           resultSummary = deriveFallbackResultSummary(job.result)
         }
       } else {
         resultSummary = deriveFallbackResultSummary(job.result)
+      }
+      if (def?.describeResultTone) {
+        try {
+          const tone = def.describeResultTone(job.result, job.payload)
+          if (tone === 'warning' || tone === 'danger' || tone === 'default') {
+            resultTone = tone
+          }
+        } catch {
+          resultTone = 'default'
+        }
       }
     }
 
@@ -657,6 +673,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       kind: job.kind,
       label: def?.label ?? job.kind,
       description: def?.description ?? null,
+      internal: def?.internal === true,
       target,
       uniqueKey: job.uniqueKey,
       schedulerKey: job.schedulerKey,
@@ -670,6 +687,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       finishedAt: job.finishedAt,
       lastError: job.lastError,
       resultSummary,
+      resultTone,
       waitingReason,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
@@ -692,6 +710,17 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       if (validKinds.length === 0) return []
       clauses.push(`kind IN (${validKinds.map(() => '?').join(', ')})`)
       params.push(...validKinds)
+    }
+
+    if (listOptions.includeInternal === false) {
+      const internalKinds: string[] = []
+      for (const def of handlers.values()) {
+        if (def.internal) internalKinds.push(def.kind)
+      }
+      if (internalKinds.length > 0) {
+        clauses.push(`kind NOT IN (${internalKinds.map(() => '?').join(', ')})`)
+        params.push(...internalKinds)
+      }
     }
 
     const limit =
@@ -1607,6 +1636,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         kind: normalizedKind,
         label,
         description: definition.description?.trim() ? definition.description.trim() : null,
+        internal: definition.internal === true,
         concurrency,
         concurrencyKey: definition.concurrencyKey as NormalizedHandler['concurrencyKey'],
         concurrencyPerKey,
@@ -1616,6 +1646,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         mutexKey: definition.mutexKey as NormalizedHandler['mutexKey'],
         describeTarget: definition.describeTarget as NormalizedHandler['describeTarget'],
         describeResult: definition.describeResult as NormalizedHandler['describeResult'],
+        describeResultTone: definition.describeResultTone as NormalizedHandler['describeResultTone'],
         handler: definition.handler as NormalizedHandler['handler'],
       })
 

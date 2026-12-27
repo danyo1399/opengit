@@ -1176,4 +1176,90 @@ describe('jobs service: recovery, shutdown, cancellation, retention, unknown kin
     const failedSummary = jobs.listSummaries().find((item) => item.id === failed.id)
     expect(failedSummary?.resultSummary).toBe('Exit 7')
   })
+
+  it('supports internal kind metadata, includeInternal filtering without limit crowding, unknown non-internal kinds, and resultTone', async () => {
+    const clock = createFakeClock()
+    const { db } = await openTestDb(clock.now)
+    const jobs = createJobsService({
+      db,
+      now: clock.now,
+      timers: clock.timers,
+      manual: true,
+      retention: { enabled: false },
+    })
+    closeables.push(() => jobs.shutdown())
+
+    jobs.register<{ name: string }, { ok: boolean }>('user.task', {
+      label: 'User task',
+      description: 'User-facing background task',
+      describeTarget: (p) => p.name,
+      describeResult: () => 'All good',
+      handler: async () => ({ ok: true }),
+    })
+
+    jobs.register<{ id: string; innerFail?: boolean }, { status: string; error?: string }>('engine.internal', {
+      label: 'Internal engine job',
+      description: 'Internal work slice',
+      internal: true,
+      describeTarget: (p) => `slice:${p.id}`,
+      describeResult: (res, payload) => (res.status === 'failed' ? `Inner failed (${payload.id}): ${res.error}` : 'Slice ok'),
+      describeResultTone: (res) => (res.status === 'failed' ? 'warning' : 'default'),
+      handler: async (payload) =>
+        payload.innerFail ? { status: 'failed', error: 'timed out' } : { status: 'succeeded' },
+    })
+
+    jobs.start()
+
+    // Enqueue 3 user-facing jobs, 1 unknown/unregistered job, and 8 higher-priority internal jobs.
+    const user1 = jobs.enqueue('user.task', { name: 'Alpha' }, { priority: 1 }).job
+    const user2 = jobs.enqueue('user.task', { name: 'Beta' }, { priority: 1 }).job
+    const unknown = jobs.enqueue('future.unregistered', { target: 'Future item' }, { priority: 1 }).job
+    const internalIds: string[] = []
+    for (let i = 0; i < 8; i++) {
+      const rec = jobs.enqueue('engine.internal', { id: `s${i}`, innerFail: i === 0 }, { priority: 50 }).job
+      internalIds.push(rec.id)
+    }
+
+    // Default includeInternal is true (backward compatible).
+    const allDefault = jobs.listSummaries()
+    expect(allDefault).toHaveLength(11)
+    expect(allDefault.find((j) => j.id === user1.id)?.internal).toBe(false)
+    expect(allDefault.find((j) => j.id === unknown.id)?.internal).toBe(false)
+    expect(allDefault.find((j) => j.id === internalIds[0])?.internal).toBe(true)
+
+    // includeInternal: false excludes internal kinds while keeping user and unknown kinds,
+    // and applies BEFORE LIMIT so higher-priority internal jobs cannot crowd out user jobs.
+    const visibleLimited = jobs.listSummaries({ includeInternal: false, limit: 5 })
+    expect(visibleLimited.map((j) => j.id).sort()).toEqual([user1.id, user2.id, unknown.id].sort())
+    expect(visibleLimited.every((j) => !j.internal)).toBe(true)
+
+    const visibleRawLimited = jobs.list({ includeInternal: false, limit: 5 })
+    expect(visibleRawLimited.map((j) => j.id).sort()).toEqual([user1.id, user2.id, unknown.id].sort())
+
+    // Explicit internal kind with includeInternal: false yields empty.
+    expect(jobs.listSummaries({ kinds: ['engine.internal'], includeInternal: false })).toEqual([])
+
+    // API surface forwards includeInternal cleanly.
+    const apiVisible = await jobs.api.list({ includeInternal: false, limit: 5 })
+    expect(apiVisible.map((j) => j.id).sort()).toEqual([user1.id, user2.id, unknown.id].sort())
+    const apiAll = await jobs.api.list({ includeInternal: true })
+    expect(apiAll).toHaveLength(11)
+
+    // Execute jobs and verify describeResult(result, payload) + describeResultTone.
+    while (jobs.pump() > 0) {
+      await jobs.waitForIdle()
+    }
+    const postAll = jobs.listSummaries({ includeInternal: true })
+    const failedSlice = postAll.find((j) => j.id === internalIds[0])!
+    const okSlice = postAll.find((j) => j.id === internalIds[1])!
+    const okUser = postAll.find((j) => j.id === user1.id)!
+
+    expect(failedSlice.state).toBe('done')
+    expect(failedSlice.resultSummary).toBe('Inner failed (s0): timed out')
+    expect(failedSlice.resultTone).toBe('warning')
+    expect(okSlice.state).toBe('done')
+    expect(okSlice.resultSummary).toBe('Slice ok')
+    expect(okSlice.resultTone).toBe('default')
+    expect(okUser.resultTone).toBe('default')
+  })
 })
