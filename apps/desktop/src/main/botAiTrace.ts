@@ -13,11 +13,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
   computeExchangeMetrics,
+  deriveBotAiExchangeTrigger,
+  parseExchangeMessages,
   type BotAiExchangeAttempt,
   type BotAiExchangeElidedImage,
   type BotAiExchangeSource,
   type BotAiExchangeStatus,
+  type BotAiExchangeTrigger,
 } from '../shared/botAiExchanges'
+import type { MessageOrigin } from '../shared/agentChat'
 import { redact } from './logFile'
 
 const DATA_IMAGE_URI_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n\s]+)$/
@@ -47,6 +51,7 @@ export interface PreparedBotAiExchangeInsert {
   responseChars: number
   requestEstTokens: number
   responseEstTokens: number
+  triggerJson: string | null
 }
 
 export interface BuildBotAiExchangeInput {
@@ -70,6 +75,14 @@ export interface BuildBotAiExchangeInput {
   error?: string | null
   /** Optional ordered labels for inline images (e.g. attachment filenames). */
   imageLabels?: readonly string[]
+  /** Previous chat exchange's canonical context (same bot & session) for exact delta computation. */
+  previousCanonicalContext?: unknown | null
+  /** Previous chat exchange's provider payload fallback (same bot & session). */
+  previousProviderPayload?: unknown | null
+  /** Active turn origin snapshotted at request start. */
+  activeOrigin?: MessageOrigin | null
+  /** Optional pre-computed trigger metadata override. */
+  trigger?: BotAiExchangeTrigger | null
 }
 
 function makeElidedImage(base64: string, mimeType: string, label?: string): BotAiExchangeElidedImage {
@@ -358,6 +371,35 @@ export function prepareBotAiExchangeInsert(input: BuildBotAiExchangeInput): Prep
   const redactedError =
     typeof input.error === 'string' && input.error.trim() ? redact(input.error.trim()) : null
 
+  let triggerJson: string | null = null
+  try {
+    if (input.trigger !== undefined) {
+      triggerJson = input.trigger ? safeJsonStringify(input.trigger) : null
+    } else {
+      const currentMessages = parseExchangeMessages({
+        canonicalContext: elidedCanonical,
+        providerPayload: elidedProviderPayload,
+      })
+      const previousMessages =
+        input.previousCanonicalContext !== undefined || input.previousProviderPayload !== undefined
+          ? parseExchangeMessages({
+              canonicalContext: input.previousCanonicalContext ?? null,
+              providerPayload: input.previousProviderPayload ?? null,
+            })
+          : null
+      const derived = deriveBotAiExchangeTrigger({
+        source: input.source || 'chat',
+        messages: currentMessages,
+        previousMessages,
+        activeOrigin: input.activeOrigin ?? null,
+        imageLabels: input.imageLabels,
+      })
+      triggerJson = safeJsonStringify(derived)
+    }
+  } catch {
+    triggerJson = null
+  }
+
   return {
     id: input.id?.trim() || randomUUID(),
     botId: input.botId,
@@ -383,5 +425,6 @@ export function prepareBotAiExchangeInsert(input: BuildBotAiExchangeInput): Prep
     responseChars: metrics.responseChars,
     requestEstTokens: metrics.requestEstTokens,
     responseEstTokens: metrics.responseEstTokens,
+    triggerJson,
   }
 }

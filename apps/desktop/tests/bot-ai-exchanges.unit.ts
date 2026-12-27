@@ -11,10 +11,13 @@ import {
   BOT_AI_EXCHANGE_MAX_AGE_MS,
   BOT_AI_EXCHANGE_MAX_PER_BOT,
   buildExchangeDownloadJson,
+  deriveBotAiExchangeTrigger,
   exchangeDownloadFilename,
   formatAiExchangeActivityDetail,
   formatAiExchangeActivityLabel,
   parseExchangeForInspector,
+  parseExchangeMessages,
+  resolveBotAiExchangeTrigger,
   type BotAiExchangeDetail,
 } from '../src/shared/botAiExchanges'
 import { DEFAULT_BOT_RECORD_AI_EXCHANGES, defaultBotSettings } from '../src/shared/bots'
@@ -318,11 +321,11 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     })
     rawDb.close()
 
-    // Upgrade to v15 via openBotsDb
+    // Upgrade to latest schema via openBotsDb
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(20)
+    expect(BOTS_SCHEMA_VERSION).toBe(21)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -661,17 +664,36 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
     expect(serializedStep1).not.toContain('do-not-store-me')
     expect(serializedStep1).not.toContain('session=supersecret')
 
+    // Step 1 persisted trigger metadata = user prompt; Step 2 persisted trigger metadata = tool continuation
+    expect(step1!.trigger?.kind).toBe('user')
+    expect(step1!.trigger?.newMessageStartIndex).toBe(0)
+    expect(step1!.trigger?.earlierMessageCount).toBe(0)
+    expect(step1!.trigger?.triggerMessageIndices).toEqual([0])
+    expect(step1!.trigger?.wrappers).toContain('attachments_manifest')
+    expect(step1!.trigger?.wrappers).toContain('inline_file')
+    expect(step1!.trigger?.wrappers).toContain('quote')
+    expect(step1!.trigger?.userTextPreview).toContain('TRIGGER_TOOL_LOOP')
+
     // Step 2 has the tool result visible in transcript and final assistant text
     const parsed2 = parseExchangeForInspector(step2!)
     expect(parsed2.transcriptToolResults.length).toBeGreaterThanOrEqual(1)
     expect(parsed2.response.textBlocks[0]?.text).toContain('Tool loop finished cleanly')
     expect(parsed2.response.stopReason).toBe('stop')
+    expect(step2!.trigger?.kind).toBe('tool_result')
+    expect(step2!.trigger?.derivation).toBe('previous_exchange')
+    expect(step2!.trigger?.newMessageStartIndex).toBe(2)
+    expect(step2!.trigger?.earlierMessageCount).toBe(2)
+    expect(step2!.trigger?.toolResults?.map((t) => t.toolName)).toContain('list_rules')
 
     // Verify image_description helper call captured with source = 'image_description' & elided image
     const imgExSummary = afterTurn1.find((e) => e.source === 'image_description')
     expect(imgExSummary).toBeDefined()
     const imgExDetail = await manager.api.getAiExchange(imgExSummary!.id)
     expect(imgExDetail).not.toBeNull()
+    expect(imgExDetail!.trigger?.kind).toBe('image_description')
+    expect(imgExDetail!.trigger?.triggerMessageIndices).toEqual([])
+    expect(imgExDetail!.trigger?.noMessageNote).toContain('No user chat prompt')
+    expect(imgExDetail!.trigger?.preview).toContain('sample.png')
     expect(JSON.stringify(imgExDetail!.canonicalContext)).not.toContain(TINY_PNG_BASE64)
     expect(JSON.stringify(imgExDetail!.canonicalContext)).toContain('sample.png')
     expect(JSON.stringify(imgExDetail!.canonicalContext)).toContain('"type":"image_elided"')
@@ -693,6 +715,10 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
     expect(compactSummary).toBeDefined()
     const compactDetail = await manager.api.getAiExchange(compactSummary!.id)
     expect(compactDetail).not.toBeNull()
+    expect(compactDetail!.trigger?.kind).toBe('compaction')
+    expect(compactDetail!.trigger?.triggerMessageIndices).toEqual([])
+    expect(compactDetail!.trigger?.noMessageNote).toContain('No user chat prompt')
+    expect(compactDetail!.trigger?.preview).toContain('Focus on architecture.')
     expect(JSON.stringify(compactDetail!.canonicalContext)).toContain('Focus on architecture.')
     expect(JSON.stringify(compactDetail!.response)).toContain('Summarized bot turn.')
 
@@ -1066,5 +1092,467 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     expect(rawHtml).toContain('Canonical full request context (context_with_system)')
     expect(rawHtml).toContain('Exact provider system string with SEARCH_NEEDLE')
     expect(rawHtml).toContain('claude-sonnet-4-20250514')
+  })
+
+  it('derives trigger and delta metadata across user prompt, multi-tool continuation, system/bot wakes, queued/steered prompts, compaction boundary, helper calls, new sessions, and legacy fallbacks', () => {
+    const msg = (raw: Record<string, unknown>[]) =>
+      parseExchangeMessages({ canonicalContext: { messages: raw }, providerPayload: null })
+
+    // 1. New session user prompt with wrappers
+    const newSessionMsgs = msg([
+      {
+        role: 'user',
+        content:
+          '<attachments-manifest>\n- <attachment id="a1" name="spec.md" kind="text" mime="text/markdown" size="42"></attachment>\n</attachments-manifest>\n[Replying to earlier message from the user (id: 3):]\n> Prior context\n\nPlease review the spec.',
+      },
+    ])
+    const tNew = deriveBotAiExchangeTrigger({ source: 'chat', messages: newSessionMsgs, previousMessages: null })
+    expect(tNew.kind).toBe('user')
+    expect(tNew.label).toBe('User prompt')
+    expect(tNew.isNewSession).toBe(true)
+    expect(tNew.newMessageStartIndex).toBe(0)
+    expect(tNew.newMessageCount).toBe(1)
+    expect(tNew.earlierMessageCount).toBe(0)
+    expect(tNew.triggerMessageIndices).toEqual([0])
+    expect(tNew.wrappers).toEqual(['attachments_manifest', 'quote'])
+    expect(tNew.userTextPreview).toBe('Please review the spec.')
+
+    // 2. Tool continuation with multiple tool results (including one error)
+    const toolContMsgs = msg([
+      { role: 'user', content: 'Check status and rules.' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'tc-a', name: 'git_status', arguments: {} },
+          { type: 'toolCall', id: 'tc-b', name: 'list_rules', arguments: {} },
+        ],
+      },
+      { role: 'toolResult', toolName: 'git_status', toolCallId: 'tc-a', content: [{ type: 'text', text: 'clean' }] },
+      {
+        role: 'toolResult',
+        toolName: 'list_rules',
+        toolCallId: 'tc-b',
+        isError: true,
+        content: [{ type: 'text', text: 'timeout' }],
+      },
+    ])
+    const prevSingleUser = msg([{ role: 'user', content: 'Check status and rules.' }])
+    const tTools = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: toolContMsgs,
+      previousMessages: prevSingleUser,
+    })
+    expect(tTools.kind).toBe('tool_result')
+    expect(tTools.label).toBe('Tool continuation (2 results)')
+    expect(tTools.derivation).toBe('previous_exchange')
+    expect(tTools.newMessageStartIndex).toBe(2)
+    expect(tTools.newMessageCount).toBe(2)
+    expect(tTools.earlierMessageCount).toBe(2)
+    expect(tTools.triggerMessageIndices).toEqual([2, 3])
+    expect(tTools.toolResults).toEqual([
+      { messageIndex: 2, toolName: 'git_status', toolCallId: 'tc-a' },
+      { messageIndex: 3, toolName: 'list_rules', toolCallId: 'tc-b', isError: true },
+    ])
+    expect(tTools.preview).toContain('git_status')
+    expect(tTools.preview).toContain('list_rules (error)')
+
+    // 3. System-origin wakes: routine, background job, sub-bot settle, and bot-to-bot message
+    const routineMsgs = msg([
+      { role: 'user', content: 'Earlier chat' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+      {
+        role: 'user',
+        content:
+          'Routine: Morning triage (id: r-1)\nRun: run-1 (attempt 1 of 3)\nSchedule: Every day at 9:00\nScheduled for: 2026-12-27 09:00 UTC\n\nInstructions:\nSummarize open pull requests.\n\nWhen you finish, call `complete_routine`.',
+      },
+    ])
+    const tRoutine = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: routineMsgs,
+      previousMessages: routineMsgs.slice(0, 1),
+    })
+    expect(tRoutine.kind).toBe('system')
+    expect(tRoutine.originKind).toBe('routine')
+    expect(tRoutine.originLabel).toBe('Routine: Morning triage')
+    expect(tRoutine.label).toBe('Routine wake')
+    expect(tRoutine.preview).toContain('Morning triage')
+    expect(tRoutine.preview).toContain('Summarize open pull requests.')
+    expect(tRoutine.wrappers).toContain('origin')
+    expect(tRoutine.newMessageStartIndex).toBe(2)
+
+    const bgJobMsgs = msg([
+      { role: 'user', content: '[System message (Background job):]\n\nBuild finished with exit code 0.' },
+    ])
+    const tBgJob = deriveBotAiExchangeTrigger({ source: 'chat', messages: bgJobMsgs })
+    expect(tBgJob.kind).toBe('system')
+    expect(tBgJob.originKind).toBe('background-job')
+    expect(tBgJob.originLabel).toBe('Background job')
+    expect(tBgJob.label).toBe('Background job wake')
+    expect(tBgJob.userTextPreview).toBe('Build finished with exit code 0.')
+
+    const subBotMsgs = msg([
+      { role: 'user', content: '[System message (Sub-bot Research Worker):]\n\nChild bot finished with summary.' },
+    ])
+    const tSubBot = deriveBotAiExchangeTrigger({ source: 'chat', messages: subBotMsgs })
+    expect(tSubBot.kind).toBe('system')
+    expect(tSubBot.originKind).toBe('sub-bot-settle')
+    expect(tSubBot.originLabel).toBe('Sub-bot Research Worker')
+    expect(tSubBot.label).toBe('Sub-bot settle wake')
+
+    const botMsgs = msg([
+      { role: 'user', content: '[Message from bot "Reviewer Bot" (id: bot-rev, hop 1/5):]\n\nPlease inspect PR #42.' },
+    ])
+    const tBot = deriveBotAiExchangeTrigger({ source: 'chat', messages: botMsgs })
+    expect(tBot.kind).toBe('bot')
+    expect(tBot.originKind).toBe('bot')
+    expect(tBot.originLabel).toBe('Bot: Reviewer Bot')
+    expect(tBot.label).toBe('Bot message')
+    expect(tBot.userTextPreview).toBe('Please inspect PR #42.')
+
+    // 4. Steered prompt arriving alongside tool result, and queued prompt after failed exchange
+    const steeredMsgs = msg([
+      { role: 'user', content: 'Initial request' },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-1', name: 'list_rules', arguments: {} }] },
+      { role: 'toolResult', toolName: 'list_rules', toolCallId: 'tc-1', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: 'Actually focus only on security rules.' },
+    ])
+    const tSteer = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: steeredMsgs,
+      previousMessages: steeredMsgs.slice(0, 1),
+    })
+    expect(tSteer.kind).toBe('user')
+    expect(tSteer.steered).toBe(true)
+    expect(tSteer.label).toBe('Steered user prompt + tool result')
+    expect(tSteer.newMessageStartIndex).toBe(2)
+    expect(tSteer.newMessageCount).toBe(2)
+    expect(tSteer.triggerMessageIndices).toEqual([2, 3])
+    expect(tSteer.toolResults).toHaveLength(1)
+    expect(tSteer.userTextPreview).toBe('Actually focus only on security rules.')
+
+    // Queued follow-up after an earlier failed exchange with no assistant reply
+    const queuedAfterFailPrev = msg([{ role: 'user', content: 'First prompt that timed out' }])
+    const queuedAfterFailCurr = msg([
+      { role: 'user', content: 'First prompt that timed out' },
+      { role: 'user', content: 'Queued follow-up prompt' },
+    ])
+    const tQueued = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: queuedAfterFailCurr,
+      previousMessages: queuedAfterFailPrev,
+    })
+    expect(tQueued.derivation).toBe('previous_exchange')
+    expect(tQueued.newMessageStartIndex).toBe(1)
+    expect(tQueued.earlierMessageCount).toBe(1)
+    expect(tQueued.triggerMessageIndices).toEqual([1])
+    expect(tQueued.userTextPreview).toBe('Queued follow-up prompt')
+
+    // 5. Compaction boundary & compactionSummary text parsing (fixes 0-chars compactionSummary bug)
+    const compactedMsgs = msg([
+      {
+        role: 'compactionSummary',
+        summary: '## Goal\nMigrate AI inspector.\n\n## Critical Context\n- Preserved key facts.',
+        tokensBefore: 128_400,
+        timestamp: 100,
+      },
+      { role: 'user', content: 'Kept recent question' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Kept recent answer' }] },
+      { role: 'user', content: 'Post-compaction prompt' },
+    ])
+    expect(compactedMsgs[0].role).toBe('compactionSummary')
+    expect(compactedMsgs[0].totalChars).toBeGreaterThan(0)
+    expect(compactedMsgs[0].rawText).toContain('Preserved key facts.')
+    expect(compactedMsgs[0].tokensBefore).toBe(128_400)
+
+    const tCompacted = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: compactedMsgs,
+      previousMessages: msg([{ role: 'user', content: 'Old pre-compaction message' }]),
+    })
+    expect(tCompacted.afterCompaction).toBe(true)
+    expect(tCompacted.derivation).toBe('role_boundary')
+    expect(tCompacted.newMessageStartIndex).toBe(3)
+    expect(tCompacted.earlierMessageCount).toBe(3)
+    expect(tCompacted.triggerMessageIndices).toEqual([3])
+    expect(tCompacted.userTextPreview).toBe('Post-compaction prompt')
+
+    // Compaction with 0 kept messages before the new user prompt
+    const compactedZeroKept = msg([
+      { role: 'compactionSummary', summary: 'Compacted summary only.', tokensBefore: 50_000 },
+      { role: 'user', content: 'Fresh prompt after full compact' },
+    ])
+    const tCompactZero = deriveBotAiExchangeTrigger({ source: 'chat', messages: compactedZeroKept })
+    expect(tCompactZero.afterCompaction).toBe(true)
+    expect(tCompactZero.newMessageStartIndex).toBe(1)
+    expect(tCompactZero.earlierMessageCount).toBe(1)
+    expect(tCompactZero.triggerMessageIndices).toEqual([1])
+
+    // 6. Helper sources: compaction and image_description
+    const tCompactionHelper = deriveBotAiExchangeTrigger({
+      source: 'compaction',
+      messages: msg([{ role: 'user', content: '<conversation>...</conversation>\n\nAdditional focus: Keep DB notes.' }]),
+    })
+    expect(tCompactionHelper.kind).toBe('compaction')
+    expect(tCompactionHelper.triggerMessageIndices).toEqual([])
+    expect(tCompactionHelper.noMessageNote).toContain('No user chat prompt')
+    expect(tCompactionHelper.preview).toContain('Keep DB notes.')
+
+    const tImgHelper = deriveBotAiExchangeTrigger({
+      source: 'image_description',
+      messages: msg([{ role: 'user', content: [{ type: 'text', text: 'Describe image' }] }]),
+      imageLabels: ['architecture.png'],
+    })
+    expect(tImgHelper.kind).toBe('image_description')
+    expect(tImgHelper.triggerMessageIndices).toEqual([])
+    expect(tImgHelper.noMessageNote).toContain('No user chat prompt')
+    expect(tImgHelper.preview).toContain('architecture.png')
+
+    // 7. Legacy exchange without stored trigger metadata gracefully falls back
+    const legacyDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      trigger: null,
+      canonicalContext: {
+        messages: [
+          { role: 'user', content: 'Historical user prompt' },
+          { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-legacy', name: 'git_status', arguments: {} }] },
+          { role: 'toolResult', toolName: 'git_status', toolCallId: 'tc-legacy', content: [{ type: 'text', text: 'clean' }] },
+        ],
+      },
+    }
+    const legacyParsed = parseExchangeForInspector(legacyDetail)
+    expect(legacyParsed.trigger.kind).toBe('tool_result')
+    expect(legacyParsed.trigger.derivation).toBe('role_boundary')
+    expect(legacyParsed.trigger.newMessageStartIndex).toBe(2)
+    expect(legacyParsed.trigger.earlierMessageCount).toBe(2)
+    expect(resolveBotAiExchangeTrigger(legacyDetail, legacyParsed.messages).toolResults?.[0]?.toolName).toBe('git_status')
+  })
+
+  it('migrates bots.sqlite v20 to v21 preserving legacy rows with null trigger_json and persisting trigger metadata for new rows', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    // Build a real v20 database with a legacy bot_ai_exchanges row (no trigger_json column)
+    const rawDb = openSqliteConnection(dbPath)
+    configureSqliteConnection(rawDb)
+    migrateDatabase(rawDb, {
+      name: 'bots',
+      filePath: dbPath,
+      migrations: BOTS_MIGRATIONS.filter((m) => m.version <= 20),
+      maxKnownVersion: 20,
+    })
+    rawDb
+      .prepare(
+        `INSERT INTO bots (id, name, created_at, updated_at, about, settings, greeted, unread)
+         VALUES (?, ?, ?, ?, ?, '{}', 0, 0)`,
+      )
+      .run('bot-legacy', 'Legacy Bot', 1000, 1000, 'About')
+    rawDb
+      .prepare(
+        `INSERT INTO bot_ai_exchanges (
+          id, bot_id, bot_name, session_id, source, provider, model, api, reasoning_level,
+          status, created_at, completed_at, duration_ms, http_statuses_json,
+          canonical_context_json, provider_payload_json, response_json, error,
+          message_count, tool_count, request_chars, response_chars, request_est_tokens, response_est_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'legacy-ex-1',
+        'bot-legacy',
+        'Legacy Bot',
+        'sess-1',
+        'chat',
+        'openai',
+        'gpt-5',
+        'openai-completions',
+        'medium',
+        'ok',
+        1_750_000_000_000,
+        1_750_000_000_500,
+        500,
+        '[{"attempt":1,"status":200,"at":1750000000400}]',
+        JSON.stringify({
+          messages: [
+            { role: 'user', content: 'Old turn 1' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Old reply 1' }] },
+            { role: 'user', content: 'Legacy latest prompt' },
+          ],
+        }),
+        null,
+        JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'Legacy answer' }] }),
+        null,
+        3,
+        0,
+        100,
+        20,
+        25,
+        5,
+      )
+    rawDb.close()
+
+    // Open with openBotsDb -> migrates v20 -> v21
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(21)
+
+    // Legacy row has null persisted trigger, and inspector falls back cleanly
+    const legacy = db.getAiExchange('legacy-ex-1')
+    expect(legacy).not.toBeNull()
+    expect(legacy!.trigger).toBeNull()
+    const legacyParsed = parseExchangeForInspector(legacy!)
+    expect(legacyParsed.trigger.kind).toBe('user')
+    expect(legacyParsed.trigger.derivation).toBe('role_boundary')
+    expect(legacyParsed.trigger.newMessageStartIndex).toBe(2)
+    expect(legacyParsed.trigger.userTextPreview).toBe('Legacy latest prompt')
+
+    // Latest chat context lookup respects session boundaries
+    expect(db.getLatestChatAiExchangeContext('bot-legacy', 'sess-1')).not.toBeNull()
+    expect(db.getLatestChatAiExchangeContext('bot-legacy', 'sess-new')).toBeNull()
+
+    // Inserting a v21 exchange persists trigger_json and round-trips it cleanly
+    const prevCtx = db.getLatestChatAiExchangeContext('bot-legacy', 'sess-1')
+    const prepared = prepareBotAiExchangeInsert({
+      id: 'v21-ex-2',
+      botId: 'bot-legacy',
+      botName: 'Legacy Bot',
+      sessionId: 'sess-1',
+      source: 'chat',
+      status: 'ok',
+      createdAt: 1_750_000_005_000,
+      completedAt: 1_750_000_005_400,
+      canonicalContext: {
+        messages: [
+          { role: 'user', content: 'Old turn 1' },
+          { role: 'assistant', content: [{ type: 'text', text: 'Old reply 1' }] },
+          { role: 'user', content: 'Legacy latest prompt' },
+          { role: 'assistant', content: [{ type: 'text', text: 'Legacy answer' }] },
+          { role: 'user', content: 'Brand new v21 turn' },
+        ],
+      },
+      previousCanonicalContext: prevCtx?.canonicalContext,
+      previousProviderPayload: prevCtx?.providerPayload,
+    })
+    db.insertAiExchange(prepared, { now: 1_750_000_006_000 })
+
+    const loaded = db.getAiExchange('v21-ex-2')
+    expect(loaded?.trigger?.kind).toBe('user')
+    expect(loaded?.trigger?.derivation).toBe('previous_exchange')
+    expect(loaded?.trigger?.newMessageStartIndex).toBe(4)
+    expect(loaded?.trigger?.earlierMessageCount).toBe(4)
+    expect(loaded?.trigger?.userTextPreview).toBe('Brand new v21 turn')
+  })
+
+  it('renders Triggered by cards, New vs Earlier context grouping, searchable historical users, helper notes, and inline help legend', () => {
+    // Tool continuation with earlier user message
+    const toolTurnDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      id: 'ex-ui-tool',
+      trigger: null,
+      canonicalContext: {
+        messages: [
+          { role: 'user', content: 'HISTORICAL_USER_QUERY inspect repository status' },
+          {
+            role: 'assistant',
+            content: [{ type: 'toolCall', id: 'tc-99', name: 'git_status', arguments: { repoPath: '/repo' } }],
+          },
+          {
+            role: 'toolResult',
+            toolName: 'git_status',
+            toolCallId: 'tc-99',
+            content: [{ type: 'text', text: 'On branch develop' }],
+          },
+        ],
+      },
+    }
+
+    // Default render: Triggered by tool continuation, Earlier context collapsed by default, new toolResult visible
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: toolTurnDetail,
+        initialTab: 'request',
+      }),
+    )
+    expect(collapsedHtml).toContain('Triggered by')
+    expect(collapsedHtml).toContain('Tool continuation')
+    expect(collapsedHtml).toContain('git_status')
+    expect(collapsedHtml).toContain('tc-99')
+    expect(collapsedHtml).toContain('Jump to message #3')
+    expect(collapsedHtml).toContain('Earlier context (2 messages)')
+    expect(collapsedHtml).toContain('New in this request')
+    expect(collapsedHtml).not.toContain('HISTORICAL_USER_QUERY inspect repository status')
+    expect(collapsedHtml).toContain('One entry = one LLM API call')
+
+    // Expanded earlier context: historical user row visible with Earlier context badge
+    const expandedHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: toolTurnDetail,
+        initialTab: 'request',
+        initialEarlierContextExpanded: true,
+        initialHelpOpen: true,
+      }),
+    )
+    expect(expandedHtml).toContain('HISTORICAL_USER_QUERY inspect repository status')
+    expect(expandedHtml).toContain('Earlier context')
+    expect(expandedHtml).toContain('One entry = one provider API request')
+    expect(expandedHtml).toContain('compactionSummary')
+    expect(expandedHtml).toContain('chars ÷ 4')
+    expect(expandedHtml).toContain('Response → Usage')
+
+    // Searching a term inside collapsed earlier context auto-expands earlier context and shows match breakdown
+    const searchEarlierHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: toolTurnDetail,
+        initialTab: 'request',
+        initialSearch: 'HISTORICAL_USER_QUERY',
+      }),
+    )
+    expect(searchEarlierHtml).toContain('<mark class="og-ai-inspector__mark">HISTORICAL_USER_QUERY</mark>')
+    expect(searchEarlierHtml).toContain('1 match (0 new · 1 earlier)')
+
+    // Compaction helper card explicitly states no chat user prompt
+    const compactionDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      id: 'ex-ui-compact',
+      source: 'compaction',
+      trigger: null,
+      canonicalContext: {
+        messages: [{ role: 'user', content: '<conversation>history</conversation>\n\nAdditional focus: Keep todos.' }],
+      },
+    }
+    const compactionHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: compactionDetail,
+        initialTab: 'request',
+      }),
+    )
+    expect(compactionHtml).toContain('Compaction summarization')
+    expect(compactionHtml).toContain('No user chat prompt triggered this request')
+    expect(compactionHtml).toContain('No chat user prompt')
+    expect(compactionHtml).toContain('Keep todos.')
+
+    // System wake (routine) card displays routine origin label
+    const routineDetail: BotAiExchangeDetail = {
+      ...sampleDetail,
+      id: 'ex-ui-routine',
+      trigger: null,
+      canonicalContext: {
+        messages: [
+          {
+            role: 'user',
+            content:
+              'Routine: Nightly audit (id: r-9)\nRun: run-9 (attempt 1 of 3)\nSchedule: Daily\nScheduled for: 2026-12-27\n\nInstructions:\nCheck CI failures.',
+          },
+        ],
+      },
+    }
+    const routineHtml = renderToStaticMarkup(
+      createElement(BotAiExchangeInspectorContent, {
+        detail: routineDetail,
+        initialTab: 'request',
+      }),
+    )
+    expect(routineHtml).toContain('Routine wake')
+    expect(routineHtml).toContain('Routine: Nightly audit')
+    expect(routineHtml).toContain('Check CI failures.')
+    expect(routineHtml).toContain('Origin wrapper (Routine)')
   })
 })

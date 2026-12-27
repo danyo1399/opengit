@@ -302,22 +302,30 @@ restricted to visible persisted user/assistant text including pre-compaction
 history, with keyboard `↑`/`↓`/`Enter` jump and `Esc` close). Every bot-scoped
 AI provider exchange (chat turns, multi-step tool-loop follow-ups, multi-attempt
 retries, errors/aborts, compaction summaries, and helper `image_description`
-completions) is also captured read-only and persisted locally in schema v15
-`bot_ai_exchanges` (bounded per bot to the newest 200 exchanges or 7 days,
-eliding base64 images to `{ mimeType, bytes, sha256, label? }`, excluding HTTP
-headers/auth/cookies, redacting error strings, and degrading silently if
-`bots.sqlite` is unavailable); lightweight summary rows surface in the Activity
-log's **Bots** scope (hydrating across restarts deduplicated by `aiExchangeId`
-and clearing persisted rows when the Bots log is cleared), click to open the
-lazy-loaded **AI Request Inspector** (overview, structured Request view grouped
-by system prompt / `AGENTS.md` / persona & origin / rules & skills / tool
-declarations / messages & user prompt additions with per-section character and
+completions) is also captured read-only and persisted locally in
+`bot_ai_exchanges` (schema v15, extended in schema v21 with nullable
+`trigger_json` persisting deterministic capture-time trigger and new-message
+delta metadata with graceful fallback for legacy rows; bounded per bot to the
+newest 200 exchanges or 7 days, eliding base64 images to
+`{ mimeType, bytes, sha256, label? }`, excluding HTTP headers/auth/cookies,
+redacting error strings, and degrading silently if `bots.sqlite` is
+unavailable); lightweight summary rows surface in the Activity log's **Bots**
+scope (hydrating across restarts deduplicated by `aiExchangeId` and clearing
+persisted rows when the Bots log is cleared), click to open the lazy-loaded
+**AI Request Inspector** (overview, compact **Triggered by** summary card with
+type/icon/preview, origin label or tool names/call IDs, `Jump to message #N` or
+helper `No chat user prompt` note, inline orientation bar and collapsible **How
+to read this** legend, structured Request view grouped by system prompt /
+`AGENTS.md` / persona & origin / rules & skills / tool declarations / full
+context messages split into **New in this request** and collapsible **Earlier
+context** with searchable historical `user` rows, `compactionSummary` text
+rendering, and user-prompt additions breakdown with per-section character and
 estimated-token counts, structured Response view with thinking, tool calls,
 transcript tool results, usage, stop reason, and errors, complete untruncated
-Raw JSON views, in-viewer search, copy, and JSON download), and are controlled
-by the **Record full AI requests and responses** toggle in **Preferences › Bots › Diagnostics**
-(enabled by default; disabling suppresses new captures while preserving existing
-exchanges). Bots can also attach 1–20 files to their own final assistant replies
+Raw JSON views, in-viewer search with new/earlier match breakdown, copy, and
+JSON download), and are controlled by the **Record full AI requests and
+responses** toggle in **Preferences › Bots › Diagnostics** (enabled by default;
+disabling suppresses new captures while preserving existing exchanges). Bots can also attach 1–20 files to their own final assistant replies
 via `bot_attach_files` (including attachment-only replies, atomic validation,
 and run-abort rollback of newly imported files) and to bot-to-bot `message_bot`
 messages (per-recipient resolution with `store: true` durable import or
@@ -347,7 +355,11 @@ confirmation, and full-height skill editor layout/overflow/scroll checks), `apps
 `apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
-turn, inspector views, preferences toggle, restart persistence, and log clear),
+turn with request 1 triggered by user message and request 2 triggered by tool
+results, manual compaction helper call, Triggered-by summary cards, jump to
+triggering message, New-in-this-request vs collapsible/searchable Earlier
+context, inline help legend, inspector structured/raw views, preferences toggle,
+restart persistence, and log clear),
 `apps/desktop/tests/bots-routines.e2e.ts` (scheduled one-off and 5-field cron
 routines, tool creation, collapsed thinking-style trigger blocks hidden in
 simplified view, Routines sub-view toggle/Run now/delete/timezone link, dynamic

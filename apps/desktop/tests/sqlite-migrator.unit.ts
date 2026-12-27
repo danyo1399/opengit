@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v20 matching BOTS_SCHEMA_VERSION = 20 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(20)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+  it('exports BOTS_MIGRATIONS v1..v21 matching BOTS_SCHEMA_VERSION = 21 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(21)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -671,6 +671,8 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(BOTS_MIGRATIONS.find((m) => m.version === 17)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 18)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 19)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 20)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 21)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -693,7 +695,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(20)
+    expect(db.getSchemaVersion()).toBe(21)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -714,6 +716,7 @@ describe('bots.sqlite integration with migration framework', () => {
       '17->18',
       '18->19',
       '19->20',
+      '20->21',
     ])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.about).toBe('Old instructions')
@@ -731,6 +734,7 @@ describe('bots.sqlite integration with migration framework', () => {
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
+      expect(hasColumn(check, 'bot_ai_exchanges', 'trigger_json')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'knowledge_id')).toBe(true)
       expect(hasColumn(check, 'bot_knowledge', 'kind')).toBe(true)
       expect(hasColumn(check, 'bot_knowledge', 'name')).toBe(true)

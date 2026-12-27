@@ -143,8 +143,8 @@ describe('bots.sqlite v20 migration & schema constraints', () => {
     // Reopen through openBotsDb -> upgrades to v20
     const db = openBotsDb(dbPath)
     try {
-      expect(BOTS_SCHEMA_VERSION).toBe(20)
-      expect(db.getSchemaVersion()).toBe(20)
+      expect(BOTS_SCHEMA_VERSION).toBe(21)
+      expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
       expect(db.getBot('bot-1111111111')?.name).toBe('Migrated')
 
       // Create routine & run

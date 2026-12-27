@@ -9,6 +9,7 @@ import type {
   AgentAttachmentInfo,
   AgentChatEvent,
   AgentModelInfo,
+  MessageOrigin,
 } from '../shared/agentChat'
 import type {
   BotAiExchangeAttempt,
@@ -37,12 +38,16 @@ export interface AiExchangeCaptureRecord {
   response: unknown | null
   error?: string | null
   imageLabels?: readonly string[]
+  /** Active turn origin snapshotted when the chat request started (user/bot/system). */
+  activeOrigin?: MessageOrigin | null
 }
 
 /** Optional read-only sink observing bot AI provider exchanges without altering requests or responses. */
 export interface AiExchangeTraceSink {
   /** Return false to skip capturing new exchanges (e.g. when disabled in preferences). */
   isEnabled?: () => boolean
+  /** Snapshot the active turn origin when a chat request begins. */
+  getActiveOrigin?: () => MessageOrigin | undefined
   /** Persist/record one completed logical exchange. Must never throw. */
   recordExchange: (record: AiExchangeCaptureRecord) => void | Promise<void>
 }

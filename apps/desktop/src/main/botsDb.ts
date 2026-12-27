@@ -28,6 +28,7 @@ import {
 import {
   BOT_AI_EXCHANGE_MAX_AGE_MS,
   BOT_AI_EXCHANGE_MAX_PER_BOT,
+  parseStoredExchangeTrigger,
   type BotAiExchangeAttempt,
   type BotAiExchangeDetail,
   type BotAiExchangeSource,
@@ -268,9 +269,10 @@ export interface InsertBotAiExchangeInput {
   responseChars: number
   requestEstTokens: number
   responseEstTokens: number
+  triggerJson?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 20
+export const BOTS_SCHEMA_VERSION = 21
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -590,6 +592,7 @@ function rowToAiExchangeDetail(row: Record<string, unknown>): BotAiExchangeDetai
     canonicalContext: parseNullableJson(row.canonical_context_json),
     providerPayload: parseNullableJson(row.provider_payload_json),
     response: parseNullableJson(row.response_json),
+    trigger: parseStoredExchangeTrigger(row.trigger_json),
   }
 }
 
@@ -1003,6 +1006,10 @@ export interface BotsDb {
     retention?: { maxPerBot?: number; maxAgeMs?: number; now?: number },
   ): BotAiExchangeSummary
   getAiExchange(exchangeId: string): BotAiExchangeDetail | null
+  getLatestChatAiExchangeContext(
+    botId: string,
+    sessionId?: string | null,
+  ): { sessionId: string | null; canonicalContext: unknown | null; providerPayload: unknown | null } | null
   listAiExchangeSummaries(options?: { botId?: string; limit?: number }): BotAiExchangeSummary[]
   pruneAiExchanges(options?: { botId?: string; maxPerBot?: number; maxAgeMs?: number; now?: number }): number
   clearAiExchanges(botId?: string): number
@@ -1702,6 +1709,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 21,
+    description: 'Add nullable trigger_json column to bot_ai_exchanges for persisted trigger and delta metadata',
+    up({ db }) {
+      if (!hasColumn(db, 'bot_ai_exchanges', 'trigger_json')) {
+        db.exec('ALTER TABLE bot_ai_exchanges ADD COLUMN trigger_json TEXT;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -2175,8 +2191,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       status, created_at, completed_at, duration_ms, http_statuses_json,
       canonical_context_json, provider_payload_json, response_json, error,
       message_count, tool_count, request_chars, response_chars,
-      request_est_tokens, response_est_tokens
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      request_est_tokens, response_est_tokens, trigger_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetAiExchange = db.prepare(`
     SELECT
@@ -2185,6 +2201,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     FROM bot_ai_exchanges e
     LEFT JOIN bots b ON b.id = e.bot_id
     WHERE e.id = ?
+  `)
+  const stmtGetLatestChatAiExchangeContext = db.prepare(`
+    SELECT session_id, canonical_context_json, provider_payload_json
+    FROM bot_ai_exchanges
+    WHERE bot_id = ? AND source = 'chat'
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT 1
   `)
   const stmtListAiExchangeSummariesAll = db.prepare(`
     SELECT
@@ -3795,6 +3818,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           Math.max(0, Math.floor(input.responseChars)),
           Math.max(0, Math.floor(input.requestEstTokens)),
           Math.max(0, Math.floor(input.responseEstTokens)),
+          input.triggerJson ?? null,
         )
         pruneAiExchangesInTx({
           botId: input.botId,
@@ -3834,6 +3858,23 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       if (!id) return null
       const row = stmtGetAiExchange.get(id)
       return row ? rowToAiExchangeDetail(row) : null
+    },
+    getLatestChatAiExchangeContext(botId, sessionId = null) {
+      const id = botId.trim()
+      if (!id) return null
+      const row = stmtGetLatestChatAiExchangeContext.get(id)
+      if (!row) return null
+      const rowSessionId =
+        typeof row.session_id === 'string' && row.session_id.trim() ? row.session_id.trim() : null
+      const expectedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+      if (expectedSessionId && rowSessionId && rowSessionId !== expectedSessionId) {
+        return null
+      }
+      return {
+        sessionId: rowSessionId,
+        canonicalContext: parseNullableJson(row.canonical_context_json),
+        providerPayload: parseNullableJson(row.provider_payload_json),
+      }
     },
     listAiExchangeSummaries(options = {}) {
       const limit = Math.max(1, Math.min(1000, Math.floor(options.limit ?? 1000)))

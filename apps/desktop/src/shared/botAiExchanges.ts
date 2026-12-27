@@ -5,6 +5,7 @@
  * Pure and runtime-agnostic (used in both main process and renderer).
  */
 import type { ActivityEntry } from './activity'
+import type { MessageOrigin } from './agentChat'
 
 /** Per-bot retained exchange count cap. */
 export const BOT_AI_EXCHANGE_MAX_PER_BOT = 200
@@ -73,6 +74,74 @@ export interface BotAiExchangeSummary {
   responseEstTokens: number
 }
 
+/** Trigger classification for one captured AI exchange. */
+export type BotAiExchangeTriggerKind =
+  | 'user'
+  | 'tool_result'
+  | 'system'
+  | 'bot'
+  | 'compaction'
+  | 'image_description'
+  | 'helper'
+
+/** One newly added tool result recorded as part of an exchange's trigger metadata. */
+export interface BotAiExchangeTriggerToolResult {
+  messageIndex: number
+  toolName: string
+  toolCallId?: string
+  isError?: boolean
+}
+
+/** Prompt wrapper kinds detected on a triggering user/origin message. */
+export type BotAiExchangeTriggerWrapperKind =
+  | 'origin'
+  | 'quote'
+  | 'attachments_manifest'
+  | 'inline_file'
+  | 'git_context'
+
+/**
+ * Persisted or deterministically derived trigger and delta metadata describing
+ * what caused this LLM API request and which messages in the full context are
+ * new for this request vs earlier context.
+ */
+export interface BotAiExchangeTrigger {
+  version: 1
+  kind: BotAiExchangeTriggerKind
+  /** Concise human-readable trigger title (e.g. "User prompt", "Tool continuation", "Routine wake", "Compaction summarization"). */
+  label: string
+  /** Optional origin subtype for system/bot wakes (e.g. "routine", "background-job", "sub-bot-settle", "bot", "system"). */
+  originKind?: string
+  /** Optional human-readable origin label (e.g. "Routine: Daily check", "Background job", "Sub-bot Worker", "Bot: Reviewer"). */
+  originLabel?: string
+  /** Bounded single-line preview of the triggering input / tool names / helper reason. */
+  preview: string
+  /** Bounded preview of plain user text when the triggering message also includes wrappers. */
+  userTextPreview?: string
+  /** Prompt wrappers present on the triggering message(s). */
+  wrappers?: BotAiExchangeTriggerWrapperKind[]
+  /** 0-based indices into `parsed.messages` of the triggering message(s) (empty for compaction/helper calls). */
+  triggerMessageIndices: number[]
+  /** 0-based index in `parsed.messages` where newly added messages for this request begin. */
+  newMessageStartIndex: number
+  /** Count of messages newly added for this request. */
+  newMessageCount: number
+  /** Count of earlier-context messages preceding `newMessageStartIndex`. */
+  earlierMessageCount: number
+  /** Tool result messages newly added for this request. */
+  toolResults?: BotAiExchangeTriggerToolResult[]
+  /** True when a steered user/origin prompt arrived alongside tool result(s) in the same request. */
+  steered?: boolean
+  /** True when this request begins after a compaction boundary (`compactionSummary` or diverged prefix). */
+  afterCompaction?: boolean
+  /** True when this is the first exchange of a new/empty session. */
+  isNewSession?: boolean
+  /** How the delta was determined. */
+  derivation: 'previous_exchange' | 'role_boundary' | 'helper'
+  /** Explicit explanation shown when no chat user message triggered this call (compaction/helper). */
+  noMessageNote?: string
+}
+
 /** Complete persisted exchange fetched lazily by id when the inspector opens. */
 export interface BotAiExchangeDetail extends BotAiExchangeSummary {
   /** Exact provider-specific request payload captured at `before_provider_request` (base64 images elided). */
@@ -81,6 +150,8 @@ export interface BotAiExchangeDetail extends BotAiExchangeSummary {
   canonicalContext: unknown | null
   /** Complete final assistant response (text, thinking, tool calls, usage, stop reason, model/id, errors). */
   response: unknown | null
+  /** Persisted trigger & delta metadata (null/undefined on legacy pre-v21 rows; inspector derives fallback). */
+  trigger?: BotAiExchangeTrigger | null
 }
 
 /** Conservative chars/4 token estimate consistent across Bots. */
@@ -244,6 +315,8 @@ export interface InspectorMessage {
   toolName?: string
   toolCallId?: string
   isError?: boolean
+  /** Original pre-compaction token count when `role === 'compactionSummary'`. */
+  tokensBefore?: number
   blocks: InspectorMessageBlock[]
   /** Structured breakdown of user-prompt additions when `role === 'user'`. */
   promptAdditions?: InspectorUserPromptAddition[]
@@ -282,6 +355,8 @@ export interface ParsedBotAiExchange {
   messagesEstTokens: number
   /** Tool results present in the canonical/request transcript so authors can trace multi-step loops. */
   transcriptToolResults: InspectorMessage[]
+  /** Resolved trigger & new-vs-earlier delta metadata (persisted when available, deterministically derived for legacy rows). */
+  trigger: BotAiExchangeTrigger
   response: InspectorParsedResponse
 }
 
@@ -474,11 +549,17 @@ export function parseUserPromptAdditions(text: string, idPrefix: string): Inspec
     break
   }
 
-  // 3. Origin wrapper: [Message from bot "...":] or [System message (...):]
-  const originMatch = /^(\[(?:Message from bot [^\]]+|System message[^\]]*):\])\s*\n\n?/.exec(remaining)
+  // 3. Origin wrapper: [Message from bot "...":], [System message (...):], or routine prompt header
+  const originMatch = /^(\[(?:Message from bot [^\]]+|System message[^\]]*):\])(?:\s*\n+|$)/.exec(remaining)
   if (originMatch) {
     pushPart('origin', 'Origin wrapper', originMatch[1])
     remaining = remaining.slice(originMatch[0].length)
+  } else {
+    const routineHeaderMatch = /^(Routine:\s+[^\n]+\nRun:\s+[^\n]+(?:\n(?!\nInstructions:)[^\n]*)*)\n\n(?=Instructions:\n)/.exec(remaining)
+    if (routineHeaderMatch) {
+      pushPart('origin', 'Origin wrapper (Routine)', routineHeaderMatch[1])
+      remaining = remaining.slice(routineHeaderMatch[0].length)
+    }
   }
 
   // 4. Quote wrapper: [Replying to earlier message from ... (id: ...):]\n> ...
@@ -490,7 +571,7 @@ export function parseUserPromptAdditions(text: string, idPrefix: string): Inspec
 
   // 5. Remaining user prompt text
   if (remaining.length > 0) {
-    pushPart('user_text', parts.length > 0 ? 'User message' : 'Prompt text', remaining)
+    pushPart('user_text', parts.length > 0 ? 'User text' : 'Prompt text', remaining)
   }
 
   return parts
@@ -654,6 +735,15 @@ function parseCanonicalMessages(
     }
 
     const blocks = parseContentBlocks(msg.content)
+    // Pi compactionSummary and branchSummary messages carry their text in `summary` rather than `content`.
+    if (
+      blocks.length === 0 &&
+      (role === 'compactionSummary' || role === 'branchSummary') &&
+      typeof msg.summary === 'string' &&
+      msg.summary.length > 0
+    ) {
+      blocks.push({ kind: 'text', text: msg.summary, ...measureExchangeText(msg.summary) })
+    }
     // OpenAI-style assistant tool_calls field on messages
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
@@ -710,6 +800,9 @@ function parseCanonicalMessages(
           ? { toolCallId: msg.tool_call_id }
           : {}),
       ...(typeof msg.isError === 'boolean' ? { isError: msg.isError } : {}),
+      ...(typeof msg.tokensBefore === 'number' && Number.isFinite(msg.tokensBefore) && msg.tokensBefore >= 0
+        ? { tokensBefore: Math.round(msg.tokensBefore) }
+        : {}),
       blocks,
       ...(promptAdditions && promptAdditions.length > 0 ? { promptAdditions } : {}),
       rawText,
@@ -919,6 +1012,602 @@ function parseResponseObject(raw: unknown, fallbackError: string | null): Inspec
   }
 }
 
+const TRIGGER_PREVIEW_MAX_CHARS = 180
+const VALID_TRIGGER_KINDS = new Set<BotAiExchangeTriggerKind>([
+  'user',
+  'tool_result',
+  'system',
+  'bot',
+  'compaction',
+  'image_description',
+  'helper',
+])
+const VALID_WRAPPER_KINDS = new Set<BotAiExchangeTriggerWrapperKind>([
+  'origin',
+  'quote',
+  'attachments_manifest',
+  'inline_file',
+  'git_context',
+])
+
+function compactSingleLinePreview(text: string, maxChars = TRIGGER_PREVIEW_MAX_CHARS): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+function messageSignature(msg: InspectorMessage): string {
+  return `${msg.role}\0${msg.toolName ?? ''}\0${msg.toolCallId ?? ''}\0${msg.isError ? '1' : '0'}\0${msg.rawText}`
+}
+
+function findLastAssistantIndex(messages: readonly InspectorMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') return i
+  }
+  return -1
+}
+
+function findFirstNonSummaryIndex(messages: readonly InspectorMessage[]): number {
+  let idx = 0
+  while (
+    idx < messages.length &&
+    (messages[idx].role === 'compactionSummary' || messages[idx].role === 'branchSummary')
+  ) {
+    idx++
+  }
+  return idx
+}
+
+function extractElidedImageLabels(messages: readonly InspectorMessage[], fallbackLabels?: readonly string[]): string[] {
+  const labels: string[] = []
+  const seen = new Set<string>()
+  const push = (label?: string) => {
+    const clean = label?.trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    labels.push(clean)
+  }
+  for (const msg of messages) {
+    for (const block of msg.blocks) {
+      if (block.kind === 'image_elided' && block.image.label) {
+        push(block.image.label)
+      }
+    }
+  }
+  if (fallbackLabels) {
+    for (const label of fallbackLabels) push(label)
+  }
+  return labels
+}
+
+function extractCompactionFocus(messages: readonly InspectorMessage[]): string | null {
+  for (const msg of messages) {
+    const match = /\bAdditional focus:\s*([^\n]+(?:\n(?!\n)[^\n]+)*)/.exec(msg.rawText)
+    if (match?.[1]?.trim()) {
+      return compactSingleLinePreview(match[1].trim(), 120)
+    }
+  }
+  return null
+}
+
+function classifyOriginFromMessageAndMeta(
+  msg: InspectorMessage,
+  activeOrigin?: MessageOrigin | null,
+): {
+  kind: 'user' | 'bot' | 'system'
+  originKind?: string
+  originLabel?: string
+  routineInstructionsPreview?: string
+} {
+  const originPart = msg.promptAdditions?.find((a) => a.kind === 'origin')
+  const originText = originPart?.text?.trim() ?? ''
+
+  // 1. Explicit [Message from bot "...":] wrapper in message text
+  const botMatch = /^\[Message from bot "([^"]+)"(?:\s*\(id:\s*([^,)]+)[^)]*\))?:\]$/.exec(originText)
+  if (botMatch) {
+    const senderName = botMatch[1].trim()
+    return {
+      kind: 'bot',
+      originKind: 'bot',
+      originLabel: `Bot: ${senderName}`,
+    }
+  }
+
+  // 2. Explicit [System message (...):] wrapper in message text
+  const sysMatch = /^\[System message(?:\s*\(([^)]+)\))?:\]$/.exec(originText)
+  if (sysMatch) {
+    const rawLabel = sysMatch[1]?.trim() || 'System'
+    const lower = rawLabel.toLowerCase()
+    const originKind = lower.includes('background job')
+      ? 'background-job'
+      : lower.includes('sub-bot')
+        ? 'sub-bot-settle'
+        : lower.includes('routine')
+          ? 'routine'
+          : 'system'
+    return {
+      kind: 'system',
+      originKind,
+      originLabel: rawLabel,
+    }
+  }
+
+  // 3. Routine prompt header (formatOriginPrompt omits [System message] wrapper for routines)
+  const routineNameMatch = /^Routine:\s+([^\n(]+?)\s*\(id:\s*[^)]+\)\nRun:\s+/m.exec(msg.rawText)
+  if (routineNameMatch) {
+    const routineName = routineNameMatch[1].trim()
+    const instrMatch = /\n\nInstructions:\n([\s\S]*?)(?:\n\n(?:Note:|When you finish)|$)/.exec(msg.rawText)
+    const routineInstructionsPreview = instrMatch?.[1]?.trim()
+      ? compactSingleLinePreview(instrMatch[1].trim())
+      : undefined
+    return {
+      kind: 'system',
+      originKind: 'routine',
+      originLabel: `Routine: ${routineName}`,
+      routineInstructionsPreview,
+    }
+  }
+
+  // 4. Fallback to capture-time activeOrigin metadata when message text had no explicit wrapper
+  if (activeOrigin?.kind === 'bot') {
+    const sender = activeOrigin.botName?.trim() || activeOrigin.botId
+    return {
+      kind: 'bot',
+      originKind: 'bot',
+      originLabel: `Bot: ${sender}`,
+    }
+  }
+  if (activeOrigin?.kind === 'system') {
+    const originKind = activeOrigin.source?.trim() || 'system'
+    const originLabel =
+      activeOrigin.label?.trim() ||
+      (originKind === 'routine' && activeOrigin.routineName?.trim()
+        ? `Routine: ${activeOrigin.routineName.trim()}`
+        : originKind === 'background-job'
+          ? 'Background job'
+          : originKind === 'sub-bot-settle'
+            ? 'Sub-bot settle'
+            : 'System')
+    return {
+      kind: 'system',
+      originKind,
+      originLabel,
+    }
+  }
+
+  return { kind: 'user' }
+}
+
+function formatSystemTriggerLabel(originKind?: string): string {
+  switch (originKind) {
+    case 'routine':
+      return 'Routine wake'
+    case 'background-job':
+      return 'Background job wake'
+    case 'sub-bot-settle':
+      return 'Sub-bot settle wake'
+    default:
+      return 'System wake'
+  }
+}
+
+function formatToolResultsPreview(toolResults: readonly BotAiExchangeTriggerToolResult[]): string {
+  if (toolResults.length === 0) return ''
+  if (toolResults.length === 1) {
+    const item = toolResults[0]
+    const parts = [item.toolName]
+    if (item.toolCallId) parts.push(`(${item.toolCallId})`)
+    if (item.isError) parts.push('[error]')
+    return compactSingleLinePreview(parts.join(' '))
+  }
+  const summary = toolResults
+    .map((item) => `${item.toolName}${item.isError ? ' (error)' : ''}`)
+    .join(', ')
+  return compactSingleLinePreview(summary)
+}
+
+/**
+ * Extract only the non-system conversation messages from canonicalContext (or
+ * providerPayload fallback). Used at capture time to diff against the previous
+ * exchange without re-parsing responses.
+ */
+export function parseExchangeMessages(input: {
+  canonicalContext: unknown | null
+  providerPayload: unknown | null
+}): InspectorMessage[] {
+  if (isRecord(input.canonicalContext)) {
+    return parseCanonicalMessages(input.canonicalContext).messages
+  }
+  if (isRecord(input.providerPayload)) {
+    return parseProviderPayloadFallback(input.providerPayload).messages
+  }
+  return []
+}
+
+/**
+ * Deterministically derive trigger & new-vs-earlier delta metadata for an AI
+ * exchange. Uses exact prefix comparison against `previousMessages` when
+ * available (same bot & session) and cleanly handles tool continuations,
+ * steered prompts, compaction boundaries, new sessions, helper calls, and
+ * legacy rows without stored trigger metadata.
+ */
+export function deriveBotAiExchangeTrigger(input: {
+  source: BotAiExchangeSource
+  messages: readonly InspectorMessage[]
+  previousMessages?: readonly InspectorMessage[] | null
+  activeOrigin?: MessageOrigin | null
+  imageLabels?: readonly string[]
+}): BotAiExchangeTrigger {
+  const { source, messages } = input
+
+  // 1. Non-chat helper calls: never imply a chat user message triggered these.
+  if (source === 'compaction') {
+    const focus = extractCompactionFocus(messages)
+    return {
+      version: 1,
+      kind: 'compaction',
+      label: 'Compaction summarization',
+      preview: focus
+        ? `Summarizing earlier conversation history (focus: ${focus})`
+        : 'Summarizing earlier conversation history into a compactionSummary entry.',
+      triggerMessageIndices: [],
+      newMessageStartIndex: 0,
+      newMessageCount: messages.length,
+      earlierMessageCount: 0,
+      derivation: 'helper',
+      noMessageNote:
+        'No user chat prompt triggered this request. This standalone summarization call compresses older session history into a compactionSummary message.',
+    }
+  }
+
+  if (source === 'image_description') {
+    const labels = extractElidedImageLabels(messages, input.imageLabels)
+    const preview =
+      labels.length > 0
+        ? compactSingleLinePreview(`Describing attached image${labels.length > 1 ? 's' : ''}: ${labels.join(', ')}`)
+        : 'Describing an attached image for search indexing and non-vision fallback.'
+    return {
+      version: 1,
+      kind: 'image_description',
+      label: 'Image description helper',
+      preview,
+      triggerMessageIndices: [],
+      newMessageStartIndex: 0,
+      newMessageCount: messages.length,
+      earlierMessageCount: 0,
+      derivation: 'helper',
+      noMessageNote:
+        'No user chat prompt triggered this request. This background helper call generates a searchable text description of an attached image.',
+    }
+  }
+
+  if (source !== 'chat') {
+    const sourceLabel = formatAiExchangeSourceLabel(source)
+    const firstPreview = messages[0]?.rawText ? compactSingleLinePreview(messages[0].rawText) : `${sourceLabel} helper request.`
+    return {
+      version: 1,
+      kind: 'helper',
+      label: `${sourceLabel} helper`,
+      preview: firstPreview,
+      triggerMessageIndices: [],
+      newMessageStartIndex: 0,
+      newMessageCount: messages.length,
+      earlierMessageCount: 0,
+      derivation: 'helper',
+      noMessageNote: `No user chat prompt triggered this request (${sourceLabel} helper call).`,
+    }
+  }
+
+  // 2. Chat exchanges: determine exact newMessageStartIndex without relying on timestamps.
+  const prev = input.previousMessages ?? null
+  const lastAssistantIdx = findLastAssistantIndex(messages)
+  const firstNonSummaryIdx = findFirstNonSummaryIndex(messages)
+  const startsWithCompaction = messages[0]?.role === 'compactionSummary'
+
+  let prefixMatchesPrev = false
+  if (prev && prev.length > 0 && prev.length <= messages.length) {
+    prefixMatchesPrev = true
+    for (let i = 0; i < prev.length; i++) {
+      if (messageSignature(prev[i]) !== messageSignature(messages[i])) {
+        prefixMatchesPrev = false
+        break
+      }
+    }
+  }
+
+  let newMessageStartIndex: number
+  let derivation: BotAiExchangeTrigger['derivation']
+  let afterCompaction = startsWithCompaction
+
+  if (prefixMatchesPrev && prev) {
+    derivation = 'previous_exchange'
+    const prefixLen = prev.length
+    if (prefixLen === messages.length) {
+      // Exact resend / retry of same message list after an earlier failure: keep trailing input marked new.
+      newMessageStartIndex = Math.max(lastAssistantIdx + 1, firstNonSummaryIdx)
+    } else if (lastAssistantIdx >= prefixLen) {
+      // Normal next turn or tool continuation (or capture gap): skip prior assistant response(s).
+      newMessageStartIndex = lastAssistantIdx + 1
+    } else {
+      // No assistant message was appended since the previous exchange (e.g. queued follow-up after failed request).
+      newMessageStartIndex = Math.max(prefixLen, firstNonSummaryIdx)
+    }
+  } else {
+    derivation = 'role_boundary'
+    newMessageStartIndex = Math.max(lastAssistantIdx + 1, firstNonSummaryIdx)
+    if (prev && prev.length > 0 && startsWithCompaction) {
+      afterCompaction = true
+    }
+  }
+
+  newMessageStartIndex = Math.max(0, Math.min(messages.length, newMessageStartIndex))
+  const earlierMessageCount = newMessageStartIndex
+  const newMessages = messages.slice(newMessageStartIndex)
+  const newMessageCount = newMessages.length
+  const isNewSession =
+    earlierMessageCount === 0 && !startsWithCompaction && (!prev || prev.length === 0) && newMessageCount > 0
+
+  const deltaToolResults = newMessages.filter((m) => m.role === 'toolResult' || m.role === 'tool')
+  const deltaUsers = newMessages.filter((m) => m.role === 'user')
+
+  const toolResultsMeta: BotAiExchangeTriggerToolResult[] = deltaToolResults.map((m) => ({
+    messageIndex: m.index,
+    toolName: m.toolName || 'tool',
+    ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+    ...(m.isError ? { isError: true } : {}),
+  }))
+
+  // Case A: Tool continuation only (one or more toolResult messages added)
+  if (deltaToolResults.length > 0 && deltaUsers.length === 0) {
+    return {
+      version: 1,
+      kind: 'tool_result',
+      label:
+        deltaToolResults.length === 1
+          ? 'Tool continuation'
+          : `Tool continuation (${deltaToolResults.length} results)`,
+      preview: formatToolResultsPreview(toolResultsMeta),
+      triggerMessageIndices: deltaToolResults.map((m) => m.index),
+      newMessageStartIndex,
+      newMessageCount,
+      earlierMessageCount,
+      toolResults: toolResultsMeta,
+      ...(afterCompaction ? { afterCompaction: true } : {}),
+      ...(isNewSession ? { isNewSession: true } : {}),
+      derivation,
+    }
+  }
+
+  // Case B: User / Bot / System-origin prompt (optionally steered alongside tool results)
+  if (deltaUsers.length > 0) {
+    const steered = deltaToolResults.length > 0
+    const primaryUser = deltaUsers[deltaUsers.length - 1]
+    const originInfo = classifyOriginFromMessageAndMeta(primaryUser, input.activeOrigin)
+
+    const wrappers: BotAiExchangeTriggerWrapperKind[] = []
+    if (primaryUser.promptAdditions) {
+      for (const add of primaryUser.promptAdditions) {
+        if (add.kind !== 'user_text' && !wrappers.includes(add.kind)) {
+          wrappers.push(add.kind)
+        }
+      }
+    }
+
+    const userTextPart = primaryUser.promptAdditions?.find((a) => a.kind === 'user_text')
+    const rawUserText = userTextPart ? userTextPart.text : primaryUser.rawText
+    const userTextPreview =
+      originInfo.routineInstructionsPreview ??
+      (rawUserText.trim() ? compactSingleLinePreview(rawUserText) : undefined)
+
+    const hasImageOnly =
+      !userTextPreview && primaryUser.blocks.some((b) => b.kind === 'image_elided')
+    const fallbackPreview = hasImageOnly
+      ? 'Image attachment prompt'
+      : wrappers.includes('quote')
+        ? 'Quoted message reply'
+        : wrappers.includes('attachments_manifest') || wrappers.includes('inline_file')
+          ? 'Attachment prompt'
+          : compactSingleLinePreview(primaryUser.rawText) || 'Empty prompt'
+
+    let preview = userTextPreview || fallbackPreview
+    if (originInfo.kind === 'system' && originInfo.originKind === 'routine' && originInfo.originLabel) {
+      preview = userTextPreview
+        ? compactSingleLinePreview(`${originInfo.originLabel} — ${userTextPreview}`)
+        : originInfo.originLabel
+    }
+
+    let label: string
+    if (steered) {
+      const toolSuffix = deltaToolResults.length === 1 ? 'tool result' : `${deltaToolResults.length} tool results`
+      if (originInfo.kind === 'bot') {
+        label = `Steered bot message + ${toolSuffix}`
+      } else if (originInfo.kind === 'system') {
+        label = `Steered ${formatSystemTriggerLabel(originInfo.originKind).toLowerCase()} + ${toolSuffix}`
+      } else {
+        label = `Steered user prompt + ${toolSuffix}`
+      }
+    } else if (originInfo.kind === 'bot') {
+      label = 'Bot message'
+    } else if (originInfo.kind === 'system') {
+      label = formatSystemTriggerLabel(originInfo.originKind)
+    } else {
+      label = deltaUsers.length > 1 ? `User prompts (${deltaUsers.length})` : 'User prompt'
+    }
+
+    const triggerMessageIndices = steered
+      ? [...deltaToolResults.map((m) => m.index), ...deltaUsers.map((m) => m.index)].sort((a, b) => a - b)
+      : deltaUsers.map((m) => m.index)
+
+    return {
+      version: 1,
+      kind: originInfo.kind,
+      label,
+      ...(originInfo.originKind ? { originKind: originInfo.originKind } : {}),
+      ...(originInfo.originLabel ? { originLabel: originInfo.originLabel } : {}),
+      preview,
+      ...(userTextPreview ? { userTextPreview } : {}),
+      ...(wrappers.length > 0 ? { wrappers } : {}),
+      triggerMessageIndices,
+      newMessageStartIndex,
+      newMessageCount,
+      earlierMessageCount,
+      ...(toolResultsMeta.length > 0 ? { toolResults: toolResultsMeta } : {}),
+      ...(steered ? { steered: true } : {}),
+      ...(afterCompaction ? { afterCompaction: true } : {}),
+      ...(isNewSession ? { isNewSession: true } : {}),
+      derivation,
+    }
+  }
+
+  // Case C: Non-empty delta with custom/other message roles, or empty context
+  if (newMessages.length > 0) {
+    const first = newMessages[0]
+    return {
+      version: 1,
+      kind: 'helper',
+      label: `Context update (${first.role})`,
+      preview: compactSingleLinePreview(first.rawText) || `Added ${newMessages.length} ${first.role} message(s).`,
+      triggerMessageIndices: newMessages.map((m) => m.index),
+      newMessageStartIndex,
+      newMessageCount,
+      earlierMessageCount,
+      ...(afterCompaction ? { afterCompaction: true } : {}),
+      ...(isNewSession ? { isNewSession: true } : {}),
+      derivation,
+    }
+  }
+
+  return {
+    version: 1,
+    kind: 'helper',
+    label: 'Context replay',
+    preview: 'No new input messages detected beyond earlier context.',
+    triggerMessageIndices: [],
+    newMessageStartIndex: messages.length,
+    newMessageCount: 0,
+    earlierMessageCount: messages.length,
+    ...(afterCompaction ? { afterCompaction: true } : {}),
+    derivation,
+    noMessageNote: 'No newly added input message was found in the captured request context.',
+  }
+}
+
+/** Validate and parse a stored `trigger_json` value into `BotAiExchangeTrigger | null`. */
+export function parseStoredExchangeTrigger(raw: unknown): BotAiExchangeTrigger | null {
+  let obj: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    try {
+      obj = JSON.parse(trimmed)
+    } catch {
+      return null
+    }
+  }
+  if (!isRecord(obj)) return null
+  if (obj.version !== 1) return null
+  if (typeof obj.kind !== 'string' || !VALID_TRIGGER_KINDS.has(obj.kind as BotAiExchangeTriggerKind)) return null
+  if (typeof obj.label !== 'string' || !obj.label.trim()) return null
+  if (typeof obj.preview !== 'string') return null
+  if (
+    obj.derivation !== 'previous_exchange' &&
+    obj.derivation !== 'role_boundary' &&
+    obj.derivation !== 'helper'
+  ) {
+    return null
+  }
+  const toNonNegInt = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null
+
+  const newMessageStartIndex = toNonNegInt(obj.newMessageStartIndex)
+  const newMessageCount = toNonNegInt(obj.newMessageCount)
+  const earlierMessageCount = toNonNegInt(obj.earlierMessageCount)
+  if (newMessageStartIndex === null || newMessageCount === null || earlierMessageCount === null) return null
+
+  const triggerMessageIndices = Array.isArray(obj.triggerMessageIndices)
+    ? obj.triggerMessageIndices
+        .map(toNonNegInt)
+        .filter((n): n is number => n !== null)
+    : []
+
+  const wrappers = Array.isArray(obj.wrappers)
+    ? obj.wrappers.filter(
+        (w): w is BotAiExchangeTriggerWrapperKind =>
+          typeof w === 'string' && VALID_WRAPPER_KINDS.has(w as BotAiExchangeTriggerWrapperKind),
+      )
+    : undefined
+
+  let toolResults: BotAiExchangeTriggerToolResult[] | undefined
+  if (Array.isArray(obj.toolResults)) {
+    const parsedResults: BotAiExchangeTriggerToolResult[] = []
+    for (const item of obj.toolResults) {
+      if (!isRecord(item)) continue
+      const messageIndex = toNonNegInt(item.messageIndex)
+      const toolName = typeof item.toolName === 'string' && item.toolName.trim() ? item.toolName.trim() : null
+      if (messageIndex === null || !toolName) continue
+      parsedResults.push({
+        messageIndex,
+        toolName,
+        ...(typeof item.toolCallId === 'string' && item.toolCallId.trim() ? { toolCallId: item.toolCallId.trim() } : {}),
+        ...(item.isError === true ? { isError: true } : {}),
+      })
+    }
+    if (parsedResults.length > 0) toolResults = parsedResults
+  }
+
+  return {
+    version: 1,
+    kind: obj.kind as BotAiExchangeTriggerKind,
+    label: obj.label.trim(),
+    ...(typeof obj.originKind === 'string' && obj.originKind.trim() ? { originKind: obj.originKind.trim() } : {}),
+    ...(typeof obj.originLabel === 'string' && obj.originLabel.trim() ? { originLabel: obj.originLabel.trim() } : {}),
+    preview: obj.preview,
+    ...(typeof obj.userTextPreview === 'string' && obj.userTextPreview.trim() ? { userTextPreview: obj.userTextPreview } : {}),
+    ...(wrappers && wrappers.length > 0 ? { wrappers } : {}),
+    triggerMessageIndices,
+    newMessageStartIndex,
+    newMessageCount,
+    earlierMessageCount,
+    ...(toolResults ? { toolResults } : {}),
+    ...(obj.steered === true ? { steered: true } : {}),
+    ...(obj.afterCompaction === true ? { afterCompaction: true } : {}),
+    ...(obj.isNewSession === true ? { isNewSession: true } : {}),
+    derivation: obj.derivation,
+    ...(typeof obj.noMessageNote === 'string' && obj.noMessageNote.trim() ? { noMessageNote: obj.noMessageNote } : {}),
+  }
+}
+
+/**
+ * Resolve trigger & delta metadata for an exchange detail: returns the
+ * persisted `detail.trigger` (clamped safely to `messages.length`) when
+ * available, or falls back deterministically for legacy pre-v21 exchanges.
+ */
+export function resolveBotAiExchangeTrigger(
+  detail: Pick<BotAiExchangeDetail, 'source' | 'trigger'>,
+  messages: readonly InspectorMessage[],
+): BotAiExchangeTrigger {
+  const stored = detail.trigger ? parseStoredExchangeTrigger(detail.trigger) : null
+  if (stored) {
+    const maxLen = messages.length
+    const clampedStart = Math.max(0, Math.min(maxLen, stored.newMessageStartIndex))
+    const clampedIndices = stored.triggerMessageIndices.filter((idx) => idx >= 0 && idx < maxLen)
+    const clampedTools = stored.toolResults?.filter((t) => t.messageIndex >= 0 && t.messageIndex < maxLen)
+    return {
+      ...stored,
+      triggerMessageIndices: clampedIndices,
+      newMessageStartIndex: clampedStart,
+      earlierMessageCount: clampedStart,
+      newMessageCount: Math.max(0, maxLen - clampedStart),
+      ...(clampedTools && clampedTools.length > 0 ? { toolResults: clampedTools } : {}),
+    }
+  }
+  return deriveBotAiExchangeTrigger({
+    source: detail.source,
+    messages,
+  })
+}
+
 /**
  * Parse a `BotAiExchangeDetail` into structured Request/Response sections with
  * per-section, per-message, and per-tool character and estimated-token counts.
@@ -952,6 +1641,7 @@ export function parseExchangeForInspector(detail: BotAiExchangeDetail): ParsedBo
   const transcriptToolResults = parsedReq.messages.filter(
     (msg) => msg.role === 'toolResult' || msg.role === 'tool',
   )
+  const trigger = resolveBotAiExchangeTrigger(detail, parsedReq.messages)
 
   return {
     requestSource,
@@ -965,6 +1655,7 @@ export function parseExchangeForInspector(detail: BotAiExchangeDetail): ParsedBo
     messagesTotalChars,
     messagesEstTokens: estimateExchangeTokens(messagesTotalChars),
     transcriptToolResults,
+    trigger,
     response: parseResponseObject(detail.response, detail.error),
   }
 }
@@ -988,6 +1679,7 @@ export function buildExchangeDownloadJson(detail: BotAiExchangeDetail): string {
       durationMs: detail.durationMs,
       httpStatuses: detail.httpStatuses,
       error: detail.error,
+      trigger: detail.trigger ?? null,
       counts: {
         messages: detail.messageCount,
         tools: detail.toolCount,

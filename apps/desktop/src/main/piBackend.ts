@@ -8,7 +8,7 @@
 import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { COMPACTION_START_NOTICE_TEXT, toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { COMPACTION_START_NOTICE_TEXT, toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo, type MessageOrigin } from '../shared/agentChat'
 import { formatMcpToolLabel, isMcpResourceToolName, isMcpToolName } from '../shared/mcp'
 import {
   clampReasoningEffort,
@@ -1216,6 +1216,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       api: string | null
       reasoningLevel: string | null
       promptFingerprint?: string
+      activeOrigin?: MessageOrigin | null
     }
     interface HeldTraceCandidate {
       exchange: PendingTraceExchange
@@ -1270,6 +1271,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         providerPayload: exchange.providerPayload,
         response,
         error,
+        ...(exchange.activeOrigin !== undefined ? { activeOrigin: exchange.activeOrigin } : {}),
       })
     }
 
@@ -1302,6 +1304,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         flushExchange(orphaned, null, 'error', 'Previous AI request did not finish cleanly.')
       }
       const meta = readCurrentModelMeta()
+      let activeOrigin: MessageOrigin | null = null
+      try {
+        activeOrigin = traceSink?.getActiveOrigin?.() ?? null
+      } catch {
+        activeOrigin = null
+      }
       const created: PendingTraceExchange = {
         source: 'chat',
         startedAt: Date.now(),
@@ -1312,6 +1320,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         model: meta.model,
         api: meta.api,
         reasoningLevel: meta.reasoningLevel,
+        activeOrigin,
       }
       pendingChatExchange = created
       return created

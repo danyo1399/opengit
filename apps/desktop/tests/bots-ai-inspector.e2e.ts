@@ -36,11 +36,39 @@ async function startInspectorStandInAi() {
       requestCount++
       const body = JSON.parse(raw) as StandInTurn
       const messages = body.messages ?? []
+      const serializedAll = JSON.stringify(messages)
       const lastUser = [...messages].reverse().find((m) => m.role === 'user')
       const lastUserText = JSON.stringify(lastUser?.content ?? '')
       const hasToolResult = messages.some((m) => m.role === 'tool')
 
       res.writeHead(200, { 'content-type': 'text/event-stream' })
+
+      // Handle compaction summarization helper calls
+      if (serializedAll.includes('<conversation>') || serializedAll.includes('context summarization assistant')) {
+        res.end(
+          [
+            `data: ${JSON.stringify({
+              id: `chatcmpl-e2e-compact-${requestCount}`,
+              model: 'stand-in',
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: 'assistant', content: '## Goal\nE2E compacted summary.\n\n## Critical Context\n- Preserved inspector turn.' },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: `chatcmpl-e2e-compact-${requestCount}`,
+              model: 'stand-in',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 180, completion_tokens: 32, total_tokens: 212 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+        return
+      }
 
       if (lastUserText.includes('MULTI_STEP_INSPECTOR_TURN') && !hasToolResult) {
         res.end(
@@ -190,7 +218,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     expect(await aiRows.first().innerText()).toContain('Chat')
     expect(await aiRows.first().innerText()).toContain('HTTP 200')
 
-    // Click first exchange row -> opens inspector showing Request (system, AGENTS.md, tools, user additions) + Response (thinking, tool call)
+    // Click first exchange row -> opens inspector showing Triggered by (user prompt), New in this request, help legend, Request + Response
     await aiRows.first().click()
     await page.getByTestId('ai-exchange-inspector').waitFor()
 
@@ -198,6 +226,26 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     expect(overviewText).toContain('Trace Bot')
     expect(overviewText).toContain('stand-in')
     expect(overviewText).toContain('#1: 200')
+
+    // Triggered by card for request 1: User prompt with wrappers & jump action
+    const triggerStep1 = page.getByTestId('ai-inspector-triggered-by')
+    expect(await triggerStep1.getAttribute('data-trigger-kind')).toBe('user')
+    const triggerStep1Text = await triggerStep1.innerText()
+    expect(triggerStep1Text).toContain('User prompt')
+    expect(triggerStep1Text).toContain('MULTI_STEP_INSPECTOR_TURN')
+    expect(triggerStep1Text).toContain('Attachments manifest')
+    expect(await page.getByTestId('ai-inspector-jump-trigger').innerText()).toContain('Jump to message #1')
+    expect(await page.getByTestId('ai-inspector-new-badge').count()).toBe(1)
+
+    // Inline help legend explains request model clearly
+    await page.getByTestId('ai-inspector-help-toggle').click()
+    const helpText = await page.getByTestId('ai-inspector-help-legend').innerText()
+    expect(helpText).toContain('One entry = one provider API request')
+    expect(helpText).toContain('compactionSummary')
+    expect(helpText).toContain('chars ÷ 4')
+    expect(helpText).toContain('Response → Usage')
+    await page.getByTestId('ai-inspector-help-toggle').click()
+    expect(await page.getByTestId('ai-inspector-help-legend').count()).toBe(0)
 
     const requestText = await page.getByTestId('ai-inspector-request').innerText()
     expect(requestText).toContain('AGENTS.md')
@@ -238,18 +286,72 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
       })
       .toContain('E2E_PROFILE_MARKER')
 
-    // Close inspector with Escape and open step 2 to confirm untruncated long response + transcript tool results
+    // Close inspector with Escape and open step 2 to confirm tool continuation trigger, earlier context collapse/expand/search, jump, and untruncated long response
     await page.keyboard.press('Escape')
     await expect.poll(() => page.getByTestId('ai-exchange-inspector').count()).toBe(0)
 
     await aiRows.nth(1).click()
     await page.getByTestId('ai-exchange-inspector').waitFor()
+
+    // Request 2 Triggered by card: tool continuation with list_rules & call_e2e_rules_1
+    const triggerStep2 = page.getByTestId('ai-inspector-triggered-by')
+    expect(await triggerStep2.getAttribute('data-trigger-kind')).toBe('tool_result')
+    const triggerStep2Text = await triggerStep2.innerText()
+    expect(triggerStep2Text).toContain('Tool continuation')
+    expect(triggerStep2Text).toContain('list_rules')
+    expect(triggerStep2Text).toContain('call_e2e_rules_1')
+    expect(await page.getByTestId('ai-inspector-jump-trigger').innerText()).toContain('Jump to message #3')
+
+    // Earlier context (2 messages) collapsed by default; new toolResult message #3 visible with New in this request badge
+    const earlierToggle = page.getByTestId('ai-inspector-earlier-context-toggle')
+    expect(await earlierToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await earlierToggle.innerText()).toContain('Earlier context (2 messages)')
+    expect(await page.getByTestId('ai-inspector-earlier-list').count()).toBe(0)
+    expect(await page.getByTestId('ai-inspector-message-2').innerText()).toContain('New in this request')
+    expect(await page.getByTestId('ai-inspector-message-2').innerText()).toContain('No saved rules matched "architecture".')
+
+    // Searching historical user prompt text auto-expands earlier context and shows match breakdown
+    await page.getByTestId('ai-inspector-search').fill('MULTI_STEP_INSPECTOR_TURN')
+    await expect.poll(() => page.getByTestId('ai-inspector-earlier-list').count()).toBe(1)
+    expect(await page.getByTestId('ai-inspector-match-count').innerText()).toContain('earlier')
+    expect(await page.getByTestId('ai-inspector-message-0').innerText()).toContain('Earlier context')
+    await page.getByTestId('ai-inspector-search').fill('')
+    expect(await page.getByTestId('ai-inspector-earlier-list').count()).toBe(0)
+
+    // Manual expand/collapse of earlier context
+    await earlierToggle.click()
+    expect(await earlierToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await page.getByTestId('ai-inspector-message-0').innerText()).toContain('MULTI_STEP_INSPECTOR_TURN')
+    await earlierToggle.click()
+    expect(await earlierToggle.getAttribute('aria-expanded')).toBe('false')
+
+    // Response tab + Jump to message #3 switches back to Request tab and highlights message #3
     await page.getByRole('radio', { name: 'Response', exact: true }).click()
     const responseStep2 = await page.getByTestId('ai-inspector-response').innerText()
     expect(responseStep2).toContain('E2E_THINKING_STEP2: synthesizing final answer.')
     expect(responseStep2).toContain(ai.longResponseTail)
     expect(responseStep2.toLowerCase()).toContain('tool results visible in transcript')
     expect(responseStep2).toContain('No saved rules matched "architecture".')
+
+    await page.getByTestId('ai-inspector-jump-trigger').click()
+    await page.getByTestId('ai-inspector-request').waitFor()
+    expect(await page.getByTestId('ai-inspector-message-2').isVisible()).toBe(true)
+    await page.keyboard.press('Escape')
+
+    // Trigger manual compaction and verify Compaction source shows helper trigger card (no chat user prompt)
+    await page.evaluate(
+      (id) => window.opengit.invoke('bots.compact', [id, 'Focus on E2E inspector verification.']),
+      botId!,
+    )
+    await expect.poll(() => aiRows.count()).toBe(3)
+    expect(await aiRows.nth(2).innerText()).toContain('Compaction')
+    await aiRows.nth(2).click()
+    await page.getByTestId('ai-exchange-inspector').waitFor()
+    expect(await page.getByTestId('ai-inspector-source').innerText()).toContain('Compaction')
+    expect(await page.getByTestId('ai-inspector-triggered-by').getAttribute('data-trigger-kind')).toBe('compaction')
+    expect(await page.getByTestId('ai-inspector-triggered-by').innerText()).toContain('Compaction summarization')
+    expect(await page.getByTestId('ai-inspector-triggered-by').innerText()).toContain('Focus on E2E inspector verification.')
+    expect(await page.getByTestId('ai-inspector-no-trigger-message').innerText()).toContain('No chat user prompt')
     await page.keyboard.press('Escape')
 
     // Toggle preference off in Preferences › Bots › Diagnostics -> new turn does NOT record a 3rd exchange
@@ -284,7 +386,7 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
 
     await page.getByRole('tab', { name: 'Activity log' }).click()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
-    expect(await aiRows.count()).toBe(2)
+    expect(await aiRows.count()).toBe(3)
 
     // Restart the Electron app and confirm persisted exchanges survive restart and remain inspectable
     await app.close()
@@ -299,10 +401,11 @@ describe('Bots AI request/response recording and activity-log inspector E2E', ()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
 
     const persistedRows = page.locator('[data-testid="activity-entry"][data-ai-exchange-id]')
-    await expect.poll(() => persistedRows.count()).toBe(2)
+    await expect.poll(() => persistedRows.count()).toBe(3)
 
     await persistedRows.nth(1).click()
     await page.getByTestId('ai-exchange-inspector').waitFor()
+    expect(await page.getByTestId('ai-inspector-triggered-by').getAttribute('data-trigger-kind')).toBe('tool_result')
     await page.getByRole('radio', { name: 'Response', exact: true }).click()
     expect(await page.getByTestId('ai-inspector-response').innerText()).toContain('E2E_FULL_RESPONSE_END')
     await page.keyboard.press('Escape')

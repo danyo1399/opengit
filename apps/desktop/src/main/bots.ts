@@ -984,19 +984,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return db
   }
 
-  function createBotTraceSink(botId: string, getBotName: () => string, sessionId?: string | null): AiExchangeTraceSink {
+  function createBotTraceSink(
+    botId: string,
+    getBotName: () => string,
+    sessionId?: string | null,
+    getActiveOrigin?: () => MessageOrigin | undefined,
+  ): AiExchangeTraceSink {
     return {
       isEnabled: () => !closed && botsSettings.recordAiExchanges,
+      getActiveOrigin: () => getActiveOrigin?.(),
       recordExchange(capture) {
         if (closed || !botsSettings.recordAiExchanges) return
         try {
           const store = tryEnsureDb()
           if (!store) return
           const botName = getBotName().trim() || store.getBot(botId)?.name || botId
+          const effectiveSessionId = capture.sessionId ?? sessionId ?? null
+          const previousChatContext =
+            capture.source === 'chat'
+              ? store.getLatestChatAiExchangeContext(botId, effectiveSessionId)
+              : null
           const prepared = prepareBotAiExchangeInsert({
             botId,
             botName,
-            sessionId: capture.sessionId ?? sessionId ?? null,
+            sessionId: effectiveSessionId,
             source: capture.source,
             provider: capture.provider,
             model: capture.model,
@@ -1012,6 +1023,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             response: capture.response,
             error: capture.error,
             imageLabels: capture.imageLabels,
+            ...(previousChatContext
+              ? {
+                  previousCanonicalContext: previousChatContext.canonicalContext,
+                  previousProviderPayload: previousChatContext.providerPayload,
+                }
+              : {}),
+            activeOrigin: capture.activeOrigin ?? getActiveOrigin?.() ?? null,
           })
           const summary = store.insertAiExchange(prepared, { now: now() })
           recordActivity({
@@ -4590,7 +4608,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sessionId: record.id,
       sessionFile: layout.sessionFile,
       readOnly: false,
-      traceSink: createBotTraceSink(record.id, () => session?.botName ?? record.name, record.id),
+      traceSink: createBotTraceSink(
+        record.id,
+        () => session?.botName ?? record.name,
+        record.id,
+        () => session?.activeOrigin,
+      ),
       ...(resolvedMcp
         ? {
             mcp: {

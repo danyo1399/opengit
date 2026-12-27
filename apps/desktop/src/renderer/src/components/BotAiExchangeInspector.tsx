@@ -10,14 +10,23 @@
  *   arguments, transcript tool results, usage, stop reason, errors)
  * - Complete untruncated Raw JSON views with search, copy, and JSON download.
  */
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
+  ArrowDownRight,
+  Bot,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
+  Cpu,
   Download,
+  HelpCircle,
   Image as ImageIcon,
+  MessageSquare,
+  Minimize2,
   Search,
+  Sparkles,
+  Wrench,
   X,
 } from 'lucide-react'
 import {
@@ -29,6 +38,8 @@ import {
   safeFormatJson,
   type BotAiExchangeDetail,
   type BotAiExchangeElidedImage,
+  type BotAiExchangeTrigger,
+  type BotAiExchangeTriggerWrapperKind,
   type InspectorMessage,
   type InspectorSystemGroup,
   type InspectorSystemSection,
@@ -47,6 +58,33 @@ const GROUP_META: ReadonlyArray<{ group: InspectorSystemGroup; title: string; te
   { group: 'persona_origin', title: 'Persona & origin additions', testId: 'ai-inspector-group-persona' },
   { group: 'rules_skills', title: 'Rules & skills guidance', testId: 'ai-inspector-group-rules' },
 ]
+
+const WRAPPER_LABELS: Record<BotAiExchangeTriggerWrapperKind, string> = {
+  origin: 'Origin wrapper',
+  quote: 'Quoted message',
+  attachments_manifest: 'Attachments manifest',
+  inline_file: 'Inline file',
+  git_context: 'Git context',
+}
+
+function TriggerKindIcon({ trigger }: { trigger: BotAiExchangeTrigger }) {
+  switch (trigger.kind) {
+    case 'user':
+      return <MessageSquare size={14} aria-hidden />
+    case 'tool_result':
+      return <Wrench size={14} aria-hidden />
+    case 'bot':
+      return <Bot size={14} aria-hidden />
+    case 'system':
+      return trigger.originKind === 'routine' ? <Clock size={14} aria-hidden /> : <Cpu size={14} aria-hidden />
+    case 'compaction':
+      return <Minimize2 size={14} aria-hidden />
+    case 'image_description':
+      return <ImageIcon size={14} aria-hidden />
+    default:
+      return <Sparkles size={14} aria-hidden />
+  }
+}
 
 function formatSizeBadge(chars: number, estTokens: number): string {
   return `${chars.toLocaleString()} chars · ~${estTokens.toLocaleString()} tok`
@@ -104,6 +142,7 @@ function ElidedImageChip({ image }: { image: BotAiExchangeElidedImage }) {
 
 interface CollapsibleCardProps {
   id: string
+  domId?: string
   title: ReactNode
   subtitle?: string
   badge?: string
@@ -112,12 +151,15 @@ interface CollapsibleCardProps {
   open: boolean
   onToggle: (id: string) => void
   onCopy: (text: string, label: string) => void
+  className?: string
+  dataAttributes?: Record<string, string | number | undefined>
   testId?: string
   children: ReactNode
 }
 
 function CollapsibleCard({
   id,
+  domId,
   title,
   subtitle,
   badge,
@@ -126,11 +168,13 @@ function CollapsibleCard({
   open,
   onToggle,
   onCopy,
+  className,
+  dataAttributes,
   testId,
   children,
 }: CollapsibleCardProps) {
   return (
-    <div className="og-ai-inspector__card" data-testid={testId}>
+    <div id={domId} className={cx('og-ai-inspector__card', className)} data-testid={testId} {...dataAttributes}>
       <div className="og-ai-inspector__card-head">
         <button
           type="button"
@@ -162,6 +206,8 @@ export interface BotAiExchangeInspectorContentProps {
   detail: BotAiExchangeDetail
   initialTab?: InspectorTab
   initialSearch?: string
+  initialEarlierContextExpanded?: boolean
+  initialHelpOpen?: boolean
   onCopyText?: (text: string, label: string) => void
   onDownloadJson?: (filename: string, content: string) => void
   onClose?: () => void
@@ -172,6 +218,8 @@ export function BotAiExchangeInspectorContent({
   detail,
   initialTab = 'request',
   initialSearch = '',
+  initialEarlierContextExpanded = false,
+  initialHelpOpen = false,
   onCopyText,
   onDownloadJson,
   onClose,
@@ -180,23 +228,73 @@ export function BotAiExchangeInspectorContent({
   const [search, setSearch] = useState(initialSearch)
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({})
   const [defaultExpanded, setDefaultExpanded] = useState(true)
+  const [earlierContextExpanded, setEarlierContextExpanded] = useState(initialEarlierContextExpanded)
+  const [helpOpen, setHelpOpen] = useState(initialHelpOpen)
+  const [pendingScrollMsgIdx, setPendingScrollMsgIdx] = useState<number | null>(null)
+  const [highlightedMsgIdx, setHighlightedMsgIdx] = useState<number | null>(null)
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const parsed = useMemo(() => parseExchangeForInspector(detail), [detail])
+  const trigger = parsed.trigger
   const rawProviderJson = useMemo(() => safeFormatJson(detail.providerPayload, 2), [detail.providerPayload])
   const rawCanonicalJson = useMemo(() => safeFormatJson(detail.canonicalContext, 2), [detail.canonicalContext])
   const rawResponseJson = useMemo(() => safeFormatJson(detail.response, 2), [detail.response])
   const downloadJson = useMemo(() => buildExchangeDownloadJson(detail), [detail])
 
+  const isChatSource = detail.source === 'chat'
+  const splitMessages = isChatSource && trigger.earlierMessageCount > 0
+  const earlierMessages = useMemo(
+    () => (splitMessages ? parsed.messages.slice(0, trigger.newMessageStartIndex) : []),
+    [splitMessages, parsed.messages, trigger.newMessageStartIndex],
+  )
+  const newMessages = useMemo(
+    () => (splitMessages ? parsed.messages.slice(trigger.newMessageStartIndex) : parsed.messages),
+    [splitMessages, parsed.messages, trigger.newMessageStartIndex],
+  )
+  const hasDrivingUserInEarlier = useMemo(
+    () => earlierMessages.some((m) => m.role === 'user'),
+    [earlierMessages],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (pendingScrollMsgIdx === null || tab !== 'request') return
+    const targetIndex = pendingScrollMsgIdx
+    const frame = requestAnimationFrame(() => {
+      const el = document.getElementById(`ai-inspector-msg-${targetIndex}`)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+      setPendingScrollMsgIdx(null)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [pendingScrollMsgIdx, tab, earlierContextExpanded])
+
   const queryLower = search.trim().toLowerCase()
 
-  const searchMatches = useMemo(() => {
-    if (!queryLower) return 0
+  const messageMatches = (msg: InspectorMessage): boolean =>
+    !queryLower ||
+    msg.role.toLowerCase().includes(queryLower) ||
+    (msg.toolName?.toLowerCase().includes(queryLower) ?? false) ||
+    (msg.toolCallId?.toLowerCase().includes(queryLower) ?? false) ||
+    msg.rawText.toLowerCase().includes(queryLower)
+
+  const searchSummary = useMemo(() => {
+    if (!queryLower) return { total: 0, newMsgMatches: 0, earlierMsgMatches: 0 }
     if (tab === 'raw') {
-      return (
-        countOccurrences(rawProviderJson, queryLower) +
-        countOccurrences(rawCanonicalJson, queryLower) +
-        countOccurrences(rawResponseJson, queryLower)
-      )
+      return {
+        total:
+          countOccurrences(rawProviderJson, queryLower) +
+          countOccurrences(rawCanonicalJson, queryLower) +
+          countOccurrences(rawResponseJson, queryLower),
+        newMsgMatches: 0,
+        earlierMsgMatches: 0,
+      }
     }
     if (tab === 'response') {
       let total = 0
@@ -207,9 +305,11 @@ export function BotAiExchangeInspectorContent({
       }
       if (parsed.response.errorMessage) total += countOccurrences(parsed.response.errorMessage, queryLower)
       for (const tr of parsed.transcriptToolResults) total += countOccurrences(tr.rawText, queryLower)
-      return total
+      return { total, newMsgMatches: 0, earlierMsgMatches: 0 }
     }
     let total = 0
+    let newMsgMatches = 0
+    let earlierMsgMatches = 0
     for (const sec of parsed.systemSections) {
       total += countOccurrences(sec.title, queryLower) + countOccurrences(sec.text, queryLower)
     }
@@ -220,10 +320,21 @@ export function BotAiExchangeInspectorContent({
         countOccurrences(tool.parametersJson, queryLower)
     }
     for (const msg of parsed.messages) {
-      total += countOccurrences(msg.role, queryLower) + countOccurrences(msg.rawText, queryLower)
+      const msgHits =
+        countOccurrences(msg.role, queryLower) +
+        (msg.toolName ? countOccurrences(msg.toolName, queryLower) : 0) +
+        countOccurrences(msg.rawText, queryLower)
+      total += msgHits
+      if (splitMessages && msg.index < trigger.newMessageStartIndex) {
+        earlierMsgMatches += msgHits
+      } else {
+        newMsgMatches += msgHits
+      }
     }
-    return total
-  }, [tab, queryLower, parsed, rawProviderJson, rawCanonicalJson, rawResponseJson])
+    return { total, newMsgMatches, earlierMsgMatches }
+  }, [tab, queryLower, parsed, rawProviderJson, rawCanonicalJson, rawResponseJson, splitMessages, trigger.newMessageStartIndex])
+
+  const searchMatches = searchSummary.total
 
   const isOpen = (id: string, matchedBySearch = false): boolean => {
     if (queryLower && matchedBySearch) return true
@@ -237,12 +348,29 @@ export function BotAiExchangeInspectorContent({
 
   const expandAll = () => {
     setDefaultExpanded(true)
+    setEarlierContextExpanded(true)
     setOpenMap({})
   }
 
   const collapseAll = () => {
     setDefaultExpanded(false)
+    setEarlierContextExpanded(false)
     setOpenMap({})
+  }
+
+  const jumpToMessage = (msgIndex: number) => {
+    const target = parsed.messages[msgIndex]
+    if (!target) return
+    if (queryLower && !messageMatches(target)) setSearch('')
+    if (tab !== 'request') setTab('request')
+    if (splitMessages && msgIndex < trigger.newMessageStartIndex) {
+      setEarlierContextExpanded(true)
+    }
+    setOpenMap((current) => ({ ...current, [target.id]: true }))
+    setHighlightedMsgIdx(msgIndex)
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+    highlightTimerRef.current = setTimeout(() => setHighlightedMsgIdx(null), 1800)
+    setPendingScrollMsgIdx(msgIndex)
   }
 
   const handleCopy = (text: string, label: string) => {
@@ -282,14 +410,164 @@ export function BotAiExchangeInspectorContent({
     tool.description.toLowerCase().includes(queryLower) ||
     tool.parametersJson.toLowerCase().includes(queryLower)
 
-  const messageMatches = (msg: InspectorMessage): boolean =>
-    !queryLower ||
-    msg.role.toLowerCase().includes(queryLower) ||
-    (msg.toolName?.toLowerCase().includes(queryLower) ?? false) ||
-    msg.rawText.toLowerCase().includes(queryLower)
-
   const filteredTools = parsed.tools.filter(toolMatches)
-  const filteredMessages = parsed.messages.filter(messageMatches)
+  const filteredEarlierMessages = earlierMessages.filter(messageMatches)
+  const filteredNewMessages = newMessages.filter(messageMatches)
+  const filteredMessages = splitMessages
+    ? [...filteredEarlierMessages, ...filteredNewMessages]
+    : filteredNewMessages
+  const earlierAutoExpanded = Boolean(queryLower && filteredEarlierMessages.length > 0)
+  const isEarlierOpen = earlierAutoExpanded || earlierContextExpanded
+
+  const earlierTotalChars = earlierMessages.reduce((s, m) => s + m.totalChars, 0)
+  const earlierTotalTokens = earlierMessages.reduce((s, m) => s + m.estTokens, 0)
+  const newTotalChars = newMessages.reduce((s, m) => s + m.totalChars, 0)
+  const newTotalTokens = newMessages.reduce((s, m) => s + m.estTokens, 0)
+
+  const matchCountLabel = (() => {
+    const base = `${searchMatches} ${searchMatches === 1 ? 'match' : 'matches'}`
+    if (
+      tab === 'request' &&
+      splitMessages &&
+      (searchSummary.newMsgMatches > 0 || searchSummary.earlierMsgMatches > 0)
+    ) {
+      return `${base} (${searchSummary.newMsgMatches} new · ${searchSummary.earlierMsgMatches} earlier)`
+    }
+    return base
+  })()
+
+  const renderMessageCard = (msg: InspectorMessage, scope: 'new' | 'earlier' | 'helper') => {
+    const roleLabel =
+      msg.role === 'toolResult' || msg.role === 'tool'
+        ? `${msg.role}${msg.toolName ? `: ${msg.toolName}` : ''}${msg.isError ? ' (error)' : ''}`
+        : msg.role
+    const hasPromptAdditions =
+      msg.promptAdditions &&
+      msg.promptAdditions.length > 0 &&
+      msg.promptAdditions.some((a) => a.kind !== 'user_text')
+    const subtitleParts: string[] = []
+    if (msg.toolCallId) subtitleParts.push(`call: ${msg.toolCallId}`)
+    if (msg.role === 'compactionSummary') {
+      subtitleParts.push(
+        msg.tokensBefore !== undefined
+          ? `replaces older history (~${msg.tokensBefore.toLocaleString()} tok before compaction)`
+          : 'replaces older history',
+      )
+    }
+    const isHighlighted = highlightedMsgIdx === msg.index
+    return (
+      <CollapsibleCard
+        key={msg.id}
+        id={msg.id}
+        domId={`ai-inspector-msg-${msg.index}`}
+        testId={`ai-inspector-message-${msg.index}`}
+        className={cx(
+          scope === 'new' && 'og-ai-inspector__card--new',
+          scope === 'earlier' && 'og-ai-inspector__card--earlier',
+          isHighlighted && 'og-ai-inspector__card--highlight',
+        )}
+        dataAttributes={{
+          'data-message-index': msg.index,
+          'data-message-scope': scope,
+        }}
+        title={
+          <span className="og-ai-inspector__role-heading">
+            <span className={cx('og-ai-inspector__role-badge', `og-ai-inspector__role-badge--${msg.role}`)}>
+              {roleLabel}
+            </span>
+            <span className="og-faint mono">#{msg.index + 1}</span>
+            {scope === 'new' && (
+              <span className="og-ai-inspector__scope-pill og-ai-inspector__scope-pill--new" data-testid="ai-inspector-new-badge">
+                New in this request
+              </span>
+            )}
+            {scope === 'earlier' && (
+              <span className="og-ai-inspector__scope-pill og-ai-inspector__scope-pill--earlier" data-testid="ai-inspector-earlier-badge">
+                Earlier context
+              </span>
+            )}
+          </span>
+        }
+        subtitle={subtitleParts.length > 0 ? subtitleParts.join(' · ') : undefined}
+        badge={formatSizeBadge(msg.totalChars, msg.estTokens)}
+        copyValue={msg.rawText}
+        copyLabel={`${roleLabel} message #${msg.index + 1}`}
+        open={isOpen(msg.id, Boolean(queryLower))}
+        onToggle={toggleCard}
+        onCopy={handleCopy}
+      >
+        {hasPromptAdditions && msg.promptAdditions ? (
+          <div className="og-ai-inspector__additions" data-testid="ai-inspector-prompt-additions">
+            {msg.promptAdditions.map((part) => (
+              <div key={part.id} className="og-ai-inspector__addition-block">
+                <div className="og-ai-inspector__addition-head">
+                  <span className="og-ai-inspector__addition-label">{part.label}</span>
+                  <span className="og-ai-inspector__size mono">
+                    {formatSizeBadge(part.chars, part.estTokens)}
+                  </span>
+                  <IconButton
+                    icon={Copy}
+                    size="sm"
+                    label={`Copy ${part.label}`}
+                    tip={`Copy ${part.label}`}
+                    onClick={() => handleCopy(part.text, part.label)}
+                  />
+                </div>
+                <pre className="og-ai-inspector__code selectable">
+                  {renderHighlightedText(part.text, queryLower)}
+                </pre>
+              </div>
+            ))}
+            {msg.blocks
+              .filter((b): b is Extract<InspectorMessage['blocks'][number], { kind: 'image_elided' }> => b.kind === 'image_elided')
+              .map((b, idx) => (
+                <ElidedImageChip key={idx} image={b.image} />
+              ))}
+          </div>
+        ) : msg.blocks.length === 0 ? (
+          <div className="og-ai-inspector__empty-note">
+            {msg.role === 'compactionSummary'
+              ? 'Compaction summary entry recorded with no text body in this snapshot.'
+              : 'No text or structured content blocks in this message.'}
+          </div>
+        ) : (
+          <div className="og-ai-inspector__blocks">
+            {msg.blocks.map((block, idx) => (
+              <Fragment key={idx}>
+                {block.kind === 'text' && (
+                  <pre className="og-ai-inspector__code selectable">
+                    {renderHighlightedText(block.text, queryLower)}
+                  </pre>
+                )}
+                {block.kind === 'thinking' && (
+                  <div className="og-ai-inspector__thinking">
+                    <div className="og-ai-inspector__sublabel">
+                      Thinking ({formatSizeBadge(block.chars, block.estTokens)})
+                    </div>
+                    <pre className="og-ai-inspector__code selectable">
+                      {renderHighlightedText(block.text, queryLower)}
+                    </pre>
+                  </div>
+                )}
+                {block.kind === 'tool_call' && (
+                  <div className="og-ai-inspector__toolcall">
+                    <div className="og-ai-inspector__sublabel">
+                      Tool call: <code>{block.name}</code>
+                      {block.id ? ` (${block.id})` : ''} · {formatSizeBadge(block.chars, block.estTokens)}
+                    </div>
+                    <pre className="og-ai-inspector__code selectable">
+                      {renderHighlightedText(block.argumentsJson, queryLower)}
+                    </pre>
+                  </div>
+                )}
+                {block.kind === 'image_elided' && <ElidedImageChip image={block.image} />}
+              </Fragment>
+            ))}
+          </div>
+        )}
+      </CollapsibleCard>
+    )
+  }
 
   const modelSummary =
     detail.provider && detail.model
@@ -374,24 +652,184 @@ export function BotAiExchangeInspectorContent({
           </span>
         </div>
         <div className="og-ai-inspector__stat">
-          <span className="og-ai-inspector__stat-label">Messages / Tools</span>
+          <span className="og-ai-inspector__stat-label">Context messages / Tools</span>
           <span className="og-ai-inspector__stat-value mono">
-            {detail.messageCount} msgs · {detail.toolCount} tools
+            {detail.messageCount} msgs{splitMessages ? ` (${trigger.newMessageCount} new)` : ''} · {detail.toolCount} tools
           </span>
         </div>
         <div className="og-ai-inspector__stat">
-          <span className="og-ai-inspector__stat-label">Request size</span>
+          <span className="og-ai-inspector__stat-label" title="Estimated as chars ÷ 4; check Response → Usage for provider token counts">
+            Request size (est.)
+          </span>
           <span className="og-ai-inspector__stat-value mono" data-testid="ai-inspector-request-size">
             {formatSizeBadge(detail.requestChars, detail.requestEstTokens)}
           </span>
         </div>
         <div className="og-ai-inspector__stat">
-          <span className="og-ai-inspector__stat-label">Response size</span>
+          <span className="og-ai-inspector__stat-label" title="Estimated as chars ÷ 4; check Response → Usage for provider token counts">
+            Response size (est.)
+          </span>
           <span className="og-ai-inspector__stat-value mono" data-testid="ai-inspector-response-size">
             {formatSizeBadge(detail.responseChars, detail.responseEstTokens)}
           </span>
         </div>
       </div>
+
+      <div
+        className={cx('og-ai-inspector__trigger', `og-ai-inspector__trigger--${trigger.kind}`)}
+        data-testid="ai-inspector-triggered-by"
+        data-trigger-kind={trigger.kind}
+      >
+        <div className="og-ai-inspector__trigger-icon">
+          <TriggerKindIcon trigger={trigger} />
+        </div>
+        <div className="og-ai-inspector__trigger-body">
+          <div className="og-ai-inspector__trigger-head">
+            <span className="og-ai-inspector__trigger-kicker">Triggered by</span>
+            <span className="og-ai-inspector__trigger-label" data-testid="ai-inspector-trigger-label">
+              {trigger.label}
+            </span>
+            {trigger.originLabel && (
+              <span className="og-ai-inspector__trigger-tag" data-testid="ai-inspector-trigger-origin">
+                {trigger.originLabel}
+              </span>
+            )}
+            {trigger.steered && (
+              <span className="og-ai-inspector__trigger-tag og-ai-inspector__trigger-tag--accent">Steered</span>
+            )}
+            {trigger.afterCompaction && (
+              <span className="og-ai-inspector__trigger-tag">After compaction</span>
+            )}
+            {trigger.isNewSession && (
+              <span className="og-ai-inspector__trigger-tag">New session</span>
+            )}
+          </div>
+
+          {trigger.kind === 'tool_result' && trigger.toolResults && trigger.toolResults.length > 0 ? (
+            <div className="og-ai-inspector__trigger-details">
+              <div className="og-ai-inspector__trigger-chips" data-testid="ai-inspector-trigger-tools">
+                {trigger.toolResults.map((tr) => (
+                  <span
+                    key={`${tr.messageIndex}-${tr.toolCallId ?? tr.toolName}`}
+                    className={cx('og-ai-inspector__trigger-chip mono', tr.isError && 'og-ai-inspector__trigger-chip--error')}
+                  >
+                    #{tr.messageIndex + 1} {tr.toolName}
+                    {tr.toolCallId ? ` (${tr.toolCallId})` : ''}
+                    {tr.isError ? ' [error]' : ''}
+                  </span>
+                ))}
+              </div>
+              {hasDrivingUserInEarlier && (
+                <span className="og-ai-inspector__trigger-subnote">
+                  Driving user prompt is in earlier context below.
+                </span>
+              )}
+            </div>
+          ) : trigger.noMessageNote ? (
+            <div className="og-ai-inspector__trigger-details">
+              <div className="og-ai-inspector__trigger-preview" title={trigger.preview}>
+                {trigger.preview}
+              </div>
+              <div className="og-ai-inspector__trigger-subnote" data-testid="ai-inspector-trigger-note">
+                {trigger.noMessageNote}
+              </div>
+            </div>
+          ) : (
+            <div className="og-ai-inspector__trigger-details">
+              <div className="og-ai-inspector__trigger-preview" title={trigger.userTextPreview || trigger.preview}>
+                {trigger.userTextPreview || trigger.preview}
+              </div>
+              {(trigger.wrappers && trigger.wrappers.length > 0) || (trigger.toolResults && trigger.toolResults.length > 0) ? (
+                <div className="og-ai-inspector__trigger-chips">
+                  {trigger.wrappers?.map((w) => (
+                    <span key={w} className="og-ai-inspector__trigger-chip">
+                      {WRAPPER_LABELS[w]}
+                    </span>
+                  ))}
+                  {trigger.toolResults?.map((tr) => (
+                    <span
+                      key={`${tr.messageIndex}-${tr.toolCallId ?? tr.toolName}`}
+                      className={cx('og-ai-inspector__trigger-chip mono', tr.isError && 'og-ai-inspector__trigger-chip--error')}
+                    >
+                      tool: {tr.toolName}
+                      {tr.toolCallId ? ` (${tr.toolCallId})` : ''}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+        <div className="og-ai-inspector__trigger-actions">
+          {trigger.triggerMessageIndices.length > 0 ? (
+            <>
+              <Button
+                size="sm"
+                onClick={() => jumpToMessage(trigger.triggerMessageIndices[0])}
+                data-testid="ai-inspector-jump-trigger"
+              >
+                <ArrowDownRight size={13} aria-hidden />
+                Jump to message #{trigger.triggerMessageIndices[0] + 1}
+              </Button>
+              {trigger.triggerMessageIndices.slice(1, 3).map((idx) => (
+                <Button
+                  key={idx}
+                  size="sm"
+                  onClick={() => jumpToMessage(idx)}
+                  data-testid={`ai-inspector-jump-trigger-${idx + 1}`}
+                >
+                  #{idx + 1}
+                </Button>
+              ))}
+              {trigger.triggerMessageIndices.length > 3 && (
+                <span className="og-faint mono">+{trigger.triggerMessageIndices.length - 3}</span>
+              )}
+            </>
+          ) : (
+            <span className="og-ai-inspector__trigger-none" data-testid="ai-inspector-no-trigger-message">
+              No chat user prompt
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="og-ai-inspector__help-bar">
+        <span className="og-ai-inspector__help-summary">
+          One entry = one LLM API call · Request shows full replayed context · ~tok estimates use chars ÷ 4 (see Response → Usage for provider counts)
+        </span>
+        <button
+          type="button"
+          className="og-ai-inspector__help-toggle"
+          aria-expanded={helpOpen}
+          onClick={() => setHelpOpen((v) => !v)}
+          data-testid="ai-inspector-help-toggle"
+        >
+          <HelpCircle size={13} aria-hidden />
+          {helpOpen ? 'Hide guide' : 'How to read this'}
+        </button>
+      </div>
+
+      {helpOpen && (
+        <div className="og-ai-inspector__help-legend" data-testid="ai-inspector-help-legend">
+          <ul>
+            <li>
+              <strong>One entry = one provider API request:</strong> a single user turn or agent run with tool calls creates multiple entries—one for each model call in the tool loop.
+            </li>
+            <li>
+              <strong>Full context replayed:</strong> <em>Request → Full context messages</em> lists every message sent to the provider. Earlier <code>user</code> prompts stay in context until compaction; newly added input for this call is marked <strong>New in this request</strong>.
+            </li>
+            <li>
+              <strong>Compaction &amp; helper calls:</strong> a <code>compactionSummary</code> message replaces older history in chat requests. <code>Compaction</code> and <code>Image description</code> source entries are standalone helper calls with no chat user prompt.
+            </li>
+            <li>
+              <strong>System &amp; bot wakes:</strong> routines, background jobs, sub-bot settle notices, and bot-to-bot messages appear as <code>user</code> rows with an Origin wrapper (or Routine header).
+            </li>
+            <li>
+              <strong>Estimated vs actual tokens:</strong> <code>~tok</code> badges estimate tokens as <code>chars ÷ 4</code>. Check <strong>Response → Usage</strong> for actual provider-reported token usage.
+            </li>
+          </ul>
+        </div>
+      )}
 
       <div className="og-ai-inspector__toolbar">
         <SegmentedControl
@@ -408,7 +846,7 @@ export function BotAiExchangeInspectorContent({
           <Search className="og-ai-inspector__search-icon" size={14} aria-hidden />
           <input
             className="og-input og-ai-inspector__search"
-            placeholder="Search inside exchange…"
+            placeholder="Search full exchange…"
             aria-label="Search inside exchange"
             data-testid="ai-inspector-search"
             value={search}
@@ -416,7 +854,7 @@ export function BotAiExchangeInspectorContent({
           />
           {queryLower && (
             <span className="og-ai-inspector__match-count mono" data-testid="ai-inspector-match-count">
-              {searchMatches} {searchMatches === 1 ? 'match' : 'matches'}
+              {matchCountLabel}
             </span>
           )}
         </div>
@@ -519,7 +957,17 @@ export function BotAiExchangeInspectorContent({
 
             <section className="og-ai-inspector__group" data-testid="ai-inspector-messages">
               <div className="og-ai-inspector__group-head">
-                <h3>Messages ({filteredMessages.length})</h3>
+                <h3>
+                  {detail.source === 'compaction'
+                    ? `Compaction prompt messages (${filteredMessages.length})`
+                    : detail.source === 'image_description'
+                      ? `Helper prompt messages (${filteredMessages.length})`
+                      : queryLower
+                        ? `Full context messages (${filteredMessages.length} matching of ${parsed.messages.length})`
+                        : splitMessages
+                          ? `Full context messages (${parsed.messages.length} total · ${newMessages.length} new, ${earlierMessages.length} earlier)`
+                          : `Full context messages (${parsed.messages.length})`}
+                </h3>
                 <span className="og-ai-inspector__size mono">
                   {formatSizeBadge(
                     filteredMessages.reduce((s, m) => s + m.totalChars, 0),
@@ -528,103 +976,66 @@ export function BotAiExchangeInspectorContent({
                 </span>
               </div>
               {filteredMessages.length === 0 ? (
-                <EmptyState title={queryLower ? 'No messages match the search' : 'No conversation messages captured'} />
-              ) : (
-                filteredMessages.map((msg) => {
-                  const roleLabel =
-                    msg.role === 'toolResult' || msg.role === 'tool'
-                      ? `${msg.role}${msg.toolName ? `: ${msg.toolName}` : ''}${msg.isError ? ' (error)' : ''}`
-                      : msg.role
-                  const hasPromptAdditions =
-                    msg.promptAdditions &&
-                    msg.promptAdditions.length > 0 &&
-                    msg.promptAdditions.some((a) => a.kind !== 'user_text')
-                  return (
-                    <CollapsibleCard
-                      key={msg.id}
-                      id={msg.id}
-                      title={
-                        <span className="og-ai-inspector__role-heading">
-                          <span className={cx('og-ai-inspector__role-badge', `og-ai-inspector__role-badge--${msg.role}`)}>
-                            {roleLabel}
-                          </span>
-                          <span className="og-faint mono">#{msg.index + 1}</span>
+                <EmptyState
+                  title={
+                    queryLower
+                      ? 'No context messages match the search'
+                      : 'No context messages captured for this request'
+                  }
+                />
+              ) : splitMessages ? (
+                <>
+                  {(!queryLower || filteredEarlierMessages.length > 0) && (
+                    <div className="og-ai-inspector__earlier-group" data-testid="ai-inspector-earlier-context">
+                      <button
+                        type="button"
+                        className="og-ai-inspector__earlier-toggle"
+                        aria-expanded={isEarlierOpen}
+                        onClick={() => setEarlierContextExpanded((v) => !v)}
+                        data-testid="ai-inspector-earlier-context-toggle"
+                      >
+                        {isEarlierOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+                        <span className="og-ai-inspector__earlier-title">
+                          Earlier context ({earlierMessages.length} {earlierMessages.length === 1 ? 'message' : 'messages'})
                         </span>
-                      }
-                      subtitle={msg.toolCallId ? `call: ${msg.toolCallId}` : undefined}
-                      badge={formatSizeBadge(msg.totalChars, msg.estTokens)}
-                      copyValue={msg.rawText}
-                      copyLabel={`${roleLabel} message #${msg.index + 1}`}
-                      open={isOpen(msg.id, Boolean(queryLower))}
-                      onToggle={toggleCard}
-                      onCopy={handleCopy}
-                    >
-                      {hasPromptAdditions && msg.promptAdditions ? (
-                        <div className="og-ai-inspector__additions" data-testid="ai-inspector-prompt-additions">
-                          {msg.promptAdditions.map((part) => (
-                            <div key={part.id} className="og-ai-inspector__addition-block">
-                              <div className="og-ai-inspector__addition-head">
-                                <span className="og-ai-inspector__addition-label">{part.label}</span>
-                                <span className="og-ai-inspector__size mono">
-                                  {formatSizeBadge(part.chars, part.estTokens)}
-                                </span>
-                                <IconButton
-                                  icon={Copy}
-                                  size="sm"
-                                  label={`Copy ${part.label}`}
-                                  tip={`Copy ${part.label}`}
-                                  onClick={() => handleCopy(part.text, part.label)}
-                                />
-                              </div>
-                              <pre className="og-ai-inspector__code selectable">
-                                {renderHighlightedText(part.text, queryLower)}
-                              </pre>
-                            </div>
-                          ))}
-                          {msg.blocks
-                            .filter((b): b is Extract<InspectorMessage['blocks'][number], { kind: 'image_elided' }> => b.kind === 'image_elided')
-                            .map((b, idx) => (
-                              <ElidedImageChip key={idx} image={b.image} />
-                            ))}
-                        </div>
-                      ) : (
-                        <div className="og-ai-inspector__blocks">
-                          {msg.blocks.map((block, idx) => (
-                            <Fragment key={idx}>
-                              {block.kind === 'text' && (
-                                <pre className="og-ai-inspector__code selectable">
-                                  {renderHighlightedText(block.text, queryLower)}
-                                </pre>
-                              )}
-                              {block.kind === 'thinking' && (
-                                <div className="og-ai-inspector__thinking">
-                                  <div className="og-ai-inspector__sublabel">
-                                    Thinking ({formatSizeBadge(block.chars, block.estTokens)})
-                                  </div>
-                                  <pre className="og-ai-inspector__code selectable">
-                                    {renderHighlightedText(block.text, queryLower)}
-                                  </pre>
-                                </div>
-                              )}
-                              {block.kind === 'tool_call' && (
-                                <div className="og-ai-inspector__toolcall">
-                                  <div className="og-ai-inspector__sublabel">
-                                    Tool call: <code>{block.name}</code>
-                                    {block.id ? ` (${block.id})` : ''} · {formatSizeBadge(block.chars, block.estTokens)}
-                                  </div>
-                                  <pre className="og-ai-inspector__code selectable">
-                                    {renderHighlightedText(block.argumentsJson, queryLower)}
-                                  </pre>
-                                </div>
-                              )}
-                              {block.kind === 'image_elided' && <ElidedImageChip image={block.image} />}
-                            </Fragment>
-                          ))}
+                        {earlierMessages[0]?.role === 'compactionSummary' && (
+                          <span className="og-ai-inspector__trigger-tag">starts with compactionSummary</span>
+                        )}
+                        {queryLower && filteredEarlierMessages.length > 0 && (
+                          <span className="og-ai-inspector__trigger-tag og-ai-inspector__trigger-tag--accent">
+                            {filteredEarlierMessages.length} matching
+                          </span>
+                        )}
+                        <span className="og-ai-inspector__size mono">
+                          {formatSizeBadge(earlierTotalChars, earlierTotalTokens)}
+                        </span>
+                      </button>
+                      {isEarlierOpen && (
+                        <div className="og-ai-inspector__earlier-list" data-testid="ai-inspector-earlier-list">
+                          {filteredEarlierMessages.map((msg) => renderMessageCard(msg, 'earlier'))}
                         </div>
                       )}
-                    </CollapsibleCard>
-                  )
-                })
+                    </div>
+                  )}
+
+                  {filteredNewMessages.length > 0 && (
+                    <div className="og-ai-inspector__new-group" data-testid="ai-inspector-new-messages">
+                      <div className="og-ai-inspector__sub-group-head">
+                        <span>
+                          New in this request ({filteredNewMessages.length})
+                        </span>
+                        <span className="og-ai-inspector__size mono">
+                          {formatSizeBadge(newTotalChars, newTotalTokens)}
+                        </span>
+                      </div>
+                      {filteredNewMessages.map((msg) => renderMessageCard(msg, 'new'))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="og-ai-inspector__new-group" data-testid="ai-inspector-new-messages">
+                  {filteredMessages.map((msg) => renderMessageCard(msg, isChatSource ? 'new' : 'helper'))}
+                </div>
               )}
             </section>
           </div>
