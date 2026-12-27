@@ -208,7 +208,13 @@ upsert-by-name, and `remove_skill`, audited in the activity log) store reusable
 skills (never listed in `AGENTS.md`, which carries only a short discovery
 bullet) with optional skill-owned attachments (`bot_attachments.knowledge_id`
 with cascade file cleanup); users can search, filter (`All · Rules · Skills`),
-author/edit skills with attachments, jump to bot-created source messages, and
+open skills in a rendered GFM Markdown detail view (via clickable/keyboard-accessible
+skill rows or the `…` **View** action, showing description, linked attachments,
+safe Markdown rendering, **Back to Knowledge** preserving list filter/search/expanded
+state, **Edit** returning to rendered detail on save, and confirmed **Remove**,
+while rules stay compact rows), author/edit skills with attachments in a
+full-height editor (remaining-height instructions textarea with pinned validation
+and Save/Cancel footer), jump to bot-created source messages, and
 remove items from the unified Bots pane **Knowledge** panel. Bot tools run on a formal tool registry
 (`BotToolRegistry`) with permission categories (`sandbox`, `retrieval`,
 `communication`, `opengit-read`, `opengit-action`, `agent-management`), default
@@ -332,9 +338,11 @@ path-only references, `message_bot` attachments, and hard-delete-everywhere),
 `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI branch/worktree pinning persisted in main-process `repo-pins.json`, default branch override across all 4 repository/Git tools, aliases, favorites/workspaces, repo settings, and sanitized remotes across restart without an open repo tab), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
-stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
-rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
-stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
+stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (2 tests: Knowledge panel,
+rules regression, skills authoring/attachments, `list_skills` → `get_skill`
+stand-in model flow, rendered Markdown skill detail view with row-click/keyboard/`View`
+navigation, Back list-state preservation, Edit-to-detail save flow, Remove
+confirmation, and full-height skill editor layout/overflow/scroll checks), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
 `apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
@@ -397,7 +405,8 @@ guardrails),
 `apps/desktop/tests/bot-sub-bots.unit.ts`,
 `apps/desktop/tests/bot-opengit-tools.unit.ts`,
 `apps/desktop/tests/bot-sections.unit.ts`,
-`apps/desktop/tests/bot-appearance.unit.ts`, and
+`apps/desktop/tests/bot-appearance.unit.ts`,
+`apps/desktop/tests/bot-knowledge-view.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 **Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,

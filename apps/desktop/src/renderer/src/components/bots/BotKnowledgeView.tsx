@@ -2,13 +2,17 @@
  * Unified per-bot Knowledge management panel inside the Bots pane.
  * Lists saved rules and skills with debounced FTS search, kind filter chips
  * (All · Rules · Skills), Show more/less collapse, source-message jump,
- * per-item actions, and an inline Skill editor with attachment picker.
+ * a rendered Markdown detail view for skills, per-item actions, and a
+ * full-height Skill editor with attachment picker.
  */
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   ArrowLeft,
   BookOpen,
   Ellipsis,
+  ExternalLink,
+  Eye,
+  FolderOpen,
   MessageSquare,
   Paperclip,
   Pencil,
@@ -20,6 +24,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  botAttachmentMediaUrl,
   formatAttachmentBytes,
   skillContentError,
   skillDescriptionError,
@@ -33,14 +38,28 @@ import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
 import { openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
+import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState } from '@renderer/ui/Misc'
+import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { cx } from '@renderer/util/cx'
+import { joinPath } from '@renderer/util/paths'
 import {
   pendingFiles,
   releasePendingAttachments,
   type PendingFileAttachment,
 } from '@renderer/components/chat/useFileAttachments'
 import { confirmDeleteKnowledge } from './botDialogs'
+import {
+  findActiveSkill,
+  initialKnowledgeViewMode,
+  knowledgeModeAfterCancel,
+  knowledgeModeAfterSave,
+  openEditSkillEditor,
+  openNewSkillEditor,
+  openSkillDetail,
+  reconcileKnowledgeViewMode,
+  type KnowledgeViewMode,
+} from './botKnowledgeState'
 
 const INITIAL_VISIBLE_ITEMS = 5
 const SEARCH_DEBOUNCE_MS = 180
@@ -54,7 +73,7 @@ interface SkillEditorProps {
   skill: BotKnowledgeItem | null
   existingAttachments: readonly BotAttachmentRecord[]
   onCancel: () => void
-  onSaved: () => void
+  onSaved: (saved: BotKnowledgeItem) => void
 }
 
 function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved }: SkillEditorProps) {
@@ -115,7 +134,7 @@ function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved 
     setSaving(true)
     setError(null)
     try {
-      await useBots.getState().saveBotSkill(botId, {
+      const saved = await useBots.getState().saveBotSkill(botId, {
         ...(skill ? { id: skill.id } : {}),
         name: name.trim(),
         description: description.trim(),
@@ -125,7 +144,7 @@ function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved 
       })
       releasePendingAttachments(addedFiles)
       setAddedFiles([])
-      onSaved()
+      onSaved(saved)
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -135,139 +154,289 @@ function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved 
 
   return (
     <form className="og-bots__skill-editor" data-testid="bot-skill-editor" onSubmit={(e) => void handleSubmit(e)}>
-      <div className="og-bots__skill-editor-head">
-        <span className="og-bots__skill-editor-title">{skill ? `Edit skill: ${skill.name}` : 'New skill'}</span>
+      <div className="og-bots__skill-editor-body">
+        <div className="og-bots__skill-editor-head">
+          <span className="og-bots__skill-editor-title">{skill ? `Edit skill: ${skill.name}` : 'New skill'}</span>
+        </div>
+
+        <label className="og-bots__skill-field">
+          <span className="og-bots__skill-label">Name</span>
+          <input
+            type="text"
+            className="og-bots__skill-input"
+            data-testid="bot-skill-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. release-checklist"
+            maxLength={64}
+            autoFocus
+            disabled={saving}
+          />
+          <span className="og-bots__skill-hint">Lowercase letters, digits, and single hyphens (≤64 chars).</span>
+        </label>
+
+        <label className="og-bots__skill-field">
+          <span className="og-bots__skill-label">Description</span>
+          <input
+            type="text"
+            className="og-bots__skill-input"
+            data-testid="bot-skill-description"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Describe what this skill does and when the bot should use it"
+            maxLength={1024}
+            disabled={saving}
+          />
+        </label>
+
+        <label className="og-bots__skill-field og-bots__skill-field--grow">
+          <span className="og-bots__skill-label">Instructions (Markdown)</span>
+          <textarea
+            className="og-bots__skill-textarea"
+            data-testid="bot-skill-content"
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder="Step-by-step instructions, checklists, examples, or tool usage notes…"
+            disabled={saving}
+          />
+        </label>
+
+        <div className="og-bots__skill-field og-bots__skill-field--attachments">
+          <div className="og-bots__skill-att-head">
+            <span className="og-bots__skill-label">Attachments</span>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              data-testid="bot-skill-file-input"
+              onChange={(e) => void handleFileChange(e)}
+            />
+            <Button
+              type="button"
+              size="sm"
+              icon={Paperclip}
+              disabled={saving}
+              data-testid="bot-skill-attach"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Attach files
+            </Button>
+          </div>
+          {(visibleExistingAttachments.length > 0 || addedFiles.length > 0) && (
+            <ul className="og-bots__skill-att-list" data-testid="bot-skill-attachments">
+              {visibleExistingAttachments.map((att) => (
+                <li
+                  key={att.id}
+                  className="og-bots__skill-att-chip"
+                  data-testid="bot-skill-attachment-item"
+                  data-attachment-id={att.id}
+                >
+                  <Paperclip className="og-btn__icon" aria-hidden />
+                  <span className="og-bots__skill-att-name" title={att.storedPath}>
+                    {att.originalName}
+                  </span>
+                  <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
+                  <IconButton
+                    type="button"
+                    icon={X}
+                    label={`Remove ${att.originalName}`}
+                    tip="Remove attachment"
+                    size="sm"
+                    disabled={saving}
+                    data-testid="bot-skill-attachment-remove"
+                    onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
+                  />
+                </li>
+              ))}
+              {addedFiles.map((file) => (
+                <li
+                  key={file.key}
+                  className="og-bots__skill-att-chip og-bots__skill-att-chip--pending"
+                  data-testid="bot-skill-attachment-pending"
+                >
+                  <Paperclip className="og-btn__icon" aria-hidden />
+                  <span className="og-bots__skill-att-name">{file.name}</span>
+                  <IconButton
+                    type="button"
+                    icon={X}
+                    label={`Remove ${file.name}`}
+                    tip="Remove pending attachment"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => removePending(file.key)}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
 
-      <label className="og-bots__skill-field">
-        <span className="og-bots__skill-label">Name</span>
-        <input
-          type="text"
-          className="og-bots__skill-input"
-          data-testid="bot-skill-name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="e.g. release-checklist"
-          maxLength={64}
-          autoFocus
-          disabled={saving}
-        />
-        <span className="og-bots__skill-hint">Lowercase letters, digits, and single hyphens (≤64 chars).</span>
-      </label>
+      <div className="og-bots__skill-editor-footer">
+        {error && (
+          <div className="og-bots__skill-error" role="alert" data-testid="bot-skill-error">
+            {error}
+          </div>
+        )}
 
-      <label className="og-bots__skill-field">
-        <span className="og-bots__skill-label">Description</span>
-        <input
-          type="text"
-          className="og-bots__skill-input"
-          data-testid="bot-skill-description"
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="Describe what this skill does and when the bot should use it"
-          maxLength={1024}
-          disabled={saving}
-        />
-      </label>
-
-      <label className="og-bots__skill-field">
-        <span className="og-bots__skill-label">Instructions (Markdown)</span>
-        <textarea
-          className="og-bots__skill-textarea"
-          data-testid="bot-skill-content"
-          rows={8}
-          value={content}
-          onChange={(e) => setContent(e.target.value)}
-          placeholder="Step-by-step instructions, checklists, examples, or tool usage notes…"
-          disabled={saving}
-        />
-      </label>
-
-      <div className="og-bots__skill-field">
-        <div className="og-bots__skill-att-head">
-          <span className="og-bots__skill-label">Attachments</span>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            data-testid="bot-skill-file-input"
-            onChange={(e) => void handleFileChange(e)}
-          />
-          <Button
-            type="button"
-            size="sm"
-            icon={Paperclip}
-            disabled={saving}
-            data-testid="bot-skill-attach"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            Attach files
+        <div className="og-bots__skill-actions">
+          <Button type="button" size="sm" disabled={saving} data-testid="bot-skill-cancel" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" size="sm" variant="primary" disabled={saving} data-testid="bot-skill-save">
+            {saving ? 'Saving…' : 'Save'}
           </Button>
         </div>
-        {(visibleExistingAttachments.length > 0 || addedFiles.length > 0) && (
-          <ul className="og-bots__skill-att-list" data-testid="bot-skill-attachments">
-            {visibleExistingAttachments.map((att) => (
-              <li
-                key={att.id}
-                className="og-bots__skill-att-chip"
-                data-testid="bot-skill-attachment-item"
-                data-attachment-id={att.id}
-              >
-                <Paperclip className="og-btn__icon" aria-hidden />
-                <span className="og-bots__skill-att-name" title={att.storedPath}>
-                  {att.originalName}
-                </span>
-                <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
-                <IconButton
-                  type="button"
-                  icon={X}
-                  label={`Remove ${att.originalName}`}
-                  tip="Remove attachment"
-                  size="sm"
-                  disabled={saving}
-                  data-testid="bot-skill-attachment-remove"
-                  onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
-                />
-              </li>
-            ))}
-            {addedFiles.map((file) => (
-              <li
-                key={file.key}
-                className="og-bots__skill-att-chip og-bots__skill-att-chip--pending"
-                data-testid="bot-skill-attachment-pending"
-              >
-                <Paperclip className="og-btn__icon" aria-hidden />
-                <span className="og-bots__skill-att-name">{file.name}</span>
-                <IconButton
-                  type="button"
-                  icon={X}
-                  label={`Remove ${file.name}`}
-                  tip="Remove pending attachment"
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => removePending(file.key)}
-                />
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-
-      {error && (
-        <div className="og-bots__skill-error" role="alert" data-testid="bot-skill-error">
-          {error}
-        </div>
-      )}
-
-      <div className="og-bots__skill-actions">
-        <Button type="button" size="sm" disabled={saving} data-testid="bot-skill-cancel" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" size="sm" variant="primary" disabled={saving} data-testid="bot-skill-save">
-          {saving ? 'Saving…' : 'Save'}
-        </Button>
       </div>
     </form>
+  )
+}
+
+interface SkillDetailProps {
+  bot: BotSummary
+  skill: BotKnowledgeItem
+  attachments: readonly BotAttachmentRecord[]
+  onBackToKnowledge: () => void
+  onEdit: () => void
+  onRemove: () => void
+  onJumpToMessage: (messageId: number) => void
+  onOpenBotFile: (rel: string) => void
+  onPreviewImage?: (item: ImagePreviewItem) => void
+}
+
+function SkillDetailView({
+  bot,
+  skill,
+  attachments,
+  onBackToKnowledge,
+  onEdit,
+  onRemove,
+  onJumpToMessage,
+  onOpenBotFile,
+  onPreviewImage,
+}: SkillDetailProps) {
+  const displayName = skill.name ?? `Skill #${skill.id}`
+
+  return (
+    <>
+      <div className="og-bots__knowledge-header og-bots__skill-detail-header" data-testid="bot-skill-detail-header">
+        <div className="og-bots__skill-detail-nav">
+          <button
+            type="button"
+            className="og-bots__knowledge-back"
+            data-testid="bot-skill-detail-back"
+            onClick={onBackToKnowledge}
+          >
+            <ArrowLeft className="og-btn__icon" aria-hidden />
+            <span>Back to Knowledge</span>
+          </button>
+          <div className="og-bots__skill-detail-actions">
+            {skill.sourceMessageId !== null && (
+              <IconButton
+                icon={MessageSquare}
+                label="Jump to source message"
+                tip={`Jump to source message #${skill.sourceMessageId}`}
+                size="sm"
+                data-testid="bot-skill-detail-jump"
+                onClick={() => onJumpToMessage(skill.sourceMessageId!)}
+              />
+            )}
+            <Button size="sm" icon={Pencil} data-testid="bot-skill-detail-edit" onClick={onEdit}>
+              Edit
+            </Button>
+            <Button size="sm" variant="danger" icon={Trash2} data-testid="bot-skill-detail-remove" onClick={onRemove}>
+              Remove
+            </Button>
+          </div>
+        </div>
+        <div className="og-bots__skill-detail-title-row">
+          <span className="og-bots__knowledge-badge og-bots__knowledge-badge--skill">Skill</span>
+          <h2 className="og-bots__skill-detail-name" data-testid="bot-skill-detail-name" title={displayName}>
+            {displayName}
+          </h2>
+        </div>
+      </div>
+
+      <div className="og-bots__knowledge-body og-bots__skill-detail-body" data-testid="bot-skill-detail">
+        {skill.description?.trim() && (
+          <p className="og-bots__skill-detail-description selectable" data-testid="bot-skill-detail-description">
+            {skill.description}
+          </p>
+        )}
+
+        {attachments.length > 0 && (
+          <section
+            className="og-bots__skill-detail-attachments"
+            aria-label="Linked attachments"
+            data-testid="bot-skill-detail-attachments"
+          >
+            <div className="og-bots__skill-detail-section-label">
+              Attachments ({attachments.length})
+            </div>
+            <ul className="og-bots__skill-att-list og-bots__skill-detail-att-list">
+              {attachments.map((att) => (
+                <li
+                  key={att.id}
+                  className="og-bots__skill-att-chip"
+                  data-testid="bot-skill-detail-attachment"
+                  data-attachment-id={att.id}
+                >
+                  <Paperclip className="og-btn__icon" aria-hidden />
+                  <span className="og-bots__skill-att-name" title={att.storedPath}>
+                    {att.originalName}
+                  </span>
+                  <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
+                  {att.kind === 'image' && onPreviewImage && (
+                    <IconButton
+                      icon={Eye}
+                      label={`Preview ${att.originalName}`}
+                      tip="Preview image"
+                      size="sm"
+                      data-testid="bot-skill-detail-attachment-preview"
+                      onClick={() =>
+                        onPreviewImage({
+                          key: att.id,
+                          name: att.originalName,
+                          src: botAttachmentMediaUrl(bot.id, att.id),
+                          detail: `${att.storedName} · ${formatAttachmentBytes(att.sizeBytes)}`,
+                        })
+                      }
+                    />
+                  )}
+                  <IconButton
+                    icon={FolderOpen}
+                    label={`Reveal ${att.originalName} in folder`}
+                    tip={`Reveal stored file\n${att.storedPath}`}
+                    size="sm"
+                    data-testid="bot-skill-detail-attachment-reveal"
+                    onClick={() => void api.app.showItemInFolder(att.storedPath)}
+                  />
+                  <IconButton
+                    icon={ExternalLink}
+                    label={`Open ${att.originalName}`}
+                    tip="Open with default app"
+                    size="sm"
+                    data-testid="bot-skill-detail-attachment-open"
+                    onClick={() => void api.app.openPath(att.storedPath)}
+                  />
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        <div className="og-bots__skill-detail-content" data-testid="bot-skill-detail-content">
+          <MarkdownView
+            source={skill.content}
+            path=""
+            repoPath={bot.homeDir}
+            onOpenFile={onOpenBotFile}
+            copyCodeBlocks
+          />
+        </div>
+      </div>
+    </>
   )
 }
 
@@ -275,10 +444,12 @@ export function BotKnowledgeView({
   bot,
   onBack,
   onJumpToMessage,
+  onPreviewImage,
 }: {
   bot: BotSummary
   onBack: () => void
   onJumpToMessage: (messageId: number) => void
+  onPreviewImage?: (item: ImagePreviewItem) => void
 }) {
   const allItems = useBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
   const loaded = useBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
@@ -292,18 +463,22 @@ export function BotKnowledgeView({
   const [searchResults, setSearchResults] = useState<BotKnowledgeItem[] | null>(null)
   const [searching, setSearching] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const [editing, setEditing] = useState<{ mode: 'new' } | { mode: 'edit'; skill: BotKnowledgeItem } | null>(null)
+  const [mode, setMode] = useState<KnowledgeViewMode>(initialKnowledgeViewMode)
 
   useEffect(() => {
     setExpanded(false)
     setFilter('all')
     setSearchText('')
     setSearchResults(null)
-    setEditing(null)
+    setMode(initialKnowledgeViewMode())
     void useBots.getState().loadBotKnowledge(bot.id)
   }, [bot.id])
 
-  const needsSkillAttachments = editing !== null || allItems.some((item) => item.kind === 'skill')
+  useEffect(() => {
+    setMode((prev) => reconcileKnowledgeViewMode(prev, allItems, loaded))
+  }, [allItems, loaded])
+
+  const needsSkillAttachments = mode.view !== 'list' || allItems.some((item) => item.kind === 'skill')
   useEffect(() => {
     if (needsSkillAttachments && !attachmentsLoaded) {
       void useBots.getState().loadBotAttachments(bot.id)
@@ -376,265 +551,345 @@ export function BotKnowledgeView({
   const visibleItems = expanded || !hasOverflow ? displayedItems : displayedItems.slice(0, INITIAL_VISIBLE_ITEMS)
   const hiddenCount = Math.max(0, displayedItems.length - INITIAL_VISIBLE_ITEMS)
 
-  const editingSkill = editing?.mode === 'edit' ? editing.skill : null
+  const activeSkill = useMemo(() => findActiveSkill(mode, allItems), [mode, allItems])
+  const isEditing = mode.view === 'edit'
+  const isViewingDetail = mode.view === 'detail' && activeSkill !== null
+
+  const handleOpenBotFile = useCallback(
+    (rel: string) => {
+      void api.app.openPath(joinPath(bot.homeDir, rel))
+    },
+    [bot.homeDir],
+  )
+
+  const handleRemoveFromDetail = useCallback(
+    async (skill: BotKnowledgeItem) => {
+      const deleted = await confirmDeleteKnowledge(bot.id, skill)
+      if (deleted) {
+        setMode({ view: 'list' })
+      }
+    },
+    [bot.id],
+  )
 
   return (
     <div className="og-bots__knowledge-view" data-testid="bot-knowledge-view">
-      <div className="og-bots__knowledge-header">
-        <button
-          type="button"
-          className="og-bots__knowledge-back"
-          data-testid="bot-knowledge-back"
-          onClick={onBack}
-        >
-          <ArrowLeft className="og-btn__icon" aria-hidden />
-          <span>Back to chat</span>
-        </button>
-        <div className="og-bots__knowledge-title-group">
-          <BookOpen className="og-btn__icon" aria-hidden />
-          <span className="og-bots__knowledge-title">Knowledge</span>
-          <span className="og-bots__knowledge-count" data-testid="bot-knowledge-count">
-            {counts.all} {counts.all === 1 ? 'item' : 'items'}
-          </span>
-        </div>
-        {!editing && (
-          <Button
-            size="sm"
-            variant="primary"
-            icon={Plus}
-            data-testid="bot-knowledge-new-skill"
-            onClick={() => setEditing({ mode: 'new' })}
-          >
-            New skill
-          </Button>
-        )}
-      </div>
-
-      {editing ? (
-        <div className="og-bots__knowledge-body">
-          <SkillEditorForm
-            key={editingSkill ? `edit-${editingSkill.id}` : 'new'}
-            botId={bot.id}
-            skill={editingSkill}
-            existingAttachments={editingSkill ? (attachmentsByKnowledgeId.get(editingSkill.id) ?? EMPTY_ATTACHMENTS) : EMPTY_ATTACHMENTS}
-            onCancel={() => setEditing(null)}
-            onSaved={() => {
-              setEditing(null)
-              void useBots.getState().loadBotKnowledge(bot.id, { force: true })
-              void useBots.getState().loadBotAttachments(bot.id, { force: true })
-            }}
-          />
-        </div>
+      {isViewingDetail ? (
+        <SkillDetailView
+          bot={bot}
+          skill={activeSkill}
+          attachments={attachmentsByKnowledgeId.get(activeSkill.id) ?? EMPTY_ATTACHMENTS}
+          onBackToKnowledge={() => setMode({ view: 'list' })}
+          onEdit={() => setMode(openEditSkillEditor(activeSkill.id, 'detail'))}
+          onRemove={() => void handleRemoveFromDetail(activeSkill)}
+          onJumpToMessage={onJumpToMessage}
+          onOpenBotFile={handleOpenBotFile}
+          onPreviewImage={onPreviewImage}
+        />
       ) : (
         <>
-          <div className="og-bots__knowledge-toolbar">
-            <div className="og-bots__knowledge-search-wrap">
-              <Search className="og-bots__knowledge-search-icon" aria-hidden />
-              <input
-                type="search"
-                className="og-bots__knowledge-search"
-                data-testid="bot-knowledge-search"
-                placeholder="Search rules and skills…"
-                aria-label="Search knowledge"
-                value={searchText}
-                onChange={(e) => {
-                  setSearchText(e.target.value)
-                  setExpanded(false)
-                }}
-              />
-              {searchText && (
-                <button
-                  type="button"
-                  className="og-bots__knowledge-search-clear"
-                  aria-label="Clear search"
-                  onClick={() => setSearchText('')}
-                >
-                  <X className="og-btn__icon" aria-hidden />
-                </button>
-              )}
+          <div className="og-bots__knowledge-header">
+            <button
+              type="button"
+              className="og-bots__knowledge-back"
+              data-testid="bot-knowledge-back"
+              onClick={onBack}
+            >
+              <ArrowLeft className="og-btn__icon" aria-hidden />
+              <span>Back to chat</span>
+            </button>
+            <div className="og-bots__knowledge-title-group">
+              <BookOpen className="og-btn__icon" aria-hidden />
+              <span className="og-bots__knowledge-title">Knowledge</span>
+              <span className="og-bots__knowledge-count" data-testid="bot-knowledge-count">
+                {counts.all} {counts.all === 1 ? 'item' : 'items'}
+              </span>
             </div>
-            <div className="og-bots__knowledge-chips" role="tablist" aria-label="Filter knowledge by kind">
-              {(
-                [
-                  { id: 'all', label: 'All', count: counts.all },
-                  { id: 'rule', label: 'Rules', count: counts.rule },
-                  { id: 'skill', label: 'Skills', count: counts.skill },
-                ] as const
-              ).map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === chip.id}
-                  className={cx(
-                    'og-bots__knowledge-chip',
-                    filter === chip.id && 'og-bots__knowledge-chip--active',
-                  )}
-                  data-testid={`bot-knowledge-filter-${chip.id}`}
-                  onClick={() => {
-                    setFilter(chip.id)
-                    setExpanded(false)
-                  }}
-                >
-                  <span>{chip.label}</span>
-                  <span className="og-bots__knowledge-chip-count">{chip.count}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="og-bots__knowledge-body">
-            {!loaded && loadError ? (
-              <EmptyState
-                title="Could not load knowledge"
-                actions={
-                  <Button
-                    size="sm"
-                    data-testid="bot-knowledge-retry"
-                    onClick={() => void useBots.getState().loadBotKnowledge(bot.id, { force: true })}
-                  >
-                    Retry
-                  </Button>
-                }
+            {!isEditing && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={Plus}
+                data-testid="bot-knowledge-new-skill"
+                onClick={() => setMode(openNewSkillEditor())}
               >
-                <span data-testid="bot-knowledge-error">{loadError}</span>
-              </EmptyState>
-            ) : !loaded || (loading && allItems.length === 0) ? (
-              <EmptyState title="Loading knowledge…" />
-            ) : searching && searchResults === null ? (
-              <EmptyState title="Searching…" />
-            ) : displayedItems.length === 0 ? (
-              trimmedQuery ? (
-                <EmptyState title="No matching knowledge">
-                  No {filter === 'all' ? 'rules or skills' : filter === 'rule' ? 'rules' : 'skills'} matched “{trimmedQuery}”.
-                </EmptyState>
-              ) : filter === 'rule' ? (
-                <EmptyState title="No rules saved yet">
-                  Bots add rules during conversation with <code>add_rule</code>.
-                </EmptyState>
-              ) : filter === 'skill' ? (
-                <EmptyState title="No skills saved yet">
-                  Create a skill with <strong>New skill</strong> or let the bot save one with <code>add_skill</code>.
-                </EmptyState>
-              ) : (
-                <EmptyState title="No knowledge saved yet">
-                  Bots add rules with <code>add_rule</code> and skills with <code>add_skill</code>, or you can author a skill with <strong>New skill</strong>.
-                </EmptyState>
-              )
-            ) : (
-              <>
-                <ul className="og-bots__knowledge-list" data-testid="bot-knowledge-list">
-                  {visibleItems.map((item) => {
-                    const isSkill = item.kind === 'skill'
-                    const linkedAtts = attachmentsByKnowledgeId.get(item.id) ?? EMPTY_ATTACHMENTS
-                    return (
-                      <li
-                        key={item.id}
-                        className="og-bots__knowledge-item"
-                        data-testid="bot-knowledge-item"
-                        data-knowledge-id={item.id}
-                        data-knowledge-kind={item.kind}
-                      >
-                        <span className="og-bots__knowledge-icon" aria-hidden>
-                          {isSkill ? <Sparkles className="og-btn__icon" /> : <ScrollText className="og-btn__icon" />}
-                        </span>
-                        <div className="og-bots__knowledge-main">
-                          <div className="og-bots__knowledge-meta">
-                            <span
-                              className={cx(
-                                'og-bots__knowledge-badge',
-                                isSkill ? 'og-bots__knowledge-badge--skill' : 'og-bots__knowledge-badge--rule',
-                              )}
-                              data-testid="bot-knowledge-kind-badge"
-                            >
-                              {isSkill ? 'Skill' : 'Rule'}
-                            </span>
-                            {isSkill && item.name && (
-                              <span className="og-bots__knowledge-skill-name" data-testid="bot-knowledge-skill-name">
-                                {item.name}
-                              </span>
-                            )}
-                            {linkedAtts.length > 0 && (
-                              <span
-                                className="og-bots__knowledge-att-badge"
-                                data-testid="bot-knowledge-att-count"
-                                title={linkedAtts.map((a) => a.originalName).join(', ')}
-                              >
-                                <Paperclip className="og-btn__icon" aria-hidden />
-                                <span>{linkedAtts.length}</span>
-                              </span>
-                            )}
-                          </div>
-                          {isSkill ? (
-                            <div
-                              className="og-bots__knowledge-content selectable"
-                              data-testid="bot-knowledge-description"
-                            >
-                              {item.description || item.content}
-                            </div>
-                          ) : (
-                            <div
-                              className="og-bots__knowledge-content selectable"
-                              data-testid="bot-knowledge-content"
-                            >
-                              {item.content}
-                            </div>
-                          )}
-                        </div>
-                        <div className="og-bots__knowledge-row-actions">
-                          {item.sourceMessageId !== null && (
-                            <IconButton
-                              icon={MessageSquare}
-                              label="Jump to source message"
-                              tip={`Jump to source message #${item.sourceMessageId}`}
-                              size="sm"
-                              data-testid="bot-knowledge-jump"
-                              onClick={() => onJumpToMessage(item.sourceMessageId!)}
-                            />
-                          )}
-                          <IconButton
-                            icon={Ellipsis}
-                            label={isSkill ? 'Skill actions' : 'Rule actions'}
-                            tip={isSkill ? 'Skill actions' : 'Rule actions'}
-                            size="sm"
-                            data-testid="bot-knowledge-menu"
-                            onClick={(event) => {
-                              const menuItems: MenuItem[] = []
-                              if (isSkill) {
-                                menuItems.push({
-                                  label: 'Edit',
-                                  icon: <Pencil />,
-                                  onSelect: () => setEditing({ mode: 'edit', skill: item }),
-                                })
-                              }
-                              menuItems.push({
-                                label: 'Remove',
-                                icon: <Trash2 />,
-                                danger: true,
-                                onSelect: () => void confirmDeleteKnowledge(bot.id, item),
-                              })
-                              openDropdown(event.currentTarget, menuItems)
-                            }}
-                          />
-                        </div>
-                      </li>
-                    )
-                  })}
-                </ul>
-                {hasOverflow && (
-                  <button
-                    type="button"
-                    className="og-bots__knowledge-toggle-more"
-                    data-testid="bot-knowledge-show-more"
-                    aria-expanded={expanded}
-                    onClick={() => setExpanded((prev) => !prev)}
-                  >
-                    {expanded ? 'Show less' : `Show more (${hiddenCount} more)`}
-                  </button>
-                )}
-              </>
+                New skill
+              </Button>
             )}
           </div>
+
+          {isEditing ? (
+            <div className="og-bots__knowledge-body og-bots__knowledge-body--editor">
+              <SkillEditorForm
+                key={activeSkill ? `edit-${activeSkill.id}` : 'new'}
+                botId={bot.id}
+                skill={activeSkill}
+                existingAttachments={
+                  activeSkill ? (attachmentsByKnowledgeId.get(activeSkill.id) ?? EMPTY_ATTACHMENTS) : EMPTY_ATTACHMENTS
+                }
+                onCancel={() => setMode((prev) => knowledgeModeAfterCancel(prev))}
+                onSaved={(saved) => {
+                  setMode((prev) => knowledgeModeAfterSave(prev, saved.id))
+                  void useBots.getState().loadBotKnowledge(bot.id, { force: true })
+                  void useBots.getState().loadBotAttachments(bot.id, { force: true })
+                }}
+              />
+            </div>
+          ) : (
+            <>
+              <div className="og-bots__knowledge-toolbar">
+                <div className="og-bots__knowledge-search-wrap">
+                  <Search className="og-bots__knowledge-search-icon" aria-hidden />
+                  <input
+                    type="search"
+                    className="og-bots__knowledge-search"
+                    data-testid="bot-knowledge-search"
+                    placeholder="Search rules and skills…"
+                    aria-label="Search knowledge"
+                    value={searchText}
+                    onChange={(e) => {
+                      setSearchText(e.target.value)
+                      setExpanded(false)
+                    }}
+                  />
+                  {searchText && (
+                    <button
+                      type="button"
+                      className="og-bots__knowledge-search-clear"
+                      aria-label="Clear search"
+                      onClick={() => setSearchText('')}
+                    >
+                      <X className="og-btn__icon" aria-hidden />
+                    </button>
+                  )}
+                </div>
+                <div className="og-bots__knowledge-chips" role="tablist" aria-label="Filter knowledge by kind">
+                  {(
+                    [
+                      { id: 'all', label: 'All', count: counts.all },
+                      { id: 'rule', label: 'Rules', count: counts.rule },
+                      { id: 'skill', label: 'Skills', count: counts.skill },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={filter === chip.id}
+                      className={cx(
+                        'og-bots__knowledge-chip',
+                        filter === chip.id && 'og-bots__knowledge-chip--active',
+                      )}
+                      data-testid={`bot-knowledge-filter-${chip.id}`}
+                      onClick={() => {
+                        setFilter(chip.id)
+                        setExpanded(false)
+                      }}
+                    >
+                      <span>{chip.label}</span>
+                      <span className="og-bots__knowledge-chip-count">{chip.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="og-bots__knowledge-body">
+                {!loaded && loadError ? (
+                  <EmptyState
+                    title="Could not load knowledge"
+                    actions={
+                      <Button
+                        size="sm"
+                        data-testid="bot-knowledge-retry"
+                        onClick={() => void useBots.getState().loadBotKnowledge(bot.id, { force: true })}
+                      >
+                        Retry
+                      </Button>
+                    }
+                  >
+                    <span data-testid="bot-knowledge-error">{loadError}</span>
+                  </EmptyState>
+                ) : !loaded || (loading && allItems.length === 0) ? (
+                  <EmptyState title="Loading knowledge…" />
+                ) : searching && searchResults === null ? (
+                  <EmptyState title="Searching…" />
+                ) : displayedItems.length === 0 ? (
+                  trimmedQuery ? (
+                    <EmptyState title="No matching knowledge">
+                      No {filter === 'all' ? 'rules or skills' : filter === 'rule' ? 'rules' : 'skills'} matched “{trimmedQuery}”.
+                    </EmptyState>
+                  ) : filter === 'rule' ? (
+                    <EmptyState title="No rules saved yet">
+                      Bots add rules during conversation with <code>add_rule</code>.
+                    </EmptyState>
+                  ) : filter === 'skill' ? (
+                    <EmptyState title="No skills saved yet">
+                      Create a skill with <strong>New skill</strong> or let the bot save one with <code>add_skill</code>.
+                    </EmptyState>
+                  ) : (
+                    <EmptyState title="No knowledge saved yet">
+                      Bots add rules with <code>add_rule</code> and skills with <code>add_skill</code>, or you can author a skill with <strong>New skill</strong>.
+                    </EmptyState>
+                  )
+                ) : (
+                  <>
+                    <ul className="og-bots__knowledge-list" data-testid="bot-knowledge-list">
+                      {visibleItems.map((item) => {
+                        const isSkill = item.kind === 'skill'
+                        const linkedAtts = attachmentsByKnowledgeId.get(item.id) ?? EMPTY_ATTACHMENTS
+                        const rowActions = (
+                          <div className="og-bots__knowledge-row-actions">
+                            {item.sourceMessageId !== null && (
+                              <IconButton
+                                icon={MessageSquare}
+                                label="Jump to source message"
+                                tip={`Jump to source message #${item.sourceMessageId}`}
+                                size="sm"
+                                data-testid="bot-knowledge-jump"
+                                onClick={() => onJumpToMessage(item.sourceMessageId!)}
+                              />
+                            )}
+                            <IconButton
+                              icon={Ellipsis}
+                              label={isSkill ? 'Skill actions' : 'Rule actions'}
+                              tip={isSkill ? 'Skill actions' : 'Rule actions'}
+                              size="sm"
+                              data-testid="bot-knowledge-menu"
+                              onClick={(event) => {
+                                const menuItems: MenuItem[] = []
+                                if (isSkill) {
+                                  menuItems.push(
+                                    {
+                                      label: 'View',
+                                      icon: <Eye />,
+                                      onSelect: () => setMode(openSkillDetail(item.id)),
+                                    },
+                                    {
+                                      label: 'Edit',
+                                      icon: <Pencil />,
+                                      onSelect: () => setMode(openEditSkillEditor(item.id, 'list')),
+                                    },
+                                  )
+                                }
+                                menuItems.push({
+                                  label: 'Remove',
+                                  icon: <Trash2 />,
+                                  danger: true,
+                                  onSelect: () => void confirmDeleteKnowledge(bot.id, item),
+                                })
+                                openDropdown(event.currentTarget, menuItems)
+                              }}
+                            />
+                          </div>
+                        )
+
+                        if (isSkill) {
+                          return (
+                            <li
+                              key={item.id}
+                              className="og-bots__knowledge-item og-bots__knowledge-item--skill"
+                              data-testid="bot-knowledge-item"
+                              data-knowledge-id={item.id}
+                              data-knowledge-kind={item.kind}
+                            >
+                              <button
+                                type="button"
+                                className="og-bots__knowledge-item-trigger"
+                                data-testid="bot-knowledge-open"
+                                aria-label={`View skill ${item.name ?? `#${item.id}`}`}
+                                onClick={() => setMode(openSkillDetail(item.id))}
+                              >
+                                <span className="og-bots__knowledge-icon" aria-hidden>
+                                  <Sparkles className="og-btn__icon" />
+                                </span>
+                                <span className="og-bots__knowledge-main">
+                                  <span className="og-bots__knowledge-meta">
+                                    <span
+                                      className="og-bots__knowledge-badge og-bots__knowledge-badge--skill"
+                                      data-testid="bot-knowledge-kind-badge"
+                                    >
+                                      Skill
+                                    </span>
+                                    {item.name && (
+                                      <span
+                                        className="og-bots__knowledge-skill-name"
+                                        data-testid="bot-knowledge-skill-name"
+                                      >
+                                        {item.name}
+                                      </span>
+                                    )}
+                                    {linkedAtts.length > 0 && (
+                                      <span
+                                        className="og-bots__knowledge-att-badge"
+                                        data-testid="bot-knowledge-att-count"
+                                        title={linkedAtts.map((a) => a.originalName).join(', ')}
+                                      >
+                                        <Paperclip className="og-btn__icon" aria-hidden />
+                                        <span>{linkedAtts.length}</span>
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span
+                                    className="og-bots__knowledge-content"
+                                    data-testid="bot-knowledge-description"
+                                  >
+                                    {item.description || item.content}
+                                  </span>
+                                </span>
+                              </button>
+                              {rowActions}
+                            </li>
+                          )
+                        }
+
+                        return (
+                          <li
+                            key={item.id}
+                            className="og-bots__knowledge-item"
+                            data-testid="bot-knowledge-item"
+                            data-knowledge-id={item.id}
+                            data-knowledge-kind={item.kind}
+                          >
+                            <span className="og-bots__knowledge-icon" aria-hidden>
+                              <ScrollText className="og-btn__icon" />
+                            </span>
+                            <div className="og-bots__knowledge-main">
+                              <div className="og-bots__knowledge-meta">
+                                <span
+                                  className="og-bots__knowledge-badge og-bots__knowledge-badge--rule"
+                                  data-testid="bot-knowledge-kind-badge"
+                                >
+                                  Rule
+                                </span>
+                              </div>
+                              <div
+                                className="og-bots__knowledge-content selectable"
+                                data-testid="bot-knowledge-content"
+                              >
+                                {item.content}
+                              </div>
+                            </div>
+                            {rowActions}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                    {hasOverflow && (
+                      <button
+                        type="button"
+                        className="og-bots__knowledge-toggle-more"
+                        data-testid="bot-knowledge-show-more"
+                        aria-expanded={expanded}
+                        onClick={() => setExpanded((prev) => !prev)}
+                      >
+                        {expanded ? 'Show less' : `Show more (${hiddenCount} more)`}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </>
+          )}
         </>
       )}
     </div>

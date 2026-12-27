@@ -1676,8 +1676,15 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-bottom: 8px;
+}
+
+.og-bots__knowledge-body--editor {
+  overflow: hidden;
+  padding-bottom: 0;
 }
 
 .og-bots__knowledge-list {
@@ -1697,6 +1704,49 @@
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
   background: var(--bg-panel);
+  min-width: 0;
+}
+
+.og-bots__knowledge-item--skill {
+  padding: 0;
+  gap: 0;
+  transition:
+    background-color 0.12s var(--ease),
+    border-color 0.12s var(--ease);
+}
+
+.og-bots__knowledge-item--skill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.og-bots__knowledge-item--skill:has(.og-bots__knowledge-item-trigger:focus-visible) {
+  border-color: var(--accent);
+}
+
+.og-bots__knowledge-item-trigger {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 6px 8px 10px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-bots__knowledge-item-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.og-bots__knowledge-item--skill > .og-bots__knowledge-row-actions {
+  padding: 6px 6px 6px 0;
 }
 
 .og-bots__knowledge-icon {
@@ -1788,21 +1838,165 @@
   color: var(--text);
 }
 
-/* Skill authoring editor */
-.og-bots__skill-editor {
+/* Rendered skill detail view */
+.og-bots__skill-detail-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px 10px 8px;
+}
+
+.og-bots__skill-detail-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.og-bots__skill-detail-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-bots__skill-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.og-bots__skill-detail-name {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bots__skill-detail-body {
+  gap: 12px;
+  padding: 12px;
+}
+
+.og-bots__skill-detail-description {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.og-bots__skill-detail-attachments {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.og-bots__skill-detail-section-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.og-bots__skill-detail-att-list {
+  max-height: none;
+  margin-top: 0;
+  overflow-y: visible;
+}
+
+.og-bots__skill-detail-content {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.og-bots__skill-detail-content .og-markdown {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+  font-size: var(--font-size-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.og-bots__skill-detail-content .og-markdown table {
+  max-width: 100%;
+}
+
+.og-bots__skill-detail-content .og-markdown > * {
+  max-width: none;
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.og-bots__skill-detail-content .og-markdown > :first-child {
+  margin-top: 0;
+}
+
+.og-bots__skill-detail-content .og-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.og-bots__skill-detail-content .og-markdown h1 {
+  font-size: 1.45em;
+}
+
+.og-bots__skill-detail-content .og-markdown h2 {
+  font-size: 1.25em;
+}
+
+.og-bots__skill-detail-content .og-markdown h3 {
+  font-size: 1.1em;
+}
+
+/* Full-height skill authoring editor */
+.og-bots__skill-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.og-bots__skill-editor-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   gap: 10px;
+  min-height: 0;
+  min-width: 0;
   padding: 12px;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .og-bots__skill-editor-head {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
+  min-width: 0;
 }
 
 .og-bots__skill-editor-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--font-size-sm);
   font-weight: 600;
   color: var(--text);
@@ -1810,11 +2004,23 @@
 
 .og-bots__skill-field {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+}
+
+.og-bots__skill-field--grow {
+  flex: 1 1 180px;
+  min-height: 160px;
+}
+
+.og-bots__skill-field--attachments {
+  flex: none;
 }
 
 .og-bots__skill-label {
+  flex: none;
   font-size: var(--font-size-xs);
   font-weight: 500;
   color: var(--text-muted);
@@ -1828,6 +2034,7 @@
 .og-bots__skill-input,
 .og-bots__skill-textarea {
   width: 100%;
+  min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1838,6 +2045,10 @@
 }
 
 .og-bots__skill-textarea {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 140px;
+  overflow-y: auto;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.45;
@@ -1852,6 +2063,7 @@
 
 .og-bots__skill-att-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1861,8 +2073,10 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  max-height: 160px;
   margin: 4px 0 0;
   padding: 0;
+  overflow-y: auto;
   list-style: none;
 }
 
@@ -1870,6 +2084,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding: 4px 6px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius);
@@ -1890,6 +2105,16 @@
   color: var(--text-muted);
 }
 
+.og-bots__skill-editor-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--bg-panel);
+}
+
 .og-bots__skill-error {
   padding: 6px 8px;
   border: 1px solid var(--danger);
@@ -1903,7 +2128,6 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 4px;
 }
 
 /* Pinned messages bar & popover */

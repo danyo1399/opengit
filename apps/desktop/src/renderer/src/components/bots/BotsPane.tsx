@@ -2526,6 +2526,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           bot={bot}
           onBack={() => switchSubView('chat')}
           onJumpToMessage={(messageId) => jumpToMessageFromOverlay(messageId)}
+          onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
         />
       ) : activeSubView === 'routines' ? (
         <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
