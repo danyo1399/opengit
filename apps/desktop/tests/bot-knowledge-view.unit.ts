@@ -84,6 +84,10 @@ describe('Skill detail and full-height editor layout contracts', () => {
     join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'bots.css'),
     'utf8',
   )
+  const remoteWebCss = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'styles.css'),
+    'utf8',
+  )
   const knowledgeTsx = readFileSync(
     join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'bots', 'BotKnowledgeView.tsx'),
     'utf8',
@@ -159,5 +163,16 @@ describe('Skill detail and full-height editor layout contracts', () => {
       expect(source).toContain('data-testid="bot-skill-description-warning"')
       expect(source).not.toContain('maxLength={1024}')
     }
+
+    // Invalid input border overrides must appear after base and focus rules in both stylesheets.
+    const desktopFocusIdx = botsCss.indexOf('.og-bots__skill-input:focus')
+    const desktopInvalidIdx = botsCss.indexOf('.og-bots__skill-input--invalid')
+    expect(desktopFocusIdx).toBeGreaterThan(-1)
+    expect(desktopInvalidIdx).toBeGreaterThan(desktopFocusIdx)
+
+    const remoteBaseIdx = remoteWebCss.indexOf('.rw-input,\n')
+    const remoteInvalidIdx = remoteWebCss.indexOf('.rw-input--invalid')
+    expect(remoteBaseIdx).toBeGreaterThan(-1)
+    expect(remoteInvalidIdx).toBeGreaterThan(remoteBaseIdx)
   })
 })

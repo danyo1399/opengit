@@ -518,10 +518,6 @@ body,
   color: var(--danger);
 }
 
-.rw-input--invalid {
-  border-color: var(--danger);
-}
-
 .rw-input,
 .rw-textarea,
 .rw-select {
@@ -532,6 +528,11 @@ body,
   background: var(--bg-input);
   color: var(--text-strong);
   font-size: 14px;
+}
+
+.rw-input--invalid,
+.rw-input--invalid:focus {
+  border-color: var(--danger);
 }
 
 .rw-textarea {
