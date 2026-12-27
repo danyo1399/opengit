@@ -131,6 +131,17 @@ export type AgentToolApprovalHook = (call: {
   input: unknown
 }) => Promise<AgentToolDecision>
 
+/** Outcome reported to the optional `beforeSettle` boundary hook before a run settles. */
+export type AgentBeforeSettleOutcome = 'completed' | 'aborted' | 'error'
+
+/** Decision returned by `beforeSettle`: return `{ continueMessage }` to append an internal continuation prompt and keep the turn running, or `undefined` to settle. */
+export type AgentBeforeSettleDecision = { continueMessage: string; customType?: string } | undefined
+
+/** Optional hook invoked right before an agent run settles (wired to Pi SDK's `agent_before_settle` boundary). */
+export type AgentBeforeSettleHook = (context: {
+  outcome: AgentBeforeSettleOutcome
+}) => Promise<AgentBeforeSettleDecision> | AgentBeforeSettleDecision
+
 /** Attachment content prepared for sending to an agent session. */
 export interface PreparedAttachments {
   text: string
@@ -286,6 +297,8 @@ export interface CreateChatSessionOptions {
   preferredModel?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   beforeToolCall: AgentToolApprovalHook
+  /** Optional boundary hook invoked before final settlement (`agent_before_settle`) to enforce turn obligations with bounded continuations. */
+  beforeSettle?: AgentBeforeSettleHook
   /** Optional custom instructions appended to the chat agent's default system prompt. */
   appendSystemPrompt?: string
   /** Optional explicit persona prompt injected into the session's system prompt (used by Bots). */

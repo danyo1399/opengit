@@ -245,6 +245,9 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
     const endpointA = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
+        if (last.text.toLowerCase().includes('no response')) {
+          return 'Received Reviewer approval.'
+        }
         return 'Forwarded quoted request to Reviewer.'
       }
       if (req.lastUser.includes('Original spec: deploy on Friday.')) {
@@ -263,7 +266,12 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
         }
       }
       if (req.lastUser.includes('Approved for Friday.')) {
-        return 'Received Reviewer approval.'
+        return {
+          type: 'tool_call',
+          id: 'call-quote-a-close',
+          name: 'respond_to_message',
+          args: { noResponse: true },
+        }
       }
       return 'Architect idle reply.'
     })
@@ -281,9 +289,8 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
           return {
             type: 'tool_call',
             id: 'call-quote-b-to-a',
-            name: 'message_bot',
+            name: 'respond_to_message',
             args: {
-              botId: botAId,
               text: 'Approved for Friday.',
               quotedMessageId: reviewerInboundMsgId,
             },

@@ -143,11 +143,19 @@ export class BotCommunicationGuard {
     originKind?: 'bot' | 'system'
     /** Also enforce the target bot's rolling hourly token budget (defaults true for `system` origin). */
     checkTargetBudget?: boolean
+    /**
+     * Allow repeated directed edges when directly continuing an explicit two-bot exchange
+     * (`basePath[last - 1] === targetBotId`, e.g. `A -> B -> A -> B` task/question/answer/result),
+     * bounded by `maxHops` and hourly budgets while still stopping multi-bot rings (`A -> B -> C -> A -> B`).
+     * Defaults to `true` for direct `bot` origin and `false` for `system` origin (pass `false` for channel turns).
+     */
+    allowDirectContinuation?: boolean
   }): BotCommunicationEvaluation {
     const senderBotId = input.senderBotId.trim()
     const targetBotId = input.targetBotId.trim()
     const prefix = input.originKind === 'system' ? 'System notification refused' : 'Bot-to-bot message refused'
     const checkTargetBudget = input.checkTargetBudget ?? input.originKind === 'system'
+    const allowDirectContinuation = input.allowDirectContinuation ?? input.originKind !== 'system'
 
     if (!senderBotId || !targetBotId) {
       return {
@@ -190,14 +198,20 @@ export class BotCommunicationGuard {
       }
     }
 
-    // Refuse if the directed edge senderBotId -> targetBotId already appeared in this chain.
-    // This permits single request-reply (A->B->A, A->B->C->B) while stopping A->B->A->B and longer loops.
-    for (let i = 0; i < basePath.length - 1; i++) {
-      if (basePath[i] === senderBotId && basePath[i + 1] === targetBotId) {
-        return {
-          allowed: false,
-          code: 'cycle_detected',
-          reason: `${prefix}: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
+    // Refuse repeated directed edges when they form a cycle.
+    // For explicit direct bot exchanges (`allowDirectContinuation`), allow direct back-and-forth
+    // continuations (`basePath[basePath.length - 2] === targetBotId`, e.g. A->B->A->B task/question/answer/result)
+    // within `maxHops` and hourly budgets, while still stopping multi-bot forwarding rings (A->B->C->A->B).
+    const isDirectBackAndForth =
+      allowDirectContinuation && basePath.length >= 2 && basePath[basePath.length - 2] === targetBotId
+    if (!isDirectBackAndForth) {
+      for (let i = 0; i < basePath.length - 1; i++) {
+        if (basePath[i] === senderBotId && basePath[i + 1] === targetBotId) {
+          return {
+            allowed: false,
+            code: 'cycle_detected',
+            reason: `${prefix}: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
+          }
         }
       }
     }
@@ -253,6 +267,7 @@ export class BotCommunicationGuard {
     estimatedTokens?: number
     originKind?: 'bot' | 'system'
     checkTargetBudget?: boolean
+    allowDirectContinuation?: boolean
   }): BotCommunicationEvaluation {
     const decision = this.evaluate(input)
     if (!decision.allowed) return decision
@@ -444,6 +459,38 @@ export type DeliverUserNotificationResult =
       reason: string
     }
 
+export type RespondToMessageResult =
+  | {
+      ok: true
+      mode: 'replied'
+      targetBotId: string
+      targetBotName: string
+      chain: MessageChainMeta
+      queued: boolean
+      messageId?: string
+      attachmentCount?: number
+      attachmentNames?: string[]
+      quotedMessageId?: number
+    }
+  | {
+      ok: true
+      mode: 'no_response'
+      senderBotId: string
+      senderBotName?: string
+    }
+  | {
+      ok: false
+      code:
+        | BotCommunicationRefusalCode
+        | 'no_obligation'
+        | 'already_responded'
+        | 'not_found'
+        | 'invalid_args'
+        | 'no_model'
+        | 'access_denied'
+      reason: string
+    }
+
 export interface CreateCommunicationBotToolsOptions {
   dispatchMessage: (input: {
     senderBotId: string
@@ -452,6 +499,13 @@ export interface CreateCommunicationBotToolsOptions {
     attachments?: readonly unknown[]
     quotedMessageId?: number
   }) => Promise<DispatchBotMessageResult>
+  respondToMessage?: (input: {
+    responderBotId: string
+    noResponse?: boolean
+    text?: string
+    attachments?: readonly unknown[]
+    quotedMessageId?: number
+  }) => Promise<RespondToMessageResult>
   postChannelMessage?: (input: {
     senderBotId: string
     targetBotId?: string
@@ -473,6 +527,7 @@ export interface CreateCommunicationBotToolsOptions {
 
 export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = [
   'message_bot',
+  'respond_to_message',
   'post_channel_message',
   'read_channel',
   'notify_user',
@@ -502,7 +557,7 @@ const ATTACHMENT_ITEMS_SCHEMA = {
   additionalProperties: false,
 } as const
 
-/** Build the `message_bot` tool registered under category `'communication'` (top-level peer bots only). */
+/** Build the `message_bot` tool registered under category `'communication'` (direct parent/sub-bot and top-level peer messaging). */
 export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
   return {
     name: 'message_bot',
@@ -512,16 +567,16 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Send a message (with optional quotedMessageId from your own transcript) to another top-level peer bot across channels by botId and wake it to run headless (top-level bots only; use post_channel_message for sub-bots)',
+      'Send a direct asynchronous message (with optional quotedMessageId) to a permitted bot by botId (top-level: direct sub-bots or top-level peers; sub-bot: direct parent only)',
     description:
-      'Send a message (and optionally 1–20 file attachments and/or an optional quotedMessageId) to another top-level peer bot in a separate channel by botId and wake it to run headless. Top-level peer messaging only: sub-bots cannot call message_bot, and message_bot rejects sub-bot targets. To communicate with sub-bots or other members of your flat channel, use post_channel_message instead. Use list_bots (scope: "peers" or "all") to discover top-level peer bot IDs. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. The server builds a bounded quoted excerpt with attribution as context/metadata only — quoting does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a direct, asynchronous bot-to-bot message (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot by botId and wake it to run headless. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message ONLY their direct parent bot (siblings, other sub-bots, and unrelated bots are rejected). Use post_channel_message for channel collaboration (@<name> mentions). Use list_bots (scope: "channel", "peers", or "all") to discover permitted bot IDs. Use message_bot to initiate a new direct message (e.g. delegating a task or sending a monitoring alert from a routine); to reply to an active direct bot message you received, use respond_to_message instead. Recipients reply explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. The server builds a bounded quoted excerpt with attribution as context/metadata only — quoting does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Target top-level peer bot ID (cannot target sub-bots; use post_channel_message for channel members).',
+            'Target bot ID (for top-level bots: a direct sub-bot or another top-level peer; for sub-bots: direct parent bot ID only).',
         },
         text: {
           type: 'string',
@@ -575,14 +630,14 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       }
       if (rawMention || rawBotId.startsWith('@')) {
         return {
-          text: 'message_bot is for top-level peer bots by botId only. Use post_channel_message for @<name> channel mentions.',
+          text: 'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
       }
       if (!rawBotId) {
         return {
-          text: 'Provide a non-empty target top-level peer botId.',
+          text: 'Provide a non-empty target botId.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
@@ -655,7 +710,197 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
   }
 }
 
-/** Build the `post_channel_message` tool registered under category `'communication'` (channel-only family messaging). */
+/** Build the `respond_to_message` tool registered under category `'communication'` (explicit reply or `noResponse: true` for active direct bot-origin messages). */
+export function createRespondToMessageTool(options: {
+  respondToMessage: NonNullable<CreateCommunicationBotToolsOptions['respondToMessage']>
+}): BotTool {
+  return {
+    name: 'respond_to_message',
+    label: 'Respond to message',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet:
+      'Respond explicitly to the active direct bot message (text/attachments/optional quotedMessageId) or close silently with noResponse: true',
+    description:
+      'Required response tool when your current turn was triggered by a direct bot-to-bot message (from message_bot or respond_to_message). Plain assistant text in your own transcript is NOT delivered back to the sender and does NOT satisfy the response obligation. Automatically targets the sender of the current direct message — does not accept botId and never posts to a channel. Call with EITHER a response payload (text, optional 1–20 attachments, optional quotedMessageId referencing an earlier quotable message in your own transcript) OR { noResponse: true } to explicitly close the obligation without sending a message. Sending a reply delivers a direct bot-origin message to the sender (giving them their own response obligation). Returns an error if called when no direct bot message response is pending (such as user prompts, channel mentions, or routine/system wakes).',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description:
+            'Direct reply text to deliver back to the sender of the active direct message (omit when noResponse is true).',
+        },
+        quotedMessageId: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Optional positive integer message ID from your own transcript (e.g. the inbound message #<id> header) to attach as a server-built quoted excerpt (omit when noResponse is true).',
+        },
+        attachments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ATTACHMENTS,
+          description:
+            'Optional 1–20 attachments resolved on the recipient side (each with attachmentId XOR path, optional name, and store default true; omit when noResponse is true).',
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
+        noResponse: {
+          type: 'boolean',
+          description:
+            'Set to true to explicitly close the pending direct-message response obligation without sending a reply or posting to any channel. Mutually exclusive with text, attachments, and quotedMessageId.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('respond_to_message', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { responded: false, aborted: true }, isError: true }
+      }
+      const params = asRecord(args)
+      if (params.botId !== undefined) {
+        return {
+          text: 'respond_to_message automatically targets the sender of the current direct message and does not accept botId. Use message_bot to start a new direct message to another bot.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (params.noResponse !== undefined && typeof params.noResponse !== 'boolean') {
+        return {
+          text: 'Invalid noResponse parameter: expected a boolean.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const noResponse = params.noResponse === true
+      const rawText = params.text
+      if (rawText !== undefined && typeof rawText !== 'string') {
+        return {
+          text: 'Invalid text parameter: expected a string.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const text = typeof rawText === 'string' ? rawText.trim() : ''
+      const hasAttachmentsParam = params.attachments !== undefined
+      if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
+        return {
+          text: 'Invalid attachments parameter: expected an array of attachment objects.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const attachments = Array.isArray(params.attachments) ? params.attachments : undefined
+      if (hasAttachmentsParam && attachments && attachments.length === 0) {
+        return {
+          text: 'Provide at least one attachment when passing the attachments array, or omit it.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      let quotedMessageId: number | undefined
+      if (params.quotedMessageId !== undefined) {
+        if (
+          typeof params.quotedMessageId !== 'number' ||
+          !Number.isSafeInteger(params.quotedMessageId) ||
+          params.quotedMessageId <= 0
+        ) {
+          return {
+            text: 'Invalid quotedMessageId: provide a positive integer message ID from your own transcript.',
+            details: { responded: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        quotedMessageId = params.quotedMessageId
+      }
+
+      if (noResponse) {
+        if (text || (attachments && attachments.length > 0) || quotedMessageId !== undefined) {
+          return {
+            text: 'Provide either noResponse: true OR a response payload (text/attachments/quotedMessageId), not both.',
+            details: { responded: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+      } else if (!text && (!attachments || attachments.length === 0)) {
+        return {
+          text: 'Provide non-empty response text (or attachments), or set noResponse: true to close without replying.',
+          details: { responded: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const result = await options.respondToMessage({
+        responderBotId: ctx.botId,
+        noResponse,
+        ...(text ? { text } : {}),
+        ...(attachments?.length ? { attachments } : {}),
+        ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
+      })
+
+      if (!result.ok) {
+        return {
+          text: result.reason,
+          details: {
+            responded: false,
+            code: result.code,
+            reason: result.reason,
+          },
+          isError: true,
+        }
+      }
+
+      if (result.mode === 'no_response') {
+        const senderLabel = result.senderBotName
+          ? `"${result.senderBotName}" (${result.senderBotId})`
+          : result.senderBotId
+        return {
+          text: `Closed direct message from ${senderLabel} with no response.`,
+          details: {
+            responded: true,
+            mode: 'no_response',
+            noResponse: true,
+            senderBotId: result.senderBotId,
+            ...(result.senderBotName ? { senderBotName: result.senderBotName } : {}),
+          },
+        }
+      }
+
+      const deliveryMode = result.queued ? 'queued behind its active run' : 'delivered and woke the sender'
+      const attNote =
+        result.attachmentCount && result.attachmentCount > 0
+          ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
+          : ''
+      const quoteNote = result.quotedMessageId !== undefined ? ` (quoting #${result.quotedMessageId})` : ''
+      return {
+        text: `Direct response${attNote}${quoteNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        details: {
+          responded: true,
+          delivered: true,
+          mode: 'replied',
+          targetBotId: result.targetBotId,
+          targetBotName: result.targetBotName,
+          chain: result.chain,
+          queued: result.queued,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.quotedMessageId !== undefined ? { quotedMessageId: result.quotedMessageId } : {}),
+          ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
+          ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
+        },
+      }
+    },
+  }
+}
+
+/** Build the `post_channel_message` tool registered under category `'communication'` (channel family messaging). */
 export function createPostChannelMessageTool(options: {
   postChannelMessage: NonNullable<CreateCommunicationBotToolsOptions['postChannelMessage']>
 }): BotTool {
@@ -672,7 +917,7 @@ export function createPostChannelMessageTool(options: {
     promptSnippet:
       'Post a message to your flat bot channel addressing a member by @<name> mention (or same-channel botId) and wake them',
     description:
-      'Post a message (and optionally 1–20 file attachments) to your flat bot channel, appending a canonical message.posted event and durably waking the mentioned channel member with channel/sequence metadata so it can catch up via read_channel. This is the sole bot-to-bot messaging tool for all channel members (owner ↔ sub-bot and sub-bot ↔ sub-bot). Address a channel member via mention: "@<name>", inline @<name> in text, or same-channel botId (for disambiguating duplicate names). One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds; targets outside your channel are rejected). Use list_bots (scope: "channel") to discover channel members. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a channel message, answer once directly rather than continuing a loop.',
+      'Post a message (and optionally 1–20 file attachments) to your flat bot channel, appending a canonical message.posted event and durably waking the mentioned channel member with channel/sequence metadata so it can catch up via read_channel. Use this for shared channel collaboration (owner ↔ sub-bot and sub-bot ↔ sub-bot); for private direct parent ↔ sub-bot or peer messaging without channel events, use message_bot and respond_to_message instead. Address a channel member via mention: "@<name>", inline @<name> in text, or same-channel botId (for disambiguating duplicate names). One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds; targets outside your channel are rejected). Use list_bots (scope: "channel") to discover channel members. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a channel message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
@@ -1027,12 +1272,15 @@ export function createNotifyUserTool(options: {
   }
 }
 
-/** Register bot communication tools (`message_bot`, `post_channel_message`, `read_channel`, and `notify_user`) into `registry`. */
+/** Register bot communication tools (`message_bot`, `respond_to_message`, `post_channel_message`, `read_channel`, and `notify_user`) into `registry`. */
 export function registerCommunicationBotTools(
   registry: BotToolRegistry,
   options: CreateCommunicationBotToolsOptions,
 ): void {
   registry.register(createMessageBotTool(options))
+  if (options.respondToMessage) {
+    registry.register(createRespondToMessageTool({ respondToMessage: options.respondToMessage }))
+  }
   if (options.postChannelMessage) {
     registry.register(createPostChannelMessageTool({ postChannelMessage: options.postChannelMessage }))
   }

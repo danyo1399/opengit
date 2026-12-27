@@ -1207,6 +1207,23 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           input: event.input,
         })
       })
+      if (sessionOptions.beforeSettle) {
+        agentExt.on('agent_before_settle', async (event) => {
+          const decision = await sessionOptions.beforeSettle!({ outcome: event.outcome })
+          if (!decision || !decision.continueMessage.trim()) return undefined
+          return {
+            entries: [
+              {
+                type: 'custom_message' as const,
+                customType: decision.customType ?? 'opengit-before-settle-reminder',
+                content: decision.continueMessage,
+                display: false,
+              },
+            ],
+            continue: true,
+          }
+        })
+      }
     }
 
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)

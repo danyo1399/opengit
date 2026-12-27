@@ -1010,61 +1010,70 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     const ownerAgentsMd = await fs.readFile(path.join(owner.homeDir, 'AGENTS.md'), 'utf8')
     const subAgentsMd = await fs.readFile(path.join(subA.homeDir, 'AGENTS.md'), 'utf8')
     expect(ownerAgentsMd).toContain('post_channel_message')
-    expect(ownerAgentsMd).toContain('use `message_bot` only for top-level peers')
-    expect(subAgentsMd).toContain('You cannot use `message_bot`')
+    expect(ownerAgentsMd).toContain('Direct messages (`message_bot`) target direct sub-bots or top-level peers')
+    expect(ownerAgentsMd).toContain('respond_to_message')
+    expect(subAgentsMd).toContain('Direct messages (`message_bot`) target your direct parent only')
+    expect(subAgentsMd).toContain('respond_to_message')
     expect(subAgentsMd).toContain('post_channel_message')
     expect(subAgentsMd).toContain('read_channel')
 
     // 1. Run owner tests
     await mgr.api.prompt(owner.id, 'OWNER_TESTS')
-    await waitFor(() => Boolean(toolResults.ownerMsgPeer && wokenBots.includes(otherOwnerId)), (v) => v)
+    await waitFor(
+      () => Boolean(toolResults.ownerMsgPeer && wokenBots.includes(otherOwnerId) && wokenBots.includes(subAId)),
+      (v) => v,
+    )
 
-    expect(toolResults.ownerMsgOwnSub.isError).toBe(true)
-    expect(toolResults.ownerMsgOwnSub.text).toMatch(/post_channel_message/i)
+    // #169 supersedes #167 direct-messaging bans: parent -> direct sub-bot message_bot is ALLOWED (with zero channel events).
+    expect(toolResults.ownerMsgOwnSub.isError).toBe(false)
+    // Owner -> another channel's sub-bot is still rejected.
     expect(toolResults.ownerMsgOtherSub.isError).toBe(true)
+    // @<name> mention via message_bot is still rejected (must use post_channel_message).
     expect(toolResults.ownerMsgMention.isError).toBe(true)
+    // Cross-channel peer via post_channel_message is still rejected (must use message_bot).
     expect(toolResults.ownerPostToPeer.isError).toBe(true)
     expect(toolResults.ownerPostToPeer.text).toMatch(/message_bot/i)
+    // Top-level -> top-level peer message_bot still works.
     expect(toolResults.ownerMsgPeer.isError).toBe(false)
 
-    // Verify owner session toolSet HAS message_bot, post_channel_message, and read_channel.
+    // Verify owner session toolSet HAS message_bot, respond_to_message, post_channel_message, and read_channel.
     const ownerSession = fake.createdSessions.find((s) => s.sessionId === owner.id)!
     expect(ownerSession.toolSet?.activeTools).toContain('message_bot')
+    expect(ownerSession.toolSet?.activeTools).toContain('respond_to_message')
     expect(ownerSession.toolSet?.activeTools).toContain('post_channel_message')
     expect(ownerSession.toolSet?.activeTools).toContain('read_channel')
     expect(ownerSession.toolSet?.customTools.some((t) => t.name === 'message_bot')).toBe(true)
+    expect(ownerSession.toolSet?.customTools.some((t) => t.name === 'respond_to_message')).toBe(true)
 
-    // Neither owner's nor peer's channel has any message.posted from message_bot!
+    // Neither owner's nor peer's channel has any message.posted or bot.turn.settled from direct message_bot!
     const ownerChannelAfterPeer = await mgr.api.getChannel(owner.id)
     const peerChannelAfterPeer = await mgr.api.getChannel(otherOwner.id)
     expect(ownerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
+    expect(ownerChannelAfterPeer.events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
     expect(peerChannelAfterPeer.events.filter((e) => e.type === 'message.posted')).toHaveLength(0)
-    // Sub A and Foreign Sub were never woken by rejected message_bot calls!
-    expect(wokenBots).not.toContain(subAId)
+    // Foreign Sub was never woken by rejected message_bot calls!
     expect(wokenBots).not.toContain(otherSubId)
 
     // 2. Run sub-bot tests
     await mgr.api.prompt(subA.id, 'SUB_TESTS')
     await waitFor(() => Boolean(toolResults.subPostSibling && wokenBots.includes(subBId)), (v) => v)
 
-    // Verify sub-bot session toolSet OMITS message_bot from activeTools, readOnlyTools, and customTools,
-    // while keeping post_channel_message, read_channel, and notify_user!
+    // Sub-bot session toolSet includes message_bot (parent-only), respond_to_message, post_channel_message, read_channel, and notify_user.
     const subASession = fake.createdSessions.find((s) => s.sessionId === subA.id)!
-    expect(subASession.toolSet?.activeTools).not.toContain('message_bot')
-    expect(subASession.toolSet?.readOnlyTools).not.toContain('message_bot')
-    expect(subASession.toolSet?.customTools.some((t) => t.name === 'message_bot')).toBe(false)
+    expect(subASession.toolSet?.activeTools).toContain('message_bot')
+    expect(subASession.toolSet?.activeTools).toContain('respond_to_message')
     expect(subASession.toolSet?.activeTools).toContain('post_channel_message')
     expect(subASession.toolSet?.activeTools).toContain('read_channel')
     expect(subASession.toolSet?.activeTools).toContain('notify_user')
 
-    // All three sub-bot message_bot attempts were rejected server-side.
-    expect(toolResults.subMsgOwner.isError).toBe(true)
-    expect(toolResults.subMsgOwner.text).toMatch(/Sub-bots cannot use message_bot/i)
+    // Sub-bot -> direct parent message_bot SUCCEEDS (no channel event); sibling and peer message_bot are REJECTED!
+    expect(toolResults.subMsgOwner.isError).toBe(false)
     expect(toolResults.subMsgSibling.isError).toBe(true)
+    expect(toolResults.subMsgSibling.text).toMatch(/direct parent/i)
     expect(toolResults.subMsgPeer.isError).toBe(true)
+    expect(toolResults.subMsgPeer.text).toMatch(/direct parent/i)
 
-    // Direct bypass of catalog filtering and beforeToolCall: invoking message_bot directly on sharedCatalog
-    // as a sub-bot or from owner targeting a sub-bot MUST still fail server-side with zero delivery or wake!
+    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting unrelated peer/sibling or owner targeting foreign sub-bot MUST fail server-side with zero delivery or wake!
     const wokenBeforeBypass = wokenBots.length
     const directSubBypass = await sharedCatalog.executeCatalogTool(
       'message_bot',
@@ -1077,12 +1086,12 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       { enforceWorkflowEligible: false },
     )
     expect(directSubBypass.isError).toBe(true)
-    expect(directSubBypass.text).toMatch(/Sub-bots cannot use message_bot/i)
+    expect(directSubBypass.text).toMatch(/direct parent/i)
     expect(directSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
 
-    const directOwnerSubBypass = await sharedCatalog.executeCatalogTool(
+    const directOwnerForeignSubBypass = await sharedCatalog.executeCatalogTool(
       'message_bot',
-      { botId: subB.id, text: 'Owner bypass to sub-bot' },
+      { botId: otherSub.id, text: 'Owner bypass to foreign sub-bot' },
       {
         botId: owner.id,
         botName: owner.name,
@@ -1090,14 +1099,14 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       },
       { enforceWorkflowEligible: false },
     )
-    expect(directOwnerSubBypass.isError).toBe(true)
-    expect(directOwnerSubBypass.text).toMatch(/post_channel_message/i)
-    expect(directOwnerSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
+    expect(directOwnerForeignSubBypass.isError).toBe(true)
+    expect(directOwnerForeignSubBypass.text).toMatch(/another bot’s channel/i)
+    expect(directOwnerForeignSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
 
     await new Promise((r) => setTimeout(r, 50))
     expect(wokenBots.length).toBe(wokenBeforeBypass)
 
-    // Exactly ONE message.posted event exists in owner's channel (from subA's post_channel_message to subB — zero duplicates!).
+    // Exactly ONE message.posted event exists in owner's channel (from subA's post_channel_message to subB — direct parent<->sub-bot messages created ZERO channel events!).
     const ownerChannelFinal = await mgr.api.getChannel(owner.id)
     const postedEvents = ownerChannelFinal.events.filter((e) => e.type === 'message.posted')
     expect(postedEvents).toHaveLength(1)

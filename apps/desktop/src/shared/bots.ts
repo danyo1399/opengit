@@ -2377,26 +2377,28 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- You cannot use `message_bot`. Post to your channel via `post_channel_message` (`@<name>`) and catch up via `read_channel`; answer once directly in your response without ping-pong loops.',
+          '- Direct messages (`message_bot`) target your direct parent only (no channel events); on any direct bot message, call `respond_to_message` (reply or `{ noResponse: true }`).',
+          '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Use `post_channel_message` (`@<name>`) and `read_channel` with sub-bots; use `message_bot` only for top-level peers (never sub-bots); answer once directly in your response without ping-pong loops.',
+          '- Direct messages (`message_bot`) target direct sub-bots or top-level peers (no channel events); on any direct bot message, call `respond_to_message` (reply or `{ noResponse: true }`).',
+          '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
-    '- Channels are flat (sub-bots cannot create sub-bots). Settled sub-bot turns append `bot.turn.settled` and wake the owner to call `read_channel`.',
+    '- Channels are flat (sub-bots cannot create sub-bots). Direct turns and routines never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to call `read_channel`.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
     subBotLines.push(
       '',
       parentName
-        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Use \`post_channel_message\`/\`read_channel\` only (never \`message_bot\`); settled turns append \`bot.turn.settled\` and wake your parent.`
-        : `You are a sub-bot (parent id: ${parentId}). Use \`post_channel_message\`/\`read_channel\` only (never \`message_bot\`); settled turns append \`bot.turn.settled\` and wake your parent.`,
+        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.`
+        : `You are a sub-bot (parent id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.`,
     )
   }
   sections.push(subBotLines.join('\n'))
@@ -2635,6 +2637,28 @@ export function renderBotSkillsSection(
   return renderCandidate(included, omitted)
 }
 
+/** Default maximum reminder retries before a direct-message turn fails safe and settles. */
+export const DEFAULT_DIRECT_RESPONSE_MAX_REMINDERS = 2
+
+/** Format a bounded internal continuation reminder when a direct-message turn tries to settle without calling `respond_to_message`. */
+export function formatDirectResponseObligationReminder(input: {
+  senderBotId: string
+  senderBotName?: string
+  inboundMessageId?: string
+  attempt: number
+  maxAttempts: number
+}): string {
+  const senderLabel = input.senderBotName?.trim()
+    ? `"${input.senderBotName.trim()}" (${input.senderBotId})`
+    : input.senderBotId
+  const quoteHint = input.inboundMessageId ? ` (optional quotedMessageId: ${input.inboundMessageId})` : ''
+  return [
+    `Reminder (${input.attempt}/${input.maxAttempts}): You have not yet satisfied the required response obligation for the direct bot message from ${senderLabel}.`,
+    'Plain assistant text in your transcript is NOT delivered back to the sender.',
+    `Before this turn can settle, call \`respond_to_message\` with either a reply payload (\`text\`, optional \`attachments\`, optional \`quotedMessageId\`${quoteHint}) or \`{ noResponse: true }\` to close explicitly without replying.`,
+  ].join(' ')
+}
+
 /**
  * Render dynamic per-turn prompt additions (active-turn origin and system-notification guidance).
  * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live solely in `AGENTS.md`.
@@ -2646,6 +2670,7 @@ export function renderBotPersonaPrompt(
       botName?: string
       hops: number
       maxHops: number
+      messageId?: string
       channelId?: string
       channelSeq?: number
     }
@@ -2666,9 +2691,10 @@ export function renderBotPersonaPrompt(
       bot.activeBotOrigin.channelId && typeof bot.activeBotOrigin.channelSeq === 'number'
         ? `, channel: ${bot.activeBotOrigin.channelId}, seq: ${bot.activeBotOrigin.channelSeq}`
         : ''
+    const messageMeta = bot.activeBotOrigin.messageId ? `, message #${bot.activeBotOrigin.messageId}` : ''
     const lines = [
       '## Active turn: replying to a bot-origin message',
-      `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
+      `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
     ]
     if (bot.activeBotOrigin.channelId) {
       lines.push(
@@ -2676,8 +2702,13 @@ export function renderBotPersonaPrompt(
         'Answer once directly in your response. Do NOT call `post_channel_message` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
       )
     } else {
+      const quoteHint = bot.activeBotOrigin.messageId
+        ? ` (you may optionally pass \`quotedMessageId: ${bot.activeBotOrigin.messageId}\` for context)`
+        : ''
       lines.push(
-        'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+        'This is a direct bot-to-bot message. Plain assistant text in your own transcript is NOT delivered back to the sender.',
+        `Before this turn can settle, you MUST call \`respond_to_message\` with either a reply payload (\`text\`, optional \`attachments\`, optional \`quotedMessageId\`)${quoteHint} to reply directly to "${senderLabel}", or \`{ noResponse: true }\` to close explicitly without sending a message.`,
+        'Use `message_bot` only if you need to initiate a separate new direct message to another permitted bot.',
       )
     }
     sections.push(lines.join('\n'))

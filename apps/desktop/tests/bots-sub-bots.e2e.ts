@@ -320,14 +320,17 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.evaluate((pid: string) => window.opengit.invoke('bots.prompt', [pid, 'Delegate audit']), parentId)
     await expect.poll(() => parentNotified, { timeout: 20_000 }).toBe(true)
 
-    // Sub-bot NEVER has message_bot offered in its tool catalog; owner has message_bot + post_channel_message + read_channel.
+    // Under #169, both sub-bot and owner have message_bot + respond_to_message + post_channel_message + read_channel;
+    // channel-triggered sub-bot turns still append bot.turn.settled and wake the owner via channel-settle.
     expect(runnerOfferedTools.length).toBeGreaterThan(0)
     for (const offered of runnerOfferedTools) {
-      expect(offered).not.toContain('message_bot')
+      expect(offered).toContain('message_bot')
+      expect(offered).toContain('respond_to_message')
       expect(offered).toContain('post_channel_message')
       expect(offered).toContain('read_channel')
     }
     expect(coordinatorOfferedTools[0]).toContain('message_bot')
+    expect(coordinatorOfferedTools[0]).toContain('respond_to_message')
     expect(coordinatorOfferedTools[0]).toContain('post_channel_message')
 
     const sqlite = require('node:sqlite') as { DatabaseSync: new (file: string) => { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }; close: () => void } }

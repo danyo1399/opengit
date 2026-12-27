@@ -232,6 +232,14 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
               },
             }
           }
+          if (req.toolResultCount === 1) {
+            return {
+              type: 'tool_call',
+              id: 'call_bg_close_resp',
+              name: 'respond_to_message',
+              args: { noResponse: true },
+            }
+          }
           // Empty final text to verify notification-only turn does not emit a duplicate "Response ready" alert.
           return { type: 'text', text: '' }
         }

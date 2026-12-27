@@ -400,7 +400,8 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     })
     expect(childWithoutParentName).not.toContain('create_bot')
     expect(childWithoutParentName).toContain('bot.turn.settled')
-    expect(childWithoutParentName).toContain('You cannot use `message_bot`')
+    expect(childWithoutParentName).toContain('target your direct parent only')
+    expect(childWithoutParentName).toContain('respond_to_message')
     expect(childWithoutParentName).toContain('post_channel_message')
     expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
   })
@@ -479,13 +480,19 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(canBotMessageTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessageTarget('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Peer-only message_bot permissions: top-level -> top-level ONLY; sub-bot callers and sub-bot targets rejected.
+    // Direct message_bot permissions (#169):
+    // - Top-level -> top-level peer: allowed
+    // - Top-level -> own direct sub-bot: allowed
+    // - Top-level -> another channel's sub-bot: rejected
+    // - Sub-bot -> direct parent: allowed
+    // - Sub-bot -> sibling, other sub-bot, or unrelated top-level peer: rejected
     expect(canBotMessagePeer('root-a', 'root-b', tree)).toEqual({ allowed: true })
-    expect(canBotMessagePeer('root-a', 'child-a1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('root-a', 'child-a1', tree)).toEqual({ allowed: true })
     expect(canBotMessagePeer('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotMessagePeer('child-a1', 'root-a', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'root-a', tree)).toEqual({ allowed: true })
     expect(canBotMessagePeer('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessagePeer('child-a1', 'child-a2', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessagePeer('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
 
     // Channel-only post_channel_message permissions: same flat channel ONLY; cross-channel targets rejected.
     expect(canBotPostToChannelTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
@@ -600,7 +607,8 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     })
     expect(childAgentsMd).toContain('## Sub-bots and monitoring')
     expect(childAgentsMd).toContain('bot.turn.settled')
-    expect(childAgentsMd).toContain('You cannot use `message_bot`')
+    expect(childAgentsMd).toContain('target your direct parent only')
+    expect(childAgentsMd).toContain('respond_to_message')
     expect(childAgentsMd).toContain('post_channel_message')
     expect(childAgentsMd).not.toContain('create_bot')
     expect(childAgentsMd).not.toMatch(/approval required|approval-gated/i)

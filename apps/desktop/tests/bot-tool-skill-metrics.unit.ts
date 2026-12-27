@@ -1644,11 +1644,12 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
     }
   })
 
-  it('records sub-bot message_bot as not offered and blocked when attempted, while tracking post_channel_message normally', async () => {
+  it('offers message_bot and respond_to_message to sub-bots, blocks disallowed sibling message_bot targets, and tracks post_channel_message normally', async () => {
     const harness = createInstrumentedBotsHarness()
     const nowMs = Date.now()
     const owner = await harness.bots.api.create({ name: 'Channel Owner', about: 'Root bot.' })
     const sub = await harness.bots.api.create({ name: 'Sub Worker', about: 'Child bot.', parentBotId: owner.id })
+    const sibling = await harness.bots.api.create({ name: 'Sub Sibling', about: 'Sibling bot.', parentBotId: owner.id })
 
     let capturedSubOffered: string[] = []
     harness.setPromptRunner(async ({ botId, beforeToolCall, traceSink, sessionOptions }) => {
@@ -1673,11 +1674,11 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
           offeredTools: activeTools,
         })
 
-        // 1. Sub-bot attempts message_bot -> blocked server-side and recorded as blocked!
+        // 1. Sub-bot attempts message_bot to sibling -> blocked server-side and recorded as blocked!
         const blockedRes = await beforeToolCall({
           toolCallId: 'call-sub-msgbot',
           toolName: 'message_bot',
-          input: { botId: owner.id, text: 'Not allowed' },
+          input: { botId: sibling.id, text: 'Not allowed to sibling' },
         })
         expect(blockedRes?.block).toBe(true)
         traceSink.recordToolCall?.({
@@ -1714,8 +1715,9 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
 
     await harness.promptAndWait(sub.id, 'Report status')
 
-    // message_bot is NOT offered in sub-bot toolSet, whereas post_channel_message and read_channel ARE offered.
-    expect(capturedSubOffered).not.toContain('message_bot')
+    // Under #169, message_bot (parent-only), respond_to_message, post_channel_message, and read_channel are offered.
+    expect(capturedSubOffered).toContain('message_bot')
+    expect(capturedSubOffered).toContain('respond_to_message')
     expect(capturedSubOffered).toContain('post_channel_message')
     expect(capturedSubOffered).toContain('read_channel')
 
@@ -1747,7 +1749,7 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
       blockedCount: 0,
     })
 
-    // Confirm bot_turn_offered_tools recorded post_channel_message & read_channel, and NEVER recorded message_bot for the sub-bot.
+    // Confirm bot_turn_offered_tools recorded message_bot, respond_to_message, post_channel_message, and read_channel.
     const raw = openSqliteConnection(path.join(harness.dataDir, 'bots.sqlite'))
     cleanups.push(() => raw.close())
     const offeredNames = (
@@ -1755,9 +1757,10 @@ describe('createBotsApi live tool & skill instrumentation, preference toggle, pa
         tool_name: string
       }>
     ).map((r) => r.tool_name)
+    expect(offeredNames).toContain('message_bot')
+    expect(offeredNames).toContain('respond_to_message')
     expect(offeredNames).toContain('post_channel_message')
     expect(offeredNames).toContain('read_channel')
-    expect(offeredNames).not.toContain('message_bot')
   })
 
   it('handles degraded bots.sqlite cleanly without throwing on Tools and Skills dashboard queries', async () => {

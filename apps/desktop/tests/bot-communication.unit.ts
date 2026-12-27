@@ -1,9 +1,11 @@
 import { existsSync, promises as fs } from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { applyAgentChatEvent, EMPTY_TRANSCRIPT, toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
+  formatDirectResponseObligationReminder,
   formatOriginPrompt,
   formatQuotedPrompt,
   isQuoteJumpableInBot,
@@ -16,16 +18,18 @@ import {
   resolveQuoteAuthorLabel,
 } from '../src/shared/bots'
 import { BotCompletionTracker } from '../src/shared/notifications'
-import type { AppEvents } from '../src/shared/types'
+import type { AiSettings, AppEvents } from '../src/shared/types'
 import type {
+  AgentBeforeSettleOutcome,
   AgentChatSessionEvent,
   AgentChatSessionHandle,
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
-import { BotCommunicationGuard, createMessageBotTool } from '../src/main/botCommunication'
+import { BotCommunicationGuard, createMessageBotTool, createRespondToMessageTool } from '../src/main/botCommunication'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
+import { createPiBackend } from '../src/main/piBackend'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -54,14 +58,18 @@ const TEST_MODEL: AgentModelInfo = {
 }
 
 function createFakeBotBackend(options: {
+  /** When true, runs `sessionOptions.beforeSettle` after each prompt step (mirroring Pi SDK's `agent_before_settle` loop). */
+  enforceBeforeSettle?: boolean
   onPrompt?: (ctx: {
     sessionId: string
     message: string
     personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
-    callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<{ text: string; blocked?: boolean; isError?: boolean }>
-  }) => Promise<void> | void
+    callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<{ text: string; blocked?: boolean; isError?: boolean; details?: unknown }>
+    stepIndex: number
+    isContinuation: boolean
+  }) => Promise<AgentBeforeSettleOutcome | void> | AgentBeforeSettleOutcome | void
   onSteer?: (ctx: {
     sessionId: string
     message: string
@@ -69,7 +77,7 @@ function createFakeBotBackend(options: {
   }) => Promise<void> | void
 }) {
   const createdSessions: CreateChatSessionOptions[] = []
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string; isContinuation?: boolean }> = []
   const steerCalls: Array<{ sessionId: string; message: string }> = []
   const emittersBySession = new Map<string, (event: AgentChatSessionEvent) => void>()
   let activeToolCallSeq = 0
@@ -118,7 +126,7 @@ function createFakeBotBackend(options: {
         toolName: string,
         args: Record<string, unknown>,
         toolCallId = `tc-${++activeToolCallSeq}`,
-      ): Promise<{ text: string; blocked?: boolean; isError?: boolean }> => {
+      ): Promise<{ text: string; blocked?: boolean; isError?: boolean; details?: unknown }> => {
         const decision = await sessionOptions.beforeToolCall({
           toolCallId,
           toolName,
@@ -136,7 +144,7 @@ function createFakeBotBackend(options: {
         emit({ type: 'tool_start', id: toolCallId, name: toolName, summary: toolSummary(toolName, args) })
         const result = await tool.execute(args)
         emit({ type: 'tool_end', id: toolCallId, isError: Boolean(result.isError), output: result.text })
-        return { text: result.text, isError: Boolean(result.isError) }
+        return { text: result.text, isError: Boolean(result.isError), details: result.details }
       }
 
       const handle: AgentChatSessionHandle = {
@@ -158,21 +166,77 @@ function createFakeBotBackend(options: {
         },
         async prompt(message) {
           streaming = true
-          promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
           try {
-            if (options.onPrompt) {
-              await options.onPrompt({
-                sessionId,
-                message,
-                personaPrompt: currentPersona,
-                sessionOptions,
-                emit,
-                callTool,
-              })
-            } else {
-              emit({ type: 'text', delta: `Reply from ${sessionId}` })
-              emit({ type: 'message_end' })
-              emit({ type: 'settled', aborted: false })
+            if (!options.enforceBeforeSettle) {
+              promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
+              if (options.onPrompt) {
+                await options.onPrompt({
+                  sessionId,
+                  message,
+                  personaPrompt: currentPersona,
+                  sessionOptions,
+                  emit,
+                  callTool,
+                  stepIndex: 0,
+                  isContinuation: false,
+                })
+              } else {
+                emit({ type: 'text', delta: `Reply from ${sessionId}` })
+                emit({ type: 'message_end' })
+                emit({ type: 'settled', aborted: false })
+              }
+              return
+            }
+
+            let stepIndex = 0
+            let nextMessage = message
+            let isContinuation = false
+            let finalOutcome: AgentBeforeSettleOutcome = 'completed'
+            for (;;) {
+              promptCalls.push({ sessionId, message: nextMessage, personaPrompt: currentPersona, isContinuation })
+              let emittedSettled = false
+              let observedError = false
+              const wrappedEmit = (ev: AgentChatSessionEvent) => {
+                if (ev.type === 'message_end' && ev.error) observedError = true
+                if (ev.type === 'settled') {
+                  emittedSettled = true
+                  finalOutcome = ev.aborted ? 'aborted' : observedError ? 'error' : 'completed'
+                  return
+                }
+                emit(ev)
+              }
+              const explicitOutcome = options.onPrompt
+                ? await options.onPrompt({
+                    sessionId,
+                    message: nextMessage,
+                    personaPrompt: currentPersona,
+                    sessionOptions,
+                    emit: wrappedEmit,
+                    callTool,
+                    stepIndex,
+                    isContinuation,
+                  })
+                : undefined
+              if (!options.onPrompt) {
+                wrappedEmit({ type: 'text', delta: `Reply from ${sessionId}` })
+                wrappedEmit({ type: 'message_end' })
+              }
+              if (explicitOutcome) {
+                finalOutcome = explicitOutcome
+              } else if (!emittedSettled) {
+                finalOutcome = observedError ? 'error' : 'completed'
+              }
+              const decision = sessionOptions.beforeSettle
+                ? await sessionOptions.beforeSettle({ outcome: finalOutcome })
+                : undefined
+              if (decision?.continueMessage) {
+                nextMessage = decision.continueMessage
+                isContinuation = true
+                stepIndex++
+                continue
+              }
+              emit({ type: 'settled', aborted: finalOutcome === 'aborted' })
+              break
             }
           } finally {
             streaming = false
@@ -244,45 +308,53 @@ describe('BotCommunicationGuard', () => {
     expect(guard.getUsage('b5').callsUsed).toBe(0)
   })
 
-  it('permits single request-reply while refusing A->B->A->B and longer directed-edge cycles', () => {
-    const guard = new BotCommunicationGuard({ maxHops: 10 })
+  it('allows explicit direct A->B->A->B multi-turn exchanges within hop cap while stopping multi-bot forwarding rings and strict channel/system cycles', () => {
+    const guard = new BotCommunicationGuard({ maxHops: 5 })
 
-    // A -> B (allowed)
-    const hop1 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B' })
-    expect(hop1.allowed).toBe(true)
-    if (!hop1.allowed) return
+    // Direct explicit exchange: A -> B (task) -> A (question) -> B (answer) -> A (result) -> B (hop 5) -> A (hop 6 refused by depth_cap)
+    const h1 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', allowDirectContinuation: true })
+    expect(h1.allowed).toBe(true)
+    if (!h1.allowed) return
 
-    // B -> A (single reply allowed)
-    const hop2 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'A', activeChain: hop1.nextChain })
-    expect(hop2.allowed).toBe(true)
-    if (!hop2.allowed) return
+    const h2 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'A', activeChain: h1.nextChain, allowDirectContinuation: true })
+    expect(h2.allowed).toBe(true)
+    if (!h2.allowed) return
 
-    // A -> B again (directed edge A->B repeated -> cycle_detected)
-    const hop3 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: hop2.nextChain })
-    expect(hop3).toMatchObject({ allowed: false, code: 'cycle_detected' })
+    const h3 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: h2.nextChain, allowDirectContinuation: true })
+    expect(h3.allowed).toBe(true)
+    if (!h3.allowed) return
 
-    // A -> B -> C -> B (allowed reply) -> C (refused)
-    const c1 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B' })
-    expect(c1.allowed).toBe(true)
-    if (!c1.allowed) return
-    const c2 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'C', activeChain: c1.nextChain })
-    expect(c2.allowed).toBe(true)
-    if (!c2.allowed) return
-    const c3 = guard.checkAndRecordCall({ senderBotId: 'C', targetBotId: 'B', activeChain: c2.nextChain })
-    expect(c3.allowed).toBe(true)
-    if (!c3.allowed) return
-    const c4 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'C', activeChain: c3.nextChain })
-    expect(c4).toMatchObject({ allowed: false, code: 'cycle_detected' })
+    const h4 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'A', activeChain: h3.nextChain, allowDirectContinuation: true })
+    expect(h4.allowed).toBe(true)
+    if (!h4.allowed) return
+    expect(h4.nextChain.hops).toBe(4)
 
-    // A -> B -> C -> A -> B (refused)
-    const l1 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B' })
+    const h5 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: h4.nextChain, allowDirectContinuation: true })
+    expect(h5.allowed).toBe(true)
+    if (!h5.allowed) return
+
+    const h6 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'A', activeChain: h5.nextChain, allowDirectContinuation: true })
+    expect(h6).toMatchObject({ allowed: false, code: 'depth_cap' })
+
+    // Multi-bot forwarding ring A -> B -> C -> A -> B is STILL rejected as cycle_detected even in direct mode!
+    const ringGuard = new BotCommunicationGuard({ maxHops: 10 })
+    const l1 = ringGuard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', allowDirectContinuation: true })
     if (!l1.allowed) throw new Error('expected allowed')
-    const l2 = guard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'C', activeChain: l1.nextChain })
+    const l2 = ringGuard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'C', activeChain: l1.nextChain, allowDirectContinuation: true })
     if (!l2.allowed) throw new Error('expected allowed')
-    const l3 = guard.checkAndRecordCall({ senderBotId: 'C', targetBotId: 'A', activeChain: l2.nextChain })
+    const l3 = ringGuard.checkAndRecordCall({ senderBotId: 'C', targetBotId: 'A', activeChain: l2.nextChain, allowDirectContinuation: true })
     if (!l3.allowed) throw new Error('expected allowed')
-    const l4 = guard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: l3.nextChain })
+    const l4 = ringGuard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: l3.nextChain, allowDirectContinuation: true })
     expect(l4).toMatchObject({ allowed: false, code: 'cycle_detected' })
+
+    // Strict channel/system mode (`allowDirectContinuation: false`) still refuses A -> B -> A -> B as cycle_detected.
+    const chGuard = new BotCommunicationGuard({ maxHops: 10 })
+    const c1 = chGuard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', allowDirectContinuation: false })
+    if (!c1.allowed) throw new Error('expected allowed')
+    const c2 = chGuard.checkAndRecordCall({ senderBotId: 'B', targetBotId: 'A', activeChain: c1.nextChain, allowDirectContinuation: false })
+    if (!c2.allowed) throw new Error('expected allowed')
+    const c3 = chGuard.checkAndRecordCall({ senderBotId: 'A', targetBotId: 'B', activeChain: c2.nextChain, allowDirectContinuation: false })
+    expect(c3).toMatchObject({ allowed: false, code: 'cycle_detected' })
   })
 
   it('enforces per-bot hourly call budget, isolates bots, does not debit refusals, and resets after 1 hour', () => {
@@ -358,7 +430,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(next.items[0]).toMatchObject({ kind: 'user', origin: botOrigin, chain })
   })
 
-  it('keeps reply-once protocol in AGENTS.md, list_bots discovery and guards in message_bot metadata, and strict reply discipline in active bot-turn persona prompts', () => {
+  it('documents direct respond_to_message obligation in AGENTS.md, tool metadata, and direct vs channel active bot-turn persona prompts', () => {
     const agentsMd = renderBotAgentsMd({
       id: 'comm-1',
       name: 'Comm Bot',
@@ -367,7 +439,8 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     })
     expect(agentsMd).toContain('## Bot-to-bot messaging')
     expect(agentsMd).toContain('message_bot')
-    expect(agentsMd).toContain('answer once directly in your response')
+    expect(agentsMd).toContain('respond_to_message')
+    expect(agentsMd).toContain('noResponse')
     expect(agentsMd).not.toContain('list_bots')
     expect(agentsMd).not.toContain("scope: 'peers'")
     expect(agentsMd).not.toContain("scope: 'all'")
@@ -391,14 +464,36 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(msgTool.description).toMatch(/hourly per-bot budget/i)
     expect(msgTool.description).toMatch(/top-level peer/i)
     expect(msgTool.description).toMatch(/post_channel_message/i)
+    expect(msgTool.description).toMatch(/respond_to_message/i)
 
-    const replyPrompt = renderBotPersonaPrompt({
-      activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },
+    const respondTool = createRespondToMessageTool({
+      respondToMessage: async () => ({ ok: false, code: 'no_obligation', reason: 'unused' }),
     })
-    expect(replyPrompt).toContain('## Active turn: replying to a bot-origin message')
-    expect(replyPrompt).toContain('hop 1 of 5')
-    expect(replyPrompt).toContain('Answer once directly')
-    expect(replyPrompt).not.toContain('## Bot-to-bot messaging')
+    expect(respondTool.description).toMatch(/noResponse/i)
+    expect(respondTool.description).toMatch(/quotedMessageId/i)
+    expect(respondTool.description).toMatch(/does not accept botId/i)
+    expect(toolSummary('respond_to_message', { noResponse: true })).toBe('no response')
+    expect(toolSummary('respond_to_message', { text: 'All good', quotedMessageId: 7 })).toBe('All good (quoting #7)')
+
+    // Direct bot-origin persona prompt instructs respond_to_message / noResponse: true (NOT "Answer once directly; do NOT call message_bot").
+    const directReplyPrompt = renderBotPersonaPrompt({
+      activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, messageId: '42' },
+    })
+    expect(directReplyPrompt).toContain('## Active turn: replying to a bot-origin message')
+    expect(directReplyPrompt).toContain('hop 1 of 5')
+    expect(directReplyPrompt).toContain('message #42')
+    expect(directReplyPrompt).toContain('respond_to_message')
+    expect(directReplyPrompt).toContain('noResponse: true')
+    expect(directReplyPrompt).not.toContain('Do NOT call `message_bot`')
+    expect(directReplyPrompt).not.toContain('## Bot-to-bot messaging')
+
+    // Channel bot-origin persona prompt keeps channel read_channel + answer-once guidance without respond_to_message obligation.
+    const channelReplyPrompt = renderBotPersonaPrompt({
+      activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, channelId: 'arch-1', channelSeq: 3 },
+    })
+    expect(channelReplyPrompt).toContain('read_channel')
+    expect(channelReplyPrompt).toContain('Answer once directly')
+    expect(channelReplyPrompt).not.toContain('respond_to_message')
   })
 
   it('tracks bot completions with origin and ignores aborted runs', () => {
@@ -516,7 +611,9 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
         if (sessionId === botBId) {
           if (message.includes('Please summarize status.')) {
             expect(personaPrompt).toContain('Active turn: replying to a bot-origin message')
-            expect(personaPrompt).toContain('Answer once directly')
+            expect(personaPrompt).toContain('respond_to_message')
+            expect(personaPrompt).toContain('noResponse: true')
+            await callTool('respond_to_message', { noResponse: true })
             emit({ type: 'text', delta: 'Status is green.' })
             emit({ type: 'message_end' })
             emit({ type: 'settled', aborted: false })
@@ -1345,4 +1442,644 @@ describe('message_bot quotedMessageId, cross-bot quote attribution, and recipien
       `[Message from bot "Alpha" (id: ${botA.id}, message #${queuedRow.id}, hop 1/5):]`,
     )
   })
+})
+
+describe('Explicit direct bot-to-bot messaging with required responses (issue #169)', () => {
+  it('enforces pending response obligation via beforeSettle with bounded reminders (max 2), ignores plain text, and clears on error/abort/shutdown', async () => {
+    const dataDir = await makeTempDir('opengit-direct-obl-')
+    let parentId = ''
+    let childId = ''
+    let peerId = ''
+    let childMode: 'remind-once-then-reply' | 'refuse-all' | 'error-turn' | 'abort-turn' = 'remind-once-then-reply'
+    let parentReceivedReply = ''
+    const parentNoRespState: { res: { text: string; isError?: boolean } | null } = { res: null }
+    const childSteps: Array<{ stepIndex: number; isContinuation: boolean; message: string }> = []
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool, stepIndex, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message.startsWith('SEND_DIRECT:')) {
+            const payload = message.slice('SEND_DIRECT:'.length)
+            await callTool('message_bot', { botId: childId, text: payload })
+            emit({ type: 'text', delta: 'Sent direct message to child.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('EXPLICIT_REPLY_AFTER_REMINDER')) {
+            parentReceivedReply = message
+            // Receiving a respond_to_message reply creates a response obligation on the parent too -> close with noResponse: true!
+            parentNoRespState.res = await callTool('respond_to_message', { noResponse: true })
+            emit({ type: 'text', delta: 'Acknowledged silently.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          // Calling respond_to_message on a normal user turn must return a clear error.
+          if (message === 'TRY_RESPOND_NO_OBLIGATION') {
+            const errRes = await callTool('respond_to_message', { text: 'Not pending' })
+            expect(errRes.isError).toBe(true)
+            expect(errRes.text).toMatch(/no pending direct bot message/i)
+            emit({ type: 'text', delta: 'Checked no obligation.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === childId) {
+          childSteps.push({ stepIndex, isContinuation, message })
+          if (childMode === 'remind-once-then-reply') {
+            if (stepIndex === 0) {
+              // Plain assistant text MUST NOT satisfy the obligation!
+              emit({ type: 'text', delta: 'Plain text only — forgot respond_to_message.' })
+              emit({ type: 'message_end' })
+              return 'completed'
+            }
+            // Also test invalid args fail without satisfying obligation, then valid reply succeeds!
+            const bothRes = await callTool('respond_to_message', { text: 'oops', noResponse: true })
+            expect(bothRes.isError).toBe(true)
+            const arbitraryBotRes = await callTool('respond_to_message', { botId: peerId, text: 'hack' })
+            expect(arbitraryBotRes.isError).toBe(true)
+            expect(arbitraryBotRes.text).toMatch(/does not accept botId/i)
+            const replyRes = await callTool('respond_to_message', { text: 'EXPLICIT_REPLY_AFTER_REMINDER' })
+            expect(replyRes.isError).toBe(false)
+            // Calling respond_to_message a second time in the same turn returns clear error.
+            const dupRes = await callTool('respond_to_message', { noResponse: true })
+            expect(dupRes.isError).toBe(true)
+            expect(dupRes.text).toMatch(/already been responded to/i)
+            emit({ type: 'text', delta: 'Delivered explicit reply.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (childMode === 'refuse-all') {
+            emit({ type: 'text', delta: `Plain refusal step ${stepIndex}` })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (childMode === 'error-turn') {
+            emit({ type: 'message_end', error: 'Simulated model error' })
+            return 'error'
+          }
+          if (childMode === 'abort-turn') {
+            emit({ type: 'text', delta: 'Partial before abort' })
+            return 'aborted'
+          }
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      maxDirectResponseReminders: 2,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Parent Bot', about: '' })
+    const child = await manager.api.create({ name: 'Sub Bot', about: '', parentBotId: parent.id })
+    const peer = await manager.api.create({ name: 'Peer Bot', about: '' })
+    parentId = parent.id
+    childId = child.id
+    peerId = peer.id
+
+    // 1. No obligation on normal user prompt.
+    await manager.api.prompt(parent.id, 'TRY_RESPOND_NO_OBLIGATION')
+    await waitFor(async () => (await manager.api.list()).bots.find((b) => b.id === parent.id), (b) => Boolean(b && !b.busy))
+
+    // 2. Direct message -> plain text triggers reminder 1 -> respond_to_message routes to parent -> parent gets obligation and closes with noResponse: true.
+    childMode = 'remind-once-then-reply'
+    await manager.api.prompt(parent.id, 'SEND_DIRECT:First task')
+    await waitFor(() => Boolean(parentNoRespState.res), Boolean)
+
+    expect(childSteps).toHaveLength(2)
+    expect(childSteps[0].isContinuation).toBe(false)
+    expect(childSteps[1].isContinuation).toBe(true)
+    expect(childSteps[1].message).toContain('Reminder (1/2)')
+    expect(childSteps[1].message).toContain('respond_to_message')
+    expect(parentReceivedReply).toContain('EXPLICIT_REPLY_AFTER_REMINDER')
+    expect(parentNoRespState.res?.isError).toBe(false)
+    expect(parentNoRespState.res?.text).toContain('no response')
+
+    // Zero automatic sub-bot-settle, zero channel-settle, zero channel message.posted or bot.turn.settled!
+    const db = manager.getDb()!
+    expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
+    expect(db.listMessages(parent.id).some((m) => m.payload.includes('Plain text only'))).toBe(false)
+    const chEvents = (await manager.api.getChannel(parent.id)).events
+    expect(chEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+
+    // 3. Refusing model is bounded at max 2 reminders (3 total steps: initial + reminder 1 + reminder 2) then fail-safe settles.
+    childSteps.length = 0
+    childMode = 'refuse-all'
+    await manager.api.prompt(parent.id, 'SEND_DIRECT:Stubborn task')
+    await waitFor(() => childSteps.length >= 3, Boolean)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(childSteps).toHaveLength(3)
+    expect(childSteps[1].message).toContain('Reminder (1/2)')
+    expect(childSteps[2].message).toContain('Reminder (2/2)')
+
+    // 4. Error turn is exempt (0 reminders, clears obligation).
+    childSteps.length = 0
+    childMode = 'error-turn'
+    await manager.api.prompt(parent.id, 'SEND_DIRECT:Error task')
+    await waitFor(() => childSteps.length >= 1, Boolean)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(childSteps).toHaveLength(1)
+
+    // 5. Aborted turn is exempt (0 reminders, clears obligation).
+    childSteps.length = 0
+    childMode = 'abort-turn'
+    await manager.api.prompt(parent.id, 'SEND_DIRECT:Abort task')
+    await waitFor(() => childSteps.length >= 1, Boolean)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(childSteps).toHaveLength(1)
+    expect(formatDirectResponseObligationReminder({ senderBotId: parent.id, senderBotName: 'Parent Bot', inboundMessageId: '9', attempt: 1, maxAttempts: 2 })).toContain('quotedMessageId: 9')
+  })
+
+  it('supports explicit A->B->A->B parent/sub-bot task/question/answer/result exchange with quotedMessageId propagation, trace lineage, and hop-cap enforcement', async () => {
+    const dataDir = await makeTempDir('opengit-direct-exchange-')
+    let parentId = ''
+    let subId = ''
+    const transcriptLog: string[] = []
+    let finalParentReplyMessageId = 0
+    let hopCapBlockedReason = ''
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'START_EXCHANGE') {
+            transcriptLog.push('parent:send-task')
+            const r = await callTool('message_bot', { botId: subId, text: 'TASK: deploy release v2' })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Assigned task.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('QUESTION: staging or prod?')) {
+            transcriptLog.push('parent:answer-question')
+            const m = /message #(\d+)/.exec(message)
+            expect(m).not.toBeNull()
+            // Hop 3: A -> B again (explicit continuation allowed!) with quotedMessageId!
+            const r = await callTool('respond_to_message', {
+              text: 'ANSWER: deploy to staging first.',
+              quotedMessageId: Number(m![1]),
+            })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Answered sub-bot question.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('RESULT: staging deployed')) {
+            transcriptLog.push('parent:close-no-response')
+            const m = /message #(\d+)/.exec(message)
+            finalParentReplyMessageId = Number(m![1])
+            const r = await callTool('respond_to_message', { noResponse: true })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Release complete.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('HOP_CAP_PING')) {
+            // Keep bouncing until hop cap is hit, then close cleanly with noResponse: true (which MUST stay allowed at hop cap!).
+            const r = await callTool('respond_to_message', { text: 'HOP_CAP_PING' })
+            if (r.isError) {
+              hopCapBlockedReason = r.text
+              const closeRes = await callTool('respond_to_message', { noResponse: true })
+              expect(closeRes.isError).toBe(false)
+            }
+            emit({ type: 'text', delta: 'Ping step.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message === 'START_HOP_CAP') {
+            await callTool('message_bot', { botId: subId, text: 'HOP_CAP_PING' })
+            emit({ type: 'text', delta: 'Started hop cap test.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId) {
+          if (message.includes('TASK: deploy release v2')) {
+            transcriptLog.push('sub:ask-question')
+            const m = /message #(\d+)/.exec(message)
+            expect(m).not.toBeNull()
+            // Verify invalid quotedMessageId fails without satisfying obligation.
+            const badQuote = await callTool('respond_to_message', { text: 'Bad quote', quotedMessageId: 99999 })
+            expect(badQuote.isError).toBe(true)
+            // Hop 2: B -> A clarifying question quoting parent's task message!
+            const r = await callTool('respond_to_message', {
+              text: 'QUESTION: staging or prod?',
+              quotedMessageId: Number(m![1]),
+            })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Asked parent.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('ANSWER: deploy to staging first.')) {
+            transcriptLog.push('sub:send-result')
+            const m = /message #(\d+)/.exec(message)
+            // Hop 4: B -> A final result quoting parent's answer!
+            const r = await callTool('respond_to_message', {
+              text: 'RESULT: staging deployed',
+              quotedMessageId: Number(m![1]),
+            })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Reported result.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('HOP_CAP_PING')) {
+            const r = await callTool('respond_to_message', { text: 'HOP_CAP_PING' })
+            if (r.isError) {
+              hopCapBlockedReason = r.text
+              const closeRes = await callTool('respond_to_message', { noResponse: true })
+              expect(closeRes.isError).toBe(false)
+            }
+            emit({ type: 'text', delta: 'Sub ping step.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        emit({ type: 'text', delta: 'Idle' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      communicationGuard: { maxHops: 5, maxCallsPerHour: 20, maxTokensPerHour: 50_000 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Coordinator', about: '' })
+    const sub = await manager.api.create({ name: 'Deployer', about: '', parentBotId: parent.id })
+    parentId = parent.id
+    subId = sub.id
+
+    await manager.api.prompt(parent.id, 'START_EXCHANGE')
+    await waitFor(() => finalParentReplyMessageId > 0, Boolean)
+
+    expect(transcriptLog).toEqual([
+      'parent:send-task',
+      'sub:ask-question',
+      'parent:answer-question',
+      'sub:send-result',
+      'parent:close-no-response',
+    ])
+
+    // Verify quotedMessageId propagation & chain hops (hop 4) on parent's final inbound direct reply.
+    const db = manager.getDb()!
+    const parentFinalRow = db.listMessages(parent.id).find((m) => m.id === finalParentReplyMessageId)!
+    const parsed = JSON.parse(parentFinalRow.payload) as {
+      origin?: { kind: string; botId?: string; channelId?: string }
+      chain?: { hops: number; path: string[] }
+      quote?: { excerpt: string; sourceBotId?: string; authorBotId?: string }
+    }
+    expect(parsed.origin).toMatchObject({ kind: 'bot', botId: sub.id })
+    expect(parsed.origin?.channelId).toBeUndefined()
+    expect(parsed.chain?.hops).toBe(4)
+    expect(parsed.chain?.path).toEqual([parent.id, sub.id, parent.id, sub.id, parent.id])
+    expect(parsed.quote?.excerpt).toContain('ANSWER: deploy to staging first.')
+    expect(parsed.quote?.sourceBotId).toBe(sub.id)
+    expect(parsed.quote?.authorBotId).toBe(parent.id)
+
+    // Zero channel events (no message.posted, no bot.turn.settled) and zero sub-bot-settle system messages.
+    expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
+    const chEvents = (await manager.api.getChannel(parent.id)).events
+    expect(chEvents.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+
+    // Verify loop cap (5-hop depth cap) still terminates an unbounded direct exchange and allows closing via noResponse: true.
+    await manager.api.prompt(parent.id, 'START_HOP_CAP')
+    await waitFor(() => hopCapBlockedReason.length > 0, Boolean)
+    expect(hopCapBlockedReason).toMatch(/depth limit|maximum chain depth/i)
+  })
+
+  it('keeps channel mentions free of response obligations and supports silent routine wakes + explicit monitoring alert to parent', async () => {
+    const dataDir = await makeTempDir('opengit-monitor-sub-')
+    let parentId = ''
+    let monitorId = ''
+    let detectFailure = false
+    let alertReceivedByParent = false
+    let channelRespondErr = ''
+    const monitorSteps: string[] = []
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'POST_CHANNEL_PING') {
+            await callTool('post_channel_message', { mention: '@CI Monitor', text: 'Channel check-in' })
+            emit({ type: 'text', delta: 'Posted to channel.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('ALERT: PR #42 pipeline failed')) {
+            alertReceivedByParent = true
+            // Parent received direct alert -> must satisfy its response obligation (close with noResponse: true).
+            const res = await callTool('respond_to_message', { noResponse: true })
+            expect(res.isError).toBe(false)
+            emit({ type: 'text', delta: 'Noted pipeline alert.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === monitorId) {
+          monitorSteps.push(message)
+          if (message.includes('Channel check-in')) {
+            // Channel mention turn carries NO response obligation -> calling respond_to_message returns error; settles with 0 reminders.
+            const res = await callTool('respond_to_message', { noResponse: true })
+            expect(res.isError).toBe(true)
+            channelRespondErr = res.text
+            emit({ type: 'text', delta: 'Channel check complete.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('CHECK_PIPELINES')) {
+            if (detectFailure) {
+              const alertRes = await callTool('message_bot', {
+                botId: parentId,
+                text: 'ALERT: PR #42 pipeline failed',
+              })
+              expect(alertRes.isError).toBe(false)
+            }
+            emit({ type: 'text', delta: detectFailure ? 'Alerted parent.' : 'All pipelines green.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Release Lead', about: '' })
+    const monitor = await manager.api.create({ name: 'CI Monitor', about: 'Monitors PR pipelines.', parentBotId: parent.id })
+    parentId = parent.id
+    monitorId = monitor.id
+
+    const db = manager.getDb()!
+    const nowTs = Date.now()
+    db.createRoutine({
+      id: 'rtn-ci',
+      botId: monitor.id,
+      name: 'Check PR pipelines',
+      instructions: 'CHECK_PIPELINES',
+      scheduleKind: 'cron',
+      runAt: null,
+      cronExpression: '*/5 * * * *',
+      enabled: true,
+      nextRunAt: nowTs + 300_000,
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    })
+
+    // 1. Routine wake with no failure -> settles silently with ZERO reminders, ZERO parent messages, and ZERO channel events!
+    detectFailure = false
+    db.createRoutineRun({
+      id: 'run-clean-1',
+      routineId: 'rtn-ci',
+      scheduledFor: nowTs,
+      attempt: 1,
+      maxAttempts: 1,
+      status: 'running',
+      triggerKind: 'scheduled',
+      startedAt: nowTs,
+    })
+    const cleanRun = await manager.deliverRoutineTrigger({
+      botId: monitor.id,
+      routineId: 'rtn-ci',
+      runId: 'run-clean-1',
+      text: 'CHECK_PIPELINES',
+      origin: {
+        kind: 'system',
+        source: 'routine',
+        label: 'Routine · Check PR pipelines',
+        routineId: 'rtn-ci',
+        routineName: 'Check PR pipelines',
+        runId: 'run-clean-1',
+        attempt: 1,
+        maxAttempts: 1,
+        scheduleLabel: 'every 5m',
+        scheduledFor: nowTs,
+        timezone: 'UTC',
+        triggerKind: 'scheduled',
+      },
+      attempt: 1,
+      maxAttempts: 1,
+      scheduledFor: nowTs,
+      triggerKind: 'scheduled',
+    })
+    expect(['dispatched', 'queued']).toContain(cleanRun.status)
+    await waitFor(() => monitorSteps.some((s) => s.includes('CHECK_PIPELINES')), Boolean)
+    await new Promise((r) => setTimeout(r, 60))
+
+    expect(monitorSteps).toHaveLength(1) // No reminder continuations!
+    expect(db.listMessages(parent.id)).toHaveLength(0) // No parent notification!
+    expect((await manager.api.getChannel(parent.id)).events.filter((e) => e.type === 'bot.turn.settled')).toHaveLength(0)
+
+    // 2. Routine wake WITH failure -> explicitly calls message_bot to parent -> parent receives direct alert and satisfies obligation!
+    detectFailure = true
+    db.createRoutineRun({
+      id: 'run-fail-2',
+      routineId: 'rtn-ci',
+      scheduledFor: nowTs + 300_000,
+      attempt: 1,
+      maxAttempts: 1,
+      status: 'running',
+      triggerKind: 'scheduled',
+      startedAt: nowTs + 300_000,
+    })
+    const alertRun = await manager.deliverRoutineTrigger({
+      botId: monitor.id,
+      routineId: 'rtn-ci',
+      runId: 'run-fail-2',
+      text: 'CHECK_PIPELINES',
+      origin: {
+        kind: 'system',
+        source: 'routine',
+        label: 'Routine · Check PR pipelines',
+        routineId: 'rtn-ci',
+        routineName: 'Check PR pipelines',
+        runId: 'run-fail-2',
+        attempt: 1,
+        maxAttempts: 1,
+        scheduleLabel: 'every 5m',
+        scheduledFor: nowTs + 300_000,
+        timezone: 'UTC',
+        triggerKind: 'scheduled',
+      },
+      attempt: 1,
+      maxAttempts: 1,
+      scheduledFor: nowTs + 300_000,
+      triggerKind: 'scheduled',
+    })
+    expect(['dispatched', 'queued']).toContain(alertRun.status)
+    await waitFor(() => alertReceivedByParent, Boolean)
+    // Still zero channel events from the direct alert or routine wake!
+    expect((await manager.api.getChannel(parent.id)).events.filter((e) => e.type === 'message.posted' || e.type === 'bot.turn.settled')).toHaveLength(0)
+    // Persistent monitoring sub-bot is never auto-deleted.
+    expect(db.getBot(monitor.id)).not.toBeNull()
+
+    // 3. Channel mention turn carries NO response obligation (respond_to_message returns error; no reminder continuations).
+    const beforeChannelSteps = monitorSteps.length
+    await manager.api.prompt(parent.id, 'POST_CHANNEL_PING')
+    await waitFor(() => channelRespondErr.length > 0, Boolean)
+    await new Promise((r) => setTimeout(r, 40))
+    expect(channelRespondErr).toMatch(/no pending direct bot message/i)
+    expect(monitorSteps.length - beforeChannelSteps).toBe(1) // Exactly one step, zero reminders!
+  })
+
+  it('enforces direct response obligation through real Pi SDK agent_before_settle hook against a local mock OpenAI endpoint', async () => {
+    const dataDir = await makeTempDir('opengit-pi-beforesettle-')
+    const agentDir = path.join(dataDir, 'agent-runtime')
+    let childId = ''
+    let childRequestCount = 0
+    let sawReminderInPiContext = false
+    let parentGotDirectReply = false
+
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        const body = JSON.parse(raw) as {
+          messages?: Array<{ role?: string; content?: unknown }>
+        }
+        const msgs = body.messages ?? []
+        const systemText = msgs
+          .filter((m) => m.role === 'system')
+          .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+          .join('\n')
+        const lastMsg = msgs[msgs.length - 1]
+        const allText = JSON.stringify(msgs)
+
+        const sendSse = (payloads: unknown[]) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          for (const p of payloads) res.write(`data: ${JSON.stringify(p)}\n\n`)
+          res.end('data: [DONE]\n\n')
+        }
+        const textSse = (text: string) =>
+          sendSse([
+            { id: 'c1', model: 'mock-model', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] },
+            { id: 'c1', model: 'mock-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+          ])
+        const toolSse = (id: string, name: string, args: Record<string, unknown>) =>
+          sendSse([
+            {
+              id: 'c2',
+              model: 'mock-model',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { id: 'c2', model: 'mock-model', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ])
+
+        if (systemText.includes('You are "Pi Parent"')) {
+          if (lastMsg?.role === 'tool') {
+            textSse('Parent step complete.')
+            return
+          }
+          if (allText.includes('PI_CHILD_EXPLICIT_REPLY')) {
+            parentGotDirectReply = true
+            toolSse('tc-parent-close', 'respond_to_message', { noResponse: true })
+            return
+          }
+          toolSse('tc-parent-send', 'message_bot', { botId: childId, text: 'PI_DIRECT_TASK' })
+          return
+        }
+
+        if (systemText.includes('You are "Pi Child"')) {
+          childRequestCount++
+          if (lastMsg?.role === 'tool') {
+            textSse('Child finished after responding.')
+            return
+          }
+          if (allText.includes('Reminder (1/2)') && allText.includes('respond_to_message')) {
+            sawReminderInPiContext = true
+            toolSse('tc-child-resp', 'respond_to_message', { text: 'PI_CHILD_EXPLICIT_REPLY' })
+            return
+          }
+          // First attempt: return plain assistant text WITHOUT calling respond_to_message -> Pi SDK agent_before_settle MUST continue with reminder!
+          textSse('Plain text that should not settle yet.')
+          return
+        }
+
+        textSse('Fallback')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    closeables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve())
+        }),
+    )
+    const addr = server.address() as { port: number }
+    const settings: AiSettings = {
+      providers: [
+        {
+          id: 'mock-pi',
+          name: 'Mock Pi',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          apiKey: 'test-key',
+          models: [{ id: 'mock-model', name: 'Mock Model', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'mock-pi', id: 'mock-model' },
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: settings })
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: settings,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Pi Parent', about: '' })
+    const child = await manager.api.create({ name: 'Pi Child', about: '', parentBotId: parent.id })
+    childId = child.id
+
+    await manager.api.prompt(parent.id, 'Start Pi beforeSettle check')
+    await waitFor(() => parentGotDirectReply && sawReminderInPiContext, Boolean, 10_000)
+
+    expect(sawReminderInPiContext).toBe(true)
+    expect(parentGotDirectReply).toBe(true)
+    expect(childRequestCount).toBeGreaterThanOrEqual(3) // plain text -> reminder -> tool call -> post-tool settle
+    const db = manager.getDb()!
+    // Reminder custom_message (display: false) did NOT pollute child's UI transcript as a user message!
+    const childUserMsgs = db.listMessages(child.id).filter((m) => m.role === 'user')
+    expect(childUserMsgs).toHaveLength(1)
+    expect(childUserMsgs[0].payload).toContain('PI_DIRECT_TASK')
+    // Zero automatic system settle messages in parent transcript!
+    expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
+  }, 15_000)
 })

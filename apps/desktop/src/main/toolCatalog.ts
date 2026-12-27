@@ -517,22 +517,35 @@ export function evaluateRegisteredToolPolicy(
   }
 
   if (entry.category === 'communication') {
+    const isNoResponseClose =
+      entry.name === 'respond_to_message' &&
+      Boolean(input && typeof input === 'object' && (input as { noResponse?: unknown }).noResponse === true)
     const limits =
-      entry.name !== 'notify_user' && entry.name !== 'read_channel' ? options.communicationLimits : undefined
+      entry.name !== 'notify_user' && entry.name !== 'read_channel' && !isNoResponseClose
+        ? options.communicationLimits
+        : undefined
     if (limits) {
       const maxDepth = limits.maxDepth ?? DEFAULT_COMMUNICATION_MAX_DEPTH
       if (typeof limits.depth === 'number' && limits.depth >= maxDepth) {
+        const suffix =
+          entry.name === 'respond_to_message'
+            ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
+            : ''
         return {
           decision: 'block',
           category: 'communication',
-          reason: `Communication depth limit (${maxDepth}) reached.`,
+          reason: `Communication depth limit (${maxDepth}) reached.${suffix}`,
         }
       }
       if (typeof limits.budgetRemaining === 'number' && limits.budgetRemaining <= 0) {
+        const suffix =
+          entry.name === 'respond_to_message'
+            ? ' Call respond_to_message with { noResponse: true } to close this turn without sending another message.'
+            : ''
         return {
           decision: 'block',
           category: 'communication',
-          reason: 'Communication budget exhausted.',
+          reason: `Communication budget exhausted.${suffix}`,
         }
       }
     }

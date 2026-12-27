@@ -1195,6 +1195,21 @@ export function toolSummary(tool: string, args: unknown): string {
       if (target && (attSuffix || quoteSuffix)) return `to ${target}${attSuffix}${quoteSuffix}`
       return target ? `to ${target}` : `${snippet}${attSuffix}${quoteSuffix}`.trim()
     }
+    case 'respond_to_message': {
+      if (input.noResponse === true) return 'no response'
+      const body = text('text').replace(/\s+/g, ' ').trim()
+      const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
+      const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
+      const quotedId =
+        typeof input.quotedMessageId === 'number' &&
+        Number.isSafeInteger(input.quotedMessageId) &&
+        input.quotedMessageId > 0
+          ? input.quotedMessageId
+          : null
+      const quoteSuffix = quotedId !== null ? ` (quoting #${quotedId})` : ''
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      return `${snippet}${attSuffix}${quoteSuffix}`.trim() || 'reply'
+    }
     case 'post_channel_message': {
       const target = text('mention') || text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
@@ -1522,6 +1537,26 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
             ? `to ${target}`
             : body
       const full = attLines.length > 0 ? [head, `Attachments:\n${attLines.join('\n')}`].filter(Boolean).join('\n\n') : head
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'respond_to_message': {
+      if (input.noResponse === true) return undefined
+      const body = text('text').trim()
+      const atts = Array.isArray(input.attachments) ? input.attachments : []
+      const attLines = atts
+        .map((entry) => {
+          if (!entry || typeof entry !== 'object') return ''
+          const rec = entry as Record<string, unknown>
+          const label =
+            (typeof rec.name === 'string' && rec.name.trim()) ||
+            (typeof rec.path === 'string' && rec.path.trim()) ||
+            (typeof rec.attachmentId === 'string' && rec.attachmentId.trim()) ||
+            ''
+          if (!label) return ''
+          return rec.store === false ? `- ${label} (path-only)` : `- ${label}`
+        })
+        .filter(Boolean)
+      const full = attLines.length > 0 ? [body, `Attachments:\n${attLines.join('\n')}`].filter(Boolean).join('\n\n') : body
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'notify_user': {

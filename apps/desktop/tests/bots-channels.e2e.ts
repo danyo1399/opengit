@@ -281,17 +281,19 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
       timeout: 15_000,
     })
 
-    // Verify sub-bot NEVER received message_bot in offered tools and used channel-only communication,
-    // while owner received channel tools + peer message_bot and caught up via read_channel (with no direct sub-bot-settle summary).
+    // Verify both owner and sub-bot have channel tools + direct messaging tools (#169),
+    // and channel communication flowed cleanly via post_channel_message / read_channel (with no direct sub-bot-settle summary).
     expect(ownerSawAnalystSummaryViaReadChannel).toBe(true)
     expect(ownerOfferedToolSets.length).toBeGreaterThan(0)
     expect(ownerOfferedToolSets[0]).toContain('post_channel_message')
     expect(ownerOfferedToolSets[0]).toContain('read_channel')
     expect(ownerOfferedToolSets[0]).toContain('message_bot')
+    expect(ownerOfferedToolSets[0]).toContain('respond_to_message')
 
     expect(analystOfferedToolSets.length).toBeGreaterThan(0)
     for (const offered of analystOfferedToolSets) {
-      expect(offered).not.toContain('message_bot')
+      expect(offered).toContain('message_bot')
+      expect(offered).toContain('respond_to_message')
       expect(offered).toContain('post_channel_message')
       expect(offered).toContain('read_channel')
     }

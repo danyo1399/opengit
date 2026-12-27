@@ -88,6 +88,46 @@ async function startMetricsStandInAi() {
         return
       }
 
+      // 1b. Beta closes its direct-message response obligation via respond_to_message({ noResponse: true })
+      if (lastUserText.includes('BETA_WORK_E2E') && !hasToolResult) {
+        res.end(
+          [
+            `data: ${JSON.stringify({
+              id: `chatcmpl-metrics-${requestSeq}`,
+              model: 'stand-in',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_e2e_beta_no_resp',
+                        type: 'function',
+                        function: {
+                          name: 'respond_to_message',
+                          arguments: JSON.stringify({ noResponse: true }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: `chatcmpl-metrics-${requestSeq}`,
+              model: 'stand-in',
+              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+        return
+      }
+
       // 2. Alpha -> post_channel_message -> SubWorker -> sub_bot_settle delegation
       if (lastUserText.includes('DELEGATE_SUB_E2E') && !hasToolResult && subBotId) {
         res.end(
@@ -170,8 +210,8 @@ async function startMetricsStandInAi() {
         completionTokens = 100
       } else if (lastUserText.includes('BETA_WORK_E2E')) {
         replyText = 'BETA_WORK_COMPLETE'
-        promptTokens = 180
-        completionTokens = 70
+        promptTokens = 80
+        completionTokens = 50
       } else if (lastUserText.includes('DELEGATE_SUB_E2E')) {
         replyText = 'ALPHA_SUB_DISPATCHED'
         promptTokens = 200

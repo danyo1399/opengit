@@ -1138,8 +1138,17 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     cleanups.push(() => endpointA.close())
 
     const endpointB = await startMultiTurnAi((req) => {
-      if (req.lastUser.includes('Please inspect the release checklist.')) {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
         return 'Checklist reviewed headless: all green.'
+      }
+      if (req.lastUser.includes('Please inspect the release checklist.')) {
+        return {
+          type: 'tool_call',
+          id: 'call-b-no-resp',
+          name: 'respond_to_message',
+          args: { noResponse: true },
+        }
       }
       if (req.lastUser.includes('Disk usage reached 90%')) {
         return 'Acknowledged monitor alert.'
@@ -1321,8 +1330,22 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       if (last?.role === 'tool') {
         if (last.text.toLowerCase().includes('depth')) {
           hop5Refusal = last.text
+          return {
+            type: 'tool_call',
+            id: 'relay-close-hop5',
+            name: 'respond_to_message',
+            args: { noResponse: true },
+          }
         }
-        return 'Relay step complete.'
+        if (last.text.toLowerCase().includes('closed direct message')) {
+          return 'Relay step complete.'
+        }
+        return {
+          type: 'tool_call',
+          id: `relay-close-${req.messages.length}`,
+          name: 'respond_to_message',
+          args: { noResponse: true },
+        }
       }
       const match = /RELAY:(\d+)/.exec(req.lastUser)
       if (match) {
@@ -1374,7 +1397,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     }
   })
 
-  test('terminates would-be ping-pong chains via reply discipline and cycle detection', async () => {
+  test('terminates would-be ping-pong chains via explicit noResponse closure and the 5-hop depth cap', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# ping-pong demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -1384,15 +1407,21 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     let pingId = ''
     let pongId = ''
-    let cycleRefusal = ''
+    let depthRefusal = ''
     let disciplinedPongReplies = 0
     let pingForceTurns = 0
 
     const endpointPing = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
-        if (last.text.toLowerCase().includes('cycle')) {
-          cycleRefusal = last.text
+        if (last.text.toLowerCase().includes('depth')) {
+          depthRefusal = last.text
+          return {
+            type: 'tool_call',
+            id: 'ping-close-depth',
+            name: 'respond_to_message',
+            args: { noResponse: true },
+          }
         }
         return 'Ping turn finished.'
       }
@@ -1406,6 +1435,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       }
       if (req.lastUser.includes('FORCE_LOOP')) {
         pingForceTurns++
+        if (req.lastUser.includes('[Message from bot')) {
+          return {
+            type: 'tool_call',
+            id: `ping-force-resp-${pingForceTurns}`,
+            name: 'respond_to_message',
+            args: { text: 'FORCE_LOOP' },
+          }
+        }
         return {
           type: 'tool_call',
           id: `ping-force-${pingForceTurns}`,
@@ -1420,28 +1457,42 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const endpointPong = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
       if (last?.role === 'tool') {
+        if (last.text.toLowerCase().includes('depth')) {
+          depthRefusal = last.text
+          return {
+            type: 'tool_call',
+            id: 'pong-close-depth',
+            name: 'respond_to_message',
+            args: { noResponse: true },
+          }
+        }
         return 'Pong turn finished.'
       }
-      // Part 1: Reply discipline — obey the system prompt instruction and answer once.
+      // Part 1: Explicit closure — obey the direct-message response prompt and close with noResponse: true.
       if (req.lastUser.includes('DISCIPLINED_PING')) {
-        if (req.system.includes('Answer once directly') && req.system.includes('Do NOT call `message_bot`')) {
+        if (req.system.includes('respond_to_message') && req.system.includes('noResponse: true')) {
           disciplinedPongReplies++
-          return 'Answering once without bouncing back.'
+          return {
+            type: 'tool_call',
+            id: 'pong-disc-close',
+            name: 'respond_to_message',
+            args: { noResponse: true },
+          }
         }
         return {
           type: 'tool_call',
           id: 'pong-disc-loop',
-          name: 'message_bot',
-          args: { botId: pingId, text: 'DISCIPLINED_PING' },
+          name: 'respond_to_message',
+          args: { text: 'DISCIPLINED_PING' },
         }
       }
-      // Part 2: Adversarial loop — ignore reply discipline; cycle guard must break Ping->Pong->Ping->Pong.
+      // Part 2: Adversarial loop — explicit A->B->A->B exchange is allowed within 5 hops, then terminated by depth cap!
       if (req.lastUser.includes('FORCE_LOOP')) {
         return {
           type: 'tool_call',
-          id: 'pong-force-reply',
-          name: 'message_bot',
-          args: { botId: pingId, text: 'FORCE_LOOP' },
+          id: `pong-force-reply-${req.messages.length}`,
+          name: 'respond_to_message',
+          args: { text: 'FORCE_LOOP' },
         }
       }
       return 'Pong idle.'
@@ -1501,16 +1552,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     pingId = createdPing.value.id
     pongId = createdPong.value.id
 
-    // Part 1: reply discipline stops the chain after 1 hop.
+    // Part 1: explicit noResponse closure stops the chain after 1 hop.
     await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'START_DISCIPLINED']), pingId)
     await expect.poll(() => disciplinedPongReplies, { timeout: 15_000 }).toBe(1)
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(endpointPing.requests.filter((r) => r.lastUser.includes('DISCIPLINED_PING'))).toHaveLength(0)
 
-    // Part 2: adversarial forced ping-pong terminates via cycle detection (Ping->Pong->Ping allowed, ->Pong refused).
+    // Part 2: adversarial forced ping-pong allows A->B->A->B within 5 hops and terminates cleanly at the 5-hop depth cap.
     await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'FORCE_LOOP']), pingId)
-    await expect.poll(() => cycleRefusal, { timeout: 20_000 }).toMatch(/cycle detected/i)
-    expect(pingForceTurns).toBe(2)
+    await expect.poll(() => depthRefusal, { timeout: 20_000 }).toMatch(/depth limit|maximum chain depth/i)
+    expect(pingForceTurns).toBe(3)
   })
 
   test('hides thinking traces and tool calls by default and persists per-bot reveal toggle', async () => {

@@ -323,7 +323,7 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
         return 'Forwarded to Bot B.'
       }
 
-      // Bot B receives inbound bot-to-bot message -> inspects stored attachment via bot_read_attachment!
+      // Bot B receives inbound bot-to-bot message -> inspects stored attachment via bot_read_attachment, then closes obligation!
       if (req.lastUser.includes('Please inspect the attached handoff notes.')) {
         const step = stepByTurn.get('BOT_B_INSPECT') ?? 0
         if (step === 0) {
@@ -338,7 +338,16 @@ describe('Bot-authored message attachments, media thumbnails/playback, and dedup
             }
           }
         }
-        botBReadResult = req.toolOutputs.at(-1) ?? ''
+        if (step === 1) {
+          stepByTurn.set('BOT_B_INSPECT', 2)
+          botBReadResult = req.toolOutputs.at(-1) ?? ''
+          return {
+            type: 'tool_call',
+            id: 'call-bot-b-close',
+            name: 'respond_to_message',
+            args: { noResponse: true },
+          }
+        }
         return 'Inspected handoff notes!'
       }
 

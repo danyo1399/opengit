@@ -89,6 +89,7 @@ import {
   DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS,
   DEFAULT_BOT_MAX_LIVE_SESSIONS,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
+  DEFAULT_DIRECT_RESPONSE_MAX_REMINDERS,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
   estimatePromptTokens,
   evaluateResumeCompaction,
@@ -98,6 +99,7 @@ import {
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
   formatChannelEventSummary,
+  formatDirectResponseObligationReminder,
   formatOriginPrompt,
   formatQuotedPrompt,
   inboxPromptKindFromOrigin,
@@ -216,6 +218,7 @@ import {
   type DeliverUserNotificationResult,
   type DispatchBotMessageResult,
   type ReadChannelToolResult,
+  type RespondToMessageResult,
 } from './botCommunication'
 import {
   canBotManageDescendant,
@@ -330,6 +333,17 @@ interface PendingBuiltinAudit {
   startedAt: number
 }
 
+interface PendingResponseObligation {
+  senderBotId: string
+  senderBotName?: string
+  inboundMessageId?: string
+  chain?: MessageChainMeta
+  lineage?: BotTurnLineage
+  satisfied: boolean
+  outcome?: 'replied' | 'no_response'
+  reminderCount: number
+}
+
 interface LiveBotSession {
   botId: string
   botName: string
@@ -355,6 +369,8 @@ interface LiveBotSession {
   activeChain?: MessageChainMeta
   /** Correlation and causation lineage of the currently running turn (if any). */
   activeLineage?: BotTurnLineage
+  /** Pending explicit response obligation for the active direct bot-origin message turn (null for user/channel/routine/system turns). */
+  pendingResponseObligation: PendingResponseObligation | null
   /** Plain prompt text of the currently running turn (for token budget accounting). */
   activeTurnPromptText: string
   /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
@@ -462,6 +478,8 @@ export interface CreateBotsApiOptions {
   maxSubBotDepth?: number
   /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
   communicationGuard?: BotCommunicationGuardConfig
+  /** Maximum internal reminder continuations before settling an unsatisfied direct-message response obligation (default 2). */
+  maxDirectResponseReminders?: number
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
   /** Shared durable queues service (`opengit.sqlite`) backing the per-bot `bot.inbox` queue. */
@@ -702,6 +720,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     typeof options.maxSubBotDepth === 'number' && Number.isFinite(options.maxSubBotDepth) && options.maxSubBotDepth >= 0
       ? Math.floor(options.maxSubBotDepth)
       : DEFAULT_BOT_MAX_SUB_BOT_DEPTH
+  const maxDirectResponseReminders =
+    typeof options.maxDirectResponseReminders === 'number' &&
+    Number.isFinite(options.maxDirectResponseReminders) &&
+    options.maxDirectResponseReminders >= 0
+      ? Math.floor(options.maxDirectResponseReminders)
+      : DEFAULT_DIRECT_RESPONSE_MAX_REMINDERS
   const liveTranscriptWindowLimit =
     typeof options.liveTranscriptWindowLimit === 'number' &&
     Number.isFinite(options.liveTranscriptWindowLimit) &&
@@ -2758,6 +2782,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         botName?: string
         hops: number
         maxHops: number
+        messageId?: string
         channelId?: string
         channelSeq?: number
       }
@@ -2777,12 +2802,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
-  function activePromptContextFor(origin?: MessageOrigin, chain?: MessageChainMeta): {
+  function activePromptContextFor(
+    origin?: MessageOrigin,
+    chain?: MessageChainMeta,
+    messageId?: string,
+  ): {
     activeBotOrigin?: {
       botId: string
       botName?: string
       hops: number
       maxHops: number
+      messageId?: string
       channelId?: string
       channelSeq?: number
     }
@@ -2802,6 +2832,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           botName: origin.botName,
           hops: chain?.hops ?? 1,
           maxHops: communicationGuard.maxHops,
+          ...(messageId ? { messageId } : {}),
           ...(origin.channelId ? { channelId: origin.channelId } : {}),
           ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
         },
@@ -2848,6 +2879,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeOrigin = undefined
     session.activeChain = undefined
     session.activeLineage = undefined
+    session.pendingResponseObligation = null
     session.activeTurnPromptText = ''
     session.activeTurnReplyText = ''
     session.activeTurnError = null
@@ -3116,16 +3148,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    session.handle.setPersonaPrompt?.(
-      buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain)),
-    )
-
     emit(session, { type: 'queued_removed', id: entry.inboxId })
     const userMessageId = emitUserPromptEntry(session, entry)
     rememberDispatchedInboxId(entry.inboxId)
     session.activeTurnUserMessageId = userMessageId ?? null
     session.activeTurnStartRowId =
       (userMessageId ? parseNumericId(userMessageId) : undefined) ?? latestPersistedRowIdInSession(session) ?? 0
+    session.pendingResponseObligation =
+      entry.item.origin?.kind === 'bot' && !entry.item.origin.channelId
+        ? {
+            senderBotId: entry.item.origin.botId,
+            ...(entry.item.origin.botName ? { senderBotName: entry.item.origin.botName } : {}),
+            ...(userMessageId ? { inboundMessageId: userMessageId } : {}),
+            ...(entry.item.chain ? { chain: entry.item.chain } : {}),
+            lineage: turnLineage,
+            satisfied: false,
+            reminderCount: 0,
+          }
+        : null
+    session.handle.setPersonaPrompt?.(
+      buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain, userMessageId)),
+    )
     const modelMessage = buildModelMessageForDispatch(
       session.botId,
       entry.item,
@@ -3975,14 +4018,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     channelId: string | null
     resolvedMention: BotChannelMention | null
     attachmentAuditLabel: string
+    allowDirectContinuation?: boolean
+    activeChainOverride?: MessageChainMeta | null
+    senderLineageOverride?: BotTurnLineage | null
   }): Promise<DispatchBotMessageResult> {
     const { store, senderRecord, target, channelId, resolvedMention } = input
     const senderBotId = senderRecord.id
     const resolvedTargetBotId = target.id
     const senderName = senderRecord.name
     const senderLive = resolvedLive.get(senderBotId)
-    const activeChain = senderLive?.activeChain ?? null
+    const activeChain = input.activeChainOverride !== undefined ? input.activeChainOverride : (senderLive?.activeChain ?? null)
     const senderHomeDir = senderLive?.homeDir ?? botHomeDir(senderBotId)
+    const allowDirectContinuation = input.allowDirectContinuation ?? channelId === null
 
     let validatedAttachments: Awaited<ReturnType<typeof validateAndResolveBotAttachmentInputs>> | null = null
     let estimatedAttachmentText = ''
@@ -4016,6 +4063,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChain,
       estimatedTokens: dryRunTokens,
       originKind: 'bot',
+      allowDirectContinuation,
     })
     if (!dryRun.allowed) {
       return {
@@ -4084,6 +4132,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChain,
       estimatedTokens: finalEstimatedTokens,
       originKind: 'bot',
+      allowDirectContinuation,
     })
     if (!committed.allowed) {
       if (prepared?.newlyCreatedRecords.length) {
@@ -4164,7 +4213,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const senderLineage = resolvedLive.get(senderBotId)?.activeLineage ?? null
+    const senderLineage =
+      input.senderLineageOverride !== undefined
+        ? input.senderLineageOverride
+        : (resolvedLive.get(senderBotId)?.activeLineage ?? null)
     const messageLineage = createChildQueuedLineage({
       parent: senderLineage,
       parentBotId: senderBotId,
@@ -4277,9 +4329,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   /**
-   * Top-level peer messaging (`message_bot`):
-   * - Rejects sub-bot callers server-side with a clear error.
-   * - Rejects sub-bot targets (`parentBotId !== null`).
+   * Direct bot-to-bot messaging (`message_bot`):
+   * - Top-level bots may message their direct sub-bots or other top-level peer bots.
+   * - Sub-bots may message ONLY their direct parent bot (rejects siblings, other sub-bots, and unrelated bots).
    * - Never emits channel `message.posted` events.
    */
   async function dispatchBotMessage(input: {
@@ -4299,14 +4351,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         reason: `Sender bot "${input.senderBotId}" does not exist.`,
       }
     }
-    if (senderRecord.parentBotId !== null) {
-      return {
-        ok: false,
-        code: 'access_denied',
-        reason:
-          'Sub-bots cannot use message_bot. Use post_channel_message to communicate with members of your channel.',
-      }
-    }
 
     const rawTargetId = typeof input.targetBotId === 'string' ? input.targetBotId.trim() : ''
     if (!rawTargetId || rawTargetId.startsWith('@')) {
@@ -4314,7 +4358,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: false,
         code: 'invalid_args',
         reason:
-          'message_bot is for top-level peer bots by botId only. Use post_channel_message for @<name> channel mentions.',
+          'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
       }
     }
 
@@ -4366,7 +4410,144 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       channelId: null,
       resolvedMention: null,
       attachmentAuditLabel: 'Message bot attachments',
+      allowDirectContinuation: true,
     })
+  }
+
+  /**
+   * Explicit response tool (`respond_to_message`) for an active direct bot-origin message:
+   * - Requires an unsatisfied pending direct-message response obligation on the caller's live session.
+   * - Targets the original direct-message sender automatically (no arbitrary `botId`, no channel append).
+   * - Either closes silently (`noResponse: true`) or delivers a direct bot-origin message back to the sender
+   *   (which gives the sender its own response obligation on its subsequent turn).
+   */
+  async function dispatchDirectResponse(input: {
+    responderBotId: string
+    noResponse?: boolean
+    text?: string
+    attachments?: readonly unknown[]
+    quotedMessageId?: number
+  }): Promise<RespondToMessageResult> {
+    const store = ensureDb()
+    const live = resolvedLive.get(input.responderBotId)
+    const obligation = live && !live.disposed ? live.pendingResponseObligation : null
+    if (!obligation) {
+      return {
+        ok: false,
+        code: 'no_obligation',
+        reason:
+          'No pending direct bot message requires a response on this turn. Use message_bot to start a new direct message.',
+      }
+    }
+    if (obligation.satisfied) {
+      return {
+        ok: false,
+        code: 'already_responded',
+        reason:
+          'The pending direct bot message on this turn has already been responded to. Use message_bot if you need to send a separate new direct message.',
+      }
+    }
+
+    if (input.noResponse) {
+      obligation.satisfied = true
+      obligation.outcome = 'no_response'
+      return {
+        ok: true,
+        mode: 'no_response',
+        senderBotId: obligation.senderBotId,
+        ...(obligation.senderBotName ? { senderBotName: obligation.senderBotName } : {}),
+      }
+    }
+
+    const allBots = store.listBots()
+    const senderRecord = allBots.find((b) => b.id === input.responderBotId)
+    if (!senderRecord) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Responder bot "${input.responderBotId}" does not exist.`,
+      }
+    }
+    const target = allBots.find((b) => b.id === obligation.senderBotId)
+    if (!target) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Original sender bot "${obligation.senderBotId}" no longer exists. Call respond_to_message with { noResponse: true } to close this turn.`,
+      }
+    }
+
+    const access = canBotMessagePeer(input.responderBotId, target.id, allBots)
+    if (!access.allowed) {
+      return {
+        ok: false,
+        code: access.code,
+        reason: access.reason,
+      }
+    }
+
+    let resolvedQuote: MessageQuote | undefined
+    let resolvedQuotedMessageId: number | undefined
+    if (input.quotedMessageId !== undefined) {
+      const quoteResult = buildCrossBotQuoteFromSenderMessage({
+        store,
+        allBots,
+        senderRecord,
+        quotedMessageId: input.quotedMessageId,
+      })
+      if (!quoteResult.ok) {
+        return {
+          ok: false,
+          code: quoteResult.code,
+          reason: quoteResult.reason,
+        }
+      }
+      resolvedQuote = quoteResult.quote
+      resolvedQuotedMessageId = quoteResult.quotedMessageId
+    }
+
+    const delivered = await deliverResolvedBotMessage({
+      store,
+      senderRecord,
+      target,
+      text: input.text ?? '',
+      attachments: input.attachments,
+      ...(resolvedQuote ? { quote: resolvedQuote, quotedMessageId: resolvedQuotedMessageId } : {}),
+      channelId: null,
+      resolvedMention: null,
+      attachmentAuditLabel: 'Respond to message attachments',
+      allowDirectContinuation: true,
+      activeChainOverride: obligation.chain ?? live?.activeChain ?? null,
+      senderLineageOverride: obligation.lineage ?? live?.activeLineage ?? null,
+    })
+
+    if (!delivered.ok) {
+      return {
+        ok: false,
+        code:
+          delivered.code === 'unknown_mention' ||
+          delivered.code === 'ambiguous_mention' ||
+          delivered.code === 'multiple_recipients'
+            ? 'invalid_args'
+            : delivered.code,
+        reason: delivered.reason,
+      }
+    }
+
+    obligation.satisfied = true
+    obligation.outcome = 'replied'
+    return {
+      ok: true,
+      mode: 'replied',
+      targetBotId: delivered.targetBotId,
+      targetBotName: delivered.targetBotName,
+      chain: delivered.chain,
+      queued: delivered.queued,
+      ...(delivered.messageId ? { messageId: delivered.messageId } : {}),
+      ...(delivered.quotedMessageId !== undefined ? { quotedMessageId: delivered.quotedMessageId } : {}),
+      ...(delivered.attachmentCount !== undefined ? { attachmentCount: delivered.attachmentCount } : {}),
+      ...(delivered.attachmentNames ? { attachmentNames: delivered.attachmentNames } : {}),
+    }
   }
 
   /**
@@ -4494,6 +4675,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       channelId: senderChannelId,
       resolvedMention,
       attachmentAuditLabel: 'Post channel message attachments',
+      allowDirectContinuation: false,
     })
   }
 
@@ -4535,6 +4717,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       estimatedTokens,
       originKind: 'system',
       checkTargetBudget: true,
+      allowDirectContinuation: false,
     })
     if (!dryRun.allowed) {
       log.warn('channel settle wake refused by communication guard', {
@@ -4562,6 +4745,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       estimatedTokens,
       originKind: 'system',
       checkTargetBudget: true,
+      allowDirectContinuation: false,
     })
     if (!committed.allowed) {
       log.warn('channel settle wake refused on commit', {
@@ -5947,7 +6131,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ? `${session.activeTurnPromptText}\n${delivered.item.text}`
           : delivered.item.text
       }
-      emitUserPromptEntry(session, delivered, delivered.reservedMessageId)
+      const deliveredMsgId = emitUserPromptEntry(session, delivered, delivered.reservedMessageId)
+      if (delivered.item.origin?.kind === 'bot' && !delivered.item.origin.channelId) {
+        session.pendingResponseObligation = {
+          senderBotId: delivered.item.origin.botId,
+          ...(delivered.item.origin.botName ? { senderBotName: delivered.item.origin.botName } : {}),
+          ...(deliveredMsgId ? { inboundMessageId: deliveredMsgId } : {}),
+          ...(delivered.item.chain ? { chain: delivered.item.chain } : {}),
+          ...(session.activeLineage ? { lineage: session.activeLineage } : {}),
+          satisfied: false,
+          reminderCount: 0,
+        }
+        session.handle.setPersonaPrompt?.(
+          buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
+        )
+      } else if (currentExternal && !deliveredExternal) {
+        session.pendingResponseObligation = null
+        session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord())
+      }
       rememberDispatchedInboxId(delivered.inboxId)
       if (botsSettings.recordAiMetrics && session.activeLineage) {
         try {
@@ -6257,7 +6458,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         !closed && !session.disposed && !deletingBots.has(session.botId)
           ? (tryEnsureDb()?.getBot(session.botId) ?? null)
           : null
-      if (record?.parentBotId && !deletingBots.has(record.parentBotId)) {
+      const isChannelTurn = settledOrigin?.kind === 'bot' && Boolean(settledOrigin.channelId)
+      if (record?.parentBotId && isChannelTurn && !deletingBots.has(record.parentBotId)) {
         const parentId = record.parentBotId
         let replyText = settledReplyText.trim()
         let errorText = ''
@@ -6467,6 +6669,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       registerCommunicationBotTools(registry, {
         dispatchMessage: dispatchBotMessage,
+        respondToMessage: dispatchDirectResponse,
         postChannelMessage: dispatchChannelMessage,
         readChannel: readChannelForTool,
         notifyUser: deliverUserNotification,
@@ -6482,7 +6685,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const getProfileIdentity = options.getProfileIdentity ?? defaultBotProfileIdentity
-    const excludedSessionTools = latestRecord.parentBotId !== null ? new Set(['message_bot']) : undefined
     const toolSet = registry.buildSessionToolSet({
       botId: record.id,
       botName: () => session?.botName ?? record.name,
@@ -6491,7 +6693,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit: (event) => {
         if (session && !session.disposed) emit(session, event)
       },
-      ...(excludedSessionTools ? { excludeTools: excludedSessionTools } : {}),
     })
 
     const resolvedMcp = options.mcp ? await options.mcp.resolveBotMcpConfig(latestRecord.mcpServers) : null
@@ -6528,6 +6729,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             },
           }
         : {}),
+      beforeSettle: ({ outcome }) => {
+        if (!session || session.disposed || closed || deletingBots.has(session.botId) || session.manualAbortPending) {
+          if (session) session.pendingResponseObligation = null
+          return undefined
+        }
+        const obligation = session.pendingResponseObligation
+        if (!obligation) return undefined
+        if (outcome !== 'completed') {
+          session.pendingResponseObligation = null
+          return undefined
+        }
+        if (obligation.satisfied) return undefined
+        if (obligation.reminderCount >= maxDirectResponseReminders) {
+          log.warn('direct bot message turn settled without satisfying response obligation after max reminders', {
+            botId: session.botId,
+            senderBotId: obligation.senderBotId,
+            reminderCount: obligation.reminderCount,
+          })
+          session.pendingResponseObligation = null
+          return undefined
+        }
+        obligation.reminderCount++
+        return {
+          continueMessage: formatDirectResponseObligationReminder({
+            senderBotId: obligation.senderBotId,
+            senderBotName: obligation.senderBotName,
+            inboundMessageId: obligation.inboundMessageId,
+            attempt: obligation.reminderCount,
+            maxAttempts: maxDirectResponseReminders,
+          }),
+          customType: 'direct-bot-response-reminder',
+        }
+      },
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
         const callStartedAt = now()
@@ -6553,13 +6787,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           checkCommunicationPolicy: (commCall) => {
             if (commCall.toolName === 'message_bot') {
               const allBots = ensureDb().listBots()
-              const sender = allBots.find((b) => b.id === session!.botId)
-              if (sender && sender.parentBotId !== null) {
-                return {
-                  reason:
-                    'Sub-bots cannot use message_bot. Use post_channel_message to communicate with members of your channel.',
-                }
-              }
               const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
               const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
               const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
@@ -6567,7 +6794,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               if (rawMention || rawTargetId.startsWith('@')) {
                 return {
                   reason:
-                    'message_bot is for top-level peer bots by botId only. Use post_channel_message for @<name> channel mentions.',
+                    'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
                 }
               }
               if (rawTargetId) {
@@ -6581,9 +6808,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   activeChain: session!.activeChain ?? null,
                   estimatedTokens: estimatePromptTokens(text),
                   originKind: 'bot',
+                  allowDirectContinuation: true,
                 })
                 if (!check.allowed) {
                   return { reason: check.reason }
+                }
+              }
+            } else if (commCall.toolName === 'respond_to_message') {
+              const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
+              const isNoResponse = args.noResponse === true
+              const obligation = session!.pendingResponseObligation
+              if (!isNoResponse && obligation && !obligation.satisfied) {
+                const text = typeof args.text === 'string' ? args.text : ''
+                const check = communicationGuard.evaluate({
+                  senderBotId: session!.botId,
+                  targetBotId: obligation.senderBotId,
+                  activeChain: obligation.chain ?? session!.activeChain ?? null,
+                  estimatedTokens: estimatePromptTokens(text),
+                  originKind: 'bot',
+                  allowDirectContinuation: true,
+                })
+                if (!check.allowed) {
+                  return {
+                    reason: `${check.reason} Call respond_to_message with { noResponse: true } to close this turn without replying.`,
+                  }
                 }
               }
             } else if (commCall.toolName === 'post_channel_message') {
@@ -6634,6 +6882,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   activeChain: session!.activeChain ?? null,
                   estimatedTokens: estimatePromptTokens(text),
                   originKind: 'bot',
+                  allowDirectContinuation: false,
                 })
                 if (!check.allowed) {
                   return { reason: check.reason }
@@ -6730,6 +6979,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeOrigin: undefined,
       activeChain: undefined,
       activeLineage: undefined,
+      pendingResponseObligation: null,
       activeTurnPromptText: '',
       activeTurnReplyText: '',
       activeTurnError: null,
@@ -6809,6 +7059,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     resolvedLive.delete(botId)
     if (resolved) {
       resolved.runToken++
+      resolved.pendingResponseObligation = null
       resolved.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(resolved)
       clearQueuedPrompts(botId, { session: resolved, purgeAllStates: true })
@@ -6828,6 +7079,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const started = await livePromise.catch(() => null)
       if (started && !started.disposed) {
         started.runToken++
+        started.pendingResponseObligation = null
         started.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(started)
         clearQueuedPrompts(botId, { session: started, purgeAllStates: true })
@@ -9056,6 +9308,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     registerCommunicationBotTools(sharedCatalog, {
       dispatchMessage: dispatchBotMessage,
+      respondToMessage: dispatchDirectResponse,
       postChannelMessage: dispatchChannelMessage,
       readChannel: readChannelForTool,
       notifyUser: deliverUserNotification,

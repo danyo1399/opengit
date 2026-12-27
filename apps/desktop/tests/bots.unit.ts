@@ -397,7 +397,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('<attachments-manifest>')
     expect(rendered).toContain('Document text is never auto-inlined unless it is a small plain-text file')
     expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')
-    expect(rendered).toContain('answer once directly in your response')
+    expect(rendered).toContain('respond_to_message')
+    expect(rendered).toContain('noResponse')
     expect(rendered).toContain('post_channel_message')
     expect(rendered).toContain('message_bot')
     expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
@@ -637,7 +638,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       'You are "Release Helper", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
     )
     expect(groupedSub).toContain(
-      'You are a sub-bot of "Release Bot" (id: bot-rel001). Use `post_channel_message`/`read_channel` only (never `message_bot`); settled turns append `bot.turn.settled` and wake your parent.',
+      'You are a sub-bot of "Release Bot" (id: bot-rel001). Direct-message only your parent (`message_bot`/`respond_to_message`); use `post_channel_message`/`read_channel` for channel communication.',
     )
     expect(parseBotAgentsMd(groupedSub)).toEqual({
       id: 'bot-sub222',
@@ -824,7 +825,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(messageBot.description).toMatch(/post_channel_message/i)
 
     const postChannel = toolOf('post_channel_message')
-    expect(postChannel.description).toMatch(/all channel members/i)
+    expect(postChannel.description).toMatch(/shared channel collaboration/i)
     expect(postChannel.description).toMatch(/read_channel/i)
 
     // Sub-bot tool details dropped from AGENTS.md live in agent-management tool metadata.
@@ -1513,6 +1514,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_attachment_add',
       'bot_attachment_delete',
       'message_bot',
+      'respond_to_message',
       'post_channel_message',
       'read_channel',
       'notify_user',
@@ -4590,9 +4592,11 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     parentId = parent.id
     childId = child.id
 
-    // Child settles -> triggers background dispatchSystemNotification -> enters createChatSession(parent).
+    // Channel-triggered child turn settles -> triggers background channel-settle wake -> enters createChatSession(parent).
     const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
-    await mgr.api.prompt(child.id, 'Work item')
+    await mgr.api.prompt(child.id, 'Work item', {
+      origin: { kind: 'bot', botId: parent.id, botName: parent.name, channelId: parent.id, channelSeq: 1 },
+    })
     await childSettled
     await onParentCreateEntered
 
@@ -4676,7 +4680,9 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     childId = child.id
 
     const childSettled = new Promise<void>((resolve) => childSettledWaiters.push(resolve))
-    await mgr.api.prompt(child.id, 'Finish work')
+    await mgr.api.prompt(child.id, 'Finish work', {
+      origin: { kind: 'bot', botId: parent.id, botName: parent.name, channelId: parent.id, channelSeq: 1 },
+    })
     await childSettled
     await onParentCreateEntered
 
