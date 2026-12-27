@@ -589,61 +589,67 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     granularity: 'hour' | 'day',
     bucketFrom: number,
     bucketToExclusive: number,
+    alias?: string,
   ): { clause: string; params: Array<string | number> } {
-    const conditions: string[] = ['granularity = ?', 'bucket_start >= ?', 'bucket_start < ?']
+    const col = (name: string) => (alias ? `${alias}.${name}` : name)
+    const conditions: string[] = [
+      `${col('granularity')} = ?`,
+      `${col('bucket_start')} >= ?`,
+      `${col('bucket_start')} < ?`,
+    ]
     const params: Array<string | number> = [granularity, Math.floor(bucketFrom), Math.floor(bucketToExclusive)]
 
     if (filter.botIds && filter.botIds.length > 0) {
       const cleanIds = [...new Set(filter.botIds.map((id) => id.trim()).filter(Boolean))]
       if (cleanIds.length > 0) {
-        conditions.push(`bot_id IN (${cleanIds.map(() => '?').join(', ')})`)
+        conditions.push(`${col('bot_id')} IN (${cleanIds.map(() => '?').join(', ')})`)
         params.push(...cleanIds)
       }
     }
     if (filter.childBotId?.trim()) {
-      conditions.push('bot_id = ?')
+      conditions.push(`${col('bot_id')} = ?`)
       params.push(filter.childBotId.trim())
     }
     if (filter.parentBotId?.trim()) {
-      conditions.push('parent_bot_id = ?')
+      conditions.push(`${col('parent_bot_id')} = ?`)
       params.push(filter.parentBotId.trim())
     }
     if (filter.provider?.trim()) {
-      conditions.push('provider = ?')
+      conditions.push(`${col('provider')} = ?`)
       params.push(filter.provider.trim())
     }
     if (filter.model?.trim()) {
-      conditions.push('model = ?')
+      conditions.push(`${col('model')} = ?`)
       params.push(filter.model.trim())
     }
     if (filter.api?.trim()) {
-      conditions.push('api = ?')
+      conditions.push(`${col('api')} = ?`)
       params.push(filter.api.trim())
     }
     if (filter.reasoningLevel?.trim()) {
-      conditions.push('reasoning_level = ?')
+      conditions.push(`${col('reasoning_level')} = ?`)
       params.push(filter.reasoningLevel.trim())
     }
     if (filter.source?.trim()) {
-      conditions.push('source = ?')
+      conditions.push(`${col('source')} = ?`)
       params.push(filter.source.trim())
     } else if (filter.includeHelpers === false) {
-      conditions.push("source = 'chat'")
+      conditions.push(`${col('source')} = 'chat'`)
     }
     if (filter.triggerKind) {
-      conditions.push('trigger_kind = ?')
+      conditions.push(`${col('trigger_kind')} = ?`)
       params.push(filter.triggerKind)
     }
     if (filter.causeKind) {
-      conditions.push('cause_kind = ?')
+      conditions.push(`${col('cause_kind')} = ?`)
       params.push(filter.causeKind)
     }
     if (typeof filter.delegationDepth === 'number' && Number.isFinite(filter.delegationDepth) && filter.delegationDepth >= 0) {
-      conditions.push('delegation_depth = ?')
+      conditions.push(`${col('delegation_depth')} = ?`)
       params.push(Math.floor(filter.delegationDepth))
     }
     if (typeof filter.minDelegationDepth === 'number' && Number.isFinite(filter.minDelegationDepth) && filter.minDelegationDepth >= 0) {
-      conditions.push('delegation_depth >= ?')
+      conditions.push(`${col('delegation_depth')} >= ?`)
       params.push(Math.floor(filter.minDelegationDepth))
     }
     return { clause: conditions.join(' AND '), params }
@@ -665,7 +671,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     }
     const alignedMinRaw = rollupGran === 'hour' ? floorToHourBucket(minRaw) : floorToDayBucket(minRaw)
     if (fromMs < alignedMinRaw) {
-      return { rawFrom: minRaw, useRollupsBeforeRaw: true, rollupToExclusive: alignedMinRaw }
+      return { rawFrom: minRaw, useRollupsBeforeRaw: true, rollupToExclusive: Math.min(alignedMinRaw, toMs + 1) }
     }
     return { rawFrom: fromMs, useRollupsBeforeRaw: false, rollupToExclusive: fromMs }
   }
@@ -693,7 +699,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     let abortCount = 0
     let retryExchangeCount = 0
     let directRootCostUsd = 0
+    let directRootRequestCount = 0
+    let directRootUnknownCostCount = 0
     let delegatedCostUsd = 0
+    let delegatedRequestCount = 0
+    let delegatedUnknownCostCount = 0
     let directRootTokens = 0
     let delegatedTokens = 0
     let maxDelegationDepth = 0
@@ -730,7 +740,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(CASE WHEN e.status = 'aborted' THEN 1 ELSE 0 END), 0) AS abort_count,
              COALESCE(SUM(CASE WHEN e.http_attempt_count > 1 THEN 1 ELSE 0 END), 0) AS retry_exchange_count,
              COALESCE(SUM(CASE WHEN e.delegation_depth = 0 AND e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS direct_root_cost_usd,
+             COALESCE(SUM(CASE WHEN e.delegation_depth = 0 THEN 1 ELSE 0 END), 0) AS direct_root_request_count,
+             COALESCE(SUM(CASE WHEN e.delegation_depth = 0 AND e.cost_source = 'unknown' THEN 1 ELSE 0 END), 0) AS direct_root_unknown_cost_count,
              COALESCE(SUM(CASE WHEN e.delegation_depth > 0 AND e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS delegated_cost_usd,
+             COALESCE(SUM(CASE WHEN e.delegation_depth > 0 THEN 1 ELSE 0 END), 0) AS delegated_request_count,
+             COALESCE(SUM(CASE WHEN e.delegation_depth > 0 AND e.cost_source = 'unknown' THEN 1 ELSE 0 END), 0) AS delegated_unknown_cost_count,
              COALESCE(SUM(CASE WHEN e.delegation_depth = 0 THEN e.total_tokens ELSE 0 END), 0) AS direct_root_tokens,
              COALESCE(SUM(CASE WHEN e.delegation_depth > 0 THEN e.total_tokens ELSE 0 END), 0) AS delegated_tokens,
              COALESCE(MAX(e.delegation_depth), 0) AS max_depth,
@@ -759,7 +773,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         abortCount += num(agg.abort_count)
         retryExchangeCount += num(agg.retry_exchange_count)
         directRootCostUsd += num(agg.direct_root_cost_usd)
+        directRootRequestCount += num(agg.direct_root_request_count)
+        directRootUnknownCostCount += num(agg.direct_root_unknown_cost_count)
         delegatedCostUsd += num(agg.delegated_cost_usd)
+        delegatedRequestCount += num(agg.delegated_request_count)
+        delegatedUnknownCostCount += num(agg.delegated_unknown_cost_count)
         directRootTokens += num(agg.direct_root_tokens)
         delegatedTokens += num(agg.delegated_tokens)
         maxDelegationDepth = Math.max(maxDelegationDepth, num(agg.max_depth))
@@ -836,7 +854,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
              COALESCE(SUM(aborted_count), 0) AS abort_count,
              COALESCE(SUM(retry_exchange_count), 0) AS retry_exchange_count,
              COALESCE(SUM(CASE WHEN delegation_depth = 0 THEN known_cost_usd ELSE 0 END), 0) AS direct_root_cost_usd,
+             COALESCE(SUM(CASE WHEN delegation_depth = 0 THEN exchange_count ELSE 0 END), 0) AS direct_root_request_count,
+             COALESCE(SUM(CASE WHEN delegation_depth = 0 THEN unknown_cost_count ELSE 0 END), 0) AS direct_root_unknown_cost_count,
              COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN known_cost_usd ELSE 0 END), 0) AS delegated_cost_usd,
+             COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN exchange_count ELSE 0 END), 0) AS delegated_request_count,
+             COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN unknown_cost_count ELSE 0 END), 0) AS delegated_unknown_cost_count,
              COALESCE(SUM(CASE WHEN delegation_depth = 0 THEN total_tokens ELSE 0 END), 0) AS direct_root_tokens,
              COALESCE(SUM(CASE WHEN delegation_depth > 0 THEN total_tokens ELSE 0 END), 0) AS delegated_tokens,
              COALESCE(MAX(delegation_depth), 0) AS max_depth
@@ -861,7 +883,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         abortCount += num(rAgg.abort_count)
         retryExchangeCount += num(rAgg.retry_exchange_count)
         directRootCostUsd += num(rAgg.direct_root_cost_usd)
+        directRootRequestCount += num(rAgg.direct_root_request_count)
+        directRootUnknownCostCount += num(rAgg.direct_root_unknown_cost_count)
         delegatedCostUsd += num(rAgg.delegated_cost_usd)
+        delegatedRequestCount += num(rAgg.delegated_request_count)
+        delegatedUnknownCostCount += num(rAgg.delegated_unknown_cost_count)
         directRootTokens += num(rAgg.direct_root_tokens)
         delegatedTokens += num(rAgg.delegated_tokens)
         maxDelegationDepth = Math.max(maxDelegationDepth, num(rAgg.max_depth))
@@ -923,7 +949,11 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       abortRate,
       retryRate,
       directRootCostUsd,
+      directRootRequestCount,
+      directRootUnknownCostCount,
       delegatedCostUsd,
+      delegatedRequestCount,
+      delegatedUnknownCostCount,
       delegatedCostShare,
       directRootTokens,
       delegatedTokens,
@@ -1094,7 +1124,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
     if (useRollupsBeforeRaw && fromMs < rollupToExclusive) {
       const bucketFrom = rollupGran === 'hour' ? floorToHourBucket(fromMs) : floorToDayBucket(fromMs)
-      const { clause, params } = buildRollupWhere(filter, rollupGran, bucketFrom, rollupToExclusive)
+      const { clause, params } = buildRollupWhere(filter, rollupGran, bucketFrom, rollupToExclusive, 'r')
       const rows = db
         .prepare(
           `SELECT
@@ -1166,6 +1196,8 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         directUnknownCostCount: number
         delegatedTokens: number
         delegatedKnownCostUsd: number
+        delegatedRequestCount: number
+        delegatedUnknownCostCount: number
         inputTokens: number
         cacheReadTokens: number
         cacheWriteTokens: number
@@ -1188,6 +1220,8 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           directUnknownCostCount: 0,
           delegatedTokens: 0,
           delegatedKnownCostUsd: 0,
+          delegatedRequestCount: 0,
+          delegatedUnknownCostCount: 0,
           inputTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
@@ -1246,19 +1280,15 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
 
       // Compute delegated (strict descendant) cost/tokens attributed to each delegating bot via trace trees,
       // counting each descendant exchange at most once per ancestor bot (no double counting).
-      const traceIdRows = db
-        .prepare(`SELECT DISTINCT e.trace_id FROM bot_ai_exchange_metrics e WHERE ${clause}`)
+      // Use a subquery rather than binding trace_id lists in JS to stay under SQLite's bind-variable cap.
+      const turns = db
+        .prepare(
+          `SELECT turn_id, trace_id, parent_turn_id, bot_id, bot_name
+           FROM bot_turns
+           WHERE trace_id IN (SELECT DISTINCT e.trace_id FROM bot_ai_exchange_metrics e WHERE ${clause})`,
+        )
         .all(...params)
-      if (traceIdRows.length > 0) {
-        const traceIds = traceIdRows.map((r) => cleanStr(r.trace_id)).filter(Boolean)
-        const placeholders = traceIds.map(() => '?').join(', ')
-        const turns = db
-          .prepare(
-            `SELECT turn_id, trace_id, parent_turn_id, bot_id, bot_name
-             FROM bot_turns
-             WHERE trace_id IN (${placeholders})`,
-          )
-          .all(...traceIds)
+      if (turns.length > 0) {
         const turnById = new Map<string, { turnId: string; parentTurnId: string | null; botId: string; botName: string }>()
         for (const t of turns) {
           turnById.set(cleanStr(t.turn_id), {
@@ -1273,8 +1303,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           .prepare(
             `SELECT
                e.turn_id,
+               COUNT(*) AS request_count,
                COALESCE(SUM(e.total_tokens), 0) AS tokens,
-               COALESCE(SUM(CASE WHEN e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS cost_usd
+               COALESCE(SUM(CASE WHEN e.total_cost_usd IS NOT NULL THEN e.total_cost_usd ELSE 0 END), 0) AS cost_usd,
+               COALESCE(SUM(CASE WHEN e.cost_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_cost_count
              FROM bot_ai_exchange_metrics e
              WHERE ${clause}
              GROUP BY e.turn_id`,
@@ -1285,8 +1317,10 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           const turnId = cleanStr(row.turn_id)
           const turn = turnById.get(turnId)
           if (!turn || !turn.parentTurnId) continue
+          const reqs = num(row.request_count)
           const tokens = num(row.tokens)
           const costUsd = num(row.cost_usd)
+          const unknownReqs = num(row.unknown_cost_count)
           // Walk ancestors with cycle protection; attribute each descendant turn at most once per ancestor bot.
           const visitedTurns = new Set<string>([turnId])
           const creditedBots = new Set<string>([turn.botId])
@@ -1301,6 +1335,8 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
               if (botEntry) {
                 botEntry.delegatedTokens += tokens
                 botEntry.delegatedKnownCostUsd += costUsd
+                botEntry.delegatedRequestCount += reqs
+                botEntry.delegatedUnknownCostCount += unknownReqs
               }
             }
             cursor = anc.parentTurnId
@@ -1310,7 +1346,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     }
 
     if (useRollupsBeforeRaw && fromMs < rollupToExclusive) {
-      const { clause, params } = buildRollupWhere(filter, 'day', floorToDayBucket(fromMs), rollupToExclusive)
+      const { clause, params } = buildRollupWhere(filter, 'day', floorToDayBucket(fromMs), rollupToExclusive, 'r')
       const rollupRows = db
         .prepare(
           `SELECT
@@ -1362,8 +1398,12 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           directUnknownCostCount: entry.directUnknownCostCount,
           delegatedTokens: entry.delegatedTokens,
           delegatedKnownCostUsd: entry.delegatedKnownCostUsd,
+          delegatedRequestCount: entry.delegatedRequestCount,
+          delegatedUnknownCostCount: entry.delegatedUnknownCostCount,
           inclusiveTokens: entry.directTokens + entry.delegatedTokens,
           inclusiveKnownCostUsd: entry.directKnownCostUsd + entry.delegatedKnownCostUsd,
+          inclusiveRequestCount: entry.requestCount + entry.delegatedRequestCount,
+          inclusiveUnknownCostCount: entry.directUnknownCostCount + entry.delegatedUnknownCostCount,
           cacheHitRate: promptDenom > 0 ? entry.cacheReadTokens / promptDenom : null,
           avgLatencyMs: entry.requestCount > 0 ? entry.durationSum / entry.requestCount : null,
           errorRate: entry.requestCount > 0 ? entry.errorCount / entry.requestCount : null,
@@ -1718,7 +1758,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
     }
 
     if (useRollupsBeforeRaw && fromMs < rollupToExclusive) {
-      const { clause, params } = buildRollupWhere(filter, 'day', floorToDayBucket(fromMs), rollupToExclusive)
+      const { clause, params } = buildRollupWhere(filter, 'day', floorToDayBucket(fromMs), rollupToExclusive, 'r')
       const rows = db
         .prepare(
           `SELECT
@@ -2345,6 +2385,7 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
           directKnownCostUsd: dir?.knownCost ?? 0,
           directUnknownCostCount: dir?.unknownCount ?? 0,
           directEstimatedUsageCount: dir?.estCount ?? 0,
+          inclusiveExchangeCount: exList.length,
           inclusiveTokens: dir?.tokens ?? 0,
           inclusiveKnownCostUsd: dir?.knownCost ?? 0,
           inclusiveUnknownCostCount: dir?.unknownCount ?? 0,
@@ -2386,17 +2427,20 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       const computeInclusive = (node: BotMetricsTurnNode): void => {
         if (visitedForTotals.has(node.turnId)) return
         visitedForTotals.add(node.turnId)
+        let incExchanges = node.exchangeCount
         let incTokens = node.directTokens
         let incCost = node.directKnownCostUsd
         let incUnknown = node.directUnknownCostCount
         let incEst = node.directEstimatedUsageCount
         for (const child of node.children) {
           computeInclusive(child)
+          incExchanges += child.inclusiveExchangeCount
           incTokens += child.inclusiveTokens
           incCost += child.inclusiveKnownCostUsd
           incUnknown += child.inclusiveUnknownCostCount
           incEst += child.inclusiveEstimatedUsageCount
         }
+        node.inclusiveExchangeCount = incExchanges
         node.inclusiveTokens = incTokens
         node.inclusiveKnownCostUsd = incCost
         node.inclusiveUnknownCostCount = incUnknown

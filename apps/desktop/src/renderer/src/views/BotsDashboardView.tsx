@@ -410,7 +410,7 @@ function TurnTreeNode({
             {formatUsdCost(node.inclusiveKnownCostUsd, {
               hasUnknown: node.inclusiveUnknownCostCount > 0,
               unknownCount: node.inclusiveUnknownCostCount,
-              totalCount: Math.max(1, node.exchangeCount),
+              totalCount: node.inclusiveExchangeCount,
             })}
           </span>
           <span>Exchanges: {node.exchangeCount}</span>
@@ -1272,15 +1272,24 @@ export function BotsDashboardView() {
                     delegatedValue={kpis.delegatedTokens}
                     label="Direct root versus delegated token share"
                   />
-                  <div className="og-bdash__legend">
-                    <span className="og-bdash__legend-item">
+                  <div className="og-bdash__legend" data-testid="bots-dashboard-share-legend">
+                    <span className="og-bdash__legend-item" data-testid="share-legend-root">
                       <span className="og-bdash__legend-swatch og-bdash__seg-0" aria-hidden />
-                      Root (depth 0): {formatTokenCount(kpis.directRootTokens)} tok · {formatUsdCost(kpis.directRootCostUsd)}
+                      Root (depth 0): {formatTokenCount(kpis.directRootTokens)} tok ·{' '}
+                      {formatUsdCost(kpis.directRootCostUsd, {
+                        hasUnknown: kpis.directRootUnknownCostCount > 0,
+                        unknownCount: kpis.directRootUnknownCostCount,
+                        totalCount: kpis.directRootRequestCount,
+                      })}
                     </span>
-                    <span className="og-bdash__legend-item">
+                    <span className="og-bdash__legend-item" data-testid="share-legend-delegated">
                       <span className="og-bdash__legend-swatch og-bdash__seg-2" aria-hidden />
                       Delegated (depth 1+): {formatTokenCount(kpis.delegatedTokens)} tok ·{' '}
-                      {formatUsdCost(kpis.delegatedCostUsd)}
+                      {formatUsdCost(kpis.delegatedCostUsd, {
+                        hasUnknown: kpis.delegatedUnknownCostCount > 0,
+                        unknownCount: kpis.delegatedUnknownCostCount,
+                        totalCount: kpis.delegatedRequestCount,
+                      })}
                     </span>
                   </div>
 
@@ -1337,6 +1346,7 @@ export function BotsDashboardView() {
                           <th className="og-bdash__num">Direct cost</th>
                           <th className="og-bdash__num">Delegated tok</th>
                           <th className="og-bdash__num">Inclusive tok</th>
+                          <th className="og-bdash__num">Inclusive cost</th>
                           <th className="og-bdash__num">Cache</th>
                           <th className="og-bdash__num">Err</th>
                         </tr>
@@ -1356,6 +1366,13 @@ export function BotsDashboardView() {
                             </td>
                             <td className="og-bdash__num">{formatTokenCount(row.delegatedTokens)}</td>
                             <td className="og-bdash__num">{formatTokenCount(row.inclusiveTokens)}</td>
+                            <td className="og-bdash__num">
+                              {formatUsdCost(row.inclusiveKnownCostUsd, {
+                                hasUnknown: row.inclusiveUnknownCostCount > 0,
+                                unknownCount: row.inclusiveUnknownCostCount,
+                                totalCount: row.inclusiveRequestCount,
+                              })}
+                            </td>
                             <td className="og-bdash__num">{formatMetricPercent(row.cacheHitRate)}</td>
                             <td className="og-bdash__num">{formatMetricPercent(row.errorRate)}</td>
                           </tr>

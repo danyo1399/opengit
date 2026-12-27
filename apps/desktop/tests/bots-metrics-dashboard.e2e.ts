@@ -403,14 +403,33 @@ describe('Bots AI usage/cost metrics and Bots Dashboard E2E', () => {
       expect(edgesText).toContain('Beta')
       expect(edgesText).toContain('SubWorker')
 
-      // Verify bot leaderboard shows direct vs delegated vs inclusive without double counting
+      // Verify Direct vs Delegated share legend shows Unknown (never fake $0.00) for unpriced stand-in model
+      const rootLegend = await page.getByTestId('share-legend-root').innerText()
+      const delegatedLegend = await page.getByTestId('share-legend-delegated').innerText()
+      expect(rootLegend).toContain('Unknown')
+      expect(rootLegend).not.toContain('$0.00')
+      expect(delegatedLegend).toContain('Unknown')
+      expect(delegatedLegend).not.toContain('$0.00')
+
+      // Verify bot leaderboard shows direct vs delegated vs inclusive (including Inclusive cost column) without double counting
       const leaderboardText = await page.getByTestId('bots-dashboard-bot-leaderboard').innerText()
+      expect(leaderboardText).toContain('Inclusive cost')
       expect(leaderboardText).toContain('Alpha')
       expect(leaderboardText).toContain('Beta')
       expect(leaderboardText).toContain('SubWorker')
 
-      // Verify filters (causeKind = bot_message) narrow KPIs and Reset restores full totals
+      // Verify filters (causeKind, model, parentBotId on 7d range where useRollupsBeforeRaw is true) narrow KPIs cleanly and Reset restores full totals
       const initialRequestsText = await page.getByTestId('kpi-requests-value').innerText()
+      await page.getByTestId('bots-dashboard-filter-model').selectOption('stand-in')
+      await page.getByTestId('bots-dashboard-filter-parent-bot').selectOption(alphaId)
+      await expect
+        .poll(() => page.getByTestId('kpi-requests-value').innerText())
+        .not.toBe(initialRequestsText)
+      await page.getByTestId('bots-dashboard-reset-filters').click()
+      await expect
+        .poll(() => page.getByTestId('kpi-requests-value').innerText())
+        .toBe(initialRequestsText)
+
       await page.getByTestId('bots-dashboard-filter-cause').selectOption('bot_message')
       await expect
         .poll(() => page.getByTestId('kpi-requests-value').innerText())

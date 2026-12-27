@@ -707,7 +707,11 @@ export interface BotMetricsKpiSummary {
   retryRate: number | null
   /** Direct root-turn (`delegationDepth === 0`) cost vs delegated (`delegationDepth > 0`) cost (exact partition). */
   directRootCostUsd: number
+  directRootRequestCount: number
+  directRootUnknownCostCount: number
   delegatedCostUsd: number
+  delegatedRequestCount: number
+  delegatedUnknownCostCount: number
   delegatedCostShare: number | null
   directRootTokens: number
   delegatedTokens: number
@@ -783,9 +787,13 @@ export interface BotMetricsBotLeaderboardRow {
   /** Downstream work triggered by this bot's delegations (descendants in traces). */
   delegatedTokens: number
   delegatedKnownCostUsd: number
+  delegatedRequestCount: number
+  delegatedUnknownCostCount: number
   /** Inclusive = direct + delegated (shown separately from direct so never double-counted). */
   inclusiveTokens: number
   inclusiveKnownCostUsd: number
+  inclusiveRequestCount: number
+  inclusiveUnknownCostCount: number
   cacheHitRate: number | null
   avgLatencyMs: number | null
   errorRate: number | null
@@ -951,6 +959,7 @@ export interface BotMetricsTurnNode {
   directUnknownCostCount: number
   directEstimatedUsageCount: number
   /** Inclusive totals = this turn's direct totals + all strict descendant turns (each turn counted once). */
+  inclusiveExchangeCount: number
   inclusiveTokens: number
   inclusiveKnownCostUsd: number
   inclusiveUnknownCostCount: number

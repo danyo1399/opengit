@@ -15,6 +15,7 @@ import {
   classifyMetricErrorCategory,
   createChildQueuedLineage,
   createRootLineage,
+  formatUsdCost,
   materializeTurnLineage,
   normalizeExchangeUsageAndCost,
   parseBotQueuedLineage,
@@ -556,26 +557,71 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
     expect(dash.edges[0].causeKind).toBe('bot_message')
     expect(dash.edges[0].totalTokens).toBe(700)
 
+    // Direct vs delegated request/unknown-cost metadata prevents fake $0 on unpriced models
+    expect(dash.kpis.directRootRequestCount).toBe(1)
+    expect(dash.kpis.directRootUnknownCostCount).toBe(0)
+    expect(dash.kpis.delegatedRequestCount).toBe(1)
+    expect(dash.kpis.delegatedUnknownCostCount).toBe(1)
+    expect(
+      formatUsdCost(dash.kpis.delegatedCostUsd, {
+        hasUnknown: dash.kpis.delegatedUnknownCostCount > 0,
+        unknownCount: dash.kpis.delegatedUnknownCostCount,
+        totalCount: dash.kpis.delegatedRequestCount,
+      }),
+    ).toBe('Unknown')
+
     // Bot leaderboard: Alpha direct=1700, delegated=700, inclusive=2400; Beta direct=700, delegated=0, inclusive=700
     const alphaRow = dash.botLeaderboard.find((r) => r.botId === 'bot-aaaaaaaaaa')!
     const betaRow = dash.botLeaderboard.find((r) => r.botId === 'bot-bbbbbbbbbb')!
     expect(alphaRow.directTokens).toBe(1_700)
     expect(alphaRow.delegatedTokens).toBe(700)
     expect(alphaRow.inclusiveTokens).toBe(2_400)
+    expect(alphaRow.delegatedRequestCount).toBe(1)
+    expect(alphaRow.delegatedUnknownCostCount).toBe(1)
+    expect(alphaRow.inclusiveRequestCount).toBe(2)
+    expect(alphaRow.inclusiveUnknownCostCount).toBe(1)
+    expect(
+      formatUsdCost(alphaRow.inclusiveKnownCostUsd, {
+        hasUnknown: alphaRow.inclusiveUnknownCostCount > 0,
+        unknownCount: alphaRow.inclusiveUnknownCostCount,
+        totalCount: alphaRow.inclusiveRequestCount,
+      }),
+    ).toBe('$0.0062*')
     expect(betaRow.directTokens).toBe(700)
     expect(betaRow.delegatedTokens).toBe(0)
     expect(betaRow.inclusiveTokens).toBe(700)
+    expect(betaRow.inclusiveRequestCount).toBe(1)
+    expect(betaRow.inclusiveUnknownCostCount).toBe(1)
+    expect(
+      formatUsdCost(betaRow.inclusiveKnownCostUsd, {
+        hasUnknown: betaRow.inclusiveUnknownCostCount > 0,
+        unknownCount: betaRow.inclusiveUnknownCostCount,
+        totalCount: betaRow.inclusiveRequestCount,
+      }),
+    ).toBe('Unknown')
 
-    // Causation explorer trace detail verifies direct vs inclusive without double counting
+    // Causation explorer trace detail verifies direct vs inclusive without double counting,
+    // and inclusiveExchangeCount preserves partial-known cost formatting ($X* instead of Unknown)
     const detail = db.metrics.getTraceDetail(rootLineage.traceId)
     expect(detail).not.toBeNull()
     expect(detail!.roots).toHaveLength(1)
     expect(detail!.roots[0].directTokens).toBe(1_700)
     expect(detail!.roots[0].inclusiveTokens).toBe(2_400)
+    expect(detail!.roots[0].exchangeCount).toBe(1)
+    expect(detail!.roots[0].inclusiveExchangeCount).toBe(2)
+    expect(detail!.roots[0].inclusiveUnknownCostCount).toBe(1)
+    expect(
+      formatUsdCost(detail!.roots[0].inclusiveKnownCostUsd, {
+        hasUnknown: detail!.roots[0].inclusiveUnknownCostCount > 0,
+        unknownCount: detail!.roots[0].inclusiveUnknownCostCount,
+        totalCount: detail!.roots[0].inclusiveExchangeCount,
+      }),
+    ).toBe('$0.0062*')
     expect(detail!.roots[0].steerCount).toBe(1)
     expect(detail!.roots[0].children).toHaveLength(1)
     expect(detail!.roots[0].children[0].directTokens).toBe(700)
     expect(detail!.roots[0].children[0].inclusiveTokens).toBe(700)
+    expect(detail!.roots[0].children[0].inclusiveExchangeCount).toBe(1)
 
     // Filter test: includeHelpers = false excludes compaction exchange in 7-day range
     const withHelpers = db.metrics.queryDashboard({ from: now - 7 * 86_400_000, to: now, includeHelpers: true })
@@ -668,6 +714,153 @@ describe('bots.sqlite v21 -> v22 migration, indexes, idempotency, privacy, rollu
     expect(longDash.kpis.requestCount).toBe(2)
     expect(longDash.kpis.totalTokens).toBe(800)
     expect(longDash.kpis.knownCostUsd).toBeCloseTo(0.008, 6)
+  })
+
+  it('qualifies rollup filter columns in joined queries (model/parentBotId) and clamps rollupToExclusive to toMs + 1', () => {
+    const dir = makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    cleanups.push(() => db.close())
+
+    // Populate bots table so JOINs against bots expose bots.model and bots.parent_bot_id
+    db.insertBot({
+      id: 'bot-parent1111',
+      name: 'ParentBot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      about: 'Parent',
+      model: { provider: 'anthropic', id: 'claude-sonnet' },
+      reasoningEffort: null,
+      settings: { showThinkingAndTools: false },
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.insertBot({
+      id: 'bot-child22222',
+      name: 'ChildBot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      about: 'Child',
+      parentBotId: 'bot-parent1111',
+      model: { provider: 'openai', id: 'gpt-4o' },
+      reasoningEffort: null,
+      settings: { showThinkingAndTools: false },
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    const now = 1_800_000_000_000
+    const dayMs = 86_400_000
+    // Record two historical delegated exchanges (110 days ago and 95 days ago) plus a recent raw exchange (3 days ago).
+    const tsOldEarly = now - 110 * dayMs
+    const tsOldLate = now - 95 * dayMs
+    const tsRecent = now - 3 * dayMs
+
+    for (const [id, at, model, tokens, costSource, cost] of [
+      ['ex-hist-early', tsOldEarly, 'gpt-4o', 250, 'unknown', null],
+      ['ex-hist-late', tsOldLate, 'gpt-4o', 600, 'model_price', 0.006],
+      ['ex-recent-raw', tsRecent, 'claude-sonnet', 400, 'model_price', 0.004],
+    ] as const) {
+      const rootLin = createRootLineage({
+        botId: 'bot-parent1111',
+        botName: 'ParentBot',
+        causeKind: 'user_prompt',
+        triggerKind: 'user',
+        now: at,
+      })
+      const isChild = id !== 'ex-recent-raw'
+      db.metrics.recordExchangeMetric({
+        exchangeId: id,
+        botId: isChild ? 'bot-child22222' : 'bot-parent1111',
+        botName: isChild ? 'ChildBot' : 'ParentBot',
+        traceId: rootLin.traceId,
+        turnId: isChild ? `turn-child-${id}` : rootLin.turnId,
+        parentTurnId: isChild ? rootLin.turnId : null,
+        parentBotId: isChild ? 'bot-parent1111' : null,
+        causeKind: isChild ? 'bot_message' : 'user_prompt',
+        triggerKind: 'user',
+        delegationDepth: isChild ? 1 : 0,
+        source: 'chat',
+        provider: isChild ? 'openai' : 'anthropic',
+        model,
+        api: 'openai-completions',
+        reasoningLevel: 'off',
+        status: 'ok',
+        createdAt: at,
+        completedAt: at + 100,
+        durationMs: 100,
+        httpAttemptCount: 1,
+        messageCount: 1,
+        toolCount: 0,
+        inputTokens: tokens,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: tokens,
+        usageSource: 'provider',
+        inputCostUsd: cost,
+        outputCostUsd: cost !== null ? 0 : null,
+        cacheReadCostUsd: cost !== null ? 0 : null,
+        cacheWriteCostUsd: cost !== null ? 0 : null,
+        totalCostUsd: cost,
+        costSource,
+      })
+    }
+
+    // Prune raw rows older than 90 days -> ex-hist-early & ex-hist-late remain ONLY in rollups; ex-recent-raw stays in raw
+    const pruned = db.metrics.pruneMetrics({ now })
+    expect(pruned.rawExchanges).toBe(2)
+
+    // 1. Filtering by model AND parentBotId across a range where useRollupsBeforeRaw === true must NOT throw ambiguous column errors!
+    const filteredDash = db.metrics.queryDashboard({
+      from: now - 120 * dayMs,
+      to: now,
+      bucket: 'day',
+      model: 'gpt-4o',
+      parentBotId: 'bot-parent1111',
+    })
+    expect(filteredDash.kpis.usedRollups).toBe(true)
+    expect(filteredDash.kpis.requestCount).toBe(2)
+    expect(filteredDash.kpis.totalTokens).toBe(850)
+    expect(filteredDash.kpis.delegatedRequestCount).toBe(2)
+    expect(filteredDash.kpis.delegatedUnknownCostCount).toBe(1)
+    expect(filteredDash.botLeaderboard).toHaveLength(1)
+    expect(filteredDash.botLeaderboard[0].botId).toBe('bot-child22222')
+    expect(filteredDash.edges).toHaveLength(1)
+    expect(filteredDash.edges[0].parentBotId).toBe('bot-parent1111')
+    expect(filteredDash.edges[0].childBotId).toBe('bot-child22222')
+    expect(filteredDash.timeSeries.length).toBeGreaterThanOrEqual(2)
+
+    // 2. Historical custom window [now - 115d, now - 105d] ending strictly before tsOldLate (now - 95d) and alignedMinRaw (now - 3d):
+    // must include ONLY ex-hist-early (250 tok) and strictly exclude ex-hist-late (600 tok) and ex-recent-raw (400 tok)!
+    const boundedHist = db.metrics.queryDashboard({
+      from: now - 115 * dayMs,
+      to: now - 105 * dayMs,
+      bucket: 'day',
+      model: 'gpt-4o',
+      parentBotId: 'bot-parent1111',
+    })
+    expect(boundedHist.kpis.usedRollups).toBe(true)
+    expect(boundedHist.kpis.requestCount).toBe(1)
+    expect(boundedHist.kpis.totalTokens).toBe(250)
+    expect(boundedHist.kpis.delegatedRequestCount).toBe(1)
+    expect(boundedHist.kpis.delegatedUnknownCostCount).toBe(1)
+    expect(
+      formatUsdCost(boundedHist.kpis.delegatedCostUsd, {
+        hasUnknown: boundedHist.kpis.delegatedUnknownCostCount > 0,
+        unknownCount: boundedHist.kpis.delegatedUnknownCostCount,
+        totalCount: boundedHist.kpis.delegatedRequestCount,
+      }),
+    ).toBe('Unknown')
+    expect(boundedHist.timeSeries).toHaveLength(1)
+    expect(boundedHist.edges).toHaveLength(1)
+    expect(boundedHist.edges[0].totalTokens).toBe(250)
   })
 })
 
