@@ -14,6 +14,10 @@ import type {
   BotMetricsTraceDetail,
   BotMetricsTraceListQuery,
   BotMetricsTraceListResult,
+  BotSkillsMetricsDashboardData,
+  BotSkillsMetricsQuery,
+  BotToolsMetricsDashboardData,
+  BotToolsMetricsQuery,
 } from './botMetrics'
 import type {
   AddWorktreeOptions,
@@ -1169,6 +1173,10 @@ export interface BotsApi {
     traceId: string,
     options?: { includeHelpers?: boolean },
   ): Promise<BotMetricsTraceDetail | null>
+  /** Query aggregated per-tool usage, latency, outcomes, time series, and unused/offered-tool analytics. */
+  getToolsMetricsDashboard(query: BotToolsMetricsQuery): Promise<BotToolsMetricsDashboardData>
+  /** Query aggregated per-skill lookup, list_skills, script run, unresolved target, and never-used analytics. */
+  getSkillsMetricsDashboard(query: BotSkillsMetricsQuery): Promise<BotSkillsMetricsDashboardData>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

@@ -34,11 +34,17 @@ import type {
   AiExchangeCaptureRecord,
   AiExchangeTraceSink,
   AiReadOnlyTaskOptions,
+  AiToolCallCaptureRecord,
   CreateChatSessionOptions,
   SessionMcpConfig,
 } from './aiBackend'
 import type { BotAiExchangeAttempt, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
-import type { BotTurnLineage, ModelPricingRates } from '../shared/botMetrics'
+import {
+  extractOfferedToolNamesFromPayload,
+  normalizeOfferedToolNames,
+  type BotTurnLineage,
+  type ModelPricingRates,
+} from '../shared/botMetrics'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createMcpCliAdapter } from './mcpCli'
@@ -329,6 +335,15 @@ function emitTraceRecordSafely(sink: AiExchangeTraceSink, record: AiExchangeCapt
     }
   } catch (error) {
     log.debug('bot AI trace sink threw', { error })
+  }
+}
+
+function emitToolCallMetricSafely(sink: AiExchangeTraceSink, record: AiToolCallCaptureRecord): void {
+  if (!sink.recordToolCall) return
+  try {
+    sink.recordToolCall(record)
+  } catch (error) {
+    log.debug('bot tool call metric sink threw', { error })
   }
 }
 
@@ -1240,6 +1255,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       activeOrigin?: MessageOrigin | null
       activeLineage?: BotTurnLineage | null
       modelPricing?: ModelPricingRates | null
+      offeredTools?: string[]
     }
     interface HeldTraceCandidate {
       exchange: PendingTraceExchange
@@ -1248,11 +1264,22 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       status: BotAiExchangeStatus
       error: string | null
     }
+    interface PendingToolCallTrace {
+      toolCallId: string
+      toolName: string
+      startedAt: number
+      provider: string | null
+      model: string | null
+      api: string | null
+      reasoningLevel: string | null
+      activeLineage: BotTurnLineage | null
+    }
 
     let pendingChatExchange: PendingTraceExchange | null = null
     let chatRetryCandidate: HeldTraceCandidate | null = null
     let activeChatRetryExchange: PendingTraceExchange | null = null
     let pendingCompactionCandidate: HeldTraceCandidate | null = null
+    const pendingToolCalls = new Map<string, PendingToolCallTrace>()
     let readCurrentModelMeta: () => {
       provider: string | null
       model: string | null
@@ -1261,6 +1288,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionId: string | null
       modelPricing: ModelPricingRates | null
     } = () => ({ provider: null, model: null, api: null, reasoningLevel: null, sessionId: sessionOptions.sessionId ?? null, modelPricing: null })
+    let readCurrentActiveToolNames: () => string[] = () => []
 
     const traceEnabled = (): boolean => Boolean(traceSink && traceSink.isEnabled?.() !== false)
 
@@ -1298,6 +1326,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         ...(exchange.activeOrigin !== undefined ? { activeOrigin: exchange.activeOrigin } : {}),
         ...(exchange.activeLineage !== undefined ? { activeLineage: exchange.activeLineage } : {}),
         modelPricing: exchange.modelPricing ?? meta.modelPricing ?? null,
+        ...(exchange.offeredTools && exchange.offeredTools.length > 0 ? { offeredTools: exchange.offeredTools } : {}),
       })
     }
 
@@ -1355,6 +1384,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         activeOrigin,
         activeLineage,
         modelPricing: meta.modelPricing,
+        offeredTools: normalizeOfferedToolNames(readCurrentActiveToolNames()),
       }
       pendingChatExchange = created
       return created
@@ -1378,6 +1408,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             try {
               const target = pendingChatExchange ?? startPendingChatExchange(null)
               target.providerPayload = safeTraceClone(event.payload)
+              const payloadTools = extractOfferedToolNamesFromPayload(event.payload)
+              if (payloadTools.length > 0) {
+                target.offeredTools = payloadTools
+              } else if (!target.offeredTools || target.offeredTools.length === 0) {
+                target.offeredTools = normalizeOfferedToolNames(readCurrentActiveToolNames())
+              }
             } catch (error) {
               log.debug('bot trace before_provider_request capture failed', { error })
             }
@@ -1563,12 +1599,90 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           modelPricing: extractModelPricing(m),
         }
       }
+      readCurrentActiveToolNames = () => {
+        try {
+          return agent.getActiveToolNames()
+        } catch {
+          return []
+        }
+      }
 
-      // Observe session-level retry, settle, and compaction completion events to keep retries
-      // grouped onto one logical exchange and ensure aborted/errored calls always flush.
+      // Observe session-level retry, tool execution, settle, and compaction completion events to keep retries
+      // grouped onto one logical exchange and ensure aborted/errored calls and tool metrics always flush.
       unsubscribeInternalTrace = agent.subscribe((event) => {
         try {
-          if (event.type === 'auto_retry_start') {
+          if (event.type === 'tool_execution_start') {
+            if (traceEnabled()) {
+              const meta = readCurrentModelMeta()
+              let activeLineage: BotTurnLineage | null = null
+              try {
+                activeLineage = traceSink.getActiveLineage?.() ?? null
+              } catch {
+                activeLineage = null
+              }
+              pendingToolCalls.set(event.toolCallId, {
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                startedAt: Date.now(),
+                provider: meta.provider,
+                model: meta.model,
+                api: meta.api,
+                reasoningLevel: meta.reasoningLevel,
+                activeLineage,
+              })
+            }
+          } else if (event.type === 'tool_execution_end') {
+            const pending = pendingToolCalls.get(event.toolCallId)
+            pendingToolCalls.delete(event.toolCallId)
+            if (traceEnabled()) {
+              const completedAt = Date.now()
+              const startedAt = pending?.startedAt ?? completedAt
+              const rawDur = (event as { durationMs?: number }).durationMs
+              const durationMs =
+                typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur >= 0
+                  ? Math.round(rawDur)
+                  : Math.max(0, completedAt - startedAt)
+              const resultObj =
+                event.result && typeof event.result === 'object' && !Array.isArray(event.result)
+                  ? (event.result as Record<string, unknown>)
+                  : null
+              const resultDetails = resultObj?.details
+              const detRec =
+                resultDetails && typeof resultDetails === 'object' && !Array.isArray(resultDetails)
+                  ? (resultDetails as Record<string, unknown>)
+                  : null
+              const errorText = event.isError ? toolOutput(event.result) : null
+              const aborted =
+                detRec?.cancelled === true ||
+                detRec?.aborted === true ||
+                (event.isError && typeof errorText === 'string' && /^operation aborted\b/i.test(errorText.trim()))
+              const meta = pending ?? readCurrentModelMeta()
+              let activeLineage: BotTurnLineage | null = pending?.activeLineage ?? null
+              if (!activeLineage) {
+                try {
+                  activeLineage = traceSink.getActiveLineage?.() ?? null
+                } catch {
+                  activeLineage = null
+                }
+              }
+              emitToolCallMetricSafely(traceSink, {
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                startedAt,
+                completedAt,
+                durationMs,
+                isError: Boolean(event.isError),
+                aborted,
+                resultDetails,
+                errorText,
+                provider: meta.provider,
+                model: meta.model,
+                api: meta.api,
+                reasoningLevel: meta.reasoningLevel,
+                activeLineage,
+              })
+            }
+          } else if (event.type === 'auto_retry_start') {
             if (chatRetryCandidate) {
               const held = chatRetryCandidate
               chatRetryCandidate = null
@@ -1588,6 +1702,30 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
               activeChatRetryExchange = held.exchange
             }
           } else if (event.type === 'agent_settled') {
+            if (pendingToolCalls.size > 0) {
+              const settledAt = Date.now()
+              const leftovers = [...pendingToolCalls.values()]
+              pendingToolCalls.clear()
+              if (traceEnabled()) {
+                for (const item of leftovers) {
+                  emitToolCallMetricSafely(traceSink, {
+                    toolCallId: item.toolCallId,
+                    toolName: item.toolName,
+                    startedAt: item.startedAt,
+                    completedAt: settledAt,
+                    durationMs: Math.max(0, settledAt - item.startedAt),
+                    isError: true,
+                    aborted: Boolean(event.aborted),
+                    errorText: event.aborted ? 'Operation aborted' : 'Tool execution did not complete',
+                    provider: item.provider,
+                    model: item.model,
+                    api: item.api,
+                    reasoningLevel: item.reasoningLevel,
+                    activeLineage: item.activeLineage,
+                  })
+                }
+              }
+            }
             if (activeChatRetryExchange) {
               const abandoned = activeChatRetryExchange
               activeChatRetryExchange = null
@@ -2043,6 +2181,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       getToolInfo(toolName) {
         return readToolMetadata(toolName)
+      },
+      getActiveToolNames() {
+        return agent.getActiveToolNames()
       },
       dispose() {
         try {

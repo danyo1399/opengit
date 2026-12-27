@@ -40,11 +40,16 @@ import {
 } from '../shared/botAiExchanges'
 import {
   classifyMetricErrorCategory,
+  classifyToolErrorCategory,
   createChildQueuedLineage,
   createRootLineage,
+  extractSkillUsageMetrics,
+  isBotSkillUsageAction,
   materializeTurnLineage,
   normalizeExchangeUsageAndCost,
+  normalizeOfferedToolNames,
   parseBotQueuedLineage,
+  parseSkillToolCallInput,
   resolveAutoTimeBucket,
   sanitizeCauseRef,
   type BotMetricsDashboardData,
@@ -54,8 +59,15 @@ import {
   type BotMetricsTraceListResult,
   type BotQueuedLineage,
   type BotRootTriggerKind,
+  type BotSkillsMetricsDashboardData,
+  type BotSkillsMetricsQuery,
+  type BotToolCallStatus,
+  type BotToolMetricSource,
+  type BotToolsMetricsDashboardData,
+  type BotToolsMetricsQuery,
   type BotTurnCauseKind,
   type BotTurnLineage,
+  type ParsedSkillToolCallInput,
 } from '../shared/botMetrics'
 import {
   BOT_CHAT_HISTORY_FILENAME,
@@ -126,7 +138,7 @@ import {
   type SetBotAvatarImageInput,
   type UpdateBotInput,
 } from '../shared/bots'
-import { formatMcpToolLabel, normalizeBotMcpServerNames } from '../shared/mcp'
+import { formatMcpToolLabel, isMcpToolName, mcpServerNamespace, normalizeBotMcpServerNames } from '../shared/mcp'
 import type { DatabaseAlert } from '../shared/notifications'
 import {
   clampReasoningEffort,
@@ -140,7 +152,15 @@ import {
 } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents, BotsSettings, UserContextSettings } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
-import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiExchangeTraceSink, PreparedAttachments } from './aiBackend'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  AiExchangeTraceSink,
+  AiToolCallCaptureRecord,
+  PreparedAttachments,
+} from './aiBackend'
+import type { KnownBotToolDescriptor, OfferedToolSnapshotItem } from './botMetricsStore'
 import { prepareBotAiExchangeInsert } from './botAiTrace'
 import {
   BOTS_MIGRATIONS,
@@ -196,8 +216,11 @@ import {
 } from './botSubBots'
 import {
   BotToolRegistry,
+  classifyMcpToolMutating,
   defaultBotProfileIdentity,
   recordBotToolActivity,
+  SANDBOX_BUILTIN_TOOL_NAMES,
+  SANDBOX_MUTATING_TOOLS,
   type BotProfileIdentity,
   type BotToolCategory,
   type BotToolPolicyBlock,
@@ -268,6 +291,15 @@ interface ActiveSteerEntry extends PreparedDispatchPrompt {
   heartbeat: LeaseHeartbeat | null
 }
 
+interface PendingToolMetricMeta {
+  toolName: string
+  startedAt: number
+  preOutcome?: 'denied' | 'blocked'
+  blockReason?: string
+  skillInput?: ParsedSkillToolCallInput | null
+  recorded?: boolean
+}
+
 interface PendingBuiltinAudit {
   toolName: string
   toolLabel: string
@@ -323,6 +355,10 @@ interface LiveBotSession {
   runToken: number
   /** Active mutating built-in sandbox tool executions awaiting `tool_end` for activity logging. */
   pendingBuiltinAudit: Map<string, PendingBuiltinAudit>
+  /** Most recent chat exchange ID captured in the active turn (linked to tool call metrics). */
+  lastChatExchangeId: string | null
+  /** In-flight tool call metric metadata keyed by `toolCallId` (handles parallel calls, denials, blocks, and skill inputs). */
+  pendingToolMetrics: Map<string, PendingToolMetricMeta>
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
   /** True while an unmatched live compaction-start notice is awaiting a terminal compaction notice. */
@@ -1048,17 +1084,186 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }, 6 * 60 * 60 * 1_000)
   metricsPruneTimer.unref?.()
 
+  function classifyToolForMetrics(
+    session: LiveBotSession | null,
+    toolName: string,
+  ): { category: string; source: BotToolMetricSource; mutating: boolean | null } {
+    const entry = session?.registry.get(toolName) ?? options.toolCatalog?.get(toolName)
+    if (entry) {
+      return {
+        category: entry.category,
+        source: entry.kind === 'builtin' ? 'builtin' : 'custom',
+        mutating: entry.mutating,
+      }
+    }
+    if (isMcpToolName(toolName)) {
+      const mcpMeta = session?.handle.getToolInfo?.(toolName)
+      return {
+        category: 'mcp',
+        source: 'mcp',
+        mutating: classifyMcpToolMutating(toolName, mcpMeta),
+      }
+    }
+    if ((SANDBOX_BUILTIN_TOOL_NAMES as readonly string[]).includes(toolName)) {
+      return {
+        category: 'sandbox',
+        source: 'builtin',
+        mutating: (SANDBOX_MUTATING_TOOLS as readonly string[]).includes(toolName),
+      }
+    }
+    return { category: 'unknown', source: 'unknown', mutating: null }
+  }
+
+  function recordToolCallMetricForSession(
+    botId: string,
+    getBotName: () => string,
+    session: LiveBotSession | null,
+    capture: AiToolCallCaptureRecord,
+  ): void {
+    if (closed || !botsSettings.recordAiMetrics) return
+    try {
+      const store = tryEnsureDb()
+      if (!store) return
+      const pending = session?.pendingToolMetrics.get(capture.toolCallId)
+      if (pending?.recorded) return
+      if (pending) pending.recorded = true
+      session?.pendingToolMetrics.delete(capture.toolCallId)
+
+      const botName = getBotName().trim() || store.getBot(botId)?.name || botId
+      const lineage =
+        capture.activeLineage ??
+        session?.activeLineage ??
+        createRootLineage({
+          botId,
+          botName,
+          causeKind: 'user_prompt',
+          triggerKind: 'user',
+          now: capture.startedAt,
+        })
+      const callId = `${lineage.turnId}:${capture.toolCallId}`
+      const meta = classifyToolForMetrics(session, capture.toolName)
+
+      let status: BotToolCallStatus
+      if (pending?.preOutcome === 'denied') {
+        status = 'denied'
+      } else if (pending?.preOutcome === 'blocked') {
+        status = 'blocked'
+      } else if (capture.aborted) {
+        status = 'aborted'
+      } else if (capture.isError) {
+        status = 'error'
+      } else {
+        status = 'ok'
+      }
+
+      const errorCategory = classifyToolErrorCategory(
+        status,
+        pending?.blockReason ?? capture.errorText ?? null,
+        capture.resultDetails,
+      )
+      const activeModel = session?.handle.model
+      const provider = capture.provider?.trim() || activeModel?.provider || null
+      const model = capture.model?.trim() || activeModel?.id || null
+      const api = capture.api?.trim() || null
+      const reasoningLevel = capture.reasoningLevel?.trim() || session?.handle.reasoningEffort || null
+      const exchangeId = session?.lastChatExchangeId ?? null
+
+      const recResult = store.metrics.recordToolCallMetric({
+        callId,
+        exchangeId,
+        turnId: lineage.turnId,
+        traceId: lineage.traceId,
+        botId,
+        botName,
+        toolName: capture.toolName,
+        category: meta.category,
+        source: meta.source,
+        mutating: meta.mutating,
+        status,
+        errorCategory,
+        durationMs: capture.durationMs,
+        provider,
+        model,
+        api,
+        reasoningLevel,
+        causeKind: lineage.causeKind,
+        triggerKind: lineage.triggerKind,
+        delegationDepth: lineage.delegationDepth,
+        parentBotId: lineage.parentBotId ?? null,
+        createdAt: capture.startedAt,
+        completedAt: capture.completedAt,
+      })
+
+      let skillInserted = false
+      if (isBotSkillUsageAction(capture.toolName)) {
+        const extracted = extractSkillUsageMetrics({
+          toolName: capture.toolName,
+          toolStatus: status,
+          parsedInput: pending?.skillInput ?? null,
+          resultDetails: capture.resultDetails,
+          durationMs: capture.durationMs,
+        })
+        if (extracted) {
+          const skillRes = store.metrics.recordSkillUsageMetric({
+            eventId: callId,
+            callId,
+            exchangeId,
+            turnId: lineage.turnId,
+            traceId: lineage.traceId,
+            botId,
+            botName,
+            action: extracted.action,
+            skillId: extracted.skillId,
+            skillName: extracted.skillName,
+            targetKey: extracted.targetKey,
+            resolved: extracted.resolved,
+            queryFiltered: extracted.queryFiltered,
+            scriptName: extracted.scriptName,
+            scriptRuntime: extracted.scriptRuntime,
+            outcome: extracted.outcome,
+            durationMs: extracted.durationMs,
+            provider,
+            model,
+            api,
+            reasoningLevel,
+            causeKind: lineage.causeKind,
+            triggerKind: lineage.triggerKind,
+            delegationDepth: lineage.delegationDepth,
+            parentBotId: lineage.parentBotId ?? null,
+            createdAt: capture.startedAt,
+          })
+          skillInserted = skillRes.inserted
+        }
+      }
+
+      if (recResult.inserted || skillInserted) {
+        emitAppEvent('bots:metrics', {
+          botId,
+          traceId: lineage.traceId,
+          turnId: lineage.turnId,
+          at: capture.completedAt,
+        })
+      }
+    } catch (error) {
+      log.debug('failed to record bot tool/skill usage metric', { botId, toolName: capture.toolName, error })
+    }
+  }
+
   function createBotTraceSink(
     botId: string,
     getBotName: () => string,
     sessionId?: string | null,
     getActiveOrigin?: () => MessageOrigin | undefined,
     getActiveLineage?: () => BotTurnLineage | null | undefined,
+    getSession?: () => LiveBotSession | null,
   ): AiExchangeTraceSink {
     return {
       isEnabled: () => !closed && (botsSettings.recordAiExchanges || botsSettings.recordAiMetrics),
       getActiveOrigin: () => getActiveOrigin?.(),
       getActiveLineage: () => getActiveLineage?.() ?? null,
+      recordToolCall(capture) {
+        recordToolCallMetricForSession(botId, getBotName, getSession?.() ?? resolvedLive.get(botId) ?? null, capture)
+      },
       recordExchange(capture) {
         if (closed || (!botsSettings.recordAiExchanges && !botsSettings.recordAiMetrics)) return
         try {
@@ -1067,6 +1272,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           const botName = getBotName().trim() || store.getBot(botId)?.name || botId
           const effectiveSessionId = capture.sessionId ?? sessionId ?? null
           const exchangeId = randomUUID()
+          const liveSession = getSession?.() ?? resolvedLive.get(botId) ?? null
+          if (capture.source === 'chat' && liveSession && !liveSession.disposed) {
+            liveSession.lastChatExchangeId = exchangeId
+          }
           const capturedLineage = capture.activeLineage ?? getActiveLineage?.() ?? null
           const effectiveLineage: BotTurnLineage =
             capturedLineage ??
@@ -1205,6 +1414,40 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 costSource: normalized.costSource,
                 currency: normalized.currency,
               })
+              // Record per-turn offered tools snapshot for chat exchanges (bounded, sorted, deduplicated; no schemas/descriptions).
+              if ((capture.source || 'chat') === 'chat') {
+                const rawOffered =
+                  capture.offeredTools && capture.offeredTools.length > 0
+                    ? capture.offeredTools
+                    : normalizeOfferedToolNames(liveSession?.handle.getActiveToolNames?.() ?? [])
+                if (rawOffered.length > 0) {
+                  const snapshotItems: OfferedToolSnapshotItem[] = rawOffered.map((toolName) => {
+                    const meta = classifyToolForMetrics(liveSession, toolName)
+                    return {
+                      toolName,
+                      category: meta.category,
+                      source: meta.source,
+                      mutating: meta.mutating,
+                    }
+                  })
+                  store.metrics.recordTurnOfferedTools({
+                    turnId: effectiveLineage.turnId,
+                    traceId: effectiveLineage.traceId,
+                    botId,
+                    botName,
+                    tools: snapshotItems,
+                    provider: capture.provider?.trim() || null,
+                    model: capture.model?.trim() || null,
+                    api: capture.api?.trim() || null,
+                    reasoningLevel: capture.reasoningLevel?.trim() || null,
+                    causeKind: effectiveLineage.causeKind,
+                    triggerKind: effectiveLineage.triggerKind,
+                    delegationDepth: effectiveLineage.delegationDepth,
+                    parentBotId: effectiveLineage.parentBotId ?? null,
+                    createdAt: capture.createdAt,
+                  })
+                }
+              }
               // Standalone helper exchanges (not belonging to an actively tracked turn) finish immediately.
               if (!capturedLineage && recResult.inserted) {
                 store.metrics.finishTurn({
@@ -2400,6 +2643,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnReplyText = ''
     session.activeTurnError = null
     session.manualAbortPending = false
+    session.lastChatExchangeId = null
+    session.pendingToolMetrics.clear()
   }
 
   function applyPendingShellTool(session: LiveBotSession): void {
@@ -2604,6 +2849,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnReplyText = ''
     session.activeTurnError = null
     session.manualAbortPending = false
+    session.lastChatExchangeId = null
+    session.pendingToolMetrics.clear()
     rollbackStagedAttachments(session)
 
     if (botsSettings.recordAiMetrics) {
@@ -4617,6 +4864,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_start') {
       const idx = items.length - 1
       persistItemAt(session, idx, at)
+      if (!session.pendingToolMetrics.has(stamped.id)) {
+        session.pendingToolMetrics.set(stamped.id, {
+          toolName: stamped.name,
+          startedAt: at,
+        })
+      }
       if (botsSettings.recordAiMetrics && session.activeLineage) {
         try {
           tryEnsureDb()?.metrics.incrementTurnToolCalls(session.activeLineage.turnId, 1, at)
@@ -4631,6 +4884,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_end') {
       const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
       if (idx >= 0) persistItemAt(session, idx, at)
+      const pendingMetric = session.pendingToolMetrics.get(stamped.id)
+      if (pendingMetric && !pendingMetric.recorded) {
+        const toolItem = idx >= 0 ? items[idx] : undefined
+        const resolvedToolName =
+          pendingMetric.toolName || (toolItem?.kind === 'tool' ? toolItem.name : '')
+        if (resolvedToolName) {
+          recordToolCallMetricForSession(session.botId, () => session.botName, session, {
+            toolCallId: stamped.id,
+            toolName: resolvedToolName,
+            startedAt: pendingMetric.startedAt,
+            completedAt: at,
+            durationMs: stamped.durationMs ?? Math.max(0, at - pendingMetric.startedAt),
+            isError: Boolean(stamped.isError),
+            aborted: Boolean(
+              stamped.isError &&
+                typeof stamped.output === 'string' &&
+                /^operation aborted\b/i.test(stamped.output.trim()),
+            ),
+            errorText: stamped.isError ? stamped.output : null,
+            activeLineage: session.activeLineage ?? null,
+          })
+        }
+      }
       const builtinAudit = session.pendingBuiltinAudit.get(stamped.id)
       if (builtinAudit) {
         session.pendingBuiltinAudit.delete(stamped.id)
@@ -4922,6 +5198,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledReplyText = session.activeTurnReplyText
       const settledTurnError = session.activeTurnError
       const wasManualAbort = session.manualAbortPending
+      if (session.pendingToolMetrics.size > 0) {
+        const settledAt = event.at ?? now()
+        for (const [toolCallId, pending] of [...session.pendingToolMetrics.entries()]) {
+          if (pending.recorded) continue
+          recordToolCallMetricForSession(session.botId, () => session.botName, session, {
+            toolCallId,
+            toolName: pending.toolName,
+            startedAt: pending.startedAt,
+            completedAt: settledAt,
+            durationMs: Math.max(0, settledAt - pending.startedAt),
+            isError: true,
+            aborted: Boolean(event.aborted) && !pending.preOutcome,
+            errorText: pending.blockReason ?? (event.aborted ? 'Operation aborted' : 'Tool did not complete'),
+            activeLineage: settledLineage,
+          })
+        }
+      }
       if (botsSettings.recordAiMetrics && settledLineage) {
         try {
           const finAt = event.at ?? now()
@@ -5390,6 +5683,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         record.id,
         () => session?.activeOrigin,
         () => session?.activeLineage,
+        () => session ?? resolvedLive.get(record.id) ?? null,
       ),
       ...(resolvedMcp
         ? {
@@ -5404,6 +5698,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         : {}),
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
+        const callStartedAt = now()
+        const skillInput = parseSkillToolCallInput(call.toolName, call.input)
+        const pendingMeta: PendingToolMetricMeta = {
+          toolName: call.toolName,
+          startedAt: callStartedAt,
+          ...(skillInput ? { skillInput } : {}),
+        }
+        session.pendingToolMetrics.set(call.toolCallId, pendingMeta)
         const usage = communicationGuard.getUsage(session.botId)
         const mcpMetadata = session.handle.getToolInfo?.(call.toolName)
         const policy = registry.evaluatePolicy(call.toolName, call.input, {
@@ -5458,6 +5760,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           },
         })
         if (policy.decision === 'block') {
+          pendingMeta.preOutcome = 'blocked'
+          pendingMeta.blockReason = policy.reason
           return { block: true, reason: policy.reason }
         }
         const entry = registry.get(call.toolName)
@@ -5473,6 +5777,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ensureDb().setToolApproval(session.botId, call.toolName, 'always', Date.now())
           }
           if (answer === 'deny') {
+            pendingMeta.preOutcome = 'denied'
+            pendingMeta.blockReason = 'The user did not allow this.'
             return { block: true, reason: 'The user did not allow this.' }
           }
         }
@@ -5529,6 +5835,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeTurnUserMessageId: null,
       runToken: 0,
       pendingBuiltinAudit: new Map(),
+      lastChatExchangeId: null,
+      pendingToolMetrics: new Map(),
       compacting: false,
       hasPendingCompactionStart: false,
       compactionTerminalEmitted: false,
@@ -7368,6 +7676,188 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = tryEnsureDb()
       if (!store) return null
       return store.metrics.getTraceDetail(traceId, opts)
+    },
+
+    async getToolsMetricsDashboard(query: BotToolsMetricsQuery): Promise<BotToolsMetricsDashboardData> {
+      const store = tryEnsureDb()
+      const nowMs = now()
+      const fromMs = Math.floor(Math.min(query.from, query.to))
+      const toMs = Math.floor(Math.max(query.from, query.to))
+      const resolvedBucket = resolveAutoTimeBucket(fromMs, toMs, query.bucket ?? 'auto')
+      if (!store) {
+        return {
+          degraded: true,
+          degradedMessage: degradedState ? degradedErrorMessage(degradedState) : 'Bots database is unavailable.',
+          recordingEnabled: botsSettings.recordAiMetrics,
+          resolvedBucket,
+          groupBy: query.groupBy ?? 'tool',
+          kpis: {
+            totalCalls: 0,
+            distinctToolsUsed: 0,
+            distinctToolsOffered: 0,
+            turnCount: 0,
+            callsPerTurn: null,
+            okCount: 0,
+            errorCount: 0,
+            deniedCount: 0,
+            blockedCount: 0,
+            abortedCount: 0,
+            errorRate: null,
+            deniedRate: null,
+            errorDeniedRate: null,
+            avgDurationMs: null,
+            p95DurationMs: null,
+            offeredNeverCalledCount: 0,
+            offeredNotCalledInRangeCount: 0,
+            notOfferedCount: 0,
+            allTimeNeverCalledCount: 0,
+            usedRollups: false,
+          },
+          comparison: null,
+          timeSeries: [],
+          tools: [],
+          unused: {
+            offeredNotCalledInRange: [],
+            offeredNeverCalledAllTime: [],
+            notOfferedInRange: [],
+            neverCalledAllTime: [],
+          },
+          categories: [],
+          filterOptions: {
+            bots: [],
+            providers: [],
+            models: [],
+            apis: [],
+            reasoningLevels: [],
+            sources: [],
+            triggerKinds: [],
+            causeKinds: [],
+            maxDelegationDepth: 0,
+          },
+          generatedAt: nowMs,
+        }
+      }
+
+      const knownMap = new Map<string, KnownBotToolDescriptor>()
+      for (const name of SANDBOX_BUILTIN_TOOL_NAMES) {
+        knownMap.set(name, {
+          toolName: name,
+          category: 'sandbox',
+          source: 'builtin',
+          mutating: (SANDBOX_MUTATING_TOOLS as readonly string[]).includes(name),
+        })
+      }
+      if (options.toolCatalog) {
+        for (const entry of options.toolCatalog.list({ botEligible: true })) {
+          knownMap.set(entry.name, {
+            toolName: entry.name,
+            category: entry.category,
+            source: entry.kind === 'builtin' ? 'builtin' : 'custom',
+            mutating: entry.mutating,
+          })
+        }
+      }
+      for (const live of resolvedLive.values()) {
+        for (const entry of live.registry.list({ botEligible: true })) {
+          if (!knownMap.has(entry.name)) {
+            knownMap.set(entry.name, {
+              toolName: entry.name,
+              category: entry.category,
+              source: entry.kind === 'builtin' ? 'builtin' : 'custom',
+              mutating: entry.mutating,
+            })
+          }
+        }
+      }
+      if (options.mcp) {
+        try {
+          const mcpList = await options.mcp.list({ probe: false })
+          for (const srv of mcpList.servers) {
+            const ns = mcpServerNamespace(srv.name)
+            for (const rawTool of srv.status.tools ?? []) {
+              const fullName = rawTool.startsWith('mcp__') ? rawTool : `${ns}__${rawTool}`
+              if (!knownMap.has(fullName)) {
+                knownMap.set(fullName, {
+                  toolName: fullName,
+                  category: 'mcp',
+                  source: 'mcp',
+                  mutating: null,
+                })
+              }
+            }
+          }
+        } catch {
+          // Best-effort MCP catalog enrichment.
+        }
+      }
+
+      return store.metrics.queryToolsDashboard(query, {
+        recordingEnabled: botsSettings.recordAiMetrics,
+        now: nowMs,
+        knownTools: [...knownMap.values()],
+      })
+    },
+
+    async getSkillsMetricsDashboard(query: BotSkillsMetricsQuery): Promise<BotSkillsMetricsDashboardData> {
+      const store = tryEnsureDb()
+      const nowMs = now()
+      const fromMs = Math.floor(Math.min(query.from, query.to))
+      const toMs = Math.floor(Math.max(query.from, query.to))
+      const resolvedBucket = resolveAutoTimeBucket(fromMs, toMs, query.bucket ?? 'auto')
+      if (!store) {
+        return {
+          degraded: true,
+          degradedMessage: degradedState ? degradedErrorMessage(degradedState) : 'Bots database is unavailable.',
+          recordingEnabled: botsSettings.recordAiMetrics,
+          resolvedBucket,
+          groupBy: query.groupBy ?? 'skill',
+          kpis: {
+            totalLookups: 0,
+            lookupHitCount: 0,
+            lookupMissCount: 0,
+            lookupErrorCount: 0,
+            lookupHitRate: null,
+            listSkillsCalls: 0,
+            listSkillsFilteredCalls: 0,
+            listSkillsRecentCalls: 0,
+            uniqueSkillsLookedUp: 0,
+            scriptRuns: 0,
+            scriptOkCount: 0,
+            scriptErrorCount: 0,
+            scriptTimedOutCount: 0,
+            scriptBlockedCount: 0,
+            scriptAbortedCount: 0,
+            skillManagementCalls: 0,
+            addSkillCalls: 0,
+            removeSkillCalls: 0,
+            savedSkillCount: 0,
+            savedSkillsNeverLookedUpCount: 0,
+            savedSkillsNotLookedUpInRangeCount: 0,
+            unresolvedTargetCount: 0,
+            usedRollups: false,
+          },
+          comparison: null,
+          timeSeries: [],
+          skills: [],
+          unresolvedTargets: [],
+          filterOptions: {
+            bots: [],
+            providers: [],
+            models: [],
+            apis: [],
+            reasoningLevels: [],
+            sources: [],
+            triggerKinds: [],
+            causeKinds: [],
+            maxDelegationDepth: 0,
+          },
+          generatedAt: nowMs,
+        }
+      }
+      return store.metrics.querySkillsDashboard(query, {
+        recordingEnabled: botsSettings.recordAiMetrics,
+        now: nowMs,
+      })
     },
   }
 

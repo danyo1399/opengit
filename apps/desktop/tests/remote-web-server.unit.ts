@@ -363,6 +363,12 @@ function makeMockBots(homeDir: string) {
       throw new Error('not implemented')
     }),
     getMetricsTraceDetail: vi.fn(async () => null),
+    getToolsMetricsDashboard: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
+    getSkillsMetricsDashboard: vi.fn(async () => {
+      throw new Error('not implemented')
+    }),
   }
 
   const mcp: Pick<McpApi, 'list'> = {

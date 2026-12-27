@@ -44,11 +44,31 @@ import {
   type BotMetricsTurnNode,
   type BotMetricUsageSource,
   type BotRootTriggerKind,
+  type BotSkillsMetricsDashboardData,
+  type BotSkillsMetricsQuery,
+  type BotToolsMetricsDashboardData,
+  type BotToolsMetricsQuery,
   type BotTurnCauseKind,
   type BotTurnStatus,
 } from '../shared/botMetrics'
+import {
+  createBotToolSkillMetricsSubStore,
+  type KnownBotToolDescriptor,
+  type OfferedToolSnapshotItem,
+  type RecordBotSkillUsageMetricInput,
+  type RecordBotToolCallMetricInput,
+  type RecordTurnOfferedToolsInput,
+} from './botToolSkillMetricsStore'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 import { redact } from './logFile'
+
+export type {
+  KnownBotToolDescriptor,
+  OfferedToolSnapshotItem,
+  RecordBotSkillUsageMetricInput,
+  RecordBotToolCallMetricInput,
+  RecordTurnOfferedToolsInput,
+}
 
 export interface StartBotTurnMetricInput {
   turnId: string
@@ -131,6 +151,11 @@ export interface PruneBotMetricsResult {
   rawTurns: number
   rawTraces: number
   rollups: number
+  rawToolCalls: number
+  rawOfferedTools: number
+  rawSkillUsage: number
+  toolRollups: number
+  skillRollups: number
 }
 
 export interface BotMetricsStore {
@@ -140,11 +165,26 @@ export interface BotMetricsStore {
   finishTurn(input: FinishBotTurnMetricInput): boolean
   markInterruptedTurns(nowMs?: number): number
   recordExchangeMetric(input: RecordBotExchangeMetricInput): { inserted: boolean }
+  recordToolCallMetric(input: RecordBotToolCallMetricInput): { inserted: boolean }
+  recordTurnOfferedTools(input: RecordTurnOfferedToolsInput): { insertedCount: number }
+  recordSkillUsageMetric(input: RecordBotSkillUsageMetricInput): { inserted: boolean }
   pruneMetrics(options?: PruneBotMetricsOptions): PruneBotMetricsResult
   queryDashboard(
     query: BotMetricsQuery,
     options?: { recordingEnabled?: boolean; now?: number },
   ): BotMetricsDashboardData
+  queryToolsDashboard(
+    query: BotToolsMetricsQuery,
+    options?: {
+      recordingEnabled?: boolean
+      now?: number
+      knownTools?: readonly KnownBotToolDescriptor[]
+    },
+  ): BotToolsMetricsDashboardData
+  querySkillsDashboard(
+    query: BotSkillsMetricsQuery,
+    options?: { recordingEnabled?: boolean; now?: number },
+  ): BotSkillsMetricsDashboardData
   listTraces(query: BotMetricsTraceListQuery): BotMetricsTraceListResult
   getTraceDetail(
     traceId: string,
@@ -1819,6 +1859,14 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       const id = cleanStr(r.bot_id)
       if (id && !botsMap.has(id)) botsMap.set(id, cleanStr(r.bot_name) || id)
     }
+    for (const r of db.prepare('SELECT DISTINCT bot_id, bot_name FROM bot_tool_call_metrics').all()) {
+      const id = cleanStr(r.bot_id)
+      if (id && !botsMap.has(id)) botsMap.set(id, cleanStr(r.bot_name) || id)
+    }
+    for (const r of db.prepare('SELECT DISTINCT bot_id, bot_name FROM bot_skill_usage_metrics').all()) {
+      const id = cleanStr(r.bot_id)
+      if (id && !botsMap.has(id)) botsMap.set(id, cleanStr(r.bot_name) || id)
+    }
 
     const collectDistinct = (col: string): string[] => {
       const set = new Set<string>()
@@ -1852,6 +1900,8 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       maxDelegationDepth: Math.max(maxRawDepth, maxRollupDepth),
     }
   }
+
+  const toolSkillStore = createBotToolSkillMetricsSubStore(db, queryFilterOptions)
 
   return {
     startTurn(input) {
@@ -2089,6 +2139,18 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
       })
     },
 
+    recordToolCallMetric(input) {
+      return toolSkillStore.recordToolCallMetric(input)
+    },
+
+    recordTurnOfferedTools(input) {
+      return toolSkillStore.recordTurnOfferedTools(input)
+    },
+
+    recordSkillUsageMetric(input) {
+      return toolSkillStore.recordSkillUsageMetric(input)
+    },
+
     pruneMetrics(options = {}) {
       const nowMs = Math.floor(options.now ?? Date.now())
       const rawRetentionMs = Math.max(0, Math.floor(options.rawRetentionMs ?? BOT_METRICS_RAW_RETENTION_MS))
@@ -2101,7 +2163,25 @@ export function createBotMetricsStore(db: SqliteDatabase): BotMetricsStore {
         const rawTurns = rawRetentionMs > 0 ? Number(stmtPruneRawTurns.run(rawCutoff).changes) : 0
         const rawTraces = rawRetentionMs > 0 ? Number(stmtPruneRawTraces.run(rawCutoff).changes) : 0
         const rollups = rollupRetentionMs > 0 ? Number(stmtPruneRollups.run(rollupCutoff).changes) : 0
-        return { rawExchanges, rawTurns, rawTraces, rollups }
+        const tsPruned = toolSkillStore.pruneInTx(rawCutoff, rollupCutoff, rawRetentionMs > 0, rollupRetentionMs > 0)
+        return { rawExchanges, rawTurns, rawTraces, rollups, ...tsPruned }
+      })
+    },
+
+    queryToolsDashboard(query, options = {}) {
+      return toolSkillStore.queryToolsDashboard(query, {
+        recordingEnabled: options.recordingEnabled,
+        now: options.now,
+        knownTools: options.knownTools,
+        filterOptions: queryFilterOptions(),
+      })
+    },
+
+    querySkillsDashboard(query, options = {}) {
+      return toolSkillStore.querySkillsDashboard(query, {
+        recordingEnabled: options.recordingEnabled,
+        now: options.now,
+        filterOptions: queryFilterOptions(),
       })
     },
 

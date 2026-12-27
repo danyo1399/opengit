@@ -266,6 +266,12 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
         throw new Error('not used')
       },
       getMetricsTraceDetail: async () => null,
+      getToolsMetricsDashboard: async () => {
+        throw new Error('not used')
+      },
+      getSkillsMetricsDashboard: async () => {
+        throw new Error('not used')
+      },
     }
 
     const server = createRemoteWebServer({

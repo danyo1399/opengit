@@ -653,6 +653,53 @@
   font-size: var(--font-size-sm);
 }
 
+.og-bdash__tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 16px 0;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-panel);
+  flex: none;
+}
+
+.og-bdash__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s var(--ease), border-color 0.12s var(--ease), background 0.12s var(--ease);
+}
+
+.og-bdash__tab:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+}
+
+.og-bdash__tab--active {
+  color: var(--text-strong);
+  border-bottom-color: var(--accent);
+}
+
+.og-bdash__tab-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.og-bdash__cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 @media (max-width: 960px) {
   .og-bdash__explorer {
     grid-template-columns: 1fr;

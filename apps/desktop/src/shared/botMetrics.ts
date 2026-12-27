@@ -6,6 +6,7 @@
  * main-process services, Desktop renderer, and tests.
  */
 import type { BotAiExchangeSource, BotAiExchangeStatus } from './botAiExchanges'
+import { formatMcpToolLabel, isMcpToolName, parseMcpToolName } from './mcp'
 import { generateUuidV7 } from './uuid'
 
 /** Default retention window for raw exchange/turn/trace metric rows (90 days). */
@@ -1085,4 +1086,849 @@ export function computePercentile(sortedValues: readonly number[], p: number): n
   const clamped = Math.max(0, Math.min(1, p))
   const idx = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil(clamped * sortedValues.length) - 1))
   return sortedValues[idx]
+}
+
+// ============================================================================
+// Tool & Skill Usage Analytics (Issue #162)
+// ============================================================================
+
+export const BOT_METRICS_MAX_TOOL_NAME_CHARS = 160
+export const BOT_METRICS_MAX_OFFERED_TOOLS_PER_TURN = 512
+export const BOT_METRICS_MAX_SKILL_NAME_CHARS = 128
+export const BOT_METRICS_MAX_SCRIPT_NAME_CHARS = 160
+
+export const BOT_TOOL_CALL_STATUSES = ['ok', 'error', 'denied', 'blocked', 'aborted'] as const
+export type BotToolCallStatus = (typeof BOT_TOOL_CALL_STATUSES)[number]
+
+export const BOT_TOOL_METRIC_SOURCES = ['builtin', 'custom', 'mcp', 'unknown'] as const
+export type BotToolMetricSource = (typeof BOT_TOOL_METRIC_SOURCES)[number]
+
+export const BOT_TOOL_SERIES_GROUP_BY_OPTIONS = ['tool', 'category', 'bot', 'outcome'] as const
+export type BotToolSeriesGroupBy = (typeof BOT_TOOL_SERIES_GROUP_BY_OPTIONS)[number]
+
+export const BOT_SKILL_USAGE_ACTIONS = [
+  'list_skills',
+  'get_skill',
+  'run_skill_script',
+  'add_skill',
+  'remove_skill',
+] as const
+export type BotSkillUsageAction = (typeof BOT_SKILL_USAGE_ACTIONS)[number]
+
+export const BOT_SKILL_USAGE_OUTCOMES = [
+  'found',
+  'not_found',
+  'ok',
+  'error',
+  'timedOut',
+  'blocked',
+  'denied',
+  'aborted',
+] as const
+export type BotSkillUsageOutcome = (typeof BOT_SKILL_USAGE_OUTCOMES)[number]
+
+export const BOT_SKILL_SERIES_GROUP_BY_OPTIONS = ['skill', 'bot', 'outcome'] as const
+export type BotSkillSeriesGroupBy = (typeof BOT_SKILL_SERIES_GROUP_BY_OPTIONS)[number]
+
+export const BOT_DASHBOARD_TABS = ['overview', 'tools', 'skills'] as const
+export type BotDashboardTab = (typeof BOT_DASHBOARD_TABS)[number]
+
+const VALID_TOOL_STATUS_SET: ReadonlySet<string> = new Set(BOT_TOOL_CALL_STATUSES)
+const VALID_TOOL_SOURCE_SET: ReadonlySet<string> = new Set(BOT_TOOL_METRIC_SOURCES)
+const VALID_SKILL_ACTION_SET: ReadonlySet<string> = new Set(BOT_SKILL_USAGE_ACTIONS)
+const VALID_SKILL_OUTCOME_SET: ReadonlySet<string> = new Set(BOT_SKILL_USAGE_OUTCOMES)
+
+export function isBotToolCallStatus(value: unknown): value is BotToolCallStatus {
+  return typeof value === 'string' && VALID_TOOL_STATUS_SET.has(value)
+}
+
+export function isBotToolMetricSource(value: unknown): value is BotToolMetricSource {
+  return typeof value === 'string' && VALID_TOOL_SOURCE_SET.has(value)
+}
+
+export function isBotSkillUsageAction(value: unknown): value is BotSkillUsageAction {
+  return typeof value === 'string' && VALID_SKILL_ACTION_SET.has(value)
+}
+
+export function isBotSkillUsageOutcome(value: unknown): value is BotSkillUsageOutcome {
+  return typeof value === 'string' && VALID_SKILL_OUTCOME_SET.has(value)
+}
+
+/** Normalize a tool name for metrics storage (trimmed, control-char-free, bounded). */
+export function normalizeMetricToolName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(CONTROL_CHARS_RE, '').trim()
+  if (!cleaned) return null
+  return cleaned.length > BOT_METRICS_MAX_TOOL_NAME_CHARS
+    ? cleaned.slice(0, BOT_METRICS_MAX_TOOL_NAME_CHARS)
+    : cleaned
+}
+
+/** Normalize, deduplicate, sort, and bound a list of offered tool names (no descriptions/schemas). */
+export function normalizeOfferedToolNames(
+  names: readonly unknown[] | null | undefined,
+  maxCount: number = BOT_METRICS_MAX_OFFERED_TOOLS_PER_TURN,
+): string[] {
+  if (!Array.isArray(names) || names.length === 0) return []
+  const seen = new Set<string>()
+  for (const raw of names) {
+    const normalized = normalizeMetricToolName(raw)
+    if (normalized) seen.add(normalized)
+  }
+  const sorted = [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const cap = Math.max(1, Math.floor(maxCount))
+  return sorted.length > cap ? sorted.slice(0, cap) : sorted
+}
+
+/**
+ * Extract only tool names from a provider request payload (`payload.tools`)
+ * without ever reading or copying tool descriptions, schemas, or prompts.
+ */
+export function extractOfferedToolNamesFromPayload(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return []
+  const rec = payload as Record<string, unknown>
+  const tools = rec.tools
+  if (!Array.isArray(tools) || tools.length === 0) return []
+  const names: string[] = []
+  for (const item of tools) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as Record<string, unknown>
+    if (typeof entry.name === 'string') {
+      names.push(entry.name)
+      continue
+    }
+    if (entry.function && typeof entry.function === 'object' && !Array.isArray(entry.function)) {
+      const fn = entry.function as Record<string, unknown>
+      if (typeof fn.name === 'string') {
+        names.push(fn.name)
+      }
+    }
+  }
+  return normalizeOfferedToolNames(names)
+}
+
+/**
+ * Classify a tool call error/block/denial into a strictly allowlisted bounded
+ * category token (never stores raw error payloads or sensitive arguments).
+ */
+export function classifyToolErrorCategory(
+  status: BotToolCallStatus,
+  errorText?: string | null,
+  details?: unknown,
+): string | null {
+  if (status === 'ok') return null
+  if (status === 'denied') return 'user_denied'
+  if (status === 'aborted') return 'aborted'
+
+  const lower = typeof errorText === 'string' ? errorText.toLowerCase() : ''
+
+  if (status === 'blocked') {
+    if (lower.includes('read-only') || lower.includes('readonly')) return 'read_only'
+    if (lower.includes('mcp') && (lower.includes('not enabled') || lower.includes('assigned'))) return 'mcp_unassigned'
+    if (lower.includes('depth') || lower.includes('budget') || lower.includes('cycle') || lower.includes('self')) {
+      return 'communication_limit'
+    }
+    if (lower.includes('not registered')) return 'unregistered_tool'
+    if (lower.includes('descendant') || lower.includes('permission') || lower.includes('not allowed')) {
+      return 'permission_denied'
+    }
+    return 'policy_blocked'
+  }
+
+  const det =
+    details && typeof details === 'object' && !Array.isArray(details)
+      ? (details as Record<string, unknown>)
+      : null
+  if (det) {
+    if (det.timedOut === true) return 'timeout'
+    if (det.cancelled === true || det.aborted === true) return 'aborted'
+    if (det.runtimeUnavailable === true) return 'runtime_unavailable'
+    if (det.concurrencyLimited === true) return 'concurrency_limit'
+    if (det.ambiguous === true) return 'ambiguous'
+    if (det.found === false) return 'not_found'
+  }
+
+  if (lower.includes('timed out') || lower.includes('timeout')) return 'timeout'
+  if (lower.includes('not found') || lower.includes('enoent') || lower.includes('does not exist')) return 'not_found'
+  if (lower.includes('ambiguous')) return 'ambiguous'
+  if (lower.includes('permission') || lower.includes('eacces') || lower.includes('eperm') || lower.includes('forbidden') || lower.includes('unauthorized')) {
+    return 'permission'
+  }
+  if (lower.includes('invalid') || lower.includes('provide ') || lower.includes('required') || /\bexpected\b/.test(lower)) {
+    return 'validation'
+  }
+  if (lower.includes('econnrefused') || lower.includes('fetch failed') || lower.includes('network')) {
+    return 'network'
+  }
+  if (lower.includes('abort') || lower.includes('cancel')) return 'aborted'
+  return 'execution_error'
+}
+
+/** Sanitize a skill slug/name snapshot for metrics (bounded, single-line, control-char-free). */
+export function sanitizeSkillMetricName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return null
+  return cleaned.length > BOT_METRICS_MAX_SKILL_NAME_CHARS
+    ? cleaned.slice(0, BOT_METRICS_MAX_SKILL_NAME_CHARS)
+    : cleaned
+}
+
+/** Sanitize a skill script filename/attachment identifier for metrics (basename only, bounded). */
+export function sanitizeSkillScriptFilename(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.replace(CONTROL_CHARS_RE, '').trim()
+  if (!trimmed) return null
+  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? trimmed
+  if (!base) return null
+  return base.length > BOT_METRICS_MAX_SCRIPT_NAME_CHARS
+    ? base.slice(0, BOT_METRICS_MAX_SCRIPT_NAME_CHARS)
+    : base
+}
+
+function parsePositiveSkillInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim())
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+
+/**
+ * Allowlisted in-memory metadata extracted from a skill tool invocation's arguments.
+ * Strictly omits search queries, skill descriptions, skill instructions, and script argv.
+ */
+export interface ParsedSkillToolCallInput {
+  action: BotSkillUsageAction
+  /** For `list_skills`: whether a non-empty `query` filter was passed (query text is never stored). */
+  queryFiltered?: boolean
+  /** Requested numeric skill id when parseable (for `get_skill`, `run_skill_script`, `remove_skill`). */
+  requestedSkillId?: number | null
+  /** Requested bounded skill slug/name when parseable. */
+  requestedSkillName?: string | null
+  /** Requested bounded script filename/id (for `run_skill_script` only; never argv/content). */
+  requestedScriptName?: string | null
+}
+
+/**
+ * Extract only allowlisted structural identifiers from a skill tool's arguments.
+ * Never retains query strings, skill descriptions, skill instructions, or script arguments.
+ */
+export function parseSkillToolCallInput(toolName: string, args: unknown): ParsedSkillToolCallInput | null {
+  if (!isBotSkillUsageAction(toolName)) return null
+  const rec = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+  switch (toolName) {
+    case 'list_skills': {
+      const hasQuery = typeof rec.query === 'string' && rec.query.trim().length > 0
+      return { action: 'list_skills', queryFiltered: hasQuery }
+    }
+    case 'get_skill':
+    case 'remove_skill': {
+      const requestedSkillId = parsePositiveSkillInt(rec.id)
+      const requestedSkillName = sanitizeSkillMetricName(rec.name)
+      return {
+        action: toolName,
+        requestedSkillId,
+        requestedSkillName,
+      }
+    }
+    case 'add_skill': {
+      const requestedSkillName = sanitizeSkillMetricName(rec.name)
+      return {
+        action: 'add_skill',
+        requestedSkillName,
+      }
+    }
+    case 'run_skill_script': {
+      const requestedSkillId =
+        typeof rec.skill === 'number'
+          ? parsePositiveSkillInt(rec.skill)
+          : typeof rec.skill === 'string' && /^\d+$/.test(rec.skill.trim())
+            ? parsePositiveSkillInt(rec.skill)
+            : null
+      const requestedSkillName =
+        typeof rec.skill === 'string' && !/^\d+$/.test(rec.skill.trim())
+          ? sanitizeSkillMetricName(rec.skill)
+          : null
+      const requestedScriptName = sanitizeSkillScriptFilename(rec.script)
+      return {
+        action: 'run_skill_script',
+        requestedSkillId,
+        requestedSkillName,
+        requestedScriptName,
+      }
+    }
+  }
+}
+
+export interface ExtractedSkillUsageMetrics {
+  action: BotSkillUsageAction
+  skillId: number | null
+  skillName: string | null
+  targetKey: string
+  resolved: boolean
+  queryFiltered: boolean | null
+  scriptName: string | null
+  scriptRuntime: string | null
+  outcome: BotSkillUsageOutcome
+  durationMs: number
+}
+
+const VALID_SCRIPT_RUNTIMES: ReadonlySet<string> = new Set(['bash', 'powershell', 'python', 'node'])
+
+/**
+ * Derive privacy-safe, allowlisted skill usage metrics from a completed skill tool call.
+ */
+export function extractSkillUsageMetrics(input: {
+  toolName: string
+  toolStatus: BotToolCallStatus
+  parsedInput?: ParsedSkillToolCallInput | null
+  resultDetails?: unknown
+  durationMs: number
+}): ExtractedSkillUsageMetrics | null {
+  if (!isBotSkillUsageAction(input.toolName)) return null
+  const action = input.toolName
+  const parsed = input.parsedInput ?? null
+  const det =
+    input.resultDetails && typeof input.resultDetails === 'object' && !Array.isArray(input.resultDetails)
+      ? (input.resultDetails as Record<string, unknown>)
+      : null
+  const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0))
+
+  if (action === 'list_skills') {
+    const outcome: BotSkillUsageOutcome =
+      input.toolStatus === 'ok'
+        ? 'ok'
+        : input.toolStatus === 'blocked' || input.toolStatus === 'denied' || input.toolStatus === 'aborted'
+          ? input.toolStatus
+          : 'error'
+    return {
+      action,
+      skillId: null,
+      skillName: null,
+      targetKey: 'catalog',
+      resolved: false,
+      queryFiltered: parsed?.queryFiltered ?? false,
+      scriptName: null,
+      scriptRuntime: null,
+      outcome,
+      durationMs,
+    }
+  }
+
+  if (action === 'get_skill') {
+    const skillObj =
+      det?.skill && typeof det.skill === 'object' && !Array.isArray(det.skill)
+        ? (det.skill as Record<string, unknown>)
+        : null
+    const resolvedId = parsePositiveSkillInt(skillObj?.id)
+    const resolvedName = sanitizeSkillMetricName(skillObj?.name)
+    if (input.toolStatus === 'ok' && det?.found === true && resolvedId !== null) {
+      return {
+        action,
+        skillId: resolvedId,
+        skillName: resolvedName ?? `skill-${resolvedId}`,
+        targetKey: `id:${resolvedId}`,
+        resolved: true,
+        queryFiltered: null,
+        scriptName: null,
+        scriptRuntime: null,
+        outcome: 'found',
+        durationMs,
+      }
+    }
+
+    const reqId = parsed?.requestedSkillId ?? null
+    const reqName = parsed?.requestedSkillName ?? null
+    const normalizedReqKey = reqName ? reqName.toLowerCase() : null
+
+    if (input.toolStatus === 'blocked' || input.toolStatus === 'denied' || input.toolStatus === 'aborted') {
+      return {
+        action,
+        skillId: reqId,
+        skillName: reqName ?? (reqId !== null ? `#${reqId}` : null),
+        targetKey: normalizedReqKey ? `miss:name:${normalizedReqKey}` : reqId !== null ? `miss:id:${reqId}` : 'unknown',
+        resolved: false,
+        queryFiltered: null,
+        scriptName: null,
+        scriptRuntime: null,
+        outcome: input.toolStatus,
+        durationMs,
+      }
+    }
+
+    const isNotFound = det?.found === false && det?.ambiguous !== true && (reqName !== null || reqId !== null)
+    const outcome: BotSkillUsageOutcome = isNotFound ? 'not_found' : 'error'
+    const targetKey = normalizedReqKey
+      ? `miss:name:${normalizedReqKey}`
+      : reqId !== null
+        ? `miss:id:${reqId}`
+        : 'invalid'
+    return {
+      action,
+      skillId: reqId,
+      skillName: reqName ?? (reqId !== null ? `#${reqId}` : null),
+      targetKey,
+      resolved: false,
+      queryFiltered: null,
+      scriptName: null,
+      scriptRuntime: null,
+      outcome,
+      durationMs,
+    }
+  }
+
+  if (action === 'run_skill_script') {
+    const resolvedId = parsePositiveSkillInt(det?.skillId)
+    const resolvedName = sanitizeSkillMetricName(det?.skillName)
+    const reqId = parsed?.requestedSkillId ?? null
+    const reqName = parsed?.requestedSkillName ?? null
+    const skillId = resolvedId ?? reqId
+    const skillName = resolvedName ?? reqName ?? (skillId !== null ? `#${skillId}` : null)
+    const resolved = resolvedId !== null
+    const targetKey = resolved
+      ? `id:${resolvedId}`
+      : skillName
+        ? `miss:name:${skillName.toLowerCase()}`
+        : skillId !== null
+          ? `miss:id:${skillId}`
+          : 'unknown'
+    const scriptName = sanitizeSkillScriptFilename(det?.scriptName) ?? parsed?.requestedScriptName ?? null
+    const scriptRuntime =
+      typeof det?.runtime === 'string' && VALID_SCRIPT_RUNTIMES.has(det.runtime) ? det.runtime : null
+    const detailDuration =
+      typeof det?.durationMs === 'number' && Number.isFinite(det.durationMs) && det.durationMs > 0
+        ? Math.round(det.durationMs)
+        : durationMs
+
+    let outcome: BotSkillUsageOutcome
+    if (input.toolStatus === 'blocked') {
+      outcome = 'blocked'
+    } else if (input.toolStatus === 'denied') {
+      outcome = 'denied'
+    } else if (det?.timedOut === true) {
+      outcome = 'timedOut'
+    } else if (input.toolStatus === 'aborted' || det?.cancelled === true) {
+      outcome = 'aborted'
+    } else if (det?.concurrencyLimited === true) {
+      outcome = 'blocked'
+    } else if (det?.found === false) {
+      outcome = 'not_found'
+    } else if (input.toolStatus === 'ok' && det?.ok !== false) {
+      outcome = 'ok'
+    } else {
+      outcome = 'error'
+    }
+
+    return {
+      action,
+      skillId,
+      skillName,
+      targetKey,
+      resolved,
+      queryFiltered: null,
+      scriptName,
+      scriptRuntime,
+      outcome,
+      durationMs: detailDuration,
+    }
+  }
+
+  // `add_skill` / `remove_skill`
+  const skillObj =
+    det?.skill && typeof det.skill === 'object' && !Array.isArray(det.skill)
+      ? (det.skill as Record<string, unknown>)
+      : null
+  const resolvedId = parsePositiveSkillInt(skillObj?.id)
+  const resolvedName = sanitizeSkillMetricName(skillObj?.name)
+  const reqId = parsed?.requestedSkillId ?? null
+  const reqName = parsed?.requestedSkillName ?? null
+  const skillId = resolvedId ?? reqId
+  const skillName = resolvedName ?? reqName ?? (skillId !== null ? `#${skillId}` : null)
+  const resolved = resolvedId !== null
+  const targetKey = resolved
+    ? `id:${resolvedId}`
+    : skillName
+      ? `name:${skillName.toLowerCase()}`
+      : skillId !== null
+        ? `id:${skillId}`
+        : 'unknown'
+  const outcome: BotSkillUsageOutcome =
+    input.toolStatus === 'ok'
+      ? 'ok'
+      : input.toolStatus === 'blocked' || input.toolStatus === 'denied' || input.toolStatus === 'aborted'
+        ? input.toolStatus
+        : action === 'remove_skill' && det?.removed === false && det?.ambiguous !== true && (reqName !== null || reqId !== null)
+          ? 'not_found'
+          : 'error'
+
+  return {
+    action,
+    skillId,
+    skillName,
+    targetKey,
+    resolved,
+    queryFiltered: null,
+    scriptName: null,
+    scriptRuntime: null,
+    outcome,
+    durationMs,
+  }
+}
+
+export function formatMetricToolDisplayName(toolName: string): { displayName: string; mcpServer: string | null } {
+  if (isMcpToolName(toolName)) {
+    const parsed = parseMcpToolName(toolName)
+    const mcpServer = parsed ? parsed.serverNamespace.replace(/^mcp__/, '') : 'mcp'
+    return {
+      displayName: formatMcpToolLabel(toolName),
+      mcpServer,
+    }
+  }
+  return { displayName: toolName, mcpServer: null }
+}
+
+export function formatToolStatusLabel(status: BotToolCallStatus | string): string {
+  switch (status) {
+    case 'ok':
+      return 'OK'
+    case 'error':
+      return 'Error'
+    case 'denied':
+      return 'Denied'
+    case 'blocked':
+      return 'Blocked'
+    case 'aborted':
+      return 'Aborted'
+    default:
+      return status
+  }
+}
+
+export function formatToolCategoryLabel(category: string): string {
+  switch (category) {
+    case 'sandbox':
+      return 'Sandbox'
+    case 'retrieval':
+      return 'Retrieval'
+    case 'communication':
+      return 'Communication'
+    case 'routines':
+      return 'Routines'
+    case 'jobs':
+      return 'Jobs'
+    case 'opengit-read':
+      return 'OpenGit Read'
+    case 'opengit-action':
+      return 'OpenGit Action'
+    case 'agent-management':
+      return 'Agent Mgmt'
+    case 'cli-agents':
+      return 'CLI Agents'
+    case 'mcp':
+      return 'MCP'
+    case 'unknown':
+      return 'Other'
+    default:
+      return category.replace(/[_-]+/g, ' ')
+  }
+}
+
+export function formatSkillOutcomeLabel(outcome: BotSkillUsageOutcome | string): string {
+  switch (outcome) {
+    case 'found':
+      return 'Found'
+    case 'not_found':
+      return 'Not found'
+    case 'ok':
+      return 'OK'
+    case 'error':
+      return 'Error'
+    case 'timedOut':
+      return 'Timed out'
+    case 'blocked':
+      return 'Blocked'
+    case 'denied':
+      return 'Denied'
+    case 'aborted':
+      return 'Aborted'
+    default:
+      return outcome
+  }
+}
+
+// ============================================================================
+// Tools & Skills Dashboard Query & Response DTOs
+// ============================================================================
+
+export interface BotToolsMetricsQuery extends BotMetricsFilter {
+  bucket?: BotMetricsTimeBucket
+  groupBy?: BotToolSeriesGroupBy
+  /** Optional category filter (e.g. `'sandbox'`, `'retrieval'`, `'mcp'`). */
+  category?: string | null
+  /** Optional exact tool name filter. */
+  toolName?: string | null
+  compare?: { mode: 'previous' } | { mode: 'custom'; from: number; to: number } | null
+}
+
+export interface BotToolsMetricsKpiSummary {
+  totalCalls: number
+  distinctToolsUsed: number
+  distinctToolsOffered: number
+  turnCount: number
+  callsPerTurn: number | null
+  okCount: number
+  errorCount: number
+  deniedCount: number
+  blockedCount: number
+  abortedCount: number
+  errorRate: number | null
+  deniedRate: number | null
+  errorDeniedRate: number | null
+  avgDurationMs: number | null
+  p95DurationMs: number | null
+  /** Tools offered in the selected range/bot selection with 0 calls since recording began. */
+  offeredNeverCalledCount: number
+  /** Tools offered in the selected range/bot selection with 0 calls in the selected range. */
+  offeredNotCalledInRangeCount: number
+  /** Known/previously-seen tools with 0 offered turns in the selected range/bot selection. */
+  notOfferedCount: number
+  /** Tools with 0 calls across all recorded metrics history. */
+  allTimeNeverCalledCount: number
+  usedRollups: boolean
+}
+
+export interface BotToolsMetricsComparison {
+  from: number
+  to: number
+  kpis: BotToolsMetricsKpiSummary
+  deltas: {
+    totalCalls: BotMetricsDelta
+    distinctToolsUsed: BotMetricsDelta
+    callsPerTurn: BotMetricsDelta
+    errorDeniedRate: BotMetricsDelta
+    avgDurationMs: BotMetricsDelta
+    p95DurationMs: BotMetricsDelta
+    offeredNeverCalledCount: BotMetricsDelta
+  }
+}
+
+export interface BotToolsTimeSeriesSegment {
+  key: string
+  label: string
+  callCount: number
+  okCount: number
+  errorCount: number
+  deniedCount: number
+  blockedCount: number
+  abortedCount: number
+}
+
+export interface BotToolsTimeSeriesBucket {
+  bucketStart: number
+  callCount: number
+  okCount: number
+  errorCount: number
+  deniedCount: number
+  blockedCount: number
+  abortedCount: number
+  segments: BotToolsTimeSeriesSegment[]
+}
+
+export interface BotToolsMetricsToolRow {
+  toolName: string
+  displayName: string
+  mcpServer: string | null
+  category: string
+  source: BotToolMetricSource
+  mutating: boolean | null
+  calls: number
+  okCount: number
+  errorCount: number
+  deniedCount: number
+  blockedCount: number
+  abortedCount: number
+  errorRate: number | null
+  errorDeniedRate: number | null
+  avgDurationMs: number | null
+  p95DurationMs: number | null
+  uniqueBots: number
+  offeredTurns: number
+  lastCalledAt: number | null
+  allTimeCalls: number
+  allTimeLastCalledAt: number | null
+  /** Offered in the selected range/bot selection and never called since recording began. */
+  offeredNeverCalled: boolean
+  /** Offered in the selected range/bot selection with 0 calls in the selected range. */
+  notCalledInRange: boolean
+  /** Zero calls across all recorded history (raw + rollups). */
+  neverCalledAllTime: boolean
+  /** Zero offered turns and zero calls in the selected range (unavailable/unconfigured/unassigned). */
+  notOfferedInRange: boolean
+  /** Optional retained exchange ID for drill-down into AI Request Inspector (no raw payloads stored). */
+  latestRetainedExchangeId: string | null
+  /** Optional bot ID associated with the most recent call for Activity log drill-down. */
+  latestBotId: string | null
+}
+
+export interface BotToolsUnusedSummary {
+  /** Tools offered in the selected range with zero calls in the selected range. */
+  offeredNotCalledInRange: BotToolsMetricsToolRow[]
+  /** Subset of offered tools with zero calls since metrics recording began. */
+  offeredNeverCalledAllTime: BotToolsMetricsToolRow[]
+  /** Known or previously-seen tools NOT offered in the selected range/bot selection. */
+  notOfferedInRange: BotToolsMetricsToolRow[]
+  /** All known/offered tools with zero calls since metrics recording began. */
+  neverCalledAllTime: BotToolsMetricsToolRow[]
+}
+
+export interface BotToolsMetricsDashboardData {
+  degraded: boolean
+  degradedMessage?: string | null
+  recordingEnabled: boolean
+  resolvedBucket: BotMetricsResolvedTimeBucket
+  groupBy: BotToolSeriesGroupBy
+  kpis: BotToolsMetricsKpiSummary
+  comparison: BotToolsMetricsComparison | null
+  timeSeries: BotToolsTimeSeriesBucket[]
+  tools: BotToolsMetricsToolRow[]
+  unused: BotToolsUnusedSummary
+  categories: string[]
+  filterOptions: BotMetricsFilterOptions
+  generatedAt: number
+}
+
+export interface BotSkillsMetricsQuery extends BotMetricsFilter {
+  bucket?: BotMetricsTimeBucket
+  groupBy?: BotSkillSeriesGroupBy
+  compare?: { mode: 'previous' } | { mode: 'custom'; from: number; to: number } | null
+}
+
+export interface BotSkillsMetricsKpiSummary {
+  /** Total `get_skill` lookup attempts in range. */
+  totalLookups: number
+  lookupHitCount: number
+  lookupMissCount: number
+  lookupErrorCount: number
+  lookupHitRate: number | null
+  listSkillsCalls: number
+  listSkillsFilteredCalls: number
+  listSkillsRecentCalls: number
+  /** Distinct saved skills successfully looked up in range. */
+  uniqueSkillsLookedUp: number
+  scriptRuns: number
+  scriptOkCount: number
+  scriptErrorCount: number
+  scriptTimedOutCount: number
+  scriptBlockedCount: number
+  scriptAbortedCount: number
+  skillManagementCalls: number
+  addSkillCalls: number
+  removeSkillCalls: number
+  savedSkillCount: number
+  /** Existing saved skills with zero lookups since recording began. */
+  savedSkillsNeverLookedUpCount: number
+  /** Existing saved skills with zero lookups in the selected range (but possibly looked up before). */
+  savedSkillsNotLookedUpInRangeCount: number
+  /** Distinct unresolved (`not_found`) lookup targets in range. */
+  unresolvedTargetCount: number
+  usedRollups: boolean
+}
+
+export interface BotSkillsMetricsComparison {
+  from: number
+  to: number
+  kpis: BotSkillsMetricsKpiSummary
+  deltas: {
+    totalLookups: BotMetricsDelta
+    listSkillsCalls: BotMetricsDelta
+    uniqueSkillsLookedUp: BotMetricsDelta
+    scriptRuns: BotMetricsDelta
+    lookupHitCount: BotMetricsDelta
+    lookupMissCount: BotMetricsDelta
+  }
+}
+
+export interface BotSkillsTimeSeriesSegment {
+  key: string
+  label: string
+  lookupCount: number
+  scriptRunCount: number
+  totalCount: number
+}
+
+export interface BotSkillsTimeSeriesBucket {
+  bucketStart: number
+  lookupCount: number
+  lookupHitCount: number
+  lookupMissCount: number
+  listSkillsCount: number
+  scriptRunCount: number
+  totalCount: number
+  segments: BotSkillsTimeSeriesSegment[]
+}
+
+export interface BotSkillsScriptBreakdownRow {
+  scriptName: string
+  runs: number
+  okCount: number
+  errorCount: number
+  timedOutCount: number
+  blockedCount: number
+  abortedCount: number
+  avgDurationMs: number | null
+}
+
+export interface BotSkillsMetricsSkillRow {
+  targetKey: string
+  skillId: number | null
+  skillName: string
+  botId: string | null
+  botName: string | null
+  /** True when the skill no longer exists in `bot_knowledge` (historical snapshot). */
+  deleted: boolean
+  lookups: number
+  uniqueBots: number
+  lastLookedUpAt: number | null
+  allTimeLookups: number
+  allTimeLastLookedUpAt: number | null
+  scriptRuns: number
+  scriptOkCount: number
+  scriptErrorCount: number
+  scriptTimedOutCount: number
+  scriptBlockedCount: number
+  scriptAbortedCount: number
+  avgScriptDurationMs: number | null
+  lastScriptRunAt: number | null
+  /** Zero lookups since metrics recording began. */
+  neverLookedUp: boolean
+  /** Zero lookups in the selected date range (whether or not looked up previously). */
+  notLookedUpInPeriod: boolean
+  scripts: BotSkillsScriptBreakdownRow[]
+}
+
+export interface BotSkillsUnresolvedTargetRow {
+  targetKey: string
+  targetLabel: string
+  skillId: number | null
+  skillName: string | null
+  missCount: number
+  uniqueBots: number
+  lastMissedAt: number
+}
+
+export interface BotSkillsMetricsDashboardData {
+  degraded: boolean
+  degradedMessage?: string | null
+  recordingEnabled: boolean
+  resolvedBucket: BotMetricsResolvedTimeBucket
+  groupBy: BotSkillSeriesGroupBy
+  kpis: BotSkillsMetricsKpiSummary
+  comparison: BotSkillsMetricsComparison | null
+  timeSeries: BotSkillsTimeSeriesBucket[]
+  skills: BotSkillsMetricsSkillRow[]
+  unresolvedTargets: BotSkillsUnresolvedTargetRow[]
+  filterOptions: BotMetricsFilterOptions
+  generatedAt: number
 }

@@ -315,7 +315,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 22
+export const BOTS_SCHEMA_VERSION = 23
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -2001,6 +2001,206 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       if (!hasColumn(db, 'bot_routine_runs', 'lineage_json')) {
         db.exec('ALTER TABLE bot_routine_runs ADD COLUMN lineage_json TEXT;')
       }
+    },
+  },
+  {
+    version: 23,
+    description:
+      'Add per-tool-call, per-turn offered-tool, and skill usage metrics tables, indexes, and hourly/daily rollups',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_tool_call_metrics (
+          call_id               TEXT PRIMARY KEY,
+          exchange_id           TEXT,
+          turn_id               TEXT NOT NULL,
+          trace_id              TEXT NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          tool_name             TEXT NOT NULL,
+          category              TEXT NOT NULL DEFAULT 'unknown',
+          source                TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('builtin', 'custom', 'mcp', 'unknown')),
+          mutating              INTEGER,
+          status                TEXT NOT NULL CHECK (status IN ('ok', 'error', 'denied', 'blocked', 'aborted')),
+          error_category        TEXT,
+          duration_ms           INTEGER NOT NULL DEFAULT 0,
+          provider              TEXT,
+          model                 TEXT,
+          api                   TEXT,
+          reasoning_level       TEXT,
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT,
+          created_at            INTEGER NOT NULL,
+          completed_at          INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_bot_created
+          ON bot_tool_call_metrics(bot_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_tool_created
+          ON bot_tool_call_metrics(tool_name, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_turn
+          ON bot_tool_call_metrics(turn_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_trace
+          ON bot_tool_call_metrics(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_created
+          ON bot_tool_call_metrics(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_calls_category_created
+          ON bot_tool_call_metrics(category, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_turn_offered_tools (
+          turn_id               TEXT NOT NULL,
+          tool_name             TEXT NOT NULL,
+          trace_id              TEXT NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          category              TEXT NOT NULL DEFAULT 'unknown',
+          source                TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('builtin', 'custom', 'mcp', 'unknown')),
+          mutating              INTEGER,
+          provider              TEXT,
+          model                 TEXT,
+          api                   TEXT,
+          reasoning_level       TEXT,
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT,
+          created_at            INTEGER NOT NULL,
+          PRIMARY KEY (turn_id, tool_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_offered_tools_bot_created
+          ON bot_turn_offered_tools(bot_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_offered_tools_tool_created
+          ON bot_turn_offered_tools(tool_name, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_offered_tools_turn
+          ON bot_turn_offered_tools(turn_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_offered_tools_trace
+          ON bot_turn_offered_tools(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_offered_tools_created
+          ON bot_turn_offered_tools(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_tool_metrics_rollups (
+          granularity           TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
+          bucket_start          INTEGER NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          tool_name             TEXT NOT NULL,
+          category              TEXT NOT NULL DEFAULT 'unknown',
+          source                TEXT NOT NULL DEFAULT 'unknown',
+          mutating              INTEGER NOT NULL DEFAULT -1,
+          provider              TEXT NOT NULL DEFAULT '',
+          model                 TEXT NOT NULL DEFAULT '',
+          api                   TEXT NOT NULL DEFAULT '',
+          reasoning_level       TEXT NOT NULL DEFAULT '',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT NOT NULL DEFAULT '',
+          call_count            INTEGER NOT NULL DEFAULT 0,
+          ok_count              INTEGER NOT NULL DEFAULT 0,
+          error_count           INTEGER NOT NULL DEFAULT 0,
+          denied_count          INTEGER NOT NULL DEFAULT 0,
+          blocked_count         INTEGER NOT NULL DEFAULT 0,
+          aborted_count         INTEGER NOT NULL DEFAULT 0,
+          duration_ms_sum       INTEGER NOT NULL DEFAULT 0,
+          duration_ms_max       INTEGER NOT NULL DEFAULT 0,
+          offered_turn_count    INTEGER NOT NULL DEFAULT 0,
+          last_called_at        INTEGER,
+          last_offered_at       INTEGER,
+          updated_at            INTEGER NOT NULL,
+          PRIMARY KEY (
+            granularity, bucket_start, bot_id, tool_name, category, source,
+            provider, model, api, reasoning_level, trigger_kind, cause_kind,
+            delegation_depth, parent_bot_id
+          )
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_rollups_gran_bucket
+          ON bot_tool_metrics_rollups(granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_rollups_tool_bucket
+          ON bot_tool_metrics_rollups(tool_name, granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_tool_rollups_bot_bucket
+          ON bot_tool_metrics_rollups(bot_id, granularity, bucket_start DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_skill_usage_metrics (
+          event_id              TEXT PRIMARY KEY,
+          call_id               TEXT,
+          exchange_id           TEXT,
+          turn_id               TEXT NOT NULL,
+          trace_id              TEXT NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          action                TEXT NOT NULL CHECK (action IN ('list_skills', 'get_skill', 'run_skill_script', 'add_skill', 'remove_skill')),
+          skill_id              INTEGER,
+          skill_name            TEXT,
+          target_key            TEXT NOT NULL DEFAULT '',
+          resolved              INTEGER NOT NULL DEFAULT 0,
+          query_filtered        INTEGER,
+          script_name           TEXT,
+          script_runtime        TEXT,
+          outcome               TEXT NOT NULL CHECK (outcome IN ('found', 'not_found', 'ok', 'error', 'timedOut', 'blocked', 'denied', 'aborted')),
+          duration_ms           INTEGER NOT NULL DEFAULT 0,
+          provider              TEXT,
+          model                 TEXT,
+          api                   TEXT,
+          reasoning_level       TEXT,
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT,
+          created_at            INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_bot_created
+          ON bot_skill_usage_metrics(bot_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_skill_created
+          ON bot_skill_usage_metrics(skill_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_target_created
+          ON bot_skill_usage_metrics(target_key, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_action_created
+          ON bot_skill_usage_metrics(action, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_turn
+          ON bot_skill_usage_metrics(turn_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_trace
+          ON bot_skill_usage_metrics(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_created
+          ON bot_skill_usage_metrics(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_skill_metrics_rollups (
+          granularity           TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
+          bucket_start          INTEGER NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          action                TEXT NOT NULL,
+          target_key            TEXT NOT NULL DEFAULT '',
+          skill_id              INTEGER NOT NULL DEFAULT 0,
+          skill_name            TEXT NOT NULL DEFAULT '',
+          resolved              INTEGER NOT NULL DEFAULT 0,
+          script_name           TEXT NOT NULL DEFAULT '',
+          outcome               TEXT NOT NULL,
+          query_filtered        INTEGER NOT NULL DEFAULT -1,
+          provider              TEXT NOT NULL DEFAULT '',
+          model                 TEXT NOT NULL DEFAULT '',
+          api                   TEXT NOT NULL DEFAULT '',
+          reasoning_level       TEXT NOT NULL DEFAULT '',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT NOT NULL DEFAULT '',
+          event_count           INTEGER NOT NULL DEFAULT 0,
+          duration_ms_sum       INTEGER NOT NULL DEFAULT 0,
+          last_used_at          INTEGER NOT NULL DEFAULT 0,
+          updated_at            INTEGER NOT NULL,
+          PRIMARY KEY (
+            granularity, bucket_start, bot_id, action, target_key, resolved,
+            script_name, outcome, query_filtered, provider, model, api,
+            reasoning_level, trigger_kind, cause_kind, delegation_depth, parent_bot_id
+          )
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_rollups_gran_bucket
+          ON bot_skill_metrics_rollups(granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_rollups_bot_bucket
+          ON bot_skill_metrics_rollups(bot_id, granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_rollups_target
+          ON bot_skill_metrics_rollups(target_key, granularity, bucket_start DESC);
+      `)
     },
   },
 ]

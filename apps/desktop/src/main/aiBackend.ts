@@ -45,6 +45,29 @@ export interface AiExchangeCaptureRecord {
   activeLineage?: BotTurnLineage | null
   /** Known model catalog pricing rates (USD per 1M tokens), or null for unpriced/custom models. */
   modelPricing?: ModelPricingRates | null
+  /** Bounded, sorted, deduplicated tool names offered to the model for this request (no schemas/descriptions). */
+  offeredTools?: string[]
+}
+
+/** Read-only captured metadata for one bot-scoped tool execution (no arguments or raw outputs persisted). */
+export interface AiToolCallCaptureRecord {
+  toolCallId: string
+  toolName: string
+  startedAt: number
+  completedAt: number
+  durationMs: number
+  isError: boolean
+  /** True when the tool execution was aborted or cancelled. */
+  aborted?: boolean
+  /** In-memory structured details returned by the tool (used solely to extract allowlisted skill/error metadata; never persisted raw). */
+  resultDetails?: unknown
+  /** In-memory error summary (used solely to classify a bounded error category; never persisted raw). */
+  errorText?: string | null
+  provider?: string | null
+  model?: string | null
+  api?: string | null
+  reasoningLevel?: string | null
+  activeLineage?: BotTurnLineage | null
 }
 
 /** Optional read-only sink observing bot AI provider exchanges without altering requests or responses. */
@@ -57,6 +80,8 @@ export interface AiExchangeTraceSink {
   getActiveLineage?: () => BotTurnLineage | null | undefined
   /** Persist/record one completed logical exchange. Must never throw. */
   recordExchange: (record: AiExchangeCaptureRecord) => void | Promise<void>
+  /** Observe one completed/aborted/blocked bot tool call for lightweight metrics. Must never throw. */
+  recordToolCall?: (record: AiToolCallCaptureRecord) => void
 }
 
 /** A single-turn text (or vision) completion request (commit messages, stash messages, connection test, session naming, image descriptions). */
@@ -250,6 +275,8 @@ export interface AgentChatSessionHandle {
   reloadExtensions?(nextMcpConfig?: SessionMcpConfig): Promise<void>
   /** Inspect metadata (label, description, MCP annotations) for a currently registered tool. */
   getToolInfo?(toolName: string): AgentToolMetadata | undefined
+  /** Return the normalized list of currently active/offered tool names on this session. */
+  getActiveToolNames?(): string[]
   /** Release resources held by this session. */
   dispose(): void
 }

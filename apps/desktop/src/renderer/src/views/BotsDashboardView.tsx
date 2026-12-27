@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   BarChart3,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   Settings,
   Terminal,
+  Wrench,
 } from 'lucide-react'
 import {
   BOT_METRICS_DATE_PRESETS,
@@ -29,6 +31,7 @@ import {
   formatTokenCount,
   formatTriggerKindLabel,
   formatUsdCost,
+  type BotDashboardTab,
   type BotMetricsDashboardData,
   type BotMetricsDatePreset,
   type BotMetricsDelta,
@@ -40,10 +43,16 @@ import {
   type BotMetricsTraceListResult,
   type BotMetricsTurnNode,
   type BotRootTriggerKind,
+  type BotSkillSeriesGroupBy,
+  type BotSkillsMetricsDashboardData,
+  type BotToolSeriesGroupBy,
+  type BotToolsMetricsDashboardData,
   type BotTurnCauseKind,
 } from '@shared/botMetrics'
 import type { BotAiExchangeSource } from '@shared/botAiExchanges'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
+import { BotsDashboardSkillsTab } from '@renderer/components/bots/BotsDashboardSkillsTab'
+import { BotsDashboardToolsTab } from '@renderer/components/bots/BotsDashboardToolsTab'
 import { useApp } from '@renderer/state/appStore'
 import { useActivity } from '@renderer/state/activityStore'
 import { Button } from '@renderer/ui/Button'
@@ -468,11 +477,15 @@ function TurnTreeNode({
 }
 
 export function BotsDashboardView() {
+  const [activeTab, setActiveTab] = useState<BotDashboardTab>('overview')
   const [preset, setPreset] = useState<BotMetricsDatePreset>('7d')
   const [customFrom, setCustomFrom] = useState<string>(() => toDateInputValue(Date.now() - 7 * 86_400_000))
   const [customTo, setCustomTo] = useState<string>(() => toDateInputValue(Date.now()))
   const [bucket, setBucket] = useState<BotMetricsTimeBucket>('auto')
   const [groupBy, setGroupBy] = useState<BotMetricsSeriesGroupBy>('bot')
+  const [toolsGroupBy, setToolsGroupBy] = useState<BotToolSeriesGroupBy>('tool')
+  const [toolsCategoryFilter, setToolsCategoryFilter] = useState<string>('')
+  const [skillsGroupBy, setSkillsGroupBy] = useState<BotSkillSeriesGroupBy>('skill')
   const [seriesMetric, setSeriesMetric] = useState<'cost' | 'tokens'>('tokens')
   const [compareMode, setCompareMode] = useState<'none' | 'previous' | 'custom'>('none')
   const [compareFrom, setCompareFrom] = useState<string>(() => toDateInputValue(Date.now() - 14 * 86_400_000))
@@ -492,11 +505,15 @@ export function BotsDashboardView() {
   const [depthFilter, setDepthFilter] = useState<string>('')
 
   const [dashboard, setDashboard] = useState<BotMetricsDashboardData | null>(null)
+  const [toolsDashboard, setToolsDashboard] = useState<BotToolsMetricsDashboardData | null>(null)
+  const [skillsDashboard, setSkillsDashboard] = useState<BotSkillsMetricsDashboardData | null>(null)
   const [tracesResult, setTracesResult] = useState<BotMetricsTraceListResult | null>(null)
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null)
   const [traceDetail, setTraceDetail] = useState<BotMetricsTraceDetail | null>(null)
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(() => new Set())
   const [loading, setLoading] = useState<boolean>(true)
+  const [toolsLoading, setToolsLoading] = useState<boolean>(false)
+  const [skillsLoading, setSkillsLoading] = useState<boolean>(false)
   const [error, setError] = useState<string>('')
   const [refreshTick, setRefreshTick] = useState<number>(0)
 
@@ -612,6 +629,59 @@ export function BotsDashboardView() {
     void loadData()
   }, [loadData])
 
+  const toolsLoadGenRef = useRef(0)
+  const loadToolsData = useCallback(async () => {
+    const gen = ++toolsLoadGenRef.current
+    setToolsLoading(true)
+    setError('')
+    try {
+      const data = await api.bots.getToolsMetricsDashboard({
+        ...query,
+        groupBy: toolsGroupBy,
+        ...(toolsCategoryFilter ? { category: toolsCategoryFilter } : {}),
+      })
+      if (gen !== toolsLoadGenRef.current) return
+      setToolsDashboard(data)
+    } catch (err) {
+      if (gen !== toolsLoadGenRef.current) return
+      setError(errorMessage(err))
+    } finally {
+      if (gen === toolsLoadGenRef.current) setToolsLoading(false)
+    }
+  }, [query, toolsGroupBy, toolsCategoryFilter])
+
+  useEffect(() => {
+    if (activeTab === 'tools') {
+      void loadToolsData()
+    }
+  }, [activeTab, loadToolsData])
+
+  const skillsLoadGenRef = useRef(0)
+  const loadSkillsData = useCallback(async () => {
+    const gen = ++skillsLoadGenRef.current
+    setSkillsLoading(true)
+    setError('')
+    try {
+      const data = await api.bots.getSkillsMetricsDashboard({
+        ...query,
+        groupBy: skillsGroupBy,
+      })
+      if (gen !== skillsLoadGenRef.current) return
+      setSkillsDashboard(data)
+    } catch (err) {
+      if (gen !== skillsLoadGenRef.current) return
+      setError(errorMessage(err))
+    } finally {
+      if (gen === skillsLoadGenRef.current) setSkillsLoading(false)
+    }
+  }, [query, skillsGroupBy])
+
+  useEffect(() => {
+    if (activeTab === 'skills') {
+      void loadSkillsData()
+    }
+  }, [activeTab, loadSkillsData])
+
   useEffect(() => {
     if (!selectedTraceId) {
       setTraceDetail(null)
@@ -650,6 +720,9 @@ export function BotsDashboardView() {
     setPreset('7d')
     setBucket('auto')
     setGroupBy('bot')
+    setToolsGroupBy('tool')
+    setToolsCategoryFilter('')
+    setSkillsGroupBy('skill')
     setCompareMode('none')
     setSelectedBotIds([])
     setProvider('')
@@ -695,9 +768,29 @@ export function BotsDashboardView() {
 
   const kpis = dashboard?.kpis ?? null
   const comp = dashboard?.comparison ?? null
-  const opts = dashboard?.filterOptions ?? null
-  const recordingEnabled = dashboard ? dashboard.recordingEnabled : recordAiMetricsSetting
+  const opts = dashboard?.filterOptions ?? toolsDashboard?.filterOptions ?? skillsDashboard?.filterOptions ?? null
+  const activeDegraded =
+    activeTab === 'tools'
+      ? Boolean(toolsDashboard?.degraded)
+      : activeTab === 'skills'
+        ? Boolean(skillsDashboard?.degraded)
+        : Boolean(dashboard?.degraded)
+  const activeDegradedMessage =
+    activeTab === 'tools'
+      ? toolsDashboard?.degradedMessage
+      : activeTab === 'skills'
+        ? skillsDashboard?.degradedMessage
+        : dashboard?.degradedMessage
+  const recordingEnabled =
+    activeTab === 'tools' && toolsDashboard
+      ? toolsDashboard.recordingEnabled
+      : activeTab === 'skills' && skillsDashboard
+        ? skillsDashboard.recordingEnabled
+        : dashboard
+          ? dashboard.recordingEnabled
+          : recordAiMetricsSetting
   const isEmpty = !loading && dashboard && !dashboard.degraded && dashboard.kpis.requestCount === 0
+  const anyLoading = activeTab === 'tools' ? toolsLoading : activeTab === 'skills' ? skillsLoading : loading
 
   return (
     <div className="og-bdash" data-testid="bots-dashboard-view">
@@ -705,7 +798,7 @@ export function BotsDashboardView() {
         <div className="og-bdash__title-group">
           <BarChart3 className="og-bdash__title-icon" aria-hidden />
           <h1 className="og-bdash__title">Bots Dashboard</h1>
-          <span className="og-bdash__subtitle">AI usage, cost, efficiency &amp; delegation lineage</span>
+          <span className="og-bdash__subtitle">AI usage, cost, tool &amp; skill analytics, and delegation lineage</span>
         </div>
         <div className="og-bdash__header-actions">
           {recordingEnabled ? (
@@ -731,7 +824,7 @@ export function BotsDashboardView() {
             size="sm"
             variant="default"
             icon={RefreshCw}
-            disabled={loading}
+            disabled={anyLoading}
             onClick={() => setRefreshTick((t) => t + 1)}
             data-testid="bots-dashboard-refresh"
           >
@@ -739,6 +832,48 @@ export function BotsDashboardView() {
           </Button>
         </div>
       </header>
+
+      <nav className="og-bdash__tabs" role="tablist" aria-label="Bots Dashboard views" data-testid="bots-dashboard-tabs">
+        <button
+          type="button"
+          role="tab"
+          id="bdash-tab-overview"
+          aria-selected={activeTab === 'overview'}
+          aria-controls="bdash-panel-overview"
+          className={cx('og-bdash__tab', activeTab === 'overview' && 'og-bdash__tab--active')}
+          onClick={() => setActiveTab('overview')}
+          data-testid="bots-dashboard-tab-overview"
+        >
+          <BarChart3 size={14} aria-hidden />
+          Overview
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="bdash-tab-tools"
+          aria-selected={activeTab === 'tools'}
+          aria-controls="bdash-panel-tools"
+          className={cx('og-bdash__tab', activeTab === 'tools' && 'og-bdash__tab--active')}
+          onClick={() => setActiveTab('tools')}
+          data-testid="bots-dashboard-tab-tools"
+        >
+          <Wrench size={14} aria-hidden />
+          Tools
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="bdash-tab-skills"
+          aria-selected={activeTab === 'skills'}
+          aria-controls="bdash-panel-skills"
+          className={cx('og-bdash__tab', activeTab === 'skills' && 'og-bdash__tab--active')}
+          onClick={() => setActiveTab('skills')}
+          data-testid="bots-dashboard-tab-skills"
+        >
+          <BookOpen size={14} aria-hidden />
+          Skills
+        </button>
+      </nav>
 
       <section className="og-bdash__filters" aria-label="Dashboard filters" data-testid="bots-dashboard-filters">
         <div className="og-bdash__filter-row">
@@ -1059,19 +1194,43 @@ export function BotsDashboardView() {
               {error}
             </Banner>
           )}
-          {dashboard?.degraded && (
+          {activeDegraded && (
             <Banner tone="warning" testId="bots-dashboard-degraded">
-              {dashboard.degradedMessage || 'Bots database is currently in degraded mode. Metrics cannot be queried.'}
+              {activeDegradedMessage || 'Bots database is currently in degraded mode. Metrics cannot be queried.'}
             </Banner>
           )}
           {!recordingEnabled && (
             <Banner tone="info" testId="bots-dashboard-paused-banner">
-              New AI usage and cost metric recording is turned off in Preferences › Bots › Diagnostics. Existing recorded metrics remain visible below.
+              New AI usage, cost, tool, and skill metric recording is turned off in Preferences › Bots › Diagnostics. Existing recorded metrics remain visible below.
             </Banner>
           )}
         </div>
 
-        {loading && !dashboard ? (
+        {activeTab === 'tools' ? (
+          <div role="tabpanel" id="bdash-panel-tools" aria-labelledby="bdash-tab-tools">
+            <BotsDashboardToolsTab
+              data={toolsDashboard}
+              loading={toolsLoading}
+              groupBy={toolsGroupBy}
+              categoryFilter={toolsCategoryFilter}
+              onGroupByChange={setToolsGroupBy}
+              onCategoryFilterChange={setToolsCategoryFilter}
+              onResetFilters={resetFilters}
+              onOpenBotActivity={openBotActivity}
+              onInspectExchange={inspectExchange}
+            />
+          </div>
+        ) : activeTab === 'skills' ? (
+          <div role="tabpanel" id="bdash-panel-skills" aria-labelledby="bdash-tab-skills">
+            <BotsDashboardSkillsTab
+              data={skillsDashboard}
+              loading={skillsLoading}
+              groupBy={skillsGroupBy}
+              onGroupByChange={setSkillsGroupBy}
+              onResetFilters={resetFilters}
+            />
+          </div>
+        ) : loading && !dashboard ? (
           <EmptyState title="Loading Bots Dashboard…" />
         ) : isEmpty ? (
           <EmptyState
@@ -1087,7 +1246,7 @@ export function BotsDashboardView() {
         ) : (
           kpis &&
           dashboard && (
-            <>
+            <div role="tabpanel" id="bdash-panel-overview" aria-labelledby="bdash-tab-overview" className="og-bdash__tab-stack">
               <section className="og-bdash__kpi-grid" aria-label="Key performance indicators" data-testid="bots-dashboard-kpis">
                 <article className="og-bdash__kpi-card" data-testid="kpi-total-cost">
                   <div className="og-bdash__kpi-head">
@@ -1573,7 +1732,7 @@ export function BotsDashboardView() {
                   </div>
                 )}
               </section>
-            </>
+            </div>
           )
         )}
       </div>
