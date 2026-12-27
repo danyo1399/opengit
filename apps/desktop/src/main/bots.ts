@@ -1327,11 +1327,80 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function cleanupUnlinkedAttachments(botId: string, attachmentIds: readonly string[] | undefined): void {
-    if (!attachmentIds?.length || !db) return
-    const store = db
+  function findActiveInboxAttachmentRefs(
+    botId: string,
+    excludeInboxId?: string,
+  ): Map<string, QueueMessage<BotInboxItem>[]> {
+    const refs = new Map<string, QueueMessage<BotInboxItem>[]>()
+    let messages: QueueMessage<BotInboxItem>[]
+    try {
+      messages = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: ['queued', 'claimed'],
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 500,
+      })
+    } catch {
+      return refs
+    }
+    for (const msg of messages) {
+      if (excludeInboxId && msg.id === excludeInboxId) continue
+      if (!isBotInboxItem(msg.payload) || !msg.payload.attachments?.length) continue
+      for (const att of msg.payload.attachments) {
+        if (att.mode !== 'stored') continue
+        let list = refs.get(att.attachmentId)
+        if (!list) {
+          list = []
+          refs.set(att.attachmentId, list)
+        }
+        list.push(msg)
+      }
+    }
+    return refs
+  }
+
+  function cleanupUnlinkedAttachments(
+    botId: string,
+    attachmentIds: readonly string[] | undefined,
+    excludeInboxId?: string,
+  ): void {
+    if (!attachmentIds?.length) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const inboxRefs = findActiveInboxAttachmentRefs(botId, excludeInboxId)
     let deletedAny = false
     for (const attachmentId of attachmentIds) {
+      const remainingRefs = inboxRefs.get(attachmentId)
+      if (remainingRefs && remainingRefs.length > 0) {
+        // Still referenced by another queued/claimed inbox item for this bot.
+        // Transfer `newlyCreated` ownership to a remaining queued item if none already owns it,
+        // so removing that item later also cleans up the unlinked attachment.
+        const anyOwns = remainingRefs.some((msg) =>
+          msg.payload.attachments?.some(
+            (a) => a.mode === 'stored' && a.attachmentId === attachmentId && a.newlyCreated,
+          ),
+        )
+        if (!anyOwns) {
+          const queuedOwner = remainingRefs.find((msg) => msg.state === 'queued')
+          if (queuedOwner) {
+            try {
+              inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, queuedOwner.id, (current) => {
+                if (!isBotInboxItem(current.payload) || !current.payload.attachments?.length) return null
+                return {
+                  payload: {
+                    ...current.payload,
+                    attachments: current.payload.attachments.map((a) =>
+                      a.mode === 'stored' && a.attachmentId === attachmentId ? { ...a, newlyCreated: true } : a,
+                    ),
+                  },
+                }
+              })
+            } catch {
+              // Best-effort ownership transfer.
+            }
+          }
+        }
+        continue
+      }
       abortExtraction(attachmentId)
       const existing = store.getAttachment(botId, attachmentId)
       if (
@@ -1884,6 +1953,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           turnError: errorText,
         })
       }
+      applyPendingShellTool(session)
+      if (getDurableQueuedCount(session.botId) > 0) {
+        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+      } else {
+        applyPendingMcpReload(session)
+        const current = tryEnsureDb()?.getBot(session.botId)
+        if (current) armIdleTimer(session.botId, current, session)
+      }
     })
     return userMessageId
   }
@@ -1907,8 +1984,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const record = store.getBot(botId)
     if (!record) {
-      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
       ackClaim()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
     }
 
@@ -1965,8 +2042,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { dispatched: false }
     }
     if (live.disposed || !store.getBot(botId)) {
-      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
       ackClaim()
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
     }
     if (!live.handle.model) {
@@ -2041,8 +2118,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { dispatched: false }
     }
     if (live.disposed || !store.getBot(botId)) {
-      cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds)
       ackClaim()
+      cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
       return { dispatched: false }
     }
     if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
@@ -2173,7 +2250,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               if (res.dispatched) {
                 return { queued: false, inboxId, ...(res.messageId ? { messageId: res.messageId } : {}) }
               }
-              return { queued: true, inboxId }
+              if (res.blocked || res.compacting || closed) {
+                return { queued: true, inboxId }
+              }
+              const currentMsg = inboxQueues.getCore()?.getMessage<BotInboxItem>(inboxId) ?? null
+              if (!currentMsg || currentMsg.state !== 'queued') {
+                return { queued: true, inboxId }
+              }
+              // Claim was released back to `queued` (e.g. concurrent turn or compaction began during async setup);
+              // fall through after releasing `dispatchingBots` so `queued` event, list broadcast, and notify run.
             } finally {
               currentlyDispatchingInboxIds.delete(claimed.id)
             }
@@ -2185,7 +2270,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     // Message stays durably queued in `bot.inbox` behind an active turn, compaction, or earlier item.
-    const msgForProjection: QueueMessage<BotInboxItem> = insertedMsg ?? {
+    const latestMsg = inboxQueues.getCore()?.getMessage<BotInboxItem>(inboxId) ?? insertedMsg
+    const msgForProjection: QueueMessage<BotInboxItem> = latestMsg ?? {
       id: inboxId,
       queue: BOT_INBOX_QUEUE_NAME,
       partitionKey: botInboxPartitionKey(botId),
@@ -3758,12 +3844,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             })
             return
           }
-          cleanupUnlinkedAttachments(session.botId, firstSteer.newlyCreatedAttachmentIds ?? firstSteer.attachmentIds)
           try {
             inboxQueues.ack(firstSteer.inboxId, { claimedBy: firstSteer.claimedBy })
           } catch {
             // Ignore.
           }
+          cleanupUnlinkedAttachments(
+            session.botId,
+            firstSteer.newlyCreatedAttachmentIds ?? firstSteer.attachmentIds,
+            firstSteer.inboxId,
+          )
         }
       }
 
@@ -3859,12 +3949,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             })
             return
           }
-          cleanupUnlinkedAttachments(session.botId, newlyCreatedAttachmentIdsOfItem(nextClaimed.payload))
           try {
             inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
           } catch {
             // Ignore.
           }
+          cleanupUnlinkedAttachments(
+            session.botId,
+            newlyCreatedAttachmentIdsOfItem(nextClaimed.payload),
+            nextClaimed.id,
+          )
         }
       }
       emit(session, event)
@@ -4942,12 +5036,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
           broadcastList()
         } else {
-          cleanupUnlinkedAttachments(botId, steerEntry.newlyCreatedAttachmentIds ?? steerEntry.attachmentIds)
           try {
             inboxQueues.ack(claimed.id, { claimedBy })
           } catch {
             // Ignore.
           }
+          cleanupUnlinkedAttachments(
+            botId,
+            steerEntry.newlyCreatedAttachmentIds ?? steerEntry.attachmentIds,
+            claimed.id,
+          )
         }
       }
     },

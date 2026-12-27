@@ -8,11 +8,12 @@ import type {
   MessageOrigin,
 } from '../src/shared/agentChat'
 import {
+  BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_QUEUE_NAME,
   botInboxPartitionKey,
   formatQueuedOriginLabel,
   type BotInboxItem,
-} from '../src/shared/botInbox'
+} from '../src/shared/bots'
 import { sanitizeBotSummaryForWeb, sanitizeChatEventForWeb, sanitizeTranscriptForWeb } from '../src/shared/remoteWeb'
 import { DEFAULT_BOTS_SETTINGS, DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AppEvents } from '../src/shared/types'
@@ -954,19 +955,23 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     expect(fake2.prompts.some((p) => p.sessionId === botA.id && p.message.includes('Check queued manual work'))).toBe(true)
   })
 
-  it('blocks manual compaction and proactive idle compaction while durable inbox items are pending, and purges inbox + unlinked attachments on bot deletion', async () => {
+  it('blocks manual compaction and proactive idle compaction while durable inbox items are pending, drains inbox after compaction finishes, and purges inbox + unlinked attachments on bot deletion', async () => {
     const dir = await makeTempDir()
     const compactCalls: string[] = []
     const hold = deferred<void>()
+    const holdCompact = deferred<void>()
+    const compactStarted = deferred<void>()
     const fake1 = createScriptedBackend({
       getContextStats: () => ({ estimatedTokens: 150_000, alreadyCompacted: false, hasHistory: true }),
       onCompact: async () => {
         compactCalls.push('compact')
+        compactStarted.resolve()
+        await holdCompact.promise
         return { summary: 'ok', tokensBefore: 150_000 }
       },
       onPrompt: async ({ message, emit }) => {
         if (message === 'Hold') await hold.promise
-        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'text', delta: `reply:${message}` })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
       },
@@ -978,29 +983,78 @@ describe('durable per-bot inbox queue (issue #143)', () => {
       backend: fake1.backend,
       dataDir: () => dir,
       queues: queues1,
-      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: true, resumeCompactIdleMs: 10 },
+      initialBotsSettings: {
+        ...DEFAULT_BOTS_SETTINGS,
+        proactiveIdleCompact: true,
+        resumeCompactIdleMs: 25,
+        resumeCompactMinTokens: 100_000,
+      },
       emitEvent: () => undefined,
     })
     queues1.start()
 
     const bot1 = await bots1.api.create({ name: 'Compact Gated', about: '' })
     const bot2 = await bots1.api.create({ name: 'Delete Purge', about: '' })
+    const bot3 = await bots1.api.create({ name: 'Post Compact Drain', about: '' })
     const attPath = path.join(dir, 'temp-note.txt')
     await fs.writeFile(attPath, 'cleanup me', 'utf8')
 
+    // Complete one turn on bot3 so it has history, then start manual compaction and queue a durable prompt behind it.
+    await bots1.api.prompt(bot3.id, 'Seed history')
+    await vi.waitFor(() => expect(fake1.prompts.filter((p) => p.sessionId === bot3.id)).toHaveLength(1))
+
+    // Start manual compaction on bot3; while compacting, enqueue a durable prompt and verify it drains after compaction finishes.
+    const compactPromise = bots1.api.compact(bot3.id)
+    await compactStarted.promise
+    expect(compactCalls).toHaveLength(1)
+    await bots1.api.prompt(bot3.id, 'After compaction')
+    expect(
+      queues1.peek(BOT_INBOX_QUEUE_NAME, { state: 'queued', partitionKey: botInboxPartitionKey(bot3.id) }),
+    ).toHaveLength(1)
+    expect(fake1.prompts.filter((p) => p.sessionId === bot3.id)).toHaveLength(1)
+
+    holdCompact.resolve()
+    await compactPromise
+
+    // Durable prompt queued during compaction drains automatically once compaction finishes.
+    await vi.waitFor(() => {
+      expect(fake1.prompts.filter((p) => p.sessionId === bot3.id).map((p) => p.message)).toEqual([
+        'Seed history',
+        'After compaction',
+      ])
+    })
+    expect(
+      queues1.peek(BOT_INBOX_QUEUE_NAME, { state: ['queued', 'claimed'], partitionKey: botInboxPartitionKey(bot3.id) }),
+    ).toHaveLength(0)
+
+    // Now test proactive idle compaction gating when a durable inbox item is pending on bot1 & bot2.
     await bots1.api.prompt(bot1.id, 'Hold')
     await bots1.api.prompt(bot2.id, 'Hold')
-    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(2))
+    await vi.waitFor(() => expect(fake1.prompts.filter((p) => p.message === 'Hold')).toHaveLength(2))
     await bots1.api.prompt(bot1.id, 'Queued on bot1')
     await bots1.api.prompt(bot2.id, 'Queued on bot2', { attachments: [{ path: attPath }] })
+
+    // Wait well past resumeCompactIdleMs (25ms); proactive idle compaction must NOT fire while durable items are pending.
+    const compactCountBeforeWait = compactCalls.length
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(compactCalls.length).toBe(compactCountBeforeWait)
 
     queues1.shutdown()
     bots1.shutdown()
     sharedDb1.close()
     hold.resolve()
 
-    // Launch 2 without starting queues2 yet (so bots are NOT live, but durable inbox has pending items).
-    const fake2 = createScriptedBackend({ models: [] })
+    // Launch 2 with NO models and aggressive proactive idle compaction:
+    // bot1 has a pending durable inbox item (blocked on missing model) and is idle -> proactive idle compaction must NOT fire!
+    const compactCalls2: string[] = []
+    const fake2 = createScriptedBackend({
+      models: [],
+      getContextStats: () => ({ estimatedTokens: 150_000, alreadyCompacted: false, hasHistory: true }),
+      onCompact: async () => {
+        compactCalls2.push('compact')
+        return { summary: 'ok', tokensBefore: 150_000 }
+      },
+    })
     const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
     sharedDb2.open()
     const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
@@ -1008,6 +1062,12 @@ describe('durable per-bot inbox queue (issue #143)', () => {
       backend: fake2.backend,
       dataDir: () => dir,
       queues: queues2,
+      initialBotsSettings: {
+        ...DEFAULT_BOTS_SETTINGS,
+        proactiveIdleCompact: true,
+        resumeCompactIdleMs: 15,
+        resumeCompactMinTokens: 100_000,
+      },
       emitEvent: () => undefined,
     })
     cleanups.push(() => {
@@ -1018,6 +1078,11 @@ describe('durable per-bot inbox queue (issue #143)', () => {
 
     // Manual compact on non-live bot1 must be rejected because durable inbox has a pending item!
     await expect(bots2.api.compact(bot1.id)).rejects.toThrow(/finish its current task before compacting/i)
+
+    // Open bot1 (live idle session with durable queued item) and wait past resumeCompactIdleMs -> still zero proactive compactions.
+    await bots2.api.open(bot1.id)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(compactCalls2).toHaveLength(0)
 
     // Deleting bot2 purges ALL of bot2's durable inbox items, leaving bot1's queued item untouched.
     await bots2.api.delete(bot2.id)
@@ -1461,5 +1526,336 @@ describe('durable per-bot inbox queue (issue #143)', () => {
     expect(bots2.getDb()!.getRoutineRun(queuedRun.id)?.status).toBe('cancelled')
     expect((await bots2.api.open(bot.id)).transcript.queued).toBeUndefined()
     expect((await bots2.api.list()).bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
+  })
+
+  it('drains remaining durable inbox prompts after an active turn rejects with a provider error', async () => {
+    const dir = await makeTempDir()
+    const holdFail = deferred<void>()
+    const events: Array<{ botId: string; event: AgentChatEvent }> = []
+    const fake = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Will fail') {
+          await holdFail.promise
+          throw new Error('Synthetic provider outage')
+        }
+        emit({ type: 'text', delta: `ok:${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb.open()
+    const queues = createQueuesService({ sharedDb, recordDeadLetterErrors: false })
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      queues,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') events.push(payload as AppEvents['bots:event'])
+      },
+    })
+    cleanups.push(() => {
+      queues.shutdown()
+      bots.shutdown()
+      sharedDb.close()
+    })
+    queues.start()
+
+    const bot = await bots.api.create({ name: 'Error Drain Bot', about: '' })
+    await bots.api.prompt(bot.id, 'Will fail')
+    await vi.waitFor(() => expect(fake.prompts.map((p) => p.message)).toEqual(['Will fail']))
+
+    await bots.api.prompt(bot.id, 'Follow-up one')
+    await bots.api.prompt(bot.id, 'Follow-up two')
+    expect(
+      queues.peek(BOT_INBOX_QUEUE_NAME, { state: 'queued', partitionKey: botInboxPartitionKey(bot.id) }),
+    ).toHaveLength(2)
+
+    // Reject the active turn's prompt promise; queued follow-ups must NOT stall and must drain in FIFO order.
+    holdFail.resolve()
+    await vi.waitFor(() => {
+      expect(fake.prompts.map((p) => p.message)).toEqual(['Will fail', 'Follow-up one', 'Follow-up two'])
+    })
+    expect(
+      events.some(
+        (e) => e.botId === bot.id && e.event.type === 'notice' && e.event.tone === 'error' && e.event.text.includes('Synthetic provider outage'),
+      ),
+    ).toBe(true)
+    await vi.waitFor(() => {
+      expect(queues.peek(BOT_INBOX_QUEUE_NAME, { state: ['queued', 'claimed'], partitionKey: botInboxPartitionKey(bot.id) })).toHaveLength(0)
+    })
+  })
+
+  it('emits queued event, broadcasts list, and drains when immediate dispatch releases back to queued due to concurrent compaction', async () => {
+    const dir = await makeTempDir()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        emit({ type: 'text', delta: `reply:${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'Race Bot', about: '' })
+    await bots1.api.prompt(bot.id, 'Seed history')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+    // Ensure a session file exists on disk so `compact()` is allowed on a cold restart.
+    const layoutSessionFile = path.join(bot.homeDir, BOT_CHAT_HISTORY_FILENAME)
+    await fs.mkdir(path.dirname(layoutSessionFile), { recursive: true })
+    await fs.writeFile(layoutSessionFile, '{"type":"session"}\n', 'utf8')
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+
+    // Launch 2: bot is NOT live yet. Hold `createChatSession` so `compact()` and a concurrent
+    // immediate inbox dispatch (`deliverBackgroundJobWake`) race on the same `ensureLiveSession()` promise!
+    const holdSession = deferred<void>()
+    const sessionRequested = deferred<void>()
+    const holdCompact = deferred<void>()
+    const compactStarted = deferred<void>()
+    const events: Array<{ botId: string; event: AgentChatEvent }> = []
+    let latestQueuedCount = 0
+
+    const fake2 = createScriptedBackend({
+      onCompact: async () => {
+        compactStarted.resolve()
+        await holdCompact.promise
+        return { summary: 'compacted', tokensBefore: 100_000 }
+      },
+      onPrompt: async ({ message, emit }) => {
+        emit({ type: 'text', delta: `reply:${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const baseCreateSession = fake2.backend.createChatSession.bind(fake2.backend)
+    fake2.backend.createChatSession = async (opts) => {
+      sessionRequested.resolve()
+      await holdSession.promise
+      return baseCreateSession(opts)
+    }
+
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') events.push(payload as AppEvents['bots:event'])
+        if (ev === 'bots:list') {
+          const list = (payload as AppEvents['bots:list']).bots
+          latestQueuedCount = list.find((b) => b.id === bot.id)?.queuedCount ?? 0
+        }
+      },
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    // 1. Start manual compaction while durable queue is empty -> pauses inside `ensureLiveSession()`.
+    const compactPromise = bots2.api.compact(bot.id)
+    await sessionRequested.promise
+
+    // 2. Concurrently deliver a wake -> `canAttemptImmediate = true`, claims inbox item, awaits the SAME `ensureLiveSession()`.
+    const wakePromise = bots2.deliverBackgroundJobWake(bot.id, [
+      {
+        botId: bot.id,
+        botName: bot.name,
+        jobId: 'job-race-1',
+        command: 'echo raced',
+        cwd: bot.homeDir,
+        state: 'done',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        durationMs: 12,
+        outputBytes: 12,
+        truncated: false,
+        outputPreview: 'raced output',
+        outputPath: null,
+        error: null,
+        cancelReason: null,
+        finishedAt: 1_700_000_000_000,
+      },
+    ])
+
+    // 3. Let `ensureLiveSession` resolve: `compact()` sets `live.compacting = true` first, so
+    // `dispatchClaimedInboxMessage` sees `live.compacting === true`, releases the claim back to `queued`,
+    // and returns `{ dispatched: false }` -> must fall through to emit `queued`, broadcast `queuedCount: 1`, and drain!
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    holdSession.resolve()
+    await compactStarted.promise
+
+    const wakeRes = await wakePromise
+    expect(wakeRes.status).toBe('queued')
+    expect(
+      queues2.peek(BOT_INBOX_QUEUE_NAME, { state: 'queued', partitionKey: botInboxPartitionKey(bot.id) }),
+    ).toHaveLength(1)
+    expect(
+      events.some(
+        (e) =>
+          e.botId === bot.id &&
+          e.event.type === 'queued' &&
+          e.event.origin?.kind === 'system' &&
+          e.event.origin.source === 'background-job',
+      ),
+    ).toBe(true)
+    expect(latestQueuedCount).toBe(1)
+
+    // 4. Finish compaction -> durable queued wake dispatches automatically!
+    holdCompact.resolve()
+    await compactPromise
+
+    await vi.waitFor(() => {
+      expect(fake2.prompts.some((p) => p.message.includes('echo raced'))).toBe(true)
+    })
+    await vi.waitFor(() => expect(latestQueuedCount).toBe(0))
+  })
+
+  it('preserves deduped unlinked attachments referenced by another queued inbox item and cleans up on non-live removeQueued before db initialization', async () => {
+    const dir = await makeTempDir()
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Hold') await hold.promise
+        emit({ type: 'text', delta: `reply:${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const botA = await bots1.api.create({ name: 'Dedup A', about: '' })
+    const botB = await bots1.api.create({ name: 'Dedup Remove Both', about: '' })
+
+    const sharedFile = path.join(dir, 'shared-dedup.txt')
+    await fs.writeFile(sharedFile, 'identical content for dedup', 'utf8')
+
+    // Case (a): Prompt 1 creates the attachment (`newlyCreated: true`), Prompt 2 reuses it via SHA-256 dedup (`newlyCreated: false`).
+    await bots1.api.prompt(botA.id, 'Hold')
+    await vi.waitFor(() => expect(fake1.prompts.filter((p) => p.sessionId === botA.id)).toHaveLength(1))
+    await bots1.api.prompt(botA.id, 'Prompt A1', { attachments: [{ path: sharedFile }] })
+    await bots1.api.prompt(botA.id, 'Prompt A2', { attachments: [{ path: sharedFile }] })
+
+    const queuedA = (await bots1.api.open(botA.id)).transcript.queued!
+    expect(queuedA).toHaveLength(2)
+    // Remove Prompt A1 — the shared unlinked attachment MUST survive because Prompt A2 still references it in `bot.inbox`!
+    await bots1.api.removeQueued(botA.id, queuedA[0].id)
+    const attsAfterFirstRemove = (await bots1.api.listAttachments(botA.id)).attachments
+    expect(attsAfterFirstRemove).toHaveLength(1)
+    expect(attsAfterFirstRemove[0].originalName).toBe('shared-dedup.txt')
+
+    // Case (a2): On botB, queue two prompts with the same deduped attachment, remove BOTH -> ownership transfers and attachment is cleaned up!
+    await bots1.api.prompt(botB.id, 'Hold')
+    await vi.waitFor(() => expect(fake1.prompts.filter((p) => p.sessionId === botB.id)).toHaveLength(1))
+    await bots1.api.prompt(botB.id, 'Prompt B1', { attachments: [{ path: sharedFile }] })
+    await bots1.api.prompt(botB.id, 'Prompt B2', { attachments: [{ path: sharedFile }] })
+    const queuedB = (await bots1.api.open(botB.id)).transcript.queued!
+    await bots1.api.removeQueued(botB.id, queuedB[0].id)
+    expect((await bots1.api.listAttachments(botB.id)).attachments).toHaveLength(1)
+    await bots1.api.removeQueued(botB.id, queuedB[1].id)
+    await vi.waitFor(async () => {
+      expect((await bots1.api.listAttachments(botB.id)).attachments).toHaveLength(0)
+    })
+
+    // Release hold on botA so Prompt A2 dispatches cleanly with the preserved shared attachment!
+    hold.resolve()
+    await vi.waitFor(() => {
+      expect(fake1.prompts.filter((p) => p.sessionId === botA.id).map((p) => p.message)).toEqual([
+        'Hold',
+        expect.stringContaining('Prompt A2'),
+      ])
+    })
+    const linkedAttA = (await bots1.api.listAttachments(botA.id)).attachments[0]
+    expect(linkedAttA.messageId).not.toBeNull()
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+
+    // Case (b): Fresh dir so `botsCold2` starts with completely uninitialized `db` (`db === null`).
+    const holdC = deferred<void>()
+    const fakeC = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Hold C') await holdC.promise
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const dirCold = await makeTempDir('opengit-bot-inbox-cold-')
+    const coldFile2 = path.join(dirCold, 'cold-only.txt')
+    await fs.writeFile(coldFile2, 'must be cleaned before db init', 'utf8')
+    const sharedDbCold1 = createSharedOpengitDb({ filePath: () => path.join(dirCold, 'opengit.sqlite') })
+    sharedDbCold1.open()
+    const queuesCold1 = createQueuesService({ sharedDb: sharedDbCold1, recordDeadLetterErrors: false })
+    const botsCold1 = createBotsApi({
+      backend: fakeC.backend,
+      dataDir: () => dirCold,
+      queues: queuesCold1,
+      emitEvent: () => undefined,
+    })
+    queuesCold1.start()
+    const coldBot = await botsCold1.api.create({ name: 'Cold Init Bot', about: '' })
+    await botsCold1.api.prompt(coldBot.id, 'Hold C')
+    await vi.waitFor(() => expect(fakeC.prompts).toHaveLength(1))
+    await botsCold1.api.prompt(coldBot.id, 'Remove before db init', { attachments: [{ path: coldFile2 }] })
+    const coldQueued = queuesCold1.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+      state: 'queued',
+      partitionKey: botInboxPartitionKey(coldBot.id),
+    })[0]!
+    queuesCold1.shutdown()
+    botsCold1.shutdown()
+    sharedDbCold1.close()
+    holdC.resolve()
+
+    // Launch 2 WITHOUT calling `list()`, `open()`, or `queues.start()` — `db` is still null inside `botsCold2`!
+    const fakeCold2 = createScriptedBackend({ models: [] })
+    const sharedDbCold2 = createSharedOpengitDb({ filePath: () => path.join(dirCold, 'opengit.sqlite') })
+    sharedDbCold2.open()
+    const queuesCold2 = createQueuesService({ sharedDb: sharedDbCold2, recordDeadLetterErrors: false })
+    const botsCold2 = createBotsApi({
+      backend: fakeCold2.backend,
+      dataDir: () => dirCold,
+      queues: queuesCold2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queuesCold2.shutdown()
+      botsCold2.shutdown()
+      sharedDbCold2.close()
+    })
+
+    // First API call on fresh `botsCold2` is `removeQueued` directly (before `db` was lazily initialized).
+    await botsCold2.api.removeQueued(coldBot.id, coldQueued.id)
+
+    await vi.waitFor(async () => {
+      expect((await botsCold2.api.listAttachments(coldBot.id)).attachments).toHaveLength(0)
+    })
   })
 })
