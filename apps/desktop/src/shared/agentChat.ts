@@ -6,11 +6,25 @@ import { normalizeSessionName } from './agents'
 import type { AiReasoningEffort } from './types'
 import { getTranscriptItemsChange, recordTranscriptItemsChange } from './transcriptProjection'
 
-/** A quoted earlier message attached to a user reply. */
+/** A quoted earlier message attached to a user or bot-to-bot reply. */
 export interface MessageQuote {
   messageId: string
   author: 'user' | 'bot'
   excerpt: string
+  /**
+   * When present, identifies the bot whose transcript owns `messageId` (sender-local scope
+   * for cross-bot `message_bot` quotes). Omitted for legacy/same-transcript user quotes.
+   */
+  sourceBotId?: string
+  /** Snapshot of the `sourceBotId` bot's display name at send time (fallback if renamed/deleted). */
+  sourceBotName?: string
+  /**
+   * When `author === 'bot'`, identifies which bot authored the quoted message (sender, recipient,
+   * or a third bot). Omitted for legacy/same-transcript quotes authored by the current bot.
+   */
+  authorBotId?: string
+  /** Snapshot of the `authorBotId` bot's display name at send time (fallback if renamed/deleted). */
+  authorBotName?: string
 }
 
 /** Attribution metadata recording who sent an inbound message to a bot. */
@@ -1169,10 +1183,17 @@ export function toolSummary(tool: string, args: unknown): string {
       const body = text('text').replace(/\s+/g, ' ').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
       const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
+      const quotedId =
+        typeof input.quotedMessageId === 'number' &&
+        Number.isSafeInteger(input.quotedMessageId) &&
+        input.quotedMessageId > 0
+          ? input.quotedMessageId
+          : null
+      const quoteSuffix = quotedId !== null ? ` (quoting #${quotedId})` : ''
       const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
-      if (target && snippet) return `to ${target}: ${snippet}${attSuffix}`
-      if (target && attSuffix) return `to ${target}${attSuffix}`
-      return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
+      if (target && snippet) return `to ${target}: ${snippet}${attSuffix}${quoteSuffix}`
+      if (target && (attSuffix || quoteSuffix)) return `to ${target}${attSuffix}${quoteSuffix}`
+      return target ? `to ${target}` : `${snippet}${attSuffix}${quoteSuffix}`.trim()
     }
     case 'post_channel_message': {
       const target = text('mention') || text('botId')

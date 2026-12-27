@@ -76,9 +76,11 @@ import {
   formatBotMessageTime,
   formatPinAttributionLabel,
   formatQueuedOriginLabel,
+  isQuoteJumpableInBot,
   makeQuoteExcerpt,
   moveBotGroupInOrder,
   reorderBotGroupIds,
+  resolveQuoteAuthorLabel,
   transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotGroup,
@@ -184,14 +186,35 @@ export function highlightSearchExcerpt(
 
 function QuoteBlock({
   quote,
+  botId,
   botName,
+  authorLabel,
   onJump,
 }: {
   quote: MessageQuote
+  botId: string
   botName: string
+  authorLabel?: string
   onJump?: (messageId: string) => void
 }) {
-  const authorLabel = quote.author === 'user' ? 'You' : botName
+  const resolvedAuthor = authorLabel ?? resolveQuoteAuthorLabel(quote, { currentBotName: botName })
+  const jumpable = Boolean(onJump) && isQuoteJumpableInBot(quote, botId)
+  if (!jumpable) {
+    return (
+      <div
+        className="og-bots__quote-block og-bots__quote-block--static"
+        data-testid="bot-message-quote"
+        data-quote-message-id={quote.messageId}
+        data-quote-author={quote.author}
+        data-quote-source-bot-id={quote.sourceBotId ?? ''}
+        data-quote-author-bot-id={quote.authorBotId ?? ''}
+        data-quote-jumpable="false"
+      >
+        <span className="og-bots__quote-author">{resolvedAuthor}</span>
+        <span className="og-bots__quote-excerpt">{quote.excerpt}</span>
+      </div>
+    )
+  }
   return (
     <button
       type="button"
@@ -199,9 +222,10 @@ function QuoteBlock({
       data-testid="bot-message-quote"
       data-quote-message-id={quote.messageId}
       data-quote-author={quote.author}
+      data-quote-jumpable="true"
       onClick={() => onJump?.(quote.messageId)}
     >
-      <span className="og-bots__quote-author">{authorLabel}</span>
+      <span className="og-bots__quote-author">{resolvedAuthor}</span>
       <span className="og-bots__quote-excerpt">{quote.excerpt}</span>
     </button>
   )
@@ -216,6 +240,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   botHomeDir,
   originBotName,
   originBotAvatar,
+  quoteAuthorLabel,
   pin,
   onTogglePin,
   onQuote,
@@ -240,6 +265,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   botHomeDir: string
   originBotName?: string
   originBotAvatar?: BotAvatarSubject
+  quoteAuthorLabel?: string
   pin?: BotMessagePin
   onTogglePin?: (messageId: number, pinned: boolean) => void
   onQuote: (quote: MessageQuote) => void
@@ -409,7 +435,15 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                 <span>from {senderName}</span>
                 {item.chain && <span className="og-bots__origin-hop">hop {item.chain.hops}</span>}
               </div>
-              {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
+              {item.quote && (
+                <QuoteBlock
+                  quote={item.quote}
+                  botId={botId}
+                  botName={botName}
+                  authorLabel={quoteAuthorLabel}
+                  onJump={onJumpToMessage}
+                />
+              )}
               {item.attachments?.length ? (
                 <Attachments
                   items={item.attachments}
@@ -469,7 +503,10 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                       onClick={() =>
                         onQuote({
                           messageId: item.id!,
-                          author: 'user',
+                          author: 'bot',
+                          authorBotId: origin.botId,
+                          authorBotName: senderName,
+                          sourceBotId: botId,
                           excerpt: makeQuoteExcerpt(item.text),
                         })
                       }
@@ -497,7 +534,15 @@ export const BotBubbleItem = memo(function BotBubbleItem({
           data-pinned={isPinned ? 'true' : 'false'}
         >
           <div className={cx('og-bots__bubble og-bots__bubble--user selectable', isPinned && 'og-bots__bubble--pinned')}>
-            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
+            {item.quote && (
+              <QuoteBlock
+                quote={item.quote}
+                botId={botId}
+                botName={botName}
+                authorLabel={quoteAuthorLabel}
+                onJump={onJumpToMessage}
+              />
+            )}
             {item.attachments?.length ? (
               <Attachments
                 items={item.attachments}
@@ -2335,15 +2380,27 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     if (messageText) {
       items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
       if ((isUser || isBot) && messageId) {
+        const botOrigin = matchedItem?.kind === 'user' && matchedItem.origin?.kind === 'bot' ? matchedItem.origin : null
         items.push({
           label: 'Quote message',
           icon: <Reply />,
           onSelect: () =>
-            handleQuote({
-              messageId,
-              author: isUser ? 'user' : 'bot',
-              excerpt: makeQuoteExcerpt(messageText),
-            }),
+            handleQuote(
+              botOrigin
+                ? {
+                    messageId,
+                    author: 'bot',
+                    authorBotId: botOrigin.botId,
+                    authorBotName: botNameById.get(botOrigin.botId) ?? botOrigin.botName ?? botOrigin.botId,
+                    sourceBotId: bot.id,
+                    excerpt: makeQuoteExcerpt(messageText),
+                  }
+                : {
+                    messageId,
+                    author: isUser ? 'user' : 'bot',
+                    excerpt: makeQuoteExcerpt(messageText),
+                  },
+            ),
         })
       }
     }
@@ -3102,6 +3159,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                         item.kind === 'user' && item.origin?.kind === 'bot'
                           ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                           : undefined
+                      const quoteAuthorLabel =
+                        item.kind === 'user' && item.quote
+                          ? resolveQuoteAuthorLabel(item.quote, {
+                              currentBotName: bot.name,
+                              resolveBotName: (id) => botNameById.get(id),
+                            })
+                          : undefined
                       const highlighted = Boolean(
                         (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
                           item.id &&
@@ -3125,6 +3189,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                             botHomeDir={bot.homeDir}
                             originBotName={originBotName}
                             originBotAvatar={originBotAvatar}
+                            quoteAuthorLabel={quoteAuthorLabel}
                             pin={pin}
                             onTogglePin={handleTogglePin}
                             onQuote={handleQuote}
@@ -3324,7 +3389,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             <div className="og-bots__composer-quote" data-testid="bot-composer-quote">
               <div className="og-bots__composer-quote-body">
                 <span className="og-bots__composer-quote-label">
-                  Replying to {pendingQuote.author === 'user' ? 'You' : bot.name}
+                  Replying to{' '}
+                  {resolveQuoteAuthorLabel(pendingQuote, {
+                    currentBotName: bot.name,
+                    resolveBotName: (id) => botNameById.get(id),
+                  })}
                 </span>
                 <span className="og-bots__composer-quote-excerpt">{pendingQuote.excerpt}</span>
               </div>

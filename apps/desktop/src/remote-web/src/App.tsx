@@ -88,6 +88,7 @@ import {
   formatQueuedOriginLabel,
   moveBotGroupInOrder,
   reorderBotGroupIds,
+  resolveQuoteAuthorLabel,
   transcriptHasMessageId,
   type BotGroup,
   type BotKnowledgeItem,
@@ -2671,6 +2672,13 @@ function BotChatPanel({
                           item.kind === 'user' && item.origin?.kind === 'bot'
                             ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                             : undefined
+                        const quoteAuthorLabel =
+                          item.kind === 'user' && item.quote
+                            ? resolveQuoteAuthorLabel(item.quote, {
+                                currentBotName: bot.name,
+                                resolveBotName: (id) => botNameById.get(id),
+                              })
+                            : undefined
                         const highlighted = Boolean(
                           (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
                             item.id &&
@@ -2693,6 +2701,7 @@ function BotChatPanel({
                               botAvatar={botAvatarSubject}
                               originBotName={originBotName}
                               originBotAvatar={originBotAvatar}
+                              quoteAuthorLabel={quoteAuthorLabel}
                               pin={pin}
                               highlighted={highlighted}
                               liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
@@ -2880,7 +2889,11 @@ function BotChatPanel({
               <div className="rw-composer__quote" data-testid="bot-composer-quote">
                 <div className="rw-composer__quote-body">
                   <span className="rw-composer__quote-label">
-                    Replying to {pendingQuote.author === 'user' ? 'You' : bot.name}
+                    Replying to{' '}
+                    {resolveQuoteAuthorLabel(pendingQuote, {
+                      currentBotName: bot.name,
+                      resolveBotName: (id) => botNameById.get(id),
+                    })}
                   </span>
                   <span className="rw-composer__quote-excerpt">{pendingQuote.excerpt}</span>
                 </div>

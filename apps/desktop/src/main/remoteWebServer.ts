@@ -34,6 +34,7 @@ import {
   isValidBotGroupId,
   isValidBotId,
   isValidBotKnowledgeKind,
+  parseMessageQuote,
   sanitizeAttachmentFilename,
   skillContentError,
   skillNameError,
@@ -414,11 +415,15 @@ function parseModelRefInput(raw: unknown): AiModelRef | null {
 function parseQuoteInput(raw: unknown): MessageQuote | undefined {
   if (raw === undefined || raw === null) return undefined
   if (!isPlainObject(raw)) throw new HttpError(400, 'Invalid quote payload.')
-  const messageId = typeof raw.messageId === 'string' ? raw.messageId.trim() : ''
-  const author = raw.author === 'user' || raw.author === 'bot' ? raw.author : null
-  const excerpt = typeof raw.excerpt === 'string' ? raw.excerpt : ''
-  if (!messageId || !author) throw new HttpError(400, 'Invalid quote payload.')
-  return { messageId, author, excerpt: excerpt.slice(0, 1000) }
+  const parsed = parseMessageQuote(raw)
+  if (!parsed) {
+    const messageId = typeof raw.messageId === 'string' ? raw.messageId.trim() : ''
+    const author = raw.author === 'user' || raw.author === 'bot' ? raw.author : null
+    const excerpt = typeof raw.excerpt === 'string' ? raw.excerpt : ''
+    if (!messageId || !author) throw new HttpError(400, 'Invalid quote payload.')
+    return { messageId, author, excerpt: excerpt.slice(0, 1000) }
+  }
+  return parsed
 }
 
 function parseApprovalInput(raw: unknown): AgentApproval {

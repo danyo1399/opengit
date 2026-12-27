@@ -1753,6 +1753,10 @@ body,
   cursor: pointer;
 }
 
+.rw-quote-block--static {
+  cursor: default;
+}
+
 .rw-quote-block__author {
   font-size: var(--font-size-xs);
   font-weight: 600;

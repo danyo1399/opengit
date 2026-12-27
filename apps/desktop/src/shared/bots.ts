@@ -2748,25 +2748,104 @@ export function renderBotPersonaPrompt(
   return sections.join('\n\n')
 }
 
-/** Trim and bound a message's text into a concise quote excerpt. */
+const QUOTE_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+/** Trim, sanitize control characters, and bound a message's text into a concise quote excerpt. */
 export function makeQuoteExcerpt(text: string, maxChars = 240): string {
   const normalized = text
-    .replace(/\r\n/g, '\n')
+    .replace(/\r\n?/g, '\n')
+    .replace(QUOTE_CONTROL_CHARS_RE, '')
     .trim()
     .replace(/\n{3,}/g, '\n\n')
   if (normalized.length <= maxChars) return normalized
   return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
 }
 
+function sanitizeQuoteDisplayName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value
+    .replace(QUOTE_CONTROL_CHARS_RE, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+  return cleaned || undefined
+}
+
 /** Validate and normalize a persisted `quote` object from `bot_messages.payload`. */
 export function parseMessageQuote(raw: unknown): MessageQuote | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const item = raw as { messageId?: unknown; author?: unknown; excerpt?: unknown }
-  const messageId = typeof item.messageId === 'string' ? item.messageId.trim() : typeof item.messageId === 'number' ? String(item.messageId) : ''
+  const item = raw as {
+    messageId?: unknown
+    author?: unknown
+    excerpt?: unknown
+    sourceBotId?: unknown
+    sourceBotName?: unknown
+    authorBotId?: unknown
+    authorBotName?: unknown
+  }
+  const messageId =
+    typeof item.messageId === 'string'
+      ? item.messageId.trim()
+      : typeof item.messageId === 'number' && Number.isSafeInteger(item.messageId) && item.messageId > 0
+        ? String(item.messageId)
+        : ''
   const author = item.author === 'user' || item.author === 'bot' ? item.author : null
-  const excerpt = typeof item.excerpt === 'string' ? item.excerpt.trim() : ''
+  const excerpt = typeof item.excerpt === 'string' ? makeQuoteExcerpt(item.excerpt) : ''
   if (!messageId || !author || !excerpt) return undefined
-  return { messageId, author, excerpt }
+
+  const sourceBotId =
+    typeof item.sourceBotId === 'string' && item.sourceBotId.trim() ? item.sourceBotId.trim() : undefined
+  const sourceBotName = sourceBotId ? sanitizeQuoteDisplayName(item.sourceBotName) : undefined
+  const authorBotId =
+    author === 'bot' && typeof item.authorBotId === 'string' && item.authorBotId.trim()
+      ? item.authorBotId.trim()
+      : undefined
+  const authorBotName = author === 'bot' ? sanitizeQuoteDisplayName(item.authorBotName) : undefined
+
+  return {
+    messageId,
+    author,
+    excerpt,
+    ...(sourceBotId ? { sourceBotId } : {}),
+    ...(sourceBotName ? { sourceBotName } : {}),
+    ...(authorBotId ? { authorBotId } : {}),
+    ...(authorBotName ? { authorBotName } : {}),
+  }
+}
+
+/**
+ * Whether a quote's `messageId` belongs to the currently displayed bot's own transcript
+ * and can safely jump to that message in-place.
+ * Cross-bot quotes carry a sender-local `sourceBotId` different from `currentBotId` and
+ * must not offer a broken jump action against the target bot's transcript.
+ */
+export function isQuoteJumpableInBot(quote: MessageQuote, currentBotId: string): boolean {
+  if (!quote.messageId) return false
+  if (!quote.sourceBotId) return true
+  return quote.sourceBotId === currentBotId
+}
+
+/**
+ * Resolve the human-readable author label for a quote rendered inside a bot's transcript.
+ * - `author === 'user'` -> `"You"`
+ * - `author === 'bot'` with `authorBotId` -> live name via `resolveBotName`, fallback to `authorBotName` snapshot, fallback to `authorBotId`
+ * - legacy `author === 'bot'` without `authorBotId` -> `currentBotName`
+ */
+export function resolveQuoteAuthorLabel(
+  quote: MessageQuote,
+  options: {
+    currentBotName: string
+    resolveBotName?: (botId: string) => string | undefined
+  },
+): string {
+  if (quote.author === 'user') return 'You'
+  if (quote.authorBotId) {
+    const liveName = sanitizeQuoteDisplayName(options.resolveBotName?.(quote.authorBotId))
+    if (liveName) return liveName
+    const snapshot = sanitizeQuoteDisplayName(quote.authorBotName)
+    if (snapshot) return snapshot
+    return quote.authorBotId
+  }
+  return options.currentBotName
 }
 
 /** Validate and normalize a persisted `origin` object from `bot_messages.payload`. */
@@ -2866,9 +2945,19 @@ export function formatOriginPrompt(
   origin?: MessageOrigin,
   chain?: MessageChainMeta,
   maxHops = DEFAULT_BOT_MESSAGE_MAX_HOPS,
+  options?: { messageId?: string | number },
 ): string {
   if (origin?.kind === 'bot') {
     const sender = origin.botName?.trim() || origin.botId
+    const rawMsgId =
+      typeof options?.messageId === 'number'
+        ? Number.isSafeInteger(options.messageId) && options.messageId > 0
+          ? String(options.messageId)
+          : ''
+        : typeof options?.messageId === 'string'
+          ? options.messageId.trim()
+          : ''
+    const messageInfo = rawMsgId ? `, message #${rawMsgId}` : ''
     const hopInfo = chain ? `, hop ${chain.hops}/${maxHops}` : ''
     const channelInfo =
       origin.channelId && typeof origin.channelSeq === 'number'
@@ -2879,7 +2968,7 @@ export function formatOriginPrompt(
     const catchUpHint = origin.channelId
       ? ' Call read_channel to catch up on channel activity before acting.'
       : ''
-    return `[Message from bot "${sender}" (id: ${origin.botId}${hopInfo}${channelInfo}):${catchUpHint}]\n\n${text}`
+    return `[Message from bot "${sender}" (id: ${origin.botId}${messageInfo}${hopInfo}${channelInfo}):${catchUpHint}]\n\n${text}`
   }
   if (origin?.kind === 'system') {
     if (origin.source === 'routine') return text
@@ -2893,18 +2982,47 @@ export function formatOriginPrompt(
   return text
 }
 
-/** Format a user prompt with an attached quoted message as explicit context for the model. */
-export function formatQuotedPrompt(text: string, quote?: MessageQuote): string {
+export interface FormatQuotedPromptOptions {
+  /** ID of the bot receiving this prompt (resolves cross-bot attribution relative to the recipient). */
+  recipientBotId?: string
+  /** Optional lookup for a bot's current display name by bot ID (falls back to snapshot then ID). */
+  resolveBotName?: (botId: string) => string | undefined
+}
+
+/** Format a user or bot-origin prompt with an attached quoted message as explicit context for the model. */
+export function formatQuotedPrompt(
+  text: string,
+  quote?: MessageQuote,
+  options?: FormatQuotedPromptOptions,
+): string {
   const trimmed = text.trim()
   if (!quote) return trimmed
-  const who = quote.author === 'user' ? 'the user' : 'you (the assistant)'
-  const quotedLines = quote.excerpt
-    .replace(/\r\n/g, '\n')
-    .trim()
+
+  let who: string
+  if (quote.author === 'user') {
+    who = 'the user'
+  } else if (!quote.authorBotId || (options?.recipientBotId && quote.authorBotId === options.recipientBotId)) {
+    who = 'you (the assistant)'
+  } else {
+    const resolvedName = sanitizeQuoteDisplayName(options?.resolveBotName?.(quote.authorBotId))
+    const displayName = resolvedName || sanitizeQuoteDisplayName(quote.authorBotName)
+    who =
+      displayName && displayName !== quote.authorBotId
+        ? `bot "${displayName}" (id: ${quote.authorBotId})`
+        : `bot "${quote.authorBotId}"`
+  }
+
+  const boundedExcerpt = makeQuoteExcerpt(quote.excerpt)
+  const quotedLines = boundedExcerpt
     .split('\n')
     .map((line) => `> ${line}`)
     .join('\n')
-  const header = `[Replying to earlier message from ${who} (id: ${quote.messageId}):]`
+
+  const isCrossBotSource = Boolean(
+    quote.sourceBotId && options?.recipientBotId && quote.sourceBotId !== options.recipientBotId,
+  )
+  const idLabel = isCrossBotSource ? `sender message #${quote.messageId}` : `id: ${quote.messageId}`
+  const header = `[Replying to earlier message from ${who} (${idLabel}):]`
   return trimmed ? `${header}\n${quotedLines}\n\n${trimmed}` : `${header}\n${quotedLines}`
 }
 

@@ -28,6 +28,7 @@ import {
   type BotNotificationPushSummary,
   type MessageChainMeta,
   type MessageOrigin,
+  type MessageQuote,
 } from '../shared/agentChat'
 import type { BotsApi } from '../shared/api'
 import { createTimedDeltaCoalescer } from '../shared/transcriptProjection'
@@ -108,6 +109,7 @@ import {
   isValidBotGroupId,
   isValidBotId,
   listChannelMembers,
+  makeQuoteExcerpt,
   normalizeBotSettings,
   parseBotInboxPartitionKey,
   parseMessageOrigin,
@@ -298,6 +300,7 @@ interface PreparedDispatchPrompt {
   attachmentIds?: string[]
   newlyCreatedAttachmentIds?: string[]
   imageAttachmentIds?: string[]
+  attachmentPrefix: string
   modelMessage: string
   images?: PreparedAttachments['images']
 }
@@ -306,6 +309,8 @@ interface ActiveSteerEntry extends PreparedDispatchPrompt {
   claimedBy: string
   originalAvailableAt: number
   heartbeat: LeaseHeartbeat | null
+  /** Pre-reserved `bot_messages.id` for bot-origin steered messages so the prompt wrapper matches the persisted row. */
+  reservedMessageId?: number
 }
 
 interface PendingToolMetricMeta {
@@ -360,6 +365,8 @@ interface LiveBotSession {
   manualAbortPending: boolean
   /** Active durable `bot.inbox` claims promoted via Steer and awaiting backend `steer_delivered`. */
   pendingSteers: ActiveSteerEntry[]
+  /** Optional pre-reserved `bot_messages.id` for an in-flight streaming assistant message when steering ahead of `message_end`. */
+  pendingAssistantReservedId: number | null
   /** Image attachment IDs from the active turn awaiting async description after settle. */
   pendingImageDescriptions: string[]
   /** Attachments staged by `bot_attach_files` during the active turn, committed on final assistant reply or rolled back on abort/error. */
@@ -2846,6 +2853,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnError = null
     session.manualAbortPending = false
     session.lastChatExchangeId = null
+    session.pendingAssistantReservedId = null
     session.pendingToolMetrics.clear()
   }
 
@@ -2919,16 +2927,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     await Promise.all(reloads)
   }
 
-  function emitUserPromptEntry(session: LiveBotSession, entry: PreparedDispatchPrompt): string | undefined {
-    const userMessageId = emit(session, {
-      type: 'user',
-      text: entry.item.text,
-      inboxMessageId: entry.inboxId,
-      ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
-      ...(entry.item.quote ? { quote: entry.item.quote } : {}),
-      ...(entry.item.origin ? { origin: entry.item.origin } : {}),
-      ...(entry.item.chain ? { chain: entry.item.chain } : {}),
-    })
+  function emitUserPromptEntry(
+    session: LiveBotSession,
+    entry: PreparedDispatchPrompt,
+    reservedMessageId?: number,
+  ): string | undefined {
+    const userMessageId = emit(
+      session,
+      {
+        type: 'user',
+        text: entry.item.text,
+        inboxMessageId: entry.inboxId,
+        ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
+        ...(entry.item.quote ? { quote: entry.item.quote } : {}),
+        ...(entry.item.origin ? { origin: entry.item.origin } : {}),
+        ...(entry.item.chain ? { chain: entry.item.chain } : {}),
+      },
+      reservedMessageId !== undefined ? { reservedMessageId } : undefined,
+    )
     if (userMessageId && entry.attachmentIds?.length) {
       const numericId = Number(userMessageId)
       if (Number.isFinite(numericId) && numericId > 0) {
@@ -2942,10 +2958,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return userMessageId
   }
 
+  function buildModelMessageForDispatch(
+    botId: string,
+    item: BotInboxItem,
+    attachmentPrefix: string,
+    recipientMessageId?: string,
+  ): string {
+    const store = tryEnsureDb()
+    const resolveBotName = store ? (id: string) => store.getBot(id)?.name : undefined
+    const quotedText = formatQuotedPrompt(item.text, item.quote, {
+      recipientBotId: botId,
+      resolveBotName,
+    })
+    const withOrigin = formatOriginPrompt(quotedText, item.origin, item.chain, communicationGuard.maxHops, {
+      messageId: recipientMessageId,
+    })
+    return attachmentPrefix ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix) : withOrigin
+  }
+
   async function prepareInboxItemForDispatch(
     session: LiveBotSession,
     inboxId: string,
     item: BotInboxItem,
+    prepareOptions?: { messageId?: string },
   ): Promise<PreparedDispatchPrompt> {
     const store = ensureDb()
     const materialized = await materializeInboxAttachmentsForModel({
@@ -2960,12 +2995,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       mediaRegistry,
     })
 
-    const quotedText = formatQuotedPrompt(item.text, item.quote)
-    const withOrigin = formatOriginPrompt(quotedText, item.origin, item.chain, communicationGuard.maxHops)
     const attachmentPrefix = [materialized.manifestText, materialized.inlineText].filter(Boolean).join('\n')
-    const modelMessage = attachmentPrefix
-      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
-      : withOrigin
+    const modelMessage = buildModelMessageForDispatch(
+      session.botId,
+      item,
+      attachmentPrefix,
+      prepareOptions?.messageId,
+    )
 
     return {
       inboxId,
@@ -2978,6 +3014,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(materialized.imageAttachmentIds.length > 0
         ? { imageAttachmentIds: materialized.imageAttachmentIds }
         : {}),
+      attachmentPrefix,
       modelMessage,
       ...(materialized.images.length > 0 ? { images: materialized.images } : {}),
     }
@@ -3052,6 +3089,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnError = null
     session.manualAbortPending = false
     session.lastChatExchangeId = null
+    session.pendingAssistantReservedId = null
     session.pendingToolMetrics.clear()
     rollbackStagedAttachments(session)
 
@@ -3088,7 +3126,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnUserMessageId = userMessageId ?? null
     session.activeTurnStartRowId =
       (userMessageId ? parseNumericId(userMessageId) : undefined) ?? latestPersistedRowIdInSession(session) ?? 0
-    session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
+    const modelMessage = buildModelMessageForDispatch(
+      session.botId,
+      entry.item,
+      entry.attachmentPrefix,
+      userMessageId,
+    )
+    session.handle.prompt(modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
@@ -3826,12 +3870,108 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function buildCrossBotQuoteFromSenderMessage(input: {
+    store: BotsDb
+    allBots: readonly BotRecord[]
+    senderRecord: BotRecord
+    quotedMessageId: unknown
+  }): { ok: true; quote: MessageQuote; quotedMessageId: number } | { ok: false; code: 'invalid_args'; reason: string } {
+    const rawId = input.quotedMessageId
+    if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: 'Invalid quotedMessageId: provide a positive integer message ID from your own transcript.',
+      }
+    }
+
+    const latestId = input.store.getLatestMessageId(input.senderRecord.id)
+    if (latestId === null || rawId > latestId) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: `Quoted message #${rawId} does not exist in your transcript (quotedMessageId must reference an existing earlier message in your own transcript).`,
+      }
+    }
+
+    const persisted = input.store.getPersistedMessageItem(input.senderRecord.id, rawId)
+    if (!persisted) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: `Quoted message #${rawId} was not found in your transcript (quotedMessageId must reference an earlier message in your own transcript).`,
+      }
+    }
+
+    const item = persisted.item
+    if (item.kind === 'tool' || item.kind === 'approval' || item.kind === 'notice' || item.kind === 'notification') {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: `Message #${rawId} (${item.kind}) cannot be quoted. Only user and bot chat messages with text or attachments can be quoted.`,
+      }
+    }
+    if (item.kind === 'user' && item.origin?.kind === 'system') {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: `Message #${rawId} is a system message and cannot be quoted.`,
+      }
+    }
+
+    const rawText = item.text.trim()
+    const rawContent = rawText || formatAttachmentSummaryPreview(item.attachments, 240)
+    const excerpt = makeQuoteExcerpt(rawContent, 240)
+    if (!excerpt) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: `Message #${rawId} has no quotable text or attachment content.`,
+      }
+    }
+
+    let author: 'user' | 'bot'
+    let authorBotId: string | undefined
+    let authorBotName: string | undefined
+
+    if (item.kind === 'user') {
+      if (item.origin?.kind === 'bot') {
+        author = 'bot'
+        const originBotId = item.origin.botId
+        authorBotId = originBotId
+        const liveAuthor = input.allBots.find((b) => b.id === originBotId)
+        authorBotName = liveAuthor?.name?.trim() || item.origin.botName?.trim() || originBotId
+      } else {
+        author = 'user'
+      }
+    } else {
+      author = 'bot'
+      authorBotId = input.senderRecord.id
+      authorBotName = input.senderRecord.name.trim() || input.senderRecord.id
+    }
+
+    const senderName = input.senderRecord.name.trim() || input.senderRecord.id
+    const quote: MessageQuote = {
+      messageId: String(persisted.id),
+      author,
+      excerpt,
+      sourceBotId: input.senderRecord.id,
+      sourceBotName: senderName,
+      ...(author === 'bot' && authorBotId ? { authorBotId } : {}),
+      ...(author === 'bot' && authorBotName ? { authorBotName } : {}),
+    }
+
+    return { ok: true, quote, quotedMessageId: persisted.id }
+  }
+
   async function deliverResolvedBotMessage(input: {
     store: BotsDb
     senderRecord: BotRecord
     target: BotRecord
     text: string
     attachments?: readonly unknown[]
+    quote?: MessageQuote
+    quotedMessageId?: number
     channelId: string | null
     resolvedMention: BotChannelMention | null
     attachmentAuditLabel: string
@@ -3864,8 +4004,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       estimatedAttachmentText = await estimateValidatedAttachmentsPromptText(validatedAttachments.items)
     }
 
+    const quoteExcerptEstimate = input.quote?.excerpt ?? ''
     const dryRunTokens = estimatePromptTokens(
-      estimatedAttachmentText ? `${estimatedAttachmentText}\n${input.text}` : input.text,
+      [estimatedAttachmentText, quoteExcerptEstimate, input.text].filter(Boolean).join('\n'),
     )
 
     // Dry-run guard checks before hydrating target so refused messages never wake it or consume budget.
@@ -3930,7 +4071,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const attachmentEstimate = [prepared?.manifestText ?? '', estimatedAttachmentText].filter(Boolean).join('\n')
+    const attachmentEstimate = [prepared?.manifestText ?? '', estimatedAttachmentText, quoteExcerptEstimate]
+      .filter(Boolean)
+      .join('\n')
     const finalEstimatedTokens = estimatePromptTokens(
       attachmentEstimate ? `${attachmentEstimate}\n${input.text}` : input.text,
     )
@@ -4037,6 +4180,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botId: resolvedTargetBotId,
       kind: 'bot',
       text: trimmed,
+      ...(input.quote ? { quote: input.quote } : {}),
       origin,
       chain: committed.nextChain,
       lineage: messageLineage,
@@ -4120,6 +4264,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: committed.nextChain,
       queued: delivery.queued,
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+      ...(input.quotedMessageId !== undefined ? { quotedMessageId: input.quotedMessageId } : {}),
       ...(appendedChannelEvent
         ? {
             channelId: (appendedChannelEvent as Extract<BotChannelEvent, { type: 'message.posted' }>).channelId,
@@ -4142,6 +4287,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     targetBotId: string
     text: string
     attachments?: readonly unknown[]
+    quotedMessageId?: number
   }): Promise<DispatchBotMessageResult> {
     const store = ensureDb()
     const allBots = store.listBots()
@@ -4190,12 +4336,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    let resolvedQuote: MessageQuote | undefined
+    let resolvedQuotedMessageId: number | undefined
+    if (input.quotedMessageId !== undefined) {
+      const quoteResult = buildCrossBotQuoteFromSenderMessage({
+        store,
+        allBots,
+        senderRecord,
+        quotedMessageId: input.quotedMessageId,
+      })
+      if (!quoteResult.ok) {
+        return {
+          ok: false,
+          code: quoteResult.code,
+          reason: quoteResult.reason,
+        }
+      }
+      resolvedQuote = quoteResult.quote
+      resolvedQuotedMessageId = quoteResult.quotedMessageId
+    }
+
     return deliverResolvedBotMessage({
       store,
       senderRecord,
       target,
       text: input.text,
       attachments: input.attachments,
+      ...(resolvedQuote ? { quote: resolvedQuote, quotedMessageId: resolvedQuotedMessageId } : {}),
       channelId: null,
       resolvedMention: null,
       attachmentAuditLabel: 'Message bot attachments',
@@ -5319,7 +5486,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function persistItemAt(session: LiveBotSession, index: number, at: number): number | null {
+  function persistItemAt(
+    session: LiveBotSession,
+    index: number,
+    at: number,
+    reservedId?: number,
+  ): number | null {
     const item = session.transcript.items[index]
     if (!item || closed) return null
     if (item.kind === 'notice' && isTransientNotice(item)) return null
@@ -5330,13 +5502,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       setItemRowId(session, item, existingRowId)
       return existingRowId
     }
-    const rowId = store.insertMessage(session.botId, item, at)
+    const rowId = store.insertMessage(session.botId, item, at, reservedId)
     setItemRowId(session, item, rowId)
     return rowId
   }
 
   /** Fold an event into the live session, persist finalized/stateful items to SQLite, and broadcast. */
-  function emit(session: LiveBotSession, event: AgentChatEvent): string | undefined {
+  function emit(
+    session: LiveBotSession,
+    event: AgentChatEvent,
+    emitOptions?: { reservedMessageId?: number },
+  ): string | undefined {
     if (session.disposed || closed) return undefined
     const at = event.at ?? now()
     let stamped: AgentChatEvent = event.at === undefined ? { ...event, at } : event
@@ -5355,7 +5531,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'user') {
       const idx = items.length - 1
       let messageId: string | undefined
-      const rowId = persistItemAt(session, idx, at)
+      const rowId = persistItemAt(session, idx, at, emitOptions?.reservedMessageId)
       if (rowId !== null) {
         messageId = String(rowId)
         const updatedItem = items[idx]
@@ -5415,7 +5591,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const item = items[idx]
       let messageId: string | undefined
       if (item?.kind === 'assistant') {
-        const rowId = persistItemAt(session, idx, at)
+        const reservedAssistantId = session.pendingAssistantReservedId ?? undefined
+        session.pendingAssistantReservedId = null
+        const rowId = persistItemAt(session, idx, at, reservedAssistantId)
         if (rowId !== null) {
           messageId = String(rowId)
           const nextItem: AgentTranscriptItem = { ...item, id: messageId, at }
@@ -5769,7 +5947,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ? `${session.activeTurnPromptText}\n${delivered.item.text}`
           : delivered.item.text
       }
-      emitUserPromptEntry(session, delivered)
+      emitUserPromptEntry(session, delivered, delivered.reservedMessageId)
       rememberDispatchedInboxId(delivered.inboxId)
       if (botsSettings.recordAiMetrics && session.activeLineage) {
         try {
@@ -6557,6 +6735,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeTurnError: null,
       manualAbortPending: false,
       pendingSteers: [],
+      pendingAssistantReservedId: null,
       pendingImageDescriptions: [],
       stagedAttachments: [],
       activeTurnStartRowId: null,
@@ -7599,13 +7778,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!claimed || !claimed.claimedBy || !isBotInboxItem(claimed.payload)) return
 
       const claimedBy = claimed.claimedBy
+      let reservedMessageId: number | undefined
+      if (claimed.payload.origin?.kind === 'bot') {
+        const store = ensureDb()
+        const lastItem = live.transcript.items[live.transcript.items.length - 1]
+        if (lastItem?.kind === 'assistant' && lastItem.streaming && live.pendingAssistantReservedId === null) {
+          live.pendingAssistantReservedId = store.reserveMessageId()
+        }
+        reservedMessageId = store.reserveMessageId()
+      }
+
       let prepared: PreparedDispatchPrompt
       try {
-        prepared = await prepareInboxItemForDispatch(live, claimed.id, {
-          ...claimed.payload,
-          steering: true,
-          blockedReason: null,
-        })
+        prepared = await prepareInboxItemForDispatch(
+          live,
+          claimed.id,
+          {
+            ...claimed.payload,
+            steering: true,
+            blockedReason: null,
+          },
+          reservedMessageId !== undefined ? { messageId: String(reservedMessageId) } : undefined,
+        )
       } catch (error) {
         try {
           inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
@@ -7651,6 +7845,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         claimedBy,
         originalAvailableAt,
         heartbeat,
+        ...(reservedMessageId !== undefined ? { reservedMessageId } : {}),
       }
       live.pendingSteers.push(steerEntry)
       emit(live, { type: 'queued_steering', id: claimed.id })

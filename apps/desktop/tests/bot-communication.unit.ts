@@ -5,10 +5,15 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { applyAgentChatEvent, EMPTY_TRANSCRIPT, toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   formatOriginPrompt,
+  formatQuotedPrompt,
+  isQuoteJumpableInBot,
+  makeQuoteExcerpt,
   parseMessageChain,
   parseMessageOrigin,
+  parseMessageQuote,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
+  resolveQuoteAuthorLabel,
 } from '../src/shared/bots'
 import { BotCompletionTracker } from '../src/shared/notifications'
 import type { AppEvents } from '../src/shared/types'
@@ -57,9 +62,16 @@ function createFakeBotBackend(options: {
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<{ text: string; blocked?: boolean; isError?: boolean }>
   }) => Promise<void> | void
+  onSteer?: (ctx: {
+    sessionId: string
+    message: string
+    emit: (event: AgentChatSessionEvent) => void
+  }) => Promise<void> | void
 }) {
   const createdSessions: CreateChatSessionOptions[] = []
   const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+  const steerCalls: Array<{ sessionId: string; message: string }> = []
+  const emittersBySession = new Map<string, (event: AgentChatSessionEvent) => void>()
   let activeToolCallSeq = 0
 
   const backend: AiBackend = {
@@ -91,6 +103,7 @@ function createFakeBotBackend(options: {
       const emit = (event: AgentChatSessionEvent) => {
         for (const listener of listeners) listener(event)
       }
+      emittersBySession.set(sessionId, emit)
       const sessionFile =
         sessionOptions.sessionFile ??
         (sessionOptions.sessionDir
@@ -165,7 +178,13 @@ function createFakeBotBackend(options: {
             streaming = false
           }
         },
-        async steer() {},
+        async steer(message) {
+          steerCalls.push({ sessionId, message })
+          if (options.onSteer) {
+            await options.onSteer({ sessionId, message, emit })
+          }
+        },
+        clearQueue() {},
         async abort() {},
         async setModel() {
           return TEST_MODEL
@@ -181,7 +200,7 @@ function createFakeBotBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, promptCalls }
+  return { backend, createdSessions, promptCalls, steerCalls, emittersBySession }
 }
 
 async function waitFor<T>(fn: () => T | Promise<T>, predicate: (value: T) => boolean, timeoutMs = 4_000): Promise<T> {
@@ -733,5 +752,597 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const budgetDb = openBotsDb(path.join(budgetDir, 'bots.sqlite'))
     closeables.push(() => budgetDb.close())
     expect(budgetDb.listMessages(s2.id)).toHaveLength(0)
+  })
+})
+
+describe('message_bot quotedMessageId, cross-bot quote attribution, and recipient-local message IDs', () => {
+  it('exposes quotedMessageId schema and documents sender-local scope, ID discovery, and metadata-only semantics', () => {
+    const tool = createMessageBotTool({
+      dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    const props = (tool.parameters as { properties: Record<string, Record<string, unknown>> }).properties
+    expect(props.quotedMessageId).toMatchObject({ type: 'integer', minimum: 1 })
+    expect(tool.promptSnippet).toContain('quotedMessageId')
+    expect(tool.description).toMatch(/own transcript/i)
+    expect(tool.description).toContain('bot_search_history')
+    expect(tool.description).toMatch(/message #<id>/i)
+    expect(tool.description).toMatch(/context\/metadata only/i)
+
+    expect(toolSummary('message_bot', { botId: 'rev-1', text: 'Check this PR' })).toBe('to rev-1: Check this PR')
+    expect(toolSummary('message_bot', { botId: 'rev-1', text: 'Check this PR', quotedMessageId: 42 })).toBe(
+      'to rev-1: Check this PR (quoting #42)',
+    )
+  })
+
+  it('sanitizes and bounds quote excerpts, parses legacy and cross-bot quotes, and resolves relative attribution', () => {
+    // Control-char sanitization and 240-char cap.
+    const dirty = `Hello\x00\x07\x1Bworld\r\n\r\n\r\n\r\n${'x'.repeat(300)}`
+    const bounded = makeQuoteExcerpt(dirty)
+    expect(bounded.length).toBeLessThanOrEqual(240)
+    expect(bounded.endsWith('…')).toBe(true)
+    expect(bounded).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/)
+    expect(bounded).not.toContain('\r')
+    expect(bounded).not.toContain('\n\n\n')
+    expect(bounded.startsWith('Helloworld\n\n')).toBe(true)
+
+    // Backward-compatible parsing of legacy user quotes.
+    const legacyUserQuote = parseMessageQuote({ messageId: '7', author: 'user', excerpt: 'Earlier user note' })
+    expect(legacyUserQuote).toEqual({ messageId: '7', author: 'user', excerpt: 'Earlier user note' })
+    const legacyBotQuote = parseMessageQuote({ messageId: 8, author: 'bot', excerpt: 'Earlier bot note' })
+    expect(legacyBotQuote).toEqual({ messageId: '8', author: 'bot', excerpt: 'Earlier bot note' })
+    expect(parseMessageQuote({ messageId: -1, author: 'user', excerpt: 'bad' })).toBeUndefined()
+    expect(parseMessageQuote({ messageId: '1', author: 'user', excerpt: '\x00\x07  ' })).toBeUndefined()
+
+    // Oversized persisted excerpt is bounded on parse; user quotes strip stray bot author fields.
+    const parsedUser = parseMessageQuote({
+      messageId: '9',
+      author: 'user',
+      excerpt: 'a'.repeat(400),
+      sourceBotId: 'bot-a',
+      sourceBotName: 'Alpha',
+      authorBotId: 'bot-ignored',
+      authorBotName: 'Ignored',
+    })
+    expect(parsedUser).toMatchObject({
+      messageId: '9',
+      author: 'user',
+      sourceBotId: 'bot-a',
+      sourceBotName: 'Alpha',
+    })
+    expect(parsedUser?.excerpt.length).toBe(240)
+    expect(parsedUser?.authorBotId).toBeUndefined()
+    expect(parsedUser?.authorBotName).toBeUndefined()
+
+    // Jumpability rules: legacy & same-bot quotes are jumpable; cross-bot sender-local IDs are not.
+    expect(isQuoteJumpableInBot(legacyUserQuote!, 'bot-b')).toBe(true)
+    expect(isQuoteJumpableInBot(legacyBotQuote!, 'bot-b')).toBe(true)
+    expect(isQuoteJumpableInBot(parsedUser!, 'bot-a')).toBe(true)
+    expect(isQuoteJumpableInBot(parsedUser!, 'bot-b')).toBe(false)
+
+    // Legacy prompt rendering unchanged.
+    expect(formatQuotedPrompt('Follow up', legacyUserQuote)).toBe(
+      '[Replying to earlier message from the user (id: 7):]\n> Earlier user note\n\nFollow up',
+    )
+    expect(formatQuotedPrompt('Follow up', legacyBotQuote)).toBe(
+      '[Replying to earlier message from you (the assistant) (id: 8):]\n> Earlier bot note\n\nFollow up',
+    )
+
+    // Relative prompt attribution for cross-bot quotes:
+    // 1. User authored the quoted message -> "the user"
+    const userPrompt = formatQuotedPrompt('Please act on this', parsedUser, { recipientBotId: 'bot-b' })
+    expect(userPrompt).toContain('[Replying to earlier message from the user (sender message #9):]')
+
+    // 2. Receiving bot itself authored the quoted message -> "you"
+    const selfAuthoredQuote = parseMessageQuote({
+      messageId: '12',
+      author: 'bot',
+      excerpt: 'Deploy checklist is complete.',
+      sourceBotId: 'bot-a',
+      sourceBotName: 'Alpha',
+      authorBotId: 'bot-b',
+      authorBotName: 'Beta',
+    })!
+    const selfPrompt = formatQuotedPrompt('Can we ship now?', selfAuthoredQuote, { recipientBotId: 'bot-b' })
+    expect(selfPrompt).toContain('[Replying to earlier message from you (the assistant) (sender message #12):]')
+    expect(selfPrompt).toContain('> Deploy checklist is complete.')
+
+    // 3. Another bot authored the quoted message -> live name if available, fallback to snapshot, fallback to ID
+    const thirdPartyQuote = parseMessageQuote({
+      messageId: '15',
+      author: 'bot',
+      excerpt: 'Security scan passed.',
+      sourceBotId: 'bot-a',
+      sourceBotName: 'Alpha',
+      authorBotId: 'bot-c',
+      authorBotName: 'Gamma Snapshot',
+    })!
+    const liveNamePrompt = formatQuotedPrompt('FYI', thirdPartyQuote, {
+      recipientBotId: 'bot-b',
+      resolveBotName: (id) => (id === 'bot-c' ? 'Gamma Renamed' : undefined),
+    })
+    expect(liveNamePrompt).toContain('[Replying to earlier message from bot "Gamma Renamed" (id: bot-c) (sender message #15):]')
+
+    const snapshotFallbackPrompt = formatQuotedPrompt('FYI', thirdPartyQuote, {
+      recipientBotId: 'bot-b',
+      resolveBotName: () => undefined,
+    })
+    expect(snapshotFallbackPrompt).toContain('[Replying to earlier message from bot "Gamma Snapshot" (id: bot-c) (sender message #15):]')
+
+    const idOnlyQuote = parseMessageQuote({
+      messageId: '16',
+      author: 'bot',
+      excerpt: 'No name snapshot.',
+      sourceBotId: 'bot-a',
+      authorBotId: 'bot-d',
+    })!
+    expect(formatQuotedPrompt('FYI', idOnlyQuote, { recipientBotId: 'bot-b' })).toContain(
+      '[Replying to earlier message from bot "bot-d" (sender message #16):]',
+    )
+
+    // UI author label resolution (live name -> snapshot -> ID; legacy -> currentBotName; user -> You).
+    expect(resolveQuoteAuthorLabel(legacyUserQuote!, { currentBotName: 'Beta' })).toBe('You')
+    expect(resolveQuoteAuthorLabel(legacyBotQuote!, { currentBotName: 'Beta' })).toBe('Beta')
+    expect(
+      resolveQuoteAuthorLabel(thirdPartyQuote, {
+        currentBotName: 'Beta',
+        resolveBotName: (id) => (id === 'bot-c' ? 'Gamma Renamed' : undefined),
+      }),
+    ).toBe('Gamma Renamed')
+    expect(
+      resolveQuoteAuthorLabel(thirdPartyQuote, {
+        currentBotName: 'Beta',
+        resolveBotName: () => undefined,
+      }),
+    ).toBe('Gamma Snapshot')
+    expect(resolveQuoteAuthorLabel(idOnlyQuote, { currentBotName: 'Beta' })).toBe('bot-d')
+
+    // Recipient-local message ID in bot-origin prompt wrapper (user/system prompts untouched).
+    const botOrigin = { kind: 'bot' as const, botId: 'bot-a', botName: 'Alpha' }
+    const chain = { chainId: 'c1', hops: 1, path: ['bot-a', 'bot-b'] }
+    expect(formatOriginPrompt('Hello', botOrigin, chain, 5, { messageId: '42' })).toBe(
+      '[Message from bot "Alpha" (id: bot-a, message #42, hop 1/5):]\n\nHello',
+    )
+    expect(formatOriginPrompt('Hello user', { kind: 'user' }, undefined, 5, { messageId: '42' })).toBe('Hello user')
+    expect(formatOriginPrompt('Hello plain', undefined, undefined, 5, { messageId: '42' })).toBe('Hello plain')
+  })
+
+  it('delivers quoted message_bot replies with server-built quote metadata, accurate relative prompt attribution, and immediate reply via exposed recipient message ID', async () => {
+    const dataDir = await makeTempDir('opengit-bot-quote-delivery-')
+    let botAId = ''
+    let botBId = ''
+    let userMsgIdInA = 0
+    let assistantMsgIdInA = 0
+    let fromCMsgIdInA = 0
+    let attachmentOnlyMsgIdInA = 0
+    let botBReceivedIdFromHeader = 0
+    let botBQuoteReplyToolText = ''
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === botAId && message === 'QUOTE_USER_MSG') {
+          const res = await callTool('message_bot', {
+            botId: botBId,
+            text: 'Handling user request',
+            quotedMessageId: userMsgIdInA,
+          })
+          expect(res.isError).toBe(false)
+          emit({ type: 'text', delta: 'Forwarded user quote.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === botAId && message === 'QUOTE_SELF_AND_C_AND_ATT') {
+          const r1 = await callTool('message_bot', {
+            botId: botBId,
+            text: 'Referencing my own reply',
+            quotedMessageId: assistantMsgIdInA,
+          })
+          expect(r1.isError).toBe(false)
+          const r2 = await callTool('message_bot', {
+            botId: botBId,
+            text: 'Referencing Gamma message',
+            quotedMessageId: fromCMsgIdInA,
+          })
+          expect(r2.isError).toBe(false)
+          const r3 = await callTool('message_bot', {
+            botId: botBId,
+            text: 'Referencing attachment-only message',
+            quotedMessageId: attachmentOnlyMsgIdInA,
+          })
+          expect(r3.isError).toBe(false)
+          emit({ type: 'text', delta: 'Sent all quotes.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === botBId && message.includes('Handling user request')) {
+          // Verify recipient-local message #<id> is exposed in the bot-origin wrapper and immediately usable!
+          const idMatch = /\[Message from bot "Alpha" \(id: [^,]+, message #(\d+), hop 1\/5\):\]/.exec(message)
+          expect(idMatch).not.toBeNull()
+          botBReceivedIdFromHeader = Number(idMatch![1])
+          // Immediately reply to Alpha quoting the inbound message ID directly without searching!
+          const replyRes = await callTool('message_bot', {
+            botId: botAId,
+            text: 'Acknowledged your forwarded user quote.',
+            quotedMessageId: botBReceivedIdFromHeader,
+          })
+          botBQuoteReplyToolText = replyRes.text
+          expect(replyRes.isError).toBe(false)
+          emit({ type: 'text', delta: 'Replied to Alpha with quote.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        emit({ type: 'text', delta: `OK from ${sessionId}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const botA = await manager.api.create({ name: 'Alpha', about: '' })
+    const botB = await manager.api.create({ name: 'Beta', about: '' })
+    const botC = await manager.api.create({ name: 'Gamma', about: '' })
+    botAId = botA.id
+    botBId = botB.id
+
+    // Seed earlier messages in Alpha's transcript (user text, assistant text, bot-C message, attachment-only user message).
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    userMsgIdInA = db.insertMessage(
+      botA.id,
+      {
+        kind: 'user',
+        text: `Original user instruction\x00 ${'z'.repeat(260)}`,
+        quote: { messageId: '999', author: 'bot', excerpt: 'Should never be nested!' },
+      },
+      1000,
+    )
+    assistantMsgIdInA = db.insertMessage(
+      botA.id,
+      { kind: 'assistant', text: 'Alpha initial analysis summary.', thinking: 'hidden thought', streaming: false },
+      1100,
+    )
+    fromCMsgIdInA = db.insertMessage(
+      botA.id,
+      {
+        kind: 'user',
+        text: 'Gamma audit verdict: green.',
+        origin: { kind: 'bot', botId: botC.id, botName: 'Gamma' },
+      },
+      1200,
+    )
+    attachmentOnlyMsgIdInA = db.insertMessage(
+      botA.id,
+      {
+        kind: 'user',
+        text: '',
+        attachments: [{ name: 'release-plan.pdf', attachmentKind: 'document', stored: true }],
+      },
+      1300,
+    )
+
+    // 1. Alpha quotes userMsgIdInA -> Beta receives quote + message #id -> Beta immediately replies to Alpha quoting that message #id!
+    await manager.api.prompt(botA.id, 'QUOTE_USER_MSG')
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botA.id && c.message.includes('Acknowledged your forwarded user quote.')),
+      Boolean,
+    )
+
+    // Verify Beta's received prompt & persisted message for userMsgIdInA.
+    const betaUserQuotePrompt = fake.promptCalls.find(
+      (c) => c.sessionId === botB.id && c.message.includes('Handling user request'),
+    )!
+    expect(betaUserQuotePrompt.message).toContain(`[Message from bot "Alpha" (id: ${botA.id}, message #${botBReceivedIdFromHeader}, hop 1/5):]`)
+    expect(betaUserQuotePrompt.message).toContain(`[Replying to earlier message from the user (sender message #${userMsgIdInA}):]`)
+    expect(betaUserQuotePrompt.message).not.toContain('Should never be nested!')
+    expect(betaUserQuotePrompt.message).not.toContain('\x00')
+
+    const persistedBetaMsg = db.readMessage(botB.id, botBReceivedIdFromHeader)
+    expect(persistedBetaMsg?.quote).toMatchObject({
+      messageId: String(userMsgIdInA),
+      author: 'user',
+      sourceBotId: botA.id,
+      sourceBotName: 'Alpha',
+    })
+    expect(persistedBetaMsg?.quote?.excerpt.length).toBeLessThanOrEqual(240)
+    expect(persistedBetaMsg?.quote?.excerpt).not.toContain('\x00')
+
+    // Verify Alpha received Beta's immediate reply quoting Alpha's own message (which was from Alpha -> "you" relative to Alpha!).
+    expect(botBQuoteReplyToolText).toContain(`(quoting #${botBReceivedIdFromHeader})`)
+    const alphaReplyPrompt = fake.promptCalls.find(
+      (c) => c.sessionId === botA.id && c.message.includes('Acknowledged your forwarded user quote.'),
+    )!
+    expect(alphaReplyPrompt.message).toContain(`[Replying to earlier message from you (the assistant) (sender message #${botBReceivedIdFromHeader}):]`)
+    expect(alphaReplyPrompt.message).toContain('> Handling user request')
+
+    // 2. Rename Gamma -> Gamma v2, then have Alpha send quotes of self, Gamma, and attachment-only message.
+    await manager.api.update(botC.id, { name: 'Gamma v2', about: '' })
+    await manager.api.prompt(botA.id, 'QUOTE_SELF_AND_C_AND_ATT')
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message.includes('Referencing attachment-only message')),
+      Boolean,
+    )
+
+    const selfPrompt = fake.promptCalls.find(
+      (c) => c.sessionId === botB.id && c.message.includes('Referencing my own reply'),
+    )!
+    expect(selfPrompt.message).toContain(
+      `[Replying to earlier message from bot "Alpha" (id: ${botA.id}) (sender message #${assistantMsgIdInA}):]`,
+    )
+    expect(selfPrompt.message).toContain('> Alpha initial analysis summary.')
+
+    const gammaPrompt = fake.promptCalls.find(
+      (c) => c.sessionId === botB.id && c.message.includes('Referencing Gamma message'),
+    )!
+    expect(gammaPrompt.message).toContain(
+      `[Replying to earlier message from bot "Gamma v2" (id: ${botC.id}) (sender message #${fromCMsgIdInA}):]`,
+    )
+    expect(gammaPrompt.message).toContain('> Gamma audit verdict: green.')
+
+    const attPrompt = fake.promptCalls.find(
+      (c) => c.sessionId === botB.id && c.message.includes('Referencing attachment-only message'),
+    )!
+    expect(attPrompt.message).toContain(`[Replying to earlier message from the user (sender message #${attachmentOnlyMsgIdInA}):]`)
+    expect(attPrompt.message).toContain('> Attached release-plan.pdf')
+  })
+
+  it('rejects missing/invalid, nonexistent, future, foreign-bot, and non-quotable quotedMessageId without waking target or consuming budget', async () => {
+    const dataDir = await makeTempDir('opengit-bot-quote-validate-')
+    let botAId = ''
+    let botBId = ''
+    let foreignMsgId = 0
+    let toolMsgId = 0
+    let approvalMsgId = 0
+    let noticeMsgId = 0
+    let notificationMsgId = 0
+    let systemMsgId = 0
+    let thinkingOnlyMsgId = 0
+    let emptyErrorMsgId = 0
+    const results: Array<{ label: string; isError: boolean; text: string }> = []
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === botAId && message === 'RUN_INVALID_QUOTES') {
+          const cases: Array<[string, Record<string, unknown>]> = [
+            ['null', { botId: botBId, text: 'hi', quotedMessageId: null }],
+            ['empty-string', { botId: botBId, text: 'hi', quotedMessageId: '' }],
+            ['string-num', { botId: botBId, text: 'hi', quotedMessageId: '1' }],
+            ['zero', { botId: botBId, text: 'hi', quotedMessageId: 0 }],
+            ['negative', { botId: botBId, text: 'hi', quotedMessageId: -3 }],
+            ['float', { botId: botBId, text: 'hi', quotedMessageId: 1.5 }],
+            ['nonexistent', { botId: botBId, text: 'hi', quotedMessageId: 999999 }],
+            ['future', { botId: botBId, text: 'hi', quotedMessageId: emptyErrorMsgId + 10 }],
+            ['foreign', { botId: botBId, text: 'hi', quotedMessageId: foreignMsgId }],
+            ['tool', { botId: botBId, text: 'hi', quotedMessageId: toolMsgId }],
+            ['approval', { botId: botBId, text: 'hi', quotedMessageId: approvalMsgId }],
+            ['notice', { botId: botBId, text: 'hi', quotedMessageId: noticeMsgId }],
+            ['notification', { botId: botBId, text: 'hi', quotedMessageId: notificationMsgId }],
+            ['system', { botId: botBId, text: 'hi', quotedMessageId: systemMsgId }],
+            ['thinking-only', { botId: botBId, text: 'hi', quotedMessageId: thinkingOnlyMsgId }],
+            ['empty-error', { botId: botBId, text: 'hi', quotedMessageId: emptyErrorMsgId }],
+          ]
+          for (const [label, args] of cases) {
+            const res = await callTool('message_bot', args)
+            results.push({ label, isError: Boolean(res.isError), text: res.text })
+          }
+          emit({ type: 'text', delta: 'Validation sweep complete.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === botAId && message === 'SEND_VALID_AFTER_FAILURES') {
+          const res = await callTool('message_bot', { botId: botBId, text: 'No quote valid call' })
+          results.push({ label: 'valid-no-quote', isError: Boolean(res.isError), text: res.text })
+          emit({ type: 'text', delta: 'Sent valid call.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        emit({ type: 'text', delta: 'Target reply.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    // Strict call budget of 1 so any debit from invalid calls would block the later valid call.
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      communicationGuard: { maxHops: 5, maxCallsPerHour: 1 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const botA = await manager.api.create({ name: 'Alpha', about: '' })
+    const botB = await manager.api.create({ name: 'Beta', about: '' })
+    const botC = await manager.api.create({ name: 'Gamma', about: '' })
+    botAId = botA.id
+    botBId = botB.id
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    foreignMsgId = db.insertMessage(botC.id, { kind: 'user', text: 'Secret in Gamma transcript' }, 1000)
+    toolMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'tool', id: 't1', name: 'bash', summary: 'ls', status: 'done', output: 'ok' },
+      1100,
+    )
+    approvalMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'approval', requestId: 'a1', tool: 'bash', summary: 'ls', answer: 'allowed' },
+      1200,
+    )
+    noticeMsgId = db.insertMessage(botA.id, { kind: 'notice', tone: 'info', text: 'Compacted.' }, 1300)
+    notificationMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'notification', notificationId: 'n1', botId: botA.id, message: 'Heads up' },
+      1400,
+    )
+    systemMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'user', text: 'System tick', origin: { kind: 'system', source: 'monitor', label: 'Monitor' } },
+      1500,
+    )
+    thinkingOnlyMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'assistant', text: '', thinking: 'Only internal thoughts', streaming: false },
+      1600,
+    )
+    emptyErrorMsgId = db.insertMessage(
+      botA.id,
+      { kind: 'assistant', text: '', thinking: '', error: 'Provider timeout', streaming: false },
+      1700,
+    )
+
+    await manager.api.prompt(botA.id, 'RUN_INVALID_QUOTES')
+    await waitFor(
+      () => results.length,
+      (len) => len === 16,
+    )
+
+    for (const entry of results) {
+      expect(entry.isError, `expected ${entry.label} to fail`).toBe(true)
+      expect(entry.text).not.toContain('Secret in Gamma transcript')
+    }
+    // Target bot B was NEVER hydrated or woken and received 0 messages!
+    expect(fake.createdSessions.some((s) => s.sessionId === botB.id)).toBe(false)
+    expect(db.listMessages(botB.id)).toHaveLength(0)
+
+    // Budget was NOT consumed by any invalid quote attempt, so 1 valid no-quote call succeeds now!
+    await manager.api.prompt(botA.id, 'SEND_VALID_AFTER_FAILURES')
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message.includes('No quote valid call')),
+      Boolean,
+    )
+    const validEntry = results.find((r) => r.label === 'valid-no-quote')
+    expect(validEntry?.isError).toBe(false)
+    expect(validEntry?.text).not.toContain('quoting #')
+    const betaMsg = db.listMessages(botB.id)[0]
+    expect(JSON.parse(betaMsg.payload).quote).toBeUndefined()
+  })
+
+  it('exposes the exact persisted recipient-local message ID in bot-origin prompt wrappers for direct, queued, and steered deliveries', async () => {
+    const dataDir = await makeTempDir('opengit-bot-msg-id-delivery-')
+    let releaseFirstTurn!: () => void
+    const firstTurnHold = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve
+    })
+    let botAId = ''
+    let botBId = ''
+    let holdBeta = false
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === botAId) {
+          await callTool('message_bot', { botId: botBId, text: message })
+          emit({ type: 'text', delta: `Sent: ${message}` })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        if (sessionId === botBId && holdBeta) {
+          holdBeta = false
+          emit({ type: 'text', delta: 'Working on turn 1...' })
+          await firstTurnHold
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+          return
+        }
+        emit({ type: 'text', delta: 'Done.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const botA = await manager.api.create({ name: 'Alpha', about: '' })
+    const botB = await manager.api.create({ name: 'Beta', about: '' })
+    botAId = botA.id
+    botBId = botB.id
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+
+    // 1. Direct dispatch: Alpha -> idle Beta.
+    await manager.api.prompt(botA.id, 'DIRECT_PAYLOAD')
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message.includes('DIRECT_PAYLOAD')),
+      Boolean,
+    )
+    const directPrompt = fake.promptCalls.find((c) => c.sessionId === botB.id && c.message.includes('DIRECT_PAYLOAD'))!
+    const directRow = db.listMessages(botB.id).find((r) => r.payload.includes('DIRECT_PAYLOAD'))!
+    expect(directPrompt.message).toContain(
+      `[Message from bot "Alpha" (id: ${botA.id}, message #${directRow.id}, hop 1/5):]`,
+    )
+
+    // 2. Start a held user turn on Beta so subsequent bot-origin messages queue in bot.inbox.
+    await waitFor(
+      async () => (await manager.api.list()).bots.find((b) => b.id === botB.id),
+      (b) => Boolean(b && !b.busy),
+    )
+    holdBeta = true
+    await manager.api.prompt(botB.id, 'HOLD_USER_TURN')
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message === 'HOLD_USER_TURN'),
+      Boolean,
+    )
+    // Verify user-origin prompt wrapper is completely untouched.
+    expect(fake.promptCalls.some((c) => c.sessionId === botB.id && c.message === 'HOLD_USER_TURN')).toBe(true)
+
+    // Enqueue two bot-origin messages while Beta is busy: one stays queued, one gets steered!
+    await manager.api.prompt(botA.id, 'QUEUED_PAYLOAD')
+    await waitFor(
+      async () => ((await manager.api.open(botB.id)).transcript.queued ?? []).some((q) => q.text === 'QUEUED_PAYLOAD'),
+      Boolean,
+    )
+    await manager.api.prompt(botA.id, 'STEERED_PAYLOAD')
+    await waitFor(
+      async () => ((await manager.api.open(botB.id)).transcript.queued ?? []).some((q) => q.text === 'STEERED_PAYLOAD'),
+      Boolean,
+    )
+
+    // 3. Steer STEERED_PAYLOAD while Beta is streaming HOLD_USER_TURN.
+    const queuedBeforeSteer = (await manager.api.open(botB.id)).transcript.queued ?? []
+    const steerTarget = queuedBeforeSteer.find((q) => q.text === 'STEERED_PAYLOAD')!
+    await manager.api.steerQueued(botB.id, steerTarget.id)
+
+    expect(fake.steerCalls).toHaveLength(1)
+    const steeredPrompt = fake.steerCalls[0].message
+    const steerIdMatch = /\[Message from bot "Alpha" \(id: [^,]+, message #(\d+), hop 1\/5\):\]/.exec(steeredPrompt)
+    expect(steerIdMatch).not.toBeNull()
+    const expectedSteeredId = Number(steerIdMatch![1])
+    // Before steer_delivered fires, the row must NOT exist yet in bot_messages (no phantom rows).
+    expect(db.readMessage(botB.id, expectedSteeredId)).toBeNull()
+
+    // Deliver steer and verify the persisted bot_messages row ID matches the exact ID in the steered prompt wrapper!
+    fake.emittersBySession.get(botB.id)!({ type: 'steer_delivered' })
+    const persistedSteered = db.readMessage(botB.id, expectedSteeredId)
+    expect(persistedSteered).not.toBeNull()
+    expect(persistedSteered?.text).toBe('STEERED_PAYLOAD')
+
+    // 4. Release HOLD_USER_TURN so QUEUED_PAYLOAD drains from bot.inbox via queued delivery.
+    releaseFirstTurn()
+    await waitFor(
+      () => fake.promptCalls.some((c) => c.sessionId === botB.id && c.message.includes('QUEUED_PAYLOAD')),
+      Boolean,
+    )
+    const queuedPrompt = fake.promptCalls.find((c) => c.sessionId === botB.id && c.message.includes('QUEUED_PAYLOAD'))!
+    const queuedRow = db.listMessages(botB.id).find((r) => r.payload.includes('QUEUED_PAYLOAD'))!
+    expect(queuedPrompt.message).toContain(
+      `[Message from bot "Alpha" (id: ${botA.id}, message #${queuedRow.id}, hop 1/5):]`,
+    )
   })
 })

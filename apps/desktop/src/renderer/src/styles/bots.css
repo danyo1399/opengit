@@ -1199,6 +1199,14 @@
   background: color-mix(in srgb, var(--bg-panel) 85%, transparent);
 }
 
+.og-bots__quote-block--static {
+  cursor: default;
+}
+
+.og-bots__quote-block--static:hover {
+  background: color-mix(in srgb, var(--bg-panel) 65%, transparent);
+}
+
 .og-bots__quote-author {
   font-size: var(--font-size-xs);
   font-weight: 600;

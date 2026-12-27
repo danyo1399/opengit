@@ -212,7 +212,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     promptSnippet:
       'Search or filter this bot’s past conversation messages and stored attachments in SQLite (including pre-compaction history)',
     description:
-      'Search or filter this bot’s full persisted conversation history and durable attachment index. Supports full-text search (BM25 ranked) via query and/or structured metadata filters (role, kind, toolName, from/to time range, beforeMessageId/afterMessageId). Omit query when at least one filter or ID bound is provided to list matching messages newest-first. Date-only from/to strings (YYYY-MM-DD) are interpreted in local time as start/end of day (inclusive); full ISO 8601 timestamps are parsed as given. Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, specific tool calls, attachment names, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array (suppressed when message-level filters role, kind, or toolName are set).',
+      'Search or filter this bot’s full persisted conversation history and durable attachment index. Supports full-text search (BM25 ranked) via query and/or structured metadata filters (role, kind, toolName, from/to time range, beforeMessageId/afterMessageId). Omit query when at least one filter or ID bound is provided to list matching messages newest-first. Date-only from/to strings (YYYY-MM-DD) are interpreted in local time as start/end of day (inclusive); full ISO 8601 timestamps are parsed as given. Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, specific tool calls, attachment names, extracted document text, image descriptions, or numeric message IDs (for bot_read_message or message_bot quotedMessageId). Returns matching message hits (with numeric id) and an additive attachments array (suppressed when message-level filters role, kind, or toolName are set).',
     parameters: {
       type: 'object',
       properties: {
@@ -452,7 +452,8 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       properties: {
         messageId: {
           type: 'integer',
-          description: 'The numeric ID of the message to read (e.g. returned by bot_search_history).',
+          description:
+            'The numeric ID of the message to read (e.g. from an inbound message #<id> header or returned by bot_search_history).',
         },
       },
       required: ['messageId'],
@@ -485,7 +486,19 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         sections.push(`Origin: system (${label})`)
       }
       if (message.quote) {
-        sections.push(`Quoted message #${message.quote.messageId} (${message.quote.author}): ${message.quote.excerpt}`)
+        const quoteWho =
+          message.quote.author === 'user'
+            ? 'user'
+            : message.quote.authorBotName
+              ? `bot ${message.quote.authorBotName}${message.quote.authorBotId ? ` (${message.quote.authorBotId})` : ''}`
+              : message.quote.authorBotId
+                ? `bot ${message.quote.authorBotId}`
+                : 'bot'
+        const sourceScope =
+          message.quote.sourceBotId && message.quote.sourceBotId !== ctx.botId
+            ? ` from ${message.quote.sourceBotName || message.quote.sourceBotId}'s transcript`
+            : ''
+        sections.push(`Quoted message #${message.quote.messageId} (${quoteWho}${sourceScope}): ${message.quote.excerpt}`)
       }
       if (message.attachments?.length) {
         sections.push(`Attachments: ${message.attachments.join(', ')}`)

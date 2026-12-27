@@ -394,6 +394,7 @@ export type DispatchBotMessageResult =
       mentions?: BotChannelMention[]
       attachmentCount?: number
       attachmentNames?: string[]
+      quotedMessageId?: number
     }
   | {
       ok: false
@@ -449,6 +450,7 @@ export interface CreateCommunicationBotToolsOptions {
     targetBotId: string
     text: string
     attachments?: readonly unknown[]
+    quotedMessageId?: number
   }) => Promise<DispatchBotMessageResult>
   postChannelMessage?: (input: {
     senderBotId: string
@@ -510,9 +512,9 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Send a message to another top-level peer bot across channels by botId and wake it to run headless (top-level bots only; use post_channel_message for sub-bots)',
+      'Send a message (with optional quotedMessageId from your own transcript) to another top-level peer bot across channels by botId and wake it to run headless (top-level bots only; use post_channel_message for sub-bots)',
     description:
-      'Send a message (and optionally 1–20 file attachments) to another top-level peer bot in a separate channel by botId and wake it to run headless. Top-level peer messaging only: sub-bots cannot call message_bot, and message_bot rejects sub-bot targets. To communicate with sub-bots or other members of your flat channel, use post_channel_message instead. Use list_bots (scope: "peers" or "all") to discover top-level peer bot IDs. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a message (and optionally 1–20 file attachments and/or an optional quotedMessageId) to another top-level peer bot in a separate channel by botId and wake it to run headless. Top-level peer messaging only: sub-bots cannot call message_bot, and message_bot rejects sub-bot targets. To communicate with sub-bots or other members of your flat channel, use post_channel_message instead. Use list_bots (scope: "peers" or "all") to discover top-level peer bot IDs. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. The server builds a bounded quoted excerpt with attribution as context/metadata only — quoting does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
@@ -525,6 +527,12 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           type: 'string',
           description:
             'The message text to send (may be empty only when attachments are provided).',
+        },
+        quotedMessageId: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Optional positive integer message ID from your own transcript (not the target bot’s transcript) to attach as a server-built quoted excerpt. Find IDs via the current inbound message #<id> header or bot_search_history. Context/metadata only; does not change delivery or routing.',
         },
         attachments: {
           type: 'array',
@@ -586,12 +594,28 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           isError: true,
         }
       }
+      let quotedMessageId: number | undefined
+      if (params.quotedMessageId !== undefined) {
+        if (
+          typeof params.quotedMessageId !== 'number' ||
+          !Number.isSafeInteger(params.quotedMessageId) ||
+          params.quotedMessageId <= 0
+        ) {
+          return {
+            text: 'Invalid quotedMessageId: provide a positive integer message ID from your own transcript.',
+            details: { delivered: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        quotedMessageId = params.quotedMessageId
+      }
 
       const result = await options.dispatchMessage({
         senderBotId: ctx.botId,
         targetBotId: rawBotId,
         text,
         ...(attachments?.length ? { attachments } : {}),
+        ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
       })
 
       if (!result.ok) {
@@ -612,8 +636,9 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         result.attachmentCount && result.attachmentCount > 0
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
+      const quoteNote = result.quotedMessageId !== undefined ? ` (quoting #${result.quotedMessageId})` : ''
       return {
-        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        text: `Message${attNote}${quoteNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
         details: {
           delivered: true,
           targetBotId: result.targetBotId,
@@ -621,6 +646,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           chain: result.chain,
           queued: result.queued,
           ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.quotedMessageId !== undefined ? { quotedMessageId: result.quotedMessageId } : {}),
           ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
           ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
         },

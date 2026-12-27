@@ -39,8 +39,10 @@ import {
   fallbackBotAvatarColor,
   formatBotMessageTime,
   formatPinAttributionLabel,
+  isQuoteJumpableInBot,
   makeQuoteExcerpt,
   normalizeBotAvatarFields,
+  resolveQuoteAuthorLabel,
   type BotAvatarColorId,
   type BotAvatarKind,
   type BotMessagePin,
@@ -611,22 +613,46 @@ function ApprovalRow({
 
 function QuoteBlock({
   quote,
+  botId,
   botName,
+  authorLabel,
   onJump,
 }: {
   quote: MessageQuote
+  botId: string
   botName: string
+  authorLabel?: string
   onJump: (messageId: string) => void
 }) {
+  const resolvedAuthor = authorLabel ?? resolveQuoteAuthorLabel(quote, { currentBotName: botName })
+  const jumpable = isQuoteJumpableInBot(quote, botId)
+  if (!jumpable) {
+    return (
+      <div
+        className="rw-quote-block rw-quote-block--static"
+        data-testid="bot-message-quote"
+        data-quote-message-id={quote.messageId}
+        data-quote-author={quote.author}
+        data-quote-source-bot-id={quote.sourceBotId ?? ''}
+        data-quote-author-bot-id={quote.authorBotId ?? ''}
+        data-quote-jumpable="false"
+      >
+        <span className="rw-quote-block__author">{resolvedAuthor}</span>
+        <span className="rw-quote-block__excerpt">{quote.excerpt}</span>
+      </div>
+    )
+  }
   return (
     <button
       type="button"
       className="rw-quote-block"
       data-testid="bot-message-quote"
       data-quote-message-id={quote.messageId}
+      data-quote-author={quote.author}
+      data-quote-jumpable="true"
       onClick={() => onJump(quote.messageId)}
     >
-      <span className="rw-quote-block__author">{quote.author === 'user' ? 'You' : botName}</span>
+      <span className="rw-quote-block__author">{resolvedAuthor}</span>
       <span className="rw-quote-block__excerpt">{quote.excerpt}</span>
     </button>
   )
@@ -640,6 +666,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   botAvatar,
   originBotName,
   originBotAvatar,
+  quoteAuthorLabel,
   pin,
   highlighted,
   liveAttachmentIds,
@@ -660,6 +687,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   botAvatar?: RemoteBotAvatarSubject
   originBotName?: string
   originBotAvatar?: RemoteBotAvatarSubject
+  quoteAuthorLabel?: string
   pin?: BotMessagePin
   highlighted: boolean
   liveAttachmentIds?: ReadonlySet<string>
@@ -835,7 +863,15 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 {item.chain && <span className="rw-origin-hop">hop {item.chain.hops}</span>}
               </div>
             )}
-            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
+            {item.quote && (
+              <QuoteBlock
+                quote={item.quote}
+                botId={botId}
+                botName={botName}
+                authorLabel={quoteAuthorLabel}
+                onJump={onJumpToMessage}
+              />
+            )}
             {item.attachments?.length ? (
               <MessageAttachments
                 botId={botId}
@@ -883,11 +919,22 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                       aria-label="Quote message"
                       data-testid="bot-quote-btn"
                       onClick={() =>
-                        onQuote({
-                          messageId: item.id!,
-                          author: 'user',
-                          excerpt: makeQuoteExcerpt(item.text),
-                        })
+                        onQuote(
+                          botOrigin
+                            ? {
+                                messageId: item.id!,
+                                author: 'bot',
+                                authorBotId: botOrigin.botId,
+                                authorBotName: senderName,
+                                sourceBotId: botId,
+                                excerpt: makeQuoteExcerpt(item.text),
+                              }
+                            : {
+                                messageId: item.id!,
+                                author: 'user',
+                                excerpt: makeQuoteExcerpt(item.text),
+                              },
+                        )
                       }
                     >
                       <Reply className="rw-icon" aria-hidden />

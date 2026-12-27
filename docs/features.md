@@ -230,9 +230,9 @@ approval policies, shared `BotToolContext` (`{ botId, profileIdentity, emit,
 signal }`), SQLite-persisted per-tool per-bot `"always"` approvals
 (`bot_tool_approvals`), per-bot tool call audit rows in `bot_messages`, and
 `scope: 'bot'` activity-log auditing for mutating actions (viewable under the Activity log's **Bots** scope).
-Top-level bots can also message other top-level peer bots headless via `message_bot(botId, text)`
+Top-level bots can also message other top-level peer bots headless via `message_bot(botId, text, attachments?, quotedMessageId?)`
 (`communication` category; omitted from sub-bot tool catalogs and rejected server-side for sub-bot callers and sub-bot targets), recording `origin` and chain metadata in
-`bot_messages`, waking target bots lazily without an open chat pane with
+`bot_messages`, exposing the recipient bot's persisted local `message #<id>` in the bot-origin inbound prompt wrapper across direct, queued, and steered deliveries, optionally attaching a server-built, sanitized, bounded (≤240 char) quote of an earlier quotable message from the sender bot's own transcript (validated pre-delivery without waking the target or consuming budget on invalid/foreign/non-quotable IDs, carrying sender-local `sourceBotId` and quoted author bot ID/name snapshot with live-name resolution and snapshot fallback, resolving relative prompt attribution to the user / receiving bot / other bot, and rendering cross-bot quote attribution in Desktop and Remote Web transcripts without broken jump actions for sender-local IDs while preserving same-transcript user quote jumps), waking target bots lazily without an open chat pane with
 per-bot serialization, rendering Teams-style `"from <BotName>"` attribution
 with sender avatars and distinct system-origin cards, surfacing unread badges
 and notifications, and enforcing mandatory loop guards (5-hop depth cap,

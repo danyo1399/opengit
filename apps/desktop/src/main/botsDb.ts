@@ -1006,7 +1006,8 @@ export interface BotsDb {
   incrementUnread(id: string, updatedAt: number): void
   clearUnread(id: string): boolean
   deleteBot(id: string): boolean
-  insertMessage(botId: string, item: AgentTranscriptItem, at: number): number
+  reserveMessageId(): number
+  insertMessage(botId: string, item: AgentTranscriptItem, at: number, reservedId?: number): number
   updateMessage(messageId: number, item: AgentTranscriptItem, at: number): void
   findMessageByInboxId(botId: string, inboxMessageId: string): number | null
   listMessages(botId: string): BotMessageRow[]
@@ -2750,6 +2751,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertMessage = db.prepare(
     'INSERT INTO bot_messages (bot_id, role, kind, tool_name, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   )
+  const stmtInsertMessageWithId = db.prepare(
+    'INSERT INTO bot_messages (id, bot_id, role, kind, tool_name, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  )
+  const stmtGetMessageSeq = db.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'bot_messages'`)
+  const stmtMaxMessageId = db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM bot_messages')
+  const stmtUpdateMessageSeq = db.prepare(`UPDATE sqlite_sequence SET seq = ? WHERE name = 'bot_messages'`)
+  const stmtInsertMessageSeq = db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES ('bot_messages', ?)`)
   const stmtGetMessageSearchText = db.prepare('SELECT search_text FROM bot_messages WHERE id = ?')
   const stmtUpdateMessage = db.prepare(
     'UPDATE bot_messages SET role = ?, kind = ?, tool_name = ?, payload = ?, search_text = ?, at = ? WHERE id = ?',
@@ -3573,12 +3581,43 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         'IMMEDIATE',
       )
     },
-    insertMessage(botId, item, at) {
+    reserveMessageId() {
+      return withTransaction(db, () => {
+        const seqRow = stmtGetMessageSeq.get() as { seq?: number } | undefined
+        const maxRow = stmtMaxMessageId.get() as { max_id?: number } | undefined
+        const currentSeq = typeof seqRow?.seq === 'number' && Number.isFinite(seqRow.seq) ? seqRow.seq : 0
+        const currentMax = typeof maxRow?.max_id === 'number' && Number.isFinite(maxRow.max_id) ? maxRow.max_id : 0
+        const nextId = Math.max(currentSeq, currentMax) + 1
+        if (seqRow) {
+          stmtUpdateMessageSeq.run(nextId)
+        } else {
+          stmtInsertMessageSeq.run(nextId)
+        }
+        return nextId
+      })
+    },
+    insertMessage(botId, item, at, reservedId) {
       const { role, kind, toolName } = classifyTranscriptItem(item)
       const searchText = extractMessageSearchText(item)
       return withTransaction(db, () => {
-        const res = stmtInsertMessage.run(botId, role, kind, toolName, JSON.stringify(item), searchText, at)
-        const rowId = Number(res.lastInsertRowid)
+        const useReservedId =
+          typeof reservedId === 'number' && Number.isSafeInteger(reservedId) && reservedId > 0
+        const rowId = useReservedId
+          ? (stmtInsertMessageWithId.run(
+              reservedId,
+              botId,
+              role,
+              kind,
+              toolName,
+              JSON.stringify(item),
+              searchText,
+              at,
+            ),
+            reservedId)
+          : Number(
+              stmtInsertMessage.run(botId, role, kind, toolName, JSON.stringify(item), searchText, at)
+                .lastInsertRowid,
+            )
         stmtFtsInsertMessage.run(rowId, searchText)
         return rowId
       })
