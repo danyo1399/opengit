@@ -195,7 +195,12 @@ export function BotWorkflowsView({
 
   const handleSave = async () => {
     setSaveError(null)
-    if (!validateFields()) return
+    if (!validateFields()) {
+      if (activeTab !== 'code') {
+        setActiveTab('code')
+      }
+      return
+    }
     setSaving(true)
     try {
       if (mode === 'create') {
@@ -502,7 +507,17 @@ export function BotWorkflowsView({
       </div>
 
       <div className="og-bots__routines-body">
-        {!loaded && loadError ? (
+        {loadError && ownedWorkflows.length > 0 && (
+          <Banner tone="danger">
+            <div className="og-workflows__bar">
+              <span>{loadError}</span>
+              <Button size="sm" onClick={() => void useWorkflows.getState().refresh()} data-testid="bot-workflows-retry">
+                Retry
+              </Button>
+            </div>
+          </Banner>
+        )}
+        {loadError && ownedWorkflows.length === 0 ? (
           <div className="og-bots__routines-empty og-bots__routines-empty--error" data-testid="bot-workflows-error">
             <AlertTriangle className="og-bots__routine-inline-icon" aria-hidden />
             <span>{loadError}</span>

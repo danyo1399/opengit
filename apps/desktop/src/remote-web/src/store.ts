@@ -382,6 +382,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   const inflightWorkflows = new Map<string, Promise<RemoteWebWorkflowSummary[]>>()
   const inflightWorkflowDetails = new Map<string, Promise<RemoteWebWorkflowDetailResponse>>()
   const inflightWorkflowRunDetails = new Map<string, Promise<RemoteWebWorkflowRunDetailResponse>>()
+  const pendingWorkflowRefetch = new Set<string>()
+  const pendingWorkflowDetailRefetch = new Set<string>()
+  const pendingWorkflowRunDetailRefetch = new Set<string>()
   const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
@@ -939,6 +942,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightWorkflows.clear()
       inflightWorkflowDetails.clear()
       inflightWorkflowRunDetails.clear()
+      pendingWorkflowRefetch.clear()
+      pendingWorkflowDetailRefetch.clear()
+      pendingWorkflowRunDetailRefetch.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       try {
@@ -966,6 +972,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightWorkflows.clear()
       inflightWorkflowDetails.clear()
       inflightWorkflowRunDetails.clear()
+      pendingWorkflowRefetch.clear()
+      pendingWorkflowDetailRefetch.clear()
+      pendingWorkflowRunDetailRefetch.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       set({
@@ -1521,6 +1530,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightPins.delete(botId)
       inflightRoutines.delete(botId)
       inflightWorkflows.delete(botId)
+      pendingWorkflowRefetch.delete(botId)
+      for (const key of [...pendingWorkflowDetailRefetch]) {
+        if (key.startsWith(`${botId}:`)) pendingWorkflowDetailRefetch.delete(key)
+      }
+      for (const key of [...pendingWorkflowRunDetailRefetch]) {
+        if (key.startsWith(`${botId}:`)) pendingWorkflowRunDetailRefetch.delete(key)
+      }
       eventBatcher.clear(botId)
       const wasActive = get().activeBotId === botId
       set((state) => {
@@ -2030,7 +2046,6 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
         .finally(() => {
           inflightRoutines.delete(botId)
-      inflightWorkflows.delete(botId)
         })
       inflightRoutines.set(botId, promise)
       return promise
@@ -2103,7 +2118,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return get().workflowsByBot[botId] ?? []
       }
       const existing = inflightWorkflows.get(botId)
-      if (existing) return existing
+      if (existing) {
+        if (opts?.force) pendingWorkflowRefetch.add(botId)
+        return existing
+      }
+      pendingWorkflowRefetch.delete(botId)
       set((state) => ({
         workflowsLoadingByBot: { ...state.workflowsLoadingByBot, [botId]: true },
         workflowsErrorByBot: { ...state.workflowsErrorByBot, [botId]: null },
@@ -2136,6 +2155,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
         .finally(() => {
           inflightWorkflows.delete(botId)
+          if (pendingWorkflowRefetch.delete(botId) && get().authStatus === 'authenticated') {
+            void get().loadBotWorkflows(botId, { force: true }).catch(() => undefined)
+          }
         })
       inflightWorkflows.set(botId, promise)
       return promise
@@ -2147,7 +2169,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return get().workflowDetailsByKey[key]
       }
       const existing = inflightWorkflowDetails.get(key)
-      if (existing) return existing
+      if (existing) {
+        if (opts?.force) pendingWorkflowDetailRefetch.add(key)
+        return existing
+      }
+      pendingWorkflowDetailRefetch.delete(key)
       set((state) => ({
         workflowDetailLoadingByKey: { ...state.workflowDetailLoadingByKey, [key]: true },
         workflowDetailErrorByKey: { ...state.workflowDetailErrorByKey, [key]: null },
@@ -2172,6 +2198,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
         .finally(() => {
           inflightWorkflowDetails.delete(key)
+          if (pendingWorkflowDetailRefetch.delete(key) && get().authStatus === 'authenticated') {
+            void get().loadBotWorkflowDetail(botId, workflowId, { force: true }).catch(() => undefined)
+          }
         })
       inflightWorkflowDetails.set(key, promise)
       return promise
@@ -2183,7 +2212,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return get().workflowRunDetailsByKey[key]
       }
       const existing = inflightWorkflowRunDetails.get(key)
-      if (existing) return existing
+      if (existing) {
+        if (opts?.force) pendingWorkflowRunDetailRefetch.add(key)
+        return existing
+      }
+      pendingWorkflowRunDetailRefetch.delete(key)
       set((state) => ({
         workflowRunDetailLoadingByKey: { ...state.workflowRunDetailLoadingByKey, [key]: true },
         workflowRunDetailErrorByKey: { ...state.workflowRunDetailErrorByKey, [key]: null },
@@ -2208,6 +2241,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
         .finally(() => {
           inflightWorkflowRunDetails.delete(key)
+          if (pendingWorkflowRunDetailRefetch.delete(key) && get().authStatus === 'authenticated') {
+            void get().loadBotWorkflowRunDetail(botId, workflowId, runId, { force: true }).catch(() => undefined)
+          }
         })
       inflightWorkflowRunDetails.set(key, promise)
       return promise

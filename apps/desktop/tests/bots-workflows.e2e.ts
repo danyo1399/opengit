@@ -156,13 +156,14 @@ describe('Bot-owned workflows Desktop E2E (issue #148)', () => {
       await page.getByTestId('bot-workflows-view').waitFor()
       await page.getByTestId('bot-workflows-empty').waitFor()
 
-      // 2. New workflow -> verify inline validation errors for empty name and description
+      // 2. New workflow -> verify inline validation errors even when saving from Permissions tab
       await page.getByTestId('bot-workflow-new').click()
       await page.getByTestId('bot-workflow-editor').waitFor()
       expect(await page.getByTestId('bot-workflow-owner-bar').innerText()).toContain('Release Bot')
       expect(await page.getByTestId('bot-workflow-owner-bar').innerText()).toContain('locked')
 
-      await page.getByTestId('bot-workflow-save').click()
+      await page.getByTestId('bot-workflow-tab-permissions').click()
+      await page.getByTestId('workflow-save-perms-btn').click()
       await page.getByTestId('bot-workflow-name-error').waitFor()
       await page.getByTestId('bot-workflow-desc-error').waitFor()
 
