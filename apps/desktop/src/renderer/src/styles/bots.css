@@ -1911,12 +1911,6 @@
   color: var(--text-muted);
 }
 
-.og-bots__skill-detail-att-list {
-  max-height: none;
-  margin-top: 0;
-  overflow-y: visible;
-}
-
 .og-bots__skill-detail-content {
   min-width: 0;
   max-width: 100%;
@@ -2078,6 +2072,12 @@
   padding: 0;
   overflow-y: auto;
   list-style: none;
+}
+
+.og-bots__skill-att-list.og-bots__skill-detail-att-list {
+  max-height: none;
+  margin-top: 0;
+  overflow-y: visible;
 }
 
 .og-bots__skill-att-chip {

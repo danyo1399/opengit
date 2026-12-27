@@ -132,4 +132,17 @@ describe('Skill detail and full-height editor layout contracts', () => {
     const triggerFocus = cssBlock('.og-bots__knowledge-item-trigger:focus-visible')
     expect(triggerFocus).toContain('outline: 2px solid var(--accent);')
   })
+
+  it('overrides .og-bots__skill-att-list scroll cap cleanly in the skill detail view', () => {
+    const baseIdx = botsCss.indexOf('.og-bots__skill-att-list {')
+    const detailSelector = '.og-bots__skill-att-list.og-bots__skill-detail-att-list'
+    const detailIdx = botsCss.indexOf(`${detailSelector} {`)
+    expect(baseIdx).toBeGreaterThan(-1)
+    expect(detailIdx).toBeGreaterThan(baseIdx)
+
+    const detailList = cssBlock(detailSelector)
+    expect(detailList).toContain('max-height: none;')
+    expect(detailList).toContain('margin-top: 0;')
+    expect(detailList).toContain('overflow-y: visible;')
+  })
 })
