@@ -30,6 +30,8 @@ import type { BotRoutine } from '../src/shared/routines'
 const storeBotsApiMock = {
   list: vi.fn(),
   open: vi.fn(),
+  listMessagesPage: vi.fn(),
+  getMessagesAround: vi.fn(),
   markRead: vi.fn(async () => undefined),
   listAttachments: vi.fn(),
   listKnowledge: vi.fn(),
@@ -893,6 +895,82 @@ describe('Slim BotDetail, on-demand tool outputs, lazy Remote Web endpoints & CS
     useBots.getState().syncBotKnowledge({ botId: botSummary.id, items: [rule] })
     expect(useBots.getState().knowledgeLoadedByBot[botSummary.id]).toBe(true)
     expect(useBots.getState().countsByBot[botSummary.id]?.knowledge).toBe(1)
+
+    // Referenced pins: loadOlderMessages unions older pins, while full-page replacements (openBot /
+    // loadMessagesAround / loadLatestMessages) replace referencedPinsByBot so unpinned messages do not linger.
+    const olderPin: BotMessagePin = {
+      botId: botSummary.id,
+      messageId: 10,
+      role: 'user',
+      kind: 'text',
+      excerpt: 'Earlier pin',
+      at: 1000,
+      pinnedAt: 1500,
+      pinnedBy: { kind: 'user' },
+    }
+    apiMock.open.mockResolvedValueOnce({
+      ...slimDetail,
+      transcriptPage: {
+        hasMore: true,
+        hasNewer: false,
+        oldestMessageId: 41,
+        newestMessageId: 42,
+        loadedCount: 2,
+      },
+      referencedPins: [pin],
+    })
+    await useBots.getState().openBot(botSummary.id)
+    expect(Object.keys(useBots.getState().referencedPinsByBot[botSummary.id] ?? {}).map(Number)).toEqual([42])
+
+    // Incremental prepend merges older pins alongside existing loaded-page pins.
+    apiMock.listMessagesPage.mockResolvedValueOnce({
+      items: [{ kind: 'user', id: '10', text: 'Earlier pin', at: 1000 }],
+      page: { hasMore: false, hasNewer: false, oldestMessageId: 10, newestMessageId: 10, loadedCount: 1 },
+      referencedPins: [olderPin],
+      referencedAttachments: [],
+    })
+    await useBots.getState().loadOlderMessages(botSummary.id)
+    expect(
+      Object.keys(useBots.getState().referencedPinsByBot[botSummary.id] ?? {})
+        .map(Number)
+        .sort((a, b) => a - b),
+    ).toEqual([10, 42])
+
+    // Jump around an unloaded message replaces the loaded page -> replaces referencedPinsByBot with only the jumped window's pins.
+    const jumpedPin: BotMessagePin = {
+      ...olderPin,
+      messageId: 5,
+      excerpt: 'Jumped pin',
+    }
+    apiMock.getMessagesAround.mockResolvedValueOnce({
+      items: [{ kind: 'user', id: '5', text: 'Jumped pin', at: 500 }],
+      page: { hasMore: false, hasNewer: true, oldestMessageId: 5, newestMessageId: 5, loadedCount: 1 },
+      referencedPins: [jumpedPin],
+      referencedAttachments: [],
+    })
+    await useBots.getState().loadMessagesAround(botSummary.id, 5)
+    expect(Object.keys(useBots.getState().referencedPinsByBot[botSummary.id] ?? {}).map(Number)).toEqual([5])
+
+    // Jump to latest when all messages were unpinned elsewhere -> replaces with empty map.
+    apiMock.listMessagesPage.mockResolvedValueOnce({
+      items: slimDetail.transcript.items,
+      page: { hasMore: false, hasNewer: false, oldestMessageId: 41, newestMessageId: 42, loadedCount: 2 },
+      referencedPins: [],
+      referencedAttachments: [],
+    })
+    await useBots.getState().loadLatestMessages(botSummary.id)
+    expect(useBots.getState().referencedPinsByBot[botSummary.id]).toEqual({})
+
+    // Re-open with pin, then re-open after unpin while pinsLoaded is false -> stale pin is cleared.
+    apiMock.open.mockResolvedValueOnce({ ...slimDetail, counts: { attachments: 0, knowledge: 0, pins: 1, routines: 0 }, latestPin: pin, referencedPins: [pin] })
+    await useBots.getState().openBot(botSummary.id)
+    expect(Object.keys(useBots.getState().referencedPinsByBot[botSummary.id] ?? {}).map(Number)).toEqual([42])
+
+    apiMock.open.mockResolvedValueOnce({ ...slimDetail, counts: { attachments: 0, knowledge: 0, pins: 0, routines: 0 }, latestPin: null, referencedPins: [] })
+    await useBots.getState().openBot(botSummary.id)
+    expect(useBots.getState().referencedPinsByBot[botSummary.id]).toEqual({})
+    expect(useBots.getState().countsByBot[botSummary.id]?.pins).toBe(0)
+    expect(useBots.getState().latestPinByBot[botSummary.id]).toBeNull()
   })
 })
 

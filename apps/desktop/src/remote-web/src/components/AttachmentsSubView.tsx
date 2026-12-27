@@ -258,19 +258,23 @@ export function AttachmentsSubView({
   const loadError = useRemoteBots((state) => state.attachmentsErrorByBot[bot.id] ?? null)
   const knowledge = useRemoteBots((state) => state.knowledgeByBot[bot.id])
   const knowledgeLoaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
+  const knowledgeLoading = useRemoteBots((state) => Boolean(state.knowledgeLoadingByBot[bot.id]))
+  const knowledgeError = useRemoteBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
   const loadBotAttachments = useRemoteBots((state) => state.loadBotAttachments)
   const loadBotKnowledge = useRemoteBots((state) => state.loadBotKnowledge)
 
   useEffect(() => {
-    void loadBotAttachments(bot.id)
-  }, [bot.id, loadBotAttachments])
+    if (!loaded && !loading && !loadError) {
+      void loadBotAttachments(bot.id)
+    }
+  }, [bot.id, loaded, loading, loadError, loadBotAttachments])
 
   const needsSkillNames = attachments.some((item) => item.knowledgeId !== null && item.knowledgeId !== undefined)
   useEffect(() => {
-    if (needsSkillNames && !knowledgeLoaded) {
+    if (needsSkillNames && !knowledgeLoaded && !knowledgeLoading && !knowledgeError) {
       void loadBotKnowledge(bot.id)
     }
-  }, [bot.id, needsSkillNames, knowledgeLoaded, loadBotKnowledge])
+  }, [bot.id, needsSkillNames, knowledgeLoaded, knowledgeLoading, knowledgeError, loadBotKnowledge])
 
   const skillNameById = new Map(
     (knowledge ?? []).filter((item) => item.kind === 'skill' && item.name).map((item) => [item.id, item.name!]),

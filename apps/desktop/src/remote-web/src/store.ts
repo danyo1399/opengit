@@ -311,6 +311,15 @@ function mergeReferencedAttachments(
   return next
 }
 
+function indexReferencedPins(referenced: readonly BotMessagePin[] | undefined): Record<number, BotMessagePin> {
+  const next: Record<number, BotMessagePin> = {}
+  if (!referenced?.length) return next
+  for (const pin of referenced) {
+    next[pin.messageId] = pin
+  }
+  return next
+}
+
 function mergeReferencedPins(
   existing: Record<number, BotMessagePin> | undefined,
   referenced: readonly BotMessagePin[] | undefined,
@@ -432,7 +441,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const nextRefAtts =
         detail.referencedAttachments !== undefined
           ? mergeReferencedAttachments(
-              state.referencedAttachmentsByBot[botId],
+              undefined,
               detail.transcript.items,
               detail.transcript.queued,
               detail.referencedAttachments,
@@ -440,7 +449,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           : state.referencedAttachmentsByBot[botId]
       const nextRefPins =
         detail.referencedPins !== undefined
-          ? mergeReferencedPins(state.referencedPinsByBot[botId], detail.referencedPins)
+          ? indexReferencedPins(detail.referencedPins)
           : state.referencedPinsByBot[botId]
       const nextLatestPin =
         detail.latestPin !== undefined
@@ -1121,7 +1130,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           const nextRefAtts =
             result.referencedAttachments !== undefined
               ? mergeReferencedAttachments(
-                  state.referencedAttachmentsByBot[botId],
+                  undefined,
                   result.items,
                   result.queued,
                   result.referencedAttachments,
@@ -1129,7 +1138,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               : undefined
           const nextRefPins =
             result.referencedPins !== undefined
-              ? mergeReferencedPins(state.referencedPinsByBot[botId], result.referencedPins)
+              ? indexReferencedPins(result.referencedPins)
               : undefined
           return {
             transcripts: { ...state.transcripts, [botId]: nextTranscript },
@@ -1191,7 +1200,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           const nextRefAtts =
             result.referencedAttachments !== undefined
               ? mergeReferencedAttachments(
-                  state.referencedAttachmentsByBot[botId],
+                  undefined,
                   result.items,
                   result.queued,
                   result.referencedAttachments,
@@ -1199,7 +1208,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               : undefined
           const nextRefPins =
             result.referencedPins !== undefined
-              ? mergeReferencedPins(state.referencedPinsByBot[botId], result.referencedPins)
+              ? indexReferencedPins(result.referencedPins)
               : undefined
           return {
             transcripts: { ...state.transcripts, [botId]: nextTranscript },

@@ -292,6 +292,8 @@ export function KnowledgeSubView({
   const loadError = useRemoteBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
   const allAttachments = useRemoteBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
   const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const attachmentsLoading = useRemoteBots((state) => Boolean(state.attachmentsLoadingByBot[bot.id]))
+  const attachmentsError = useRemoteBots((state) => state.attachmentsErrorByBot[bot.id] ?? null)
   const loadBotKnowledge = useRemoteBots((state) => state.loadBotKnowledge)
   const loadBotAttachments = useRemoteBots((state) => state.loadBotAttachments)
 
@@ -308,15 +310,20 @@ export function KnowledgeSubView({
     setSearchText('')
     setSearchResults(null)
     setEditing(null)
-    void loadBotKnowledge(bot.id)
-  }, [bot.id, loadBotKnowledge])
+  }, [bot.id])
+
+  useEffect(() => {
+    if (!loaded && !loading && !loadError) {
+      void loadBotKnowledge(bot.id)
+    }
+  }, [bot.id, loaded, loading, loadError, loadBotKnowledge])
 
   const needsSkillAttachments = editing !== null || allItems.some((item) => item.kind === 'skill')
   useEffect(() => {
-    if (needsSkillAttachments && !attachmentsLoaded) {
+    if (needsSkillAttachments && !attachmentsLoaded && !attachmentsLoading && !attachmentsError) {
       void loadBotAttachments(bot.id)
     }
-  }, [bot.id, needsSkillAttachments, attachmentsLoaded, loadBotAttachments])
+  }, [bot.id, needsSkillAttachments, attachmentsLoaded, attachmentsLoading, attachmentsError, loadBotAttachments])
 
   const trimmedQuery = searchText.trim()
 

@@ -274,8 +274,10 @@ export function RoutinesSubView({
   const timezone = safeRoutineTimezone(profileTimezone || routines?.[0]?.timezone)
 
   useEffect(() => {
-    void loadBotRoutines(bot.id).catch(() => undefined)
-  }, [bot.id, loadBotRoutines])
+    if (!loaded && !loading && !loadError) {
+      void loadBotRoutines(bot.id).catch(() => undefined)
+    }
+  }, [bot.id, loaded, loading, loadError, loadBotRoutines])
 
   const sortedRoutines = useMemo(() => sortBotRoutines(routines ?? []), [routines])
 

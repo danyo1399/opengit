@@ -507,7 +507,50 @@ describe('Remote Web slim initial payload, lazy subviews, media thumbnails, on-d
     // 1 failed + 1 retry = 2 total calls (revisit did NOT make a 3rd call).
     expect(apiCalls.filter((c) => c === `GET /api/bots/${botId}/routines`)).toHaveLength(2)
 
-    // 9. Verify mobile viewport (390x844) renders cleanly with zero CSP violations.
+    // 9. SSE reconnect while a lazy sub-view (Knowledge) is open must auto-refetch fresh state
+    //    instead of getting stuck on "Loading …", preserve local subview filter state, AND refresh
+    //    referencedPins on reconnect so a message unpinned while disconnected no longer renders pinned.
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await vi.waitFor(async () => expect(await page.getByTestId('bot-knowledge-item').count()).toBe(1))
+    await page.getByTestId('bot-knowledge-filter-rule').click()
+    expect(await page.getByTestId('bot-knowledge-filter-rule').getAttribute('aria-selected')).toBe('true')
+
+    const knowledgeCallsBeforeReconnect = apiCalls.filter((c) => c === `GET /api/bots/${botId}/knowledge`).length
+    const activePort = status.port!
+
+    // Drop the server briefly to force an SSE disconnect, mutate SQLite directly while offline
+    // (add a second rule + unpin the pinned message), then restart on the same port to trigger SSE reconnect.
+    await server.applySettings({ enabled: false, port: activePort })
+    const dbWhileOffline = bots.getDb()!
+    dbWhileOffline.upsertKnowledge(botId, {
+      kind: 'rule',
+      content: 'Added while SSE was disconnected.',
+      now: Date.now(),
+    })
+    expect(dbWhileOffline.unpinMessage(botId, pinnedMessageId, { unpinUserPin: true }).removed).toBe(true)
+    await server.applySettings({ enabled: true, port: activePort })
+
+    // Open Knowledge sub-view must recover automatically on SSE reconnect and show both rules
+    // (never stuck on "Loading knowledge…"), while preserving the active "Rules" filter tab.
+    await vi.waitFor(
+      async () => {
+        expect(await page.getByTestId('bot-knowledge-item').count()).toBe(2)
+      },
+      { timeout: 15_000 },
+    )
+    expect(apiCalls.filter((c) => c === `GET /api/bots/${botId}/knowledge`).length).toBeGreaterThan(
+      knowledgeCallsBeforeReconnect,
+    )
+    expect(await page.getByTestId('bot-knowledge-filter-rule').getAttribute('aria-selected')).toBe('true')
+    await page.getByTestId('bot-knowledge-back').click()
+
+    // Returning to chat: message unpinned while disconnected must no longer carry stale pin badge or pinned bar.
+    await vi.waitFor(async () => expect(await page.getByTestId('bot-pinned-bar').count()).toBe(0), { timeout: 10_000 })
+    const unpinnedBubble = page.locator(`[data-message-id="${pinnedMessageId}"]`)
+    await unpinnedBubble.waitFor({ state: 'visible', timeout: 10_000 })
+    expect(await unpinnedBubble.getAttribute('data-pinned')).toBe('false')
+
+    // 10. Verify mobile viewport (390x844) renders cleanly with zero CSP violations.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByTestId('bot-transcript').waitFor({ state: 'visible', timeout: 10_000 })
     const domViolations = await page.evaluate(
