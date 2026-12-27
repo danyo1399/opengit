@@ -37,6 +37,7 @@ import { createWebPushService } from './webPush'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
 import { createCliAgentRuntime } from './cliAgentRuntime'
+import { createCliAgentWatchService, type CliAgentWatchService } from './cliAgentWatches'
 import { registerCliAgentBotTools } from './botCliAgentTools'
 import { createSavedAgentSessionsStore } from './savedAgentSessions'
 import { createDatabaseService } from './database/service'
@@ -541,6 +542,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   let routineServiceRef: RoutineService | null = null
   let workflowsServiceRef: WorkflowsService | null = null
+  let cliAgentWatchesRef: CliAgentWatchService | null = null
   let remoteWebRef: RemoteWebServerHandle | null = null
   const webPush = createWebPushService({
     dataDir: () => activeProfileDataDir(),
@@ -566,6 +568,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getRoutineService: () => routineServiceRef,
     getWorkflowsService: () => workflowsServiceRef,
     dispatchPushNotification: (input) => webPush.dispatchNotification(input),
+    onBotDeleted: (botId) => {
+      cliAgentWatchesRef?.onBotDeleted(botId)
+    },
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
     },
@@ -611,6 +616,18 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const unsubWorktreeRemovedForBgJobs = events.subscribe('worktree.removed', (payload) => {
     botBackgroundJobs.cancelJobsForWorktree(payload.worktreePath)
   })
+
+  const cliAgentWatches = createCliAgentWatchService({
+    sharedDb: sharedOpengitDb,
+    queues,
+    cliAgents: cliAgentsService,
+    runtime: cliAgentRuntime,
+    getBotContext: (botId) => bots.getBotContext(botId),
+    deliverWake: (botId, items) => bots.deliverCliAgentWatchWake(botId, items),
+  })
+  cliAgentWatchesRef = cliAgentWatches
+  cliAgentWatches.registerTools(toolCatalog)
+  cliAgentWatches.register()
 
   const remoteWeb = createRemoteWebServer({
     dataDir: () => activeProfileDataDir(),
@@ -744,6 +761,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   // reconciliation sees queued `bot.inbox` triggers before auto-drain begins.
   queues.start()
   botRoutines.reconcileOnStartup()
+  void cliAgentWatches.start().catch((error: unknown) => {
+    log.warn('failed to reconcile CLI agent watches on startup', { error })
+  })
   jobs.start()
   workflows.start()
   updaterRef.start()
@@ -769,6 +789,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       updaterRef?.stop()
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()
+      cliAgentWatches.shutdown()
       terminal.shutdown()
       setAgentStatusListener(null)
       setAgentStatusEventBus(null)

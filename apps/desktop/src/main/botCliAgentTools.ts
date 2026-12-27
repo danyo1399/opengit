@@ -682,9 +682,10 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Long-poll a managed CLI agent until its pending turn finishes / becomes idle/ended, or changes status (bounded timeout)',
+    promptSnippet:
+      'Short bounded long-poll (default 30s, max 120s) for a CLI agent; prefer watch_cli_agent for long-running sessions instead of polling in a loop',
     description:
-      'Wait (bounded long-poll, default 30s, max 120s) for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
+      'Short bounded long-poll (default 30s, max 120s) that blocks the current turn waiting for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Reserve wait_cli_agent for brief interactive waits; for long-running CLI agent sessions or routines, use watch_cli_agent instead of calling wait_cli_agent repeatedly in a loop so your turn ends immediately and you are woken automatically on completion/transition. Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
     parameters: {
       type: 'object',
       properties: {
@@ -934,7 +935,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     mutating: true,
     promptSnippet: 'Send a follow-up prompt to a live idle/ready managed CLI agent session',
     description:
-      'Send a follow-up prompt safely to a live interactive CLI agent session once it is ready/idle after startup and any pending task has settled. Rejects with structured status/startup/resumable details if the session is still starting or awaiting first readiness, actively working/settling a pending task, waiting on interactive approval, or ended (use wait_cli_agent first or resume_cli_agent if ended).',
+      'Send a follow-up prompt safely to a live interactive CLI agent session once it is ready/idle after startup and any pending task has settled. Rejects with structured status/startup/resumable details if the session is still starting or awaiting first readiness, actively working/settling a pending task, waiting on interactive approval, or ended (use watch_cli_agent for long waits, wait_cli_agent for short waits, or resume_cli_agent if ended).',
     parameters: {
       type: 'object',
       properties: {
@@ -957,7 +958,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       try {
         const result = await runtime.sendMessage(cliAgentId, text)
         return {
-          text: `Sent follow-up prompt to CLI agent ${result.cliAgentId} (status: ${result.status}${result.activity ? `, activity: ${sanitizeText(result.activity)}` : ''}). Use wait_cli_agent and read_cli_agent_messages to observe progress.`,
+          text: `Sent follow-up prompt to CLI agent ${result.cliAgentId} (status: ${result.status}${result.activity ? `, activity: ${sanitizeText(result.activity)}` : ''}). Use watch_cli_agent to be woken automatically when it finishes (or wait_cli_agent for a short wait) and read_cli_agent_messages to inspect output.`,
           repoPath: existing?.repoPath ?? null,
           activityDetail: `Prompted ${cliAgentId}: ${sanitizeText(text.replace(/\s+/g, ' ').trim()).slice(0, 100)}`,
           details: {

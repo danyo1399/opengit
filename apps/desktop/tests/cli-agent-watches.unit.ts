@@ -1,0 +1,1456 @@
+import { execFileSync } from 'node:child_process'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { toolInput, toolSummary } from '../src/shared/agentChat'
+import { formatQueuedOriginLabel, inboxPromptKindFromOrigin, isBotInboxItem } from '../src/shared/botInbox'
+import { renderBotAgentsMd, renderBotPersonaPrompt } from '../src/shared/bots'
+import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
+import {
+  BOT_CLI_AGENT_WATCH_WAKE_QUEUE,
+  CLI_AGENT_WATCH_ORIGIN_SOURCE,
+  DEFAULT_WATCH_TIMEOUT_SECONDS,
+  MAX_CLI_AGENT_WATCH_WAKE_CHARS,
+  MAX_WATCH_TIMEOUT_SECONDS,
+  formatCliAgentWatchOriginLabel,
+  formatCliAgentWatchWakeMessage,
+  type CliAgentWatchWakeItem,
+} from '../src/shared/cliAgentWatches'
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
+import { generateUuidV7 } from '../src/shared/uuid'
+import { isToolAllowedByPermissions, WORKFLOW_DEFAULT_PERMISSIONS } from '../src/shared/workflows'
+import { registerCliAgentBotTools } from '../src/main/botCliAgentTools'
+import { createBotsApi } from '../src/main/bots'
+import {
+  BotToolRegistry,
+  defaultBotProfileIdentity,
+  evaluateRegisteredBotToolPolicy,
+  type BotToolAuditInput,
+  type BotToolContext,
+} from '../src/main/botToolRegistry'
+import { createCliAgentsService } from '../src/main/cliAgents'
+import {
+  createCliAgentRuntime,
+  DEFAULT_WAIT_TIMEOUT_SECONDS,
+  MAX_WAIT_TIMEOUT_SECONDS,
+} from '../src/main/cliAgentRuntime'
+import {
+  CLI_AGENT_WATCH_MUTATING_TOOL_NAMES,
+  CLI_AGENT_WATCH_READ_TOOL_NAMES,
+  CLI_AGENT_WATCH_TOOL_NAMES,
+  createCliAgentWatchService,
+  type DeliverCliAgentWatchWakeOutcome,
+} from '../src/main/cliAgentWatches'
+import {
+  OPENGIT_MIGRATIONS,
+  OPENGIT_SCHEMA_VERSION,
+  createSharedOpengitDb,
+  openOpengitDb,
+} from '../src/main/db/opengitDb'
+import { migrateDatabase } from '../src/main/db/migrator'
+import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
+import { createEventBus } from '../src/main/events'
+import { createGitApi } from '../src/main/git'
+import { createQueuesService } from '../src/main/queues'
+import { createRepoPinsStore } from '../src/main/repoPins'
+import { RepoManager } from '../src/main/repos'
+import { createSavedAgentSessionsStore } from '../src/main/savedAgentSessions'
+import { captureLaunchConfigForTerminal, formatPtyPromptPayload, scheduleRunWhenReady } from '../src/main/terminal'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  CreateChatSessionOptions,
+} from '../src/main/aiBackend'
+
+const tempDirs: string[] = []
+const closeables: Array<() => void> = []
+
+async function makeTempDir(prefix = 'opengit-cli-watches-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+async function waitForCondition(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000, intervalMs = 20): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  throw new Error('Timed out waiting for condition')
+}
+
+afterEach(async () => {
+  for (const close of closeables.splice(0).reverse()) {
+    try {
+      close()
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+interface WatchHarnessOptions {
+  initialNow?: number
+  useRealClock?: boolean
+  coalesceWindowMs?: number
+  terminalRetentionMs?: number
+  maxTerminalPerBot?: number
+  teardownGraceMs?: number
+  nonHookPollMs?: number
+  recordConversations?: boolean
+  deliverWake?: (botId: string, items: readonly CliAgentWatchWakeItem[]) => Promise<DeliverCliAgentWatchWakeOutcome>
+}
+
+async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
+  const dataDir = await makeTempDir('opengit-watch-data-')
+  const repoParent = await makeTempDir('opengit-watch-repo-')
+  const repoDir = path.join(repoParent, 'project')
+  await fs.mkdir(repoDir, { recursive: true })
+  gitSync(repoDir, ['init', '-b', 'main'])
+  gitSync(repoDir, ['config', 'user.name', 'Test'])
+  gitSync(repoDir, ['config', 'user.email', 'test@example.com'])
+  await fs.writeFile(path.join(repoDir, 'README.md'), '# project\n')
+  gitSync(repoDir, ['add', 'README.md'])
+  gitSync(repoDir, ['commit', '-m', 'Initial'])
+  const realRepoDir = await fs.realpath(repoDir)
+
+  let clock = opts.initialNow ?? 1_766_400_000_000
+  const now = opts.useRealClock ? () => Date.now() : () => clock
+  const advanceClock = (ms: number) => {
+    clock += ms
+  }
+
+  const sharedDb = createSharedOpengitDb({
+    filePath: () => path.join(dataDir, 'opengit.sqlite'),
+    now,
+  })
+  sharedDb.open()
+
+  const eventBus = createEventBus({ sharedDb, now })
+  const queues = createQueuesService({ sharedDb, eventBus, now, recordDeadLetterErrors: false })
+  const cliAgents = createCliAgentsService({
+    dataDir: () => dataDir,
+    sharedDb,
+    eventBus,
+    now,
+    transcriptWatchDebounceMs: 10,
+  })
+  cliAgents.setRecordingEnabled(opts.recordConversations ?? true)
+  cliAgents.open()
+
+  let termSeq = 0
+  const liveTerms = new Map<
+    string,
+    {
+      cwd: string
+      writes: string[]
+      dataListeners: Set<(data: string) => void>
+      exitListeners: Set<(info?: { exitCode?: number | null; signal?: number; reason?: string }) => void>
+    }
+  >()
+  const simulateTermExit = (id: string, exitCode: number | null, reason?: string) => {
+    const s = liveTerms.get(id)
+    if (!s) return
+    liveTerms.delete(id)
+    for (const listener of [...s.exitListeners]) listener({ exitCode, ...(reason ? { reason } : {}) })
+    s.exitListeners.clear()
+    s.dataListeners.clear()
+    cliAgents.terminalHooks.handleTerminalClosed(id, exitCode, reason)
+  }
+
+  const terminal = {
+    api: {
+      async open(cwd: string, _size?: { cols: number; rows: number }, agent?: Parameters<typeof captureLaunchConfigForTerminal>[1]) {
+        const id = `t-${++termSeq}`
+        const statusSettings = agent?.hooks ? `/tmp/${id}.settings.json` : undefined
+        liveTerms.set(id, {
+          cwd,
+          writes: [],
+          dataListeners: new Set(),
+          exitListeners: new Set(),
+        })
+        const config = agent ? captureLaunchConfigForTerminal(cwd, agent, statusSettings, 'darwin') : null
+        const registrationInput = agent
+          ? {
+              cwd,
+              repoPath: agent.repoPath ?? cwd,
+              worktreePath: agent.worktreePath ?? null,
+              branch: agent.branch ?? null,
+              harnessId: agent.harnessId ?? 'custom',
+              task: agent.task ?? null,
+              sessionName: agent.sessionName ?? null,
+              harnessSessionId: agent.harnessSessionId ?? null,
+              initialStatus: agent.initialStatus,
+              ...(agent.initialActivity !== undefined ? { activity: agent.initialActivity } : {}),
+              config,
+              origin: agent.launch?.origin,
+              launchedByBotId: agent.launch?.launchedByBotId,
+            }
+          : null
+        const registered =
+          agent && registrationInput
+            ? agent.resumeCliAgentId
+              ? cliAgents.terminalHooks.resumeFromTerminal(id, agent.resumeCliAgentId, registrationInput)
+              : cliAgents.terminalHooks.createFromTerminal(id, registrationInput)
+            : null
+        return {
+          id,
+          pid: 30_000 + termSeq,
+          shell: 'zsh',
+          ...(statusSettings ? { agentStatus: { settings: statusSettings } } : {}),
+          ...(registered ? { cliAgentId: registered.id } : {}),
+        }
+      },
+      write: (id: string, data: string) => {
+        liveTerms.get(id)?.writes.push(data)
+      },
+      resize: () => {},
+      close: (id: string) => simulateTermExit(id, 0, 'terminal_closed'),
+      clipboardFiles: async () => [],
+      stageSessionFiles: async (input: { prompt?: string }) => ({ attachments: [], prompt: input.prompt ?? '' }),
+    },
+    isLive: (id: string) => liveTerms.has(id),
+    runWhenReady: (id: string, command: string, rOpts?: { fallbackMs?: number; settleMs?: number }) => {
+      const s = liveTerms.get(id)
+      if (!s) {
+        return {
+          promise: Promise.reject(new Error('Terminal exited before startup command')),
+          cancel: () => undefined,
+        }
+      }
+      return scheduleRunWhenReady(
+        {
+          hasOutput: true,
+          isLive: () => liveTerms.get(id) === s,
+          onData: (l) => {
+            s.dataListeners.add(l)
+            return () => s.dataListeners.delete(l)
+          },
+          onExit: (l) => {
+            s.exitListeners.add(l)
+            return () => s.exitListeners.delete(l)
+          },
+          write: (data) => s.writes.push(data),
+        },
+        command,
+        rOpts,
+      )
+    },
+    writePrompt: async (id: string, text: string) => {
+      const s = liveTerms.get(id)
+      if (!s) return false
+      const { payload } = formatPtyPromptPayload(text)
+      s.writes.push(payload, '\r')
+      return true
+    },
+    closeWithReason: (id: string, reason?: string) => {
+      if (!liveTerms.has(id)) return false
+      simulateTermExit(id, 0, reason)
+      return true
+    },
+  }
+
+  const repos = new RepoManager(() => undefined)
+  const git = createGitApi({ repos, onProgress: () => undefined })
+  const repoPins = createRepoPinsStore({ dataDir: () => dataDir })
+  const savedSessions = createSavedAgentSessionsStore({ dataDir: () => dataDir })
+  let settings = mergeSettings(DEFAULT_SETTINGS, {
+    agents: {
+      recordConversations: opts.recordConversations ?? true,
+      configs: { claude: { allowAllTools: true, defaultModel: 'sonnet' } },
+    },
+  })
+  const app = {
+    getOpenTabs: async () => ({ repoPaths: [realRepoDir], activeTab: { kind: 'repo' as const, repoPath: realRepoDir } }),
+    getRecentRepos: async () => [{ path: realRepoDir, name: 'project', lastOpened: now() }],
+    getFavorites: async () => [],
+    getWorkspaces: async () => [],
+    getSettings: async () => settings,
+    updateSettings: async (patch: Parameters<typeof mergeSettings>[1]) => {
+      settings = mergeSettings(settings, patch)
+      return settings
+    },
+    listAgents: async () => [
+      { id: 'claude', name: 'Claude Code', command: 'claude', available: true },
+      { id: 'codex', name: 'Codex', command: 'codex', available: true },
+    ],
+    agentPlugins: async () => [],
+    installAgentPlugin: async () => undefined,
+    trustAgentWorkspace: async (_agentId: string, cwd: string) => ({ paths: [cwd] }),
+    getRepoPins: () => repoPins.getAll(),
+  }
+
+  const runtime = createCliAgentRuntime({
+    cliAgents,
+    terminal,
+    repos,
+    git,
+    app,
+    repoPins,
+    savedSessions,
+    eventBus,
+    now,
+    timings: {
+      runWhenReadyFallbackMs: 10,
+      runWhenReadySettleMs: 0,
+      promptSubmitDelayMs: 0,
+      resumeMessageReadyTimeoutMs: 50,
+      resumeMessageFallbackDelayMs: 10,
+      teardownGraceMs: 0,
+    },
+  })
+
+  const botsMap = new Map<string, { botId: string; botName: string; homeDir: string }>([
+    ['bot-alpha', { botId: 'bot-alpha', botName: 'Alpha', homeDir: path.join(dataDir, 'bots', 'bot-alpha') }],
+    ['bot-beta', { botId: 'bot-beta', botName: 'Beta', homeDir: path.join(dataDir, 'bots', 'bot-beta') }],
+  ])
+
+  const deliveredWakes: Array<{ botId: string; items: CliAgentWatchWakeItem[] }> = []
+  const deliverWake =
+    opts.deliverWake ??
+    (async (botId: string, items: readonly CliAgentWatchWakeItem[]): Promise<DeliverCliAgentWatchWakeOutcome> => {
+      if (!botsMap.has(botId)) {
+        return { status: 'dropped_unknown_bot', reason: `Bot ${botId} deleted` }
+      }
+      deliveredWakes.push({ botId, items: [...items] })
+      return { status: 'delivered' }
+    })
+
+  const watches = createCliAgentWatchService({
+    sharedDb,
+    queues,
+    cliAgents,
+    runtime,
+    getBotContext: (botId) => botsMap.get(botId) ?? null,
+    deliverWake,
+    now,
+    coalesceWindowMs: opts.coalesceWindowMs ?? 0,
+    terminalRetentionMs: opts.terminalRetentionMs,
+    maxTerminalPerBot: opts.maxTerminalPerBot,
+    teardownGraceMs: opts.teardownGraceMs ?? 0,
+    nonHookPollMs: opts.nonHookPollMs ?? 40,
+    pruneIntervalMs: 0,
+  })
+
+  const registry = new BotToolRegistry()
+  registerCliAgentBotTools(registry, { cliAgents, runtime })
+  watches.registerTools(registry)
+  watches.register()
+  queues.start()
+  await watches.start()
+
+  const audits: BotToolAuditInput[] = []
+  const makeCtx = (botId = 'bot-alpha', botName = 'Alpha'): BotToolContext => ({
+    botId,
+    botName,
+    homeDir: path.join(dataDir, 'bots', botId),
+    profileIdentity: defaultBotProfileIdentity(),
+    emit: () => undefined,
+  })
+
+  closeables.push(() => {
+    watches.shutdown()
+    queues.shutdown()
+    runtime.shutdown()
+    cliAgents.shutdown()
+    repos.close()
+    eventBus.dispose()
+    sharedDb.close()
+  })
+
+  return {
+    dataDir,
+    repoDir: realRepoDir,
+    sharedDb,
+    eventBus,
+    queues,
+    cliAgents,
+    runtime,
+    watches,
+    registry,
+    botsMap,
+    deliveredWakes,
+    audits,
+    now,
+    advanceClock,
+    simulateTermExit,
+    makeCtx,
+    exec: (name: string, args: unknown, botId = 'bot-alpha', botName = 'Alpha') =>
+      registry.executeTool(name, args, makeCtx(botId, botName), {
+        recordAudit: (entry) => audits.push(entry),
+      }),
+  }
+}
+
+describe('opengit.sqlite v11 -> v12 migration for cli_agent_watches', () => {
+  it('migrates a real v11 database to v12 preserving existing data and enforcing active-pair uniqueness and CHECK constraints', async () => {
+    const dir = await makeTempDir('opengit-mig-v12-')
+    const dbPath = path.join(dir, 'opengit.sqlite')
+
+    // Build a v11 database using migrations 1..11.
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      filePath: dbPath,
+      migrations: OPENGIT_MIGRATIONS.filter((m) => m.version <= 11),
+      maxKnownVersion: 11,
+    })
+    raw
+      .prepare('INSERT INTO event_streams (stream_id, kind, created_at) VALUES (?, ?, ?)')
+      .run('existing-stream', CLI_AGENT_STREAM_KIND, 1000)
+    raw.close()
+
+    // Upgrade to current schema (v12).
+    const upgraded = openOpengitDb(dbPath)
+    closeables.push(() => upgraded.close())
+    expect(OPENGIT_SCHEMA_VERSION).toBe(12)
+    expect(upgraded.getSchemaVersion()).toBe(12)
+
+    // Pre-existing v11 row survived intact.
+    const stream = upgraded.rawDb
+      .prepare('SELECT stream_id FROM event_streams WHERE stream_id = ?')
+      .get('existing-stream')
+    expect(stream?.stream_id).toBe('existing-stream')
+
+    // CHECK constraints reject invalid until_condition and status.
+    expect(() =>
+      upgraded.rawDb
+        .prepare(
+          `INSERT INTO cli_agent_watches (
+             id, bot_id, cli_agent_id, until_condition, status,
+             timeout_seconds, timeout_at, created_at, updated_at
+           ) VALUES ('w1', 'bot-1', 'a1', 'bogus', 'active', 3600, 4000, 1000, 1000)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/i)
+
+    expect(() =>
+      upgraded.rawDb
+        .prepare(
+          `INSERT INTO cli_agent_watches (
+             id, bot_id, cli_agent_id, until_condition, status,
+             timeout_seconds, timeout_at, created_at, updated_at
+           ) VALUES ('w1', 'bot-1', 'a1', 'turn_complete', 'bogus', 3600, 4000, 1000, 1000)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/i)
+
+    // Partial unique index enforces at most one active watch per (bot_id, cli_agent_id),
+    // while allowing another bot on the same agent and multiple terminal rows.
+    upgraded.rawDb
+      .prepare(
+        `INSERT INTO cli_agent_watches (
+           id, bot_id, cli_agent_id, until_condition, status,
+           timeout_seconds, timeout_at, created_at, updated_at
+         ) VALUES ('w1', 'bot-1', 'a1', 'turn_complete', 'active', 3600, 4000, 1000, 1000)`,
+      )
+      .run()
+    expect(() =>
+      upgraded.rawDb
+        .prepare(
+          `INSERT INTO cli_agent_watches (
+             id, bot_id, cli_agent_id, until_condition, status,
+             timeout_seconds, timeout_at, created_at, updated_at
+           ) VALUES ('w2', 'bot-1', 'a1', 'waiting', 'active', 3600, 4000, 1000, 1000)`,
+        )
+        .run(),
+    ).toThrow(/UNIQUE constraint failed/i)
+
+    // Different bot watching same agent succeeds; terminal watch for same pair succeeds.
+    upgraded.rawDb
+      .prepare(
+        `INSERT INTO cli_agent_watches (
+           id, bot_id, cli_agent_id, until_condition, status,
+           timeout_seconds, timeout_at, created_at, updated_at
+         ) VALUES
+           ('w3', 'bot-2', 'a1', 'turn_complete', 'active', 3600, 4000, 1000, 1000),
+           ('w4', 'bot-1', 'a1', 'turn_complete', 'fired', 3600, 4000, 900, 950)`,
+      )
+      .run()
+  })
+})
+
+describe('watch_cli_agent tool registration, validation, policy, audit, and guidance', () => {
+  it('registers watch tools under cli-agents with scope bot, proper readOnlySafe/mutating/audit flags, and updated wait/watch guidance', async () => {
+    const h = await setupWatchHarness()
+
+    for (const name of CLI_AGENT_WATCH_READ_TOOL_NAMES) {
+      const entry = h.registry.get(name)!
+      expect(entry).toMatchObject({
+        category: 'cli-agents',
+        scope: 'bot',
+        approval: 'none',
+        readOnlySafe: true,
+        mutating: false,
+        botEligible: true,
+        workflowEligible: false,
+      })
+      const policy = evaluateRegisteredBotToolPolicy(entry, name, {}, { botId: 'bot-alpha' })
+      expect(policy).toMatchObject({ decision: 'allow', mutating: false })
+      expect(isToolAllowedByPermissions(WORKFLOW_DEFAULT_PERMISSIONS, name, 'cli-agents')).toBe(false)
+    }
+
+    for (const name of CLI_AGENT_WATCH_MUTATING_TOOL_NAMES) {
+      const entry = h.registry.get(name)!
+      expect(entry).toMatchObject({
+        category: 'cli-agents',
+        scope: 'bot',
+        approval: 'none',
+        readOnlySafe: false,
+        mutating: true,
+        botEligible: true,
+        workflowEligible: false,
+      })
+      const policy = evaluateRegisteredBotToolPolicy(entry, name, {}, { botId: 'bot-alpha' })
+      expect(policy).toMatchObject({ decision: 'allow', mutating: true })
+      expect(isToolAllowedByPermissions(WORKFLOW_DEFAULT_PERMISSIONS, name, 'cli-agents')).toBe(false)
+    }
+
+    // wait_cli_agent stays bounded (30s/120s) and guides bots to watch_cli_agent for long waits.
+    expect(DEFAULT_WAIT_TIMEOUT_SECONDS).toBe(30)
+    expect(MAX_WAIT_TIMEOUT_SECONDS).toBe(120)
+    const waitEntry = h.registry.get('wait_cli_agent')!
+    expect(waitEntry.kind).toBe('custom')
+    if (waitEntry.kind === 'custom') {
+      expect(waitEntry.tool.description).toContain('watch_cli_agent')
+      expect(waitEntry.tool.promptSnippet).toContain('watch_cli_agent')
+    }
+    const watchEntry = h.registry.get('watch_cli_agent')!
+    expect(watchEntry.kind).toBe('custom')
+    if (watchEntry.kind === 'custom') {
+      expect(watchEntry.tool.description).toContain(String(DEFAULT_WATCH_TIMEOUT_SECONDS))
+      expect(watchEntry.tool.description).toContain(String(MAX_WATCH_TIMEOUT_SECONDS))
+    }
+
+    // Tool summaries & inputs.
+    expect(toolSummary('watch_cli_agent', { cliAgentId: 'a1', until: 'waiting', timeoutSeconds: 600 })).toBe(
+      'a1 · waiting · 600s',
+    )
+    expect(toolSummary('list_cli_agent_watches', { cliAgentId: 'a1', includeExpired: true })).toBe(
+      'a1 · includeExpired',
+    )
+    expect(toolSummary('cancel_cli_agent_watch', { watchId: 'w1' })).toBe('w1')
+    expect(toolInput('watch_cli_agent', { cliAgentId: 'a1' })).toBeUndefined()
+
+    // AGENTS.md and persona prompt guidance.
+    const agentsMd = renderBotAgentsMd({
+      id: 'bot-alpha',
+      name: 'Alpha',
+      about: 'Helper',
+      createdAt: 1_766_400_000_000,
+    })
+    expect(agentsMd).toContain('watch_cli_agent')
+    const persona = renderBotPersonaPrompt({
+      activeSystemOrigin: { source: CLI_AGENT_WATCH_ORIGIN_SOURCE, label: 'CLI agent: Claude Code' },
+    })
+    expect(persona).toContain('CLI agent watch notification')
+    expect(persona).toContain('watch_cli_agent')
+
+    // Shared inbox helpers recognize cli-agent-watch.
+    expect(inboxPromptKindFromOrigin({ kind: 'system', source: CLI_AGENT_WATCH_ORIGIN_SOURCE, label: 'CLI agent: Fix' })).toBe(
+      'cli-agent-watch',
+    )
+    expect(formatQueuedOriginLabel({ kind: 'system', source: CLI_AGENT_WATCH_ORIGIN_SOURCE, label: 'CLI agent: Fix' })).toBe(
+      'CLI agent: Fix',
+    )
+    expect(
+      isBotInboxItem({
+        version: 1,
+        botId: 'bot-alpha',
+        kind: 'cli-agent-watch',
+        text: 'watch fired',
+        createdAt: 1000,
+      }),
+    ).toBe(true)
+
+    // Validation errors for missing/unknown agent, invalid until, invalid timeoutSeconds.
+    const missingId = await h.exec('watch_cli_agent', {})
+    expect(missingId.isError).toBe(true)
+    expect(missingId.text).toMatch(/cliAgentId is required/i)
+
+    const unknownAgent = await h.exec('watch_cli_agent', { cliAgentId: 'no-such-agent' })
+    expect(unknownAgent.isError).toBe(true)
+    expect(unknownAgent.text).toMatch(/not found/i)
+
+    const badUntil = await h.exec('watch_cli_agent', { cliAgentId: 'a1', until: 'whenever' })
+    expect(badUntil.isError).toBe(true)
+    expect(badUntil.text).toMatch(/Invalid until condition/i)
+
+    const tooLow = await h.exec('watch_cli_agent', { cliAgentId: 'a1', timeoutSeconds: 0 })
+    expect(tooLow.isError).toBe(true)
+    expect(tooLow.text).toMatch(/timeoutSeconds/i)
+
+    const tooHigh = await h.exec('watch_cli_agent', { cliAgentId: 'a1', timeoutSeconds: MAX_WATCH_TIMEOUT_SECONDS + 1 })
+    expect(tooHigh.isError).toBe(true)
+    expect(tooHigh.text).toMatch(/timeoutSeconds/i)
+
+    // list_cli_agent_watches emits ZERO audit entries.
+    const auditCountBeforeList = h.audits.length
+    const emptyList = await h.exec('list_cli_agent_watches', {})
+    expect(emptyList.isError).toBeFalsy()
+    expect((emptyList.details as { watches: unknown[] }).watches).toEqual([])
+    expect(h.audits.length).toBe(auditCountBeforeList)
+    expect(CLI_AGENT_WATCH_TOOL_NAMES).toHaveLength(3)
+  })
+})
+
+describe('watch_cli_agent state evaluation across all until modes', () => {
+  it('turn_complete ignores boot-time SessionStart/ready while initial task is pending and fires once on Stop (done/failed)', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Implement feature X',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    // Register watch immediately after startSession returns (booting, pendingInitialTask=true).
+    const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
+    expect(reg.isError).toBeFalsy()
+    const regDetails = reg.details as { matched: boolean; watchId: string; until: string; timeoutSeconds: number; expiresAt: string }
+    expect(regDetails.matched).toBe(false)
+    expect(regDetails.watchId).toBeTruthy()
+    expect(regDetails.until).toBe('turn_complete')
+    expect(regDetails.timeoutSeconds).toBe(DEFAULT_WATCH_TIMEOUT_SECONDS)
+    expect(regDetails.expiresAt).toBeTruthy()
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(true)
+
+    // Boot-time SessionStart(ready) MUST NOT fire turn_complete!
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'ready', detail: 'Session started', at: h.now() },
+      sessionId: 'sess-1',
+      rawNote: { hook_event_name: 'SessionStart', source: 'startup' },
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(h.deliveredWakes).toHaveLength(0)
+    expect(h.watches.getWatch(regDetails.watchId)?.status).toBe('active')
+
+    // UserPromptSubmit -> working: still must NOT fire.
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'working', detail: 'Working on Implement feature X', at: h.now() },
+      rawNote: { hook_event_name: 'UserPromptSubmit' },
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(h.deliveredWakes).toHaveLength(0)
+
+    // Stop -> done: fires EXACTLY ONCE!
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'done', detail: 'Finished feature X', at: h.now() },
+      rawNote: { hook_event_name: 'Stop', last_assistant_message: 'Done implementing feature X' },
+    })
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.watches.getWatch(regDetails.watchId)?.status).toBe('fired')
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
+
+    const wake = h.deliveredWakes[0].items[0]
+    expect(wake.watchId).toBe(regDetails.watchId)
+    expect(wake.cliAgentId).toBe(launched.cliAgentId)
+    expect(wake.timedOut).toBe(false)
+    expect(wake.outcome).toBe('matched')
+    expect(wake.lifecycle).toBe('idle')
+
+    // Replaying Stop / exiting later MUST NOT fire a second wake.
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'done', detail: 'Replay', at: h.now() },
+      rawNote: { hook_event_name: 'Stop' },
+    })
+    h.simulateTermExit(launched.terminalId, 0, 'exited')
+    await new Promise((r) => setTimeout(r, 50))
+    expect(h.deliveredWakes).toHaveLength(1)
+  })
+
+  it('returns matched: true immediately without creating a lingering watch or self-waking when already satisfied', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: '', // Interactive no-task launch
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    // Interactive session reaches ready -> already idle for turn_complete.
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'ready', detail: 'Ready for input', at: h.now() },
+      rawNote: { hook_event_name: 'SessionStart' },
+    })
+
+    const res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'turn_complete' })
+    expect(res.isError).toBeFalsy()
+    const details = res.details as { matched: boolean; watchId: string | null; lifecycle: string }
+    expect(details.matched).toBe(true)
+    expect(details.watchId).toBeNull()
+    expect(details.lifecycle).toBe('idle')
+    expect(h.watches.listWatches({ botId: 'bot-alpha', includeExpired: true })).toHaveLength(0)
+    expect(h.deliveredWakes).toHaveLength(0)
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
+
+    // Already waiting -> immediate matched: true for until: 'waiting'.
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs permission', at: h.now() },
+      rawNote: { hook_event_name: 'Notification' },
+    })
+    const waitRes = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'waiting' })
+    expect(waitRes.isError).toBeFalsy()
+    expect((waitRes.details as { matched: boolean; liveActivity: string }).matched).toBe(true)
+    expect((waitRes.details as { liveActivity: string }).liveActivity).toBe('waiting')
+    expect(h.deliveredWakes).toHaveLength(0)
+
+    // Already ended -> immediate matched: true for until: 'ended', error for until: 'waiting'.
+    h.simulateTermExit(launched.terminalId, 0, 'stopped')
+    const endedRes = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'ended' })
+    expect(endedRes.isError).toBeFalsy()
+    expect((endedRes.details as { matched: boolean; lifecycle: string }).matched).toBe(true)
+    expect((endedRes.details as { lifecycle: string }).lifecycle).toBe('ended')
+
+    const waitingOnEnded = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'waiting' })
+    expect(waitingOnEnded.isError).toBe(true)
+    expect((waitingOnEnded.details as { code: string }).code).toBe('ended')
+  })
+
+  it('supports waiting, ended, and status_change transitions accurately', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Run migration',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'working', detail: 'Working', at: h.now() },
+      rawNote: { hook_event_name: 'UserPromptSubmit' },
+    })
+
+    // 1. until: 'waiting' ignores working -> done, fires on waiting.
+    const wWait = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'waiting' })
+    expect((wWait.details as { matched: boolean }).matched).toBe(false)
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'done', detail: 'Finished step 1', at: h.now() },
+      rawNote: { hook_event_name: 'Stop' },
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(h.deliveredWakes).toHaveLength(0)
+
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'waiting', detail: 'Approve tool call', at: h.now() },
+      rawNote: { hook_event_name: 'Notification' },
+    })
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].items[0].until).toBe('waiting')
+    expect(h.deliveredWakes[0].items[0].liveActivity).toBe('waiting')
+
+    // 2. until: 'status_change' ignores registration snapshot and metadata-only updates, fires on first meaningful change.
+    const wChange = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'status_change' })
+    expect((wChange.details as { matched: boolean }).matched).toBe(false)
+    await h.cliAgents.cliAgentsApi.updateMetadata(launched.cliAgentId, { sessionName: 'Renamed Session' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(h.deliveredWakes).toHaveLength(1)
+
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'working', detail: 'Resumed after approval', at: h.now() },
+      rawNote: { hook_event_name: 'PreToolUse' },
+    })
+    await waitForCondition(() => h.deliveredWakes.length === 2)
+    expect(h.deliveredWakes[1].items[0].until).toBe('status_change')
+    expect(h.deliveredWakes[1].items[0].liveActivity).toBe('working')
+
+    // 3. until: 'ended' ignores working -> done, fires only when terminal exits.
+    const wEnded = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'ended' })
+    expect((wEnded.details as { matched: boolean }).matched).toBe(false)
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'done', detail: 'Idle again', at: h.now() },
+      rawNote: { hook_event_name: 'Stop' },
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(h.deliveredWakes).toHaveLength(2)
+
+    h.simulateTermExit(launched.terminalId, 0, 'exited')
+    await waitForCondition(() => h.deliveredWakes.length === 3)
+    expect(h.deliveredWakes[2].items[0].until).toBe('ended')
+    expect(h.deliveredWakes[2].items[0].lifecycle).toBe('ended')
+    expect(h.deliveredWakes[2].items[0].exitCode).toBe(0)
+  })
+
+  it('resolves non-hook harness turn_complete when transcript records agent_turn_completed', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'codex',
+      task: 'Analyze code',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
+    expect((reg.details as { matched: boolean }).matched).toBe(false)
+
+    // Append a transcript turn_completed event directly into opengit.sqlite and publish on eventBus.
+    const store = h.sharedDb.get()!
+    const batch = store.appendEvents({
+      streamId: launched.cliAgentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_assistant_message',
+          payload: { text: 'Analysis complete.', turnId: 't1', sourceKey: 'a1' },
+          at: h.now(),
+        },
+        {
+          type: 'agent_turn_completed',
+          payload: { turnId: 't1', status: 'done', sourceKey: 'tc1' },
+          at: h.now(),
+        },
+      ],
+    })
+    h.eventBus.publish('cliAgent.events', batch)
+
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].items[0].outcome).toBe('matched')
+    expect(h.deliveredWakes[0].items[0].recentTurnCompletions[0]?.status).toBe('done')
+    expect(h.deliveredWakes[0].items[0].recentMessages.some((m) => m.text.includes('Analysis complete'))).toBe(true)
+  })
+})
+
+describe('watch replacement, multi-bot isolation, cancellation, timeout, retention, and sanitization', () => {
+  it('replaces prior active watch for same (botId, cliAgentId), allows multiple bots on same agent, enforces ownership on list/cancel, and never wakes on cancel', async () => {
+    const h = await setupWatchHarness()
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Long task',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    // Alpha registers W1, then replaces with W2.
+    const w1Res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'turn_complete' }, 'bot-alpha')
+    const w1Id = (w1Res.details as { watchId: string }).watchId
+    const w2Res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'ended' }, 'bot-alpha')
+    const w2Details = w2Res.details as { watchId: string; replacedWatchId: string }
+    expect(w2Details.replacedWatchId).toBe(w1Id)
+    expect(h.watches.getWatch(w1Id)?.status).toBe('cancelled')
+
+    // Beta ALSO registers W3 on the SAME CLI agent!
+    const w3Res = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId, until: 'ended' }, 'bot-beta', 'Beta')
+    const w3Id = (w3Res.details as { watchId: string }).watchId
+    expect((w3Res.details as { replacedWatchId?: string }).replacedWatchId).toBeUndefined()
+
+    // Ownership isolation on list & cancel.
+    const alphaList = await h.exec('list_cli_agent_watches', {}, 'bot-alpha')
+    expect((alphaList.details as { watches: Array<{ watchId: string }> }).watches.map((w) => w.watchId)).toEqual([w2Details.watchId])
+    const alphaAll = await h.exec('list_cli_agent_watches', { includeExpired: true }, 'bot-alpha')
+    expect((alphaAll.details as { watches: Array<{ watchId: string }> }).watches.map((w) => w.watchId)).toEqual([
+      w2Details.watchId,
+      w1Id,
+    ])
+    const betaList = await h.exec('list_cli_agent_watches', {}, 'bot-beta', 'Beta')
+    expect((betaList.details as { watches: Array<{ watchId: string }> }).watches.map((w) => w.watchId)).toEqual([w3Id])
+
+    // Alpha cannot cancel Beta's watch.
+    const crossCancel = await h.exec('cancel_cli_agent_watch', { watchId: w3Id }, 'bot-alpha')
+    expect(crossCancel.isError).toBe(true)
+    expect((crossCancel.details as { code: string }).code).toBe('access_denied')
+
+    // Alpha cancels W2 (idempotent on repeat; no wake).
+    const cancel1 = await h.exec('cancel_cli_agent_watch', { watchId: w2Details.watchId }, 'bot-alpha')
+    expect(cancel1.isError).toBeFalsy()
+    expect((cancel1.details as { cancelled: boolean; alreadyTerminal: boolean }).cancelled).toBe(true)
+    const cancel2 = await h.exec('cancel_cli_agent_watch', { watchId: w2Details.watchId }, 'bot-alpha')
+    expect(cancel2.isError).toBeFalsy()
+    expect((cancel2.details as { cancelled: boolean; alreadyTerminal: boolean }).alreadyTerminal).toBe(true)
+
+    // Now agent exits: ONLY Beta's W3 wakes; Alpha receives ZERO wakes (W1 replaced, W2 cancelled)!
+    h.simulateTermExit(launched.terminalId, 0, 'done')
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].botId).toBe('bot-beta')
+    expect(h.deliveredWakes[0].items[0].watchId).toBe(w3Id)
+  })
+
+  it('fires timeout wake once with timedOut: true, drops wakes cleanly for deleted/no-model bots, and prunes terminal watches without touching active rows', async () => {
+    const dropOutcomes: string[] = []
+    const h = await setupWatchHarness({
+      terminalRetentionMs: 1_000,
+      maxTerminalPerBot: 2,
+      deliverWake: async (botId, items) => {
+        if (botId === 'bot-nomodel') {
+          dropOutcomes.push(`dropped_no_model:${items[0].watchId}`)
+          return { status: 'dropped_no_model', reason: 'No model configured' }
+        }
+        return { status: 'delivered' }
+      },
+    })
+    h.botsMap.set('bot-nomodel', {
+      botId: 'bot-nomodel',
+      botName: 'NoModel',
+      homeDir: path.join(h.dataDir, 'bots', 'bot-nomodel'),
+    })
+
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Slow task',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    // Timeout wake with injectable clock.
+    const reg = await h.watches.registerWatch({
+      botId: 'bot-nomodel',
+      cliAgentId: launched.cliAgentId,
+      until: 'turn_complete',
+      timeoutSeconds: 10,
+    })
+    expect(reg.ok && !reg.matched).toBe(true)
+    const watchId = reg.ok && !reg.matched ? reg.watch.id : ''
+
+    h.advanceClock(10_000)
+    const fired = await h.watches.checkTimeouts()
+    expect(fired).toBe(1)
+    expect(h.watches.getWatch(watchId)?.status).toBe('timed-out')
+
+    // Queue consumer processes and acks dropped_no_model cleanly (0 dead letters!).
+    await waitForCondition(() => dropOutcomes.length === 1)
+    expect(dropOutcomes[0]).toBe(`dropped_no_model:${watchId}`)
+    const qStats = h.queues.stats(BOT_CLI_AGENT_WATCH_WAKE_QUEUE)
+    expect(qStats.dead).toBe(0)
+
+    // Calling checkTimeouts again does NOT double-fire.
+    expect(await h.watches.checkTimeouts()).toBe(0)
+
+    // Create several cancelled/terminal watches + 1 active watch and verify retention pruning.
+    for (let i = 0; i < 4; i++) {
+      h.advanceClock(100)
+      const r = await h.watches.registerWatch({
+        botId: 'bot-alpha',
+        cliAgentId: launched.cliAgentId,
+        until: 'turn_complete',
+        timeoutSeconds: 60,
+      })
+      expect(r.ok && !r.matched).toBe(true)
+    }
+    // Now bot-alpha has 1 active + 3 replaced/cancelled terminal watches; maxTerminalPerBot=2 prunes 1.
+    const prunedCount = h.watches.pruneTerminalWatches()
+    expect(prunedCount).toBeGreaterThanOrEqual(1)
+    const remaining = h.watches.listWatches({ botId: 'bot-alpha', includeExpired: true })
+    expect(remaining.filter((w) => w.status === 'active')).toHaveLength(1)
+    expect(remaining.filter((w) => w.status !== 'active').length).toBeLessThanOrEqual(2)
+
+    // Bot deletion cancels active watches and leaves no dangling timers.
+    expect(h.watches.onBotDeleted('bot-alpha')).toBe(1)
+    expect(h.watches.listWatches({ botId: 'bot-alpha' })).toHaveLength(0)
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
+  })
+
+  it('fires real timeout timer automatically with timedOut: true and fires turn_complete on failed turns', async () => {
+    const h = await setupWatchHarness({ useRealClock: true, coalesceWindowMs: 0 })
+    const a1 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Never finishes',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    const reg = await h.watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: a1.cliAgentId,
+      until: 'turn_complete',
+      timeoutSeconds: 1,
+      timeoutMs: 80,
+    })
+    expect(reg.ok && !reg.matched).toBe(true)
+    const watchId = reg.ok && !reg.matched ? reg.watch.id : ''
+
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].items[0].watchId).toBe(watchId)
+    expect(h.deliveredWakes[0].items[0].timedOut).toBe(true)
+    expect(h.watches.getWatch(watchId)?.status).toBe('timed-out')
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
+
+    // Failed turn (`StopFailure` / `failed` activity) triggers `turn_complete` wake immediately.
+    const a2 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Failing task',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    const reg2 = await h.exec('watch_cli_agent', { cliAgentId: a2.cliAgentId, until: 'turn_complete' }, 'bot-alpha')
+    expect((reg2.details as { matched: boolean }).matched).toBe(false)
+
+    h.cliAgents.handleHookNote(a2.terminalId, {
+      status: { activity: 'failed', detail: 'Auth error', at: h.now() },
+      rawNote: { hook_event_name: 'StopFailure', error: 'Auth error' },
+    })
+    await waitForCondition(() => h.deliveredWakes.length === 2)
+    expect(h.deliveredWakes[1].items[0].timedOut).toBe(false)
+    expect(h.deliveredWakes[1].items[0].liveActivity).toBe('failed')
+    expect(h.deliveredWakes[1].items[0].triggerReason).toMatch(/failed/i)
+
+    // Re-watching an already-failed/idle agent returns matched: true and cancels any prior active watch (e.g. an ended watch).
+    const wEnded = await h.exec('watch_cli_agent', { cliAgentId: a2.cliAgentId, until: 'ended' }, 'bot-alpha')
+    const endedWatchId = (wEnded.details as { watchId: string }).watchId
+    const immediateMatch = await h.exec('watch_cli_agent', { cliAgentId: a2.cliAgentId, until: 'turn_complete' }, 'bot-alpha')
+    const immDetails = immediateMatch.details as { matched: boolean; watchId: string | null; replacedWatchId?: string }
+    expect(immDetails.matched).toBe(true)
+    expect(immDetails.watchId).toBeNull()
+    expect(immDetails.replacedWatchId).toBe(endedWatchId)
+    expect(h.watches.getWatch(endedWatchId)?.status).toBe('cancelled')
+  })
+
+  it('sanitizes ANSI escapes, redacts secrets, bounds wake payloads, and coalesces simultaneous watches for the same bot', async () => {
+    const h = await setupWatchHarness({ useRealClock: true, coalesceWindowMs: 40 })
+    const a1 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Deploy with GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop \x1b[31mRED\x1b[0m',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    const a2 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Second job',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    // Store a message containing ANSI + secret + very long text on a1.
+    const store = h.sharedDb.get()!
+    store.appendEvents({
+      streamId: a1.cliAgentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_assistant_message',
+          payload: {
+            text: `\x1b[32mBearer supersecrettoken12345678\x1b[0m ${'A'.repeat(2000)}`,
+            turnId: 't1',
+            sourceKey: 'm-secret',
+          },
+          at: h.now(),
+        },
+      ],
+    })
+
+    await h.exec('watch_cli_agent', { cliAgentId: a1.cliAgentId, until: 'ended' }, 'bot-alpha')
+    await h.exec('watch_cli_agent', { cliAgentId: a2.cliAgentId, until: 'ended' }, 'bot-alpha')
+
+    // Both agents exit simultaneously -> coalesced into a single wake delivery!
+    h.simulateTermExit(a1.terminalId, 0, 'done')
+    h.simulateTermExit(a2.terminalId, 1, 'failed with api_key=sk-ant-1234567890abcdefghij')
+
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].items).toHaveLength(2)
+
+    const formatted = formatCliAgentWatchWakeMessage(h.deliveredWakes[0].items)
+    const label = formatCliAgentWatchOriginLabel(h.deliveredWakes[0].items)
+    expect(label).toBe('CLI agents (2 watches)')
+    expect(formatted).not.toContain('ghp_1234567890abcdefghijklmnop')
+    expect(formatted).not.toContain('supersecrettoken12345678')
+    expect(formatted).not.toContain('sk-ant-1234567890abcdefghij')
+    expect(formatted).not.toContain('\x1b[')
+    expect(formatted).toContain('[redacted]')
+    expect(formatted.length).toBeLessThanOrEqual(MAX_CLI_AGENT_WATCH_WAKE_CHARS)
+  })
+})
+
+describe('restart rehydration, startup reconciliation, and idempotent recovery', () => {
+  it('reconciles watches across app restart: fires once for agents that ended while down, times out overdue watches, cleans up deleted bot / missing agent, and never double-fires on second restart', async () => {
+    const dataDir = await makeTempDir('opengit-watch-restart-')
+    const repoDir = await makeTempDir('opengit-watch-restart-repo-')
+    gitSync(repoDir, ['init', '-b', 'main'])
+    gitSync(repoDir, ['config', 'user.name', 'Test'])
+    gitSync(repoDir, ['config', 'user.email', 'test@example.com'])
+    await fs.writeFile(path.join(repoDir, 'README.md'), '# restart\n')
+    gitSync(repoDir, ['add', 'README.md'])
+    gitSync(repoDir, ['commit', '-m', 'Initial'])
+    const realRepoDir = await fs.realpath(repoDir)
+
+    let clock = 1_766_500_000_000
+    const now = () => clock
+
+    // --- Boot 1: create 4 watches directly over real opengit.sqlite ---
+    const db1 = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite'), now })
+    db1.open()
+    const store1 = db1.get()!
+
+    const endedAgentId = generateUuidV7(clock)
+    const overdueAgentId = generateUuidV7(clock + 1)
+    const deletedBotAgentId = generateUuidV7(clock + 2)
+    for (const id of [endedAgentId, overdueAgentId, deletedBotAgentId]) {
+      store1.appendEvents({
+        streamId: id,
+        kind: CLI_AGENT_STREAM_KIND,
+        events: [
+          {
+            type: 'agent_created',
+            payload: {
+              harnessId: 'claude',
+              repoPath: realRepoDir,
+              worktreePath: null,
+              cwd: realRepoDir,
+              branch: 'main',
+              task: 'Restart task',
+              sessionName: 'Restart Session',
+              harnessSessionId: null,
+              status: 'working',
+              activity: 'Working',
+            },
+            at: clock,
+          },
+        ],
+      })
+    }
+    // Simulate endedAgent exiting BEFORE deadline while app was shutting down / down.
+    store1.appendEvents({
+      streamId: endedAgentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [{ type: 'agent_exited', payload: { exitCode: 0, reason: 'exited' }, at: clock + 5_000 }],
+    })
+
+    // Seed 4 active watches persisted before restart.
+    const raw1 = db1.getRawDb()!
+    const insertWatch = raw1.prepare(
+      `INSERT INTO cli_agent_watches (
+         id, bot_id, cli_agent_id, until_condition, status,
+         timeout_seconds, timeout_at, created_at, updated_at, baseline_json
+       ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+    )
+    const liveBaseline = JSON.stringify({
+      status: 'working',
+      lifecycle: 'working',
+      startupState: 'ready',
+      pendingTurn: true,
+      activity: 'Working',
+      liveActivity: 'working',
+      live: true,
+      endedAt: null,
+      lastSeq: 1,
+      latestTurnCompletedSeq: 0,
+      messageCount: 0,
+    })
+    insertWatch.run('w-ended', 'bot-alive', endedAgentId, 'turn_complete', 3600, clock + 3_600_000, clock, clock, liveBaseline)
+    insertWatch.run('w-overdue', 'bot-alive', overdueAgentId, 'status_change', 60, clock + 60_000, clock, clock, liveBaseline)
+    insertWatch.run('w-deleted-bot', 'bot-gone', deletedBotAgentId, 'turn_complete', 3600, clock + 3_600_000, clock, clock, liveBaseline)
+    insertWatch.run('w-missing-agent', 'bot-alive', 'nonexistent-agent', 'turn_complete', 3600, clock + 3_600_000, clock, clock, liveBaseline)
+    db1.close()
+
+    // Advance past w-overdue's deadline (120s later).
+    clock += 120_000
+
+    // --- Boot 2: startup recovery ---
+    const deliveredBoot2: CliAgentWatchWakeItem[] = []
+    const bootInstance = async (onDeliver: (items: readonly CliAgentWatchWakeItem[]) => void) => {
+      const sdb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite'), now })
+      sdb.open()
+      const bus = createEventBus({ sharedDb: sdb, now })
+      const q = createQueuesService({ sharedDb: sdb, eventBus: bus, now, recordDeadLetterErrors: false })
+      const ca = createCliAgentsService({ dataDir: () => dataDir, sharedDb: sdb, eventBus: bus, now })
+      ca.open()
+      const fakeRuntime = {
+        async getSessionSnapshot(cliAgentId: string) {
+          const rec = await ca.cliAgentsApi.get(cliAgentId)
+          if (!rec) return null
+          // Simulate overdueAgent still live on recovery so it hits timeout instead of ended!
+          const live = cliAgentId === overdueAgentId
+          return {
+            record: rec,
+            status: live ? ('working' as const) : ('idle' as const),
+            lifecycle: live ? ('working' as const) : ('ended' as const),
+            startupState: live ? ('ready' as const) : null,
+            pendingTurn: live,
+            activity: rec.activity,
+            liveActivity: live ? ('working' as const) : null,
+            liveDetail: live ? 'Working' : null,
+            live,
+            hasSeenHook: live,
+            latestTurnCompletedSeq: 0,
+            resumable: false,
+          }
+        },
+        onSessionChange: () => () => undefined,
+      }
+      const w = createCliAgentWatchService({
+        sharedDb: sdb,
+        queues: q,
+        cliAgents: ca,
+        runtime: fakeRuntime,
+        getBotContext: (botId) => (botId === 'bot-alive' ? { botId, botName: 'Alive', homeDir: dataDir } : null),
+        deliverWake: async (_botId, items) => {
+          onDeliver(items)
+          return { status: 'delivered' }
+        },
+        now,
+        coalesceWindowMs: 0,
+        pruneIntervalMs: 0,
+      })
+      w.register()
+      q.start()
+      await w.start()
+      return {
+        watches: w,
+        close: () => {
+          w.shutdown()
+          q.shutdown()
+          ca.shutdown()
+          bus.dispose()
+          sdb.close()
+        },
+      }
+    }
+
+    const b2 = await bootInstance((items) => deliveredBoot2.push(...items))
+    try {
+      await waitForCondition(() => deliveredBoot2.length === 2)
+      expect(b2.watches.getWatch('w-ended')?.status).toBe('fired')
+      expect(b2.watches.getWatch('w-overdue')?.status).toBe('timed-out')
+      expect(b2.watches.getWatch('w-deleted-bot')?.status).toBe('cancelled')
+      expect(b2.watches.getWatch('w-missing-agent')?.status).toBe('cancelled')
+
+      const byId = new Map(deliveredBoot2.map((item) => [item.watchId, item]))
+      expect(byId.get('w-ended')?.timedOut).toBe(false)
+      expect(byId.get('w-ended')?.outcome).toBe('ended')
+      expect(byId.get('w-overdue')?.timedOut).toBe(true)
+      expect(byId.get('w-overdue')?.outcome).toBe('timed-out')
+      expect(byId.has('w-deleted-bot')).toBe(false)
+      expect(byId.has('w-missing-agent')).toBe(false)
+    } finally {
+      b2.close()
+    }
+
+    // --- Boot 3: second restart produces STRICTLY ZERO duplicate wakes ---
+    const deliveredBoot3: CliAgentWatchWakeItem[] = []
+    const b3 = await bootInstance((items) => deliveredBoot3.push(...items))
+    try {
+      await new Promise((r) => setTimeout(r, 80))
+      expect(deliveredBoot3).toHaveLength(0)
+    } finally {
+      b3.close()
+    }
+  })
+})
+
+describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wakes', () => {
+  it('delivers watch wake headlessly via durable bot.inbox, queues and coalesces when bot is busy, and consumes zero bot-to-bot budget', async () => {
+    const dataDir = await makeTempDir('opengit-watch-bots-')
+    const repoDir = await makeTempDir('opengit-watch-bots-repo-')
+    gitSync(repoDir, ['init', '-b', 'main'])
+    gitSync(repoDir, ['config', 'user.name', 'Test'])
+    gitSync(repoDir, ['config', 'user.email', 'test@example.com'])
+    await fs.writeFile(path.join(repoDir, 'README.md'), '# bots\n')
+    gitSync(repoDir, ['add', 'README.md'])
+    gitSync(repoDir, ['commit', '-m', 'Initial'])
+    const realRepoDir = await fs.realpath(repoDir)
+
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+
+    // Controllable fake AI backend that can hold a turn open so we can verify busy queueing & coalescing!
+    const promptsReceived: string[] = []
+    let releaseFirstTurn: (() => void) | null = null
+    const modelInfo = {
+      provider: 'test',
+      id: 'model-1',
+      name: 'Test Model',
+      images: false,
+      reasoning: false,
+      contextWindow: 128_000,
+    }
+    const fakeBackend: AiBackend = {
+      async listCatalogProviders() {
+        return []
+      },
+      async listAvailableModels() {
+        return [modelInfo]
+      },
+      async listChatModels() {
+        return [modelInfo]
+      },
+      async resolveModel() {
+        return modelInfo
+      },
+      async complete() {
+        return { text: '', model: modelInfo }
+      },
+      async runReadOnlyTask() {
+        return { text: '', model: modelInfo }
+      },
+      async syncSettings() {},
+      async createChatSession(_sessionOpts: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
+        const listeners = new Set<(e: AgentChatSessionEvent) => void>()
+        const emit = (e: AgentChatSessionEvent) => {
+          for (const l of [...listeners]) l(e)
+        }
+        let streaming = false
+        return {
+          model: modelInfo,
+          reasoningEffort: 'off',
+          get isStreaming() {
+            return streaming
+          },
+          subscribe(listener) {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          async prepareAttachments() {
+            return { images: [], text: '', shown: [] }
+          },
+          async prompt(text: string) {
+            promptsReceived.push(text)
+            streaming = true
+            try {
+              if (promptsReceived.length === 1) {
+                await new Promise<void>((resolve) => {
+                  releaseFirstTurn = resolve
+                })
+              }
+              emit({ type: 'text', delta: `ACK:${promptsReceived.length}` })
+              emit({ type: 'message_end' })
+              streaming = false
+              emit({ type: 'settled', aborted: false })
+            } finally {
+              streaming = false
+            }
+          },
+          async steer() {},
+          async abort() {
+            streaming = false
+          },
+          async setModel() {
+            return modelInfo
+          },
+          async syncModel() {},
+          dispose() {},
+        }
+      },
+      shutdown() {},
+    }
+
+    const bots = createBotsApi({
+      backend: fakeBackend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+      emitEvent: () => undefined,
+      communicationGuard: { maxCallsPerHour: 1 }, // Tiny bot-to-bot budget to prove watch wakes don't consume it.
+    })
+    queues.start()
+
+    closeables.push(() => {
+      bots.shutdown()
+      queues.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const created = await bots.api.create({ name: 'WatcherBot', about: 'Watches CLI agents' })
+
+    // Start a busy turn on WatcherBot.
+    void bots.api.prompt(created.id, 'Please start watching')
+    await waitForCondition(() => promptsReceived.length === 1 && releaseFirstTurn !== null)
+
+    // Deliver two watch wakes while WatcherBot is busy -> first queues in bot.inbox, second COALESCES into it!
+    const makeWake = (watchId: string, cliAgentId: string, sessionName: string): CliAgentWatchWakeItem => ({
+      watchId,
+      botId: created.id,
+      cliAgentId,
+      harnessId: 'claude',
+      agentName: 'Claude Code',
+      sessionName,
+      taskPreview: `Task for ${sessionName}`,
+      repoPath: realRepoDir,
+      worktreePath: null,
+      cwd: realRepoDir,
+      branch: 'main',
+      until: 'turn_complete',
+      outcome: 'matched',
+      timedOut: false,
+      triggerReason: 'Turn completed (done)',
+      status: 'idle',
+      lifecycle: 'idle',
+      activity: 'Finished',
+      liveActivity: 'done',
+      exitCode: null,
+      exitReason: null,
+      resumable: true,
+      recordingEnabled: true,
+      messageCount: 2,
+      durationMs: 1200,
+      firedAt: Date.now(),
+      recentTurnCompletions: [{ eventSeq: 5, turnId: 't1', status: 'done', error: null, at: Date.now() }],
+      recentMessages: [{ id: 1, role: 'assistant', kind: 'text', text: `Finished ${sessionName}`, at: Date.now() }],
+    })
+
+    const out1 = await bots.deliverCliAgentWatchWake(created.id, [makeWake('w-1', 'agent-1', 'Alpha Task')])
+    expect(out1.status).toBe('queued')
+    const out2 = await bots.deliverCliAgentWatchWake(created.id, [makeWake('w-2', 'agent-2', 'Beta Task')])
+    expect(out2.status).toBe('coalesced')
+
+    // Release first turn -> bot drains the single coalesced wake prompt containing BOTH watch IDs!
+    releaseFirstTurn!()
+    await waitForCondition(() => promptsReceived.length === 2)
+    expect(promptsReceived[1]).toContain('w-1')
+    expect(promptsReceived[1]).toContain('w-2')
+    expect(promptsReceived[1]).toContain('Alpha Task')
+    expect(promptsReceived[1]).toContain('Beta Task')
+
+    // Delivering another wake while idle wakes immediately (and ignores tiny bot-to-bot call budget = 1).
+    const out3 = await bots.deliverCliAgentWatchWake(created.id, [makeWake('w-3', 'agent-3', 'Gamma Task')])
+    expect(out3.status).toBe('delivered')
+    await waitForCondition(() => promptsReceived.length === 3)
+    expect(promptsReceived[2]).toContain('w-3')
+
+    // Unknown bot drops cleanly.
+    const unknownOut = await bots.deliverCliAgentWatchWake('bot-nonexistent', [makeWake('w-4', 'agent-4', 'Ghost')])
+    expect(unknownOut.status).toBe('dropped_unknown_bot')
+
+    // Deleting a bot invokes onBotDeleted callback cleanly.
+    const deletedBotIds: string[] = []
+    const botsWithDeleteHook = createBotsApi({
+      backend: fakeBackend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+      emitEvent: () => undefined,
+      onBotDeleted: (id) => deletedBotIds.push(id),
+    })
+    closeables.push(() => botsWithDeleteHook.shutdown())
+    await botsWithDeleteHook.api.delete(created.id)
+    expect(deletedBotIds).toEqual([created.id])
+  })
+})

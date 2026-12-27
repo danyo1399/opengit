@@ -2201,7 +2201,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repos, PRs, issues, actions, workflows, and jobs (`list_repositories` finds repos; discover/test owned workflows via `list_workflows`/`get_workflow`/`run_workflow`, drafts start disabled; `list_jobs`/`get_job`/`cancel_job`/`retry_job` manage non-internal jobs).',
+      '- OpenGit tools cover repos, PRs, issues, actions, workflows (`list_repositories`; `list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), and CLI agents (use `watch_cli_agent` for long waits, not repeated `wait_cli_agent` polling).',
     ].join('\n'),
   )
   sections.push(
@@ -2377,6 +2377,14 @@ export function renderBotPersonaPrompt(
           '## Active turn: background command completion',
           `This message is a system notification (${label}).`,
           'Report the result to the user or follow up as needed. Do not start unbounded background polling loops.',
+        ].join('\n'),
+      )
+    } else if (bot.activeSystemOrigin.source === 'cli-agent-watch') {
+      sections.push(
+        [
+          '## Active turn: CLI agent watch notification',
+          `This message is a system notification (${label}).`,
+          'Inspect the CLI agent state or transcript with `get_cli_agent` / `read_cli_agent_messages` if needed, update the user, or register another `watch_cli_agent` if the session needs more time. Do not loop `wait_cli_agent` repeatedly for long-running sessions.',
         ].join('\n'),
       )
     } else if (bot.activeSystemOrigin.source === 'routine') {

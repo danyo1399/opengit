@@ -137,6 +137,12 @@ import {
   type OpenManagedDatabaseOptions,
 } from './db/recovery'
 import {
+  CLI_AGENT_WATCH_ORIGIN_SOURCE,
+  formatCliAgentWatchOriginLabel,
+  formatCliAgentWatchWakeMessage,
+  type CliAgentWatchWakeItem,
+} from '../shared/cliAgentWatches'
+import {
   formatBackgroundJobWakeMessage,
   type BotBackgroundWakeItem,
   type DeliverBackgroundWakeOutcome,
@@ -402,6 +408,8 @@ export interface CreateBotsApiOptions {
   platform?: NodeJS.Platform
   /** Optional profile-scoped MCP service wiring bots to configured MCP servers. */
   mcp?: McpService
+  /** Optional lifecycle callback fired when a bot is permanently deleted (for watch cleanup, etc.). */
+  onBotDeleted?: (botId: string) => void
   /** Optional lifecycle callback fired when a bot session ends (e.g. bot deleted or live session disposed). */
   onBotSessionEnded?: (botId: string) => void
   /** Optional predicate returning true when `botId` has pending background/routine work that should block idle live-session disposal. */
@@ -516,6 +524,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   /** Deliver one or more coalesced background-job completion wakes to `botId` using the headless bot-wake path. */
   deliverBackgroundJobWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
+  /** Deliver one or more coalesced CLI agent watch wakes to `botId` using the durable inbox headless wake path. */
+  deliverCliAgentWatchWake: (botId: string, items: readonly CliAgentWatchWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
   /** Deliver a scheduled/manual routine trigger to `botId` bypassing bot-to-bot communication budgets. */
   deliverRoutineTrigger: (input: RoutineTriggerDispatchInput) => Promise<RoutineTriggerDispatchResult>
   /** Check whether `routineId` already has a queued trigger waiting in the durable `bot.inbox` for `botId`. */
@@ -3349,6 +3359,134 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function tryCoalesceCliAgentWatchWakeInDurableInbox(
+    botId: string,
+    items: readonly CliAgentWatchWakeItem[],
+  ): boolean {
+    if (closed || items.length === 0) return false
+    const queuedForBot = inboxQueues
+      .peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 200,
+      })
+      .filter(
+        (msg) =>
+          isBotInboxItem(msg.payload) &&
+          msg.payload.kind === 'cli-agent-watch' &&
+          Array.isArray(msg.payload.cliAgentWatchEvents),
+      )
+
+    const existing = queuedForBot[0]
+    if (!existing) return false
+
+    const updated = inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, existing.id, (current) => {
+      if (!isBotInboxItem(current.payload) || !Array.isArray(current.payload.cliAgentWatchEvents)) {
+        return null
+      }
+      const merged = [...current.payload.cliAgentWatchEvents]
+      const seen = new Set(merged.map((item) => item.watchId))
+      for (const item of items) {
+        if (!seen.has(item.watchId)) {
+          seen.add(item.watchId)
+          merged.push(item)
+        }
+      }
+      const origin: MessageOrigin = {
+        kind: 'system',
+        source: CLI_AGENT_WATCH_ORIGIN_SOURCE,
+        label: formatCliAgentWatchOriginLabel(merged),
+      }
+      const text = formatCliAgentWatchWakeMessage(merged)
+      return {
+        payload: {
+          ...current.payload,
+          origin,
+          text,
+          cliAgentWatchEvents: merged,
+        },
+      }
+    })
+    if (!updated) return false
+
+    const projected = projectInboxMessageToQueued(botId, updated, tryEnsureDb())
+    emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+    return true
+  }
+
+  /**
+   * Deliver one or more coalesced CLI agent watch wakes to `botId`.
+   * Reuses the durable `bot.inbox` queue: starts a headless run when idle,
+   * queues/coalesces durably behind an active turn or compaction so restarts
+   * never lose wakes, consumes zero bot-to-bot budget, and drops cleanly when
+   * the owning bot was deleted or has no AI model configured.
+   */
+  async function deliverCliAgentWatchWake(
+    botId: string,
+    items: readonly CliAgentWatchWakeItem[],
+  ): Promise<DeliverBackgroundWakeOutcome> {
+    if (closed) {
+      return { status: 'dropped_unavailable', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { status: 'dropped_unavailable', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    if (!inboxQueues.getCore()) {
+      return { status: 'dropped_unavailable', reason: 'opengit database is unavailable (degraded mode).' }
+    }
+    const record = store.getBot(botId)
+    if (!record) {
+      return { status: 'dropped_unknown_bot', reason: `Bot "${botId}" does not exist.` }
+    }
+    if (items.length === 0) {
+      return { status: 'delivered' }
+    }
+
+    const { models, defaultModel } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    if (!resolvedModel) {
+      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+    }
+
+    if (tryCoalesceCliAgentWatchWakeInDurableInbox(botId, items)) {
+      return { status: 'coalesced' }
+    }
+
+    const origin: MessageOrigin = {
+      kind: 'system',
+      source: CLI_AGENT_WATCH_ORIGIN_SOURCE,
+      label: formatCliAgentWatchOriginLabel(items),
+    }
+    const text = formatCliAgentWatchWakeMessage(items)
+    const dedupeSuffix = [...items]
+      .map((item) => item.watchId)
+      .sort()
+      .join('|')
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId,
+      kind: 'cli-agent-watch',
+      text,
+      origin,
+      cliAgentWatchEvents: [...items],
+      createdAt: now(),
+    }
+
+    try {
+      const delivery = await enqueueInboxItemAndMaybeDispatch(botId, inboxItem, {
+        dedupeKey: `bot-inbox-cli-watch:${botId}:${dedupeSuffix}`,
+        allowQueueWhenBusy: true,
+      })
+      return { status: delivery.queued ? 'queued' : 'delivered' }
+    } catch (error) {
+      return {
+        status: 'dropped_unavailable',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
   function hasQueuedRoutinePrompt(botId: string, routineId: string): boolean {
     const messages = listDurableInboxMessagesForBot(botId)
     return messages.some((msg) => {
@@ -5622,6 +5760,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       mediaRegistry.clearBot(botId)
       options.getRoutineService?.()?.onBotDeleted(botId)
       options.getWorkflowsService?.()?.onBotDeleted(botId)
+      options.onBotDeleted?.(botId)
       botEventCoalescer.clear(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)
@@ -6719,6 +6858,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     },
     deliverBackgroundJobWake,
+    deliverCliAgentWatchWake,
     deliverRoutineTrigger,
     hasQueuedRoutinePrompt,
     hasPendingRoutineRun,

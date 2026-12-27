@@ -174,6 +174,27 @@ export interface WaitCliAgentResult {
   recentTurnCompletions: CliAgentTurnCompletionRecord[]
 }
 
+export interface CliAgentRuntimeSnapshot {
+  record: CliAgentRecord
+  status: CliAgentRecord['status']
+  lifecycle: CliAgentRuntimeLifecycle
+  startupState: CliAgentStartupState | null
+  pendingTurn: boolean
+  activity: string | null
+  liveActivity: AgentActivity | null
+  liveDetail: string | null
+  live: boolean
+  hasSeenHook: boolean
+  latestTurnCompletedSeq: number
+  resumable: boolean
+  resumableReason?: string
+}
+
+export type CliAgentRuntimeChangeEvent = {
+  agentId: string
+  kind: 'updated' | 'exited'
+}
+
 export interface CliAgentRuntimeDeps {
   cliAgents: CliAgentsService
   terminal: Pick<
@@ -247,6 +268,10 @@ export interface CliAgentRuntime {
     startupState: CliAgentStartupState | null
     pendingTurn: boolean
   }
+  /** Read a single coherent runtime snapshot for `cliAgentId` (matching `wait_cli_agent` semantics), or `null` if not found. */
+  getSessionSnapshot(cliAgentId: string): Promise<CliAgentRuntimeSnapshot | null>
+  /** Subscribe to live session status/activity/turn/exit notifications; returns an unsubscribe function. */
+  onSessionChange(listener: (event: CliAgentRuntimeChangeEvent) => void): () => void
   isResumable(record: CliAgentRecord): { resumable: boolean; reason?: string }
   listAvailableAgents(): Promise<AgentInfo[]>
   resolveRepoTarget(repoInput: string): Promise<{
@@ -1404,6 +1429,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       binding.liveDetail = 'Prompt submitted'
       binding.liveUpdatedAt = now()
       const marked = deps.cliAgents.markPromptSubmitted(trimmedId, 'Prompt submitted')
+      notifyWaiters(trimmedId, 'updated')
       const written = await deps.terminal.writePrompt(binding.terminalId, rawText, {
         submitDelayMs: deps.timings?.promptSubmitDelayMs,
       })
@@ -1758,6 +1784,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         binding.liveDetail = 'Prompt submitted'
         binding.liveUpdatedAt = now()
         deps.cliAgents.markPromptSubmitted(cliAgentId, 'Prompt submitted')
+        notifyWaiters(cliAgentId, 'updated')
         messageSent = await deps.terminal.writePrompt(handle.id, input.message!, {
           submitDelayMs: deps.timings?.promptSubmitDelayMs,
         })
@@ -2456,6 +2483,50 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
+  async function getSessionSnapshot(cliAgentId: string): Promise<CliAgentRuntimeSnapshot | null> {
+    const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
+    if (!trimmedId) return null
+    let rec = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+    if (!rec) return null
+    let binding = isLiveTerminal(trimmedId)
+    if (!binding && rec.endedAt === null) {
+      const refreshed = await deps.cliAgents.cliAgentsApi.get(trimmedId)
+      if (refreshed) rec = refreshed
+      binding = isLiveTerminal(trimmedId)
+    }
+    if (binding && rec.endedAt === null && !binding.hasSeenHook && (binding.pendingInitialTask || binding.pendingFollowUpTurn)) {
+      const latestTurn = await latestTurnCompletionOf(trimmedId)
+      if (latestTurn && applyTurnCompletionToBinding(binding, latestTurn)) {
+        rec = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? rec
+      }
+    }
+    const derived = deriveRuntimeSessionState(rec, {
+      live: Boolean(binding),
+      liveActivity: binding?.liveActivity ?? null,
+      liveDetail: binding?.liveDetail ?? null,
+      startupState: binding?.startupState ?? null,
+      pendingTurn: binding ? binding.pendingInitialTask || binding.pendingFollowUpTurn : false,
+    })
+    const latestTurnCompletedSeq = binding
+      ? binding.latestTurnCompletedSeq
+      : ((await latestTurnCompletionOf(trimmedId))?.eventSeq ?? 0)
+    const resumableInfo = isResumable(derived.record)
+    return {
+      ...derived,
+      hasSeenHook: binding?.hasSeenHook ?? false,
+      latestTurnCompletedSeq,
+      resumable: resumableInfo.resumable,
+      ...(resumableInfo.reason ? { resumableReason: resumableInfo.reason } : {}),
+    }
+  }
+
+  function onSessionChange(listener: (event: CliAgentRuntimeChangeEvent) => void): () => void {
+    waiters.add(listener)
+    return () => {
+      waiters.delete(listener)
+    }
+  }
+
   return {
     startSession,
     resumeSession,
@@ -2486,6 +2557,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         pendingTurn: binding ? binding.pendingInitialTask || binding.pendingFollowUpTurn : false,
       }
     },
+    getSessionSnapshot,
+    onSessionChange,
     isResumable,
     async listAvailableAgents(): Promise<AgentInfo[]> {
       return deps.app.listAgents().catch(() => [])

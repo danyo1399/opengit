@@ -10,7 +10,7 @@ related: [docs/specs/app/sqlite-migrations.md, docs/specs/cli-agent-event-persis
 
 ## Context
 
-Background jobs, durable code-mode workflows, durable per-bot prompt/steer inboxes (`bot.inbox`), and future message-driven features (such as workflow signals and event-triggered work) all require crash-safe scheduling, visibility leases, retries with backoff, deduplication, mutual exclusion, and per-key FIFO ordering. Implementing ad-hoc in-memory queues and timers per feature loses pending work across restarts and duplicates fragile lease/claim logic.
+Background jobs, durable code-mode workflows, durable per-bot prompt/steer inboxes (`bot.inbox`), background-command wakes (`bot.background.wake`), CLI-agent watch wakes (`bot.cli-agent-watch.wake`), and future message-driven features (such as workflow signals and event-triggered work) all require crash-safe scheduling, visibility leases, retries with backoff, deduplication, mutual exclusion, and per-key FIFO ordering. Implementing ad-hoc in-memory queues and timers per feature loses pending work across restarts and duplicates fragile lease/claim logic.
 
 This spec defines the shared SQLite-backed durable queue core and the named message queues service in each profile's `opengit.sqlite` database, establishing the foundation layer for the event bus, background jobs, and durable workflow engine.
 

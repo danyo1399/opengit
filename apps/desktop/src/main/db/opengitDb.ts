@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 11
+export const OPENGIT_SCHEMA_VERSION = 12
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -417,6 +417,45 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
           WHERE revoked_at IS NULL;
         CREATE INDEX IF NOT EXISTS idx_push_devices_active
           ON push_devices(enabled, revoked_at, last_seen_at DESC);
+      `)
+    },
+  },
+  {
+    version: 12,
+    description: 'Create cli_agent_watches table and indexes for durable one-shot CLI agent watches',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cli_agent_watches (
+          id                     TEXT PRIMARY KEY,
+          bot_id                 TEXT NOT NULL,
+          cli_agent_id           TEXT NOT NULL,
+          until_condition        TEXT NOT NULL CHECK (until_condition IN ('turn_complete', 'waiting', 'ended', 'status_change')),
+          status                 TEXT NOT NULL CHECK (status IN ('active', 'fired', 'cancelled', 'timed-out')),
+          timeout_seconds        INTEGER NOT NULL,
+          timeout_at             INTEGER NOT NULL,
+          created_at             INTEGER NOT NULL,
+          updated_at             INTEGER NOT NULL,
+          fired_at               INTEGER,
+          baseline_json          TEXT,
+          last_observed_seq      INTEGER NOT NULL DEFAULT 0,
+          last_observed_status   TEXT,
+          last_observed_activity TEXT,
+          fire_reason            TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cli_agent_watches_active_pair
+          ON cli_agent_watches(bot_id, cli_agent_id)
+          WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_watches_active_agent
+          ON cli_agent_watches(cli_agent_id)
+          WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_watches_active_timeout
+          ON cli_agent_watches(timeout_at)
+          WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_watches_bot_updated
+          ON cli_agent_watches(bot_id, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_cli_agent_watches_terminal_prune
+          ON cli_agent_watches(status, updated_at ASC)
+          WHERE status != 'active';
       `)
     },
   },

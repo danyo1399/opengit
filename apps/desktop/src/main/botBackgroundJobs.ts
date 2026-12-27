@@ -859,7 +859,7 @@ export function createBackgroundBotTools(deps: {
       `Up to ${deps.perBotConcurrency} background commands run concurrently per bot (excess stays queued). Default timeout is ${Math.round(deps.defaultTimeoutMs / 1000)}s (max ${Math.round(deps.maxTimeoutMs / 1000)}s). ` +
       `When the command finishes, fails, times out, or is cancelled externally, you will be woken automatically with the jobId, exit state, and output summary (large outputs are saved to a log file and referenced by path). ` +
       `Do not block/poll in a loop waiting for it; let the user know it started and continue chatting. Use cancel_background(jobId) to stop a running or queued background job. ` +
-      `Note: use run_in_background for shell commands/builds/tests; use start_cli_agent/wait_cli_agent for interactive managed CLI coding agent sessions.`,
+      `Note: use run_in_background for shell commands/builds/tests; use start_cli_agent/watch_cli_agent/wait_cli_agent for interactive managed CLI coding agent sessions.`,
     parameters: {
       type: 'object',
       properties: {

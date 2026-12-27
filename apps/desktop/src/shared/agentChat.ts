@@ -1203,6 +1203,21 @@ export function toolSummary(tool: string, args: unknown): string {
       const timeout = typeof input.timeoutSeconds === 'number' ? `${input.timeoutSeconds}s` : ''
       return [id, until, timeout].filter(Boolean).join(' · ')
     }
+    case 'watch_cli_agent': {
+      const id = text('cliAgentId').trim()
+      const until = text('until').trim() || 'turn_complete'
+      const timeout = typeof input.timeoutSeconds === 'number' ? `${input.timeoutSeconds}s` : ''
+      return [id, until, timeout].filter(Boolean).join(' · ')
+    }
+    case 'list_cli_agent_watches': {
+      const id = text('cliAgentId').trim()
+      const parts: string[] = []
+      if (id) parts.push(id)
+      if (input.includeExpired === true) parts.push('includeExpired')
+      return parts.join(' · ') || 'active'
+    }
+    case 'cancel_cli_agent_watch':
+      return text('watchId').trim()
     case 'start_cli_agent': {
       const agent = text('agent').trim()
       const repo = text('repoPath').trim()
@@ -1358,6 +1373,9 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'get_cli_agent':
     case 'read_cli_agent_messages':
     case 'wait_cli_agent':
+    case 'watch_cli_agent':
+    case 'list_cli_agent_watches':
+    case 'cancel_cli_agent_watch':
     case 'stop_cli_agent':
     case 'remove_cli_worktree':
     case 'list_jobs':

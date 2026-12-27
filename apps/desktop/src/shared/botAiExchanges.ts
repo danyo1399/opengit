@@ -1121,11 +1121,13 @@ function classifyOriginFromMessageAndMeta(
     const lower = rawLabel.toLowerCase()
     const originKind = lower.includes('background job')
       ? 'background-job'
-      : lower.includes('sub-bot')
-        ? 'sub-bot-settle'
-        : lower.includes('routine')
-          ? 'routine'
-          : 'system'
+      : lower.includes('cli agent')
+        ? 'cli-agent-watch'
+        : lower.includes('sub-bot')
+          ? 'sub-bot-settle'
+          : lower.includes('routine')
+            ? 'routine'
+            : 'system'
     return {
       kind: 'system',
       originKind,
@@ -1166,9 +1168,11 @@ function classifyOriginFromMessageAndMeta(
         ? `Routine: ${activeOrigin.routineName.trim()}`
         : originKind === 'background-job'
           ? 'Background job'
-          : originKind === 'sub-bot-settle'
-            ? 'Sub-bot settle'
-            : 'System')
+          : originKind === 'cli-agent-watch'
+            ? 'CLI agent'
+            : originKind === 'sub-bot-settle'
+              ? 'Sub-bot settle'
+              : 'System')
     return {
       kind: 'system',
       originKind,
@@ -1185,6 +1189,8 @@ function formatSystemTriggerLabel(originKind?: string): string {
       return 'Routine wake'
     case 'background-job':
       return 'Background job wake'
+    case 'cli-agent-watch':
+      return 'CLI agent watch wake'
     case 'sub-bot-settle':
       return 'Sub-bot settle wake'
     default:

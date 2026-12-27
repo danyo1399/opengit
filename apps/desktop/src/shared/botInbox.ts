@@ -17,6 +17,7 @@ import type {
   MessageOrigin,
   MessageQuote,
 } from './agentChat'
+import { CLI_AGENT_WATCH_ORIGIN_SOURCE, type CliAgentWatchWakeItem } from './cliAgentWatches'
 
 /** Durable queue name in `opengit.sqlite` (`queue_messages.queue`). */
 export const BOT_INBOX_QUEUE_NAME = 'bot.inbox'
@@ -37,7 +38,7 @@ export function parseBotInboxPartitionKey(partitionKey: string | null | undefine
 }
 
 /** High-level classification of inbound prompts unified through `bot.inbox`. */
-export type BotInboxPromptKind = 'user' | 'bot' | 'routine' | 'background-job' | 'system'
+export type BotInboxPromptKind = 'user' | 'bot' | 'routine' | 'background-job' | 'cli-agent-watch' | 'system'
 
 /**
  * Structured reference to an attachment carried by a queued inbox prompt.
@@ -116,6 +117,8 @@ export interface BotInboxItem {
   routine?: BotInboxRoutineMeta
   /** Coalesced background-job completions when `kind === 'background-job'`. */
   backgroundJobCompletions?: BotInboxBackgroundWakeItem[]
+  /** Coalesced CLI agent watch wake events when `kind === 'cli-agent-watch'`. */
+  cliAgentWatchEvents?: CliAgentWatchWakeItem[]
   /** Epoch ms when the prompt was durably enqueued. */
   createdAt: number
   /** True while actively promoted via Steer and awaiting backend `steer_delivered`. */
@@ -135,6 +138,7 @@ export function isBotInboxItem(value: unknown): value is BotInboxItem {
     rec.kind !== 'bot' &&
     rec.kind !== 'routine' &&
     rec.kind !== 'background-job' &&
+    rec.kind !== 'cli-agent-watch' &&
     rec.kind !== 'system'
   ) {
     return false
@@ -150,6 +154,7 @@ export function inboxPromptKindFromOrigin(origin?: MessageOrigin): BotInboxPromp
   if (origin.kind === 'bot') return 'bot'
   if (origin.source === 'routine') return 'routine'
   if (origin.source === 'background-job') return 'background-job'
+  if (origin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE) return 'cli-agent-watch'
   return 'system'
 }
 
@@ -169,6 +174,9 @@ export function formatQueuedOriginLabel(origin?: MessageOrigin): string {
   }
   if (origin.source === 'background-job') {
     return origin.label?.trim() || 'Background job'
+  }
+  if (origin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE) {
+    return origin.label?.trim() || 'CLI agent'
   }
   return origin.label?.trim() || 'System'
 }
