@@ -3,7 +3,7 @@
  * process and the renderer. Independent of any specific agent harness.
  */
 import type { AiReasoningEffort } from './types'
-import { recordTranscriptItemsChange } from './transcriptProjection'
+import { getTranscriptItemsChange, recordTranscriptItemsChange } from './transcriptProjection'
 
 /** A quoted earlier message attached to a user reply. */
 export interface MessageQuote {
@@ -1886,14 +1886,11 @@ export function applyAgentChatEvents(
     const beforeItems = next.items
     next = applyAgentChatEvent(next, event)
     if (next.items !== beforeItems) {
-      // Track the earliest modified index across the whole batch.
-      if (beforeItems.length < minFromIndex) minFromIndex = beforeItems.length
-      if (next.items.length < minFromIndex) minFromIndex = next.items.length
-      for (let i = 0; i < Math.min(beforeItems.length, next.items.length, minFromIndex); i++) {
-        if (beforeItems[i] !== next.items[i]) {
-          minFromIndex = i
-          break
-        }
+      const hint = getTranscriptItemsChange(next.items)
+      if (hint && hint.kind === 'update-from' && hint.prev === beforeItems) {
+        if (hint.fromIndex < minFromIndex) minFromIndex = hint.fromIndex
+      } else {
+        minFromIndex = 0
       }
     }
   }

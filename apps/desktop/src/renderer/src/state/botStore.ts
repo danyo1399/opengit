@@ -350,6 +350,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     openBot: async (botId) => {
+      const prevActive = get().activeBotId
+      if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
       set({ paneOpen: true, activeBotId: botId, loadingBotId: botId, error: null })
       try {
         const detail = await api.bots.open(botId)
@@ -1113,6 +1115,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     abortBot: async (botId) => {
+      eventBatcher.flush(botId)
       try {
         await api.bots.abort(botId)
       } catch (cause) {

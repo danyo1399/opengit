@@ -440,6 +440,52 @@ describe('botStore frame-batched streaming', () => {
     scheduler.runAllFrames()
     expect(useBots.getState().transcripts[bot.id].items).toEqual([])
   })
+
+  it('flushes buffered deltas promptly when switching bots via openBot, returning to list via showList, or aborting via abortBot', async () => {
+    const scheduler = createManualFrameScheduler()
+    globalThis.requestAnimationFrame = (cb) => scheduler.requestFrame(() => cb(0))
+    globalThis.cancelAnimationFrame = (id) => scheduler.cancelFrame(id)
+
+    const botA = makeBot({ id: 'bot-a', name: 'Bot A' })
+    const botB = makeBot({ id: 'bot-b', name: 'Bot B' })
+    botsApiMock.open.mockImplementation(async (botId: string) => ({
+      bot: botId === botA.id ? botA : botB,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    }))
+    botsApiMock.abort.mockResolvedValue(undefined)
+
+    await useBots.getState().openBot(botA.id)
+    useBots.getState().observeEvent(botA.id, { type: 'text', delta: 'buffered on A' })
+    expect(scheduler.pendingCount()).toBe(1)
+
+    // Direct switch from Bot A -> Bot B flushes Bot A's buffered deltas immediately.
+    await useBots.getState().openBot(botB.id)
+    expect(useBots.getState().transcripts[botA.id].items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'buffered on A',
+    })
+
+    // abortBot flushes buffered deltas for that bot immediately.
+    useBots.getState().observeEvent(botB.id, { type: 'text', delta: 'before abort' })
+    expect(scheduler.pendingCount()).toBe(1)
+    await useBots.getState().abortBot(botB.id)
+    expect(useBots.getState().transcripts[botB.id].items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'before abort',
+    })
+
+    // showList flushes buffered deltas for the active bot immediately.
+    useBots.getState().observeEvent(botB.id, { type: 'text', delta: ' + before list' })
+    expect(scheduler.pendingCount()).toBe(1)
+    useBots.getState().showList()
+    expect(useBots.getState().transcripts[botB.id].items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'before abort + before list',
+    })
+  })
 })
 
 describe('createAutoScrollController', () => {

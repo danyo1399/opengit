@@ -185,6 +185,27 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
               at,
             ),
           )
+        } else if (i >= TOTAL_MESSAGES - 9 && i % 2 === 0) {
+          // Tall bottom items (~450px each, much taller than 84px estimate) to verify jumping to bottom
+          // re-scrolls to the true bottom after tall newly mounted bottom items measure.
+          const paragraphs = Array.from(
+            { length: 6 },
+            (_, p) =>
+              `Tall bottom block #${i} paragraph ${p + 1}: Multi-line content ensuring this message measures substantially taller than the default estimated row height.`,
+          ).join('\n\n')
+          ids.push(
+            seed.insertMessage(
+              'bot-virtual-1200',
+              {
+                kind: 'assistant',
+                text: `### Tall Bottom Turn #${i}\n\n${paragraphs}`,
+                thinking: '',
+                streaming: false,
+                at,
+              },
+              at,
+            ),
+          )
         } else if (i % 10 === 0) {
           // Variable-height long Markdown block.
           ids.push(
@@ -280,9 +301,14 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
     expect(loadedCount400).toBeGreaterThanOrEqual(398)
     expect(await transcript.locator('[data-message-id]').count()).toBeLessThan(50)
 
-    // Scroll back to bottom -> latest message #1200 mounts and DOM stays bounded.
+    // Scroll back to bottom -> latest tall message #1200 mounts, measures, and lands at true bottom (distanceFromBottom <= 4)!
     await page.getByTestId('bot-scroll-bottom').click()
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
+    await expect
+      .poll(() =>
+        transcript.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+      )
+      .toBeLessThanOrEqual(4)
     expect(await transcript.locator('[data-message-id]').count()).toBeLessThan(50)
 
     // 3. Search jump to a LOADED-BUT-UNMOUNTED message (#950) inside the 400-item virtualized list!

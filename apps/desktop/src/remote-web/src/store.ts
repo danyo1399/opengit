@@ -768,6 +768,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     },
 
     openBot: async (botId, opts) => {
+      const prevActive = get().activeBotId
+      if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
       set({ activeBotId: botId, loadingBotId: botId, error: null })
       const targetUrl = botUrlPath(botId)
       if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
@@ -991,6 +993,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       if (get().authStatus !== 'authenticated') return
       const botId = parseBotIdFromPathname(window.location.pathname)
       if (!botId) {
+        const prevActive = get().activeBotId
+        if (prevActive) eventBatcher.flush(prevActive)
         set({ activeBotId: null })
         return
       }
@@ -1286,6 +1290,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     },
 
     abortBot: async (botId) => {
+      eventBatcher.flush(botId)
       try {
         await remoteApi.abort(botId)
       } catch (cause) {

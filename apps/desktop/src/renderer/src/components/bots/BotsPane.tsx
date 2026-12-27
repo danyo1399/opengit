@@ -52,7 +52,6 @@ import {
 } from 'lucide-react'
 import {
   formatSessionRelativeTime,
-  transcriptItemKey,
   type AgentModelInfo,
   type AgentTranscriptItem,
   type MessageQuote,
@@ -1707,11 +1706,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const transcriptItems = transcript?.items ?? EMPTY_TRANSCRIPT_ITEMS
   const projection = useMemo(() => {
     const prev = projectionRef.current.botId === bot.id ? projectionRef.current.value : null
-    const next = projectBotTranscriptIncremental(prev, transcriptItems, showThinkingAndTools)
+    const next = projectBotTranscriptIncremental(prev, transcriptItems, showThinkingAndTools, bot.id)
     projectionRef.current = { botId: bot.id, value: next }
     return next
   }, [bot.id, transcriptItems, showThinkingAndTools])
   const visibleItems = projection.entries
+  const visibleKeys = projection.keys
   const hiddenCount = projection.hiddenCount
   const transcriptItemById = projection.itemById
   const visibleIndexByMessageId = projection.visibleIndexByMessageId
@@ -1763,10 +1763,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [pinnedMessages],
   )
 
-  const visibleKeys = useMemo(
-    () => visibleItems.map(({ item, index }) => `${bot.id}:${transcriptItemKey(item, index)}`),
-    [visibleItems, bot.id],
-  )
   const {
     range: virtualRange,
     listRef: virtualListRef,
@@ -1781,12 +1777,22 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     keys: visibleKeys,
     scrollerRef,
     isPinned,
+    scheduleScroll,
     adjustScrollByDelta,
     gap: 10,
     detachedWindow: Boolean(transcriptPagination?.hasNewer),
     mountKey: activeSubView === 'chat' ? 'chat' : 'other',
     cssVarPrefix: '--og-vlist-bots',
   })
+
+  const prevBotIdForPinRef = useRef(bot.id)
+  useLayoutEffect(() => {
+    if (prevBotIdForPinRef.current === bot.id) return
+    prevBotIdForPinRef.current = bot.id
+    setPinned(true)
+    syncVirtualToBottom()
+    scrollToBottom()
+  }, [bot.id, setPinned, syncVirtualToBottom, scrollToBottom])
 
   const resolveMessageAuthor = useCallback(
     (messageId: number, role: 'user' | 'assistant' | 'system'): string => {

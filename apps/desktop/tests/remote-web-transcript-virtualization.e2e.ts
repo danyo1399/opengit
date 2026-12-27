@@ -167,6 +167,7 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
     const dbPath = path.join(dataDir, 'bots.sqlite')
     const seed = openBotsDb(dbPath)
     const ids: number[] = []
+    const secondBotIds: number[] = []
     try {
       seed.insertBot({
         id: 'bot-rw-virtual-1200',
@@ -184,6 +185,49 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
         lastMessageAt: 1_700_000_000_000 + TOTAL_MESSAGES * 1000,
         unread: 0,
       })
+      seed.insertBot({
+        id: 'bot-rw-virtual-tall',
+        name: 'Tall Bottom Bot',
+        parentBotId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        about: 'Tests direct bot switching and tall bottom item scroll pinning.',
+        model: { provider: MODEL.provider, id: MODEL.id },
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: 'Tall Bot turn #120',
+        lastMessageAt: 1_700_000_000_000 + 500_000,
+        unread: 0,
+      })
+      for (let i = 1; i <= 120; i++) {
+        const at = 1_700_000_000_000 + i * 1000
+        if (i >= 110 && i % 2 === 0) {
+          const paragraphs = Array.from(
+            { length: 6 },
+            (_, p) =>
+              `Tall bot message #${i} paragraph ${p + 1}: Deliberately tall multi-paragraph block exceeding estimated item height.`,
+          ).join('\n\n')
+          secondBotIds.push(
+            seed.insertMessage(
+              'bot-rw-virtual-tall',
+              { kind: 'assistant', text: `### Tall Bot #${i}\n\n${paragraphs}`, thinking: '', streaming: false, at },
+              at,
+            ),
+          )
+        } else {
+          secondBotIds.push(
+            seed.insertMessage(
+              'bot-rw-virtual-tall',
+              i % 2 === 1
+                ? { kind: 'user', text: `Tall Bot user #${i}`, at }
+                : { kind: 'assistant', text: `Tall Bot turn #${i}`, thinking: '', streaming: false, at },
+              at,
+            ),
+          )
+        }
+      }
       for (let i = 1; i <= TOTAL_MESSAGES; i++) {
         const at = 1_700_000_000_000 + i * 1000
         if (i === 15) {
@@ -246,6 +290,7 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
     const loadedUnmountedSearchId = String(ids[949])
     const firstInitialId = String(ids[TOTAL_MESSAGES - BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE])
     const latestInitialId = String(ids[TOTAL_MESSAGES - 1])
+    const secondBotLatestId = String(secondBotIds[secondBotIds.length - 1])
 
     const controlled = createControlledStreamBackend()
     const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
@@ -447,18 +492,49 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
       .poll(async () => (await jumpedOldPin.getAttribute('class')) ?? '')
       .toContain('rw-msg-row--highlight')
 
-    // 6. Verify desktop split-pane layout (1280x800) + zero horizontal overflow + zero CSP violations!
+    // 6. Verify desktop split-pane layout (1280x800), direct bot-to-bot switch from scrolled-up Bot A -> Bot B,
+    // tall bottom item scroll-to-bottom pinning, zero horizontal overflow, and zero CSP violations!
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.getByTestId('bot-jump-to-latest-btn').click()
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
+
+    // Scroll Bot A to top (unpinned), then switch directly to Tall Bottom Bot in the split-pane sidebar.
+    await transcript.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
+
+    await page.getByTestId('bot-row').filter({ hasText: 'Tall Bottom Bot' }).locator('.rw-bot-row__btn').click()
+    await transcript.locator(`[data-message-id="${secondBotLatestId}"]`).waitFor({ state: 'visible' })
+    await expect
+      .poll(() =>
+        transcript.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+      )
+      .toBeLessThanOrEqual(4)
+
+    // Scroll Tall Bottom Bot to top, then click scroll-to-bottom -> tall bottom items measure and land at true bottom.
+    await transcript.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
+    await page.getByTestId('bot-scroll-bottom').click()
+    await transcript.locator(`[data-message-id="${secondBotLatestId}"]`).waitFor({ state: 'visible' })
+    await expect
+      .poll(() =>
+        transcript.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+      )
+      .toBeLessThanOrEqual(4)
+
     const finalChecks = await page.evaluate(() => ({
       cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
       overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
+      mainInlineStyles: document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0,
     }))
     expect(finalChecks.cspViolations).toEqual([])
     expect(consoleCspErrors).toEqual([])
     expect(finalChecks.overflowX).toBe(false)
     expect(finalChecks.renderedCount).toBeLessThan(60)
+    expect(finalChecks.mainInlineStyles).toBe(0)
   })
 })

@@ -4478,6 +4478,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const record = store.getBot(botId)
     if (!record) throw new Error('That bot no longer exists.')
     const { models, defaultModel } = await currentModels()
+    botEventCoalescer.flush(botId)
     const live = resolvedLive.get(botId)
     const activeLive = live && !live.disposed ? live : null
     const { transcript: baseTranscript, page: transcriptPage } = projectLatestTranscriptPage(
@@ -4997,7 +4998,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
-      botEventCoalescer.flush(botId)
       await ensureBotHomeLayout(record)
       scheduleHashBackfill(botId)
       if (store.clearUnread(botId)) broadcastList()
@@ -5008,7 +5008,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
-      botEventCoalescer.flush(botId)
       const limit = clampTranscriptPageLimit(pageOptions?.limit)
       if (pageOptions?.beforeMessageId !== undefined) {
         const beforeId = pageOptions.beforeMessageId
@@ -5023,6 +5022,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
 
       const { models, defaultModel } = await currentModels()
+      botEventCoalescer.flush(botId)
       const live = resolvedLive.get(botId)
       const activeLive = live && !live.disposed ? live : null
       const { transcript: baseTranscript, page } = projectLatestTranscriptPage(botId, store, activeLive, limit)
@@ -5056,6 +5056,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       if (!around.page.hasNewer) {
         const { models, defaultModel } = await currentModels()
+        botEventCoalescer.flush(botId)
         const live = resolvedLive.get(botId)
         const activeLive = live && !live.disposed ? live : null
         const model = resolveModelForRecord(record, models, defaultModel)

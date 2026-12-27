@@ -1,12 +1,16 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applyAgentChatEvent,
   applyAgentChatEvents,
   visibleBotTranscriptItems,
   visibleTranscriptItems,
   type AgentChatEvent,
+  type AgentModelInfo,
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
@@ -22,9 +26,21 @@ import {
 import {
   applyVirtualSpacerHeights,
   EMPTY_VIRTUAL_RANGE,
+  reconcileVirtualizerRender,
   TranscriptVirtualizerEngine,
+  type VirtualizerReconcileState,
 } from '@shared/transcriptVirtualizer'
 import { activeTranscriptStatus } from '@renderer/components/chat/ChatTranscriptItems'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  CreateChatSessionOptions,
+} from '../src/main/aiBackend'
+import { createBotsApi } from '../src/main/bots'
+import { createSharedOpengitDb } from '../src/main/db/opengitDb'
+import { createEventBus } from '../src/main/events'
+import { createQueuesService } from '../src/main/queues'
 
 vi.mock('@renderer/api/client', () => ({
   api: {
@@ -188,16 +204,23 @@ describe('incremental transcript projections', () => {
     const baselineItemByIdHidden = hiddenProj.itemById
     const baselineIndexByIdHidden = hiddenProj.visibleIndexByMessageId
 
-    // 40 rapid streaming text deltas must keep ALL prior entries and BOTH lookup Maps identical by reference!
+    // 40 rapid streaming text deltas must keep ALL prior entries, keys array (once visible), and BOTH lookup Maps identical by reference!
+    const baselineKeysFull = fullProj.keys
+    let baselineKeysHidden: readonly string[] | null = null
     for (let i = 0; i < 40; i++) {
       transcript = applyAgentChatEvent(transcript, { type: 'text', delta: `chunk-${i} `, at: 50_020 + i })
       hiddenProj = projectBotTranscriptIncremental(hiddenProj, transcript.items, false)
       fullProj = projectBotTranscriptIncremental(fullProj, transcript.items, true)
+      if (i === 0) {
+        baselineKeysHidden = hiddenProj.keys
+      }
     }
     assertMatchesReference()
 
     expect(hiddenProj.itemById).toBe(baselineItemByIdHidden)
     expect(hiddenProj.visibleIndexByMessageId).toBe(baselineIndexByIdHidden)
+    expect(hiddenProj.keys).toBe(baselineKeysHidden)
+    expect(fullProj.keys).toBe(baselineKeysFull)
     for (let i = 0; i < baselineEntriesHidden.length; i++) {
       expect(hiddenProj.entries[i]).toBe(baselineEntriesHidden[i])
     }
@@ -457,6 +480,285 @@ describe('TranscriptVirtualizerEngine', () => {
     applyVirtualSpacerHeights(rootTarget, 0, 0, '--og-vlist-rw')
     expect(rootProps.has('--og-vlist-rw-top')).toBe(false)
     expect(rootProps.has('--og-vlist-rw-bottom')).toBe(false)
+  })
+
+  it('is idempotent across React StrictMode double renders during prepends and scope switches', () => {
+    const engine = new TranscriptVirtualizerEngine({ gap: 10, estimatedItemHeight: 80 })
+    const state: VirtualizerReconcileState = {
+      prevScopeKey: 'bot-a',
+      scrollTop: 0,
+      forceIncludeIndex: null,
+      lastPrependedHeight: 0,
+      range: EMPTY_VIRTUAL_RANGE,
+      cache: null,
+    }
+
+    // Initial render of 100 items at scrollTop = 0 (unpinned, user scrolled to top before Load older).
+    const initialKeys = Array.from({ length: 100 }, (_, i) => `bot-a:msg:${i + 101}`)
+    const r0 = reconcileVirtualizerRender(engine, state, {
+      scopeKey: 'bot-a',
+      keys: initialKeys,
+      detachedWindow: false,
+      version: 0,
+      viewportHeight: 600,
+      overscanPx: 400,
+      minOverscanItems: 3,
+      isPinned: false,
+    })
+    expect(r0.startIndex).toBe(0)
+
+    // Prepend 100 older items and simulate React <StrictMode> calling render TWICE with identical inputs.
+    const prependedKeys = [
+      ...Array.from({ length: 100 }, (_, i) => `bot-a:msg:${i + 1}`),
+      ...initialKeys,
+    ]
+    const renderInputs = {
+      scopeKey: 'bot-a',
+      keys: prependedKeys,
+      detachedWindow: false,
+      version: 0,
+      viewportHeight: 600,
+      overscanPx: 400,
+      minOverscanItems: 3,
+      isPinned: false,
+    }
+
+    const pass1Range = reconcileVirtualizerRender(engine, state, renderInputs)
+    const pass1PrependedHeight = state.lastPrependedHeight
+    const pass1ScrollTop = state.scrollTop
+    expect(pass1Range.startIndex).toBe(100)
+    expect(pass1Range.endIndex).toBe(r0.endIndex + 100)
+    expect(pass1PrependedHeight).toBe(100 * 90)
+    expect(pass1ScrollTop).toBe(100 * 90)
+
+    // StrictMode second render pass with exact same inputs MUST NOT clobber prepend height or shift range!
+    const pass2Range = reconcileVirtualizerRender(engine, state, renderInputs)
+    expect(pass2Range).toEqual(pass1Range)
+    expect(state.lastPrependedHeight).toBe(pass1PrependedHeight)
+    expect(state.scrollTop).toBe(pass1ScrollTop)
+
+    // Switching scopeKey directly while previous bot was unpinned must anchor the new bot at the bottom
+    // and stay idempotent across StrictMode double render.
+    const botBKeys = Array.from({ length: 120 }, (_, i) => `bot-b:msg:${i + 1}`)
+    const switchInputs = {
+      scopeKey: 'bot-b',
+      keys: botBKeys,
+      detachedWindow: false,
+      version: 0,
+      viewportHeight: 600,
+      overscanPx: 400,
+      minOverscanItems: 3,
+      isPinned: false, // stale unpinned flag from Bot A before useLayoutEffect runs
+    }
+    const switchPass1 = reconcileVirtualizerRender(engine, state, switchInputs)
+    expect(switchPass1.endIndex).toBe(119)
+    expect(switchPass1.bottomSpacerHeight).toBe(0)
+    const switchPass2 = reconcileVirtualizerRender(engine, state, switchInputs)
+    expect(switchPass2).toEqual(switchPass1)
+  })
+})
+
+describe('main-process snapshot coalescer flush ordering', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn()
+    }
+  })
+
+  it('flushes deltas buffered during async model resolution before returning open, listMessagesPage, and getMessagesAround snapshots so no duplicate deltas fire later', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-coalescer-snapshot-'))
+    cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+    const MODEL: AgentModelInfo = {
+      provider: 'openai',
+      id: 'gpt-4o',
+      name: 'GPT-4o',
+      reasoning: false,
+      images: false,
+    }
+
+    let emitLive!: (event: AgentChatSessionEvent) => void
+    let releasePrompt!: () => void
+    const promptHold = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    let streamStarted!: () => void
+    const streamReady = new Promise<void>((resolve) => {
+      streamStarted = resolve
+    })
+
+    // Hook invoked inside listChatModels so we can inject a live delta mid-await!
+    let onModelLookup: (() => void) | null = null
+
+    const backend: AiBackend = {
+      async listCatalogProviders() {
+        return []
+      },
+      async listAvailableModels() {
+        return [MODEL]
+      },
+      async listChatModels() {
+        await Promise.resolve()
+        onModelLookup?.()
+        return [MODEL]
+      },
+      async resolveModel() {
+        return MODEL
+      },
+      async complete() {
+        return { text: '', model: MODEL }
+      },
+      async runReadOnlyTask() {
+        return { text: '', model: MODEL }
+      },
+      async syncSettings() {
+        // no-op
+      },
+      shutdown() {
+        // no-op
+      },
+      async createChatSession(sessionOpts: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
+        const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+        let streaming = false
+        emitLive = (event) => {
+          for (const listener of [...listeners]) listener(event)
+        }
+        return {
+          get model() {
+            return MODEL
+          },
+          get isStreaming() {
+            return streaming
+          },
+          get sessionFile() {
+            return sessionOpts.sessionFile
+          },
+          subscribe(listener) {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          async setModel() {
+            return MODEL
+          },
+          async syncModel() {
+            // no-op
+          },
+          async prepareAttachments() {
+            return { images: [], text: '', shown: [] }
+          },
+          async prompt() {
+            streaming = true
+            emitLive({ type: 'text', delta: 'INIT-' })
+            streamStarted()
+            await promptHold
+            emitLive({ type: 'message_end' })
+            streaming = false
+            emitLive({ type: 'settled', aborted: false })
+          },
+          async steer() {
+            // no-op
+          },
+          async abort() {
+            streaming = false
+            emitLive({ type: 'settled', aborted: true })
+          },
+          dispose() {
+            streaming = false
+            listeners.clear()
+          },
+        }
+      },
+    }
+
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+
+    const emittedEvents: AgentChatEvent[] = []
+    const bots = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+      emitEvent: (name, payload) => {
+        if (name === 'bots:event') {
+          emittedEvents.push((payload as { event: AgentChatEvent }).event)
+        }
+      },
+    })
+    queues.start()
+    cleanups.push(() => {
+      releasePrompt()
+      queues.shutdown()
+      bots.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const created = await bots.api.create({
+      name: 'Snapshot Coalescer Bot',
+      about: 'Tests flush ordering.',
+      model: { provider: MODEL.provider, id: MODEL.id },
+    })
+
+    await bots.api.prompt(created.id, 'Start stream')
+    await streamReady
+    // Wait for initial 'INIT-' delta to flush out cleanly.
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 1. open(): inject delta DURING await currentModels(); it must flush BEFORE open() returns,
+    // leaving zero buffered deltas to fire after the snapshot!
+    onModelLookup = () => {
+      emitLive({ type: 'text', delta: 'DURING_OPEN-' })
+    }
+    const openDetail = await bots.api.open(created.id)
+    onModelLookup = null
+    const eventsRightAfterOpen = emittedEvents.length
+    expect(openDetail.transcript.items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'INIT-DURING_OPEN-',
+    })
+    await new Promise((r) => setTimeout(r, 45))
+    expect(emittedEvents.length).toBe(eventsRightAfterOpen)
+
+    // 2. listMessagesPage(): same invariant across await currentModels().
+    onModelLookup = () => {
+      emitLive({ type: 'text', delta: 'DURING_PAGE-' })
+    }
+    const pageResult = await bots.api.listMessagesPage(created.id)
+    onModelLookup = null
+    const eventsRightAfterPage = emittedEvents.length
+    expect(pageResult.items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'INIT-DURING_OPEN-DURING_PAGE-',
+    })
+    await new Promise((r) => setTimeout(r, 45))
+    expect(emittedEvents.length).toBe(eventsRightAfterPage)
+
+    // 3. getMessagesAround(): same invariant when !hasNewer attaches live streaming tail items.
+    const userItem = openDetail.transcript.items.find(
+      (item): item is Extract<typeof item, { kind: 'user' }> =>
+        item.kind === 'user' && Boolean(item.id),
+    )
+    const userMsgId = Number(userItem?.id)
+    expect(userMsgId).toBeGreaterThan(0)
+    onModelLookup = () => {
+      emitLive({ type: 'text', delta: 'DURING_AROUND' })
+    }
+    const aroundResult = await bots.api.getMessagesAround(created.id, userMsgId)
+    onModelLookup = null
+    const eventsRightAfterAround = emittedEvents.length
+    expect(aroundResult?.items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'INIT-DURING_OPEN-DURING_PAGE-DURING_AROUND',
+    })
+    await new Promise((r) => setTimeout(r, 45))
+    expect(emittedEvents.length).toBe(eventsRightAfterAround)
+
+    releasePrompt()
   })
 })
 

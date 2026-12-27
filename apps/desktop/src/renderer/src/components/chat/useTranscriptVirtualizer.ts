@@ -19,7 +19,9 @@ import {
   DEFAULT_VIRTUAL_MIN_OVERSCAN_ITEMS,
   DEFAULT_VIRTUAL_OVERSCAN_PX,
   EMPTY_VIRTUAL_RANGE,
+  reconcileVirtualizerRender,
   TranscriptVirtualizerEngine,
+  type VirtualizerReconcileState,
   type VirtualRange,
 } from '@shared/transcriptVirtualizer'
 
@@ -32,6 +34,8 @@ export interface UseTranscriptVirtualizerOptions {
   scrollerRef: RefObject<HTMLDivElement | null>
   /** Returns whether the transcript auto-scroll controller is currently pinned to bottom. */
   isPinned: () => boolean
+  /** Schedules a frame-coalesced scroll to bottom when pinned (e.g. after tall items measure). */
+  scheduleScroll?: (options?: { checkIfUnpinned?: boolean }) => void
   /** Adjusts scrollTop by a pixel delta while updating auto-scroll tracking. */
   adjustScrollByDelta: (delta: number) => void
   /** Flex gap between items in pixels (default 10). */
@@ -97,6 +101,7 @@ export function useTranscriptVirtualizer(
     keys,
     scrollerRef,
     isPinned,
+    scheduleScroll,
     adjustScrollByDelta,
     gap = 10,
     estimatedItemHeight = DEFAULT_VIRTUAL_ITEM_HEIGHT,
@@ -116,71 +121,52 @@ export function useTranscriptVirtualizer(
   const listRef = useRef<HTMLDivElement | null>(null)
   const getSpacerRoot = () => (typeof document !== 'undefined' ? document.documentElement : null)
 
-  const prevScopeKeyRef = useRef(scopeKey)
   const viewportHeightRef = useRef(INITIAL_VIEWPORT_HEIGHT)
-  const scrollTopRef = useRef(0)
-  const forceIncludeIndexRef = useRef<number | null>(null)
-  const lastPrependedHeightRef = useRef(0)
   const isPinnedRef = useRef(isPinned)
   isPinnedRef.current = isPinned
+  const scheduleScrollRef = useRef(scheduleScroll)
+  scheduleScrollRef.current = scheduleScroll
   const adjustScrollByDeltaRef = useRef(adjustScrollByDelta)
   adjustScrollByDeltaRef.current = adjustScrollByDelta
   const detachedWindowRef = useRef(detachedWindow)
   detachedWindowRef.current = detachedWindow
+  const pendingScrollToBottomRef = useRef(false)
 
-  const [, setVersion] = useState(0)
-  const rangeRef = useRef<VirtualRange>(EMPTY_VIRTUAL_RANGE)
+  const [version, setVersion] = useState(0)
+  const stateRef = useRef<VirtualizerReconcileState>({
+    prevScopeKey: scopeKey,
+    scrollTop: 0,
+    forceIncludeIndex: null,
+    lastPrependedHeight: 0,
+    range: EMPTY_VIRTUAL_RANGE,
+    cache: null,
+  })
 
-  // Reset cached measurements when switching to a different conversation/session.
-  if (prevScopeKeyRef.current !== scopeKey) {
-    prevScopeKeyRef.current = scopeKey
-    engine.clearHeights()
-    scrollTopRef.current = 0
-    forceIncludeIndexRef.current = null
-    lastPrependedHeightRef.current = 0
-    rangeRef.current = EMPTY_VIRTUAL_RANGE
-  }
-
-  // Synchronously reconcile keys with the engine during render so prepends shift
-  // the rendered window in the exact same commit without unmounting anchor items.
-  const syncResult = engine.syncKeys(keys)
-  const prevRange = rangeRef.current
-
-  let nextRange: VirtualRange
-  if (keys.length === 0) {
-    nextRange = EMPTY_VIRTUAL_RANGE
-    lastPrependedHeightRef.current = 0
-  } else if (syncResult.prependedCount > 0 && prevRange.endIndex >= prevRange.startIndex) {
-    // Shift the active window by +prependedCount so mounted anchor DOM nodes stay mounted!
-    lastPrependedHeightRef.current = syncResult.prependedHeight
-    scrollTopRef.current += syncResult.prependedHeight
-    nextRange = engine.buildRange(
-      prevRange.startIndex + syncResult.prependedCount,
-      prevRange.endIndex + syncResult.prependedCount,
-    )
-  } else {
-    lastPrependedHeightRef.current = 0
-    const anchorBottom = isPinnedRef.current() && !detachedWindow && forceIncludeIndexRef.current === null
-    nextRange = engine.computeRange({
-      scrollTop: scrollTopRef.current,
-      viewportHeight: viewportHeightRef.current,
-      overscanPx,
-      minOverscanItems,
-      anchorBottom,
-      forceIncludeIndex: forceIncludeIndexRef.current,
-    })
-  }
-  rangeRef.current = nextRange
+  // Idempotent render-time reconciliation (StrictMode-safe).
+  const nextRange = reconcileVirtualizerRender(engine, stateRef.current, {
+    scopeKey,
+    keys,
+    detachedWindow,
+    version,
+    viewportHeight: viewportHeightRef.current,
+    overscanPx,
+    minOverscanItems,
+    isPinned: isPinnedRef.current(),
+  })
 
   // Apply CSP-safe spacer heights synchronously on documentElement before paint
   // (zero `[style]` attributes inside transcript containers).
   useLayoutEffect(() => {
     applyVirtualSpacerHeights(
       getSpacerRoot(),
-      rangeRef.current.topSpacerHeight,
-      rangeRef.current.bottomSpacerHeight,
+      stateRef.current.range.topSpacerHeight,
+      stateRef.current.range.bottomSpacerHeight,
       cssVarPrefix,
     )
+    if (pendingScrollToBottomRef.current) {
+      pendingScrollToBottomRef.current = false
+      scheduleScrollRef.current?.()
+    }
   })
 
   useEffect(
@@ -202,21 +188,24 @@ export function useTranscriptVirtualizer(
       const clientHeight = scroller.clientHeight
       if (clientHeight > 0) viewportHeightRef.current = clientHeight
       const relScrollTop = getRelativeScrollTop(scroller)
-      scrollTopRef.current = relScrollTop
+      stateRef.current.scrollTop = relScrollTop
 
       const anchorBottom =
-        isPinnedRef.current() && !detachedWindowRef.current && forceIncludeIndexRef.current === null
+        isPinnedRef.current() && !detachedWindowRef.current && stateRef.current.forceIncludeIndex === null
       const computed = engine.computeRange({
         scrollTop: relScrollTop,
         viewportHeight: viewportHeightRef.current,
         overscanPx,
         minOverscanItems,
         anchorBottom,
-        forceIncludeIndex: forceIncludeIndexRef.current,
+        forceIncludeIndex: stateRef.current.forceIncludeIndex,
       })
 
-      const prev = rangeRef.current
-      rangeRef.current = computed
+      const prev = stateRef.current.range
+      stateRef.current.range = computed
+      if (stateRef.current.cache) {
+        stateRef.current.cache.range = computed
+      }
       applyVirtualSpacerHeights(
         getSpacerRoot(),
         computed.topSpacerHeight,
@@ -224,10 +213,14 @@ export function useTranscriptVirtualizer(
         cssVarPrefix,
       )
 
-      if (
-        forceRenderIfRangeChanged &&
-        (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex)
-      ) {
+      const rangeChanged =
+        computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex
+      if (anchorBottom && (rangeChanged || computed.topSpacerHeight !== prev.topSpacerHeight)) {
+        scheduleScrollRef.current?.()
+      }
+
+      if (forceRenderIfRangeChanged && rangeChanged) {
+        stateRef.current.cache = null
         setVersion((v) => v + 1)
       }
     },
@@ -267,7 +260,7 @@ export function useTranscriptVirtualizer(
     (entries: Array<{ key: string; height: number }>) => {
       const scroller = scrollerRef.current
       const pinned = isPinnedRef.current()
-      const relScrollTop = scroller ? getRelativeScrollTop(scroller) : scrollTopRef.current
+      const relScrollTop = scroller ? getRelativeScrollTop(scroller) : stateRef.current.scrollTop
       let anyChanged = false
       let aboveViewportDelta = 0
 
@@ -286,19 +279,28 @@ export function useTranscriptVirtualizer(
 
       if (aboveViewportDelta !== 0 && scroller) {
         adjustScrollByDeltaRef.current(aboveViewportDelta)
-        scrollTopRef.current = getRelativeScrollTop(scroller)
+        stateRef.current.scrollTop = getRelativeScrollTop(scroller)
       }
 
       // Refresh spacers immediately without waiting for React, then check if window indices changed.
-      const prev = rangeRef.current
+      const prev = stateRef.current.range
       const updatedRange = engine.buildRange(prev.startIndex, prev.endIndex)
-      rangeRef.current = updatedRange
+      stateRef.current.range = updatedRange
+      if (stateRef.current.cache) {
+        stateRef.current.cache.range = updatedRange
+      }
       applyVirtualSpacerHeights(
         getSpacerRoot(),
         updatedRange.topSpacerHeight,
         updatedRange.bottomSpacerHeight,
         cssVarPrefix,
       )
+
+      // When pinned to bottom and mounted bottom items measure taller/shorter than estimated,
+      // re-scroll to the true bottom so the viewport never strands above newly grown items.
+      if (pinned) {
+        scheduleScrollRef.current?.()
+      }
 
       if (resizeFrameRef.current === null) {
         const schedule =
@@ -368,7 +370,7 @@ export function useTranscriptVirtualizer(
   )
 
   const handleVirtualScroll = useCallback(() => {
-    forceIncludeIndexRef.current = null
+    stateRef.current.forceIncludeIndex = null
     recomputeFromDom(true)
   }, [recomputeFromDom])
 
@@ -381,8 +383,8 @@ export function useTranscriptVirtualizer(
       const targetRelTop = engine.getScrollTopForIndex(index, viewportHeight, opts?.align ?? 'center')
       const targetScrollTop = targetRelTop + listOffsetTop
 
-      forceIncludeIndexRef.current = index
-      scrollTopRef.current = targetRelTop
+      stateRef.current.forceIncludeIndex = index
+      stateRef.current.scrollTop = targetRelTop
       const computed = engine.computeRange({
         scrollTop: targetRelTop,
         viewportHeight,
@@ -391,8 +393,11 @@ export function useTranscriptVirtualizer(
         anchorBottom: false,
         forceIncludeIndex: index,
       })
-      const prev = rangeRef.current
-      rangeRef.current = computed
+      const prev = stateRef.current.range
+      stateRef.current.range = computed
+      if (stateRef.current.cache) {
+        stateRef.current.cache.range = computed
+      }
       applyVirtualSpacerHeights(
         getSpacerRoot(),
         computed.topSpacerHeight,
@@ -403,6 +408,7 @@ export function useTranscriptVirtualizer(
         scroller.scrollTop = targetScrollTop
       }
       if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
+        stateRef.current.cache = null
         setVersion((v) => v + 1)
       }
       return targetScrollTop
@@ -411,7 +417,7 @@ export function useTranscriptVirtualizer(
   )
 
   const syncToBottom = useCallback(() => {
-    forceIncludeIndexRef.current = null
+    stateRef.current.forceIncludeIndex = null
     const scroller = scrollerRef.current
     const viewportHeight = scroller?.clientHeight || viewportHeightRef.current
     if (viewportHeight > 0) viewportHeightRef.current = viewportHeight
@@ -422,9 +428,12 @@ export function useTranscriptVirtualizer(
       minOverscanItems,
       anchorBottom: true,
     })
-    const prev = rangeRef.current
-    rangeRef.current = computed
-    scrollTopRef.current = Math.max(0, engine.totalHeight - viewportHeight)
+    const prev = stateRef.current.range
+    stateRef.current.range = computed
+    if (stateRef.current.cache) {
+      stateRef.current.cache.range = computed
+    }
+    stateRef.current.scrollTop = Math.max(0, engine.totalHeight - viewportHeight)
     applyVirtualSpacerHeights(
       getSpacerRoot(),
       computed.topSpacerHeight,
@@ -432,19 +441,23 @@ export function useTranscriptVirtualizer(
       cssVarPrefix,
     )
     if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
+      pendingScrollToBottomRef.current = true
+      stateRef.current.cache = null
       setVersion((v) => v + 1)
+    } else {
+      scheduleScrollRef.current?.()
     }
   }, [cssVarPrefix, engine, minOverscanItems, overscanPx, scrollerRef])
 
   const syncToScrollTop = useCallback(
     (scrollTop: number) => {
-      forceIncludeIndexRef.current = null
+      stateRef.current.forceIncludeIndex = null
       const scroller = scrollerRef.current
       const viewportHeight = scroller?.clientHeight || viewportHeightRef.current
       if (viewportHeight > 0) viewportHeightRef.current = viewportHeight
       const listOffsetTop = listRef.current?.offsetTop ?? 0
       const relTop = Math.max(0, scrollTop - listOffsetTop)
-      scrollTopRef.current = relTop
+      stateRef.current.scrollTop = relTop
       const computed = engine.computeRange({
         scrollTop: relTop,
         viewportHeight,
@@ -452,8 +465,11 @@ export function useTranscriptVirtualizer(
         minOverscanItems,
         anchorBottom: false,
       })
-      const prev = rangeRef.current
-      rangeRef.current = computed
+      const prev = stateRef.current.range
+      stateRef.current.range = computed
+      if (stateRef.current.cache) {
+        stateRef.current.cache.range = computed
+      }
       applyVirtualSpacerHeights(
         getSpacerRoot(),
         computed.topSpacerHeight,
@@ -461,13 +477,14 @@ export function useTranscriptVirtualizer(
         cssVarPrefix,
       )
       if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
+        stateRef.current.cache = null
         setVersion((v) => v + 1)
       }
     },
     [cssVarPrefix, engine, minOverscanItems, overscanPx, scrollerRef],
   )
 
-  const getPrependedHeight = useCallback(() => lastPrependedHeightRef.current, [])
+  const getPrependedHeight = useCallback(() => stateRef.current.lastPrependedHeight, [])
 
   return {
     range: nextRange,

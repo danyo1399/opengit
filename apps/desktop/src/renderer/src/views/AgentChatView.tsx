@@ -67,7 +67,6 @@ import {
   forkedSessionTitle,
   gitContextKey,
   hasPendingApproval,
-  transcriptItemKey,
   type AgentGitContext,
   type AgentModelInfo,
   type AgentSessionInfo,
@@ -531,15 +530,12 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const transcriptItems = transcript?.items ?? EMPTY_TRANSCRIPT_ITEMS
   const projection = useMemo(() => {
     const prev = projectionRef.current.scopeKey === virtualScopeKey ? projectionRef.current.value : null
-    const next = projectAgentTranscriptIncremental(prev, transcriptItems, chatMinimalView)
+    const next = projectAgentTranscriptIncremental(prev, transcriptItems, chatMinimalView, transcriptKeyPrefix)
     projectionRef.current = { scopeKey: virtualScopeKey, value: next }
     return next
-  }, [virtualScopeKey, transcriptItems, chatMinimalView])
+  }, [virtualScopeKey, transcriptItems, chatMinimalView, transcriptKeyPrefix])
   const visibleItems = projection.entries
-  const visibleKeys = useMemo(
-    () => visibleItems.map(({ item, index }) => `${transcriptKeyPrefix}:${transcriptItemKey(item, index)}`),
-    [visibleItems, transcriptKeyPrefix],
-  )
+  const visibleKeys = projection.keys
   const {
     range: virtualRange,
     listRef: virtualListRef,
@@ -551,6 +547,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     keys: visibleKeys,
     scrollerRef: scroller,
     isPinned,
+    scheduleScroll,
     adjustScrollByDelta,
     gap: 8,
     mountKey: !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0 ? 'home' : 'chat',

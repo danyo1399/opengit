@@ -398,6 +398,115 @@ export class TranscriptVirtualizerEngine {
   }
 }
 
+export interface VirtualizerReconcileCache {
+  scopeKey: string
+  keys: readonly string[]
+  detachedWindow: boolean
+  version: number
+  overscanPx: number
+  minOverscanItems: number
+  range: VirtualRange
+  prependedHeight: number
+}
+
+export interface VirtualizerReconcileState {
+  prevScopeKey: string
+  scrollTop: number
+  forceIncludeIndex: number | null
+  lastPrependedHeight: number
+  range: VirtualRange
+  cache: VirtualizerReconcileCache | null
+}
+
+/**
+ * Idempotent render-time reconciliation for `useTranscriptVirtualizer`.
+ *
+ * Repeated invocations with the same `(scopeKey, keys, detachedWindow, version,
+ * overscanPx, minOverscanItems)` inputs (such as React `<StrictMode>` double
+ * renders) return the first pass's reconciled `range` and `prependedHeight`
+ * without clobbering `engine` state, `scrollTop`, or `lastPrependedHeight`.
+ */
+export function reconcileVirtualizerRender(
+  engine: TranscriptVirtualizerEngine,
+  state: VirtualizerReconcileState,
+  inputs: {
+    scopeKey: string
+    keys: readonly string[]
+    detachedWindow: boolean
+    version: number
+    viewportHeight: number
+    overscanPx: number
+    minOverscanItems: number
+    isPinned: boolean
+  },
+): VirtualRange {
+  const { scopeKey, keys, detachedWindow, version, viewportHeight, overscanPx, minOverscanItems, isPinned } = inputs
+  const cached = state.cache
+  if (
+    cached &&
+    cached.scopeKey === scopeKey &&
+    cached.keys === keys &&
+    cached.detachedWindow === detachedWindow &&
+    cached.version === version &&
+    cached.overscanPx === overscanPx &&
+    cached.minOverscanItems === minOverscanItems
+  ) {
+    state.lastPrependedHeight = cached.prependedHeight
+    state.range = cached.range
+    return cached.range
+  }
+
+  const scopeChanged = state.prevScopeKey !== scopeKey
+  if (scopeChanged) {
+    state.prevScopeKey = scopeKey
+    engine.clearHeights()
+    state.scrollTop = 0
+    state.forceIncludeIndex = null
+    state.lastPrependedHeight = 0
+    state.range = EMPTY_VIRTUAL_RANGE
+  }
+
+  const syncResult = engine.syncKeys(keys)
+  const prevRange = state.range
+  let nextRange: VirtualRange
+
+  if (keys.length === 0) {
+    nextRange = EMPTY_VIRTUAL_RANGE
+    state.lastPrependedHeight = 0
+  } else if (syncResult.prependedCount > 0 && prevRange.endIndex >= prevRange.startIndex) {
+    state.lastPrependedHeight = syncResult.prependedHeight
+    state.scrollTop += syncResult.prependedHeight
+    nextRange = engine.buildRange(
+      prevRange.startIndex + syncResult.prependedCount,
+      prevRange.endIndex + syncResult.prependedCount,
+    )
+  } else {
+    state.lastPrependedHeight = 0
+    const anchorBottom = (scopeChanged || isPinned) && !detachedWindow && state.forceIncludeIndex === null
+    nextRange = engine.computeRange({
+      scrollTop: state.scrollTop,
+      viewportHeight,
+      overscanPx,
+      minOverscanItems,
+      anchorBottom,
+      forceIncludeIndex: state.forceIncludeIndex,
+    })
+  }
+
+  state.range = nextRange
+  state.cache = {
+    scopeKey,
+    keys,
+    detachedWindow,
+    version,
+    overscanPx,
+    minOverscanItems,
+    range: nextRange,
+    prependedHeight: state.lastPrependedHeight,
+  }
+  return nextRange
+}
+
 export interface SpacerStyleTarget {
   style: {
     setProperty: (property: string, value: string | null) => void

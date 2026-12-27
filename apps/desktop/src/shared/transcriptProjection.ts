@@ -6,6 +6,7 @@
  */
 import {
   isRoutineTriggerItem,
+  transcriptItemKey,
   type AgentChatEvent,
   type AgentTranscript,
   type AgentTranscriptItem,
@@ -244,6 +245,11 @@ function projectAgentSingleItem(
   }
 }
 
+function formatEntryKey(keyPrefix: string, item: AgentTranscriptItem, index: number): string {
+  const base = transcriptItemKey(item, index)
+  return keyPrefix ? `${keyPrefix}:${base}` : base
+}
+
 // ---------------------------------------------------------------------------
 // Incremental Bot transcript projection
 // ---------------------------------------------------------------------------
@@ -251,7 +257,10 @@ function projectAgentSingleItem(
 export interface IncrementalBotTranscriptProjection {
   readonly sourceItems: readonly AgentTranscriptItem[]
   readonly showThinkingAndTools: boolean
+  readonly keyPrefix: string
   readonly entries: readonly VisibleTranscriptEntry[]
+  /** Stable per-visible-entry keys maintained incrementally alongside `entries`. */
+  readonly keys: readonly string[]
   readonly hiddenCount: number
   /** O(1) lookup of persisted user/assistant items by string message ID. */
   readonly itemById: ReadonlyMap<string, AgentTranscriptItem>
@@ -267,7 +276,9 @@ export interface IncrementalBotTranscriptProjection {
 export const EMPTY_BOT_INCREMENTAL_PROJECTION: IncrementalBotTranscriptProjection = {
   sourceItems: [],
   showThinkingAndTools: false,
+  keyPrefix: '',
   entries: [],
+  keys: [],
   hiddenCount: 0,
   itemById: new Map(),
   visibleIndexByMessageId: new Map(),
@@ -279,8 +290,10 @@ export const EMPTY_BOT_INCREMENTAL_PROJECTION: IncrementalBotTranscriptProjectio
 function buildFullBotProjection(
   items: readonly AgentTranscriptItem[],
   showThinkingAndTools: boolean,
+  keyPrefix: string,
 ): IncrementalBotTranscriptProjection {
   const entries: VisibleTranscriptEntry[] = []
+  const keys: string[] = []
   const itemById = new Map<string, AgentTranscriptItem>()
   const visibleIndexByMessageId = new Map<string, number>()
   const flagsArr = new Uint8Array(items.length)
@@ -301,6 +314,7 @@ function buildFullBotProjection(
     if (entry) {
       const visibleIdx = entries.length
       entries.push(entry)
+      keys.push(formatEntryKey(keyPrefix, item, i))
       const msgId = getVisibleMessageId(item)
       if (msgId) visibleIndexByMessageId.set(msgId, visibleIdx)
     }
@@ -309,7 +323,9 @@ function buildFullBotProjection(
   return {
     sourceItems: items,
     showThinkingAndTools,
+    keyPrefix,
     entries,
+    keys,
     hiddenCount,
     itemById,
     visibleIndexByMessageId,
@@ -320,8 +336,8 @@ function buildFullBotProjection(
 }
 
 /**
- * Incrementally project a bot transcript (`entries`, `hiddenCount`, `itemById`,
- * `visibleIndexByMessageId`, and active-tool/approval counts).
+ * Incrementally project a bot transcript (`entries`, `keys`, `hiddenCount`,
+ * `itemById`, `visibleIndexByMessageId`, and active-tool/approval counts).
  *
  * On streaming tail updates, only the modified tail items are inspected and
  * `itemById` / `visibleIndexByMessageId` retain their exact Map references when
@@ -331,23 +347,40 @@ export function projectBotTranscriptIncremental(
   prev: IncrementalBotTranscriptProjection | null,
   items: readonly AgentTranscriptItem[],
   showThinkingAndTools: boolean,
+  keyPrefix = '',
 ): IncrementalBotTranscriptProjection {
-  if (prev && prev.sourceItems === items && prev.showThinkingAndTools === showThinkingAndTools) {
+  if (
+    prev &&
+    prev.sourceItems === items &&
+    prev.showThinkingAndTools === showThinkingAndTools &&
+    prev.keyPrefix === keyPrefix
+  ) {
     return prev
   }
 
   if (items.length === 0) {
-    if (prev && prev.sourceItems.length === 0 && prev.showThinkingAndTools === showThinkingAndTools) {
+    if (
+      prev &&
+      prev.sourceItems.length === 0 &&
+      prev.showThinkingAndTools === showThinkingAndTools &&
+      prev.keyPrefix === keyPrefix
+    ) {
       return prev
     }
     return {
       ...EMPTY_BOT_INCREMENTAL_PROJECTION,
       sourceItems: items,
       showThinkingAndTools,
+      keyPrefix,
     }
   }
 
-  if (prev && prev.showThinkingAndTools === showThinkingAndTools && prev.sourceItems.length > 0) {
+  if (
+    prev &&
+    prev.showThinkingAndTools === showThinkingAndTools &&
+    prev.keyPrefix === keyPrefix &&
+    prev.sourceItems.length > 0
+  ) {
     const change = resolveChangePath(prev.sourceItems, items)
 
     if (change?.kind === 'update-from') {
@@ -377,6 +410,7 @@ export function projectBotTranscriptIncremental(
 
       const keepEntriesCount = prev.entries.length - droppedVisible
       const nextEntries = prev.entries.slice(0, keepEntriesCount)
+      const nextKeys = prev.keys.slice(0, keepEntriesCount)
       const nextFlags = new Uint8Array(items.length)
       if (fromIndex > 0) {
         nextFlags.set(prev._flags.subarray(0, fromIndex), 0)
@@ -393,6 +427,7 @@ export function projectBotTranscriptIncremental(
         if (flags & FLAG_RUNNING_TOOL) runningToolCount++
         if (entry) {
           nextEntries.push(entry)
+          nextKeys.push(formatEntryKey(keyPrefix, item, i))
           if (!visibleIdChanged && getVisibleMessageId(item) !== null) visibleIdChanged = true
         }
       }
@@ -425,10 +460,23 @@ export function projectBotTranscriptIncremental(
         nextVisibleIndexByMessageId = cloned
       }
 
+      // Preserve exact keys array reference when every key stayed identical (e.g., streaming text deltas).
+      let keysEqual = nextKeys.length === prev.keys.length
+      if (keysEqual) {
+        for (let i = keepEntriesCount; i < nextKeys.length; i++) {
+          if (nextKeys[i] !== prev.keys[i]) {
+            keysEqual = false
+            break
+          }
+        }
+      }
+
       return {
         sourceItems: items,
         showThinkingAndTools,
+        keyPrefix,
         entries: nextEntries,
+        keys: keysEqual ? prev.keys : nextKeys,
         hiddenCount,
         itemById: nextItemById,
         visibleIndexByMessageId: nextVisibleIndexByMessageId,
@@ -441,6 +489,7 @@ export function projectBotTranscriptIncremental(
     if (change?.kind === 'prepend' && change.addedCount > 0 && change.addedCount <= items.length) {
       const added = change.addedCount
       const prependedEntries: VisibleTranscriptEntry[] = []
+      const prependedKeys: string[] = []
       const nextFlags = new Uint8Array(items.length)
       nextFlags.set(prev._flags, added)
 
@@ -463,6 +512,7 @@ export function projectBotTranscriptIncremental(
         if (entry) {
           const visibleIdx = prependedEntries.length
           prependedEntries.push(entry)
+          prependedKeys.push(formatEntryKey(keyPrefix, item, i))
           const msgId = getVisibleMessageId(item)
           if (msgId) nextVisibleIndexByMessageId.set(msgId, visibleIdx)
         }
@@ -470,16 +520,20 @@ export function projectBotTranscriptIncremental(
 
       const entryShift = prependedEntries.length
       const nextEntries = new Array<VisibleTranscriptEntry>(entryShift + prev.entries.length)
+      const nextKeys = new Array<string>(entryShift + prev.entries.length)
       for (let i = 0; i < entryShift; i++) {
         nextEntries[i] = prependedEntries[i]
+        nextKeys[i] = prependedKeys[i]
       }
       for (let i = 0; i < prev.entries.length; i++) {
         const old = prev.entries[i]
+        const shiftedIndex = old.index + added
         nextEntries[entryShift + i] = {
           item: old.item,
-          index: old.index + added,
+          index: shiftedIndex,
           showThinking: old.showThinking,
         }
+        nextKeys[entryShift + i] = formatEntryKey(keyPrefix, old.item, shiftedIndex)
       }
       for (const [id, oldVisibleIdx] of prev.visibleIndexByMessageId) {
         nextVisibleIndexByMessageId.set(id, oldVisibleIdx + entryShift)
@@ -488,7 +542,9 @@ export function projectBotTranscriptIncremental(
       return {
         sourceItems: items,
         showThinkingAndTools,
+        keyPrefix,
         entries: nextEntries,
+        keys: nextKeys,
         hiddenCount,
         itemById: nextItemById,
         visibleIndexByMessageId: nextVisibleIndexByMessageId,
@@ -499,7 +555,7 @@ export function projectBotTranscriptIncremental(
     }
   }
 
-  return buildFullBotProjection(items, showThinkingAndTools)
+  return buildFullBotProjection(items, showThinkingAndTools, keyPrefix)
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +565,10 @@ export function projectBotTranscriptIncremental(
 export interface IncrementalAgentTranscriptProjection {
   readonly sourceItems: readonly AgentTranscriptItem[]
   readonly minimal: boolean
+  readonly keyPrefix: string
   readonly entries: readonly VisibleTranscriptEntry[]
+  /** Stable per-visible-entry keys maintained incrementally alongside `entries`. */
+  readonly keys: readonly string[]
   readonly pendingApprovalCount: number
   readonly runningToolCount: number
   readonly _flags: Uint8Array
@@ -518,7 +577,9 @@ export interface IncrementalAgentTranscriptProjection {
 export const EMPTY_AGENT_INCREMENTAL_PROJECTION: IncrementalAgentTranscriptProjection = {
   sourceItems: [],
   minimal: false,
+  keyPrefix: '',
   entries: [],
+  keys: [],
   pendingApprovalCount: 0,
   runningToolCount: 0,
   _flags: new Uint8Array(0),
@@ -527,8 +588,10 @@ export const EMPTY_AGENT_INCREMENTAL_PROJECTION: IncrementalAgentTranscriptProje
 function buildFullAgentProjection(
   items: readonly AgentTranscriptItem[],
   minimal: boolean,
+  keyPrefix: string,
 ): IncrementalAgentTranscriptProjection {
   const entries: VisibleTranscriptEntry[] = []
+  const keys: string[] = []
   const flagsArr = new Uint8Array(items.length)
   let pendingApprovalCount = 0
   let runningToolCount = 0
@@ -538,13 +601,18 @@ function buildFullAgentProjection(
     flagsArr[i] = flags
     if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
     if (flags & FLAG_RUNNING_TOOL) runningToolCount++
-    if (entry) entries.push(entry)
+    if (entry) {
+      entries.push(entry)
+      keys.push(formatEntryKey(keyPrefix, items[i], i))
+    }
   }
 
   return {
     sourceItems: items,
     minimal,
+    keyPrefix,
     entries,
+    keys,
     pendingApprovalCount,
     runningToolCount,
     _flags: flagsArr,
@@ -556,23 +624,40 @@ export function projectAgentTranscriptIncremental(
   prev: IncrementalAgentTranscriptProjection | null,
   items: readonly AgentTranscriptItem[],
   minimal: boolean,
+  keyPrefix = '',
 ): IncrementalAgentTranscriptProjection {
-  if (prev && prev.sourceItems === items && prev.minimal === minimal) {
+  if (
+    prev &&
+    prev.sourceItems === items &&
+    prev.minimal === minimal &&
+    prev.keyPrefix === keyPrefix
+  ) {
     return prev
   }
 
   if (items.length === 0) {
-    if (prev && prev.sourceItems.length === 0 && prev.minimal === minimal) {
+    if (
+      prev &&
+      prev.sourceItems.length === 0 &&
+      prev.minimal === minimal &&
+      prev.keyPrefix === keyPrefix
+    ) {
       return prev
     }
     return {
       ...EMPTY_AGENT_INCREMENTAL_PROJECTION,
       sourceItems: items,
       minimal,
+      keyPrefix,
     }
   }
 
-  if (prev && prev.minimal === minimal && prev.sourceItems.length > 0) {
+  if (
+    prev &&
+    prev.minimal === minimal &&
+    prev.keyPrefix === keyPrefix &&
+    prev.sourceItems.length > 0
+  ) {
     const change = resolveChangePath(prev.sourceItems, items)
     if (change?.kind === 'update-from') {
       const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
@@ -588,7 +673,9 @@ export function projectAgentTranscriptIncremental(
         if (oldFlags & FLAG_RUNNING_TOOL) runningToolCount--
       }
 
-      const nextEntries = prev.entries.slice(0, prev.entries.length - droppedVisible)
+      const keepEntriesCount = prev.entries.length - droppedVisible
+      const nextEntries = prev.entries.slice(0, keepEntriesCount)
+      const nextKeys = prev.keys.slice(0, keepEntriesCount)
       const nextFlags = new Uint8Array(items.length)
       if (fromIndex > 0) {
         nextFlags.set(prev._flags.subarray(0, fromIndex), 0)
@@ -599,13 +686,28 @@ export function projectAgentTranscriptIncremental(
         nextFlags[i] = flags
         if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
         if (flags & FLAG_RUNNING_TOOL) runningToolCount++
-        if (entry) nextEntries.push(entry)
+        if (entry) {
+          nextEntries.push(entry)
+          nextKeys.push(formatEntryKey(keyPrefix, items[i], i))
+        }
+      }
+
+      let keysEqual = nextKeys.length === prev.keys.length
+      if (keysEqual) {
+        for (let i = keepEntriesCount; i < nextKeys.length; i++) {
+          if (nextKeys[i] !== prev.keys[i]) {
+            keysEqual = false
+            break
+          }
+        }
       }
 
       return {
         sourceItems: items,
         minimal,
+        keyPrefix,
         entries: nextEntries,
+        keys: keysEqual ? prev.keys : nextKeys,
         pendingApprovalCount,
         runningToolCount,
         _flags: nextFlags,
@@ -613,7 +715,7 @@ export function projectAgentTranscriptIncremental(
     }
   }
 
-  return buildFullAgentProjection(items, minimal)
+  return buildFullAgentProjection(items, minimal, keyPrefix)
 }
 
 /**
