@@ -387,9 +387,8 @@ export function validateSessionName(raw: string | null | undefined): SessionName
 export function cleanSessionTitle(text: string, max = 56): string {
   const line =
     text
-      .replace(SESSION_NAME_ANSI_RE, '')
       .split(/\r?\n/)
-      .map((part) => part.replace(/[\u0000-\u001f\u007f-\u009f]+/g, '').trim())
+      .map((part) => sanitizeSessionNameInput(part).trim())
       .find(Boolean) ?? ''
   const collapsed = line.replace(/\s+/g, ' ').replace(/^["'`]+|["'`]+$/g, '').trim()
   if (collapsed.length <= max) return collapsed

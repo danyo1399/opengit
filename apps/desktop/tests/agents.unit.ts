@@ -341,6 +341,8 @@ describe('cleanSessionTitle', () => {
     expect(cleanSessionTitle('word '.repeat(20), 18)).toBe('word word word')
     expect(cleanSessionTitle('   \n   ')).toBe('')
     expect(cleanSessionTitle('\x1b[31mAlert\x1b[0m \x07now')).toBe('Alert now')
+    expect(cleanSessionTitle('Fix\tlogin\tbug')).toBe('Fix login bug')
+    expect(cleanSessionTitle('Fix\rlogin\u2028bug')).toBe('Fix login bug')
   })
 })
 
