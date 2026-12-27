@@ -835,7 +835,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 onInspectAttachment={onInspectAttachment}
               />
             ) : null}
-            {item.text && <MarkdownContent source={item.text} />}
+            {item.text && <MarkdownContent source={item.text} streaming={item.streaming} />}
             {item.error && <div className="rw-bubble__error selectable">{item.error}</div>}
             {!item.streaming && (
               <div className="rw-bubble__footer">

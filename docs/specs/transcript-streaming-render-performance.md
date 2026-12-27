@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agent-chat", "#bots", "#chat", "#ux"]
 created: 2026-12-24
-updated: 2026-12-24
-related: [docs/specs/bots/bots.md]
+updated: 2026-12-27
+related: [docs/specs/bots/bots.md, docs/specs/app/remote-web.md]
 ---
 
 # Transcript streaming render performance
@@ -16,16 +16,16 @@ This spec defines the rendering, Markdown parsing, streaming-event coalescing, a
 
 ## Goals
 
-- Keep the application window responsive (composers, panels, buttons, and background refreshes) while a bot or agent-chat session streams a reply on large transcripts.
-- Bound per-frame rendering and Markdown parsing work during streaming to the actively streaming message rather than scaling linearly with historical transcript length.
-- Eliminate forced synchronous layout thrash from transcript auto-scrolling during streaming.
-- Apply identical streaming render protections to both Bots and Agent Chat.
+- Keep the application window and Remote Web client responsive (composers, panels, buttons, and background refreshes) while a bot or agent-chat session streams a reply on large transcripts.
+- Keep rendered transcript DOM node counts strictly bounded regardless of how many messages are loaded or paged into memory across Desktop Bots, Remote Web, and Agent Chat.
+- Bound per-frame rendering, projection, and Markdown parsing work during streaming to O(1) active streaming work rather than scaling linearly with loaded transcript length.
+- Eliminate forced synchronous layout thrash from transcript auto-scrolling during streaming and preserve scroll anchoring across older-page prepends, variable-height measurements, and jump navigation.
+- Apply consistent streaming and virtualization protections across Desktop Bots, Remote Web, and Agent Chat.
 
 ## Non-goals
 
-- Virtualizing or windowing DOM nodes for extremely long transcripts (may be considered as a separate follow-up).
-- Changing how transcripts are persisted in SQLite or session files, or altering how the main process emits streaming events.
-- Changing visible Markdown syntax support, syntax highlighting, Mermaid rendering, quote replies, or minimal/trace visibility rules.
+- Changing how transcripts are persisted in SQLite or session files, or changing final persisted message text.
+- Changing settled user-visible Markdown syntax support, syntax highlighting, Mermaid rendering, quote replies, or minimal/trace visibility rules.
 
 ## Functional requirements
 
@@ -35,6 +35,8 @@ This spec defines the rendering, Markdown parsing, streaming-event coalescing, a
 - **FR-4** — When the user scrolls up to read earlier messages while a reply is streaming, the viewport must stay at the user's scroll position until the user scrolls back to the bottom or clicks the scroll-to-latest control, and toggling trace/minimal visibility or switching conversations must re-evaluate bottom pinning accurately.
 - **FR-5** — High-frequency text and thinking token deltas must render smoothly in strict arrival order, and lifecycle transitions (such as message completion, tool execution, approval prompts, or turn settlement) must never display missing or out-of-order text.
 - **FR-6** — Switching conversations, reloading a conversation snapshot, deleting a bot, or closing a chat view must discard any queued uncommitted streaming deltas from the previous conversation so stale text never leaks into another transcript.
+- **FR-7** — Long transcripts across Desktop Bots, Remote Web (mobile and desktop), and Agent Chat must virtualize rendered rows to the visible viewport plus bounded overscan so DOM node count remains roughly constant regardless of loaded transcript length, supporting variable-height bubbles, Markdown, tool cards, attachments, notices, and collapsible thinking/tool sections while preserving bottom pinning, non-yanking upward scroll, older-page prepend scroll anchoring, sub-view scroll restoration, search/pin/quote jump centering and highlighting, and queued dock/composer layouts.
+- **FR-8** — Actively streaming assistant replies must render cheaply without full Markdown/syntax-highlighting re-parsing on every token while preserving text readability, selection, and copy semantics, and must settle to exact full Markdown output once the assistant message finishes.
 
 ## Technical requirements
 
@@ -44,6 +46,9 @@ This spec defines the rendering, Markdown parsing, streaming-event coalescing, a
 - **TR-4** — Consecutive text and thinking delta events for a conversation must be coalesced and committed at most once per animation frame (at most ~60 commits/s in the renderer), while any non-delta event must synchronously flush pending deltas for that stream in strict arrival order before or together with the non-delta event.
 - **TR-5** — Transcript auto-scrolling must be scheduled asynchronously on an animation frame (at most one scroll adjustment per frame), must read layout dimensions before writing scroll position with zero post-write layout read-back, and must perform zero layout reads while the user is unpinned during streaming unless an explicit visibility or conversation change occurred.
 - **TR-6** — Stable item keying, reference-preserving batch transcript reduction, frame-batched event coalescing and ordered flushing, store-level bot event batching, frame-throttled auto-scroll without post-write read-back, and memoized Markdown rendering with hoisted plugins and renderers must be covered by automated unit tests runnable in Node without Electron or DOM dependencies.
+- **TR-7** — Transcript projections (visible entries, hidden counts, message-by-ID lookups, visible-index lookups, and active approval/tool status) must update incrementally on tail streaming deltas and older-page prepends rather than rescanning all loaded items, preserving object identity of unchanged prefix entries and retaining lookup map identity when no message IDs change; unrelated list, queued, or attachment updates must not force transcript re-projection or re-render unchanged rows.
+- **TR-8** — High-frequency main-process assistant `text` and `thinking` deltas must be coalesced over a short bounded interval before IPC and Remote Web SSE broadcast while synchronously flushing buffered deltas in strict arrival order before any non-delta lifecycle event (tool calls, approvals, notices, `message_end`, `settled`, snapshot reads, abort, or shutdown), ensuring exact final text and zero full-transcript resends on streaming deltas.
+- **TR-9** — Dynamic-height transcript virtualization must keep rendered rows in normal flex flow with CSP-safe spacer sizing (`style-src 'self'`, zero inline HTML `style` attributes), measure variable heights dynamically, shift windows synchronously on older-page prepends so anchored DOM nodes do not remount, support jumping to unmounted loaded indices, defer syntax highlighting for off-screen code blocks with bounded token caching, and be verified by automated unit tests plus large-transcript (1,000+ message) Electron and Remote Web (mobile and desktop) E2E tests confirming bounded DOM counts, scroll anchoring, streaming settlement to exact Markdown, search/pin jumps, queued dock integrity, and zero CSP violations.
 
 ## Constraints
 
@@ -65,3 +70,5 @@ This spec defines the rendering, Markdown parsing, streaming-event coalescing, a
 | FR-3, FR-4, TR-5 | Unit tests verifying animation-frame scroll coalescing, zero post-write `scrollTop` read-back, zero layout reads while unpinned during streaming, re-pin checks on visibility/conversation changes, upward scroll/wheel unpinning, and explicit scroll-to-bottom cancellation |
 | FR-5, FR-6, TR-4 | Unit tests verifying per-frame coalescing of text and thinking deltas, strict arrival order across interleaved deltas, synchronous ordered flush on non-delta events, multi-stream isolation, and discard on snapshot adoption, deletion, or reset in both the batcher and the bot store |
 | TR-6, C-2, C-3 | Passing desktop unit test suite, workspace typecheck, and desktop build with no schema or IPC migrations |
+| FR-7, TR-9 | Unit tests for dynamic-height virtualizer range/spacer math, variable heights, prepend shift detection, and jump centering, plus 1,200-message Electron and Remote Web (mobile + desktop) E2E tests verifying bounded rendered DOM counts, top/bottom scrolling, prepend anchor preservation, search/pin jumps (loaded-unmounted and unloaded), tool expansion, queued dock/composer layout, and zero CSP violations |
+| FR-8, TR-7, TR-8 | Unit tests for incremental O(1) projections, bounded-interval delta coalescing with strict ordering and flush on settle/abort/clear, and streaming plain-text vs settled Markdown rendering, plus Electron and Remote Web E2E tests verifying non-remounting, non-yanking streaming settling to exact Markdown without full-transcript SSE resends |

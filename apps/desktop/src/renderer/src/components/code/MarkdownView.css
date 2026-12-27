@@ -14,6 +14,20 @@
   cursor: auto;
 }
 
+.og-markdown--streaming {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.og-markdown__stream-block {
+  margin: 0 0 1em;
+}
+
+.og-markdown__stream-block:last-child {
+  margin-bottom: 0;
+}
+
 /* Keep prose within a line length that reads well, however wide the view. */
 .og-markdown > * {
   max-width: 860px;

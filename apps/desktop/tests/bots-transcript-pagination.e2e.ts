@@ -153,11 +153,14 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
       loadedCount: BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
     })
 
-    // Wait for transcript to hydrate and verify ONLY the latest page (100 items) is rendered.
+    // Wait for transcript to hydrate and verify ONLY the latest page (100 items) is loaded,
+    // while virtualization keeps rendered DOM nodes strictly bounded.
     const transcript = page.getByTestId('bot-transcript')
     await transcript.locator(`[data-message-id="${latestInitialId}"]`).waitFor({ state: 'visible' })
-    const initialCount = await transcript.locator('[data-message-id]').count()
-    expect(initialCount).toBe(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE)
+    expect(await transcript.getAttribute('data-loaded-count')).toBe(String(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE))
+    const initialRenderedCount = await transcript.locator('[data-message-id]').count()
+    expect(initialRenderedCount).toBeGreaterThan(0)
+    expect(initialRenderedCount).toBeLessThan(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE)
     expect(await transcript.locator(`[data-message-id="${searchTargetId}"]`).count()).toBe(0)
     expect(await transcript.locator(`[data-message-id="${pinnedTargetId}"]`).count()).toBe(0)
 
@@ -165,20 +168,23 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
     const loadOlderBtn = page.getByTestId('bot-load-older-btn')
     await loadOlderBtn.waitFor({ state: 'visible' })
 
-    // Scroll to the top of the transcript, tag the existing DOM node for #421 to verify stable React key identity,
-    // then click "Load older messages".
-    await transcript.evaluate((el, anchorId) => {
+    // Scroll to the top of the transcript so #421 enters the virtualized window,
+    // tag its DOM node to verify stable React key identity across prepend, then click "Load older messages".
+    await transcript.evaluate((el) => {
       el.scrollTop = 0
+    })
+    await transcript.locator(`[data-message-id="${firstInitialId}"]`).waitFor({ state: 'visible' })
+    await transcript.evaluate((el, anchorId) => {
       const node = el.querySelector(`[data-message-id="${anchorId}"]`)
       ;(window as unknown as { __anchorNode?: Element | null }).__anchorNode = node
     }, firstInitialId)
 
     await loadOlderBtn.click()
 
-    // Wait until 200 items are rendered.
-    await expect.poll(async () => transcript.locator('[data-message-id]').count()).toBe(200)
+    // Wait until 200 items are loaded while rendered DOM nodes remain bounded.
+    await expect.poll(() => transcript.getAttribute('data-loaded-count')).toBe('200')
 
-    // Verify zero duplicates, exact same DOM node reference for #421 (stable key), and preserved scroll position (> 0).
+    // Verify zero duplicates, bounded DOM, exact same DOM node reference for #421 (stable key), and preserved scroll position (> 200).
     const afterPrepend = await transcript.evaluate((el, anchorId) => {
       const nodes = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]'))
       const renderedIds = nodes.map((n) => n.dataset.messageId ?? '')
@@ -187,10 +193,11 @@ describe('Bots paginated transcript hydration E2E (issue #144)', () => {
       const sameNode =
         currentNode !== null &&
         currentNode === (window as unknown as { __anchorNode?: Element | null }).__anchorNode
-      return { total: renderedIds.length, uniqueCount, sameNode, scrollTop: el.scrollTop }
+      return { totalRendered: renderedIds.length, uniqueCount, sameNode, scrollTop: el.scrollTop }
     }, firstInitialId)
-    expect(afterPrepend.total).toBe(200)
-    expect(afterPrepend.uniqueCount).toBe(200)
+    expect(afterPrepend.totalRendered).toBeGreaterThan(0)
+    expect(afterPrepend.totalRendered).toBeLessThan(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE)
+    expect(afterPrepend.uniqueCount).toBe(afterPrepend.totalRendered)
     expect(afterPrepend.sameNode).toBe(true)
     expect(afterPrepend.scrollTop).toBeGreaterThan(200)
 

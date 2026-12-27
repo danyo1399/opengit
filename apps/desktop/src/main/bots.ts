@@ -29,6 +29,7 @@ import {
   type MessageOrigin,
 } from '../shared/agentChat'
 import type { BotsApi } from '../shared/api'
+import { createTimedDeltaCoalescer } from '../shared/transcriptProjection'
 import {
   formatAiExchangeActivityDetail,
   formatAiExchangeActivityLabel,
@@ -489,7 +490,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
-  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
+  const dispatchAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
@@ -511,6 +512,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     } else if (!options.eventBus) {
       broadcast(event, payload)
     }
+  }
+  const botEventCoalescer = createTimedDeltaCoalescer<string>((botId, event) => {
+    dispatchAppEvent('bots:event', { botId, event })
+  })
+  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
+    event: K,
+    payload: AppEvents[K],
+  ) => void = (event, payload) => {
+    if (event === 'bots:event') {
+      const botPayload = payload as AppEvents['bots:event']
+      botEventCoalescer.push(botPayload.botId, botPayload.event)
+      return
+    }
+    dispatchAppEvent(event, payload)
   }
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
   const moveSession = options.moveSessionFile ?? ((from: string, to: string) => fs.rename(from, to))
@@ -4960,6 +4975,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       abortAllExtractionsForBot(botId)
       mediaRegistry.clearBot(botId)
       options.getRoutineService?.()?.onBotDeleted(botId)
+      botEventCoalescer.clear(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)
       await withAgentsMdLock(botId, async () => {
@@ -4981,6 +4997,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
+      botEventCoalescer.flush(botId)
       await ensureBotHomeLayout(record)
       scheduleHashBackfill(botId)
       if (store.clearUnread(botId)) broadcastList()
@@ -4991,6 +5008,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
+      botEventCoalescer.flush(botId)
       const limit = clampTranscriptPageLimit(pageOptions?.limit)
       if (pageOptions?.beforeMessageId !== undefined) {
         const beforeId = pageOptions.beforeMessageId
@@ -5305,6 +5323,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     async abort(botId: string) {
       clearIdleTimer(botId)
+      botEventCoalescer.flush(botId)
       const live = resolvedLive.get(botId)
       if (!live || live.disposed) {
         if (getDurableQueuedCount(botId) > 0) {
@@ -6105,6 +6124,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       await refreshAllAgentsMd()
     },
     shutdown() {
+      botEventCoalescer.flush()
+      botEventCoalescer.clearAll()
       closed = true
       if (inboxConsumer) {
         const consumer = inboxConsumer

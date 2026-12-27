@@ -206,6 +206,51 @@
   user-select: text;
   cursor: auto;
 }
+.og-vlist {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+.og-vlist__spacer {
+  flex: none;
+  pointer-events: none;
+}
+.og-vlist__spacer--top {
+  height: var(--og-vlist-top, 0px);
+}
+.og-vlist__spacer--bottom {
+  height: var(--og-vlist-bottom, 0px);
+}
+.og-vlist--bots > .og-vlist__spacer--top {
+  height: var(--og-vlist-bots-top, 0px);
+}
+.og-vlist--bots > .og-vlist__spacer--bottom {
+  height: var(--og-vlist-bots-bottom, 0px);
+}
+.og-vlist--chat > .og-vlist__spacer--top {
+  height: var(--og-vlist-chat-top, 0px);
+}
+.og-vlist--chat > .og-vlist__spacer--bottom {
+  height: var(--og-vlist-chat-bottom, 0px);
+}
+.og-vlist__items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.og-vlist--bots .og-vlist__items {
+  gap: 10px;
+}
+.og-vlist__item {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
 .og-chat__jump {
   position: absolute;
   z-index: 2;

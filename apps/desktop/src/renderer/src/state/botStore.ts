@@ -554,7 +554,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    showList: () => set({ activeBotId: null, error: null }),
+    showList: () => {
+      const prevActive = get().activeBotId
+      if (prevActive) eventBatcher.flush(prevActive)
+      set({ activeBotId: null, error: null })
+    },
 
     syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, degraded }) => {
       set((state) => {
@@ -562,15 +566,45 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
         const nextDefaultModel = defaultModel !== undefined ? defaultModel : state.defaultModel
         const nextDefaultEffort = defaultReasoningEffort !== undefined ? defaultReasoningEffort : state.defaultReasoningEffort
-        const botModels = { ...state.botModels }
-        const botReasoningEfforts = { ...state.botReasoningEfforts }
+        let botModels = state.botModels
+        let botModelsCloned = false
+        let botReasoningEfforts = state.botReasoningEfforts
+        let botEffortsCloned = false
         for (const bot of bots) {
-          if (bot.id in botModels) botModels[bot.id] = bot.resolvedModel
+          if (bot.id in botModels) {
+            const prevModel = botModels[bot.id]
+            const nextModel = bot.resolvedModel
+            if (
+              prevModel !== nextModel &&
+              !(
+                prevModel &&
+                nextModel &&
+                prevModel.provider === nextModel.provider &&
+                prevModel.id === nextModel.id &&
+                prevModel.name === nextModel.name &&
+                prevModel.images === nextModel.images &&
+                prevModel.reasoning === nextModel.reasoning
+              )
+            ) {
+              if (!botModelsCloned) {
+                botModels = { ...state.botModels }
+                botModelsCloned = true
+              }
+              botModels[bot.id] = nextModel
+            }
+          }
           if (bot.id in botReasoningEfforts) {
-            botReasoningEfforts[bot.id] = clampReasoningEffort(
+            const nextEffort = clampReasoningEffort(
               bot.reasoningEffort ?? nextDefaultEffort,
               modelReasoningLevels(bot.resolvedModel ?? nextDefaultModel),
             )
+            if (botReasoningEfforts[bot.id] !== nextEffort) {
+              if (!botEffortsCloned) {
+                botReasoningEfforts = { ...state.botReasoningEfforts }
+                botEffortsCloned = true
+              }
+              botReasoningEfforts[bot.id] = nextEffort
+            }
           }
         }
         return {
@@ -582,8 +616,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
           ...(degraded !== undefined ? { degraded: nextDegraded } : {}),
           loaded: true,
-          botModels,
-          botReasoningEfforts,
+          ...(botModelsCloned ? { botModels } : {}),
+          ...(botEffortsCloned ? { botReasoningEfforts } : {}),
           activeBotId: activeExists ? state.activeBotId : null,
         }
       })

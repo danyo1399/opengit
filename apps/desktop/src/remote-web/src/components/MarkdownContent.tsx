@@ -10,7 +10,7 @@ import remarkGfm from 'remark-gfm'
 import { cx } from '@renderer/util/cx'
 import { extractCodeBlockText, findCodeChild, hastClassName, isFencedCodeBlock, type HastNode } from '@renderer/util/markdownCode'
 
-const REMARK_PLUGINS = [remarkGfm]
+export const REMOTE_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
 
 const SourceContext = createContext('')
 
@@ -102,7 +102,7 @@ function isSafeExternalHref(href: string | undefined): boolean {
   return /^https?:\/\//i.test(href) || /^mailto:/i.test(href)
 }
 
-const COMPONENTS: Components = {
+export const REMOTE_MARKDOWN_COMPONENTS: Components = {
   pre: MarkdownPre as Components['pre'],
   table: MarkdownTable as Components['table'],
   th: MarkdownTh as Components['th'],
@@ -117,13 +117,37 @@ const COMPONENTS: Components = {
     ),
 }
 
-export const MarkdownContent = memo(function MarkdownContent({ source }: { source: string }) {
+const RemoteMarkdownBody = memo(function RemoteMarkdownBody({ source }: { source: string }) {
   return (
-    <div className="rw-md selectable">
+    <ReactMarkdown remarkPlugins={REMOTE_MARKDOWN_REMARK_PLUGINS} components={REMOTE_MARKDOWN_COMPONENTS}>
+      {source}
+    </ReactMarkdown>
+  )
+})
+
+export const MarkdownContent = memo(function MarkdownContent({
+  source,
+  streaming = false,
+}: {
+  source: string
+  streaming?: boolean
+}) {
+  if (streaming) {
+    const blocks = source.split(/\n{2,}/)
+    return (
+      <div className="rw-md rw-md--streaming selectable" data-testid="markdown-streaming">
+        {blocks.map((block, index) => (
+          <p key={index} className="rw-md__stream-block">
+            {block}
+          </p>
+        ))}
+      </div>
+    )
+  }
+  return (
+    <div className="rw-md selectable" data-testid="markdown-view">
       <SourceContext.Provider value={source}>
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
-          {source}
-        </ReactMarkdown>
+        <RemoteMarkdownBody source={source} />
       </SourceContext.Provider>
     </div>
   )

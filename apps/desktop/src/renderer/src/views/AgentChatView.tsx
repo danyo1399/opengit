@@ -42,6 +42,7 @@ import { releasePendingAttachments, useFileAttachments } from '@renderer/compone
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import { createStreamEventBatcher, type StreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
 import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
+import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/components/chat/useTranscriptVirtualizer'
 import {
   ApprovalItem,
   Attachments,
@@ -49,7 +50,6 @@ import {
   ThinkingBlock,
   ToolItem,
   TranscriptActivity,
-  activeTranscriptStatus,
 } from '@renderer/components/chat/ChatTranscriptItems'
 import {
   clearDeliveredContextIfEmpty,
@@ -68,15 +68,18 @@ import {
   gitContextKey,
   hasPendingApproval,
   transcriptItemKey,
-  visibleTranscriptItems,
   type AgentGitContext,
   type AgentModelInfo,
   type AgentSessionInfo,
   type AgentSessionSummary,
   type AgentTranscript,
   type AgentTranscriptItem,
-  type VisibleTranscriptEntry,
 } from '@shared/agentChat'
+import {
+  activeTranscriptStatusFromProjection,
+  projectAgentTranscriptIncremental,
+  type IncrementalAgentTranscriptProjection,
+} from '@shared/transcriptProjection'
 import { resolveDefaultBranchCheckout } from '@shared/defaultBranch'
 import {
   AI_REASONING_EFFORT_LABELS,
@@ -95,7 +98,7 @@ type ChatImagePreview =
 
 const answerChatApproval = (requestId: string, choice: 'once' | 'always' | 'deny') => api.chat.answer(requestId, choice)
 
-const EMPTY_VISIBLE_ITEMS: VisibleTranscriptEntry[] = []
+const EMPTY_TRANSCRIPT_ITEMS: readonly AgentTranscriptItem[] = []
 
 export const AgentChatTranscriptItem = memo(function Item({
   item,
@@ -123,7 +126,16 @@ export const AgentChatTranscriptItem = memo(function Item({
       return (
         <div className="og-chat__assistant selectable" data-testid="chat-assistant">
           {showThinking && <ThinkingBlock item={item} />}
-          {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} copyCodeBlocks />}
+          {item.text && (
+            <MarkdownView
+              source={item.text}
+              path=""
+              repoPath={repoPath}
+              onOpenFile={openFile}
+              copyCodeBlocks
+              streaming={item.streaming}
+            />
+          )}
           {item.error && <div className="og-chat__error selectable">{item.error}</div>}
           {/* The button waits for the reply to finish: mid-stream there is only partial text, and it would sit on the activity line. */}
           {!item.streaming && item.text.trim() && <CopyButton text={item.text} />}
@@ -194,7 +206,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const queuedListRef = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
-  const { pinned, setPinned: updatePinned, scheduleScroll, scrollToBottom, handleScroll, handleWheel } = useTranscriptAutoScroll(scroller)
+  const { pinned, isPinned, setPinned: updatePinned, scheduleScroll, scrollToBottom, adjustScrollByDelta, handleScroll, handleWheel } = useTranscriptAutoScroll(scroller)
   const chatEventBatcherRef = useRef<StreamEventBatcher<string> | null>(null)
   if (chatEventBatcherRef.current === null) {
     chatEventBatcherRef.current = createStreamEventBatcher<string>((sessionId, events) => {
@@ -510,12 +522,41 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     return () => observer.disconnect()
   }, [])
 
-  const visibleItems = useMemo(
-    () => (transcript ? visibleTranscriptItems(transcript.items, chatMinimalView) : EMPTY_VISIBLE_ITEMS),
-    [transcript?.items, chatMinimalView],
-  )
   const transcriptKeyPrefix = session?.id ?? activeChatSessionId ?? 'draft'
-  const activity = activeTranscriptStatus(transcript)
+  const virtualScopeKey = `${repoPath}\0${transcriptKeyPrefix}`
+  const projectionRef = useRef<{ scopeKey: string; value: IncrementalAgentTranscriptProjection | null }>({
+    scopeKey: virtualScopeKey,
+    value: null,
+  })
+  const transcriptItems = transcript?.items ?? EMPTY_TRANSCRIPT_ITEMS
+  const projection = useMemo(() => {
+    const prev = projectionRef.current.scopeKey === virtualScopeKey ? projectionRef.current.value : null
+    const next = projectAgentTranscriptIncremental(prev, transcriptItems, chatMinimalView)
+    projectionRef.current = { scopeKey: virtualScopeKey, value: next }
+    return next
+  }, [virtualScopeKey, transcriptItems, chatMinimalView])
+  const visibleItems = projection.entries
+  const visibleKeys = useMemo(
+    () => visibleItems.map(({ item, index }) => `${transcriptKeyPrefix}:${transcriptItemKey(item, index)}`),
+    [visibleItems, transcriptKeyPrefix],
+  )
+  const {
+    range: virtualRange,
+    listRef: virtualListRef,
+    observeItem: observeVirtualItem,
+    handleVirtualScroll,
+    syncToBottom: syncVirtualToBottom,
+  } = useTranscriptVirtualizer({
+    scopeKey: virtualScopeKey,
+    keys: visibleKeys,
+    scrollerRef: scroller,
+    isPinned,
+    adjustScrollByDelta,
+    gap: 8,
+    mountKey: !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0 ? 'home' : 'chat',
+    cssVarPrefix: '--og-vlist-chat',
+  })
+  const activity = activeTranscriptStatusFromProjection(transcript, projection)
   const openMessageImagePreview = useCallback(
     (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index }),
     [],
@@ -554,6 +595,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       onBeforeSend: () => {
         setDraft('')
         setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
+        syncVirtualToBottom()
         scrollToBottom()
       },
       onSessionCreated: (created) => {
@@ -1153,7 +1195,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   ref={scroller}
                   className="og-chat__transcript"
                   data-testid="chat-transcript"
-                  onScroll={handleScroll}
+                  data-loaded-count={String(visibleItems.length)}
+                  onScroll={() => {
+                    handleScroll()
+                    handleVirtualScroll()
+                  }}
                   onWheel={(event) => handleWheel(event.deltaY)}
                   onContextMenu={openTranscriptContextMenu}
                 >
@@ -1182,16 +1228,47 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                           : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
                     </EmptyState>
                   )}
-                  {visibleItems.map(({ item, index, showThinking }) => (
-                    <AgentChatTranscriptItem
-                      key={`${transcriptKeyPrefix}:${transcriptItemKey(item, index)}`}
-                      item={item}
-                      showThinking={showThinking}
-                      repoPath={repoPath}
-                      openFile={openFile}
-                      onPreviewImage={openMessageImagePreview}
-                    />
-                  ))}
+                  {visibleItems.length > 0 && (
+                    <div
+                      ref={virtualListRef}
+                      className="og-vlist og-vlist--chat"
+                      data-testid="chat-transcript-list"
+                      data-total-count={String(visibleItems.length)}
+                      data-rendered-count={String(
+                        virtualRange.endIndex >= virtualRange.startIndex
+                          ? virtualRange.endIndex - virtualRange.startIndex + 1
+                          : 0,
+                      )}
+                    >
+                      <div
+                        className="og-vlist__spacer og-vlist__spacer--top"
+                        aria-hidden="true"
+                      />
+                      <div className="og-vlist__items">
+                        {virtualRange.endIndex >= virtualRange.startIndex &&
+                          visibleItems.slice(virtualRange.startIndex, virtualRange.endIndex + 1).map((entry, offset) => {
+                            const visibleIdx = virtualRange.startIndex + offset
+                            const { item, showThinking } = entry
+                            const itemKey = visibleKeys[visibleIdx]
+                            return (
+                              <VirtualTranscriptRow key={itemKey} itemKey={itemKey} observe={observeVirtualItem}>
+                                <AgentChatTranscriptItem
+                                  item={item}
+                                  showThinking={showThinking}
+                                  repoPath={repoPath}
+                                  openFile={openFile}
+                                  onPreviewImage={openMessageImagePreview}
+                                />
+                              </VirtualTranscriptRow>
+                            )
+                          })}
+                      </div>
+                      <div
+                        className="og-vlist__spacer og-vlist__spacer--bottom"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  )}
                   {activity && <TranscriptActivity label={activity.label} since={activity.since} />}
                 </div>
                 {!pinned && (
@@ -1201,7 +1278,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     aria-label="Scroll to latest"
                     title="Scroll to latest"
                     data-testid="chat-scroll-bottom"
-                    onClick={scrollToBottom}
+                    onClick={() => {
+                      syncVirtualToBottom()
+                      scrollToBottom()
+                    }}
                   >
                     <ArrowDown className="og-btn__icon" aria-hidden />
                   </button>

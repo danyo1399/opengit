@@ -1,0 +1,802 @@
+/**
+ * Incremental transcript projections and bounded-interval stream delta coalescing.
+ *
+ * Shared between the Electron main process, Desktop renderer, Remote Web client,
+ * and Node unit tests (zero React, DOM, Electron, or Node-only dependencies).
+ */
+import {
+  isRoutineTriggerItem,
+  type AgentChatEvent,
+  type AgentTranscript,
+  type AgentTranscriptItem,
+  type VisibleTranscriptEntry,
+} from './agentChat'
+
+// ---------------------------------------------------------------------------
+// Change-hint tracking for O(1) incremental transcript projections
+// ---------------------------------------------------------------------------
+
+export type TranscriptItemsChangeHint =
+  | {
+      readonly kind: 'update-from'
+      readonly prev: readonly AgentTranscriptItem[]
+      readonly fromIndex: number
+    }
+  | {
+      readonly kind: 'prepend'
+      readonly prev: readonly AgentTranscriptItem[]
+      readonly addedCount: number
+    }
+
+const transcriptItemsChangeHints = new WeakMap<readonly AgentTranscriptItem[], TranscriptItemsChangeHint>()
+
+/**
+ * Record how `next` was derived from `prev` so incremental projections can
+ * update only the changed slice instead of rescanning the full transcript.
+ */
+export function recordTranscriptItemsChange(
+  next: readonly AgentTranscriptItem[],
+  hint: TranscriptItemsChangeHint,
+): void {
+  if (next === hint.prev) return
+  transcriptItemsChangeHints.set(next, hint)
+}
+
+/** Retrieve the recorded derivation hint for a transcript items array, if any. */
+export function getTranscriptItemsChange(
+  items: readonly AgentTranscriptItem[],
+): TranscriptItemsChangeHint | undefined {
+  return transcriptItemsChangeHints.get(items)
+}
+
+const MAX_HINT_HOPS = 16
+
+type ResolvedChange =
+  | { kind: 'update-from'; fromIndex: number }
+  | { kind: 'prepend'; addedCount: number }
+  | null
+
+/**
+ * Walk recorded derivation hints backwards (up to `MAX_HINT_HOPS`) to find how
+ * `next` relates to `prev`. Returns `null` if unrelated or too many hops apart.
+ */
+function resolveChangePath(
+  prev: readonly AgentTranscriptItem[],
+  next: readonly AgentTranscriptItem[],
+): ResolvedChange {
+  let cursor = next
+  let minUpdateFrom = Number.POSITIVE_INFINITY
+  let totalPrepend = 0
+  let sawUpdate = false
+  let sawPrepend = false
+
+  for (let hop = 0; hop < MAX_HINT_HOPS; hop++) {
+    const hint = transcriptItemsChangeHints.get(cursor)
+    if (!hint) return null
+    if (hint.kind === 'update-from') {
+      sawUpdate = true
+      if (sawPrepend) {
+        // Mixed prepend + earlier update: fall back to full scan for simplicity and exactness.
+        return null
+      }
+      if (hint.fromIndex < minUpdateFrom) minUpdateFrom = hint.fromIndex
+    } else {
+      sawPrepend = true
+      if (sawUpdate) {
+        return null
+      }
+      totalPrepend += hint.addedCount
+    }
+    if (hint.prev === prev) {
+      if (sawUpdate) return { kind: 'update-from', fromIndex: minUpdateFrom }
+      if (sawPrepend) return { kind: 'prepend', addedCount: totalPrepend }
+      return null
+    }
+    cursor = hint.prev
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Per-item classification bitflags
+// ---------------------------------------------------------------------------
+
+const FLAG_VISIBLE = 1
+const FLAG_HIDDEN = 2
+const FLAG_PENDING_APPROVAL = 4
+const FLAG_RUNNING_TOOL = 8
+
+function isItemPendingApproval(item: AgentTranscriptItem): boolean {
+  return (
+    (item.kind === 'approval' && item.answer === 'pending') ||
+    (item.kind === 'tool' && item.approval?.answer === 'pending')
+  )
+}
+
+function isItemRunningTool(item: AgentTranscriptItem): boolean {
+  return item.kind === 'tool' && item.status === 'running'
+}
+
+function getLookupId(item: AgentTranscriptItem): string | null {
+  return (item.kind === 'user' || item.kind === 'assistant') && item.id ? item.id : null
+}
+
+function getVisibleMessageId(item: AgentTranscriptItem): string | null {
+  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') && item.id ? item.id : null
+}
+
+interface SingleItemProjection {
+  entry: VisibleTranscriptEntry | null
+  flags: number
+}
+
+function projectBotSingleItem(
+  item: AgentTranscriptItem,
+  index: number,
+  showThinkingAndTools: boolean,
+): SingleItemProjection {
+  let flags = 0
+  if (isItemPendingApproval(item)) flags |= FLAG_PENDING_APPROVAL
+  if (isItemRunningTool(item)) flags |= FLAG_RUNNING_TOOL
+
+  if (showThinkingAndTools) {
+    flags |= FLAG_VISIBLE
+    return {
+      entry: {
+        item,
+        index,
+        showThinking: item.kind === 'assistant' && Boolean(item.thinking || item.thinkingActive),
+      },
+      flags,
+    }
+  }
+
+  switch (item.kind) {
+    case 'user':
+      if (isRoutineTriggerItem(item)) {
+        flags |= FLAG_HIDDEN
+        return { entry: null, flags }
+      }
+      flags |= FLAG_VISIBLE
+      return { entry: { item, index, showThinking: false }, flags }
+    case 'notice':
+      flags |= FLAG_VISIBLE
+      return { entry: { item, index, showThinking: false }, flags }
+    case 'assistant': {
+      if (item.thinking || item.thinkingActive) flags |= FLAG_HIDDEN
+      if (item.text.trim() || item.error || item.attachments?.length) {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking: false }, flags }
+      }
+      return { entry: null, flags }
+    }
+    case 'tool': {
+      const waiting = item.approval?.answer === 'pending'
+      const denied = item.approval?.answer === 'denied'
+      const failedApproval = item.approval !== undefined && item.status === 'error'
+      if (waiting || denied || failedApproval) {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking: false }, flags }
+      }
+      flags |= FLAG_HIDDEN
+      return { entry: null, flags }
+    }
+    case 'approval': {
+      if (item.answer === 'pending' || item.answer === 'denied') {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking: false }, flags }
+      }
+      flags |= FLAG_HIDDEN
+      return { entry: null, flags }
+    }
+  }
+}
+
+function projectAgentSingleItem(
+  item: AgentTranscriptItem,
+  index: number,
+  minimal: boolean,
+): SingleItemProjection {
+  let flags = 0
+  if (isItemPendingApproval(item)) flags |= FLAG_PENDING_APPROVAL
+  if (isItemRunningTool(item)) flags |= FLAG_RUNNING_TOOL
+
+  if (!minimal) {
+    flags |= FLAG_VISIBLE
+    return {
+      entry: {
+        item,
+        index,
+        showThinking: item.kind === 'assistant' && Boolean(item.thinking || item.thinkingActive),
+      },
+      flags,
+    }
+  }
+
+  switch (item.kind) {
+    case 'user':
+    case 'notice':
+      flags |= FLAG_VISIBLE
+      return { entry: { item, index, showThinking: false }, flags }
+    case 'assistant': {
+      const showThinking = Boolean(item.thinkingActive)
+      if (showThinking || item.text || item.error || item.attachments?.length) {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking }, flags }
+      }
+      return { entry: null, flags }
+    }
+    case 'tool': {
+      const waiting = item.approval?.answer === 'pending'
+      const active = item.status === 'running' && item.approval?.answer !== 'denied'
+      if (waiting || active) {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking: false }, flags }
+      }
+      return { entry: null, flags }
+    }
+    case 'approval':
+      if (item.answer === 'pending') {
+        flags |= FLAG_VISIBLE
+        return { entry: { item, index, showThinking: false }, flags }
+      }
+      return { entry: null, flags }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Bot transcript projection
+// ---------------------------------------------------------------------------
+
+export interface IncrementalBotTranscriptProjection {
+  readonly sourceItems: readonly AgentTranscriptItem[]
+  readonly showThinkingAndTools: boolean
+  readonly entries: readonly VisibleTranscriptEntry[]
+  readonly hiddenCount: number
+  /** O(1) lookup of persisted user/assistant items by string message ID. */
+  readonly itemById: ReadonlyMap<string, AgentTranscriptItem>
+  /** O(1) lookup of visible entry index by string message ID. */
+  readonly visibleIndexByMessageId: ReadonlyMap<string, number>
+  /** Incremental counts for O(1) activeTranscriptStatus evaluation. */
+  readonly pendingApprovalCount: number
+  readonly runningToolCount: number
+  /** Internal compact per-source-index flags. */
+  readonly _flags: Uint8Array
+}
+
+export const EMPTY_BOT_INCREMENTAL_PROJECTION: IncrementalBotTranscriptProjection = {
+  sourceItems: [],
+  showThinkingAndTools: false,
+  entries: [],
+  hiddenCount: 0,
+  itemById: new Map(),
+  visibleIndexByMessageId: new Map(),
+  pendingApprovalCount: 0,
+  runningToolCount: 0,
+  _flags: new Uint8Array(0),
+}
+
+function buildFullBotProjection(
+  items: readonly AgentTranscriptItem[],
+  showThinkingAndTools: boolean,
+): IncrementalBotTranscriptProjection {
+  const entries: VisibleTranscriptEntry[] = []
+  const itemById = new Map<string, AgentTranscriptItem>()
+  const visibleIndexByMessageId = new Map<string, number>()
+  const flagsArr = new Uint8Array(items.length)
+  let hiddenCount = 0
+  let pendingApprovalCount = 0
+  let runningToolCount = 0
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    const lookupId = getLookupId(item)
+    if (lookupId) itemById.set(lookupId, item)
+
+    const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+    flagsArr[i] = flags
+    if (flags & FLAG_HIDDEN) hiddenCount++
+    if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
+    if (flags & FLAG_RUNNING_TOOL) runningToolCount++
+    if (entry) {
+      const visibleIdx = entries.length
+      entries.push(entry)
+      const msgId = getVisibleMessageId(item)
+      if (msgId) visibleIndexByMessageId.set(msgId, visibleIdx)
+    }
+  }
+
+  return {
+    sourceItems: items,
+    showThinkingAndTools,
+    entries,
+    hiddenCount,
+    itemById,
+    visibleIndexByMessageId,
+    pendingApprovalCount,
+    runningToolCount,
+    _flags: flagsArr,
+  }
+}
+
+/**
+ * Incrementally project a bot transcript (`entries`, `hiddenCount`, `itemById`,
+ * `visibleIndexByMessageId`, and active-tool/approval counts).
+ *
+ * On streaming tail updates, only the modified tail items are inspected and
+ * `itemById` / `visibleIndexByMessageId` retain their exact Map references when
+ * no persisted message IDs changed.
+ */
+export function projectBotTranscriptIncremental(
+  prev: IncrementalBotTranscriptProjection | null,
+  items: readonly AgentTranscriptItem[],
+  showThinkingAndTools: boolean,
+): IncrementalBotTranscriptProjection {
+  if (prev && prev.sourceItems === items && prev.showThinkingAndTools === showThinkingAndTools) {
+    return prev
+  }
+
+  if (items.length === 0) {
+    if (prev && prev.sourceItems.length === 0 && prev.showThinkingAndTools === showThinkingAndTools) {
+      return prev
+    }
+    return {
+      ...EMPTY_BOT_INCREMENTAL_PROJECTION,
+      sourceItems: items,
+      showThinkingAndTools,
+    }
+  }
+
+  if (prev && prev.showThinkingAndTools === showThinkingAndTools && prev.sourceItems.length > 0) {
+    const change = resolveChangePath(prev.sourceItems, items)
+
+    if (change?.kind === 'update-from') {
+      const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
+      const prevLen = prev.sourceItems.length
+
+      let droppedVisible = 0
+      let hiddenCount = prev.hiddenCount
+      let pendingApprovalCount = prev.pendingApprovalCount
+      let runningToolCount = prev.runningToolCount
+      let itemByIdChanged = false
+      let visibleIdChanged = false
+
+      for (let i = fromIndex; i < prevLen; i++) {
+        const oldFlags = prev._flags[i]
+        if (oldFlags & FLAG_VISIBLE) droppedVisible++
+        if (oldFlags & FLAG_HIDDEN) hiddenCount--
+        if (oldFlags & FLAG_PENDING_APPROVAL) pendingApprovalCount--
+        if (oldFlags & FLAG_RUNNING_TOOL) runningToolCount--
+
+        const oldItem = prev.sourceItems[i]
+        if (!itemByIdChanged && getLookupId(oldItem) !== null) itemByIdChanged = true
+        if (!visibleIdChanged && (oldFlags & FLAG_VISIBLE) && getVisibleMessageId(oldItem) !== null) {
+          visibleIdChanged = true
+        }
+      }
+
+      const keepEntriesCount = prev.entries.length - droppedVisible
+      const nextEntries = prev.entries.slice(0, keepEntriesCount)
+      const nextFlags = new Uint8Array(items.length)
+      if (fromIndex > 0) {
+        nextFlags.set(prev._flags.subarray(0, fromIndex), 0)
+      }
+
+      for (let i = fromIndex; i < items.length; i++) {
+        const item = items[i]
+        if (!itemByIdChanged && getLookupId(item) !== null) itemByIdChanged = true
+
+        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+        nextFlags[i] = flags
+        if (flags & FLAG_HIDDEN) hiddenCount++
+        if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
+        if (flags & FLAG_RUNNING_TOOL) runningToolCount++
+        if (entry) {
+          nextEntries.push(entry)
+          if (!visibleIdChanged && getVisibleMessageId(item) !== null) visibleIdChanged = true
+        }
+      }
+
+      let nextItemById = prev.itemById
+      if (itemByIdChanged) {
+        const cloned = new Map(prev.itemById)
+        for (let i = fromIndex; i < prevLen; i++) {
+          const oldId = getLookupId(prev.sourceItems[i])
+          if (oldId) cloned.delete(oldId)
+        }
+        for (let i = fromIndex; i < items.length; i++) {
+          const newId = getLookupId(items[i])
+          if (newId) cloned.set(newId, items[i])
+        }
+        nextItemById = cloned
+      }
+
+      let nextVisibleIndexByMessageId = prev.visibleIndexByMessageId
+      if (visibleIdChanged) {
+        const cloned = new Map(prev.visibleIndexByMessageId)
+        for (let i = keepEntriesCount; i < prev.entries.length; i++) {
+          const oldId = getVisibleMessageId(prev.entries[i].item)
+          if (oldId) cloned.delete(oldId)
+        }
+        for (let i = keepEntriesCount; i < nextEntries.length; i++) {
+          const newId = getVisibleMessageId(nextEntries[i].item)
+          if (newId) cloned.set(newId, i)
+        }
+        nextVisibleIndexByMessageId = cloned
+      }
+
+      return {
+        sourceItems: items,
+        showThinkingAndTools,
+        entries: nextEntries,
+        hiddenCount,
+        itemById: nextItemById,
+        visibleIndexByMessageId: nextVisibleIndexByMessageId,
+        pendingApprovalCount,
+        runningToolCount,
+        _flags: nextFlags,
+      }
+    }
+
+    if (change?.kind === 'prepend' && change.addedCount > 0 && change.addedCount <= items.length) {
+      const added = change.addedCount
+      const prependedEntries: VisibleTranscriptEntry[] = []
+      const nextFlags = new Uint8Array(items.length)
+      nextFlags.set(prev._flags, added)
+
+      let hiddenCount = prev.hiddenCount
+      let pendingApprovalCount = prev.pendingApprovalCount
+      let runningToolCount = prev.runningToolCount
+      const nextItemById = new Map(prev.itemById)
+      const nextVisibleIndexByMessageId = new Map<string, number>()
+
+      for (let i = 0; i < added; i++) {
+        const item = items[i]
+        const lookupId = getLookupId(item)
+        if (lookupId) nextItemById.set(lookupId, item)
+
+        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+        nextFlags[i] = flags
+        if (flags & FLAG_HIDDEN) hiddenCount++
+        if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
+        if (flags & FLAG_RUNNING_TOOL) runningToolCount++
+        if (entry) {
+          const visibleIdx = prependedEntries.length
+          prependedEntries.push(entry)
+          const msgId = getVisibleMessageId(item)
+          if (msgId) nextVisibleIndexByMessageId.set(msgId, visibleIdx)
+        }
+      }
+
+      const entryShift = prependedEntries.length
+      const nextEntries = new Array<VisibleTranscriptEntry>(entryShift + prev.entries.length)
+      for (let i = 0; i < entryShift; i++) {
+        nextEntries[i] = prependedEntries[i]
+      }
+      for (let i = 0; i < prev.entries.length; i++) {
+        const old = prev.entries[i]
+        nextEntries[entryShift + i] = {
+          item: old.item,
+          index: old.index + added,
+          showThinking: old.showThinking,
+        }
+      }
+      for (const [id, oldVisibleIdx] of prev.visibleIndexByMessageId) {
+        nextVisibleIndexByMessageId.set(id, oldVisibleIdx + entryShift)
+      }
+
+      return {
+        sourceItems: items,
+        showThinkingAndTools,
+        entries: nextEntries,
+        hiddenCount,
+        itemById: nextItemById,
+        visibleIndexByMessageId: nextVisibleIndexByMessageId,
+        pendingApprovalCount,
+        runningToolCount,
+        _flags: nextFlags,
+      }
+    }
+  }
+
+  return buildFullBotProjection(items, showThinkingAndTools)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Agent Chat transcript projection
+// ---------------------------------------------------------------------------
+
+export interface IncrementalAgentTranscriptProjection {
+  readonly sourceItems: readonly AgentTranscriptItem[]
+  readonly minimal: boolean
+  readonly entries: readonly VisibleTranscriptEntry[]
+  readonly pendingApprovalCount: number
+  readonly runningToolCount: number
+  readonly _flags: Uint8Array
+}
+
+export const EMPTY_AGENT_INCREMENTAL_PROJECTION: IncrementalAgentTranscriptProjection = {
+  sourceItems: [],
+  minimal: false,
+  entries: [],
+  pendingApprovalCount: 0,
+  runningToolCount: 0,
+  _flags: new Uint8Array(0),
+}
+
+function buildFullAgentProjection(
+  items: readonly AgentTranscriptItem[],
+  minimal: boolean,
+): IncrementalAgentTranscriptProjection {
+  const entries: VisibleTranscriptEntry[] = []
+  const flagsArr = new Uint8Array(items.length)
+  let pendingApprovalCount = 0
+  let runningToolCount = 0
+
+  for (let i = 0; i < items.length; i++) {
+    const { entry, flags } = projectAgentSingleItem(items[i], i, minimal)
+    flagsArr[i] = flags
+    if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
+    if (flags & FLAG_RUNNING_TOOL) runningToolCount++
+    if (entry) entries.push(entry)
+  }
+
+  return {
+    sourceItems: items,
+    minimal,
+    entries,
+    pendingApprovalCount,
+    runningToolCount,
+    _flags: flagsArr,
+  }
+}
+
+/** Incrementally project an Agent Chat transcript for rendering. */
+export function projectAgentTranscriptIncremental(
+  prev: IncrementalAgentTranscriptProjection | null,
+  items: readonly AgentTranscriptItem[],
+  minimal: boolean,
+): IncrementalAgentTranscriptProjection {
+  if (prev && prev.sourceItems === items && prev.minimal === minimal) {
+    return prev
+  }
+
+  if (items.length === 0) {
+    if (prev && prev.sourceItems.length === 0 && prev.minimal === minimal) {
+      return prev
+    }
+    return {
+      ...EMPTY_AGENT_INCREMENTAL_PROJECTION,
+      sourceItems: items,
+      minimal,
+    }
+  }
+
+  if (prev && prev.minimal === minimal && prev.sourceItems.length > 0) {
+    const change = resolveChangePath(prev.sourceItems, items)
+    if (change?.kind === 'update-from') {
+      const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
+      const prevLen = prev.sourceItems.length
+
+      let droppedVisible = 0
+      let pendingApprovalCount = prev.pendingApprovalCount
+      let runningToolCount = prev.runningToolCount
+      for (let i = fromIndex; i < prevLen; i++) {
+        const oldFlags = prev._flags[i]
+        if (oldFlags & FLAG_VISIBLE) droppedVisible++
+        if (oldFlags & FLAG_PENDING_APPROVAL) pendingApprovalCount--
+        if (oldFlags & FLAG_RUNNING_TOOL) runningToolCount--
+      }
+
+      const nextEntries = prev.entries.slice(0, prev.entries.length - droppedVisible)
+      const nextFlags = new Uint8Array(items.length)
+      if (fromIndex > 0) {
+        nextFlags.set(prev._flags.subarray(0, fromIndex), 0)
+      }
+
+      for (let i = fromIndex; i < items.length; i++) {
+        const { entry, flags } = projectAgentSingleItem(items[i], i, minimal)
+        nextFlags[i] = flags
+        if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
+        if (flags & FLAG_RUNNING_TOOL) runningToolCount++
+        if (entry) nextEntries.push(entry)
+      }
+
+      return {
+        sourceItems: items,
+        minimal,
+        entries: nextEntries,
+        pendingApprovalCount,
+        runningToolCount,
+        _flags: nextFlags,
+      }
+    }
+  }
+
+  return buildFullAgentProjection(items, minimal)
+}
+
+/**
+ * O(1) replacement for scanning `transcript.items` in `activeTranscriptStatus`
+ * using the incremental projection's pending-approval and running-tool counts.
+ */
+export function activeTranscriptStatusFromProjection(
+  transcript: AgentTranscript | null,
+  projection: Pick<IncrementalBotTranscriptProjection, 'pendingApprovalCount' | 'runningToolCount'>,
+  options?: { hideThinkingAndTools?: boolean },
+): { label: string; since?: number } | null {
+  if (!transcript?.busy) return null
+  if (projection.pendingApprovalCount > 0) return null
+  if (options?.hideThinkingAndTools) {
+    return { label: 'Working…', since: transcript.activityStartedAt }
+  }
+  if (projection.runningToolCount > 0) return null
+  const last = transcript.items.at(-1)
+  if (last?.kind === 'assistant' && last.streaming) {
+    if (last.thinkingActive) return null
+    if (last.preparingTool) return { label: 'Preparing tool call…', since: transcript.activityStartedAt }
+    if (last.text) return { label: 'Working…', since: transcript.activityStartedAt }
+  }
+  return { label: 'Thinking…', since: transcript.activityStartedAt }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-interval stream delta coalescer (for main-process IPC & SSE)
+// ---------------------------------------------------------------------------
+
+export interface TimedCoalescerHandle {
+  unref?: () => void
+}
+
+export interface TimedCoalescerScheduler {
+  setTimeout: (callback: () => void, ms: number) => TimedCoalescerHandle | number
+  clearTimeout: (handle: TimedCoalescerHandle | number) => void
+}
+
+export interface TimedDeltaCoalescer<K> {
+  /** Enqueue an event; `text`/`thinking` deltas coalesce over `intervalMs`, non-deltas flush immediately in order. */
+  push: (key: K, event: AgentChatEvent) => void
+  /** Synchronously flush buffered deltas for `key` (or all keys when omitted). */
+  flush: (key?: K) => void
+  /** Discard buffered deltas for `key` without emitting. */
+  clear: (key: K) => void
+  /** Discard all buffered deltas and cancel any active timer. */
+  clearAll: () => void
+  /** True when buffered deltas are waiting to be emitted. */
+  hasPending: (key?: K) => boolean
+}
+
+type DeltaChatEvent = Extract<AgentChatEvent, { type: 'text' | 'thinking' }>
+
+function isDeltaChatEvent(event: AgentChatEvent): event is DeltaChatEvent {
+  return event.type === 'text' || event.type === 'thinking'
+}
+
+const DEFAULT_COALESCE_INTERVAL_MS = 24
+
+const DEFAULT_TIMER_SCHEDULER: TimedCoalescerScheduler = {
+  setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms) as unknown as TimedCoalescerHandle | number,
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
+/**
+ * Create a per-key bounded-interval coalescer for high-frequency `text` and
+ * `thinking` deltas.
+ *
+ * Consecutive same-type deltas for a key are concatenated and emitted together
+ * once per `intervalMs`. Any non-delta event synchronously flushes all buffered
+ * deltas for that key in strict arrival order before emitting the non-delta
+ * event, guaranteeing exact final text and ordering for lifecycle events
+ * (`tool_start`, `approval`, `notice`, `message_end`, `settled`, etc.).
+ */
+export function createTimedDeltaCoalescer<K>(
+  onEmit: (key: K, event: AgentChatEvent) => void,
+  options?: {
+    intervalMs?: number
+    scheduler?: TimedCoalescerScheduler | null
+  },
+): TimedDeltaCoalescer<K> {
+  const intervalMs = Math.max(0, options?.intervalMs ?? DEFAULT_COALESCE_INTERVAL_MS)
+  const scheduler = options?.scheduler === undefined ? DEFAULT_TIMER_SCHEDULER : options.scheduler
+  const pending = new Map<K, DeltaChatEvent[]>()
+  let timerHandle: TimedCoalescerHandle | number | null = null
+
+  const cancelTimerIfIdle = () => {
+    if (pending.size === 0 && timerHandle !== null) {
+      scheduler?.clearTimeout(timerHandle)
+      timerHandle = null
+    }
+  }
+
+  const flushKey = (key: K) => {
+    const queued = pending.get(key)
+    if (!queued || queued.length === 0) return
+    pending.delete(key)
+    cancelTimerIfIdle()
+    for (const event of queued) {
+      onEmit(key, event)
+    }
+  }
+
+  const flushAll = () => {
+    if (timerHandle !== null) {
+      scheduler?.clearTimeout(timerHandle)
+      timerHandle = null
+    }
+    if (pending.size === 0) return
+    const snapshot = [...pending.entries()]
+    pending.clear()
+    for (const [key, queued] of snapshot) {
+      for (const event of queued) {
+        onEmit(key, event)
+      }
+    }
+  }
+
+  const armTimer = () => {
+    if (timerHandle !== null || !scheduler) return
+    const handle = scheduler.setTimeout(() => {
+      timerHandle = null
+      flushAll()
+    }, intervalMs)
+    if (handle && typeof handle === 'object' && typeof handle.unref === 'function') {
+      handle.unref()
+    }
+    timerHandle = handle
+  }
+
+  return {
+    push(key, event) {
+      if (isDeltaChatEvent(event)) {
+        if (!scheduler || intervalMs === 0) {
+          onEmit(key, event)
+          return
+        }
+        let queue = pending.get(key)
+        if (!queue) {
+          queue = []
+          pending.set(key, queue)
+        }
+        const prev = queue.at(-1)
+        if (prev && prev.type === event.type) {
+          queue[queue.length - 1] = {
+            ...prev,
+            delta: prev.delta + event.delta,
+            ...(event.at !== undefined ? { at: event.at } : {}),
+          }
+        } else {
+          queue.push(event)
+        }
+        armTimer()
+        return
+      }
+
+      // Non-delta event: synchronously flush any buffered deltas for this key first.
+      flushKey(key)
+      onEmit(key, event)
+    },
+
+    flush(key) {
+      if (key !== undefined) flushKey(key)
+      else flushAll()
+    },
+
+    clear(key) {
+      pending.delete(key)
+      cancelTimerIfIdle()
+    },
+
+    clearAll() {
+      pending.clear()
+      if (timerHandle !== null) {
+        scheduler?.clearTimeout(timerHandle)
+        timerHandle = null
+      }
+    },
+
+    hasPending(key) {
+      if (key !== undefined) return (pending.get(key)?.length ?? 0) > 0
+      return pending.size > 0
+    },
+  }
+}

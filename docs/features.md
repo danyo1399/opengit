@@ -359,6 +359,16 @@ max 200 items per page, lazy **Load older messages** prepending without
 duplicates while preserving DOM node keys and scroll position, bounded
 around-window loading for unloaded search-result and pinned-message jumps with
 **Jump to latest** recovery, and live streaming appends after paging),
+`apps/desktop/tests/bots-transcript-virtualization.e2e.ts` (dynamic-height
+flow-based transcript virtualization over 1,200 seeded messages keeping rendered
+DOM nodes strictly bounded across multi-page loads, top/bottom scrolling,
+prepend anchor and DOM-node preservation, incremental O(1) projections,
+bounded-interval main-process delta coalescing, non-yanking streaming settling
+to exact Markdown with viewport-deferred cached syntax highlighting, queued dock
+and composer integrity, tool-card expansion, and search/pin jumps to both
+loaded-unmounted and unloaded messages),
+`apps/desktop/tests/transcript-virtualization.unit.ts`,
+`apps/desktop/tests/transcript-streaming-render.unit.ts`,
 `apps/desktop/tests/bot-transcript-pagination.unit.ts`,
 `apps/desktop/tests/bot-inbox.unit.ts`,
 `apps/desktop/tests/bot-routines.unit.ts`,
@@ -424,6 +434,12 @@ latest-page HTTP detail hydration, sanitized `/api/bots/:id/messages` and
 prepend preserving scroll and keys, around-window search and pin jumps with
 **Jump to latest**, live SSE streaming after paging, and zero CSP violations on
 mobile and desktop viewports),
+`apps/desktop/tests/remote-web-transcript-virtualization.e2e.ts` (1,200-message
+dynamic-height transcript virtualization on mobile `390×844` and desktop
+`1280×800` viewports with CSP-safe CSSOM spacers, bounded DOM across multi-page
+loads, prepend anchor preservation, coalesced SSE streaming without
+full-transcript resends settling to exact Markdown, queued dock/composer
+integrity, virtualized search/pin jumps, and zero CSP violations),
 `apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 

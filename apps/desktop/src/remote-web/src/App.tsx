@@ -65,12 +65,15 @@ import {
 import {
   formatSessionRelativeTime,
   transcriptItemKey,
-  visibleBotTranscriptItems,
   type AgentModelInfo,
   type AgentTranscriptItem,
-  type BotTranscriptProjection,
   type MessageQuote,
 } from '@shared/agentChat'
+import {
+  activeTranscriptStatusFromProjection,
+  projectBotTranscriptIncremental,
+  type IncrementalBotTranscriptProjection,
+} from '@shared/transcriptProjection'
 import {
   BOT_GROUP_NAME_MAX_CHARS,
   botGroupNameError,
@@ -105,6 +108,7 @@ import {
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import { useTranscriptAutoScroll, type AutoScrollSnapshot } from '@renderer/components/chat/useTranscriptAutoScroll'
+import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/components/chat/useTranscriptVirtualizer'
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
@@ -117,9 +121,9 @@ import {
   MessageAttachments,
   TranscriptActivityRow,
   TranscriptBubble,
-  activeTranscriptStatus,
   highlightSearchExcerpt,
   parseNumericMessageId,
+  type RemoteBotAvatarSubject,
   type RemoteImagePreviewItem,
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
@@ -143,7 +147,7 @@ import {
 } from './sidebarWidth'
 
 const EMPTY_PINS: BotMessagePin[] = []
-const EMPTY_PROJECTION: BotTranscriptProjection = { entries: [], hiddenCount: 0 }
+const EMPTY_TRANSCRIPT_ITEMS: readonly AgentTranscriptItem[] = []
 const SEARCH_DEBOUNCE_MS = 200
 
 interface PendingUpload {
@@ -1620,6 +1624,92 @@ function BotChatPanel({
     [isPinned],
   )
 
+  const showThinkingAndTools = bot.settings.showThinkingAndTools
+  const projectionRef = useRef<{ botId: string; value: IncrementalBotTranscriptProjection | null }>({
+    botId: bot.id,
+    value: null,
+  })
+  const transcriptItems = transcript?.items ?? EMPTY_TRANSCRIPT_ITEMS
+  const projection = useMemo(() => {
+    const prev = projectionRef.current.botId === bot.id ? projectionRef.current.value : null
+    const next = projectBotTranscriptIncremental(prev, transcriptItems, showThinkingAndTools)
+    projectionRef.current = { botId: bot.id, value: next }
+    return next
+  }, [bot.id, transcriptItems, showThinkingAndTools])
+  const visibleItems = projection.entries
+  const hiddenCount = projection.hiddenCount
+  const transcriptItemById = projection.itemById
+  const visibleIndexByMessageId = projection.visibleIndexByMessageId
+
+  const botAvatarSubject = useMemo<RemoteBotAvatarSubject>(
+    () => ({
+      id: bot.id,
+      name: bot.name,
+      avatarKind: bot.avatarKind,
+      avatarColor: bot.avatarColor,
+      avatarEmoji: bot.avatarEmoji,
+      avatarImageVersion: bot.avatarImageVersion,
+    }),
+    [bot.id, bot.name, bot.avatarKind, bot.avatarColor, bot.avatarEmoji, bot.avatarImageVersion],
+  )
+  const originAvatarCacheRef = useRef<Map<string, RemoteBotAvatarSubject>>(new Map())
+  const { botNameById, originBotAvatarById } = useMemo(() => {
+    const names = new Map<string, string>()
+    const avatars = new Map<string, RemoteBotAvatarSubject>()
+    const prevCache = originAvatarCacheRef.current
+    for (const candidate of allBots) {
+      names.set(candidate.id, candidate.name)
+      const prev = prevCache.get(candidate.id)
+      if (
+        prev &&
+        prev.name === candidate.name &&
+        prev.avatarKind === candidate.avatarKind &&
+        prev.avatarColor === candidate.avatarColor &&
+        prev.avatarEmoji === candidate.avatarEmoji &&
+        prev.avatarImageVersion === candidate.avatarImageVersion
+      ) {
+        avatars.set(candidate.id, prev)
+      } else {
+        avatars.set(candidate.id, {
+          id: candidate.id,
+          name: candidate.name,
+          avatarKind: candidate.avatarKind,
+          avatarColor: candidate.avatarColor,
+          avatarEmoji: candidate.avatarEmoji,
+          avatarImageVersion: candidate.avatarImageVersion,
+        })
+      }
+    }
+    originAvatarCacheRef.current = avatars
+    return { botNameById: names, originBotAvatarById: avatars }
+  }, [allBots])
+  const pinByMessageId = useMemo(() => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])), [pinnedMessages])
+
+  const visibleKeys = useMemo(
+    () => visibleItems.map(({ item, index }) => `${bot.id}:${transcriptItemKey(item, index)}`),
+    [visibleItems, bot.id],
+  )
+  const {
+    range: virtualRange,
+    listRef: virtualListRef,
+    observeItem: observeVirtualItem,
+    handleVirtualScroll,
+    scrollToIndex: scrollVirtualToIndex,
+    syncToBottom: syncVirtualToBottom,
+    syncToScrollTop: syncVirtualToScrollTop,
+    getPrependedHeight,
+  } = useTranscriptVirtualizer({
+    scopeKey: bot.id,
+    keys: visibleKeys,
+    scrollerRef,
+    isPinned,
+    adjustScrollByDelta,
+    gap: 10,
+    detachedWindow: Boolean(transcriptPagination?.hasNewer),
+    mountKey: activeSubView === 'chat' ? 'chat' : 'other',
+    cssVarPrefix: '--og-vlist-rw',
+  })
+
   const scrollAndHighlightMessage = useCallback(
     (messageId: string): boolean => {
       const container = scrollerRef.current
@@ -1629,15 +1719,23 @@ function BotChatPanel({
           ? CSS.escape(messageId)
           : messageId.replace(/"/g, '\\"')
       const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
-      if (!target) return false
-      setPinned(false)
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      setHighlightedId(messageId)
-      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
-      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
-      return true
+      if (target) {
+        setPinned(false)
+        target.scrollIntoView({ behavior: 'auto', block: 'center' })
+        handleVirtualScroll()
+        setHighlightedId(messageId)
+        if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+        return true
+      }
+      const virtualIdx = visibleIndexByMessageId.get(messageId)
+      if (virtualIdx !== undefined) {
+        setPinned(false)
+        scrollVirtualToIndex(virtualIdx, { align: 'center' })
+      }
+      return false
     },
-    [setPinned],
+    [setPinned, handleVirtualScroll, visibleIndexByMessageId, scrollVirtualToIndex],
   )
 
   const handleLoadOlder = useCallback(() => {
@@ -1687,13 +1785,17 @@ function BotChatPanel({
     if (useRemoteBots.getState().transcriptPagination[bot.id]?.hasNewer) {
       void loadLatestMessages(bot.id).then((ok) => {
         if (ok && botIdRef.current === bot.id) {
-          requestAnimationFrame(() => scrollToBottom())
+          requestAnimationFrame(() => {
+            syncVirtualToBottom()
+            scrollToBottom()
+          })
         }
       })
     } else {
+      syncVirtualToBottom()
       scrollToBottom()
     }
-  }, [bot.id, loadLatestMessages, scrollToBottom])
+  }, [bot.id, loadLatestMessages, scrollToBottom, syncVirtualToBottom])
 
   const jumpToMessage = useCallback(
     (messageId: string) => {
@@ -1748,11 +1850,18 @@ function BotChatPanel({
       if (anchorEl) {
         const nextOffset = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top
         adjustScrollByDelta(nextOffset - anchor.anchorOffsetBefore)
+        handleVirtualScroll()
         return
       }
     }
-    adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
-  }, [transcriptPagination?.prependSeq, bot.id, adjustForPrepend, adjustScrollByDelta])
+    const prependedHeight = getPrependedHeight()
+    if (prependedHeight > 0) {
+      adjustScrollByDelta(prependedHeight)
+    } else {
+      adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+    }
+    handleVirtualScroll()
+  }, [transcriptPagination?.prependSeq, bot.id, adjustForPrepend, adjustScrollByDelta, getPrependedHeight, handleVirtualScroll])
 
   useLayoutEffect(() => {
     const prev = prevSubViewRef.current
@@ -1762,11 +1871,17 @@ function BotChatPanel({
     savedScrollRef.current = null
     if (pendingJumpId) return
     if (saved && saved.botId === bot.id) {
+      if (saved.pinned) {
+        syncVirtualToBottom()
+      } else {
+        syncVirtualToScrollTop(saved.scrollTop)
+      }
       restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
     } else {
+      syncVirtualToBottom()
       scrollToBottom()
     }
-  }, [activeSubView, bot.id, pendingJumpId, restoreScroll, scrollToBottom])
+  }, [activeSubView, bot.id, pendingJumpId, restoreScroll, scrollToBottom, syncVirtualToBottom, syncVirtualToScrollTop])
 
   useLayoutEffect(() => {
     if (!pendingJumpId || activeSubView !== 'chat') return
@@ -1786,7 +1901,15 @@ function BotChatPanel({
       }
     })
     return () => cancelAnimationFrame(frame)
-  }, [pendingJumpId, activeSubView, transcript?.items, bot.id, scrollAndHighlightMessage])
+  }, [
+    pendingJumpId,
+    activeSubView,
+    transcript?.items,
+    bot.id,
+    virtualRange.startIndex,
+    virtualRange.endIndex,
+    scrollAndHighlightMessage,
+  ])
 
   useEffect(() => {
     if (pendingPrependAnchorRef.current) return
@@ -1794,29 +1917,33 @@ function BotChatPanel({
     scheduleScroll()
   }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
 
-  const showThinkingAndTools = bot.settings.showThinkingAndTools
-
   useEffect(() => {
     if (transcriptPagination?.hasNewer) return
     scheduleScroll({ checkIfUnpinned: true })
   }, [showThinkingAndTools, bot.id, transcriptPagination?.hasNewer, scheduleScroll])
 
-  const { entries: visibleItems, hiddenCount } = useMemo(
-    () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_PROJECTION),
-    [transcript?.items, showThinkingAndTools],
+  const handleTogglePin = useCallback(
+    (messageId: number, nextPinned: boolean) => {
+      void setMessagePinned(bot.id, messageId, nextPinned)
+    },
+    [bot.id, setMessagePinned],
   )
-  const botById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate])), [allBots])
-  const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
-  const pinByMessageId = useMemo(() => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])), [pinnedMessages])
-  const transcriptItemById = useMemo(() => {
-    const map = new Map<string, AgentTranscriptItem>()
-    for (const item of transcript?.items ?? []) {
-      if ((item.kind === 'user' || item.kind === 'assistant') && item.id) {
-        map.set(item.id, item)
-      }
-    }
-    return map
-  }, [transcript?.items])
+  const handleQuote = useCallback(
+    (quote: MessageQuote) => {
+      setPendingQuote(bot.id, quote)
+      requestAnimationFrame(() => inputRef.current?.focus())
+    },
+    [bot.id, setPendingQuote],
+  )
+  const handleAnswerApproval = useCallback(
+    (requestId: string, answer: 'once' | 'always' | 'deny') => answerApproval(bot.id, requestId, answer),
+    [bot.id, answerApproval],
+  )
+  const handlePreviewImage = useCallback(
+    (items: RemoteImagePreviewItem[], idx: number) => setImagePreview({ items, index: idx }),
+    [],
+  )
+  const handleInspectAttachment = useCallback(() => switchSubView('attachments'), [switchSubView])
 
   const resolveMessageAuthor = useCallback(
     (messageId: number, role: 'user' | 'assistant' | 'system'): string => {
@@ -1844,7 +1971,9 @@ function BotChatPanel({
   )
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const queuedMessages = transcript?.queued ?? []
-  const activity = activeTranscriptStatus(transcript, { hideThinkingAndTools: !showThinkingAndTools })
+  const activity = activeTranscriptStatusFromProjection(transcript, projection, {
+    hideThinkingAndTools: !showThinkingAndTools,
+  })
   const hasPendingImages = pendingUploads.some((item) => item.upload.kind === 'image')
   const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && hasPendingImages)
   const canCompact = Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
@@ -1917,6 +2046,7 @@ function BotChatPanel({
     const currentUploads = pendingUploads
     const uploadIds = currentUploads.map((item) => item.upload.uploadId)
     setPendingUploads([])
+    syncVirtualToBottom()
     scrollToBottom()
     const textToSend = draft
     void sendPrompt(bot.id, textToSend, uploadIds.length > 0 ? uploadIds : undefined).then((ok) => {
@@ -2256,7 +2386,11 @@ function BotChatPanel({
               ref={scrollerRef}
               className="rw-transcript"
               data-testid="bot-transcript"
-              onScroll={handleScroll}
+              data-loaded-count={String(visibleItems.length)}
+              onScroll={() => {
+                handleScroll()
+                handleVirtualScroll()
+              }}
               onWheel={(event) => handleWheel(event.deltaY)}
             >
               {loadingBotId === bot.id && !transcript ? (
@@ -2306,46 +2440,74 @@ function BotChatPanel({
                 </div>
               )}
 
-              {visibleItems.map(({ item, index, showThinking }) => {
-                const hasAttachments =
-                  (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
-                const originBot =
-                  item.kind === 'user' && item.origin?.kind === 'bot' ? botById.get(item.origin.botId) : undefined
-                const originBotName =
-                  item.kind === 'user' && item.origin?.kind === 'bot'
-                    ? (originBot?.name ?? item.origin.botName ?? item.origin.botId)
-                    : undefined
-                const highlighted = Boolean(
-                  (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
-                )
-                const numericId =
-                  item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
-                const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined
-                return (
-                  <TranscriptBubble
-                    key={`${bot.id}:${transcriptItemKey(item, index)}`}
-                    item={item}
-                    showThinking={showThinking}
-                    botId={bot.id}
-                    botName={bot.name}
-                    botAvatar={bot}
-                    originBotName={originBotName}
-                    originBotAvatar={originBot}
-                    pin={pin}
-                    highlighted={highlighted}
-                    liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
-                    onTogglePin={(messageId, nextPinned) => void setMessagePinned(bot.id, messageId, nextPinned)}
-                    onQuote={(quote: MessageQuote) => {
-                      setPendingQuote(bot.id, quote)
-                      requestAnimationFrame(() => inputRef.current?.focus())
-                    }}
-                    onJumpToMessage={jumpToMessage}
-                    onAnswerApproval={(requestId, answer) => answerApproval(bot.id, requestId, answer)}
-                    onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
-                    onInspectAttachment={() => switchSubView('attachments')}
+              {visibleItems.length > 0 && (
+                <div
+                  ref={virtualListRef}
+                  className="og-vlist"
+                  data-testid="bot-transcript-list"
+                  data-total-count={String(visibleItems.length)}
+                  data-rendered-count={String(
+                    virtualRange.endIndex >= virtualRange.startIndex
+                      ? virtualRange.endIndex - virtualRange.startIndex + 1
+                      : 0,
+                  )}
+                >
+                  <div
+                    className="og-vlist__spacer og-vlist__spacer--top"
+                    aria-hidden="true"
                   />
-                )
-              })}
+                  <div className="og-vlist__items">
+                    {virtualRange.endIndex >= virtualRange.startIndex &&
+                      visibleItems.slice(virtualRange.startIndex, virtualRange.endIndex + 1).map((entry, offset) => {
+                        const visibleIdx = virtualRange.startIndex + offset
+                        const { item, showThinking } = entry
+                        const itemKey = visibleKeys[visibleIdx]
+                        const hasAttachments =
+                          (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                        const originBotAvatar =
+                          item.kind === 'user' && item.origin?.kind === 'bot'
+                            ? originBotAvatarById.get(item.origin.botId)
+                            : undefined
+                        const originBotName =
+                          item.kind === 'user' && item.origin?.kind === 'bot'
+                            ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                            : undefined
+                        const highlighted = Boolean(
+                          (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
+                        )
+                        const numericId =
+                          item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                        const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined
+                        return (
+                          <VirtualTranscriptRow key={itemKey} itemKey={itemKey} observe={observeVirtualItem}>
+                            <TranscriptBubble
+                              item={item}
+                              showThinking={showThinking}
+                              botId={bot.id}
+                              botName={bot.name}
+                              botAvatar={botAvatarSubject}
+                              originBotName={originBotName}
+                              originBotAvatar={originBotAvatar}
+                              pin={pin}
+                              highlighted={highlighted}
+                              liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                              onTogglePin={handleTogglePin}
+                              onQuote={handleQuote}
+                              onJumpToMessage={jumpToMessage}
+                              onAnswerApproval={handleAnswerApproval}
+                              onPreviewImage={handlePreviewImage}
+                              onInspectAttachment={handleInspectAttachment}
+                            />
+                          </VirtualTranscriptRow>
+                        )
+                      })}
+                  </div>
+                  <div
+                    className="og-vlist__spacer og-vlist__spacer--bottom"
+                    aria-hidden="true"
+                  />
+                </div>
+              )}
 
               {activity ? (
                 <TranscriptActivityRow label={activity.label} since={activity.since} />

@@ -18,6 +18,7 @@ import type {
 import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
+import { recordTranscriptItemsChange } from './transcriptProjection'
 
 export {
   BOT_INBOX_PAYLOAD_VERSION,
@@ -1604,8 +1605,10 @@ export function prependOlderTranscriptItems(
   if (toPrepend.length === 0) {
     return { items: existing as AgentTranscriptItem[], addedCount: 0 }
   }
+  const merged = [...toPrepend, ...existing]
+  recordTranscriptItemsChange(merged, { kind: 'prepend', prev: existing, addedCount: toPrepend.length })
   return {
-    items: [...toPrepend, ...existing],
+    items: merged,
     addedCount: toPrepend.length,
   }
 }

@@ -3,6 +3,7 @@
  * process and the renderer. Independent of any specific agent harness.
  */
 import type { AiReasoningEffort } from './types'
+import { recordTranscriptItemsChange } from './transcriptProjection'
 
 /** A quoted earlier message attached to a user reply. */
 export interface MessageQuote {
@@ -1569,9 +1570,25 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
   const last = items.at(-1)
   // The assistant's message that is being written, if the last item is one.
   const streaming = last?.kind === 'assistant' && last.streaming ? last : null
-  const replaceLast = (item: AgentTranscriptItem): AgentTranscriptItem[] => [...items.slice(0, -1), item]
-  const update = (match: (item: AgentTranscriptItem) => boolean, change: (item: AgentTranscriptItem) => AgentTranscriptItem) =>
-    items.map((item) => (match(item) ? change(item) : item))
+  const withChange = (nextItems: AgentTranscriptItem[], fromIndex: number): AgentTranscriptItem[] => {
+    recordTranscriptItemsChange(nextItems, { kind: 'update-from', prev: items, fromIndex })
+    return nextItems
+  }
+  const replaceLast = (item: AgentTranscriptItem): AgentTranscriptItem[] =>
+    withChange([...items.slice(0, -1), item], Math.max(0, items.length - 1))
+  const appendItem = (item: AgentTranscriptItem): AgentTranscriptItem[] =>
+    withChange([...items, item], items.length)
+  const update = (match: (item: AgentTranscriptItem) => boolean, change: (item: AgentTranscriptItem) => AgentTranscriptItem) => {
+    let firstChanged = -1
+    const nextItems = items.map((item, i) => {
+      if (!match(item)) return item
+      const next = change(item)
+      if (next !== item && firstChanged === -1) firstChanged = i
+      return next
+    })
+    if (firstChanged === -1) return items
+    return withChange(nextItems, firstChanged)
+  }
   const withActivity = (base: AgentTranscript, activityStartedAt: number | undefined): AgentTranscript => {
     if (activityStartedAt !== undefined) return { ...base, activityStartedAt }
     const { activityStartedAt: _prev, ...rest } = base
@@ -1591,11 +1608,14 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         ...(event.origin ? { origin: event.origin } : {}),
         ...(event.chain ? { chain: event.chain } : {}),
       }
-      const baseItems = streaming
-        ? replaceLast({ ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false })
-        : items
+      const nextItems = streaming
+        ? withChange(
+            [...items.slice(0, -1), { ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false }, userItem],
+            Math.max(0, items.length - 1),
+          )
+        : appendItem(userItem)
       const activityStartedAt = event.at ?? (transcript.busy ? transcript.activityStartedAt : undefined)
-      return withActivity({ ...transcript, items: [...baseItems, userItem], busy: true }, activityStartedAt)
+      return withActivity({ ...transcript, items: nextItems, busy: true }, activityStartedAt)
     }
     case 'queued': {
       const nextQueued: AgentQueuedMessage = {
@@ -1641,7 +1661,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         next = { ...next, thinkingActive: true, ...(startedAt !== undefined ? { thinkingStartedAt: startedAt } : {}) }
       }
       if (event.type === 'thinking') next = { ...next, thinking: next.thinking + event.delta }
-      return { ...transcript, items: streaming ? replaceLast(next) : [...items, next] }
+      return { ...transcript, items: streaming ? replaceLast(next) : appendItem(next) }
     }
     case 'thinking_end': {
       if (!streaming || !streaming.thinkingActive) return transcript
@@ -1655,13 +1675,13 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       const closed = closeThinking(base, event.at)
       const next: AssistantItem = { ...closed, preparingTool: true }
       const activityStartedAt = alreadyPreparing ? transcript.activityStartedAt : (event.at ?? (wasThinking ? undefined : transcript.activityStartedAt))
-      return withActivity({ ...transcript, items: streaming ? replaceLast(next) : [...items, next] }, activityStartedAt)
+      return withActivity({ ...transcript, items: streaming ? replaceLast(next) : appendItem(next) }, activityStartedAt)
     }
     case 'text': {
       const base: AssistantItem = streaming ?? { kind: 'assistant', text: '', thinking: '', streaming: true }
       const wasThinking = !!base.thinkingActive
       const next: AssistantItem = { ...clearPreparingTool(closeThinking(base, event.at)), text: base.text + event.delta }
-      const updated = { ...transcript, items: streaming ? replaceLast(next) : [...items, next] }
+      const updated = { ...transcript, items: streaming ? replaceLast(next) : appendItem(next) }
       return wasThinking ? withActivity(updated, event.at ?? transcript.activityStartedAt) : updated
     }
     case 'message_end': {
@@ -1689,26 +1709,29 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             attachments: event.attachments,
             ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
           }
-          return { ...transcript, items: items.map((entry, i) => (i === existingIdx ? next : entry)) }
+          return {
+            ...transcript,
+            items: withChange(
+              items.map((entry, i) => (i === existingIdx ? next : entry)),
+              existingIdx,
+            ),
+          }
         }
       }
       // A message that failed before it said anything, or an attachment-only reply, still appears in the transcript.
       if (event.error || event.attachments?.length) {
         return {
           ...transcript,
-          items: [
-            ...items,
-            {
-              kind: 'assistant',
-              text: '',
-              thinking: '',
-              ...(event.error ? { error: event.error } : {}),
-              ...(event.attachments?.length ? { attachments: event.attachments } : {}),
-              streaming: false,
-              ...(event.messageId ? { id: event.messageId } : {}),
-              ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-            },
-          ],
+          items: appendItem({
+            kind: 'assistant',
+            text: '',
+            thinking: '',
+            ...(event.error ? { error: event.error } : {}),
+            ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+            streaming: false,
+            ...(event.messageId ? { id: event.messageId } : {}),
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          }),
         }
       }
       return transcript
@@ -1716,20 +1739,17 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
     case 'tool_start':
       return {
         ...transcript,
-        items: [
-          ...items,
-          {
-            kind: 'tool',
-            id: event.id,
-            name: event.name,
-            summary: event.summary,
-            ...(event.input !== undefined ? { input: event.input } : {}),
-            status: 'running',
-            output: '',
-            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-            ...(event.at !== undefined ? { startedAt: event.at } : {}),
-          },
-        ],
+        items: appendItem({
+          kind: 'tool',
+          id: event.id,
+          name: event.name,
+          summary: event.summary,
+          ...(event.input !== undefined ? { input: event.input } : {}),
+          status: 'running',
+          output: '',
+          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          ...(event.at !== undefined ? { startedAt: event.at } : {}),
+        }),
       }
     case 'tool_end':
       return withActivity(
@@ -1767,57 +1787,68 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
       return {
         ...transcript,
-        items: [
-          ...items,
-          {
-            kind: 'approval',
-            tool: event.tool,
-            summary: event.summary,
-            ...(event.input !== undefined ? { input: event.input } : {}),
-            ...approval,
-            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-          },
-        ],
+        items: appendItem({
+          kind: 'approval',
+          tool: event.tool,
+          summary: event.summary,
+          ...(event.input !== undefined ? { input: event.input } : {}),
+          ...approval,
+          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+        }),
       }
     }
     case 'approval_done': {
       const answer: AgentApprovalState = event.allowed ? 'allowed' : 'denied'
+      let firstChanged = -1
+      const nextItems = items.map((item, i): AgentTranscriptItem => {
+        if (item.kind === 'approval' && item.requestId === event.requestId) {
+          if (firstChanged === -1) firstChanged = i
+          return { ...item, answer }
+        }
+        if (item.kind === 'tool' && item.approval?.requestId === event.requestId) {
+          if (firstChanged === -1) firstChanged = i
+          const { startedAt: _prev, ...rest } = item
+          // Start the execution timer when the user allows it; a denied call never executes.
+          return { ...rest, approval: { ...item.approval, answer }, ...(event.allowed && event.at !== undefined ? { startedAt: event.at } : {}) }
+        }
+        return item
+      })
       return {
         ...transcript,
-        items: items.map((item): AgentTranscriptItem => {
-          if (item.kind === 'approval' && item.requestId === event.requestId) return { ...item, answer }
-          if (item.kind === 'tool' && item.approval?.requestId === event.requestId) {
-            const { startedAt: _prev, ...rest } = item
-            // Start the execution timer when the user allows it; a denied call never executes.
-            return { ...rest, approval: { ...item.approval, answer }, ...(event.allowed && event.at !== undefined ? { startedAt: event.at } : {}) }
-          }
-          return item
-        }),
+        items: firstChanged === -1 ? items : withChange(nextItems, firstChanged),
       }
     }
     case 'notice':
       return {
         ...transcript,
-        items: [
-          ...items,
-          {
-            kind: 'notice',
-            text: event.text,
-            tone: event.tone,
-            ...(event.transient ? { transient: true } : {}),
-            ...(event.messageId ? { id: event.messageId } : {}),
-            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
-          },
-        ],
+        items: appendItem({
+          kind: 'notice',
+          text: event.text,
+          tone: event.tone,
+          ...(event.transient ? { transient: true } : {}),
+          ...(event.messageId ? { id: event.messageId } : {}),
+          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+        }),
       }
     case 'settled': {
       // Whatever was still going is over: a message left open, a tool that never reported back.
-      const closed = items.map((item): AgentTranscriptItem => {
-        if (item.kind === 'assistant' && item.streaming) return { ...clearPreparingTool(closeThinking(item, event.at)), streaming: false }
-        if (item.kind === 'tool' && item.status === 'running') return closeTool(item, 'error', item.output || (event.aborted ? 'Stopped.' : ''), event.at)
+      let firstChanged = -1
+      const closed = items.map((item, i): AgentTranscriptItem => {
+        if (item.kind === 'assistant' && item.streaming) {
+          if (firstChanged === -1) firstChanged = i
+          return { ...clearPreparingTool(closeThinking(item, event.at)), streaming: false }
+        }
+        if (item.kind === 'tool' && item.status === 'running') {
+          if (firstChanged === -1) firstChanged = i
+          return closeTool(item, 'error', item.output || (event.aborted ? 'Stopped.' : ''), event.at)
+        }
         return item
       })
-      return { items: event.aborted ? [...closed, { kind: 'notice', text: 'Stopped.', tone: 'info' }] : closed, busy: false }
+      if (event.aborted) {
+        const nextItems = [...closed, { kind: 'notice' as const, text: 'Stopped.', tone: 'info' as const }]
+        return { items: withChange(nextItems, firstChanged === -1 ? items.length : firstChanged), busy: false }
+      }
+      return { items: firstChanged === -1 ? items : withChange(closed, firstChanged), busy: false }
     }
   }
 }
@@ -1827,9 +1858,51 @@ export function applyAgentChatEvents(
   transcript: AgentTranscript,
   events: readonly AgentChatEvent[],
 ): AgentTranscript {
-  let next = transcript
+  if (events.length === 0) return transcript
+  if (events.length === 1) return applyAgentChatEvent(transcript, events[0])
+
+  // Pre-coalesce adjacent `text` / `thinking` deltas so a burst only clones `items` once.
+  const coalesced: AgentChatEvent[] = []
   for (const event of events) {
+    const prev = coalesced.at(-1)
+    if (
+      prev &&
+      ((prev.type === 'text' && event.type === 'text') ||
+        (prev.type === 'thinking' && event.type === 'thinking'))
+    ) {
+      coalesced[coalesced.length - 1] = {
+        ...prev,
+        delta: prev.delta + event.delta,
+        ...(event.at !== undefined ? { at: event.at } : {}),
+      } as AgentChatEvent
+    } else {
+      coalesced.push(event)
+    }
+  }
+
+  let next = transcript
+  let minFromIndex = Number.POSITIVE_INFINITY
+  for (const event of coalesced) {
+    const beforeItems = next.items
     next = applyAgentChatEvent(next, event)
+    if (next.items !== beforeItems) {
+      // Track the earliest modified index across the whole batch.
+      if (beforeItems.length < minFromIndex) minFromIndex = beforeItems.length
+      if (next.items.length < minFromIndex) minFromIndex = next.items.length
+      for (let i = 0; i < Math.min(beforeItems.length, next.items.length, minFromIndex); i++) {
+        if (beforeItems[i] !== next.items[i]) {
+          minFromIndex = i
+          break
+        }
+      }
+    }
+  }
+  if (next.items !== transcript.items && Number.isFinite(minFromIndex)) {
+    recordTranscriptItemsChange(next.items, {
+      kind: 'update-from',
+      prev: transcript.items,
+      fromIndex: minFromIndex,
+    })
   }
   return next
 }

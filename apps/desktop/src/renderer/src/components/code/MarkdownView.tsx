@@ -12,7 +12,7 @@ import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, 
 import { Check, Copy } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { highlightLines, languageForPath, subscribeHighlighting } from '@renderer/components/diff/highlight'
+import { highlightLines, isHighlightingReady, languageForPath, subscribeHighlighting, type SyntaxToken } from '@renderer/components/diff/highlight'
 import { renderTokens } from '@renderer/components/code/CodeView'
 import { MarkdownFrontmatter } from '@renderer/components/code/MarkdownFrontmatter'
 import { MermaidDiagram } from '@renderer/components/code/MermaidDiagram'
@@ -48,18 +48,104 @@ const MarkdownEnvContext = createContext<{
 /** Hoisted plugin list so react-markdown keeps stable plugin identity across renders. */
 export const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkHtmlImages]
 
-/** The code of a fenced or indented block, one line after the other, with the colours of its language. */
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 250
+const codeHighlightCache = new Map<string, SyntaxToken[][]>()
+let highlightCacheEpoch = 0
+let highlightCacheSubscribed = false
+
+function ensureHighlightCacheSubscription(): void {
+  if (highlightCacheSubscribed) return
+  highlightCacheSubscribed = true
+  subscribeHighlighting(() => {
+    highlightCacheEpoch++
+    codeHighlightCache.clear()
+  })
+}
+
+function getCachedHighlightTokens(
+  language: string | null,
+  text: string,
+): SyntaxToken[][] | null {
+  if (!language || !isHighlightingReady()) return null
+  ensureHighlightCacheSubscription()
+  const key = `${highlightCacheEpoch}:${language}:${text}`
+  const existing = codeHighlightCache.get(key)
+  if (existing) {
+    // Refresh LRU recency.
+    codeHighlightCache.delete(key)
+    codeHighlightCache.set(key, existing)
+    return existing
+  }
+  return null
+}
+
+function computeAndCacheHighlightTokens(
+  lines: readonly string[],
+  language: string | null,
+  text: string,
+): SyntaxToken[][] {
+  if (!language || !isHighlightingReady()) return []
+  ensureHighlightCacheSubscription()
+  const key = `${highlightCacheEpoch}:${language}:${text}`
+  const existing = codeHighlightCache.get(key)
+  if (existing) {
+    codeHighlightCache.delete(key)
+    codeHighlightCache.set(key, existing)
+    return existing
+  }
+  const tokens = highlightLines(lines, language)
+  if (codeHighlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldest = codeHighlightCache.keys().next().value
+    if (oldest !== undefined) codeHighlightCache.delete(oldest)
+  }
+  codeHighlightCache.set(key, tokens)
+  return tokens
+}
+
+/**
+ * The code of a fenced or indented block, one line after the other, with the colours of its language.
+ * Defers syntax highlighting for off-screen blocks via `IntersectionObserver` and caches tokenized
+ * results across virtualized unmount/remount cycles.
+ */
 function CodeBlock({ className, text }: { className?: string; text: string }) {
   const named = /language-([\w#+.-]+)/.exec(className ?? '')?.[1].toLowerCase()
   // A language named as a file would name it, or as the fence wrote it.
   const language = named ? (languageForPath(`snippet.${named}`) ?? named) : null
   const lines = useMemo(() => text.split('\n'), [text])
+  const codeRef = useRef<HTMLElement>(null)
   // The colours follow once the highlighter is ready, which can be after the first render.
   const [ready, setReady] = useState(0)
   useEffect(() => subscribeHighlighting(() => setReady((value) => value + 1)), [])
-  const tokens = useMemo(() => highlightLines(lines, language), [lines, language, ready])
+
+  const cachedNow = getCachedHighlightTokens(language, text)
+  const [inView, setInView] = useState(
+    () => cachedNow !== null || !language || typeof IntersectionObserver === 'undefined',
+  )
+
+  useEffect(() => {
+    if (inView || !language || typeof IntersectionObserver === 'undefined') return
+    const el = codeRef.current
+    if (!el) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '250px 0px' },
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [inView, language])
+
+  const tokens = useMemo(() => {
+    if (!language || !inView) return []
+    return computeAndCacheHighlightTokens(lines, language, text)
+  }, [lines, language, text, inView, ready])
+
   return (
-    <code className={cx('og-markdown__code', className)}>
+    <code ref={codeRef} className={cx('og-markdown__code', className)}>
       {lines.map((line, index) => (
         <span key={index} className="og-markdown__code-line">
           {renderTokens(line, tokens[index] ?? [])}
@@ -144,6 +230,11 @@ interface MarkdownViewProps {
   copyCodeBlocks?: boolean
   /** Parse and render leading YAML frontmatter. Defaults to true when viewing a file (`path !== ''`). */
   frontmatter?: boolean
+  /**
+   * When true (actively streaming assistant reply), render plain preformatted text
+   * instead of re-parsing full Markdown/code highlighting on every token frame.
+   */
+  streaming?: boolean
 }
 
 /** Where a link or an image of the file points: the web, or a file of the repository by its path in it. */
@@ -270,10 +361,11 @@ export const MarkdownView = memo(function MarkdownView({
   onOpenFile,
   copyCodeBlocks = false,
   frontmatter = path !== '',
+  streaming = false,
 }: MarkdownViewProps) {
   const extracted = useMemo(
-    () => (frontmatter ? extractFrontmatter(source) : { frontmatter: null, body: source }),
-    [frontmatter, source],
+    () => (streaming || !frontmatter ? { frontmatter: null, body: source } : extractFrontmatter(source)),
+    [frontmatter, source, streaming],
   )
   const blockContext = useMemo(
     () => ({ source: extracted.body, copyCodeBlocks }),
@@ -283,6 +375,18 @@ export const MarkdownView = memo(function MarkdownView({
     () => ({ path, repoPath, onOpenFile }),
     [path, repoPath, onOpenFile],
   )
+  if (streaming) {
+    const blocks = source.split(/\n{2,}/)
+    return (
+      <div className="og-markdown og-markdown--streaming selectable" data-testid="markdown-streaming">
+        {blocks.map((block, index) => (
+          <p key={index} className="og-markdown__stream-block">
+            {block}
+          </p>
+        ))}
+      </div>
+    )
+  }
   return (
     <MarkdownEnvContext.Provider value={envContext}>
       <MarkdownBlockContext.Provider value={blockContext}>
