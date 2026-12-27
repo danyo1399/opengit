@@ -346,6 +346,13 @@ simplified view, Routines sub-view toggle/Run now/delete/timezone link, dynamic
 one-off rescheduling and follow-up creation, retry context and exhaustion
 notification, bot-delete cascade, restart catch-up, and profile timezone
 rescheduling),
+`apps/desktop/tests/bots-inbox.e2e.ts` (durable per-bot `bot.inbox` queue in
+`opengit.sqlite` unifying user prompts, bot-to-bot messages, routine triggers,
+background-job wakes, system wakes, and steers with ack-on-dispatch semantics,
+base64/inline-free payloads rebuilt at dispatch, startup FIFO auto-drain across
+restarts, non-live blocked no-model queued dock hydration with origin/age/remove
+and Steer gating, and Desktop Bots list queued-count badges),
+`apps/desktop/tests/bot-inbox.unit.ts`,
 `apps/desktop/tests/bot-routines.unit.ts`,
 `apps/desktop/tests/bot-attachments.unit.ts`,
 `apps/desktop/tests/bot-message-attachments.unit.ts`,
@@ -400,6 +407,9 @@ Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
 `apps/desktop/tests/remote-web-display-zoom.unit.ts`,
 `apps/desktop/tests/remote-web-mobile-composer.unit.ts`,
+`apps/desktop/tests/remote-web-inbox.e2e.ts` (durable per-bot inbox queued dock
+hydration for non-live/blocked bots, Bots list queued-count badges, live SSE
+updates on Remove and Steer, reconnect hydration, and zero CSP violations),
 `apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 

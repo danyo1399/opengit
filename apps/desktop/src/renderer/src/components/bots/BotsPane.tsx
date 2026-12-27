@@ -69,6 +69,7 @@ import {
   fallbackBotAvatarColor,
   formatBotMessageTime,
   formatPinAttributionLabel,
+  formatQueuedOriginLabel,
   makeQuoteExcerpt,
   moveBotGroupInOrder,
   reorderBotGroupIds,
@@ -1024,6 +1025,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
           ? (botNameById.get(bot.parentBotId) ?? bot.parentBotId)
           : null
     const isSubBot = bot.parentBotId !== null
+    const queuedCount = bot.queuedCount ?? 0
     return (
       <li
         key={bot.id}
@@ -1041,6 +1043,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
         data-pinned={bot.pinned ? 'true' : 'false'}
         data-busy={bot.busy ? 'true' : 'false'}
         data-unread={String(bot.unread)}
+        data-queued-count={String(queuedCount)}
         draggable={!degraded && !isSubBot}
         onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
         onDragEnd={!isSubBot ? clearDragState : undefined}
@@ -1071,13 +1074,37 @@ export function BotListView({ onClose }: { onClose: () => void }) {
               <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
                 {preview}
               </span>
-              {bot.unread > 0 && (
-                <span
-                  className="og-bots__unread-badge"
-                  data-testid="bot-unread-badge"
-                  aria-label={`${bot.unread} unread`}
-                >
-                  {bot.unread > 99 ? '99+' : bot.unread}
+              {(queuedCount > 0 || bot.unread > 0) && (
+                <span className="og-bots__row-badges">
+                  {queuedCount > 0 && (
+                    <span
+                      className={cx(
+                        'og-bots__queued-badge',
+                        bot.queueBlockedReason && 'og-bots__queued-badge--blocked',
+                      )}
+                      data-testid="bot-queued-badge"
+                      data-count={String(queuedCount)}
+                      data-blocked={bot.queueBlockedReason ? 'true' : 'false'}
+                      title={
+                        bot.queueBlockedReason
+                          ? `${queuedCount} queued · ${bot.queueBlockedReason}`
+                          : `${queuedCount} queued`
+                      }
+                      aria-label={`${queuedCount} queued`}
+                    >
+                      <Clock className="og-bots__queued-badge-icon" aria-hidden />
+                      <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
+                    </span>
+                  )}
+                  {bot.unread > 0 && (
+                    <span
+                      className="og-bots__unread-badge"
+                      data-testid="bot-unread-badge"
+                      aria-label={`${bot.unread} unread`}
+                    >
+                      {bot.unread > 99 ? '99+' : bot.unread}
+                    </span>
+                  )}
                 </span>
               )}
             </span>
@@ -2543,64 +2570,103 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               </span>
             </div>
             <div ref={queuedListRef} className="og-chat__queued-list">
-              {queuedMessages.map((item) => (
-                <div
-                  key={item.id}
-                  className={cx('og-chat__queued-item', item.steering && 'og-chat__queued-item--steering')}
-                  data-testid="bot-queued-item"
-                  data-steering={item.steering ? 'true' : 'false'}
-                >
-                  <div className="og-chat__queued-content">
-                    {item.attachments?.length ? (
-                      <Attachments
-                        items={item.attachments}
-                        botId={bot.id}
-                        onPreviewImage={openMessageImagePreview}
-                        liveAttachmentIds={liveAttachmentIds}
-                        attachmentRecordsById={attachmentRecordsById}
-                        onInspectAttachment={handleInspectAttachment}
-                        onOpenFilePath={handleOpenAbsolutePath}
-                      />
-                    ) : null}
-                    {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
-                  </div>
-                  <div className="og-chat__queued-actions">
-                    <button
-                      type="button"
-                      className={cx('og-chat__steer-btn', item.steering && 'og-chat__steer-btn--active')}
-                      disabled={item.steering || bot.compacting}
-                      data-tip={
-                        item.steering
-                          ? 'Will steer the bot after the current step'
-                          : bot.compacting
-                            ? 'Waiting for compaction to finish'
-                            : 'Steer the bot with this message now'
-                      }
-                      data-testid="bot-queued-steer"
-                      onClick={() => void steerQueuedMessage(bot.id, item.id)}
-                    >
-                      {item.steering ? (
-                        <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
-                      ) : (
-                        <CornerDownRight className="og-btn__icon" aria-hidden />
-                      )}
-                      <span>{item.steering ? 'Steering…' : 'Steer'}</span>
-                    </button>
-                    {!item.steering && (
-                      <button
-                        type="button"
-                        className="og-chat__queued-remove"
-                        aria-label="Remove queued message"
-                        data-tip="Remove queued message"
-                        data-testid="bot-queued-remove"
-                        onClick={() => void removeQueuedMessage(bot.id, item.id)}
-                      >
-                        <X aria-hidden />
-                      </button>
+              {queuedMessages.map((item) => {
+                const canSteer = (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                const showSteer = (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                return (
+                  <div
+                    key={item.id}
+                    className={cx(
+                      'og-chat__queued-item',
+                      item.steering && 'og-chat__queued-item--steering',
+                      item.blockedReason && 'og-chat__queued-item--blocked',
                     )}
+                    data-testid="bot-queued-item"
+                    data-steering={item.steering ? 'true' : 'false'}
+                    data-blocked={item.blockedReason ? 'true' : 'false'}
+                  >
+                    <div className="og-chat__queued-content">
+                      <div className="og-chat__queued-meta">
+                        <span className="og-chat__queued-origin" data-testid="bot-queued-origin">
+                          {formatQueuedOriginLabel(item.origin)}
+                        </span>
+                        {item.createdAt !== undefined && (
+                          <span className="og-chat__queued-age" data-testid="bot-queued-age">
+                            {formatSessionRelativeTime(item.createdAt)}
+                          </span>
+                        )}
+                      </div>
+                      {item.attachments?.length ? (
+                        <Attachments
+                          items={item.attachments}
+                          botId={bot.id}
+                          onPreviewImage={openMessageImagePreview}
+                          liveAttachmentIds={liveAttachmentIds}
+                          attachmentRecordsById={attachmentRecordsById}
+                          onInspectAttachment={handleInspectAttachment}
+                          onOpenFilePath={handleOpenAbsolutePath}
+                        />
+                      ) : null}
+                      {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
+                      {item.blockedReason && (
+                        <div
+                          className="og-chat__queued-status og-chat__queued-status--blocked"
+                          data-testid="bot-queued-blocked"
+                        >
+                          <AlertTriangle className="og-chat__queued-status-icon" aria-hidden />
+                          <span>{item.blockedReason}</span>
+                        </div>
+                      )}
+                      {!item.blockedReason && item.waitingRetry && (
+                        <div
+                          className="og-chat__queued-status og-chat__queued-status--retry"
+                          data-testid="bot-queued-retry"
+                        >
+                          <Clock className="og-chat__queued-status-icon" aria-hidden />
+                          <span>{item.lastError ? `Waiting to retry: ${item.lastError}` : 'Waiting to retry…'}</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="og-chat__queued-actions">
+                      {showSteer && (
+                        <button
+                          type="button"
+                          className={cx('og-chat__steer-btn', item.steering && 'og-chat__steer-btn--active')}
+                          disabled={item.steering || bot.compacting || !canSteer}
+                          data-tip={
+                            item.steering
+                              ? 'Will steer the bot after the current step'
+                              : bot.compacting
+                                ? 'Waiting for compaction to finish'
+                                : 'Steer the bot with this message now'
+                          }
+                          data-testid="bot-queued-steer"
+                          onClick={() => void steerQueuedMessage(bot.id, item.id)}
+                        >
+                          {item.steering ? (
+                            <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+                          ) : (
+                            <CornerDownRight className="og-btn__icon" aria-hidden />
+                          )}
+                          <span>{item.steering ? 'Steering…' : 'Steer'}</span>
+                        </button>
+                      )}
+                      {!item.steering && (
+                        <button
+                          type="button"
+                          className="og-chat__queued-remove"
+                          aria-label="Remove queued message"
+                          data-tip="Remove queued message"
+                          data-testid="bot-queued-remove"
+                          onClick={() => void removeQueuedMessage(bot.id, item.id)}
+                        >
+                          <X aria-hidden />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </section>
         )}

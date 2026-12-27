@@ -4570,7 +4570,7 @@ describe('BotsApi queued message steering and removal', () => {
     expect(fake.steerCalls).toHaveLength(1)
     expect(fake.steerCalls[0].message).toContain('q2')
     expect(fake.steerCalls[0].message).toContain('first')
-    expect((await manager.api.open(bot.id)).transcript.queued).toEqual([
+    expect((await manager.api.open(bot.id)).transcript.queued).toMatchObject([
       { id: q1Id, text: 'q1' },
       { id: q2Id, text: 'q2', steering: true },
     ])
@@ -4687,7 +4687,7 @@ describe('BotsApi queued message steering and removal', () => {
     const q1Id = (await manager.api.open(bot.id)).transcript.queued![0].id
     await expect(manager.api.steerQueued(bot.id, q1Id)).rejects.toThrow('steer failed')
 
-    expect((await manager.api.open(bot.id)).transcript.queued).toEqual([{ id: q1Id, text: 'q1' }])
+    expect((await manager.api.open(bot.id)).transcript.queued).toMatchObject([{ id: q1Id, text: 'q1' }])
     releaseFirst()
     await vi.waitFor(async () => {
       expect((await manager.api.open(bot.id)).transcript.busy).toBe(false)

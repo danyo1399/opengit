@@ -545,6 +545,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
     initialUserContext: initialSettings.userContext,
+    queues,
     mcp,
     getProfileIdentity,
     toolCatalog,
@@ -566,6 +567,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     bots: {
       deliverRoutineTrigger: (input) => bots.deliverRoutineTrigger(input),
       hasQueuedRoutinePrompt: (botId, routineId) => bots.hasQueuedRoutinePrompt(botId, routineId),
+      hasPendingRoutineRun: (runId) => bots.hasPendingRoutineRun(runId),
+      cancelQueuedRoutinePrompts: (botId, routineId) => bots.cancelQueuedRoutinePrompts(botId, routineId),
       getBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
     },
     getTimezone: () => bots.getUserContext().timezone,
@@ -717,9 +720,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
-  // Phase 2 startup: recover prior claims, reconcile scheduled routines, prune expired terminal rows, and start workers.
-  botRoutines.reconcileOnStartup()
+  // Phase 2 startup: recover prior durable queue claims first so routine startup
+  // reconciliation sees queued `bot.inbox` triggers before auto-drain begins.
   queues.start()
+  botRoutines.reconcileOnStartup()
   jobs.start()
   workflows.start()
   updaterRef.start()

@@ -507,6 +507,43 @@
   background: var(--accent);
 }
 
+.og-bots__row-badges {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.og-bots__queued-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.og-bots__queued-badge--blocked {
+  background: color-mix(in srgb, var(--warn, #d97706) 16%, var(--bg-raised));
+  border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-soft));
+  color: var(--warn, #d97706);
+}
+
+.og-bots__queued-badge-icon {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
 .og-bots__unread-badge {
   flex: none;
   display: inline-flex;

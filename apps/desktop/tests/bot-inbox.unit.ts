@@ -1,0 +1,1465 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type {
+  AgentChatEvent,
+  AgentModelInfo,
+  MessageOrigin,
+} from '../src/shared/agentChat'
+import {
+  BOT_INBOX_QUEUE_NAME,
+  botInboxPartitionKey,
+  formatQueuedOriginLabel,
+  type BotInboxItem,
+} from '../src/shared/botInbox'
+import { sanitizeBotSummaryForWeb, sanitizeChatEventForWeb, sanitizeTranscriptForWeb } from '../src/shared/remoteWeb'
+import { DEFAULT_BOTS_SETTINGS, DEFAULT_SETTINGS } from '../src/shared/settings'
+import type { AppEvents } from '../src/shared/types'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  CreateChatSessionOptions,
+} from '../src/main/aiBackend'
+import { createBotsApi } from '../src/main/bots'
+import { openBotsDb } from '../src/main/botsDb'
+import {
+  BOT_BACKGROUND_WAKE_QUEUE,
+  createBotBackgroundJobsService,
+  type BotBackgroundWakeItem,
+} from '../src/main/botBackgroundJobs'
+import { createRoutineService } from '../src/main/botRoutines'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { createSharedOpengitDb } from '../src/main/db/opengitDb'
+import { openSqliteConnection } from '../src/main/db/sqlite'
+import { createEventBus } from '../src/main/events'
+import { createJobsService } from '../src/main/jobs'
+import { createQueuesService } from '../src/main/queues'
+
+const tempDirs: string[] = []
+const cleanups: Array<() => void | Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    try {
+      await cleanups.pop()?.()
+    } catch {
+      // Ignore teardown errors.
+    }
+  }
+  while (tempDirs.length > 0) {
+    await fs.rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+async function makeTempDir(prefix = 'opengit-bot-inbox-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const DEFAULT_VISION_MODEL: AgentModelInfo = {
+  provider: 'test',
+  id: 'vision-model',
+  name: 'Vision Model',
+  images: true,
+}
+
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+interface ScriptedPromptCall {
+  sessionId: string
+  message: string
+  images?: Array<{ type: 'image'; data: string; mimeType: string }>
+}
+
+function createScriptedBackend(options: {
+  models?: AgentModelInfo[]
+  onPrompt?: (input: {
+    sessionId: string
+    message: string
+    images?: Array<{ type: 'image'; data: string; mimeType: string }>
+    emit: (event: AgentChatSessionEvent) => void
+    setStreaming: (streaming: boolean) => void
+  }) => Promise<void> | void
+  onSteer?: (input: {
+    sessionId: string
+    message: string
+    images?: Array<{ type: 'image'; data: string; mimeType: string }>
+    emit: (event: AgentChatSessionEvent) => void
+  }) => Promise<void> | void
+  onCompact?: (instructions?: string) => Promise<{ summary: string; tokensBefore: number }>
+  getContextStats?: () => { estimatedTokens: number; alreadyCompacted: boolean; hasHistory: boolean }
+} = {}) {
+  let availableModels: AgentModelInfo[] = options.models !== undefined ? [...options.models] : [DEFAULT_VISION_MODEL]
+  const prompts: ScriptedPromptCall[] = []
+  const steers: ScriptedPromptCall[] = []
+  const completeCalls: Array<{ prompt: string; hasImage: boolean }> = []
+  const emittersBySession = new Map<string, (event: AgentChatSessionEvent) => void>()
+
+  const backend: AiBackend = {
+    async listCatalogProviders() {
+      return []
+    },
+    async listAvailableModels() {
+      return [...availableModels]
+    },
+    async listChatModels() {
+      return [...availableModels]
+    },
+    async resolveModel(ref) {
+      if (ref) {
+        const found = availableModels.find((m) => m.provider === ref.provider && m.id === ref.id)
+        if (found) return found
+      }
+      return availableModels[0] ?? null
+    },
+    async complete(req) {
+      completeCalls.push({ prompt: req.prompt, hasImage: Boolean(req.images?.length) })
+      return { text: 'A single red pixel image.', model: availableModels[0] ?? DEFAULT_VISION_MODEL }
+    },
+    async runReadOnlyTask() {
+      return { text: '', model: availableModels[0] ?? DEFAULT_VISION_MODEL }
+    },
+    async syncSettings() {
+      // No-op.
+    },
+    shutdown() {
+      // No-op.
+    },
+    async createChatSession(sessionOpts: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
+      const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+      let currentModel: AgentModelInfo | null =
+        (sessionOpts.preferredModel
+          ? availableModels.find((m) => m.provider === sessionOpts.preferredModel!.provider && m.id === sessionOpts.preferredModel!.id)
+          : undefined) ??
+        availableModels[0] ??
+        null
+      let streaming = false
+      const sessionId = sessionOpts.sessionId ?? 'session'
+      const emit = (event: AgentChatSessionEvent) => {
+        for (const listener of [...listeners]) listener(event)
+      }
+      emittersBySession.set(sessionId, emit)
+
+      return {
+        get model() {
+          return currentModel
+        },
+        get isStreaming() {
+          return streaming
+        },
+        get sessionFile() {
+          return sessionOpts.sessionFile
+        },
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        async prepareAttachments(attachments) {
+          const images: Array<{ type: 'image'; data: string; mimeType: string }> = []
+          for (const att of attachments) {
+            if ('path' in att && /\.(png|jpg|jpeg|webp)$/i.test(att.path)) {
+              const buf = await fs.readFile(att.path)
+              images.push({ type: 'image', data: buf.toString('base64'), mimeType: 'image/png' })
+            }
+          }
+          return { images, text: '', shown: [] }
+        },
+        async prepareImageForModel(filePath) {
+          const buf = await fs.readFile(filePath)
+          return { data: buf.toString('base64'), mimeType: 'image/png' }
+        },
+        async setModel(provider, id) {
+          currentModel = availableModels.find((m) => m.provider === provider && m.id === id) ?? null
+          if (!currentModel) throw new Error(`Model ${provider}/${id} unavailable`)
+          return currentModel
+        },
+        async syncModel(preferred) {
+          currentModel =
+            (preferred
+              ? availableModels.find((m) => m.provider === preferred.provider && m.id === preferred.id)
+              : undefined) ??
+            availableModels[0] ??
+            null
+        },
+        getContextStats: options.getContextStats,
+        compact: options.onCompact
+          ? async (instructions) => options.onCompact!(instructions)
+          : async () => ({ summary: 'Compacted', tokensBefore: 100 }),
+        async prompt(message, images) {
+          prompts.push({ sessionId, message, ...(images?.length ? { images: [...images] } : {}) })
+          streaming = true
+          try {
+            if (options.onPrompt) {
+              await options.onPrompt({
+                sessionId,
+                message,
+                images,
+                emit,
+                setStreaming: (next) => {
+                  streaming = next
+                },
+              })
+            } else {
+              emit({ type: 'text', delta: `Reply: ${message.slice(0, 80)}` })
+              emit({ type: 'message_end' })
+              streaming = false
+              emit({ type: 'settled', aborted: false })
+            }
+          } finally {
+            streaming = false
+          }
+        },
+        async steer(message, images) {
+          steers.push({ sessionId, message, ...(images?.length ? { images: [...images] } : {}) })
+          if (options.onSteer) {
+            await options.onSteer({ sessionId, message, images, emit })
+          }
+        },
+        clearQueue() {
+          // No-op.
+        },
+        async abort() {
+          streaming = false
+          emit({ type: 'settled', aborted: true })
+        },
+        dispose() {
+          streaming = false
+          listeners.clear()
+        },
+      }
+    },
+  }
+
+  return {
+    backend,
+    prompts,
+    steers,
+    completeCalls,
+    emittersBySession,
+    setAvailableModels(next: AgentModelInfo[]) {
+      availableModels = [...next]
+    },
+  }
+}
+
+describe('durable per-bot inbox queue (issue #143)', () => {
+  it('enqueues durably in bot.inbox without persisting base64 or inline file contents, rebuilds at dispatch, and survives graceful shutdown + startup auto-drain in FIFO order', async () => {
+    const dir = await makeTempDir()
+    const holdFirst = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes('Turn 1')) {
+          await holdFirst.promise
+        }
+        emit({ type: 'text', delta: `OK:${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'Inbox Bot', about: 'Durable inbox test' })
+
+    // Create sample text file and image file to attach to queued prompt.
+    const sampleTxtPath = path.join(dir, 'secret-doc.txt')
+    const sampleTxtBody = 'UNIQUE_INLINE_BODY_SHOULD_NOT_BE_IN_QUEUE_PAYLOAD'
+    await fs.writeFile(sampleTxtPath, sampleTxtBody, 'utf8')
+    const sampleImgPath = path.join(dir, 'pixel.png')
+    await fs.writeFile(sampleImgPath, Buffer.from(TINY_PNG_BASE64, 'base64'))
+
+    // Start Turn 1 (blocks on holdFirst).
+    await bots1.api.prompt(bot.id, 'Turn 1')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+
+    // Queue Turn 2 (with quote + text & image attachments) and Turn 3 while Turn 1 is active.
+    await bots1.api.prompt(bot.id, 'Turn 2 with attachments', {
+      quote: { messageId: '1', author: 'user', excerpt: 'Turn 1' },
+      attachments: [{ path: sampleTxtPath }, { path: sampleImgPath }],
+    })
+    await bots1.api.prompt(bot.id, 'Turn 3')
+
+    // Inspect raw queue_messages table in opengit.sqlite BEFORE shutdown:
+    // Turn 1 must already be acked (ack-on-dispatch); Turn 2 and Turn 3 must be queued.
+    const rawMessages = queues1.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+      partitionKey: botInboxPartitionKey(bot.id),
+      limit: 20,
+    })
+    const queuedRows = rawMessages.filter((m) => m.state === 'queued')
+    const ackedRows = rawMessages.filter((m) => m.state === 'acked')
+    expect(ackedRows).toHaveLength(1)
+    expect(queuedRows).toHaveLength(2)
+    expect(queuedRows.map((m) => m.payload.text)).toEqual(['Turn 2 with attachments', 'Turn 3'])
+
+    // Payload safety: NEVER persist base64 images or duplicated inline document content.
+    const rawSqlDb = openSqliteConnection(path.join(dir, 'opengit.sqlite'))
+    try {
+      const payloadRows = rawSqlDb
+        .prepare("SELECT payload FROM queue_messages WHERE queue = 'bot.inbox'")
+        .all() as Array<{ payload: string }>
+      for (const row of payloadRows) {
+        expect(row.payload).not.toContain(TINY_PNG_BASE64)
+        expect(row.payload).not.toContain('data:image/')
+        expect(row.payload).not.toContain(sampleTxtBody)
+        expect(row.payload).not.toContain('<attachments-manifest>')
+        expect(row.payload).not.toContain('<file name=')
+      }
+    } finally {
+      rawSqlDb.close()
+    }
+
+    // Bots list & detail reflect durable queued count = 2.
+    const listBeforeRestart = await bots1.api.list()
+    expect(listBeforeRestart.bots.find((b) => b.id === bot.id)?.queuedCount).toBe(2)
+
+    // Graceful shutdown while Turn 1 is still active: Turn 2 & Turn 3 MUST survive; Turn 1 MUST NOT replay!
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    holdFirst.resolve()
+
+    // Count attachments before restart so we verify zero duplicate copies on re-dispatch.
+    const dbCheck = openBotsDb(path.join(dir, 'bots.sqlite'))
+    const attachmentCountBefore = dbCheck.listAttachments(bot.id).length
+    dbCheck.close()
+    expect(attachmentCountBefore).toBe(2)
+
+    // Launch 2: fresh services against the same dataDir — startup auto-drain must dispatch Turn 2 then Turn 3 in FIFO order!
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+
+    // Before queues2.start(), non-live bot detail & list already hydrate durable queued items!
+    const detailBeforeStart = await bots2.api.open(bot.id)
+    expect(detailBeforeStart.bot.queuedCount).toBe(2)
+    expect(detailBeforeStart.transcript.queued?.map((q) => q.text)).toEqual([
+      'Turn 2 with attachments',
+      'Turn 3',
+    ])
+    expect(detailBeforeStart.transcript.queued?.[0].attachments).toHaveLength(2)
+
+    queues2.start()
+
+    // Wait for auto-drain of Turn 2 and Turn 3 (and verify Turn 1 was NEVER replayed!).
+    await vi.waitFor(() => expect(fake2.prompts).toHaveLength(2), { timeout: 5_000 })
+    expect(fake2.prompts.some((p) => p.message.includes('Turn 1') && !p.message.includes('Turn 2'))).toBe(false)
+    expect(fake2.prompts[0].message).toContain('Turn 2 with attachments')
+    expect(fake2.prompts[0].message).toContain('<attachments-manifest>')
+    expect(fake2.prompts[0].message).toContain(sampleTxtBody)
+    expect(fake2.prompts[0].message).toContain('Turn 1') // quote context preserved!
+    expect(fake2.prompts[0].images).toHaveLength(1)
+    expect(fake2.prompts[0].images![0].data).toBe(TINY_PNG_BASE64)
+    expect(fake2.prompts[1].message).toBe('Turn 3')
+
+    // Post-turn image description was scheduled after Turn 2 settled, and no duplicate attachment rows were created!
+    await vi.waitFor(() => expect(fake2.completeCalls.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 })
+    const finalAttachments = await bots2.api.listAttachments(bot.id)
+    expect(finalAttachments.attachments).toHaveLength(attachmentCountBefore)
+    for (const att of finalAttachments.attachments) {
+      expect(att.messageId).not.toBeNull()
+    }
+    expect((await bots2.api.list()).bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
+  })
+
+  it('prevents duplicate execution on crash redelivery after user message persistence (idempotent redelivery)', async () => {
+    const dir = await makeTempDir()
+    const fake1 = createScriptedBackend()
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'Idempotent Bot', about: '' })
+    await bots1.api.prompt(bot.id, 'Exactly once prompt')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+
+    // Grab the acked inbox message ID and simulate a crash BEFORE ack by reverting its row in opengit.sqlite to `claimed`.
+    const acked = queues1.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+      state: 'acked',
+      partitionKey: botInboxPartitionKey(bot.id),
+    })
+    expect(acked).toHaveLength(1)
+    const msgId = acked[0].id
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+
+    const rawSql = openSqliteConnection(path.join(dir, 'opengit.sqlite'))
+    try {
+      rawSql
+        .prepare("UPDATE queue_messages SET state = 'claimed', attempts = 1, acked_at = NULL, claimed_by = 'crashed:1' WHERE id = ?")
+        .run(msgId)
+    } finally {
+      rawSql.close()
+    }
+
+    // Launch 2: recovers the claimed row and redelivers it; bots service detects `inboxMessageId` in `bot_messages` and acks without replaying!
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    await vi.waitFor(() => {
+      const msg = queues2.getCore()?.getMessage(msgId)
+      expect(msg?.state).toBe('acked')
+    })
+    expect(fake2.prompts).toHaveLength(0)
+  })
+
+  it('keeps items queued with visible blockedReason when bot has no model on startup, then auto-drains when a model is configured', async () => {
+    const dir = await makeTempDir()
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes('Busy')) await hold.promise
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'NoModel Bot', about: '' })
+    await bots1.api.prompt(bot.id, 'Busy')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+    await bots1.api.prompt(bot.id, 'Waiting for model')
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    // Launch 2 with NO configured models: item must stay queued (not dropped/dead-lettered) and surface blockedReason!
+    const fake2 = createScriptedBackend({ models: [] })
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    await vi.waitFor(async () => {
+      const detail = await bots2.api.open(bot.id)
+      expect(detail.transcript.queued).toHaveLength(1)
+      expect(detail.transcript.queued![0].blockedReason).toMatch(/no ai model/i)
+    })
+    const statsBlocked = queues2.stats(BOT_INBOX_QUEUE_NAME)
+    expect(statsBlocked.queued).toBe(1)
+    expect(statsBlocked.dead).toBe(0)
+    const listBlocked = await bots2.api.list()
+    const summaryBlocked = listBlocked.bots.find((b) => b.id === bot.id)!
+    expect(summaryBlocked.queuedCount).toBe(1)
+    expect(summaryBlocked.queueBlockedReason).toMatch(/no ai model/i)
+    expect(fake2.prompts).toHaveLength(0)
+
+    // Configure a model via syncSettings -> automatically unblocks and drains!
+    fake2.setAvailableModels([DEFAULT_VISION_MODEL])
+    await bots2.syncSettings({
+      ...DEFAULT_SETTINGS.ai,
+      defaultModel: { provider: DEFAULT_VISION_MODEL.provider, id: DEFAULT_VISION_MODEL.id },
+    })
+
+    await vi.waitFor(() => expect(fake2.prompts.map((p) => p.message)).toEqual(['Waiting for model']))
+    await vi.waitFor(async () => {
+      expect((await bots2.api.open(bot.id)).transcript.queued).toBeUndefined()
+      expect((await bots2.api.list()).bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
+    })
+  })
+
+  it('auto-drains sub-bots on startup and reports durable queuedCount on sub-bot status', async () => {
+    const dir = await makeTempDir()
+    const holdChild = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Child busy') await holdChild.promise
+        emit({ type: 'text', delta: 'child done' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const parent = await bots1.api.create({ name: 'Parent', about: '' })
+    const child = await bots1.api.create({ name: 'Child', about: '', parentBotId: parent.id })
+
+    await bots1.api.prompt(child.id, 'Child busy')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+    await bots1.api.prompt(child.id, 'Child queued 1')
+    await bots1.api.prompt(child.id, 'Child queued 2')
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    holdChild.resolve()
+
+    // Launch 2: before queues2.start(), sub-bot is NOT live, yet status.queuedCount is 2!
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const toolCatalog = new BotToolRegistry()
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      toolCatalog,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+
+    const statusEntry = toolCatalog.get('bot_status')
+    if (!statusEntry || statusEntry.kind !== 'custom') throw new Error('Expected custom bot_status tool')
+    const res = await statusEntry.tool.handler(
+      { botId: parent.id, botName: parent.name, homeDir: parent.homeDir, profileIdentity: { profileId: 'p', profileName: 'P', authorName: 'A', email: 'a@b.c' }, emit: () => undefined },
+      { botId: child.id },
+    )
+    expect(res.isError).toBeFalsy()
+    expect((res.details as { status: { queuedCount: number } }).status.queuedCount).toBe(2)
+
+    // Starting queues2 auto-drains the sub-bot headlessly!
+    queues2.start()
+    await vi.waitFor(() =>
+      expect(fake2.prompts.filter((p) => p.sessionId === child.id).map((p) => p.message)).toEqual([
+        'Child queued 1',
+        'Child queued 2',
+      ]),
+    )
+  })
+
+  it('preserves pending steer durably across crash/shutdown before steer_delivered and resumes on next launch', async () => {
+    const dir = await makeTempDir()
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Active turn') await hold.promise
+        emit({ type: 'text', delta: 'done' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      // Steer succeeds at backend call but never fires steer_delivered before shutdown.
+      onSteer: async () => undefined,
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'Steer Restart Bot', about: '' })
+    await bots1.api.prompt(bot.id, 'Active turn')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+    await bots1.api.prompt(bot.id, 'Steered prompt')
+    const steerId = (await bots1.api.open(bot.id)).transcript.queued![0].id
+
+    await bots1.api.steerQueued(bot.id, steerId)
+    expect(fake1.steers).toHaveLength(1)
+    expect(queues1.getCore()?.getMessage(steerId)?.state).toBe('claimed')
+
+    // Graceful shutdown before steer_delivered: claim must be released back to queued (NOT lost!).
+    bots1.shutdown()
+    queues1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+
+    // Before start, it is durably queued and NOT stuck in steering state.
+    const beforeStart = await bots2.api.open(bot.id)
+    expect(beforeStart.transcript.queued).toHaveLength(1)
+    expect(beforeStart.transcript.queued![0].text).toBe('Steered prompt')
+    expect(beforeStart.transcript.queued![0].steering).toBeUndefined()
+
+    queues2.start()
+    await vi.waitFor(() => expect(fake2.prompts.map((p) => p.message)).toEqual(['Steered prompt']))
+  })
+
+  it('persists coalesced background job wakes durably across restart without losing any completions', async () => {
+    const dir = await makeTempDir()
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Main work') await hold.promise
+        emit({ type: 'text', delta: 'done' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot = await bots1.api.create({ name: 'Bg Coalesce Bot', about: '' })
+    await bots1.api.prompt(bot.id, 'Main work')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+
+    const makeWake = (jobId: string, cmd: string): BotBackgroundWakeItem => ({
+      botId: bot.id,
+      botName: bot.name,
+      jobId,
+      command: cmd,
+      cwd: bot.homeDir,
+      state: 'done',
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      durationMs: 120,
+      outputBytes: 12,
+      truncated: false,
+      outputPreview: `out-${jobId}`,
+      outputPath: null,
+      error: null,
+      cancelReason: null,
+      finishedAt: 1_700_000_000_000,
+    })
+
+    const w1 = await bots1.deliverBackgroundJobWake(bot.id, [makeWake('job-1', 'echo one')])
+    const w2 = await bots1.deliverBackgroundJobWake(bot.id, [makeWake('job-2', 'echo two')])
+    expect(w1.status).toBe('queued')
+    expect(w2.status).toBe('coalesced')
+
+    // Only ONE durable inbox row exists, holding BOTH job completions!
+    const queued = queues1.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+      state: 'queued',
+      partitionKey: botInboxPartitionKey(bot.id),
+    })
+    expect(queued).toHaveLength(1)
+    expect(queued[0].payload.backgroundJobCompletions?.map((c) => c.jobId)).toEqual(['job-1', 'job-2'])
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    // Restart: single coalesced wake turn drains with BOTH job-1 and job-2 intact!
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    await vi.waitFor(() => expect(fake2.prompts).toHaveLength(1))
+    expect(fake2.prompts[0].message).toContain('job-1')
+    expect(fake2.prompts[0].message).toContain('job-2')
+  })
+
+  it('preserves queued scheduled & manual routine triggers across restart (not marked interrupted), enforces durable one-queued-occurrence-per-routine, and keeps active-turn interrupted semantics', async () => {
+    const dir = await makeTempDir()
+    const nowMs = 1_700_000_000_000
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Busy turn') await hold.promise
+        if (message.includes('Active Routine')) await hold.promise
+        emit({ type: 'text', delta: 'done' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, now: () => nowMs, recordDeadLetterErrors: false })
+    const jobs1 = createJobsService({ sharedDb: sharedDb1, now: () => nowMs })
+    let routines1Ref: ReturnType<typeof createRoutineService> | null = null
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      now: () => nowMs,
+      getRoutineService: () => routines1Ref,
+      emitEvent: () => undefined,
+    })
+    const routines1 = createRoutineService({
+      getDb: () => bots1.getDb(),
+      jobs: jobs1,
+      bots: {
+        deliverRoutineTrigger: (input) => bots1.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots1.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots1.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId) => bots1.cancelQueuedRoutinePrompts(bId, rId),
+        getBotName: (bId) => bots1.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => 'UTC',
+      now: () => nowMs,
+    })
+    routines1Ref = routines1
+    queues1.start()
+    jobs1.start()
+
+    const botA = await bots1.api.create({ name: 'Routine Queued Bot', about: '' })
+    const botB = await bots1.api.create({ name: 'Routine Active Bot', about: '' })
+
+    const futureIso = new Date(nowMs + 3_600_000).toISOString()
+    const { routine: manualRoutine } = routines1.createRoutine(botA.id, {
+      name: 'Manual Queued Routine',
+      instructions: 'Check queued manual work',
+      schedule: { kind: 'once', at: futureIso },
+    })
+    const { routine: activeRoutine } = routines1.createRoutine(botB.id, {
+      name: 'Active Routine',
+      instructions: 'Long active routine',
+      schedule: { kind: 'cron', expression: '0 9 * * *' },
+    })
+
+    // Occupy botA with a busy turn, then trigger manualRoutine so its trigger is QUEUED in bot.inbox.
+    await bots1.api.prompt(botA.id, 'Busy turn')
+    await vi.waitFor(() => expect(fake1.prompts.some((p) => p.sessionId === botA.id)).toBe(true))
+    const { run: queuedManualRun } = await routines1.runRoutineNow(botA.id, manualRoutine.id)
+
+    // Durable one-queued-occurrence-per-routine check is true for manualRoutine on botA.
+    expect(bots1.hasQueuedRoutinePrompt(botA.id, manualRoutine.id)).toBe(true)
+
+    // On botB (idle), trigger activeRoutine so it IS actively dispatched (acked in bot.inbox, running mid-turn).
+    // Create a scheduled-like run directly via deliverRoutineTrigger by using a near-future cron or runRoutineNow:
+    // Use an overdue one-off routine on botB so it is non-manual and will be marked interrupted + retried on restart!
+    const { routine: activeOneOff } = routines1.createRoutine(botB.id, {
+      name: 'Active One-Off',
+      instructions: 'Active Routine mid-turn',
+      schedule: { kind: 'once', at: new Date(nowMs + 500).toISOString() },
+    })
+    // Directly invoke deliver via botRoutines handler by creating a running run & dispatching:
+    const db1 = bots1.getDb()!
+    const activeRun = db1.createRoutineRun({
+      id: 'run-active-mid-turn',
+      routineId: activeOneOff.id,
+      scheduledFor: nowMs + 500,
+      attempt: 1,
+      maxAttempts: 3,
+      status: 'running',
+      triggerKind: 'scheduled',
+      retryable: null,
+      summary: null,
+      error: null,
+      startedAt: nowMs,
+      finishedAt: null,
+    })
+    const activeDelivery = await bots1.deliverRoutineTrigger({
+      botId: botB.id,
+      routineId: activeOneOff.id,
+      runId: activeRun.id,
+      text: 'Active Routine mid-turn',
+      origin: {
+        kind: 'system',
+        source: 'routine',
+        label: 'Routine: Active One-Off',
+        routineId: activeOneOff.id,
+        routineName: activeOneOff.name,
+        runId: activeRun.id,
+        attempt: 1,
+        maxAttempts: 3,
+        scheduledFor: nowMs + 500,
+        triggerKind: 'scheduled',
+      },
+    })
+    expect(activeDelivery.status).toBe('dispatched')
+    expect(activeRoutine.id).toBeTruthy()
+
+    // Shut down everything cleanly (simulating app restart).
+    jobs1.shutdown()
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    // Launch 2: queues.start() BEFORE routines.reconcileOnStartup()!
+    let routines2Ref: ReturnType<typeof createRoutineService> | null = null
+    const fake2 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes(queuedManualRun.id)) {
+          routines2Ref?.completeRoutine(botA.id, {
+            routineId: manualRoutine.id,
+            runId: queuedManualRun.id,
+            outcome: 'success',
+            summary: 'Completed after restart',
+          })
+        }
+        emit({ type: 'text', delta: 'Finished routine' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, now: () => nowMs + 1000, recordDeadLetterErrors: false })
+    const jobs2 = createJobsService({ sharedDb: sharedDb2, now: () => nowMs + 1000 })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      now: () => nowMs + 1000,
+      getRoutineService: () => routines2Ref,
+      emitEvent: () => undefined,
+    })
+    const routines2 = createRoutineService({
+      getDb: () => bots2.getDb(),
+      jobs: jobs2,
+      bots: {
+        deliverRoutineTrigger: (input) => bots2.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots2.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots2.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId) => bots2.cancelQueuedRoutinePrompts(bId, rId),
+        getBotName: (bId) => bots2.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => 'UTC',
+      now: () => nowMs + 1000,
+    })
+    routines2Ref = routines2
+    cleanups.push(() => {
+      jobs2.shutdown()
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+
+    // Even BEFORE starting, hasQueuedRoutinePrompt on non-live botA is true from durable inbox!
+    expect(bots2.hasQueuedRoutinePrompt(botA.id, manualRoutine.id)).toBe(true)
+
+    queues2.start()
+    routines2.reconcileOnStartup()
+    jobs2.start()
+
+    // Active mid-turn run on botB WAS marked interrupted & scheduled for retry.
+    const reconciledActive = bots2.getDb()!.getRoutineRun(activeRun.id)!
+    expect(reconciledActive.status).toBe('failed')
+    expect(reconciledActive.error).toBe('interrupted')
+
+    // Queued manual run on botA was NOT marked interrupted — it drained on startup and succeeded via complete_routine!
+    await vi.waitFor(() => {
+      const updated = bots2.getDb()!.getRoutineRun(queuedManualRun.id)
+      expect(updated?.status).toBe('succeeded')
+      expect(updated?.summary).toBe('Completed after restart')
+    })
+    expect(fake2.prompts.some((p) => p.sessionId === botA.id && p.message.includes('Check queued manual work'))).toBe(true)
+  })
+
+  it('blocks manual compaction and proactive idle compaction while durable inbox items are pending, and purges inbox + unlinked attachments on bot deletion', async () => {
+    const dir = await makeTempDir()
+    const compactCalls: string[] = []
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      getContextStats: () => ({ estimatedTokens: 150_000, alreadyCompacted: false, hasHistory: true }),
+      onCompact: async () => {
+        compactCalls.push('compact')
+        return { summary: 'ok', tokensBefore: 150_000 }
+      },
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Hold') await hold.promise
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: true, resumeCompactIdleMs: 10 },
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const bot1 = await bots1.api.create({ name: 'Compact Gated', about: '' })
+    const bot2 = await bots1.api.create({ name: 'Delete Purge', about: '' })
+    const attPath = path.join(dir, 'temp-note.txt')
+    await fs.writeFile(attPath, 'cleanup me', 'utf8')
+
+    await bots1.api.prompt(bot1.id, 'Hold')
+    await bots1.api.prompt(bot2.id, 'Hold')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(2))
+    await bots1.api.prompt(bot1.id, 'Queued on bot1')
+    await bots1.api.prompt(bot2.id, 'Queued on bot2', { attachments: [{ path: attPath }] })
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    // Launch 2 without starting queues2 yet (so bots are NOT live, but durable inbox has pending items).
+    const fake2 = createScriptedBackend({ models: [] })
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+
+    // Manual compact on non-live bot1 must be rejected because durable inbox has a pending item!
+    await expect(bots2.api.compact(bot1.id)).rejects.toThrow(/finish its current task before compacting/i)
+
+    // Deleting bot2 purges ALL of bot2's durable inbox items, leaving bot1's queued item untouched.
+    await bots2.api.delete(bot2.id)
+    expect(
+      queues2.peek(BOT_INBOX_QUEUE_NAME, { partitionKey: botInboxPartitionKey(bot2.id) }),
+    ).toHaveLength(0)
+    expect(
+      queues2.peek(BOT_INBOX_QUEUE_NAME, { state: 'queued', partitionKey: botInboxPartitionKey(bot1.id) }),
+    ).toHaveLength(1)
+  })
+
+  it('fails safely with clear errors and cleans up attachments when opengit.sqlite is degraded', async () => {
+    const dir = await makeTempDir()
+    // Corrupt opengit.sqlite so SharedOpengitDb enters degraded mode.
+    await fs.writeFile(path.join(dir, 'opengit.sqlite'), 'not a valid sqlite db')
+    const degradedDb = createSharedOpengitDb({
+      filePath: () => path.join(dir, 'opengit.sqlite'),
+      onAlert: () => undefined,
+    })
+    degradedDb.open()
+    expect(degradedDb.getDegraded()).not.toBeNull()
+
+    const queues = createQueuesService({ sharedDb: degradedDb, recordDeadLetterErrors: false })
+    queues.start()
+
+    const fake = createScriptedBackend()
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      queues,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues.shutdown()
+      bots.shutdown()
+      degradedDb.close()
+    })
+
+    const bot = await bots.api.create({ name: 'Degraded Inbox Bot', about: '' })
+    const notePath = path.join(dir, 'orphan-check.txt')
+    await fs.writeFile(notePath, 'hello', 'utf8')
+
+    // Reads degrade safely.
+    const list = await bots.api.list()
+    expect(list.bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
+    const detail = await bots.api.open(bot.id)
+    expect(detail.transcript.queued).toBeUndefined()
+    expect(bots.hasQueuedRoutinePrompt(bot.id, 'rtn-1')).toBe(false)
+
+    // Writes fail cleanly with degraded-mode error and leave zero orphaned attachments!
+    await expect(
+      bots.api.prompt(bot.id, 'Should fail', { attachments: [{ path: notePath }] }),
+    ).rejects.toThrow(/degraded mode|unavailable/i)
+    expect((await bots.api.listAttachments(bot.id)).attachments).toHaveLength(0)
+    expect(fake.prompts).toHaveLength(0)
+  })
+
+  it('formats queued origin labels and sanitizes queued items & blocked reasons for Remote Web', () => {
+    expect(formatQueuedOriginLabel(undefined)).toBe('You')
+    expect(formatQueuedOriginLabel({ kind: 'user' })).toBe('You')
+    expect(formatQueuedOriginLabel({ kind: 'bot', botId: 'bot-1', botName: 'Reviewer' })).toBe('Reviewer')
+    expect(
+      formatQueuedOriginLabel({ kind: 'system', source: 'routine', routineName: 'Morning Digest' }),
+    ).toBe('Routine · Morning Digest')
+    expect(
+      formatQueuedOriginLabel({ kind: 'system', source: 'background-job', label: 'Background jobs' }),
+    ).toBe('Background jobs')
+    expect(formatQueuedOriginLabel({ kind: 'system', label: 'Sub-bot Worker' })).toBe('Sub-bot Worker')
+
+    const origin: MessageOrigin = {
+      kind: 'system',
+      source: 'routine',
+      label: 'Routine /Users/alice/secret',
+      routineName: 'Sync /Users/alice/repo',
+    }
+    const sanitizedTranscript = sanitizeTranscriptForWeb(
+      {
+        items: [],
+        busy: false,
+        queued: [
+          {
+            id: 'q-1',
+            text: 'Run check',
+            origin,
+            createdAt: 1_700_000_000_000,
+            blockedReason: 'Failed reading /Users/alice/config.json',
+            lastError: 'ENOENT /Users/alice/file.txt',
+            attachments: [
+              {
+                name: 'report.txt',
+                path: '/Users/alice/bot/attachments/report.txt',
+                attachmentId: 'att-1',
+                attachmentKind: 'text',
+                sizeBytes: 42,
+              },
+            ],
+          },
+        ],
+      },
+      'bot-1',
+    )
+    const q = sanitizedTranscript.queued![0]
+    expect(q.blockedReason).not.toContain('/Users/alice')
+    expect(q.lastError).not.toContain('/Users/alice')
+    expect((q.origin as Extract<MessageOrigin, { kind: 'system' }>).routineName).not.toContain('/Users/alice')
+    expect(q.attachments![0].path).toBeUndefined()
+
+    const sanitizedEvent = sanitizeChatEventForWeb(
+      {
+        type: 'queued',
+        id: 'q-2',
+        text: 'Check',
+        origin,
+        blockedReason: 'Missing /Users/alice/model',
+      } as AgentChatEvent,
+      'bot-1',
+    )
+    expect(sanitizedEvent.type === 'queued' && sanitizedEvent.blockedReason).not.toContain('/Users/alice')
+
+    const sanitizedSummary = sanitizeBotSummaryForWeb({
+      id: 'bot-1',
+      name: 'Alpha',
+      parentBotId: null,
+      groupId: null,
+      about: '',
+      createdAt: 1,
+      updatedAt: 1,
+      model: null,
+      resolvedModel: null,
+      reasoningEffort: null,
+      settings: { showThinkingAndTools: false },
+      mcpServers: [],
+      homeDir: '/Users/alice/bots/bot-1',
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+      pinned: false,
+      avatarKind: 'emoji',
+      avatarColor: 'blue',
+      avatarEmoji: '🤖',
+      avatarImageVersion: null,
+      busy: false,
+      compacting: false,
+      waitingApproval: false,
+      queuedCount: 3,
+      queueBlockedReason: 'Blocked at /Users/alice/db',
+    })
+    expect(sanitizedSummary.queuedCount).toBe(3)
+    expect(sanitizedSummary.queueBlockedReason).not.toContain('/Users/alice')
+  })
+
+  it('preserves bot.command worktree cancellation alongside durable bot.inbox', async () => {
+    const dir = await makeTempDir()
+    const worktreeDir = path.join(dir, 'wt-feature')
+    await fs.mkdir(worktreeDir, { recursive: true })
+    const cmdHold = deferred<void>()
+    let cancelledSignal = false
+
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb.open()
+    const queues = createQueuesService({ sharedDb, recordDeadLetterErrors: false })
+    const jobs = createJobsService({ sharedDb })
+    const events = createEventBus({ sharedDb })
+    const fake = createScriptedBackend()
+    const bots = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      queues,
+      eventBus: events,
+      emitEvent: () => undefined,
+    })
+    const bgJobs = createBotBackgroundJobsService({
+      jobs,
+      queues,
+      getBotContext: (botId) => bots.getBotContext(botId),
+      deliverWake: (botId, items) => bots.deliverBackgroundJobWake(botId, items),
+      coalesceWindowMs: 0,
+      executor: async (input) => {
+        input.signal.addEventListener('abort', () => {
+          cancelledSignal = true
+          cmdHold.resolve()
+        })
+        await cmdHold.promise
+        throw new Error('aborted')
+      },
+    })
+    const catalog = new BotToolRegistry()
+    bgJobs.registerTools(catalog)
+    bgJobs.register()
+    queues.start()
+    jobs.start()
+    cleanups.push(() => {
+      bgJobs.shutdown()
+      jobs.shutdown()
+      queues.shutdown()
+      bots.shutdown()
+      events.dispose()
+      sharedDb.close()
+    })
+
+    const bot = await bots.api.create({ name: 'Worktree Bot', about: '' })
+    const runEntry = catalog.get('run_in_background')
+    if (!runEntry || runEntry.kind !== 'custom') throw new Error('Expected custom run_in_background tool')
+    const started = await runEntry.tool.handler(
+      { botId: bot.id, botName: bot.name, homeDir: bot.homeDir, profileIdentity: { profileId: 'p', profileName: 'P', authorName: 'A', email: 'a@b.c' }, emit: () => undefined },
+      { command: 'sleep 60', cwd: worktreeDir },
+    )
+    expect(started.isError).toBeFalsy()
+    await vi.waitFor(() => expect(jobs.list({ states: ['running'] })).toHaveLength(1))
+
+    const cancelledCount = bgJobs.cancelJobsForWorktree(worktreeDir)
+    expect(cancelledCount).toBe(1)
+    await vi.waitFor(() => expect(cancelledSignal).toBe(true))
+    // Wake arrives via bot.background.wake -> durable bot.inbox -> bot wakes with removal reason!
+    await vi.waitFor(() => expect(fake.prompts.some((p) => p.message.includes('Worktree removed'))).toBe(true))
+    expect(queues.stats(BOT_BACKGROUND_WAKE_QUEUE).dead).toBe(0)
+  })
+
+  it('persists queued message_bot prompts with attachments across restart without duplicate attachment copies', async () => {
+    const dir = await makeTempDir()
+    const holdTarget = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message === 'Target busy') await holdTarget.promise
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const catalog1 = new BotToolRegistry()
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      toolCatalog: catalog1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const sender = await bots1.api.create({ name: 'Sender Bot', about: '' })
+    const target = await bots1.api.create({ name: 'Target Bot', about: '' })
+    const sharedDoc = path.join(sender.homeDir, 'handoff.txt')
+    await fs.writeFile(sharedDoc, 'HANDOFF_SECRET_BODY_REBUILT_AT_DISPATCH', 'utf8')
+
+    await bots1.api.prompt(target.id, 'Target busy')
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+
+    const msgTool = catalog1.get('message_bot')
+    if (!msgTool || msgTool.kind !== 'custom') throw new Error('Expected custom message_bot tool')
+    const sendRes = await msgTool.tool.handler(
+      {
+        botId: sender.id,
+        botName: sender.name,
+        homeDir: sender.homeDir,
+        profileIdentity: { profileId: 'p', profileName: 'P', authorName: 'A', email: 'a@b.c' },
+        emit: () => undefined,
+      },
+      {
+        botId: target.id,
+        text: 'Please review handoff after restart',
+        attachments: [{ path: sharedDoc, store: true }],
+      },
+    )
+    expect(sendRes.isError).toBeFalsy()
+
+    // Verify no inline text body was persisted in opengit.sqlite.
+    const rawSql = openSqliteConnection(path.join(dir, 'opengit.sqlite'))
+    try {
+      const rows = rawSql
+        .prepare("SELECT payload FROM queue_messages WHERE queue = 'bot.inbox' AND state = 'queued'")
+        .all() as Array<{ payload: string }>
+      expect(rows).toHaveLength(1)
+      expect(rows[0].payload).not.toContain('HANDOFF_SECRET_BODY_REBUILT_AT_DISPATCH')
+    } finally {
+      rawSql.close()
+    }
+
+    const attCountBefore = (await bots1.api.listAttachments(target.id)).attachments.length
+    expect(attCountBefore).toBe(1)
+
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    holdTarget.resolve()
+
+    // Restart: message_bot prompt auto-drains with rebuilt inline content and origin attribution, zero duplicate attachments!
+    const fake2 = createScriptedBackend()
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    cleanups.push(() => {
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    await vi.waitFor(() => expect(fake2.prompts).toHaveLength(1))
+    expect(fake2.prompts[0].sessionId).toBe(target.id)
+    expect(fake2.prompts[0].message).toContain('Please review handoff after restart')
+    expect(fake2.prompts[0].message).toContain('HANDOFF_SECRET_BODY_REBUILT_AT_DISPATCH')
+    expect(fake2.prompts[0].message).toContain('Sender Bot')
+    expect((await bots2.api.listAttachments(target.id)).attachments).toHaveLength(attCountBefore)
+  })
+
+  it('allows removeQueued on a non-live blocked bot, cleans newly created unlinked attachments without deleting deduped ones, and cancels queued routine runs', async () => {
+    const dir = await makeTempDir()
+    const hold = deferred<void>()
+    const fake1 = createScriptedBackend({
+      onPrompt: async ({ message, emit }) => {
+        if (message.includes('Busy')) await hold.promise
+        emit({ type: 'text', delta: 'ok' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const jobs1 = createJobsService({ sharedDb: sharedDb1 })
+    let routines1Ref: ReturnType<typeof createRoutineService> | null = null
+    const bots1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dir,
+      queues: queues1,
+      getRoutineService: () => routines1Ref,
+      emitEvent: () => undefined,
+    })
+    const routines1 = createRoutineService({
+      getDb: () => bots1.getDb(),
+      jobs: jobs1,
+      bots: {
+        deliverRoutineTrigger: (input) => bots1.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots1.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots1.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId) => bots1.cancelQueuedRoutinePrompts(bId, rId),
+        getBotName: (bId) => bots1.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => 'UTC',
+    })
+    routines1Ref = routines1
+    queues1.start()
+    jobs1.start()
+
+    const bot = await bots1.api.create({ name: 'NonLive Remove Bot', about: '' })
+    const preexistingFile = path.join(dir, 'preexisting.txt')
+    const newOnlyFile = path.join(dir, 'new-only.txt')
+    await fs.writeFile(preexistingFile, 'already linked file content', 'utf8')
+    await fs.writeFile(newOnlyFile, 'newly attached file content', 'utf8')
+
+    // Turn 1 links preexistingFile.
+    await bots1.api.prompt(bot.id, 'Busy', { attachments: [{ path: preexistingFile }] })
+    await vi.waitFor(() => expect(fake1.prompts).toHaveLength(1))
+
+    // Queue a user prompt referencing BOTH preexistingFile (deduped) and newOnlyFile (newly created).
+    await bots1.api.prompt(bot.id, 'Remove me', {
+      attachments: [{ path: preexistingFile }, { path: newOnlyFile }],
+    })
+    // Also queue a manual routine trigger.
+    const { routine } = routines1.createRoutine(bot.id, {
+      name: 'Cancellable Routine',
+      instructions: 'Do check',
+      schedule: { kind: 'once', at: new Date(Date.now() + 3_600_000).toISOString() },
+    })
+    const { run: queuedRun } = await routines1.runRoutineNow(bot.id, routine.id)
+
+    jobs1.shutdown()
+    queues1.shutdown()
+    bots1.shutdown()
+    sharedDb1.close()
+    hold.resolve()
+
+    // Launch 2 with NO models -> bot stays non-live & blocked!
+    const fake2 = createScriptedBackend({ models: [] })
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const jobs2 = createJobsService({ sharedDb: sharedDb2 })
+    let routines2Ref: ReturnType<typeof createRoutineService> | null = null
+    const events2: Array<{ botId: string; event: AgentChatEvent }> = []
+    const bots2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dir,
+      queues: queues2,
+      getRoutineService: () => routines2Ref,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') events2.push(payload as AppEvents['bots:event'])
+      },
+    })
+    const routines2 = createRoutineService({
+      getDb: () => bots2.getDb(),
+      jobs: jobs2,
+      bots: {
+        deliverRoutineTrigger: (input) => bots2.deliverRoutineTrigger(input),
+        hasQueuedRoutinePrompt: (bId, rId) => bots2.hasQueuedRoutinePrompt(bId, rId),
+        hasPendingRoutineRun: (runId) => bots2.hasPendingRoutineRun(runId),
+        cancelQueuedRoutinePrompts: (bId, rId) => bots2.cancelQueuedRoutinePrompts(bId, rId),
+        getBotName: (bId) => bots2.getBotContext(bId)?.botName ?? null,
+      },
+      getTimezone: () => 'UTC',
+    })
+    routines2Ref = routines2
+    cleanups.push(() => {
+      jobs2.shutdown()
+      queues2.shutdown()
+      bots2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+    routines2.reconcileOnStartup()
+    jobs2.start()
+
+    const detail = await bots2.api.open(bot.id)
+    expect(detail.transcript.queued).toHaveLength(2)
+    const userQueued = detail.transcript.queued!.find((q) => q.text === 'Remove me')!
+    const routineQueued = detail.transcript.queued!.find((q) => q.origin?.kind === 'system' && q.origin.source === 'routine')!
+
+    // Remove the queued user prompt while bot is NOT live.
+    await bots2.api.removeQueued(bot.id, userQueued.id)
+    expect(events2.some((e) => e.botId === bot.id && e.event.type === 'queued_removed' && e.event.id === userQueued.id)).toBe(true)
+
+    // Newly created unlinked attachment is deleted; pre-existing deduped attachment remains intact!
+    await vi.waitFor(async () => {
+      const remainingAtts = (await bots2.api.listAttachments(bot.id)).attachments
+      expect(remainingAtts.map((a) => a.originalName)).toEqual(['preexisting.txt'])
+    })
+
+    // Remove the queued routine item -> routine run is finalized as cancelled!
+    await bots2.api.removeQueued(bot.id, routineQueued.id)
+    expect(bots2.getDb()!.getRoutineRun(queuedRun.id)?.status).toBe('cancelled')
+    expect((await bots2.api.open(bot.id)).transcript.queued).toBeUndefined()
+    expect((await bots2.api.list()).bots.find((b) => b.id === bot.id)?.queuedCount).toBe(0)
+  })
+})

@@ -66,6 +66,11 @@ export interface RoutineTriggerDispatchInput {
   runId: string
   text: string
   origin: Extract<MessageOrigin, { kind: 'system' }>
+  attempt?: number
+  maxAttempts?: number
+  scheduledFor?: number
+  triggerKind?: RoutineTriggerKind
+  scheduleRevisionAtStart?: number
 }
 
 export type RoutineTriggerDispatchResult =
@@ -82,6 +87,10 @@ export interface RoutineTurnSettlement {
 export interface RoutineBotBridge {
   deliverRoutineTrigger(input: RoutineTriggerDispatchInput): Promise<RoutineTriggerDispatchResult>
   hasQueuedRoutinePrompt(botId: string, routineId: string): boolean
+  /** True when `runId` still has an undispatched durable trigger queued in `bot.inbox`. */
+  hasPendingRoutineRun?(runId: string): boolean
+  /** Cancel any still-queued durable inbox triggers for a deleted routine. */
+  cancelQueuedRoutinePrompts?(botId: string, routineId: string): void
   getBotName?(botId: string): string | null
 }
 
@@ -431,6 +440,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       runId: run.id,
       text: promptText,
       origin,
+      attempt: run.attempt,
+      maxAttempts: run.maxAttempts,
+      scheduledFor: run.scheduledFor,
+      triggerKind: run.triggerKind,
+      scheduleRevisionAtStart: routine.scheduleRevision,
     })
 
     if (result.status !== 'dispatched' && result.status !== 'queued') {
@@ -748,9 +762,33 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     const retryScheduledRoutines = new Set<string>()
 
     // 1. Recover runs left 'running' from a previous process.
+    //    Runs still queued in the durable `bot.inbox` (not yet dispatched to an active turn)
+    //    stay pending and are re-registered in `inFlightRuns` so startup auto-drain executes
+    //    them cleanly rather than marking them interrupted.
     const orphanedRuns = db.listRunningRoutineRuns()
     for (const run of orphanedRuns) {
       if (inFlightRuns.has(run.id)) continue
+      const routine = db.getRoutine(run.routineId)
+      if (options.bots.hasPendingRoutineRun?.(run.id)) {
+        if (routine) {
+          inFlightRuns.set(run.id, {
+            runId: run.id,
+            routineId: routine.id,
+            botId: routine.botId,
+            attempt: run.attempt,
+            maxAttempts: run.maxAttempts,
+            triggerKind: run.triggerKind,
+            scheduleRevisionAtStart: routine.scheduleRevision,
+            reported: null,
+          })
+          affectedBots.add(routine.botId)
+          if (run.triggerKind !== 'manual') {
+            retryScheduledRoutines.add(routine.id)
+          }
+        }
+        continue
+      }
+
       const updatedRun =
         db.updateRoutineRun(run.id, {
           status: 'failed',
@@ -759,7 +797,6 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           finishedAt: nowMs,
         }) ?? run
 
-      const routine = db.getRoutine(run.routineId)
       if (!routine) continue
       affectedBots.add(routine.botId)
 
@@ -1249,6 +1286,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       throw new Error(`Routine "${routineId}" was not found for this bot.`)
     }
     cancelFireJob(routineId)
+    options.bots.cancelQueuedRoutinePrompts?.(botId, routineId)
     db.deleteRoutine(routineId)
     if (actor === 'user') {
       recordUserRoutineActivity(botId, 'Routine deleted', existing.name)

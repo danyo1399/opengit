@@ -96,6 +96,7 @@ export interface QueueStats {
 /** Filter options for inspecting messages in a queue. */
 export interface QueuePeekOptions {
   state?: QueueMessageState | readonly QueueMessageState[]
+  partitionKey?: string | null
   limit?: number
 }
 

@@ -903,6 +903,7 @@ export interface BotsDb {
   deleteBot(id: string): boolean
   insertMessage(botId: string, item: AgentTranscriptItem, at: number): number
   updateMessage(messageId: number, item: AgentTranscriptItem, at: number): void
+  findMessageByInboxId(botId: string, inboxMessageId: string): number | null
   listMessages(botId: string): BotMessageRow[]
   searchMessages(botId: string, options: BotMessageSearchOptions): BotMessageSearchHit[]
   readMessage(botId: string, messageId: number): BotReadableMessage | null
@@ -1872,6 +1873,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListMessages = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC',
   )
+  const stmtFindMessageByInboxId = db.prepare(
+    "SELECT id FROM bot_messages WHERE bot_id = ? AND json_extract(payload, '$.inboxMessageId') = ? LIMIT 1",
+  )
   const stmtListMessagesForDelete = db.prepare('SELECT id, search_text FROM bot_messages WHERE bot_id = ?')
   const stmtGetMessageForBot = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
@@ -2605,6 +2609,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     },
     listMessages(botId) {
       return stmtListMessages.all(botId).map(rowToMessageRow)
+    },
+    findMessageByInboxId(botId, inboxMessageId) {
+      const trimmed = inboxMessageId.trim()
+      if (!trimmed) return null
+      const row = stmtFindMessageByInboxId.get(botId, trimmed)
+      return row && typeof row.id === 'number' ? row.id : row?.id !== undefined ? Number(row.id) : null
     },
     searchMessages(botId, options) {
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)))

@@ -16,6 +16,21 @@ import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
 
+export {
+  BOT_INBOX_PAYLOAD_VERSION,
+  BOT_INBOX_QUEUE_NAME,
+  botInboxPartitionKey,
+  formatQueuedOriginLabel,
+  inboxPromptKindFromOrigin,
+  isBotInboxItem,
+  parseBotInboxPartitionKey,
+  type BotInboxAttachmentRef,
+  type BotInboxBackgroundWakeItem,
+  type BotInboxItem,
+  type BotInboxPromptKind,
+  type BotInboxRoutineMeta,
+} from './botInbox'
+
 export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
 
 export type BotAttachmentKind = AgentAttachmentKind
@@ -963,6 +978,10 @@ export interface BotSummary {
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
+  /** Count of pending durable inbox items (`queued` + active `steering`) for this bot. */
+  queuedCount?: number
+  /** Visible blocked reason when durable inbox items cannot currently drain (e.g. no AI model configured). */
+  queueBlockedReason?: string | null
 }
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60

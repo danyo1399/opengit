@@ -243,9 +243,12 @@ export function remoteWebBotAvatarUrl(botId: string, version: string): string {
 
 /** Strip local filesystem paths (`homeDir`, `piSessionFile`) from a `BotSummary` for remote web clients. */
 export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
-  const { homeDir: _homeDir, piSessionFile, ...rest } = bot
+  const { homeDir: _homeDir, piSessionFile, queueBlockedReason, ...rest } = bot
   return {
     ...rest,
+    ...(queueBlockedReason !== undefined
+      ? { queueBlockedReason: queueBlockedReason ? stripLocalPathsFromText(queueBlockedReason) : queueBlockedReason }
+      : {}),
     hasSession: Boolean(piSessionFile),
   }
 }
@@ -342,10 +345,28 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
 }
 
 function sanitizeQueuedMessageForWeb(item: AgentQueuedMessage, botId: string): AgentQueuedMessage {
-  if (!item.attachments?.length) return item
+  const nextOrigin = sanitizeMessageOriginForWeb(item.origin)
+  const nextAttachments = item.attachments?.length
+    ? item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+    : item.attachments
+  const nextBlockedReason =
+    typeof item.blockedReason === 'string' ? stripLocalPathsFromText(item.blockedReason) : item.blockedReason
+  const nextLastError =
+    typeof item.lastError === 'string' ? stripLocalPathsFromText(item.lastError) : item.lastError
+  if (
+    nextOrigin === item.origin &&
+    nextAttachments === item.attachments &&
+    nextBlockedReason === item.blockedReason &&
+    nextLastError === item.lastError
+  ) {
+    return item
+  }
   return {
     ...item,
-    attachments: item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),
+    ...(nextOrigin ? { origin: nextOrigin } : {}),
+    ...(nextAttachments ? { attachments: nextAttachments } : {}),
+    ...(nextBlockedReason !== undefined ? { blockedReason: nextBlockedReason } : {}),
+    ...(nextLastError !== undefined ? { lastError: nextLastError } : {}),
   }
 }
 
@@ -376,7 +397,32 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
     }
     return event
   }
-  if ((event.type === 'queued' || event.type === 'message_end') && event.attachments?.length) {
+  if (event.type === 'queued') {
+    const nextOrigin = sanitizeMessageOriginForWeb(event.origin)
+    const nextAttachments = event.attachments?.length
+      ? event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+      : event.attachments
+    const nextBlockedReason =
+      typeof event.blockedReason === 'string' ? stripLocalPathsFromText(event.blockedReason) : event.blockedReason
+    const nextLastError =
+      typeof event.lastError === 'string' ? stripLocalPathsFromText(event.lastError) : event.lastError
+    if (
+      nextOrigin !== event.origin ||
+      nextAttachments !== event.attachments ||
+      nextBlockedReason !== event.blockedReason ||
+      nextLastError !== event.lastError
+    ) {
+      return {
+        ...event,
+        ...(nextOrigin ? { origin: nextOrigin } : {}),
+        ...(nextAttachments ? { attachments: nextAttachments } : {}),
+        ...(nextBlockedReason !== undefined ? { blockedReason: nextBlockedReason } : {}),
+        ...(nextLastError !== undefined ? { lastError: nextLastError } : {}),
+      }
+    }
+    return event
+  }
+  if (event.type === 'message_end' && event.attachments?.length) {
     return {
       ...event,
       attachments: event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId)),

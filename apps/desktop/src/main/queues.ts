@@ -33,7 +33,9 @@ import {
   type QueueChangeListener,
   type QueueCore,
   type QueuePruneResult,
+  type QueueQueuedMessagePatch,
   type QueueRecoveryResult,
+  type QueueReleaseSingleClaimOptions,
   type QueueRetentionOptions,
   type QueueTimerHandle,
   type QueueTimers,
@@ -58,6 +60,8 @@ export interface QueueConsumeContext {
   nack(options?: QueueNackOptions): void
   /** Explicitly ack the message early. Subsequent handler return will not double-ack. */
   ack(): boolean
+  /** Release the claim back to `queued` (optionally without consuming an attempt or with updated payload). Suppresses auto-ack. */
+  release<TNext = unknown>(options?: Omit<QueueReleaseSingleClaimOptions<TNext>, 'claimedBy'>): boolean
 }
 
 export type QueueConsumerHandler<TPayload = unknown> = (
@@ -78,6 +82,8 @@ export interface QueueConsumeOptions<TPayload = unknown> {
   autoExtendLease?: boolean
   /** Explicit heartbeat interval in milliseconds (implies automatic lease renewal). */
   heartbeatMs?: number
+  /** Optional dynamic provider of partition keys currently busy/blocked that must be skipped during claim. */
+  getExcludedPartitions?: () => ReadonlySet<string> | readonly string[]
   /** Invoked when a message for this queue transitions to `dead`. */
   onDead?: (message: QueueMessage<TPayload>, error: unknown) => void | Promise<void>
 }
@@ -166,6 +172,35 @@ export interface QueuesService {
   cancel(queue: string, id: string): boolean
   /** Delete messages in `queue` (all states or only the given state(s)). Returns deleted count. */
   purge(queue: string, state?: QueueMessageState | readonly QueueMessageState[]): number
+  /** Delete messages in `(queue, partitionKey)` and return the deleted records. */
+  purgePartition<TPayload = unknown>(
+    queue: string,
+    partitionKey: string,
+    state?: QueueMessageState | readonly QueueMessageState[],
+  ): QueueMessage<TPayload>[]
+  /** Count messages per `partitionKey` in `queue` (degrades safely to an empty map). */
+  countByPartition(queue: string, state?: QueueMessageState | readonly QueueMessageState[]): Map<string, number>
+  /** Atomically update a `queued` message's payload/priority/availableAt inside a transaction. */
+  updateQueuedMessage<TPayload = unknown>(
+    queue: string,
+    id: string,
+    updater: (current: QueueMessage<TPayload>) => QueueQueuedMessagePatch<TPayload> | null,
+  ): QueueMessage<TPayload> | null
+  /** Claim a specific `queued` message by ID using a service-owned claim token (released automatically on shutdown). */
+  claimById<TPayload = unknown>(
+    queue: string,
+    id: string,
+    options?: { leaseMs?: number; workerId?: string },
+  ): QueueMessage<TPayload> | null
+  /** Acknowledge a claimed message by ID and wake waiting consumers for its queue. */
+  ack<TPayload = unknown>(id: string, options?: { claimedBy?: string }): QueueMessage<TPayload> | null
+  /** Release a single claimed message back to `queued` and wake waiting consumers for its queue. */
+  releaseClaim<TPayload = unknown>(
+    id: string,
+    options?: QueueReleaseSingleClaimOptions<TPayload>,
+  ): QueueMessage<TPayload> | null
+  /** Wake registered consumers for `queue` (e.g. after a busy partition becomes idle). */
+  notify(queue: string): void
   /** Run retention pruning for terminal (`acked`/`dead`) messages immediately. */
   pruneRetention(options?: QueueRetentionOptions): QueuePruneResult
   /** Manually pump consumers for a specific queue or all registered queues. */
@@ -537,11 +572,19 @@ export function createQueuesService(options: CreateQueuesServiceOptions): Queues
         claimBatch: (limit) => {
           const activeCore = tryGetCore()
           if (!activeCore || shutDown) return []
+          const rawExcluded = consumeOptions.getExcludedPartitions?.()
+          const excludePartitions =
+            rawExcluded === undefined
+              ? undefined
+              : Array.isArray(rawExcluded)
+                ? rawExcluded
+                : [...rawExcluded]
           const claimed = activeCore.claim<TPayload>({
             queue: normalizedQueue,
             limit,
             leaseMs,
             workerId,
+            ...(excludePartitions && excludePartitions.length > 0 ? { excludePartitions } : {}),
           })
           for (const msg of claimed) {
             if (msg.claimedBy) activeClaimTokens.add(msg.claimedBy)
@@ -607,6 +650,13 @@ export function createQueuesService(options: CreateQueuesServiceOptions): Queues
               const activeCore = tryGetCore()
               if (!activeCore || shutDown) return false
               return activeCore.ack(message.id, { claimedBy }) !== null
+            },
+            release<TNext = unknown>(releaseOptions?: Omit<QueueReleaseSingleClaimOptions<TNext>, 'claimedBy'>): boolean {
+              if (settled) return false
+              settled = true
+              const activeCore = tryGetCore()
+              if (!activeCore || shutDown) return false
+              return activeCore.releaseClaim<TNext>(message.id, { ...releaseOptions, claimedBy }) !== null
             },
           }
 
@@ -743,6 +793,72 @@ export function createQueuesService(options: CreateQueuesServiceOptions): Queues
     purge(queue: string, state?: QueueMessageState | readonly QueueMessageState[]): number {
       const activeCore = requireCoreForWrite()
       return activeCore.purge(queue, state)
+    },
+
+    purgePartition<TPayload = unknown>(
+      queue: string,
+      partitionKey: string,
+      state?: QueueMessageState | readonly QueueMessageState[],
+    ): QueueMessage<TPayload>[] {
+      const activeCore = requireCoreForWrite()
+      return activeCore.purgePartition<TPayload>(queue, partitionKey, state)
+    },
+
+    countByPartition(
+      queue: string,
+      state?: QueueMessageState | readonly QueueMessageState[],
+    ): Map<string, number> {
+      const normalizedQueue = queue.trim()
+      if (!normalizedQueue) return new Map()
+      const activeCore = tryGetCore()
+      if (!activeCore) return new Map()
+      return activeCore.countByPartition(normalizedQueue, state)
+    },
+
+    updateQueuedMessage<TPayload = unknown>(
+      queue: string,
+      id: string,
+      updater: (current: QueueMessage<TPayload>) => QueueQueuedMessagePatch<TPayload> | null,
+    ): QueueMessage<TPayload> | null {
+      const activeCore = requireCoreForWrite()
+      const updated = activeCore.updateQueuedMessage<TPayload>(queue, id, updater)
+      if (updated) notifyQueue(updated.queue)
+      return updated
+    },
+
+    claimById<TPayload = unknown>(
+      queue: string,
+      id: string,
+      claimOptions?: { leaseMs?: number; workerId?: string },
+    ): QueueMessage<TPayload> | null {
+      const activeCore = requireCoreForWrite()
+      const suffix = claimOptions?.workerId?.trim() || 'direct'
+      return activeCore.claimById<TPayload>(queue, id, {
+        leaseMs: claimOptions?.leaseMs ?? defaultLeaseMs,
+        workerId: `${instancePrefix}:${suffix}`,
+      })
+    },
+
+    ack<TPayload = unknown>(id: string, ackOptions?: { claimedBy?: string }): QueueMessage<TPayload> | null {
+      const activeCore = requireCoreForWrite()
+      const acked = activeCore.ack<TPayload>(id, ackOptions)
+      if (acked) notifyQueue(acked.queue)
+      return acked
+    },
+
+    releaseClaim<TPayload = unknown>(
+      id: string,
+      releaseOptions?: QueueReleaseSingleClaimOptions<TPayload>,
+    ): QueueMessage<TPayload> | null {
+      const activeCore = requireCoreForWrite()
+      const released = activeCore.releaseClaim<TPayload>(id, releaseOptions)
+      if (released) notifyQueue(released.queue)
+      return released
+    },
+
+    notify(queue: string): void {
+      const normalized = queue.trim()
+      if (normalized) notifyQueue(normalized)
     },
 
     pruneRetention(pruneOptions?: QueueRetentionOptions): QueuePruneResult {

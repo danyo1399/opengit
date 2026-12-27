@@ -2,15 +2,15 @@
 status: implemented
 tags: ["#app", "#queues", "#sqlite", "#migrations", "#profiles", "#retention"]
 created: 2026-12-25
-updated: 2026-12-25
-related: [docs/specs/app/sqlite-migrations.md, docs/specs/cli-agent-event-persistence.md]
+updated: 2026-12-27
+related: [docs/specs/app/sqlite-migrations.md, docs/specs/cli-agent-event-persistence.md, docs/specs/bots/bots.md]
 ---
 
 # Durable queue core and message queues service
 
 ## Context
 
-Background jobs, durable code-mode workflows, and future message-driven features (such as durable bot prompt/steer inboxes, workflow signals, and event-triggered work) all require crash-safe scheduling, visibility leases, retries with backoff, deduplication, mutual exclusion, and per-key FIFO ordering. Implementing ad-hoc in-memory queues and timers per feature loses pending work across restarts and duplicates fragile lease/claim logic.
+Background jobs, durable code-mode workflows, durable per-bot prompt/steer inboxes (`bot.inbox`), and future message-driven features (such as workflow signals and event-triggered work) all require crash-safe scheduling, visibility leases, retries with backoff, deduplication, mutual exclusion, and per-key FIFO ordering. Implementing ad-hoc in-memory queues and timers per feature loses pending work across restarts and duplicates fragile lease/claim logic.
 
 This spec defines the shared SQLite-backed durable queue core and the named message queues service in each profile's `opengit.sqlite` database, establishing the foundation layer for the event bus, background jobs, and durable workflow engine.
 
@@ -22,9 +22,9 @@ This spec defines the shared SQLite-backed durable queue core and the named mess
 
 ## Non-goals
 
-- Providing a dedicated Queue Management UI in v1 (future views consume the read-only stats/peek diagnostics; background jobs and workflows provide their own UIs).
+- Providing a dedicated Queue Management UI in v1 (future views consume the read-only stats/peek diagnostics; background jobs, workflows, and bot chats provide their own UIs).
 - Implementing the publish/subscribe event bus, background jobs service, or workflow runtime (those build on this foundation in separate issues).
-- Migrating existing in-memory feature queues (such as bot prompt/steer queues or attachment processing) to message queues in this change.
+- Migrating non-inbox in-memory processing (such as background attachment extraction) to message queues in this change (per-bot prompt/steer inboxes are now migrated onto `bot.inbox`; see `docs/specs/bots/bots.md`).
 - Supporting multi-process distributed workers across machines (opengit enforces a single application instance per profile).
 
 ## Functional requirements
@@ -40,7 +40,7 @@ This spec defines the shared SQLite-backed durable queue core and the named mess
 - **FR-9** — Queue startup must follow a two-phase lifecycle: consumers registered before start must not claim messages until startup runs; startup must recover all prior `claimed` rows from an ungraceful exit (requeuing those with `attempts < maxAttempts` and dead-lettering those with `attempts >= maxAttempts` to prevent crash loops) before claiming resumes.
 - **FR-10** — Graceful shutdown must immediately stop claiming new messages, cancel pending wake-up and retention timers, signal in-flight handlers to abort, and release in-flight claims back to `queued` with cleared lease and owner fields so work resumes cleanly on the next launch.
 - **FR-11** — Consumers must wake via event-driven triggers (on enqueue, on completion/ack/nack, at the earliest future `available_at`, and at the earliest claimed `lease_until`) without busy polling; idle queues must hold zero armed timers.
-- **FR-12** — Callers must be able to inspect queue health via `stats` (counts for `queued`, `ready`, `delayed`, `claimed`, `acked`, `dead`, plus oldest queued and next available timestamps) and `peek` (with optional state filter and limit), cancel a single `queued` message (rejecting `claimed`, `acked`, or `dead` messages), and purge messages in a queue (all states or selected states).
+- **FR-12** — Callers must be able to inspect queue health via `stats` (counts for `queued`, `ready`, `delayed`, `claimed`, `acked`, `dead`, plus oldest queued and next available timestamps) and `peek` (with optional state, `partitionKey`, and limit filters), query per-partition active message counts, cancel a single `queued` message (rejecting `claimed`, `acked`, or `dead` messages), atomically update a `queued` message's payload or schedule, claim or release individual claims without consuming retry attempts for non-failure gating, and purge messages in a queue or partition (all states or selected states).
 - **FR-13** — Retention pruning must delete terminal (`acked` and `dead`) messages older than the configured age limit (default 7 days) and trim excess terminal messages beyond the per-queue cap (default newest 500 per queue), while never pruning active (`queued` or `claimed`) messages.
 - **FR-14** — Queue state transitions must emit structured change events to registered listeners (and an optional event-bus bridge on topic `queue.message`) with listener error isolation, and dead-lettered messages must be recorded in the Application activity log with redacted error details.
 - **FR-15** — When `opengit.sqlite` enters degraded mode, queue startup and read operations must fail safely without crashing the application, and write operations must reject with a clear degraded-mode error.

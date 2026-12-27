@@ -642,6 +642,32 @@ export interface QueueClaimOptions {
   leaseMs?: number
   /** Worker identifier prefix stored in `claimed_by`. */
   workerId?: string
+  /** Optional partition keys currently busy/blocked that must be skipped during claim. */
+  excludePartitions?: readonly string[]
+}
+
+export interface QueueClaimByIdOptions {
+  /** Visibility timeout in milliseconds (default: 30000). */
+  leaseMs?: number
+  /** Worker identifier prefix stored in `claimed_by`. */
+  workerId?: string
+}
+
+export interface QueueReleaseSingleClaimOptions<TPayload = unknown> {
+  /** Optional fencing token matching `claimed_by`. */
+  claimedBy?: string
+  /** When true, decrements `attempts` back by 1 (floored at 0) so non-failure releases do not consume retries. */
+  decrementAttempt?: boolean
+  /** Optional override for `available_at` (e.g. front-of-partition promotion). Defaults to preserving current `available_at`. */
+  availableAt?: number
+  /** Optional updated JSON-serializable payload to persist alongside the release. */
+  payload?: TPayload
+}
+
+export interface QueueQueuedMessagePatch<TPayload = unknown> {
+  payload?: TPayload
+  priority?: number
+  availableAt?: number
 }
 
 export interface QueueCoreNackOptions extends QueueNackOptions {
@@ -700,11 +726,27 @@ export interface CreateQueueCoreOptions {
 export interface QueueCore {
   enqueue<TPayload = unknown>(input: QueueEnqueueInput<TPayload>): QueueEnqueueResult<TPayload>
   claim<TPayload = unknown>(options: QueueClaimOptions): QueueMessage<TPayload>[]
+  claimById<TPayload = unknown>(queue: string, id: string, options?: QueueClaimByIdOptions): QueueMessage<TPayload> | null
   extendLease(id: string, leaseMs: number, options?: { claimedBy?: string }): boolean
   ack<TPayload = unknown>(id: string, options?: { claimedBy?: string }): QueueMessage<TPayload> | null
   nack<TPayload = unknown>(id: string, options?: QueueCoreNackOptions): QueueMessage<TPayload> | null
+  releaseClaim<TPayload = unknown>(
+    id: string,
+    options?: QueueReleaseSingleClaimOptions<TPayload>,
+  ): QueueMessage<TPayload> | null
+  updateQueuedMessage<TPayload = unknown>(
+    queue: string,
+    id: string,
+    updater: (current: QueueMessage<TPayload>) => QueueQueuedMessagePatch<TPayload> | null,
+  ): QueueMessage<TPayload> | null
   cancel(queue: string, id: string): boolean
   purge(queue: string, state?: QueueMessageState | readonly QueueMessageState[]): number
+  purgePartition<TPayload = unknown>(
+    queue: string,
+    partitionKey: string,
+    state?: QueueMessageState | readonly QueueMessageState[],
+  ): QueueMessage<TPayload>[]
+  countByPartition(queue: string, state?: QueueMessageState | readonly QueueMessageState[]): Map<string, number>
   reclaimExpired(queue?: string): QueueRecoveryResult
   recoverOnStartup(queue?: string): QueueRecoveryResult
   releaseClaims(options?: QueueReleaseClaimsOptions): QueueMessage[]
@@ -1127,9 +1169,60 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
           }
 
           // 2. Claim up to `limit` eligible messages respecting priority, partition FIFO, and mutex exclusion.
+          const excluded =
+            claimOptions.excludePartitions && claimOptions.excludePartitions.length > 0
+              ? [...new Set(claimOptions.excludePartitions.map((k) => k.trim()).filter(Boolean))]
+              : []
+          const selectExcludedStmt =
+            excluded.length > 0
+              ? db.prepare(`
+                SELECT m.*
+                FROM ${T} m
+                WHERE m.${C.queue} = ?
+                  AND m.${C.state} = ?
+                  AND m.${C.availableAt} <= ?
+                  AND (m.${C.partitionKey} IS NULL OR m.${C.partitionKey} NOT IN (${excluded.map(() => '?').join(', ')}))
+                  AND (
+                    m.${C.mutexKey} IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1 FROM ${T} c
+                      WHERE c.${C.queue} = m.${C.queue}
+                        AND c.${C.mutexKey} = m.${C.mutexKey}
+                        AND c.${C.state} = ?
+                    )
+                  )
+                  AND (
+                    m.${C.partitionKey} IS NULL
+                    OR (
+                      NOT EXISTS (
+                        SELECT 1 FROM ${T} pc
+                        WHERE pc.${C.queue} = m.${C.queue}
+                          AND pc.${C.partitionKey} = m.${C.partitionKey}
+                          AND pc.${C.state} = ?
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM ${T} pe
+                        WHERE pe.${C.queue} = m.${C.queue}
+                          AND pe.${C.partitionKey} = m.${C.partitionKey}
+                          AND pe.${C.state} = ?
+                          AND pe.${C.availableAt} <= ?
+                          AND (
+                            pe.${C.availableAt} < m.${C.availableAt}
+                            OR (pe.${C.availableAt} = m.${C.availableAt} AND pe.${C.id} < m.${C.id})
+                          )
+                      )
+                    )
+                  )
+                ORDER BY m.${C.priority} DESC, m.${C.availableAt} ASC, m.${C.id} ASC
+                LIMIT 1
+              `)
+              : null
+
           const batch: QueueMessage<TPayload>[] = []
           for (let i = 0; i < limit; i++) {
-            const candidate = stmtSelectNextClaimable.get(queue, S.queued, at, S.claimed, S.claimed, S.queued, at)
+            const candidate = selectExcludedStmt
+              ? selectExcludedStmt.get(queue, S.queued, at, ...excluded, S.claimed, S.claimed, S.queued, at)
+              : stmtSelectNextClaimable.get(queue, S.queued, at, S.claimed, S.claimed, S.queued, at)
             if (!candidate) break
 
             const candidateId = String(candidate[C.id])
@@ -1146,6 +1239,43 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
             events.push(makeEvent('claimed', msg, S.queued, at))
           }
           return batch
+        },
+        'IMMEDIATE',
+      )
+
+      emitEvents(events)
+      return claimed
+    },
+
+    claimById<TPayload = unknown>(
+      queue: string,
+      id: string,
+      claimByIdOptions: QueueClaimByIdOptions = {},
+    ): QueueMessage<TPayload> | null {
+      const safeQueue = normalizeQueueName(queue)
+      const leaseMs =
+        claimByIdOptions.leaseMs !== undefined && Number.isFinite(claimByIdOptions.leaseMs) && claimByIdOptions.leaseMs >= 1
+          ? Math.floor(claimByIdOptions.leaseMs)
+          : defaultLeaseMs
+      const workerPrefix = claimByIdOptions.workerId?.trim() || 'worker'
+      const at = now()
+      const events: QueueMessageChangeEvent[] = []
+
+      const claimed = withTransaction(
+        db,
+        (): QueueMessage<TPayload> | null => {
+          const existing = stmtSelectQueuedForCancel.get(safeQueue, id, S.queued)
+          if (!existing) return null
+          claimSeq += 1
+          const claimToken = `${workerPrefix}:${claimSeq}`
+          const leaseUntil = at + leaseMs
+          const res = stmtMarkClaimed.run(S.claimed, leaseUntil, claimToken, at, id, S.queued)
+          if (Number(res.changes) === 0) return null
+          const updatedRow = stmtSelectById.get(id)
+          if (!updatedRow) return null
+          const msg = rowToMessage<TPayload>(updatedRow)
+          events.push(makeEvent('claimed', msg, S.queued, at))
+          return msg
         },
         'IMMEDIATE',
       )
@@ -1254,6 +1384,111 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
       return message
     },
 
+    releaseClaim<TPayload = unknown>(
+      id: string,
+      releaseOptions: QueueReleaseSingleClaimOptions<TPayload> = {},
+    ): QueueMessage<TPayload> | null {
+      const at = now()
+      const events: QueueMessageChangeEvent[] = []
+
+      const released = withTransaction(
+        db,
+        (): QueueMessage<TPayload> | null => {
+          const row = stmtSelectById.get(id)
+          if (!row) return null
+          const current = rowToMessage<TPayload>(row)
+          if (current.state !== S.claimed) return null
+          if (releaseOptions.claimedBy !== undefined && current.claimedBy !== releaseOptions.claimedBy) {
+            return null
+          }
+
+          const nextAttempts = releaseOptions.decrementAttempt
+            ? Math.max(0, current.attempts - 1)
+            : current.attempts
+          const nextAvailableAt =
+            releaseOptions.availableAt !== undefined && Number.isFinite(releaseOptions.availableAt)
+              ? Math.floor(releaseOptions.availableAt)
+              : current.availableAt
+          const nextPayloadJson =
+            'payload' in releaseOptions && releaseOptions.payload !== undefined
+              ? serializePayload(releaseOptions.payload)
+              : String(row[C.payload])
+
+          const res = db
+            .prepare(`
+              UPDATE ${T}
+              SET ${C.state} = ?,
+                  ${C.attempts} = ?,
+                  ${C.availableAt} = ?,
+                  ${C.payload} = ?,
+                  ${C.leaseUntil} = NULL,
+                  ${C.claimedBy} = NULL,
+                  ${C.updatedAt} = ?
+              WHERE ${C.id} = ? AND ${C.state} = ?
+            `)
+            .run(S.queued, nextAttempts, nextAvailableAt, nextPayloadJson, at, id, S.claimed)
+          if (Number(res.changes) === 0) return null
+          const updatedRow = stmtSelectById.get(id)
+          if (!updatedRow) return null
+          const msg = rowToMessage<TPayload>(updatedRow)
+          events.push(makeEvent('released', msg, S.claimed, at))
+          return msg
+        },
+        'IMMEDIATE',
+      )
+
+      emitEvents(events)
+      return released
+    },
+
+    updateQueuedMessage<TPayload = unknown>(
+      queue: string,
+      id: string,
+      updater: (current: QueueMessage<TPayload>) => QueueQueuedMessagePatch<TPayload> | null,
+    ): QueueMessage<TPayload> | null {
+      const safeQueue = normalizeQueueName(queue)
+      const at = now()
+
+      return withTransaction(
+        db,
+        (): QueueMessage<TPayload> | null => {
+          const row = stmtSelectQueuedForCancel.get(safeQueue, id, S.queued)
+          if (!row) return null
+          const current = rowToMessage<TPayload>(row)
+          const patch = updater(current)
+          if (!patch) return null
+
+          const nextPayloadJson =
+            'payload' in patch && patch.payload !== undefined
+              ? serializePayload(patch.payload)
+              : String(row[C.payload])
+          const nextPriority =
+            patch.priority !== undefined && Number.isFinite(patch.priority)
+              ? Math.trunc(patch.priority)
+              : current.priority
+          const nextAvailableAt =
+            patch.availableAt !== undefined && Number.isFinite(patch.availableAt)
+              ? Math.floor(patch.availableAt)
+              : current.availableAt
+
+          const res = db
+            .prepare(`
+              UPDATE ${T}
+              SET ${C.payload} = ?,
+                  ${C.priority} = ?,
+                  ${C.availableAt} = ?,
+                  ${C.updatedAt} = ?
+              WHERE ${C.queue} = ? AND ${C.id} = ? AND ${C.state} = ?
+            `)
+            .run(nextPayloadJson, nextPriority, nextAvailableAt, at, safeQueue, id, S.queued)
+          if (Number(res.changes) === 0) return null
+          const updatedRow = stmtSelectById.get(id)
+          return updatedRow ? rowToMessage<TPayload>(updatedRow) : null
+        },
+        'IMMEDIATE',
+      )
+    },
+
     cancel(queue: string, id: string): boolean {
       const safeQueue = normalizeQueueName(queue)
       const at = now()
@@ -1296,6 +1531,93 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
         },
         'IMMEDIATE',
       )
+    },
+
+    purgePartition<TPayload = unknown>(
+      queue: string,
+      partitionKey: string,
+      state?: QueueMessageState | readonly QueueMessageState[],
+    ): QueueMessage<TPayload>[] {
+      const safeQueue = normalizeQueueName(queue)
+      const safePartition = normalizeOptionalKey(partitionKey)
+      if (!safePartition) return []
+      const at = now()
+      const events: QueueMessageChangeEvent[] = []
+
+      const deleted = withTransaction(
+        db,
+        (): QueueMessage<TPayload>[] => {
+          let rows: Record<string, unknown>[]
+          if (state === undefined) {
+            rows = db
+              .prepare(`SELECT * FROM ${T} WHERE ${C.queue} = ? AND ${C.partitionKey} = ? ORDER BY ${C.availableAt} ASC, ${C.id} ASC`)
+              .all(safeQueue, safePartition)
+            if (rows.length === 0) return []
+            db.prepare(`DELETE FROM ${T} WHERE ${C.queue} = ? AND ${C.partitionKey} = ?`).run(safeQueue, safePartition)
+          } else {
+            const states = (Array.isArray(state) ? state : [state]).filter(isQueueMessageState)
+            if (states.length === 0) return []
+            const placeholders = states.map(() => '?').join(', ')
+            rows = db
+              .prepare(
+                `SELECT * FROM ${T} WHERE ${C.queue} = ? AND ${C.partitionKey} = ? AND ${C.state} IN (${placeholders}) ORDER BY ${C.availableAt} ASC, ${C.id} ASC`,
+              )
+              .all(safeQueue, safePartition, ...states)
+            if (rows.length === 0) return []
+            db.prepare(
+              `DELETE FROM ${T} WHERE ${C.queue} = ? AND ${C.partitionKey} = ? AND ${C.state} IN (${placeholders})`,
+            ).run(safeQueue, safePartition, ...states)
+          }
+
+          const out = rows.map((row) => rowToMessage<TPayload>(row))
+          for (const msg of out) {
+            if (msg.state === S.queued) {
+              events.push(makeEvent('cancelled', msg, S.queued, at))
+            }
+          }
+          return out
+        },
+        'IMMEDIATE',
+      )
+
+      emitEvents(events)
+      return deleted
+    },
+
+    countByPartition(
+      queue: string,
+      state?: QueueMessageState | readonly QueueMessageState[],
+    ): Map<string, number> {
+      const safeQueue = normalizeQueueName(queue)
+      const counts = new Map<string, number>()
+      let rows: Record<string, unknown>[]
+      if (state === undefined) {
+        rows = db
+          .prepare(`
+            SELECT ${C.partitionKey} AS partition_key, COUNT(*) AS cnt
+            FROM ${T}
+            WHERE ${C.queue} = ? AND ${C.partitionKey} IS NOT NULL
+            GROUP BY ${C.partitionKey}
+          `)
+          .all(safeQueue)
+      } else {
+        const states = (Array.isArray(state) ? state : [state]).filter(isQueueMessageState)
+        if (states.length === 0) return counts
+        const placeholders = states.map(() => '?').join(', ')
+        rows = db
+          .prepare(`
+            SELECT ${C.partitionKey} AS partition_key, COUNT(*) AS cnt
+            FROM ${T}
+            WHERE ${C.queue} = ? AND ${C.partitionKey} IS NOT NULL AND ${C.state} IN (${placeholders})
+            GROUP BY ${C.partitionKey}
+          `)
+          .all(safeQueue, ...states)
+      }
+      for (const row of rows) {
+        const key = nullableString(row.partition_key)
+        if (key) counts.set(key, Number(row.cnt ?? 0))
+      }
+      return counts
     },
 
     reclaimExpired(queue?: string): QueueRecoveryResult {
@@ -1446,14 +1768,32 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
           ? (Array.isArray(peekOptions.state) ? peekOptions.state : [peekOptions.state]).filter(isQueueMessageState)
           : null
       if (states !== null && states.length === 0) return []
+      const partitionKey = normalizeOptionalKey(peekOptions.partitionKey)
 
-      const whereState = states !== null ? `AND ${C.state} IN (${states.map(() => '?').join(', ')})` : ''
-      const params: unknown[] = [safeQueue, ...(states ?? []), limit]
-      const rows = db
-        .prepare(`
-          SELECT * FROM ${T}
-          WHERE ${C.queue} = ? ${whereState}
-          ORDER BY
+      const whereClauses: string[] = [`${C.queue} = ?`]
+      const params: unknown[] = [safeQueue]
+      if (partitionKey !== null) {
+        whereClauses.push(`${C.partitionKey} = ?`)
+        params.push(partitionKey)
+      }
+      if (states !== null) {
+        whereClauses.push(`${C.state} IN (${states.map(() => '?').join(', ')})`)
+        params.push(...states)
+      }
+      params.push(limit)
+
+      const orderBy =
+        partitionKey !== null
+          ? `
+            CASE ${C.state}
+              WHEN '${S.claimed}' THEN 0
+              WHEN '${S.queued}' THEN 1
+              ELSE 2
+            END ASC,
+            ${C.availableAt} ASC,
+            ${C.id} ASC
+          `
+          : `
             CASE ${C.state}
               WHEN '${S.claimed}' THEN 0
               WHEN '${S.queued}' THEN 1
@@ -1462,6 +1802,13 @@ export function createQueueCore(options: CreateQueueCoreOptions): QueueCore {
             ${C.priority} DESC,
             ${C.availableAt} ASC,
             ${C.id} ASC
+          `
+
+      const rows = db
+        .prepare(`
+          SELECT * FROM ${T}
+          WHERE ${whereClauses.join(' AND ')}
+          ORDER BY ${orderBy}
           LIMIT ?
         `)
         .all(...params)

@@ -50,12 +50,26 @@ export type AgentChatEvent =
       attachments?: AgentAttachmentInfo[]
       at?: number
       messageId?: string
+      inboxMessageId?: string
       quote?: MessageQuote
       origin?: MessageOrigin
       chain?: MessageChainMeta
       timestamp?: number
     }
-  | { type: 'queued'; id: string; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
+  | {
+      type: 'queued'
+      id: string
+      text: string
+      attachments?: AgentAttachmentInfo[]
+      origin?: MessageOrigin
+      createdAt?: number
+      steering?: boolean
+      blockedReason?: string | null
+      waitingRetry?: boolean
+      availableAt?: number
+      lastError?: string | null
+      at?: number
+    }
   | { type: 'queued_steering'; id: string; at?: number }
   | { type: 'queued_removed'; id: string; at?: number }
   | { type: 'text'; delta: string; at?: number }
@@ -101,6 +115,7 @@ export type AgentTranscriptItem =
       text: string
       attachments?: AgentAttachmentInfo[]
       id?: string
+      inboxMessageId?: string
       at?: number
       quote?: MessageQuote
       origin?: MessageOrigin
@@ -153,6 +168,18 @@ export interface AgentQueuedMessage {
   attachments?: AgentAttachmentInfo[]
   /** True once promoted via Steer and awaiting delivery after the current step. */
   steering?: boolean
+  /** Attribution metadata for who/what enqueued this prompt (user, bot, routine, background job, system). */
+  origin?: MessageOrigin
+  /** Epoch ms when the prompt was durably queued. */
+  createdAt?: number
+  /** Visible explanation when dispatch is currently blocked (e.g. no AI model configured). */
+  blockedReason?: string | null
+  /** True when the message is delayed awaiting a retry attempt. */
+  waitingRetry?: boolean
+  /** Next eligible dispatch timestamp (epoch ms) when delayed/retrying. */
+  availableAt?: number
+  /** Redacted last delivery error when waiting for retry. */
+  lastError?: string | null
 }
 
 export interface AgentTranscript {
@@ -1558,6 +1585,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         text: event.text,
         ...(event.attachments?.length ? { attachments: event.attachments } : {}),
         ...(event.messageId ? { id: event.messageId } : {}),
+        ...(event.inboxMessageId ? { inboxMessageId: event.inboxMessageId } : {}),
         ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
         ...(event.quote ? { quote: event.quote } : {}),
         ...(event.origin ? { origin: event.origin } : {}),
@@ -1574,8 +1602,20 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         id: event.id,
         text: event.text,
         ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+        ...(event.steering ? { steering: true } : {}),
+        ...(event.origin ? { origin: event.origin } : {}),
+        ...(event.createdAt !== undefined ? { createdAt: event.createdAt } : {}),
+        ...(event.blockedReason ? { blockedReason: event.blockedReason } : {}),
+        ...(event.waitingRetry ? { waitingRetry: true } : {}),
+        ...(event.availableAt !== undefined ? { availableAt: event.availableAt } : {}),
+        ...(event.lastError ? { lastError: event.lastError } : {}),
       }
-      return { ...transcript, queued: [...(transcript.queued ?? []), nextQueued] }
+      const prev = transcript.queued ?? []
+      const existingIdx = prev.findIndex((item) => item.id === event.id)
+      if (existingIdx >= 0) {
+        return { ...transcript, queued: prev.map((item, i) => (i === existingIdx ? nextQueued : item)) }
+      }
+      return { ...transcript, queued: [...prev, nextQueued] }
     }
     case 'queued_steering': {
       if (!transcript.queued?.length) return transcript

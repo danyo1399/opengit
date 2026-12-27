@@ -22,6 +22,7 @@ import {
   type AgentAttachmentInfo,
   type AgentChatEvent,
   type AgentModelInfo,
+  type AgentQueuedMessage,
   type AgentTranscript,
   type AgentTranscriptItem,
   type MessageChainMeta,
@@ -36,8 +37,11 @@ import {
 } from '../shared/botAiExchanges'
 import {
   BOT_CHAT_HISTORY_FILENAME,
+  BOT_INBOX_PAYLOAD_VERSION,
+  BOT_INBOX_QUEUE_NAME,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botAttachmentMediaUrl,
+  botInboxPartitionKey,
   botMessagePreview,
   botNameError,
   defaultBotBuiltinGroupCollapseState,
@@ -48,13 +52,16 @@ import {
   formatAttachmentSummaryPreview,
   formatOriginPrompt,
   formatQuotedPrompt,
+  inboxPromptKindFromOrigin,
   inferMimeTypeFromName,
+  isBotInboxItem,
   isBuiltinBotGroupId,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
   normalizeBotSettings,
+  parseBotInboxPartitionKey,
   parseMessageOrigin,
   parseMessageQuote,
   pickNextBotAvatarDefaults,
@@ -67,6 +74,8 @@ import {
   type BotAvatarKind,
   type BotDetail,
   type BotGroup,
+  type BotInboxAttachmentRef,
+  type BotInboxItem,
   type BotKnowledgeListOptions,
   type BotListInfo,
   type BotMessageSearchQuery,
@@ -74,7 +83,6 @@ import {
   type BotsDatabaseDegradedInfo,
   type BotSummary,
   type CreateBotInput,
-  type MessageQuote,
   type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
   type SetBotAvatarImageInput,
@@ -157,6 +165,8 @@ import {
   estimateValidatedAttachmentsPromptText,
   hardDeleteBotAttachment,
   hardDeleteBotKnowledge,
+  hydrateInboxAttachmentChips,
+  materializeInboxAttachmentsForModel,
   prepareAttachmentsForRecipient,
   validateAndResolveBotAttachmentInputs,
 } from './botAttachmentStore'
@@ -177,32 +187,37 @@ import {
   saveBotAttachmentThumbnail,
   type ImageThumbnailGenerator,
 } from './botMedia'
+import type { QueueMessage } from '../shared/queues'
+import { createSharedOpengitDb, type SharedOpengitDb } from './db/opengitDb'
 import { logger } from './log'
 import type { McpService } from './mcp'
 import type { EventPublisher } from './events'
+import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
+import { createQueuesService, type QueueConsumeContext, type QueueConsumerHandle, type QueuesService } from './queues'
 import { broadcast } from './rpc'
 
 const log = logger('bots')
 const ABORT_TIMEOUT_MS = 5_000
 const MAX_TIMER_DELAY_MS = 2_147_483_647
+const BOT_INBOX_LEASE_MS = 60_000
+const BOT_INBOX_NO_MODEL_REASON =
+  'No AI model is configured. Select a model for this bot or configure one in Preferences › AI.'
 
-interface QueuedBotPrompt {
-  id: string
-  text: string
+interface PreparedDispatchPrompt {
+  inboxId: string
+  item: BotInboxItem
   attachments?: AgentAttachmentInfo[]
-  /** Durable attachment IDs referenced by this prompt, linked to `message_id` on dispatch. */
   attachmentIds?: string[]
-  /** Subset of `attachmentIds` newly created for this prompt (safe to delete if queued prompt is removed/aborted). */
   newlyCreatedAttachmentIds?: string[]
-  /** Image attachment IDs awaiting post-turn LLM description after this turn settles. */
   imageAttachmentIds?: string[]
-  quote?: MessageQuote
-  origin?: MessageOrigin
-  chain?: MessageChainMeta
-  /** Coalesced background-job completions carried by this queued system wake prompt. */
-  backgroundJobCompletions?: BotBackgroundWakeItem[]
   modelMessage: string
   images?: PreparedAttachments['images']
+}
+
+interface ActiveSteerEntry extends PreparedDispatchPrompt {
+  claimedBy: string
+  originalAvailableAt: number
+  heartbeat: LeaseHeartbeat | null
 }
 
 interface PendingBuiltinAudit {
@@ -238,10 +253,8 @@ interface LiveBotSession {
   activeTurnError: string | null
   /** True when the user explicitly invoked `api.abort(botId)` for the active turn. */
   manualAbortPending: boolean
-  /** Prompts queued behind an active turn or compaction (resume, manual, or proactive). */
-  queuedPrompts: QueuedBotPrompt[]
-  /** Queued prompts promoted via Steer and awaiting backend delivery. */
-  pendingSteers: QueuedBotPrompt[]
+  /** Active durable `bot.inbox` claims promoted via Steer and awaiting backend `steer_delivered`. */
+  pendingSteers: ActiveSteerEntry[]
   /** Image attachment IDs from the active turn awaiting async description after settle. */
   pendingImageDescriptions: string[]
   /** Attachments staged by `bot_attach_files` during the active turn, committed on final assistant reply or rolled back on abort/error. */
@@ -258,6 +271,8 @@ interface LiveBotSession {
   hasPendingCompactionStart: boolean
   /** True once a terminal compaction notice has been emitted for the current compaction run. */
   compactionTerminalEmitted: boolean
+  /** `lastActivityAt` value for which resume compaction was already attempted (prevents retry loops on failed compaction). */
+  resumeCompactionAttemptedAt: number | null
   /** Deferred shell tool update queued while a turn or compaction is active. */
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
@@ -309,6 +324,8 @@ export interface CreateBotsApiOptions {
   communicationGuard?: BotCommunicationGuardConfig
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
+  /** Shared durable queues service (`opengit.sqlite`) backing the per-bot `bot.inbox` queue. */
+  queues?: QueuesService
   /** Optional routine service accessor for routine API delegation, turn settlement, timezone sync, and cleanup. */
   getRoutineService?: () => RoutineService | null
   /** Optional broadcaster override for unit tests outside Electron. */
@@ -435,8 +452,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   deliverBackgroundJobWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
   /** Deliver a scheduled/manual routine trigger to `botId` bypassing bot-to-bot communication budgets. */
   deliverRoutineTrigger: (input: RoutineTriggerDispatchInput) => Promise<RoutineTriggerDispatchResult>
-  /** Check whether `routineId` already has a queued trigger waiting behind an active turn on `botId`. */
+  /** Check whether `routineId` already has a queued trigger waiting in the durable `bot.inbox` for `botId`. */
   hasQueuedRoutinePrompt: (botId: string, routineId: string) => boolean
+  /** Check whether `runId` still has an undispatched trigger queued in the durable `bot.inbox`. */
+  hasPendingRoutineRun: (runId: string) => boolean
+  /** Cancel any still-queued durable `bot.inbox` triggers belonging to a deleted routine. */
+  cancelQueuedRoutinePrompts: (botId: string, routineId: string) => void
   /** Access the underlying `BotsDb` handle (initializing it lazily if needed, returning `null` in degraded mode). */
   getDb: () => BotsDb | null
   /** Read the current profile-level user context (`{ name, timezone }`). */
@@ -503,6 +524,240 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const agentsMdLocks = new Map<string, Promise<void>>()
   const mediaRegistry = new BotMediaRegistry()
   const activeHashBackfills = new Set<string>()
+  const dispatchingBots = new Set<string>()
+  const currentlyDispatchingInboxIds = new Set<string>()
+  const blockedBots = new Map<string, string>()
+  const dispatchedInboxIds = new Set<string>()
+  let inboxConsumer: QueueConsumerHandle | null = null
+
+  let internalOpengitDb: SharedOpengitDb | null = null
+  let internalQueues: QueuesService | null = null
+  const ownsInboxQueues = !options.queues
+
+  function getInboxQueues(): QueuesService {
+    if (options.queues) return options.queues
+    if (internalQueues) return internalQueues
+    internalOpengitDb = createSharedOpengitDb({
+      filePath: () => path.join(options.dataDir(), 'opengit.sqlite'),
+      onAlert: () => undefined,
+      now,
+    })
+    internalOpengitDb.open()
+    internalQueues = createQueuesService({
+      sharedDb: internalOpengitDb,
+      now,
+      recordDeadLetterErrors: false,
+    })
+    return internalQueues
+  }
+
+  const inboxQueues = getInboxQueues()
+
+  function rememberDispatchedInboxId(id: string): void {
+    dispatchedInboxIds.add(id)
+    if (dispatchedInboxIds.size > 4_000) {
+      const first = dispatchedInboxIds.values().next().value
+      if (first !== undefined) dispatchedInboxIds.delete(first)
+    }
+  }
+
+  function newlyCreatedAttachmentIdsOfItem(item: BotInboxItem): string[] {
+    if (!item.attachments?.length) return []
+    const ids: string[] = []
+    for (const ref of item.attachments) {
+      if (ref.mode === 'stored' && ref.newlyCreated) ids.push(ref.attachmentId)
+    }
+    return ids
+  }
+
+  function isInboxItemAlreadyDispatched(botId: string, inboxId: string, store: BotsDb | null): boolean {
+    if (dispatchedInboxIds.has(inboxId)) return true
+    if (store && store.findMessageByInboxId(botId, inboxId) !== null) {
+      rememberDispatchedInboxId(inboxId)
+      return true
+    }
+    return false
+  }
+
+  function listDurableInboxMessagesForBot(botId: string): QueueMessage<BotInboxItem>[] {
+    if (closed) return []
+    let raw: QueueMessage<BotInboxItem>[]
+    try {
+      raw = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: ['claimed', 'queued'],
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 200,
+      })
+    } catch {
+      return []
+    }
+    const store = tryEnsureDb()
+    return raw
+      .filter(
+        (msg) =>
+          isBotInboxItem(msg.payload) &&
+          !currentlyDispatchingInboxIds.has(msg.id) &&
+          !isInboxItemAlreadyDispatched(botId, msg.id, store),
+      )
+      .sort((a, b) => a.availableAt - b.availableAt || a.id.localeCompare(b.id))
+  }
+
+  function getDurableQueuedCountsByBot(): Map<string, number> {
+    const out = new Map<string, number>()
+    if (closed) return out
+    let rawCounts: Map<string, number>
+    try {
+      rawCounts = inboxQueues.countByPartition(BOT_INBOX_QUEUE_NAME, ['queued', 'claimed'])
+    } catch {
+      return out
+    }
+    for (const [partitionKey, count] of rawCounts) {
+      const botId = parseBotInboxPartitionKey(partitionKey)
+      if (!botId || count <= 0) continue
+      out.set(botId, count)
+    }
+    if (currentlyDispatchingInboxIds.size > 0) {
+      const core = inboxQueues.getCore()
+      if (core) {
+        for (const id of currentlyDispatchingInboxIds) {
+          const msg = core.getMessage(id)
+          const botId = parseBotInboxPartitionKey(msg?.partitionKey)
+          if (botId) {
+            const next = Math.max(0, (out.get(botId) ?? 0) - 1)
+            if (next === 0) out.delete(botId)
+            else out.set(botId, next)
+          }
+        }
+      }
+    }
+    return out
+  }
+
+  function getDurableQueuedCount(botId: string): number {
+    return listDurableInboxMessagesForBot(botId).length
+  }
+
+  function projectInboxMessageToQueued(
+    botId: string,
+    msg: QueueMessage<BotInboxItem>,
+    store: BotsDb | null,
+    options?: { steering?: boolean; fallbackBlockedReason?: string | null },
+  ): AgentQueuedMessage {
+    const item = msg.payload
+    const isSteering = Boolean(options?.steering)
+    const attachments = hydrateInboxAttachmentChips({
+      botId,
+      store,
+      refs: item.attachments,
+      mediaRegistry,
+    })
+    const blockedReason = isSteering
+      ? null
+      : (item.blockedReason ?? blockedBots.get(botId) ?? options?.fallbackBlockedReason ?? null)
+    const nowMs = now()
+    const waitingRetry =
+      !isSteering &&
+      !blockedReason &&
+      msg.state === 'queued' &&
+      (msg.attempts > 0 || msg.availableAt > nowMs) &&
+      Boolean(msg.lastError)
+    return {
+      id: msg.id,
+      text: item.text,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(isSteering ? { steering: true } : {}),
+      ...(item.origin ? { origin: item.origin } : {}),
+      createdAt: item.createdAt,
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(waitingRetry ? { waitingRetry: true, availableAt: msg.availableAt } : {}),
+      ...(waitingRetry && msg.lastError ? { lastError: msg.lastError } : {}),
+    }
+  }
+
+  function projectDurableQueuedForBot(
+    botId: string,
+    store: BotsDb | null,
+    activeLive: LiveBotSession | null,
+    resolvedModel?: AgentModelInfo | null,
+  ): AgentQueuedMessage[] {
+    const messages = listDurableInboxMessagesForBot(botId)
+    if (messages.length === 0) return []
+    const steeringIds = new Set(activeLive?.pendingSteers.map((entry) => entry.inboxId) ?? [])
+    const fallbackBlockedReason = resolvedModel === null ? BOT_INBOX_NO_MODEL_REASON : null
+    return messages.map((msg) =>
+      projectInboxMessageToQueued(botId, msg, store, {
+        steering: steeringIds.has(msg.id),
+        fallbackBlockedReason,
+      }),
+    )
+  }
+
+  function queuedEventFromProjected(item: AgentQueuedMessage, at?: number): Extract<AgentChatEvent, { type: 'queued' }> {
+    return {
+      type: 'queued',
+      id: item.id,
+      text: item.text,
+      ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+      ...(item.origin ? { origin: item.origin } : {}),
+      ...(item.createdAt !== undefined ? { createdAt: item.createdAt } : {}),
+      ...(item.steering ? { steering: true } : {}),
+      ...(item.blockedReason ? { blockedReason: item.blockedReason } : {}),
+      ...(item.waitingRetry ? { waitingRetry: true } : {}),
+      ...(item.availableAt !== undefined ? { availableAt: item.availableAt } : {}),
+      ...(item.lastError ? { lastError: item.lastError } : {}),
+      ...(at !== undefined ? { at } : {}),
+    }
+  }
+
+  function emitQueuedEventForBot(botId: string, event: AgentChatEvent): void {
+    if (closed) return
+    const live = resolvedLive.get(botId)
+    if (live && !live.disposed) {
+      emit(live, event)
+      return
+    }
+    const stamped: AgentChatEvent = event.at === undefined ? { ...event, at: now() } : event
+    emitAppEvent('bots:event', { botId, event: stamped })
+  }
+
+  function stopSteerHeartbeat(entry: ActiveSteerEntry): void {
+    if (entry.heartbeat) {
+      entry.heartbeat.stop()
+      entry.heartbeat = null
+    }
+  }
+
+  function frontAvailableAtForBot(botId: string): number {
+    const existing = listDurableInboxMessagesForBot(botId)
+    const nowMs = now()
+    if (existing.length === 0) return nowMs
+    const minAvail = existing.reduce((min, msg) => Math.min(min, msg.availableAt), nowMs)
+    return Math.min(nowMs, minAvail - 1)
+  }
+
+  function getExcludedInboxPartitions(): Set<string> {
+    const excluded = new Set<string>()
+    if (closed || degradedState !== null) {
+      // Skip claiming any partition while closed or bots.sqlite is degraded.
+      for (const partitionKey of inboxQueues.countByPartition(BOT_INBOX_QUEUE_NAME, ['queued']).keys()) {
+        excluded.add(partitionKey)
+      }
+      return excluded
+    }
+    for (const botId of dispatchingBots) {
+      excluded.add(botInboxPartitionKey(botId))
+    }
+    for (const botId of blockedBots.keys()) {
+      excluded.add(botInboxPartitionKey(botId))
+    }
+    for (const live of resolvedLive.values()) {
+      if (live.disposed) continue
+      if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+        excluded.add(botInboxPartitionKey(live.botId))
+      }
+    }
+    return excluded
+  }
 
   function scheduleHashBackfill(botId: string): void {
     if (closed || !db || activeHashBackfills.has(botId)) return
@@ -911,7 +1166,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return defaultModel ?? models[0] ?? null
   }
 
-  function summaryOfRecord(record: BotRecord, models: readonly AgentModelInfo[], defaultModel: AgentModelInfo | null): BotSummary {
+  function summaryOfRecord(
+    record: BotRecord,
+    models: readonly AgentModelInfo[],
+    defaultModel: AgentModelInfo | null,
+    queuedCounts?: ReadonlyMap<string, number>,
+  ): BotSummary {
     const live = resolvedLive.get(record.id)
     const activeLive = live && !live.disposed ? live : null
     const homeDir = botHomeDir(record.id)
@@ -919,6 +1179,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       record.avatarKind === 'image' &&
       record.avatarImageVersion !== null &&
       resolveBotAvatarImageFile(homeDir, record.avatarImageVersion) !== null
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const queuedCount = queuedCounts ? (queuedCounts.get(record.id) ?? 0) : getDurableQueuedCount(record.id)
+    const queueBlockedReason =
+      queuedCount > 0
+        ? (blockedBots.get(record.id) ?? (!resolvedModel ? BOT_INBOX_NO_MODEL_REASON : null))
+        : null
     return {
       id: record.id,
       name: record.name,
@@ -928,7 +1194,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       model: record.model,
-      resolvedModel: resolveModelForRecord(record, models, defaultModel),
+      resolvedModel,
       reasoningEffort: record.reasoningEffort,
       settings: record.settings,
       mcpServers: [...record.mcpServers],
@@ -946,6 +1212,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       busy: activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false,
       compacting: activeLive ? activeLive.compacting : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
+      queuedCount,
+      ...(queueBlockedReason ? { queueBlockedReason } : {}),
     }
   }
 
@@ -977,8 +1245,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const records = store.listBots()
     const groups = store.listGroups()
     const builtinGroupCollapsed = store.getBuiltinGroupCollapsed()
+    const queuedCounts = getDurableQueuedCountsByBot()
     return {
-      bots: sortBotSummariesForList(records.map((record) => summaryOfRecord(record, models, defaultModel))),
+      bots: sortBotSummariesForList(records.map((record) => summaryOfRecord(record, models, defaultModel, queuedCounts))),
       groups,
       builtinGroupCollapsed,
       defaultModel,
@@ -1292,20 +1561,62 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function clearQueuedPrompts(session: LiveBotSession, opts?: { manualAbort?: boolean }): void {
-    if (session.queuedPrompts.length === 0 && session.pendingSteers.length === 0) return
-    const removed = [...session.pendingSteers.splice(0), ...session.queuedPrompts.splice(0)]
-    session.handle.clearQueue?.()
-    for (const entry of removed) {
-      emit(session, { type: 'queued_removed', id: entry.id })
-      cleanupUnlinkedAttachments(session.botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
-      if (entry.origin?.kind === 'system' && entry.origin.source === 'routine' && entry.origin.runId) {
-        options.getRoutineService?.()?.onRoutineTurnSettled(entry.origin.runId, {
+  function clearQueuedPrompts(
+    botId: string,
+    opts?: { manualAbort?: boolean; session?: LiveBotSession | null; purgeAllStates?: boolean },
+  ): void {
+    const session = opts?.session ?? resolvedLive.get(botId) ?? null
+    const activeSteers = session ? session.pendingSteers.splice(0) : []
+    for (const steer of activeSteers) {
+      stopSteerHeartbeat(steer)
+    }
+    session?.handle.clearQueue?.()
+    blockedBots.delete(botId)
+
+    let purged: QueueMessage<BotInboxItem>[] = []
+    try {
+      purged = inboxQueues.purgePartition<BotInboxItem>(
+        BOT_INBOX_QUEUE_NAME,
+        botInboxPartitionKey(botId),
+        opts?.purgeAllStates ? undefined : ['queued', 'claimed'],
+      )
+    } catch {
+      purged = []
+    }
+
+    const handledIds = new Set<string>()
+    for (const msg of purged) {
+      if (msg.state !== 'queued' && msg.state !== 'claimed') continue
+      handledIds.add(msg.id)
+      emitQueuedEventForBot(botId, { type: 'queued_removed', id: msg.id })
+      if (!isBotInboxItem(msg.payload)) continue
+      const item = msg.payload
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      if (item.kind === 'routine' && item.routine?.runId) {
+        options.getRoutineService?.()?.onRoutineTurnSettled(item.routine.runId, {
           aborted: true,
           manualAbort: Boolean(opts?.manualAbort),
           turnError: null,
         })
       }
+    }
+
+    // Fallback cleanup for any in-memory steer handles whose durable row was already removed.
+    for (const steer of activeSteers) {
+      if (handledIds.has(steer.inboxId)) continue
+      emitQueuedEventForBot(botId, { type: 'queued_removed', id: steer.inboxId })
+      cleanupUnlinkedAttachments(botId, steer.newlyCreatedAttachmentIds ?? steer.attachmentIds)
+      if (steer.item.kind === 'routine' && steer.item.routine?.runId) {
+        options.getRoutineService?.()?.onRoutineTurnSettled(steer.item.routine.runId, {
+          aborted: true,
+          manualAbort: Boolean(opts?.manualAbort),
+          turnError: null,
+        })
+      }
+    }
+
+    if (purged.length > 0 || activeSteers.length > 0) {
+      broadcastList()
     }
   }
 
@@ -1363,7 +1674,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessage: record.lastMessage,
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
-      queuedCount: activeLive ? activeLive.queuedPrompts.length + activeLive.pendingSteers.length : 0,
+      queuedCount: getDurableQueuedCount(record.id),
       model: activeLive?.handle.model
         ? { provider: activeLive.handle.model.provider, id: activeLive.handle.model.id }
         : record.model,
@@ -1449,14 +1760,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     await Promise.all(reloads)
   }
 
-  function emitUserPromptEntry(session: LiveBotSession, entry: QueuedBotPrompt): string | undefined {
+  function emitUserPromptEntry(session: LiveBotSession, entry: PreparedDispatchPrompt): string | undefined {
     const userMessageId = emit(session, {
       type: 'user',
-      text: entry.text,
+      text: entry.item.text,
+      inboxMessageId: entry.inboxId,
       ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
-      ...(entry.quote ? { quote: entry.quote } : {}),
-      ...(entry.origin ? { origin: entry.origin } : {}),
-      ...(entry.chain ? { chain: entry.chain } : {}),
+      ...(entry.item.quote ? { quote: entry.item.quote } : {}),
+      ...(entry.item.origin ? { origin: entry.item.origin } : {}),
+      ...(entry.item.chain ? { chain: entry.item.chain } : {}),
     })
     if (userMessageId && entry.attachmentIds?.length) {
       const numericId = Number(userMessageId)
@@ -1471,22 +1783,65 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return userMessageId
   }
 
-  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): string | undefined {
+  async function prepareInboxItemForDispatch(
+    session: LiveBotSession,
+    inboxId: string,
+    item: BotInboxItem,
+  ): Promise<PreparedDispatchPrompt> {
+    const store = ensureDb()
+    const materialized = await materializeInboxAttachmentsForModel({
+      botId: session.botId,
+      store,
+      refs: item.attachments,
+      modelSupportsImages: Boolean(session.handle.model?.images),
+      prepareImageForModel: session.handle.prepareImageForModel
+        ? (filePath) => session.handle.prepareImageForModel!(filePath)
+        : undefined,
+      prepareAttachments: (atts) => session.handle.prepareAttachments(atts),
+      mediaRegistry,
+    })
+
+    const quotedText = formatQuotedPrompt(item.text, item.quote)
+    const withOrigin = formatOriginPrompt(quotedText, item.origin, item.chain, communicationGuard.maxHops)
+    const attachmentPrefix = [materialized.manifestText, materialized.inlineText].filter(Boolean).join('\n')
+    const modelMessage = attachmentPrefix
+      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
+      : withOrigin
+
+    return {
+      inboxId,
+      item,
+      ...(materialized.shown.length > 0 ? { attachments: materialized.shown } : {}),
+      ...(materialized.storedIds.length > 0 ? { attachmentIds: materialized.storedIds } : {}),
+      ...(materialized.newlyCreatedIds.length > 0
+        ? { newlyCreatedAttachmentIds: materialized.newlyCreatedIds }
+        : {}),
+      ...(materialized.imageAttachmentIds.length > 0
+        ? { imageAttachmentIds: materialized.imageAttachmentIds }
+        : {}),
+      modelMessage,
+      ...(materialized.images.length > 0 ? { images: materialized.images } : {}),
+    }
+  }
+
+  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: PreparedDispatchPrompt): string | undefined {
     clearIdleTimer(session.botId)
     applyPendingShellTool(session)
-    session.activeOrigin = entry.origin
-    session.activeChain = entry.chain
-    session.activeTurnPromptText = entry.text
+    session.activeOrigin = entry.item.origin
+    session.activeChain = entry.item.chain
+    session.activeTurnPromptText = entry.item.text
     session.activeTurnReplyText = ''
     session.activeTurnError = null
     session.manualAbortPending = false
     rollbackStagedAttachments(session)
 
     session.handle.setPersonaPrompt?.(
-      buildPersonaPromptForRecord(activePromptContextFor(entry.origin, entry.chain)),
+      buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain)),
     )
 
+    emit(session, { type: 'queued_removed', id: entry.inboxId })
     const userMessageId = emitUserPromptEntry(session, entry)
+    rememberDispatchedInboxId(entry.inboxId)
     session.turnStartItemIndex = session.transcript.items.length
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
@@ -1498,7 +1853,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(session)
       clearActiveTurn(session)
-      clearQueuedPrompts(session)
+      // Release any pending steers back to durable inbox rather than silently losing queued work.
+      if (session.pendingSteers.length > 0) {
+        const steers = session.pendingSteers.splice(0)
+        session.handle.clearQueue?.()
+        for (const steer of steers) {
+          stopSteerHeartbeat(steer)
+          try {
+            const released = inboxQueues.releaseClaim<BotInboxItem>(steer.inboxId, {
+              claimedBy: steer.claimedBy,
+              decrementAttempt: true,
+              availableAt: steer.originalAvailableAt,
+              payload: { ...steer.item, steering: false },
+            })
+            if (released) {
+              const projected = projectInboxMessageToQueued(session.botId, released, tryEnsureDb())
+              emit(session, queuedEventFromProjected(projected))
+            }
+          } catch {
+            // Ignore release errors during failure cleanup.
+          }
+        }
+      }
       emit(session, { type: 'notice', tone: 'error', text: errorText })
       emit(session, { type: 'settled', aborted: false })
       if (failedOrigin?.kind === 'system' && failedOrigin.source === 'routine' && failedOrigin.runId) {
@@ -1512,44 +1888,111 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return userMessageId
   }
 
-  async function enqueueOrDispatchPreparedEntry(
-    botId: string,
-    live: LiveBotSession,
-    record: BotRecord,
-    dbLastMessageAt: number | null,
-    entry: QueuedBotPrompt,
-    allowQueueWhenBusy: boolean,
-  ): Promise<{ queued: boolean; messageId?: string }> {
-    const store = ensureDb()
-    if (live.transcript.busy) {
-      if (!allowQueueWhenBusy) {
-        cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
-        throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
-      }
-      live.queuedPrompts.push(entry)
-      emit(live, {
-        type: 'queued',
-        id: entry.id,
-        text: entry.text,
-        ...(entry.attachments ? { attachments: entry.attachments } : {}),
-      })
-      return { queued: true }
+  async function dispatchClaimedInboxMessage(
+    msg: QueueMessage<BotInboxItem>,
+    ackClaim: () => void,
+    releaseClaimWithoutPenalty: (opts?: { payload?: BotInboxItem }) => void,
+    dispatchOptions?: { skipResumeCompaction?: boolean },
+  ): Promise<{ dispatched: boolean; messageId?: string; blocked?: boolean; compacting?: boolean }> {
+    const item = msg.payload
+    const botId = item.botId
+    const store = tryEnsureDb()
+    if (!store) {
+      const reason = 'Bots database is unavailable (degraded mode).'
+      blockedBots.set(botId, reason)
+      releaseClaimWithoutPenalty({ payload: { ...item, steering: false, blockedReason: reason } })
+      broadcastList()
+      return { dispatched: false, blocked: true }
     }
 
-    // If compaction is already running (e.g. proactive idle or manual compaction), queue behind it.
-    if (live.compacting) {
-      live.queuedPrompts.push(entry)
-      emit(live, {
-        type: 'queued',
-        id: entry.id,
-        text: entry.text,
-        ...(entry.attachments ? { attachments: entry.attachments } : {}),
-      })
-      return { queued: true }
+    const record = store.getBot(botId)
+    if (!record) {
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      ackClaim()
+      return { dispatched: false }
+    }
+
+    // Idempotency: if this inbox message was already dispatched to `bot_messages` before a crash,
+    // never replay the already-started model turn.
+    if (isInboxItemAlreadyDispatched(botId, msg.id, store)) {
+      ackClaim()
+      return { dispatched: false }
+    }
+
+    // Routine guard: skip if the routine or run was deleted or already finalized.
+    if (item.kind === 'routine' && item.routine?.runId) {
+      const run = store.getRoutineRun(item.routine.runId)
+      const routine = store.getRoutine(item.routine.routineId)
+      if (!run || !routine || run.status !== 'running') {
+        ackClaim()
+        return { dispatched: false }
+      }
+    }
+
+    const existingLive = resolvedLive.get(botId)
+    if (
+      existingLive &&
+      !existingLive.disposed &&
+      (existingLive.transcript.busy || existingLive.compacting || existingLive.handle.isStreaming)
+    ) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+
+    const { models, defaultModel } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    if (!resolvedModel) {
+      blockedBots.set(botId, BOT_INBOX_NO_MODEL_REASON)
+      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: BOT_INBOX_NO_MODEL_REASON }
+      releaseClaimWithoutPenalty({ payload: blockedItem })
+      const projected = projectInboxMessageToQueued(
+        botId,
+        { ...msg, state: 'queued', payload: blockedItem },
+        store,
+        { fallbackBlockedReason: BOT_INBOX_NO_MODEL_REASON },
+      )
+      emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+      broadcastList()
+      return { dispatched: false, blocked: true }
+    }
+
+    blockedBots.delete(botId)
+    clearIdleTimer(botId)
+    const dbLastMessageAt = record.lastMessageAt
+    const live = await ensureLiveSession(botId)
+    if (closed) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+    if (live.disposed || !store.getBot(botId)) {
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      ackClaim()
+      return { dispatched: false }
+    }
+    if (!live.handle.model) {
+      blockedBots.set(botId, BOT_INBOX_NO_MODEL_REASON)
+      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: BOT_INBOX_NO_MODEL_REASON }
+      releaseClaimWithoutPenalty({ payload: blockedItem })
+      const projected = projectInboxMessageToQueued(
+        botId,
+        { ...msg, state: 'queued', payload: blockedItem },
+        store,
+        { fallbackBlockedReason: BOT_INBOX_NO_MODEL_REASON },
+      )
+      emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+      broadcastList()
+      return { dispatched: false, blocked: true }
+    }
+    if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
     }
 
     const latestRecord = store.getBot(botId) ?? record
     const lastActivityAt = live.lastActivityAt ?? dbLastMessageAt
+    const alreadyAttemptedResumeCompact =
+      live.resumeCompactionAttemptedAt !== null &&
+      live.resumeCompactionAttemptedAt === (lastActivityAt ?? -1)
     const stats = live.handle.getContextStats?.()
     const resumeDecision = evaluateResumeCompaction({
       now: now(),
@@ -1561,20 +2004,212 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       hasHistory: stats?.hasHistory ?? false,
     })
 
-    if (resumeDecision.shouldCompact && live.handle.compact) {
-      live.queuedPrompts.push(entry)
-      emit(live, {
-        type: 'queued',
-        id: entry.id,
-        text: entry.text,
-        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+    if (
+      !dispatchOptions?.skipResumeCompaction &&
+      !alreadyAttemptedResumeCompact &&
+      resumeDecision.shouldCompact &&
+      live.handle.compact
+    ) {
+      live.compacting = true
+      live.resumeCompactionAttemptedAt = lastActivityAt ?? -1
+      const scheduledRunToken = live.runToken
+      const cleanItem: BotInboxItem = { ...item, steering: false, blockedReason: null }
+      releaseClaimWithoutPenalty({ payload: cleanItem })
+      const projected = projectInboxMessageToQueued(botId, { ...msg, state: 'queued', payload: cleanItem }, store)
+      emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+      broadcastList()
+      // Defer starting compaction until after the caller releases `dispatchingBots` so
+      // synchronous compaction throws still drain cleanly in `runIdleCompaction`'s `finally`.
+      queueMicrotask(() => {
+        if (closed || live.disposed || live.transcript.busy || live.runToken !== scheduledRunToken) {
+          live.compacting = false
+          if (!closed) broadcastList()
+          return
+        }
+        void runIdleCompaction(live, 'resume')
       })
-      void runIdleCompaction(live, 'resume')
-      return { queued: true }
+      return { dispatched: false, compacting: true }
     }
 
-    const messageId = dispatchBotPrompt(live, latestRecord.name, entry)
-    return { queued: false, ...(messageId ? { messageId } : {}) }
+    const cleanItem: BotInboxItem = item.blockedReason || item.steering
+      ? { ...item, steering: false, blockedReason: null }
+      : item
+
+    const prepared = await prepareInboxItemForDispatch(live, msg.id, cleanItem)
+    if (closed) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+    if (live.disposed || !store.getBot(botId)) {
+      cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds)
+      ackClaim()
+      return { dispatched: false }
+    }
+    if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
+
+    const messageId = dispatchBotPrompt(live, latestRecord.name, prepared)
+    ackClaim()
+    broadcastList()
+    return { dispatched: true, ...(messageId ? { messageId } : {}) }
+  }
+
+  async function handleInboxConsumerMessage(
+    message: QueueMessage<BotInboxItem>,
+    ctx: QueueConsumeContext,
+  ): Promise<void> {
+    if (closed || ctx.signal.aborted) return
+    if (!isBotInboxItem(message.payload)) {
+      log.warn('dropping malformed bot.inbox message', { id: message.id })
+      ctx.ack()
+      return
+    }
+    const botId = message.payload.botId
+    if (dispatchingBots.has(botId)) {
+      ctx.release({ decrementAttempt: true })
+      return
+    }
+
+    dispatchingBots.add(botId)
+    currentlyDispatchingInboxIds.add(message.id)
+    try {
+      await dispatchClaimedInboxMessage(
+        message,
+        () => {
+          ctx.ack()
+        },
+        (releaseOpts) => {
+          ctx.release({
+            decrementAttempt: true,
+            ...(releaseOpts?.payload ? { payload: releaseOpts.payload } : {}),
+          })
+        },
+      )
+    } finally {
+      currentlyDispatchingInboxIds.delete(message.id)
+      dispatchingBots.delete(botId)
+    }
+  }
+
+  async function enqueueInboxItemAndMaybeDispatch(
+    botId: string,
+    item: BotInboxItem,
+    enqueueOptions?: {
+      dedupeKey?: string
+      allowQueueWhenBusy?: boolean
+    },
+  ): Promise<{ queued: boolean; inboxId: string; messageId?: string }> {
+    const store = ensureDb()
+    const existingLive = resolvedLive.get(botId)
+    const activeLive = existingLive && !existingLive.disposed ? existingLive : null
+    const allowQueueWhenBusy = enqueueOptions?.allowQueueWhenBusy ?? true
+
+    if (activeLive?.transcript.busy && !allowQueueWhenBusy) {
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+    }
+
+    const canAttemptImmediate =
+      !dispatchingBots.has(botId) &&
+      !blockedBots.has(botId) &&
+      (!activeLive || (!activeLive.transcript.busy && !activeLive.compacting && !activeLive.handle.isStreaming))
+
+    if (canAttemptImmediate) {
+      dispatchingBots.add(botId)
+    }
+
+    let inboxId: string
+    try {
+      inboxId = inboxQueues.push(BOT_INBOX_QUEUE_NAME, item, {
+        partitionKey: botInboxPartitionKey(botId),
+        ...(enqueueOptions?.dedupeKey ? { dedupeKey: enqueueOptions.dedupeKey } : {}),
+        maxAttempts: 5,
+      })
+    } catch (error) {
+      if (canAttemptImmediate) dispatchingBots.delete(botId)
+      cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
+      throw error
+    }
+
+    const core = inboxQueues.getCore()
+    const insertedMsg = core?.getMessage<BotInboxItem>(inboxId) ?? null
+
+    if (canAttemptImmediate) {
+      try {
+        // Strict per-bot FIFO: only dispatch immediately if this message is the earliest ready head in its partition.
+        const partitionMsgs = listDurableInboxMessagesForBot(botId)
+        const isHead = partitionMsgs.length > 0 && partitionMsgs[0].id === inboxId
+        if (isHead && !closed) {
+          const claimed = inboxQueues.claimById<BotInboxItem>(BOT_INBOX_QUEUE_NAME, inboxId, {
+            leaseMs: BOT_INBOX_LEASE_MS,
+            workerId: 'bot-dispatch',
+          })
+          if (claimed && isBotInboxItem(claimed.payload)) {
+            currentlyDispatchingInboxIds.add(claimed.id)
+            try {
+              const res = await dispatchClaimedInboxMessage(
+                claimed,
+                () => {
+                  try {
+                    inboxQueues.ack(claimed.id, { claimedBy: claimed.claimedBy ?? undefined })
+                  } catch {
+                    // Best-effort ack if service is shutting down.
+                  }
+                },
+                (releaseOpts) => {
+                  try {
+                    inboxQueues.releaseClaim(claimed.id, {
+                      claimedBy: claimed.claimedBy ?? undefined,
+                      decrementAttempt: true,
+                      ...(releaseOpts?.payload ? { payload: releaseOpts.payload } : {}),
+                    })
+                  } catch {
+                    // Ignore release errors during shutdown.
+                  }
+                },
+              )
+              if (res.dispatched) {
+                return { queued: false, inboxId, ...(res.messageId ? { messageId: res.messageId } : {}) }
+              }
+              return { queued: true, inboxId }
+            } finally {
+              currentlyDispatchingInboxIds.delete(claimed.id)
+            }
+          }
+        }
+      } finally {
+        dispatchingBots.delete(botId)
+      }
+    }
+
+    // Message stays durably queued in `bot.inbox` behind an active turn, compaction, or earlier item.
+    const msgForProjection: QueueMessage<BotInboxItem> = insertedMsg ?? {
+      id: inboxId,
+      queue: BOT_INBOX_QUEUE_NAME,
+      partitionKey: botInboxPartitionKey(botId),
+      payload: item,
+      dedupeKey: enqueueOptions?.dedupeKey ?? null,
+      mutexKey: null,
+      priority: 0,
+      availableAt: item.createdAt,
+      state: 'queued',
+      attempts: 0,
+      maxAttempts: 5,
+      leaseUntil: null,
+      claimedBy: null,
+      lastError: null,
+      createdAt: item.createdAt,
+      updatedAt: item.createdAt,
+      ackedAt: null,
+    }
+    const projected = projectInboxMessageToQueued(botId, msgForProjection, store)
+    emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+    broadcastList()
+    // Ensure background consumer wakes if the bot became idle concurrently.
+    inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+    return { queued: true, inboxId }
   }
 
   async function enqueueOrDispatchPrompt(
@@ -1600,8 +2235,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     // Queue user, bot, and system prompts while the bot is busy instead of rejecting.
     const allowQueueWhenBusy = params.allowQueueWhenBusy ?? true
 
+    // Fail fast before copying attachments if durable queue storage (`opengit.sqlite`) is degraded.
+    if (!inboxQueues.getCore()) {
+      throw new Error('opengit database is unavailable (degraded mode, writes disabled).')
+    }
+
     clearIdleTimer(botId)
-    const dbLastMessageAt = record.lastMessageAt
     const live = await ensureLiveSession(botId)
     if (!live.handle.model) {
       throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
@@ -1619,6 +2258,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             store,
             prepareAttachments: (atts) => live.handle.prepareAttachments(atts),
             modelSupportsImages: Boolean(live.handle.model?.images),
+            skipModelMaterialization: true,
             thumbnailGenerator: options.thumbnailGenerator,
             now,
           })
@@ -1643,37 +2283,36 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
     }
+
+    const attachmentRefs: BotInboxAttachmentRef[] = copied
+      ? copied.records.map((attRecord, idx) => {
+          const displayName = copied.shown[idx]?.name
+          const newlyCreated = newlyCreatedIdSet.has(attRecord.id)
+          return {
+            mode: 'stored' as const,
+            attachmentId: attRecord.id,
+            ...(displayName && displayName !== attRecord.originalName ? { displayName } : {}),
+            ...(newlyCreated ? { newlyCreated: true } : {}),
+            ...(attRecord.kind === 'image' && newlyCreated ? { needsImageDescription: true } : {}),
+          }
+        })
+      : []
+
     const quote = parseMessageQuote(params.promptOptions?.quote)
-    const shownAttachments = copied && copied.shown.length > 0 ? copied.shown : undefined
-    const attachmentIds = copied && copied.records.length > 0 ? copied.records.map((r) => r.id) : undefined
-    const newlyCreatedAttachmentIds =
-      copied && copied.newlyCreatedIds.length > 0 ? copied.newlyCreatedIds : undefined
-    const imageAttachmentIds =
-      copied && copied.records.length > 0
-        ? copied.records.filter((r) => r.kind === 'image' && newlyCreatedIdSet.has(r.id)).map((r) => r.id)
-        : undefined
-    const quotedText = formatQuotedPrompt(trimmed, quote)
-    const withOrigin = formatOriginPrompt(quotedText, origin, chain, communicationGuard.maxHops)
-    const attachmentPrefix = [copied?.manifestText ?? '', copied?.inlineText ?? ''].filter(Boolean).join('\n')
-    const modelMessage = attachmentPrefix
-      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
-      : withOrigin
-    const images = copied?.images.length ? copied.images : undefined
-    const entry: QueuedBotPrompt = {
-      id: randomUUID(),
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId,
+      kind: inboxPromptKindFromOrigin(origin),
       text: trimmed,
-      ...(shownAttachments ? { attachments: shownAttachments } : {}),
-      ...(attachmentIds ? { attachmentIds } : {}),
-      ...(newlyCreatedAttachmentIds ? { newlyCreatedAttachmentIds } : {}),
-      ...(imageAttachmentIds?.length ? { imageAttachmentIds } : {}),
       ...(quote ? { quote } : {}),
       ...(origin ? { origin } : {}),
       ...(chain ? { chain } : {}),
-      modelMessage,
-      ...(images ? { images } : {}),
+      ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
+      createdAt: now(),
     }
 
-    return enqueueOrDispatchPreparedEntry(botId, live, record, dbLastMessageAt, entry, allowQueueWhenBusy)
+    const result = await enqueueInboxItemAndMaybeDispatch(botId, inboxItem, { allowQueueWhenBusy })
+    return { queued: result.queued, ...(result.messageId ? { messageId: result.messageId } : {}) }
   }
 
   async function dispatchBotMessage(input: {
@@ -1757,6 +2396,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    // Fail fast if durable inbox storage (`opengit.sqlite`) is degraded before modifying recipient attachments.
+    if (!inboxQueues.getCore()) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: 'opengit database is unavailable (degraded mode, writes disabled).',
+      }
+    }
+
     const startedAt = now()
     let prepared: Awaited<ReturnType<typeof prepareAttachmentsForRecipient>> | null = null
     if (validatedAttachments?.ok && validatedAttachments.items.length > 0) {
@@ -1767,6 +2415,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           store,
           items: validatedAttachments.items,
           modelSupportsImages: Boolean(targetLive.handle.model.images),
+          skipModelMaterialization: true,
           prepareImageForModel: targetLive.handle.prepareImageForModel
             ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
             : undefined,
@@ -1784,9 +2433,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const attachmentPrefix = [prepared?.manifestText ?? '', prepared?.inlineText ?? ''].filter(Boolean).join('\n')
+    const attachmentEstimate = [prepared?.manifestText ?? '', estimatedAttachmentText].filter(Boolean).join('\n')
     const finalEstimatedTokens = estimatePromptTokens(
-      attachmentPrefix ? `${attachmentPrefix}\n${input.text}` : input.text,
+      attachmentEstimate ? `${attachmentEstimate}\n${input.text}` : input.text,
     )
 
     const committed = communicationGuard.checkAndRecordCall({
@@ -1812,16 +2461,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const origin: MessageOrigin = { kind: 'bot', botId: input.senderBotId, botName: senderName }
     const trimmed = input.text.trim()
-    const withOrigin = formatOriginPrompt(trimmed, origin, committed.nextChain, communicationGuard.maxHops)
-    const modelMessage = attachmentPrefix
-      ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix)
-      : withOrigin
 
-    const newlyCreatedIds = prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : []
-    const storedIds = prepared ? prepared.storedRecords.map((r) => r.id) : []
-    const imageAttachmentIds = prepared
-      ? prepared.newlyCreatedRecords.filter((r) => r.kind === 'image').map((r) => r.id)
-      : []
+    const newlyCreatedIdSet = new Set(prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : [])
 
     if (prepared && prepared.newlyCreatedRecords.length > 0) {
       broadcastAttachments(input.targetBotId)
@@ -1836,28 +2477,67 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const entry: QueuedBotPrompt = {
-      id: randomUUID(),
+    // Build structured durable attachment refs (no base64 or inline document text).
+    const inboxAttachmentRefs: BotInboxAttachmentRef[] = []
+    if (validatedAttachments?.ok && prepared) {
+      let storedIdx = 0
+      for (const item of validatedAttachments.items) {
+        if (item.store) {
+          const rec = prepared.storedRecords[storedIdx++]
+          if (!rec) continue
+          const newlyCreated = newlyCreatedIdSet.has(rec.id)
+          const fallbackDesc =
+            !rec.imageDescription.trim() && item.sourceRecord?.imageDescription.trim()
+              ? item.sourceRecord.imageDescription.trim()
+              : undefined
+          inboxAttachmentRefs.push({
+            mode: 'stored',
+            attachmentId: rec.id,
+            ...(item.displayName !== rec.originalName ? { displayName: item.displayName } : {}),
+            ...(newlyCreated ? { newlyCreated: true } : {}),
+            ...(rec.kind === 'image' && newlyCreated ? { needsImageDescription: true } : {}),
+            ...(fallbackDesc ? { fallbackImageDescription: fallbackDesc } : {}),
+          })
+        } else {
+          inboxAttachmentRefs.push({
+            mode: 'path-only',
+            name: item.displayName,
+            path: item.sourcePath,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+            kind: item.kind,
+            ...(item.sourceRecord?.imageDescription.trim()
+              ? { imageDescription: item.sourceRecord.imageDescription.trim() }
+              : {}),
+          })
+        }
+      }
+    }
+
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId: input.targetBotId,
+      kind: 'bot',
       text: trimmed,
-      ...(prepared?.shown.length ? { attachments: prepared.shown } : {}),
-      ...(storedIds.length > 0 ? { attachmentIds: storedIds } : {}),
-      ...(newlyCreatedIds.length > 0 ? { newlyCreatedAttachmentIds: newlyCreatedIds } : {}),
-      ...(imageAttachmentIds.length > 0 ? { imageAttachmentIds } : {}),
       origin,
       chain: committed.nextChain,
-      modelMessage,
-      ...(prepared?.images.length ? { images: prepared.images } : {}),
+      ...(inboxAttachmentRefs.length > 0 ? { attachments: inboxAttachmentRefs } : {}),
+      createdAt: now(),
     }
 
     clearIdleTimer(input.targetBotId)
-    const delivery = await enqueueOrDispatchPreparedEntry(
-      input.targetBotId,
-      targetLive,
-      target,
-      target.lastMessageAt,
-      entry,
-      true,
-    )
+    let delivery: { queued: boolean; inboxId: string; messageId?: string }
+    try {
+      delivery = await enqueueInboxItemAndMaybeDispatch(input.targetBotId, inboxItem, {
+        allowQueueWhenBusy: true,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
 
     const attachmentNames = prepared?.shown.map((a) => a.name) ?? []
     if (attachmentNames.length > 0) {
@@ -1949,50 +2629,67 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
-  function tryCoalesceBackgroundWakeOnSession(
-    session: LiveBotSession,
+  function tryCoalesceBackgroundWakeInDurableInbox(
+    botId: string,
     items: readonly BotBackgroundWakeItem[],
   ): boolean {
-    if (session.disposed || !(session.transcript.busy || session.compacting)) return false
-    const existing = session.queuedPrompts.find(
-      (entry) =>
-        entry.origin?.kind === 'system' &&
-        entry.origin.source === 'background-job' &&
-        Array.isArray(entry.backgroundJobCompletions),
-    )
-    if (!existing || !existing.backgroundJobCompletions) return false
+    if (closed || items.length === 0) return false
+    const queuedForBot = inboxQueues
+      .peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 200,
+      })
+      .filter(
+        (msg) =>
+          isBotInboxItem(msg.payload) &&
+          msg.payload.kind === 'background-job' &&
+          Array.isArray(msg.payload.backgroundJobCompletions),
+      )
 
-    const seen = new Set(existing.backgroundJobCompletions.map((item) => `${item.jobId}:${item.finishedAt}:${item.state}`))
-    for (const item of items) {
-      const key = `${item.jobId}:${item.finishedAt}:${item.state}`
-      if (!seen.has(key)) {
-        seen.add(key)
-        existing.backgroundJobCompletions.push(item)
+    const existing = queuedForBot[0]
+    if (!existing) return false
+
+    const updated = inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, existing.id, (current) => {
+      if (!isBotInboxItem(current.payload) || !Array.isArray(current.payload.backgroundJobCompletions)) {
+        return null
       }
-    }
+      const merged = [...current.payload.backgroundJobCompletions]
+      const seen = new Set(merged.map((item) => `${item.jobId}:${item.finishedAt}:${item.state}`))
+      for (const item of items) {
+        const key = `${item.jobId}:${item.finishedAt}:${item.state}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          merged.push(item)
+        }
+      }
+      const origin: MessageOrigin = {
+        kind: 'system',
+        source: 'background-job',
+        label: merged.length === 1 ? 'Background job' : 'Background jobs',
+      }
+      const text = formatBackgroundJobWakeMessage(merged)
+      return {
+        payload: {
+          ...current.payload,
+          origin,
+          text,
+          backgroundJobCompletions: merged,
+        },
+      }
+    })
+    if (!updated) return false
 
-    const merged = existing.backgroundJobCompletions
-    const origin: MessageOrigin = {
-      kind: 'system',
-      source: 'background-job',
-      label: merged.length === 1 ? 'Background job' : 'Background jobs',
-    }
-    const text = formatBackgroundJobWakeMessage(merged)
-    existing.origin = origin
-    existing.text = text
-    existing.modelMessage = formatOriginPrompt(text, origin, undefined, communicationGuard.maxHops)
-
-    // Refresh the queued prompt preview in open views without creating a second queued turn.
-    emit(session, { type: 'queued_removed', id: existing.id })
-    emit(session, { type: 'queued', id: existing.id, text: existing.text })
+    const projected = projectInboxMessageToQueued(botId, updated, tryEnsureDb())
+    emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
     return true
   }
 
   /**
    * Deliver one or more coalesced background-command completion wakes to `botId`.
-   * Reuses the existing headless bot-wake path: starts a run when idle, queues
-   * (or coalesces into an existing queued background wake) when mid-run, and
-   * drops cleanly when the target bot no longer exists or has no model configured.
+   * Reuses the durable `bot.inbox` queue: starts a run when idle, persists/coalesces
+   * durably when mid-run or compacting so restarts never lose completions, and drops
+   * cleanly when the target bot no longer exists or has no model configured.
    */
   async function deliverBackgroundJobWake(
     botId: string,
@@ -2005,6 +2702,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!store) {
       return { status: 'dropped_unavailable', reason: 'Bots database is unavailable (degraded mode).' }
     }
+    if (!inboxQueues.getCore()) {
+      return { status: 'dropped_unavailable', reason: 'opengit database is unavailable (degraded mode).' }
+    }
     const record = store.getBot(botId)
     if (!record) {
       return { status: 'dropped_unknown_bot', reason: `Bot "${botId}" does not exist.` }
@@ -2013,21 +2713,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { status: 'delivered' }
     }
 
-    const existingLive = resolvedLive.get(botId)
-    if (existingLive && tryCoalesceBackgroundWakeOnSession(existingLive, items)) {
-      return { status: 'coalesced' }
-    }
-
-    clearIdleTimer(botId)
-    const live = await ensureLiveSession(botId)
-    if (closed || live.disposed || !store.getBot(botId)) {
-      return { status: 'dropped_unknown_bot', reason: `Bot "${botId}" ended before wake delivery.` }
-    }
-    if (!live.handle.model) {
+    const { models, defaultModel } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    if (!resolvedModel) {
       return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
     }
 
-    if (tryCoalesceBackgroundWakeOnSession(live, items)) {
+    if (tryCoalesceBackgroundWakeInDurableInbox(botId, items)) {
       return { status: 'coalesced' }
     }
 
@@ -2037,27 +2729,108 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       label: items.length === 1 ? 'Background job' : 'Background jobs',
     }
     const text = formatBackgroundJobWakeMessage(items)
-    const modelMessage = formatOriginPrompt(text, origin, undefined, communicationGuard.maxHops)
-    const entry: QueuedBotPrompt = {
-      id: randomUUID(),
+    const dedupeSuffix = [...items]
+      .map((item) => `${item.jobId}:${item.finishedAt}:${item.state}`)
+      .sort()
+      .join('|')
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId,
+      kind: 'background-job',
       text,
       origin,
       backgroundJobCompletions: [...items],
-      modelMessage,
+      createdAt: now(),
     }
 
-    const delivery = await enqueueOrDispatchPreparedEntry(botId, live, record, record.lastMessageAt, entry, true)
-    return { status: delivery.queued ? 'queued' : 'delivered' }
+    try {
+      const delivery = await enqueueInboxItemAndMaybeDispatch(botId, inboxItem, {
+        dedupeKey: `bot-inbox-bg:${botId}:${dedupeSuffix}`,
+        allowQueueWhenBusy: true,
+      })
+      return { status: delivery.queued ? 'queued' : 'delivered' }
+    } catch (error) {
+      return {
+        status: 'dropped_unavailable',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   function hasQueuedRoutinePrompt(botId: string, routineId: string): boolean {
-    const live = resolvedLive.get(botId)
-    if (!live || live.disposed) return false
-    const matches = (entry: QueuedBotPrompt): boolean =>
-      entry.origin?.kind === 'system' &&
-      entry.origin.source === 'routine' &&
-      entry.origin.routineId === routineId
-    return live.queuedPrompts.some(matches) || live.pendingSteers.some(matches)
+    const messages = listDurableInboxMessagesForBot(botId)
+    return messages.some((msg) => {
+      const item = msg.payload
+      if (item.kind === 'routine' && item.routine?.routineId === routineId) return true
+      return (
+        item.origin?.kind === 'system' &&
+        item.origin.source === 'routine' &&
+        item.origin.routineId === routineId
+      )
+    })
+  }
+
+  function hasPendingRoutineRun(runId: string): boolean {
+    if (closed || !runId.trim()) return false
+    const trimmed = runId.trim()
+    let activeMessages: QueueMessage<BotInboxItem>[]
+    try {
+      activeMessages = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: ['queued', 'claimed'],
+        limit: 500,
+      })
+    } catch {
+      return false
+    }
+    const store = tryEnsureDb()
+    for (const msg of activeMessages) {
+      if (!isBotInboxItem(msg.payload)) continue
+      const item = msg.payload
+      const itemRunId =
+        item.routine?.runId ??
+        (item.origin?.kind === 'system' && item.origin.source === 'routine' ? item.origin.runId : undefined)
+      if (itemRunId !== trimmed) continue
+      if (isInboxItemAlreadyDispatched(item.botId, msg.id, store)) continue
+      return true
+    }
+    return false
+  }
+
+  function cancelQueuedRoutinePrompts(botId: string, routineId: string): void {
+    if (closed) return
+    let queued: QueueMessage<BotInboxItem>[]
+    try {
+      queued = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 200,
+      })
+    } catch {
+      return
+    }
+    let removedAny = false
+    for (const msg of queued) {
+      if (!isBotInboxItem(msg.payload)) continue
+      const matches =
+        (msg.payload.kind === 'routine' && msg.payload.routine?.routineId === routineId) ||
+        (msg.payload.origin?.kind === 'system' &&
+          msg.payload.origin.source === 'routine' &&
+          msg.payload.origin.routineId === routineId)
+      if (!matches) continue
+      try {
+        if (inboxQueues.cancel(BOT_INBOX_QUEUE_NAME, msg.id)) {
+          removedAny = true
+          cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(msg.payload))
+          emitQueuedEventForBot(botId, { type: 'queued_removed', id: msg.id })
+        }
+      } catch {
+        // Ignore cancellation races.
+      }
+    }
+    if (removedAny) {
+      if (getDurableQueuedCount(botId) === 0) blockedBots.delete(botId)
+      broadcastList()
+    }
   }
 
   async function deliverRoutineTrigger(input: RoutineTriggerDispatchInput): Promise<RoutineTriggerDispatchResult> {
@@ -2068,29 +2841,57 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!store) {
       return { status: 'dropped_unavailable', reason: 'Bots database is unavailable (degraded mode).' }
     }
+    if (!inboxQueues.getCore()) {
+      return { status: 'dropped_unavailable', reason: 'opengit database is unavailable (degraded mode).' }
+    }
     const record = store.getBot(input.botId)
     if (!record) {
       return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" does not exist.` }
     }
 
-    clearIdleTimer(input.botId)
-    const live = await ensureLiveSession(input.botId)
-    if (closed || live.disposed || !store.getBot(input.botId)) {
-      return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" ended before routine delivery.` }
-    }
-    if (!live.handle.model) {
+    const { models, defaultModel } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    if (!resolvedModel) {
       return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
     }
 
-    const modelMessage = formatOriginPrompt(input.text, input.origin, undefined, communicationGuard.maxHops)
-    const entry: QueuedBotPrompt = {
-      id: randomUUID(),
+    const attempt = input.attempt ?? input.origin.attempt ?? 1
+    const maxAttempts = input.maxAttempts ?? input.origin.maxAttempts ?? 3
+    const scheduledFor = input.scheduledFor ?? input.origin.scheduledFor ?? now()
+    const triggerKind = input.triggerKind ?? input.origin.triggerKind ?? 'scheduled'
+
+    const inboxItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId: input.botId,
+      kind: 'routine',
       text: input.text,
       origin: input.origin,
-      modelMessage,
+      routine: {
+        routineId: input.routineId,
+        runId: input.runId,
+        attempt,
+        maxAttempts,
+        scheduledFor,
+        triggerKind,
+        ...(input.scheduleRevisionAtStart !== undefined
+          ? { scheduleRevisionAtStart: input.scheduleRevisionAtStart }
+          : {}),
+      },
+      createdAt: now(),
     }
-    const delivery = await enqueueOrDispatchPreparedEntry(input.botId, live, record, record.lastMessageAt, entry, true)
-    return { status: delivery.queued ? 'queued' : 'dispatched' }
+
+    try {
+      const delivery = await enqueueInboxItemAndMaybeDispatch(input.botId, inboxItem, {
+        dedupeKey: `bot-inbox-routine:${input.routineId}:${scheduledFor}:${attempt}:${input.runId}`,
+        allowQueueWhenBusy: true,
+      })
+      return { status: delivery.queued ? 'queued' : 'dispatched' }
+    } catch (error) {
+      return {
+        status: 'dropped_unavailable',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   async function resolveOptionalSubBotModel(model: AiModelRef | null | undefined): Promise<
@@ -2303,11 +3104,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (live && !live.disposed) {
       clearIdleTimer(target.id)
       live.runToken++
-      clearQueuedPrompts(live)
+      clearQueuedPrompts(target.id, { session: live })
       denyPendingForBot(target.id)
       if (wasRunning) {
         await abortHandle(live.handle)
       }
+    } else if (getDurableQueuedCount(target.id) > 0) {
+      clearQueuedPrompts(target.id)
     }
     return {
       ok: true,
@@ -2317,17 +3120,85 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function claimReadyHeadForBot(botId: string, workerId = 'bot-drain'): QueueMessage<BotInboxItem> | null {
+    if (closed) return null
+    const nowMs = now()
+    let queued: QueueMessage<BotInboxItem>[]
+    try {
+      queued = inboxQueues.peek<BotInboxItem>(BOT_INBOX_QUEUE_NAME, {
+        state: 'queued',
+        partitionKey: botInboxPartitionKey(botId),
+        limit: 10,
+      })
+    } catch {
+      return null
+    }
+    const ready = queued
+      .filter((msg) => msg.availableAt <= nowMs && isBotInboxItem(msg.payload))
+      .sort((a, b) => a.availableAt - b.availableAt || a.id.localeCompare(b.id))
+    const head = ready[0]
+    if (!head) return null
+    return inboxQueues.claimById<BotInboxItem>(BOT_INBOX_QUEUE_NAME, head.id, {
+      leaseMs: BOT_INBOX_LEASE_MS,
+      workerId,
+    })
+  }
+
   function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
     if (closed || session.disposed || session.runToken !== expectedRunToken) return false
-    if (session.compacting || session.transcript.busy || session.queuedPrompts.length === 0) return false
-    const next = session.queuedPrompts.shift()!
-    emit(session, { type: 'queued_removed', id: next.id })
-    const record = ensureDb().getBot(session.botId)
-    if (!record || session.disposed || closed) {
-      cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
-      return false
-    }
-    dispatchBotPrompt(session, record.name, next)
+    if (session.compacting || session.transcript.busy || session.handle.isStreaming) return false
+    if (dispatchingBots.has(session.botId) || blockedBots.has(session.botId)) return false
+    const claimed = claimReadyHeadForBot(session.botId, 'bot-post-compact')
+    if (!claimed || !isBotInboxItem(claimed.payload)) return false
+
+    dispatchingBots.add(session.botId)
+    currentlyDispatchingInboxIds.add(claimed.id)
+    void (async () => {
+      try {
+        if (closed || session.disposed || session.runToken !== expectedRunToken) {
+          inboxQueues.releaseClaim(claimed.id, {
+            claimedBy: claimed.claimedBy ?? undefined,
+            decrementAttempt: true,
+          })
+          return
+        }
+        await dispatchClaimedInboxMessage(
+          claimed,
+          () => {
+            try {
+              inboxQueues.ack(claimed.id, { claimedBy: claimed.claimedBy ?? undefined })
+            } catch {
+              // Ignore ack error during shutdown.
+            }
+          },
+          (releaseOpts) => {
+            try {
+              inboxQueues.releaseClaim(claimed.id, {
+                claimedBy: claimed.claimedBy ?? undefined,
+                decrementAttempt: true,
+                ...(releaseOpts?.payload ? { payload: releaseOpts.payload } : {}),
+              })
+            } catch {
+              // Ignore release error during shutdown.
+            }
+          },
+          { skipResumeCompaction: true },
+        )
+      } catch (error) {
+        log.warn('failed to drain durable bot inbox after compaction', { botId: session.botId, error })
+        try {
+          inboxQueues.releaseClaim(claimed.id, {
+            claimedBy: claimed.claimedBy ?? undefined,
+            decrementAttempt: true,
+          })
+        } catch {
+          // Ignore release error.
+        }
+      } finally {
+        currentlyDispatchingInboxIds.delete(claimed.id)
+        dispatchingBots.delete(session.botId)
+      }
+    })()
     return true
   }
 
@@ -2338,6 +3209,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.compacting = true
     session.hasPendingCompactionStart = false
     session.compactionTerminalEmitted = false
+    if (reason === 'resume') {
+      session.resumeCompactionAttemptedAt = session.lastActivityAt ?? -1
+    }
     broadcastList()
     try {
       await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
@@ -2376,6 +3250,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!closed) broadcastList()
       if (!drainQueuedPrompt(session, startToken)) {
         applyPendingMcpReload(session)
+        if (!closed && !session.disposed && getDurableQueuedCount(session.botId) > 0) {
+          inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        }
       }
     }
   }
@@ -2384,7 +3261,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     clearIdleTimer(botId)
     if (closed || session.disposed) return
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
-    if (session.transcript.busy || session.compacting || session.queuedPrompts.length > 0 || session.pendingSteers.length > 0) return
+    if (session.transcript.busy || session.compacting || session.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
     const lastActivityAt = session.lastActivityAt ?? record.lastMessageAt
     if (lastActivityAt === null) return
 
@@ -2395,7 +3272,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed || session.disposed) return
       const live = resolvedLive.get(botId)
       if (!live || live !== session || live.disposed) return
-      if (live.transcript.busy || live.compacting || live.queuedPrompts.length > 0 || live.pendingSteers.length > 0) return
+      if (live.transcript.busy || live.compacting || live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
       const current = ensureDb().getBot(botId)
       if (!current || !botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
 
@@ -2480,6 +3357,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         stamped = { ...stamped, messageId, timestamp: at }
       }
       session.lastActivityAt = at
+      session.resumeCompactionAttemptedAt = null
       const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
       const isRoutineTrigger = stamped.origin?.kind === 'system' && stamped.origin.source === 'routine'
       const userTextPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
@@ -2542,6 +3420,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
       session.lastActivityAt = at
+      session.resumeCompactionAttemptedAt = null
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       if (item?.kind === 'assistant') {
@@ -2662,6 +3541,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.transcript = { ...session.transcript, items: updatedItems }
       }
       session.lastActivityAt = at
+      session.resumeCompactionAttemptedAt = null
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       const preview = latestMessagePreview(session.transcript.items, at)
       const record = store.getBot(session.botId)
@@ -2721,31 +3601,43 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (event.type === 'steer_delivered') {
       const delivered = session.pendingSteers.shift()
       if (!delivered) return
-      emit(session, { type: 'queued_removed', id: delivered.id })
+      stopSteerHeartbeat(delivered)
+      emit(session, { type: 'queued_removed', id: delivered.inboxId })
       const currentExternal =
         session.activeOrigin?.kind === 'bot' ||
         (session.activeOrigin?.kind === 'system' && session.activeOrigin.source !== 'routine')
-      const deliveredExternal = delivered.origin?.kind === 'bot' || delivered.origin?.kind === 'system'
+      const deliveredExternal = delivered.item.origin?.kind === 'bot' || delivered.item.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
         const turnTokens =
           estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
         communicationGuard.recordTurnTokens(session.botId, turnTokens)
         session.activeOrigin = undefined
         session.activeChain = undefined
-        session.activeTurnPromptText = delivered.text
+        session.activeTurnPromptText = delivered.item.text
         session.activeTurnReplyText = ''
       } else if (deliveredExternal) {
-        session.activeOrigin = delivered.origin
-        session.activeChain = delivered.chain
+        session.activeOrigin = delivered.item.origin
+        session.activeChain = delivered.item.chain
         session.activeTurnPromptText = session.activeTurnPromptText
-          ? `${session.activeTurnPromptText}\n${delivered.text}`
-          : delivered.text
+          ? `${session.activeTurnPromptText}\n${delivered.item.text}`
+          : delivered.item.text
       } else {
         session.activeTurnPromptText = session.activeTurnPromptText
-          ? `${session.activeTurnPromptText}\n${delivered.text}`
-          : delivered.text
+          ? `${session.activeTurnPromptText}\n${delivered.item.text}`
+          : delivered.item.text
       }
       emitUserPromptEntry(session, delivered)
+      rememberDispatchedInboxId(delivered.inboxId)
+      try {
+        inboxQueues.ack(delivered.inboxId, { claimedBy: delivered.claimedBy })
+      } catch (error) {
+        log.warn('failed to ack delivered steer in durable bot.inbox', {
+          botId: session.botId,
+          inboxId: delivered.inboxId,
+          error,
+        })
+      }
+      broadcastList()
       return
     }
     if (event.type === 'settled') {
@@ -2781,7 +3673,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.runToken++
         session.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(session)
-        clearQueuedPrompts(session, { manualAbort: wasManualAbort })
+        clearQueuedPrompts(session.botId, { manualAbort: wasManualAbort, session })
         emit(session, event)
         notifyRoutineSettled()
         applyPendingMcpReload(session)
@@ -2799,33 +3691,181 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           session.handle.prepareImageForModel ? (filePath) => session.handle.prepareImageForModel!(filePath) : undefined,
         )
       }
+      // If pending steers did not fire `steer_delivered` before the active turn settled,
+      // promote them to front-of-queue dispatch ahead of remaining durable inbox items.
       if (session.pendingSteers.length > 0) {
-        session.queuedPrompts.unshift(...session.pendingSteers.splice(0))
+        const unsettledSteers = session.pendingSteers.splice(0)
         session.handle.clearQueue?.()
-      }
-      if (session.queuedPrompts.length > 0) {
-        notifyRoutineSettled()
-        const token = session.runToken
-        const next = session.queuedPrompts.shift()!
-        emit(session, { type: 'queued_removed', id: next.id })
-        const store = ensureDb()
-        const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
-        if (isExternalOrigin) {
-          store.incrementUnread(session.botId, now())
-          broadcastList()
+        for (const steer of unsettledSteers) {
+          stopSteerHeartbeat(steer)
         }
-        const record = store.getBot(session.botId)
-        if (record) {
-          queueMicrotask(() => {
-            if (session.disposed || closed || session.runToken !== token) {
-              cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
-              return
+        const [firstSteer, ...restSteers] = unsettledSteers
+        // Release any additional unsettled steers to the front of the durable partition in order.
+        if (restSteers.length > 0) {
+          let frontAt = frontAvailableAtForBot(session.botId) - restSteers.length
+          for (const extra of restSteers) {
+            try {
+              inboxQueues.releaseClaim<BotInboxItem>(extra.inboxId, {
+                claimedBy: extra.claimedBy,
+                decrementAttempt: true,
+                availableAt: frontAt++,
+                payload: { ...extra.item, steering: false },
+              })
+            } catch {
+              // Best-effort release.
             }
-            dispatchBotPrompt(session, record.name, next)
-          })
-          return
+          }
         }
-        cleanupUnlinkedAttachments(session.botId, next.newlyCreatedAttachmentIds ?? next.attachmentIds)
+        if (firstSteer) {
+          notifyRoutineSettled()
+          const token = session.runToken
+          const store = ensureDb()
+          const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
+          if (isExternalOrigin) {
+            store.incrementUnread(session.botId, now())
+            broadcastList()
+          }
+          const record = store.getBot(session.botId)
+          if (record) {
+            dispatchingBots.add(session.botId)
+            currentlyDispatchingInboxIds.add(firstSteer.inboxId)
+            queueMicrotask(() => {
+              try {
+                if (session.disposed || closed || session.runToken !== token) {
+                  try {
+                    inboxQueues.releaseClaim<BotInboxItem>(firstSteer.inboxId, {
+                      claimedBy: firstSteer.claimedBy,
+                      decrementAttempt: true,
+                      availableAt: frontAvailableAtForBot(session.botId),
+                      payload: { ...firstSteer.item, steering: false },
+                    })
+                  } catch {
+                    // Ignore during shutdown.
+                  }
+                  return
+                }
+                dispatchBotPrompt(session, record.name, firstSteer)
+                try {
+                  inboxQueues.ack(firstSteer.inboxId, { claimedBy: firstSteer.claimedBy })
+                } catch {
+                  // Ignore during shutdown.
+                }
+                broadcastList()
+              } finally {
+                currentlyDispatchingInboxIds.delete(firstSteer.inboxId)
+                dispatchingBots.delete(session.botId)
+              }
+            })
+            return
+          }
+          cleanupUnlinkedAttachments(session.botId, firstSteer.newlyCreatedAttachmentIds ?? firstSteer.attachmentIds)
+          try {
+            inboxQueues.ack(firstSteer.inboxId, { claimedBy: firstSteer.claimedBy })
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+
+      // Check durable `bot.inbox` for the next ready FIFO item for this bot so consecutive turns
+      // drain seamlessly without emitting a premature `settled` event in between.
+      if (!dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
+        const nextClaimed = claimReadyHeadForBot(session.botId, 'bot-next-turn')
+        if (nextClaimed && isBotInboxItem(nextClaimed.payload)) {
+          notifyRoutineSettled()
+          const token = session.runToken
+          const store = ensureDb()
+          const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
+          if (isExternalOrigin) {
+            store.incrementUnread(session.botId, now())
+            broadcastList()
+          }
+          const record = store.getBot(session.botId)
+          if (record) {
+            dispatchingBots.add(session.botId)
+            currentlyDispatchingInboxIds.add(nextClaimed.id)
+            queueMicrotask(() => {
+              void (async () => {
+                try {
+                  if (session.disposed || closed || session.runToken !== token) {
+                    try {
+                      inboxQueues.releaseClaim(nextClaimed.id, {
+                        claimedBy: nextClaimed.claimedBy ?? undefined,
+                        decrementAttempt: true,
+                      })
+                    } catch {
+                      // Ignore during shutdown.
+                    }
+                    return
+                  }
+                  if (isInboxItemAlreadyDispatched(session.botId, nextClaimed.id, store)) {
+                    inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                    emit(session, event)
+                    return
+                  }
+                  if (nextClaimed.payload.kind === 'routine' && nextClaimed.payload.routine?.runId) {
+                    const run = store.getRoutineRun(nextClaimed.payload.routine.runId)
+                    if (!run || run.status !== 'running' || !store.getRoutine(nextClaimed.payload.routine.routineId)) {
+                      inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                      emit(session, event)
+                      return
+                    }
+                  }
+                  const cleanItem: BotInboxItem =
+                    nextClaimed.payload.blockedReason || nextClaimed.payload.steering
+                      ? { ...nextClaimed.payload, steering: false, blockedReason: null }
+                      : nextClaimed.payload
+                  const prepared = await prepareInboxItemForDispatch(session, nextClaimed.id, cleanItem)
+                  if (session.disposed || closed || session.runToken !== token) {
+                    try {
+                      inboxQueues.releaseClaim(nextClaimed.id, {
+                        claimedBy: nextClaimed.claimedBy ?? undefined,
+                        decrementAttempt: true,
+                      })
+                    } catch {
+                      // Ignore during shutdown.
+                    }
+                    return
+                  }
+                  dispatchBotPrompt(session, record.name, prepared)
+                  try {
+                    inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                  } catch {
+                    // Ignore during shutdown.
+                  }
+                  broadcastList()
+                } catch (error) {
+                  log.warn('failed to dispatch next durable bot.inbox item after settle', {
+                    botId: session.botId,
+                    inboxId: nextClaimed.id,
+                    error,
+                  })
+                  try {
+                    inboxQueues.releaseClaim(nextClaimed.id, {
+                      claimedBy: nextClaimed.claimedBy ?? undefined,
+                      decrementAttempt: true,
+                    })
+                  } catch {
+                    // Ignore.
+                  }
+                  if (!session.disposed && !closed) {
+                    emit(session, event)
+                  }
+                } finally {
+                  currentlyDispatchingInboxIds.delete(nextClaimed.id)
+                  dispatchingBots.delete(session.botId)
+                }
+              })()
+            })
+            return
+          }
+          cleanupUnlinkedAttachments(session.botId, newlyCreatedAttachmentIdsOfItem(nextClaimed.payload))
+          try {
+            inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+          } catch {
+            // Ignore.
+          }
+        }
       }
       emit(session, event)
       notifyRoutineSettled()
@@ -3112,13 +4152,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
     })
 
+    const hydratedQueued = projectDurableQueuedForBot(record.id, store, null, handle.model)
+    const initialTranscript: AgentTranscript =
+      hydratedQueued.length > 0 ? { ...transcript, queued: hydratedQueued } : transcript
+
     const created: LiveBotSession = {
       botId: record.id,
       botName: latestRecord.name,
       homeDir,
       registry,
       handle,
-      transcript,
+      transcript: initialTranscript,
       itemRowIds: rowIds,
       alwaysAllowed,
       lastActivityAt: record.lastMessageAt,
@@ -3128,7 +4172,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeTurnReplyText: '',
       activeTurnError: null,
       manualAbortPending: false,
-      queuedPrompts: [],
       pendingSteers: [],
       pendingImageDescriptions: [],
       stagedAttachments: [],
@@ -3138,6 +4181,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       compacting: false,
       hasPendingCompactionStart: false,
       compactionTerminalEmitted: false,
+      resumeCompactionAttemptedAt: null,
       pendingShellTool: null,
       pendingMcpReload: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
@@ -3184,7 +4228,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolved.runToken++
       resolved.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(resolved)
-      clearQueuedPrompts(resolved)
+      clearQueuedPrompts(botId, { session: resolved, purgeAllStates: true })
       resolved.disposed = true
       resolved.unsubscribe()
       await abortHandle(resolved.handle)
@@ -3196,13 +4240,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       return
     }
+    clearQueuedPrompts(botId, { purgeAllStates: true })
     if (livePromise) {
       const started = await livePromise.catch(() => null)
       if (started && !started.disposed) {
         started.runToken++
         started.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(started)
-        clearQueuedPrompts(started)
+        clearQueuedPrompts(botId, { session: started, purgeAllStates: true })
         started.disposed = true
         started.unsubscribe()
         await abortHandle(started.handle)
@@ -3223,8 +4268,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { models, defaultModel } = await currentModels()
     const live = resolvedLive.get(botId)
     const activeLive = live && !live.disposed ? live : null
-    const transcript = activeLive ? activeLive.transcript : store.hydrateTranscript(botId).transcript
+    const baseTranscript = activeLive ? activeLive.transcript : store.hydrateTranscript(botId).transcript
     const model = resolveModelForRecord(record, models, defaultModel)
+    const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
+    const transcript: AgentTranscript =
+      durableQueued.length > 0
+        ? { ...baseTranscript, queued: durableQueued }
+        : (() => {
+            if (!baseTranscript.queued) return baseTranscript
+            const { queued: _q, ...rest } = baseTranscript
+            return rest
+          })()
     const rawEffort = activeLive?.handle.reasoningEffort ?? record.reasoningEffort ?? defaultReasoningEffort()
     const reasoningEffort = clampReasoningEffort(rawEffort, modelReasoningLevels(model))
     return {
@@ -3238,6 +4292,52 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       rules: store.listRules(botId),
       pins: store.listPinnedMessages(botId),
       routines: options.getRoutineService?.()?.listRoutines(botId) ?? [],
+    }
+  }
+
+  async function unblockAndDrainInbox(botIds?: readonly string[]): Promise<void> {
+    if (closed) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const candidateIds = new Set<string>(botIds ?? [...blockedBots.keys()])
+    if (!botIds) {
+      for (const botId of getDurableQueuedCountsByBot().keys()) {
+        candidateIds.add(botId)
+      }
+    }
+    if (candidateIds.size === 0) return
+
+    const { models, defaultModel } = await currentModels()
+    if (closed) return
+    let unblockedAny = false
+    for (const botId of candidateIds) {
+      const record = store.getBot(botId)
+      if (!record) {
+        blockedBots.delete(botId)
+        continue
+      }
+      const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+      if (!resolvedModel) continue
+      if (blockedBots.delete(botId)) {
+        unblockedAny = true
+      }
+      const queued = listDurableInboxMessagesForBot(botId)
+      for (const msg of queued) {
+        if (msg.state === 'queued' && msg.payload.blockedReason) {
+          const updated = inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, msg.id, (current) => ({
+            payload: { ...current.payload, blockedReason: null },
+          }))
+          if (updated) {
+            unblockedAny = true
+            const projected = projectInboxMessageToQueued(botId, updated, store)
+            emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
+          }
+        }
+      }
+    }
+    if (unblockedAny || candidateIds.size > 0) {
+      inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+      if (unblockedAny) broadcastList()
     }
   }
 
@@ -3411,6 +4511,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       if (mcpServersChanged) {
         await reloadMcpForBots({ botIds: [botId] })
+      }
+      if (patch.model !== undefined) {
+        void unblockAndDrainInbox([botId])
       }
 
       const { models, defaultModel } = await currentModels()
@@ -3709,83 +4812,200 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     async steerQueued(botId: string, queueId: string) {
       const live = resolvedLive.get(botId)
-      if (!live || live.disposed || live.compacting) return
-      const idx = live.queuedPrompts.findIndex((item) => item.id === queueId)
-      if (idx < 0) return
-      const [entry] = live.queuedPrompts.splice(idx, 1)
-      if (live.handle.isStreaming) {
-        live.pendingSteers.push(entry)
-        emit(live, { type: 'queued_steering', id: entry.id })
+      if (!live || live.disposed || live.compacting || !live.handle.isStreaming) return
+      const core = inboxQueues.getCore()
+      if (!core) {
+        throw new Error('opengit database is unavailable (degraded mode, writes disabled).')
+      }
+      const existing = core.getMessage<BotInboxItem>(queueId)
+      if (
+        !existing ||
+        existing.queue !== BOT_INBOX_QUEUE_NAME ||
+        existing.partitionKey !== botInboxPartitionKey(botId) ||
+        existing.state !== 'queued' ||
+        !isBotInboxItem(existing.payload)
+      ) {
+        return
+      }
+      const originalAvailableAt = existing.availableAt
+      const claimed = inboxQueues.claimById<BotInboxItem>(BOT_INBOX_QUEUE_NAME, queueId, {
+        leaseMs: BOT_INBOX_LEASE_MS,
+        workerId: 'bot-steer',
+      })
+      if (!claimed || !claimed.claimedBy || !isBotInboxItem(claimed.payload)) return
+
+      const claimedBy = claimed.claimedBy
+      let prepared: PreparedDispatchPrompt
+      try {
+        prepared = await prepareInboxItemForDispatch(live, claimed.id, {
+          ...claimed.payload,
+          steering: true,
+          blockedReason: null,
+        })
+      } catch (error) {
         try {
-          await live.handle.steer(entry.modelMessage, entry.images)
-        } catch (error) {
-          const pendingIdx = live.pendingSteers.indexOf(entry)
-          if (pendingIdx >= 0) {
-            live.pendingSteers.splice(pendingIdx, 1)
-            live.queuedPrompts.splice(Math.min(idx, live.queuedPrompts.length), 0, entry)
-            emit(live, { type: 'queued_removed', id: entry.id })
-            emit(live, {
-              type: 'queued',
-              id: entry.id,
-              text: entry.text,
-              ...(entry.attachments ? { attachments: entry.attachments } : {}),
-            })
-          }
-          throw error
+          inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
+            claimedBy,
+            decrementAttempt: true,
+            availableAt: originalAvailableAt,
+            payload: { ...claimed.payload, steering: false },
+          })
+        } catch {
+          // Ignore rollback error.
         }
-        // Race guard: if the run settled while `steer()` was awaiting, `steer_delivered` may never fire.
-        if (!live.handle.isStreaming && live.pendingSteers.includes(entry) && !live.disposed && !closed) {
-          const pendingIdx = live.pendingSteers.indexOf(entry)
-          if (pendingIdx >= 0) live.pendingSteers.splice(pendingIdx, 1)
-          live.handle.clearQueue?.()
-          emit(live, { type: 'queued_removed', id: entry.id })
-          if (live.compacting) {
-            live.queuedPrompts.unshift(entry)
-            emit(live, {
-              type: 'queued',
-              id: entry.id,
-              text: entry.text,
-              ...(entry.attachments ? { attachments: entry.attachments } : {}),
-            })
-            return
-          }
-          const record = ensureDb().getBot(botId)
-          if (record) dispatchBotPrompt(live, record.name, entry)
-          else cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
+        throw error
+      }
+
+      if (closed || live.disposed || live.compacting || !live.handle.isStreaming) {
+        try {
+          inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
+            claimedBy,
+            decrementAttempt: true,
+            availableAt: originalAvailableAt,
+            payload: { ...claimed.payload, steering: false },
+          })
+        } catch {
+          // Ignore rollback error.
         }
         return
       }
-      emit(live, { type: 'queued_removed', id: entry.id })
-      const record = ensureDb().getBot(botId)
-      if (record) dispatchBotPrompt(live, record.name, entry)
-      else cleanupUnlinkedAttachments(botId, entry.newlyCreatedAttachmentIds ?? entry.attachmentIds)
+
+      const heartbeat = createLeaseHeartbeat({
+        leaseMs: BOT_INBOX_LEASE_MS,
+        extend: () => {
+          const activeCore = inboxQueues.getCore()
+          if (!activeCore || closed || live.disposed) return false
+          return activeCore.extendLease(claimed.id, BOT_INBOX_LEASE_MS, { claimedBy })
+        },
+        onError: (err) => {
+          log.warn('bot.inbox steer lease heartbeat failed', { botId, inboxId: claimed.id, error: err })
+        },
+      })
+
+      const steerEntry: ActiveSteerEntry = {
+        ...prepared,
+        claimedBy,
+        originalAvailableAt,
+        heartbeat,
+      }
+      live.pendingSteers.push(steerEntry)
+      emit(live, { type: 'queued_steering', id: claimed.id })
+      try {
+        await live.handle.steer(prepared.modelMessage, prepared.images)
+      } catch (error) {
+        const pendingIdx = live.pendingSteers.indexOf(steerEntry)
+        if (pendingIdx >= 0) {
+          live.pendingSteers.splice(pendingIdx, 1)
+          stopSteerHeartbeat(steerEntry)
+          const released = inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
+            claimedBy,
+            decrementAttempt: true,
+            availableAt: originalAvailableAt,
+            payload: { ...claimed.payload, steering: false },
+          })
+          emit(live, { type: 'queued_removed', id: claimed.id })
+          if (released) {
+            const projected = projectInboxMessageToQueued(botId, released, tryEnsureDb())
+            emit(live, queuedEventFromProjected(projected))
+          }
+        }
+        throw error
+      }
+
+      // Race guard: if the run settled while `steer()` was awaiting, `steer_delivered` may never fire.
+      if (!live.handle.isStreaming && live.pendingSteers.includes(steerEntry) && !live.disposed && !closed) {
+        const pendingIdx = live.pendingSteers.indexOf(steerEntry)
+        if (pendingIdx >= 0) live.pendingSteers.splice(pendingIdx, 1)
+        stopSteerHeartbeat(steerEntry)
+        live.handle.clearQueue?.()
+        if (live.compacting) {
+          const released = inboxQueues.releaseClaim<BotInboxItem>(claimed.id, {
+            claimedBy,
+            decrementAttempt: true,
+            availableAt: frontAvailableAtForBot(botId),
+            payload: { ...claimed.payload, steering: false },
+          })
+          emit(live, { type: 'queued_removed', id: claimed.id })
+          if (released) {
+            const projected = projectInboxMessageToQueued(botId, released, tryEnsureDb())
+            emit(live, queuedEventFromProjected(projected))
+          }
+          return
+        }
+        const record = ensureDb().getBot(botId)
+        if (record) {
+          dispatchBotPrompt(live, record.name, steerEntry)
+          try {
+            inboxQueues.ack(claimed.id, { claimedBy })
+          } catch {
+            // Ignore during shutdown.
+          }
+          broadcastList()
+        } else {
+          cleanupUnlinkedAttachments(botId, steerEntry.newlyCreatedAttachmentIds ?? steerEntry.attachmentIds)
+          try {
+            inboxQueues.ack(claimed.id, { claimedBy })
+          } catch {
+            // Ignore.
+          }
+        }
+      }
     },
 
     async removeQueued(botId: string, queueId: string) {
-      const live = resolvedLive.get(botId)
-      if (!live || live.disposed) return
-      const idx = live.queuedPrompts.findIndex((item) => item.id === queueId)
-      if (idx < 0) return
-      const [removed] = live.queuedPrompts.splice(idx, 1)
-      emit(live, { type: 'queued_removed', id: queueId })
-      cleanupUnlinkedAttachments(botId, removed.newlyCreatedAttachmentIds ?? removed.attachmentIds)
-      if (removed.origin?.kind === 'system' && removed.origin.source === 'routine' && removed.origin.runId) {
-        options.getRoutineService?.()?.onRoutineTurnSettled(removed.origin.runId, {
-          aborted: true,
-          manualAbort: true,
-          turnError: null,
-        })
+      const core = inboxQueues.getCore()
+      if (!core) {
+        throw new Error('opengit database is unavailable (degraded mode, writes disabled).')
       }
+      const existing = core.getMessage<BotInboxItem>(queueId)
+      if (
+        !existing ||
+        existing.queue !== BOT_INBOX_QUEUE_NAME ||
+        existing.partitionKey !== botInboxPartitionKey(botId) ||
+        existing.state !== 'queued'
+      ) {
+        return
+      }
+      const cancelled = inboxQueues.cancel(BOT_INBOX_QUEUE_NAME, queueId)
+      if (!cancelled) return
+
+      emitQueuedEventForBot(botId, { type: 'queued_removed', id: queueId })
+      if (isBotInboxItem(existing.payload)) {
+        cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(existing.payload))
+        if (existing.payload.kind === 'routine' && existing.payload.routine?.runId) {
+          options.getRoutineService?.()?.onRoutineTurnSettled(existing.payload.routine.runId, {
+            aborted: true,
+            manualAbort: true,
+            turnError: null,
+          })
+        }
+      }
+
+      if (getDurableQueuedCount(botId) === 0) {
+        blockedBots.delete(botId)
+        const live = resolvedLive.get(botId)
+        const store = tryEnsureDb()
+        const record = store?.getBot(botId)
+        if (live && !live.disposed && record) {
+          armIdleTimer(botId, record, live)
+        }
+      }
+      broadcastList()
     },
 
     async abort(botId: string) {
       clearIdleTimer(botId)
       const live = resolvedLive.get(botId)
-      if (!live || live.disposed) return
+      if (!live || live.disposed) {
+        if (getDurableQueuedCount(botId) > 0) {
+          clearQueuedPrompts(botId, { manualAbort: true })
+        }
+        return
+      }
       live.runToken++
       live.manualAbortPending = true
-      const hadQueued = live.queuedPrompts.length > 0 || live.pendingSteers.length > 0
-      clearQueuedPrompts(live, { manualAbort: true })
+      const hadQueued = live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0
+      clearQueuedPrompts(botId, { manualAbort: true, session: live })
       denyPendingForBot(botId)
       if (live.handle.isStreaming || live.compacting) {
         await abortHandle(live.handle)
@@ -3810,12 +5030,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const existingLive = resolvedLive.get(botId)
       if (
-        existingLive &&
-        !existingLive.disposed &&
-        (existingLive.transcript.busy ||
-          existingLive.compacting ||
-          existingLive.queuedPrompts.length > 0 ||
-          existingLive.pendingSteers.length > 0)
+        getDurableQueuedCount(botId) > 0 ||
+        (existingLive &&
+          !existingLive.disposed &&
+          (existingLive.transcript.busy ||
+            existingLive.compacting ||
+            existingLive.pendingSteers.length > 0))
       ) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
       }
@@ -3832,8 +5052,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (
         live.transcript.busy ||
         live.compacting ||
-        live.queuedPrompts.length > 0 ||
-        live.pendingSteers.length > 0
+        live.pendingSteers.length > 0 ||
+        getDurableQueuedCount(botId) > 0
       ) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
       }
@@ -3914,6 +5134,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           else await live.handle.syncModel(aiSettings?.defaultModel ?? null)
         }
       }
+      await unblockAndDrainInbox([botId])
       broadcastList()
       return buildBotDetail(botId)
     },
@@ -4431,6 +5652,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
+  inboxConsumer = inboxQueues.consume<BotInboxItem>(
+    BOT_INBOX_QUEUE_NAME,
+    handleInboxConsumerMessage,
+    {
+      concurrency: 8,
+      leaseMs: BOT_INBOX_LEASE_MS,
+      maxAttempts: 5,
+      autoExtendLease: true,
+      getExcludedPartitions: () => getExcludedInboxPartitions(),
+    },
+  )
+  if (ownsInboxQueues && !inboxQueues.isStarted()) {
+    inboxQueues.start()
+  }
+
   const startupRefresh = refreshAllAgentsMd().catch((error: unknown) => {
     log.warn('startup AGENTS.md refresh failed', { error })
   })
@@ -4454,6 +5690,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     deliverBackgroundJobWake,
     deliverRoutineTrigger,
     hasQueuedRoutinePrompt,
+    hasPendingRoutineRun,
+    cancelQueuedRoutinePrompts,
     getDb: () => tryEnsureDb(),
     getUserContext: () => ({ ...userContext }),
     getActiveShellTool: activeShellTool,
@@ -4507,6 +5745,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         live.registry.setActiveShellTool(nextShellTool)
         live.handle.syncShellTool?.(nextShellTool)
       }
+      await unblockAndDrainInbox()
       broadcastList()
     },
     syncBotsSettings(next: BotsSettings) {
@@ -4515,7 +5754,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = db
       for (const live of resolvedLive.values()) {
         if (live.disposed) continue
-        if (live.transcript.busy || live.compacting || live.handle.isStreaming || live.queuedPrompts.length > 0 || live.pendingSteers.length > 0) continue
+        if (
+          live.transcript.busy ||
+          live.compacting ||
+          live.handle.isStreaming ||
+          live.pendingSteers.length > 0 ||
+          getDurableQueuedCount(live.botId) > 0
+        ) {
+          continue
+        }
         if (botsSettings.proactiveIdleCompact && botsSettings.resumeCompactIdleMs > 0) {
           const record = store?.getBot(live.botId)
           if (record) armIdleTimer(live.botId, record, live)
@@ -4541,6 +5788,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
     shutdown() {
       closed = true
+      if (inboxConsumer) {
+        const consumer = inboxConsumer
+        inboxConsumer = null
+        void consumer.stop({ waitForInFlight: false, releaseInFlight: true }).catch(() => undefined)
+      }
       for (const timer of idleTimers.values()) clearTimeout(timer)
       idleTimers.clear()
       for (const controller of activeExtractions.values()) controller.abort()
@@ -4549,8 +5801,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       approvals.clear()
       for (const live of resolvedLive.values()) {
         live.runToken++
-        live.queuedPrompts.length = 0
-        live.pendingSteers.length = 0
+        // Graceful shutdown preserves pending durable `bot.inbox` items and releases any
+        // active steer claims back to `queued` so they survive and resume on next startup.
+        const activeSteers = live.pendingSteers.splice(0)
+        for (const steer of activeSteers) {
+          stopSteerHeartbeat(steer)
+          try {
+            inboxQueues.releaseClaim<BotInboxItem>(steer.inboxId, {
+              claimedBy: steer.claimedBy,
+              decrementAttempt: true,
+              availableAt: steer.originalAvailableAt,
+              payload: { ...steer.item, steering: false },
+            })
+          } catch {
+            // If `queues.shutdown()` already ran, it released all service-owned claims.
+          }
+        }
         live.stagedAttachments.length = 0
         live.handle.clearQueue?.()
         live.disposed = true
@@ -4560,9 +5826,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       resolvedLive.clear()
       liveSessions.clear()
+      dispatchingBots.clear()
+      currentlyDispatchingInboxIds.clear()
+      blockedBots.clear()
       mediaRegistry.clearAll()
       activeHashBackfills.clear()
       communicationGuard.reset()
+      if (ownsInboxQueues) {
+        try {
+          internalQueues?.shutdown()
+        } catch {
+          // Ignore shutdown errors.
+        }
+        internalQueues = null
+        try {
+          internalOpengitDb?.close()
+        } catch {
+          // Ignore close errors.
+        }
+        internalOpengitDb = null
+      }
       try {
         db?.close()
       } catch {

@@ -30,6 +30,7 @@ import {
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
   type BotAttachmentRecord,
+  type BotInboxAttachmentRef,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
 } from '../shared/bots'
@@ -449,6 +450,8 @@ export interface CopyAttachmentsOptions {
   prepareAttachments: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
   /** When false, skips inline image preparation and adds a non-vision fallback note in the manifest. Defaults to true. */
   modelSupportsImages?: boolean
+  /** When true, only copies/dedupes files into the durable store and skips preparing base64 images / inline file contents (deferred to dispatch). */
+  skipModelMaterialization?: boolean
   thumbnailGenerator?: ImageThumbnailGenerator
   now?: () => number
 }
@@ -600,22 +603,24 @@ export async function copyAttachmentsToBotStore(options: CopyAttachmentsOptions)
       }
 
       let nonVisionFallback = false
-      if (record.kind === 'image') {
-        if (!modelSupportsImages) {
-          nonVisionFallback = true
-          omittedInlineImageIds.add(record.id)
-        } else {
-          const preparedImg = await prepareAttachments([{ path: record.storedPath }]).catch(() => null)
-          if (preparedImg && preparedImg.images.length > 0) {
-            images.push(...preparedImg.images)
-          } else {
+      if (!options.skipModelMaterialization) {
+        if (record.kind === 'image') {
+          if (!modelSupportsImages) {
+            nonVisionFallback = true
             omittedInlineImageIds.add(record.id)
+          } else {
+            const preparedImg = await prepareAttachments([{ path: record.storedPath }]).catch(() => null)
+            if (preparedImg && preparedImg.images.length > 0) {
+              images.push(...preparedImg.images)
+            } else {
+              omittedInlineImageIds.add(record.id)
+            }
           }
-        }
-      } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
-        const bytes = await fs.readFile(record.storedPath).catch(() => null)
-        if (bytes && !looksBinary(bytes)) {
-          inlineText += fileBlock(displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
+          const bytes = await fs.readFile(record.storedPath).catch(() => null)
+          if (bytes && !looksBinary(bytes)) {
+            inlineText += fileBlock(displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+          }
         }
       }
 
@@ -844,6 +849,8 @@ export async function prepareAttachmentsForRecipient(options: {
   modelSupportsImages: boolean
   prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
   prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
+  /** When true, only imports/dedupes `store: true` files into the recipient store and defers image/inline materialization to dispatch time. */
+  skipModelMaterialization?: boolean
   mediaRegistry?: BotMediaRegistry
   thumbnailGenerator?: ImageThumbnailGenerator
   now?: () => number
@@ -900,22 +907,24 @@ export async function prepareAttachmentsForRecipient(options: {
         storedRecords.push(record)
 
         let nonVisionFallback = false
-        if (record.kind === 'image') {
-          if (!modelSupportsImages) {
-            nonVisionFallback = true
-            omittedInlineImageIds.add(record.id)
-            if (fallbackDesc) {
-              record = { ...record, imageDescription: fallbackDesc }
+        if (!options.skipModelMaterialization) {
+          if (record.kind === 'image') {
+            if (!modelSupportsImages) {
+              nonVisionFallback = true
+              omittedInlineImageIds.add(record.id)
+              if (fallbackDesc) {
+                record = { ...record, imageDescription: fallbackDesc }
+              }
+            } else {
+              const imgBlock = await loadInlineImage(record.storedPath)
+              if (imgBlock) images.push(imgBlock)
+              else omittedInlineImageIds.add(record.id)
             }
-          } else {
-            const imgBlock = await loadInlineImage(record.storedPath)
-            if (imgBlock) images.push(imgBlock)
-            else omittedInlineImageIds.add(record.id)
-          }
-        } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
-          const bytes = await fs.readFile(record.storedPath).catch(() => null)
-          if (bytes && !looksBinary(bytes)) {
-            inlineText += fileBlock(item.displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+          } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
+            const bytes = await fs.readFile(record.storedPath).catch(() => null)
+            if (bytes && !looksBinary(bytes)) {
+              inlineText += fileBlock(item.displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+            }
           }
         }
 
@@ -939,22 +948,24 @@ export async function prepareAttachmentsForRecipient(options: {
         }
 
         let nonVisionFallback = false
-        if (descriptor.kind === 'image') {
-          if (!modelSupportsImages) {
-            nonVisionFallback = true
-          } else {
-            const imgBlock = await loadInlineImage(descriptor.path)
-            if (imgBlock) images.push(imgBlock)
-            else nonVisionFallback = true
-          }
-        } else if (
-          descriptor.kind === 'text' &&
-          descriptor.sizeBytes > 0 &&
-          descriptor.sizeBytes <= MAX_INLINE_FILE_BYTES
-        ) {
-          const bytes = await fs.readFile(descriptor.path).catch(() => null)
-          if (bytes && !looksBinary(bytes)) {
-            inlineText += fileBlock(descriptor.name, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        if (!options.skipModelMaterialization) {
+          if (descriptor.kind === 'image') {
+            if (!modelSupportsImages) {
+              nonVisionFallback = true
+            } else {
+              const imgBlock = await loadInlineImage(descriptor.path)
+              if (imgBlock) images.push(imgBlock)
+              else nonVisionFallback = true
+            }
+          } else if (
+            descriptor.kind === 'text' &&
+            descriptor.sizeBytes > 0 &&
+            descriptor.sizeBytes <= MAX_INLINE_FILE_BYTES
+          ) {
+            const bytes = await fs.readFile(descriptor.path).catch(() => null)
+            if (bytes && !looksBinary(bytes)) {
+              inlineText += fileBlock(descriptor.name, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+            }
           }
         }
 
@@ -1166,4 +1177,206 @@ export async function hardDeleteBotKnowledge(
     }
   }
   return { item: deleted, removedAttachments: linked }
+}
+
+/**
+ * Hydrate lightweight, renderer-safe `AgentAttachmentInfo` chips from durable
+ * `BotInboxAttachmentRef[]` (without reading files or encoding base64 images).
+ */
+export function hydrateInboxAttachmentChips(options: {
+  botId: string
+  store: BotsDb | null
+  refs: readonly BotInboxAttachmentRef[] | undefined
+  mediaRegistry?: BotMediaRegistry
+}): AgentAttachmentInfo[] {
+  const { botId, store, refs, mediaRegistry } = options
+  if (!refs || refs.length === 0) return []
+  const shown: AgentAttachmentInfo[] = []
+  for (const ref of refs) {
+    if (ref.mode === 'stored') {
+      const record = store?.getAttachment(botId, ref.attachmentId) ?? null
+      if (record) {
+        shown.push(buildAttachmentInfoForRecord(record, { displayName: ref.displayName, botId }))
+      } else {
+        shown.push({
+          attachmentId: ref.attachmentId,
+          name: ref.displayName?.trim() || 'Deleted attachment',
+          stored: true,
+        })
+      }
+    } else {
+      const descriptor: PathOnlyAttachmentDescriptor = {
+        name: ref.name,
+        path: ref.path,
+        mimeType: ref.mimeType,
+        sizeBytes: ref.sizeBytes,
+        kind: ref.kind,
+        ...(ref.imageDescription ? { imageDescription: ref.imageDescription } : {}),
+      }
+      const mediaUrl =
+        mediaRegistry && (descriptor.kind === 'image' || descriptor.kind === 'video' || descriptor.kind === 'audio')
+          ? mediaRegistry.registerPath(botId, descriptor.path, descriptor.mimeType)
+          : undefined
+      shown.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
+    }
+  }
+  return shown
+}
+
+export interface MaterializedInboxAttachments {
+  manifestText: string
+  inlineText: string
+  images: PreparedAttachments['images']
+  shown: AgentAttachmentInfo[]
+  storedIds: string[]
+  newlyCreatedIds: string[]
+  imageAttachmentIds: string[]
+}
+
+/**
+ * Rebuild `<attachments-manifest>`, small plain-text inline `<file>` blocks,
+ * vision-gated prepared images, and transcript attachment chips at dispatch
+ * time from durable `BotInboxAttachmentRef[]` + the bot's attachment store.
+ */
+export async function materializeInboxAttachmentsForModel(options: {
+  botId: string
+  store: BotsDb
+  refs: readonly BotInboxAttachmentRef[] | undefined
+  modelSupportsImages: boolean
+  prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
+  prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
+  mediaRegistry?: BotMediaRegistry
+}): Promise<MaterializedInboxAttachments> {
+  const { botId, store, refs, modelSupportsImages } = options
+  if (!refs || refs.length === 0) {
+    return {
+      manifestText: '',
+      inlineText: '',
+      images: [],
+      shown: [],
+      storedIds: [],
+      newlyCreatedIds: [],
+      imageAttachmentIds: [],
+    }
+  }
+
+  const loadInlineImage = async (filePath: string): Promise<{ type: 'image'; data: string; mimeType: string } | null> => {
+    if (options.prepareImageForModel) {
+      const prepared = await options.prepareImageForModel(filePath).catch(() => null)
+      if (prepared) return { type: 'image', data: prepared.data, mimeType: prepared.mimeType }
+    }
+    if (options.prepareAttachments) {
+      const prepared = await options.prepareAttachments([{ path: filePath }]).catch(() => null)
+      if (prepared?.images[0]) return prepared.images[0]
+    }
+    return null
+  }
+
+  const manifestEntries: ManifestEntry[] = []
+  const omittedInlineImageIds = new Set<string>()
+  const shown: AgentAttachmentInfo[] = []
+  const images: PreparedAttachments['images'] = []
+  const storedIds: string[] = []
+  const newlyCreatedIds: string[] = []
+  const imageAttachmentIds: string[] = []
+  let inlineText = ''
+
+  for (const ref of refs) {
+    if (ref.mode === 'stored') {
+      let record = store.getAttachment(botId, ref.attachmentId)
+      if (!record) {
+        shown.push({
+          attachmentId: ref.attachmentId,
+          name: ref.displayName?.trim() || 'Deleted attachment',
+          stored: true,
+        })
+        continue
+      }
+      const displayName = ref.displayName?.trim() || record.originalName
+      storedIds.push(record.id)
+      if (ref.newlyCreated) newlyCreatedIds.push(record.id)
+      if (ref.needsImageDescription && record.kind === 'image' && !record.imageDescription.trim()) {
+        imageAttachmentIds.push(record.id)
+      }
+
+      let nonVisionFallback = false
+      if (record.kind === 'image') {
+        if (!modelSupportsImages) {
+          nonVisionFallback = true
+          omittedInlineImageIds.add(record.id)
+          if (!record.imageDescription.trim() && ref.fallbackImageDescription?.trim()) {
+            record = { ...record, imageDescription: ref.fallbackImageDescription.trim() }
+          }
+        } else {
+          const imgBlock = await loadInlineImage(record.storedPath)
+          if (imgBlock) images.push(imgBlock)
+          else omittedInlineImageIds.add(record.id)
+        }
+      } else if (record.kind === 'text' && record.sizeBytes > 0 && record.sizeBytes <= MAX_INLINE_FILE_BYTES) {
+        const bytes = await fs.readFile(record.storedPath).catch(() => null)
+        if (bytes && !looksBinary(bytes)) {
+          inlineText += fileBlock(displayName, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        }
+      }
+
+      manifestEntries.push({
+        kind: 'stored',
+        record,
+        displayName,
+        nonVisionFallback,
+      })
+      shown.push(buildAttachmentInfoForRecord(record, { displayName, botId }))
+    } else {
+      const descriptor: PathOnlyAttachmentDescriptor = {
+        name: ref.name,
+        path: ref.path,
+        mimeType: ref.mimeType,
+        sizeBytes: ref.sizeBytes,
+        kind: ref.kind,
+        ...(ref.imageDescription ? { imageDescription: ref.imageDescription } : {}),
+      }
+
+      let nonVisionFallback = false
+      if (descriptor.kind === 'image') {
+        if (!modelSupportsImages) {
+          nonVisionFallback = true
+        } else {
+          const imgBlock = await loadInlineImage(descriptor.path)
+          if (imgBlock) images.push(imgBlock)
+          else nonVisionFallback = true
+        }
+      } else if (
+        descriptor.kind === 'text' &&
+        descriptor.sizeBytes > 0 &&
+        descriptor.sizeBytes <= MAX_INLINE_FILE_BYTES
+      ) {
+        const bytes = await fs.readFile(descriptor.path).catch(() => null)
+        if (bytes && !looksBinary(bytes)) {
+          inlineText += fileBlock(descriptor.name, bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        }
+      }
+
+      const mediaUrl =
+        options.mediaRegistry && (descriptor.kind === 'image' || descriptor.kind === 'video' || descriptor.kind === 'audio')
+          ? options.mediaRegistry.registerPath(botId, descriptor.path, descriptor.mimeType)
+          : undefined
+
+      manifestEntries.push({
+        kind: 'path-only',
+        descriptor,
+        nonVisionFallback,
+      })
+      shown.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
+    }
+  }
+
+  return {
+    manifestText: buildAttachmentsManifest(manifestEntries, omittedInlineImageIds),
+    inlineText,
+    images,
+    shown,
+    storedIds,
+    newlyCreatedIds,
+    imageAttachmentIds,
+  }
 }

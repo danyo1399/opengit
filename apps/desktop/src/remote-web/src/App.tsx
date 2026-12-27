@@ -79,6 +79,7 @@ import {
   BUILTIN_BOT_GROUP_UNGROUPED,
   formatBotMessageTime,
   formatPinAttributionLabel,
+  formatQueuedOriginLabel,
   moveBotGroupInOrder,
   reorderBotGroupIds,
   type BotGroup,
@@ -852,6 +853,7 @@ function BotListPanel({
           : null
     const isSubBot = bot.parentBotId !== null
     const isSelected = activeBotId === bot.id
+    const queuedCount = bot.queuedCount ?? 0
     return (
       <li
         key={bot.id}
@@ -870,6 +872,7 @@ function BotListPanel({
         data-pinned={bot.pinned ? 'true' : 'false'}
         data-busy={bot.busy ? 'true' : 'false'}
         data-unread={String(bot.unread)}
+        data-queued-count={String(queuedCount)}
         draggable={!degraded && !isSubBot}
         onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
         onDragEnd={!isSubBot ? clearDragState : undefined}
@@ -901,9 +904,33 @@ function BotListPanel({
               <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
                 {preview}
               </span>
-              {bot.unread > 0 && (
-                <span className="rw-unread-badge" data-testid="bot-unread-badge">
-                  {bot.unread > 99 ? '99+' : bot.unread}
+              {(queuedCount > 0 || bot.unread > 0) && (
+                <span className="rw-bot-row__badges">
+                  {queuedCount > 0 && (
+                    <span
+                      className={cx(
+                        'rw-queued-badge',
+                        bot.queueBlockedReason && 'rw-queued-badge--blocked',
+                      )}
+                      data-testid="bot-queued-badge"
+                      data-count={String(queuedCount)}
+                      data-blocked={bot.queueBlockedReason ? 'true' : 'false'}
+                      title={
+                        bot.queueBlockedReason
+                          ? `${queuedCount} queued · ${bot.queueBlockedReason}`
+                          : `${queuedCount} queued`
+                      }
+                      aria-label={`${queuedCount} queued`}
+                    >
+                      <Clock className="rw-icon-xs" aria-hidden />
+                      <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
+                    </span>
+                  )}
+                  {bot.unread > 0 && (
+                    <span className="rw-unread-badge" data-testid="bot-unread-badge">
+                      {bot.unread > 99 ? '99+' : bot.unread}
+                    </span>
+                  )}
                 </span>
               )}
             </span>
@@ -2172,54 +2199,93 @@ function BotChatPanel({
                 <span>Queued ({queuedMessages.length})</span>
               </div>
               <div className="rw-queued__list">
-                {queuedMessages.map((item) => (
-                  <div
-                    key={item.id}
-                    className={cx('rw-queued__item', item.steering && 'rw-queued__item--steering')}
-                    data-testid="bot-queued-item"
-                    data-steering={item.steering ? 'true' : 'false'}
-                  >
-                    <div className="rw-queued__content">
-                      {item.attachments?.length ? (
-                        <MessageAttachments
-                          botId={bot.id}
-                          items={item.attachments}
-                          liveAttachmentIds={liveAttachmentIds}
-                          onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
-                          onInspectAttachment={() => switchSubView('attachments')}
-                        />
-                      ) : null}
-                      {item.text && <div className="rw-queued__text selectable">{item.text}</div>}
-                    </div>
-                    <div className="rw-queued__actions">
-                      <button
-                        type="button"
-                        className="rw-btn rw-btn--sm"
-                        disabled={item.steering || bot.compacting}
-                        data-testid="bot-queued-steer"
-                        onClick={() => void steerQueuedMessage(bot.id, item.id)}
-                      >
-                        {item.steering ? (
-                          <LoaderCircle className="rw-icon rw-spin" aria-hidden />
-                        ) : (
-                          <CornerDownRight className="rw-icon" aria-hidden />
-                        )}
-                        <span>{item.steering ? 'Steering…' : 'Steer'}</span>
-                      </button>
-                      {!item.steering && (
-                        <button
-                          type="button"
-                          className="rw-icon-btn"
-                          aria-label="Remove queued message"
-                          data-testid="bot-queued-remove"
-                          onClick={() => void removeQueuedMessage(bot.id, item.id)}
-                        >
-                          <X className="rw-icon" aria-hidden />
-                        </button>
+                {queuedMessages.map((item) => {
+                  const canSteer = (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                  const showSteer = (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                  return (
+                    <div
+                      key={item.id}
+                      className={cx(
+                        'rw-queued__item',
+                        item.steering && 'rw-queued__item--steering',
+                        item.blockedReason && 'rw-queued__item--blocked',
                       )}
+                      data-testid="bot-queued-item"
+                      data-steering={item.steering ? 'true' : 'false'}
+                      data-blocked={item.blockedReason ? 'true' : 'false'}
+                    >
+                      <div className="rw-queued__content">
+                        <div className="rw-queued__meta">
+                          <span className="rw-queued__origin" data-testid="bot-queued-origin">
+                            {formatQueuedOriginLabel(item.origin)}
+                          </span>
+                          {item.createdAt !== undefined && (
+                            <span className="rw-queued__age" data-testid="bot-queued-age">
+                              {formatSessionRelativeTime(item.createdAt)}
+                            </span>
+                          )}
+                        </div>
+                        {item.attachments?.length ? (
+                          <MessageAttachments
+                            botId={bot.id}
+                            items={item.attachments}
+                            liveAttachmentIds={liveAttachmentIds}
+                            onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
+                            onInspectAttachment={() => switchSubView('attachments')}
+                          />
+                        ) : null}
+                        {item.text && <div className="rw-queued__text selectable">{item.text}</div>}
+                        {item.blockedReason && (
+                          <div
+                            className="rw-queued__status rw-queued__status--blocked"
+                            data-testid="bot-queued-blocked"
+                          >
+                            <AlertTriangle className="rw-icon-xs" aria-hidden />
+                            <span>{item.blockedReason}</span>
+                          </div>
+                        )}
+                        {!item.blockedReason && item.waitingRetry && (
+                          <div
+                            className="rw-queued__status rw-queued__status--retry"
+                            data-testid="bot-queued-retry"
+                          >
+                            <Clock className="rw-icon-xs" aria-hidden />
+                            <span>{item.lastError ? `Waiting to retry: ${item.lastError}` : 'Waiting to retry…'}</span>
+                          </div>
+                        )}
+                      </div>
+                      <div className="rw-queued__actions">
+                        {showSteer && (
+                          <button
+                            type="button"
+                            className="rw-btn rw-btn--sm"
+                            disabled={item.steering || bot.compacting || !canSteer}
+                            data-testid="bot-queued-steer"
+                            onClick={() => void steerQueuedMessage(bot.id, item.id)}
+                          >
+                            {item.steering ? (
+                              <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+                            ) : (
+                              <CornerDownRight className="rw-icon" aria-hidden />
+                            )}
+                            <span>{item.steering ? 'Steering…' : 'Steer'}</span>
+                          </button>
+                        )}
+                        {!item.steering && (
+                          <button
+                            type="button"
+                            className="rw-icon-btn"
+                            aria-label="Remove queued message"
+                            data-testid="bot-queued-remove"
+                            onClick={() => void removeQueuedMessage(bot.id, item.id)}
+                          >
+                            <X className="rw-icon" aria-hidden />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             </section>
           )}
