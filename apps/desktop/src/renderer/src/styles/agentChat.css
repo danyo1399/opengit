@@ -1856,3 +1856,15 @@
   color: var(--text-strong);
   background: var(--bg-hover);
 }
+.og-chat__tool-loading,
+.og-chat__tool-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.og-chat__tool-error {
+  color: var(--danger);
+}

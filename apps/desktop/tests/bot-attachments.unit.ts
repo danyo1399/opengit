@@ -515,10 +515,18 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     expect(pdfRecA.originalPath).toBe(pdfA)
     expect(imgRec.imageDescription).toContain('EmeraldGateway')
 
-    // Verify detail returns lightweight attachment summaries and user messages remain linked.
+    // Verify slim detail omits eager attachments array, exposes counts + referenced metadata, and user messages remain linked.
     const detail = await manager.api.open(bot.id)
-    expect(detail.attachments).toHaveLength(4)
-    expect(detail.attachments!.every((a) => a.extractedText === '' && a.imageDescription === '')).toBe(true)
+    expect(detail.attachments).toBeUndefined()
+    expect(detail.counts?.attachments).toBe(4)
+    const refValues = Object.values(detail.referencedAttachments ?? {}).filter(
+      (a): a is BotAttachmentRecord => a !== null,
+    )
+    expect(refValues.length).toBeGreaterThan(0)
+    expect(refValues.every((a) => a.extractedText === '' && a.imageDescription === '')).toBe(true)
+    const listedAgain = await manager.api.listAttachments(bot.id)
+    expect(listedAgain.attachments).toHaveLength(4)
+    expect(listedAgain.attachments.every((a) => a.extractedText === '' && a.imageDescription === '')).toBe(true)
     const userItem = detail.transcript.items.find((i) => i.kind === 'user')
     expect(userItem?.kind === 'user' && userItem.attachments?.every((a) => Boolean(a.attachmentId))).toBe(true)
 

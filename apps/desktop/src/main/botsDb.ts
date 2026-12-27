@@ -68,6 +68,7 @@ import {
   type BotAttachmentSearchHit,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotDetailCounts,
   type BotBuiltinGroupCollapseState,
   type BotGroup,
   type BotKnowledgeItem,
@@ -815,8 +816,10 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
     return {
       kind: 'tool',
       id: typeof obj.id === 'string' ? obj.id : String(row.id),
+      messageId: String(row.id),
       name: typeof obj.name === 'string' ? obj.name : 'tool',
       summary: typeof obj.summary === 'string' ? obj.summary : '',
+      ...(typeof obj.input === 'string' ? { input: obj.input } : {}),
       status,
       output: typeof obj.output === 'string' ? obj.output : '',
       at: row.at,
@@ -920,7 +923,15 @@ export interface BotsDb {
   pinMessage(botId: string, messageId: number, by: BotMessagePinAttribution, now?: number): BotMessagePinResult
   unpinMessage(botId: string, messageId: number, options?: { unpinUserPin?: boolean }): BotMessageUnpinResult
   listPinnedMessages(botId: string, options?: { limit?: number }): BotMessagePin[]
+  listPinnedMessagesByMessageIds(botId: string, messageIds: readonly number[]): BotMessagePin[]
   getMessagePin(botId: string, messageId: number): BotMessagePin | null
+  getBotDetailCounts(botId: string): BotDetailCounts
+  getLatestMessageId(botId: string): number | null
+  getPersistedMessageItem(
+    botId: string,
+    messageId: number,
+  ): { id: number; item: AgentTranscriptItem; at: number } | null
+  hasActiveRoutineRunForBot(botId: string): boolean
   listKnowledge(
     botId: string,
     options?: { kind?: BotKnowledgeKind; query?: string; limit?: number },
@@ -982,6 +993,7 @@ export interface BotsDb {
     },
   ): BotAttachmentRecord | null
   getAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
+  getAttachmentsByIds(botId: string, attachmentIds: readonly string[]): BotAttachmentRecord[]
   listAttachments(botId: string): BotAttachmentRecord[]
   deleteAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
   searchAttachments(botId: string, options: BotAttachmentSearchOptions): BotAttachmentSearchHit[]
@@ -1909,6 +1921,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   )
   const stmtHasOlderMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id < ? LIMIT 1')
   const stmtHasNewerMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? LIMIT 1')
+  const stmtLatestMessageId = db.prepare('SELECT id FROM bot_messages WHERE bot_id = ? ORDER BY id DESC LIMIT 1')
+  const stmtCountAttachmentsForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_attachments WHERE bot_id = ?')
+  const stmtCountKnowledgeForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_knowledge WHERE bot_id = ?')
+  const stmtCountPinsForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_message_pins WHERE bot_id = ?')
+  const stmtHasActiveRoutineRunForBot = db.prepare(`
+    SELECT 1
+    FROM bot_routine_runs rr
+    JOIN bot_routines r ON r.id = rr.routine_id
+    WHERE r.bot_id = ? AND rr.status = 'running'
+    LIMIT 1
+  `)
   const stmtListPathAttachmentCandidates = db.prepare(
     `SELECT id, payload, at FROM bot_messages WHERE bot_id = ? AND kind = 'text' AND payload LIKE '%"attachments"%' ORDER BY id DESC`,
   )
@@ -2987,11 +3010,72 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
       return stmtListMessagePins.all(botId).map(rowToMessagePin)
     },
+    listPinnedMessagesByMessageIds(botId, messageIds) {
+      const uniqueIds = [...new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0))]
+      if (uniqueIds.length === 0) return []
+      const placeholders = uniqueIds.map(() => '?').join(', ')
+      const rows = db
+        .prepare(
+          `
+          SELECT
+            p.bot_id,
+            p.message_id,
+            p.pinned_at,
+            p.pinned_by_kind,
+            p.pinned_by_bot_id,
+            p.pinned_by_name,
+            pb.name AS resolved_pinner_name,
+            m.role,
+            m.kind,
+            m.at,
+            m.search_text,
+            m.payload
+          FROM bot_message_pins p
+          JOIN bot_messages m ON m.id = p.message_id AND m.bot_id = p.bot_id
+          LEFT JOIN bots pb ON pb.id = p.pinned_by_bot_id
+          WHERE p.bot_id = ? AND p.message_id IN (${placeholders})
+          ORDER BY p.pinned_at DESC, p.message_id DESC
+        `,
+        )
+        .all(botId, ...uniqueIds)
+      return rows.map(rowToMessagePin)
+    },
     getMessagePin(botId, messageId) {
       const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0
       if (id <= 0) return null
       const row = stmtGetMessagePin.get(botId, id)
       return row ? rowToMessagePin(row) : null
+    },
+    getBotDetailCounts(botId) {
+      const attRow = stmtCountAttachmentsForBot.get(botId) as { count?: unknown } | undefined
+      const knowRow = stmtCountKnowledgeForBot.get(botId) as { count?: unknown } | undefined
+      const pinRow = stmtCountPinsForBot.get(botId) as { count?: unknown } | undefined
+      const routRow = stmtCountRoutinesForBot.get(botId) as { count?: unknown } | undefined
+      return {
+        attachments: Number(attRow?.count ?? 0) || 0,
+        knowledge: Number(knowRow?.count ?? 0) || 0,
+        pins: Number(pinRow?.count ?? 0) || 0,
+        routines: Number(routRow?.count ?? 0) || 0,
+      }
+    },
+    getLatestMessageId(botId) {
+      const row = stmtLatestMessageId.get(botId) as { id?: unknown } | undefined
+      if (!row || row.id === null || row.id === undefined) return null
+      const id = Number(row.id)
+      return Number.isInteger(id) && id > 0 ? id : null
+    },
+    getPersistedMessageItem(botId, messageId) {
+      const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0
+      if (id <= 0) return null
+      const row = stmtGetMessageForBot.get(id, botId)
+      if (!row) return null
+      const msgRow = rowToMessageRow(row)
+      const parsed = parsePersistedItem(msgRow)
+      if (!parsed) return null
+      return { id: msgRow.id, item: parsed, at: msgRow.at }
+    },
+    hasActiveRoutineRunForBot(botId) {
+      return Boolean(stmtHasActiveRoutineRunForBot.get(botId))
     },
     listKnowledge(botId, options = {}) {
       const kind = options.kind
@@ -3538,6 +3622,28 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         .all(botId, attachmentId)
         .map((r) => Number(r.message_id))
       return rowToAttachmentRecord(row, msgIds)
+    },
+    getAttachmentsByIds(botId, attachmentIds) {
+      const uniqueIds = [...new Set(attachmentIds.filter((id) => typeof id === 'string' && id.trim().length > 0))]
+      if (uniqueIds.length === 0) return []
+      const placeholders = uniqueIds.map(() => '?').join(', ')
+      const rows = db
+        .prepare(`SELECT * FROM bot_attachments WHERE bot_id = ? AND id IN (${placeholders})`)
+        .all(botId, ...uniqueIds)
+      if (rows.length === 0) return []
+      const refRows = db
+        .prepare(
+          `SELECT attachment_id, message_id FROM bot_message_attachments WHERE bot_id = ? AND attachment_id IN (${placeholders}) ORDER BY created_at ASC, message_id ASC`,
+        )
+        .all(botId, ...uniqueIds)
+      const refsByAttId = new Map<string, number[]>()
+      for (const ref of refRows) {
+        const attId = String(ref.attachment_id)
+        const list = refsByAttId.get(attId) ?? []
+        list.push(Number(ref.message_id))
+        refsByAttId.set(attId, list)
+      }
+      return rows.map((row) => rowToAttachmentRecord(row, refsByAttId.get(String(row.id)) ?? []))
     },
     listAttachments(botId) {
       const refRows = stmtListAllMessageRefsForBot.all(botId)

@@ -182,6 +182,7 @@ import type {
   BotPromptOptions,
   BotRuleItem,
   BotSummary,
+  BotToolOutputDetail,
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
@@ -1078,6 +1079,8 @@ export interface BotsApi {
     messageId: number,
     options?: BotTranscriptAroundOptions,
   ): Promise<BotTranscriptPageResult | null>
+  /** Fetch the full persisted tool call input/output for a truncated tool transcript row on demand. */
+  getToolOutput(botId: string, messageId: number): Promise<BotToolOutputDetail | null>
   /** Send a message to a bot (lazily creating its pi session on the first message). */
   prompt(botId: string, text: string, options?: BotPromptOptions): Promise<void>
   /** Promote a queued bot message to steer the active run after the current step. */

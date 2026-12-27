@@ -11,6 +11,7 @@ import type {
   BotMessagePin,
   BotMessageSearchHit,
   BotSettingsPatch,
+  BotToolOutputDetail,
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
@@ -490,6 +491,19 @@ export const remoteApi = {
     try {
       return await requestJson<BotTranscriptPageResult>(
         `/api/bots/${encodeURIComponent(botId)}/messages/around/${encodeURIComponent(String(messageId))}${qs ? `?${qs}` : ''}`,
+      )
+    } catch (cause) {
+      if (cause instanceof RemoteApiError && cause.status === 404) {
+        return null
+      }
+      throw cause
+    }
+  },
+
+  async getToolOutput(botId: string, messageId: number): Promise<BotToolOutputDetail | null> {
+    try {
+      return await requestJson<BotToolOutputDetail>(
+        `/api/bots/${encodeURIComponent(botId)}/messages/${encodeURIComponent(String(messageId))}/output`,
       )
     } catch (cause) {
       if (cause instanceof RemoteApiError && cause.status === 404) {

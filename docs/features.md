@@ -367,6 +367,21 @@ bounded-interval main-process delta coalescing, non-yanking streaming settling
 to exact Markdown with viewport-deferred cached syntax highlighting, queued dock
 and composer integrity, tool-card expansion, and search/pin jumps to both
 loaded-unmounted and unloaded messages),
+`apps/desktop/tests/bots-lazy-subview-memory.e2e.ts` (1,050-message bot verifying
+slim `BotDetail` IPC payloads omitting eager sub-view arrays and base64 blobs,
+immediate deleted-attachment chip resolution and pinned-bar preview before
+sub-views load, `loading="lazy"` thumbnail rendering with on-demand full-size
+lightbox media, collapsed truncated tool outputs expanding on demand via
+`bots.getToolOutput`, and lazy loading of Pinned messages, Attachments,
+Knowledge, and Routines),
+`apps/desktop/tests/bot-memory-and-lazy-loading.unit.ts` (bounded live-session
+in-memory transcript window and stable row-ID mapping across multi-turn
+tool/approval/marathon streams, idle live-session disposal and LRU eviction cap
+coordinated with proactive idle compaction and guarded against active work,
+transparent rehydration from SQLite/`chat-history.jsonl`, store caching/dedup/
+error-retry/live-sync, Remote Web `?thumbnail=1` and `/messages/:id/output`
+endpoints, and 1,000 / 5,000 / 10,000-message synthetic stress/benchmark
+guardrails),
 `apps/desktop/tests/transcript-virtualization.unit.ts`,
 `apps/desktop/tests/transcript-streaming-render.unit.ts`,
 `apps/desktop/tests/bot-transcript-pagination.unit.ts`,
@@ -440,6 +455,13 @@ dynamic-height transcript virtualization on mobile `390×844` and desktop
 loads, prepend anchor preservation, coalesced SSE streaming without
 full-transcript resends settling to exact Markdown, queued dock/composer
 integrity, virtualized search/pin jumps, and zero CSP violations),
+`apps/desktop/tests/remote-web-lazy-subview-memory.e2e.ts` (1,050-message bot
+verifying bounded slim `GET /api/bots/:id` payload with zero eager sub-view
+fetches and zero base64 blobs, immediate deleted-attachment chip and pinned-bar
+rendering, lazy `?thumbnail=1` thumbnails with full-size `/content` fetched only
+on lightbox open, on-demand cached `/messages/:id/output` expansion, lazy
+cached loading of Pins/Attachments/Knowledge/Routines including transient error
+and Retry recovery, and zero CSP violations on mobile and desktop viewports),
 `apps/desktop/tests/remote-web-routines.e2e.ts`, and
 `apps/desktop/tests/remote-web.e2e.ts`.
 

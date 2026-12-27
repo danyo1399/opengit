@@ -43,9 +43,11 @@ import {
   type BotAvatarColorId,
   type BotAvatarKind,
   type BotMessagePin,
+  type BotToolOutputDetail,
 } from '@shared/bots'
 import {
   remoteWebAttachmentContentUrl,
+  remoteWebAttachmentThumbnailUrl,
   remoteWebBotAvatarUrl,
 } from '@shared/remoteWeb'
 import { formatLocalDateTime } from '@shared/routines'
@@ -247,32 +249,37 @@ export function MessageAttachments({
   botId,
   items,
   liveAttachmentIds,
+  deletedAttachmentIds,
   onPreviewImage,
   onInspectAttachment,
 }: {
   botId: string
   items: AgentAttachmentInfo[]
   liveAttachmentIds?: ReadonlySet<string>
+  deletedAttachmentIds?: ReadonlySet<string>
   onPreviewImage?: (items: RemoteImagePreviewItem[], index: number) => void
   onInspectAttachment?: (attachmentId: string) => void
 }) {
   const isDeleted = (item: AgentAttachmentInfo) =>
-    Boolean(item.attachmentId && liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId))
+    Boolean(
+      item.attachmentId &&
+        ((liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId)) ||
+          deletedAttachmentIds?.has(item.attachmentId)),
+    )
 
   const previewItems: RemoteImagePreviewItem[] = []
   const previewIndexByItemIndex = new Map<number, number>()
   items.forEach((item, index) => {
-    const src =
-      item.image ??
+    const fullSrc =
       (item.attachmentId && item.attachmentKind === 'image'
         ? remoteWebAttachmentContentUrl(botId, item.attachmentId)
-        : undefined)
-    if (!item.kind && src && !isDeleted(item)) {
+        : undefined) ?? item.image
+    if (!item.kind && fullSrc && !isDeleted(item)) {
       previewIndexByItemIndex.set(index, previewItems.length)
       previewItems.push({
         key: `${index}:${item.attachmentId ?? item.name}`,
         name: item.name,
-        src,
+        src: fullSrc,
         downloadUrl: item.attachmentId ? remoteWebAttachmentContentUrl(botId, item.attachmentId, true) : undefined,
         detail: item.detail,
       })
@@ -299,6 +306,9 @@ export function MessageAttachments({
         const previewIdx = previewIndexByItemIndex.get(index)
         if (previewIdx !== undefined) {
           const preview = previewItems[previewIdx]
+          const thumbSrc =
+            item.thumbnailUrl ??
+            (item.attachmentId ? remoteWebAttachmentThumbnailUrl(botId, item.attachmentId) : preview.src)
           return (
             <button
               key={index}
@@ -306,9 +316,16 @@ export function MessageAttachments({
               className="rw-att-img-btn"
               aria-label={`Preview ${item.name}`}
               data-testid="chat-message-image-preview"
+              data-attachment-id={item.attachmentId ?? ''}
               onClick={() => onPreviewImage?.(previewItems, previewIdx)}
             >
-              <img className="rw-att-img" src={preview.src} alt={item.name} />
+              <img
+                className="rw-att-img"
+                src={thumbSrc}
+                alt={item.name}
+                loading="lazy"
+                decoding="async"
+              />
               <span className="rw-att-img-badge" aria-hidden>
                 <Maximize2 className="rw-icon" />
               </span>
@@ -417,18 +434,64 @@ function ToolRow({
   item,
   botName,
   onAnswer,
+  cachedToolOutput,
+  onLoadToolOutput,
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
   botName: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void>
+  cachedToolOutput?: BotToolOutputDetail
+  onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
 }) {
   const [open, setOpen] = useState(false)
+  const [loadingFull, setLoadingFull] = useState(false)
+  const [loadFullError, setLoadFullError] = useState<string | null>(null)
+  const [retrySeq, setRetrySeq] = useState(0)
   const waiting = item.approval?.answer === 'pending'
   const running = item.status === 'running' && !waiting
   const Icon = waiting ? CircleHelp : running ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
-  const fullCall = toolCallDisplayText(item)
+  const parsedToolMessageId = parseNumericMessageId(item.messageId)
+  const needsFullFetch = Boolean(
+    open &&
+      (item.outputTruncated || item.inputTruncated) &&
+      parsedToolMessageId !== null &&
+      !cachedToolOutput &&
+      onLoadToolOutput,
+  )
+
+  useEffect(() => {
+    if (!needsFullFetch || parsedToolMessageId === null || !onLoadToolOutput) return
+    let active = true
+    setLoadingFull(true)
+    setLoadFullError(null)
+    void onLoadToolOutput(parsedToolMessageId)
+      .then((result) => {
+        if (!active) return
+        setLoadingFull(false)
+        if (!result) setLoadFullError('Full tool output is no longer available.')
+      })
+      .catch((cause) => {
+        if (!active) return
+        setLoadingFull(false)
+        setLoadFullError(cause instanceof Error ? cause.message : String(cause))
+      })
+    return () => {
+      active = false
+    }
+  }, [needsFullFetch, parsedToolMessageId, onLoadToolOutput, retrySeq])
+
+  const resolvedItem =
+    cachedToolOutput !== undefined
+      ? {
+          ...item,
+          ...(cachedToolOutput.input !== undefined ? { input: cachedToolOutput.input } : {}),
+          ...(cachedToolOutput.output !== undefined ? { output: cachedToolOutput.output } : {}),
+        }
+      : item
+  const fullCall = toolCallDisplayText(resolvedItem)
   const headerSummary = toolSummaryPreview(item.summary)
   const showCall = Boolean(fullCall) && (open || waiting)
+  const showOutput = open && Boolean(resolvedItem.output || loadingFull || loadFullError || item.outputTruncated)
 
   return (
     <div
@@ -454,7 +517,9 @@ function ToolRow({
       {showCall && (
         <div className="rw-tool__section">
           <div className="rw-tool__label">{toolCallSectionLabel(item.name)}</div>
-          <pre className="rw-tool__pre selectable">{fullCall}</pre>
+          <pre className="rw-tool__pre selectable" data-testid="bot-tool-call">
+            {fullCall}
+          </pre>
         </div>
       )}
       {waiting && item.approval && (
@@ -466,10 +531,33 @@ function ToolRow({
           onAnswer={onAnswer}
         />
       )}
-      {open && item.output && (
+      {showOutput && (
         <div className="rw-tool__section">
           <div className="rw-tool__label">Output</div>
-          <pre className="rw-tool__pre selectable">{item.output}</pre>
+          {loadingFull && !cachedToolOutput && (
+            <div className="rw-tool__loading" data-testid="bot-tool-output-loading">
+              <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
+              <span>Loading full output…</span>
+            </div>
+          )}
+          {loadFullError && !cachedToolOutput && (
+            <div className="rw-tool__error" data-testid="bot-tool-output-error">
+              <span>{loadFullError}</span>
+              <button
+                type="button"
+                className="rw-btn rw-btn--ghost rw-btn--sm"
+                data-testid="bot-tool-output-retry"
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {resolvedItem.output && (
+            <pre className="rw-tool__pre selectable" data-testid="bot-tool-output">
+              {resolvedItem.output}
+            </pre>
+          )}
         </div>
       )}
     </div>
@@ -554,6 +642,9 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   pin,
   highlighted,
   liveAttachmentIds,
+  deletedAttachmentIds,
+  cachedToolOutput,
+  onLoadToolOutput,
   onTogglePin,
   onQuote,
   onJumpToMessage,
@@ -571,6 +662,9 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   pin?: BotMessagePin
   highlighted: boolean
   liveAttachmentIds?: ReadonlySet<string>
+  deletedAttachmentIds?: ReadonlySet<string>
+  cachedToolOutput?: BotToolOutputDetail
+  onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   onTogglePin: (messageId: number, pinned: boolean) => void
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
@@ -677,6 +771,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   botId={botId}
                   items={item.attachments}
                   liveAttachmentIds={liveAttachmentIds}
+                  deletedAttachmentIds={deletedAttachmentIds}
                   onPreviewImage={onPreviewImage}
                   onInspectAttachment={onInspectAttachment}
                 />
@@ -745,6 +840,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 botId={botId}
                 items={item.attachments}
                 liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
                 onPreviewImage={onPreviewImage}
                 onInspectAttachment={onInspectAttachment}
               />
@@ -831,6 +927,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 botId={botId}
                 items={item.attachments}
                 liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
                 onPreviewImage={onPreviewImage}
                 onInspectAttachment={onInspectAttachment}
               />
@@ -899,7 +996,15 @@ export const TranscriptBubble = memo(function TranscriptBubble({
     }
 
     case 'tool':
-      return <ToolRow item={item} botName={botName} onAnswer={onAnswerApproval} />
+      return (
+        <ToolRow
+          item={item}
+          botName={botName}
+          onAnswer={onAnswerApproval}
+          cachedToolOutput={cachedToolOutput}
+          onLoadToolOutput={onLoadToolOutput}
+        />
+      )
     case 'approval':
       return <ApprovalRow item={item} botName={botName} onAnswer={onAnswerApproval} />
     case 'notice':

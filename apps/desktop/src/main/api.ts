@@ -554,6 +554,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
     },
+    hasPendingWork: (botId) => Boolean(botBackgroundJobsRef?.hasActiveJobsForBot(botId)),
   })
   botsRef = bots
 

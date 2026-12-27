@@ -208,6 +208,7 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
       listPinnedMessages: async () => [],
       setMessagePinned: async () => [],
       searchMessages: async () => [],
+      getToolOutput: async () => null,
       getAiExchange: async () => null,
       listAiExchanges: async () => [],
       listRoutines: async () => [...routines],

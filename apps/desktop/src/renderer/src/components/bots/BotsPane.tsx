@@ -82,6 +82,7 @@ import {
   type BotMessageSearchHit,
   type BotRenderSection,
   type BotSummary,
+  type BotToolOutputDetail,
 } from '@shared/bots'
 import {
   AI_REASONING_EFFORT_LABELS,
@@ -217,8 +218,11 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   onOpenFile,
   onOpenFilePath,
   liveAttachmentIds,
+  deletedAttachmentIds,
   attachmentRecordsById,
   onInspectAttachment,
+  cachedToolOutput,
+  onLoadToolOutput,
   highlighted,
 }: {
   item: AgentTranscriptItem
@@ -238,8 +242,11 @@ export const BotBubbleItem = memo(function BotBubbleItem({
   onOpenFile: (rel: string) => void
   onOpenFilePath?: (filePath: string) => void
   liveAttachmentIds?: ReadonlySet<string>
+  deletedAttachmentIds?: ReadonlySet<string>
   attachmentRecordsById?: ReadonlyMap<string, BotAttachmentRecord>
   onInspectAttachment?: (attachmentId: string) => void
+  cachedToolOutput?: BotToolOutputDetail
+  onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   highlighted: boolean
 }) {
   const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
@@ -342,6 +349,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                   botId={botId}
                   onPreviewImage={onPreviewImage}
                   liveAttachmentIds={liveAttachmentIds}
+                  deletedAttachmentIds={deletedAttachmentIds}
                   attachmentRecordsById={attachmentRecordsById}
                   onInspectAttachment={onInspectAttachment}
                   onOpenFilePath={onOpenFilePath}
@@ -401,6 +409,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                   botId={botId}
                   onPreviewImage={onPreviewImage}
                   liveAttachmentIds={liveAttachmentIds}
+                  deletedAttachmentIds={deletedAttachmentIds}
                   attachmentRecordsById={attachmentRecordsById}
                   onInspectAttachment={onInspectAttachment}
                   onOpenFilePath={onOpenFilePath}
@@ -488,6 +497,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                 botId={botId}
                 onPreviewImage={onPreviewImage}
                 liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
                 attachmentRecordsById={attachmentRecordsById}
                 onInspectAttachment={onInspectAttachment}
                 onOpenFilePath={onOpenFilePath}
@@ -583,6 +593,7 @@ export const BotBubbleItem = memo(function BotBubbleItem({
                 botId={botId}
                 onPreviewImage={onPreviewImage}
                 liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
                 attachmentRecordsById={attachmentRecordsById}
                 onInspectAttachment={onInspectAttachment}
                 onOpenFilePath={onOpenFilePath}
@@ -661,7 +672,16 @@ export const BotBubbleItem = memo(function BotBubbleItem({
       )
     }
     case 'tool':
-      return <ToolItem item={item} actorLabel={botName} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+      return (
+        <ToolItem
+          item={item}
+          actorLabel={botName}
+          onAnswer={onAnswerApproval}
+          cachedToolOutput={cachedToolOutput}
+          onLoadToolOutput={onLoadToolOutput}
+          testIdPrefix="bot"
+        />
+      )
     case 'approval':
       return <ApprovalItem item={item} actorLabel={botName} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'notice':
@@ -1470,10 +1490,19 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const draft = useBots((state) => state.drafts[bot.id] ?? '')
   const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
-  const storedKnowledgeCount = useBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
-  const storedRoutinesCount = useBots((state) => state.routinesByBot[bot.id]?.length ?? 0)
+  const knowledgeLoaded = useBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
+  const storedKnowledge = useBots((state) => state.knowledgeByBot[bot.id])
+  const routinesLoaded = useBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
+  const storedRoutines = useBots((state) => state.routinesByBot[bot.id])
   const pinnedMessages = useBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
+  const pinsLoading = useBots((state) => Boolean(state.pinsLoadingByBot[bot.id]))
+  const pinsError = useBots((state) => state.pinsErrorByBot[bot.id] ?? null)
+  const botCounts = useBots((state) => state.countsByBot[bot.id] ?? null)
+  const latestPin = useBots((state) => state.latestPinByBot[bot.id] ?? null)
+  const referencedAttachments = useBots((state) => state.referencedAttachmentsByBot[bot.id])
+  const referencedPins = useBots((state) => state.referencedPinsByBot[bot.id])
+  const toolOutputs = useBots((state) => state.toolOutputsByBot[bot.id])
   const {
     showList,
     loadOlderMessages,
@@ -1491,6 +1520,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setDraft,
     loadBotPins,
     setMessagePinned,
+    loadToolOutput,
   } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
 
@@ -1591,11 +1621,36 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     if (!attachmentsLoaded) return undefined
     return new Set((storedAttachments ?? []).map((item) => item.id))
   }, [attachmentsLoaded, storedAttachments])
+  const deletedAttachmentIds = useMemo(() => {
+    if (attachmentsLoaded || !referencedAttachments) return undefined
+    const deleted = new Set<string>()
+    for (const [id, record] of Object.entries(referencedAttachments)) {
+      if (record === null) deleted.add(id)
+    }
+    return deleted.size > 0 ? deleted : undefined
+  }, [attachmentsLoaded, referencedAttachments])
   const attachmentRecordsById = useMemo(() => {
-    if (!attachmentsLoaded || !storedAttachments) return undefined
-    return new Map(storedAttachments.map((item) => [item.id, item]))
-  }, [attachmentsLoaded, storedAttachments])
-  const storedAttachmentCount = storedAttachments?.length ?? 0
+    if (attachmentsLoaded && storedAttachments) {
+      return new Map(storedAttachments.map((item) => [item.id, item]))
+    }
+    if (!referencedAttachments) return undefined
+    const map = new Map<string, BotAttachmentRecord>()
+    for (const [id, record] of Object.entries(referencedAttachments)) {
+      if (record) map.set(id, record)
+    }
+    return map.size > 0 ? map : undefined
+  }, [attachmentsLoaded, storedAttachments, referencedAttachments])
+  const storedAttachmentCount = attachmentsLoaded
+    ? (storedAttachments?.length ?? 0)
+    : (botCounts?.attachments ?? 0)
+  const storedKnowledgeCount = knowledgeLoaded
+    ? (storedKnowledge?.length ?? 0)
+    : (botCounts?.knowledge ?? 0)
+  const storedRoutinesCount = routinesLoaded
+    ? (storedRoutines?.length ?? 0)
+    : (botCounts?.routines ?? 0)
+  const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
+  const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
   useEffect(() => {
     savedScrollRef.current = null
@@ -1616,10 +1671,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   }, [bot.id])
 
   useEffect(() => {
-    if (!pinsLoaded && loadingBotId !== bot.id) {
+    if (pinsPopoverOpen && !pinsLoaded && !pinsLoading && !pinsError) {
       void loadBotPins(bot.id)
     }
-  }, [bot.id, pinsLoaded, loadingBotId, loadBotPins])
+  }, [bot.id, pinsPopoverOpen, pinsLoaded, pinsLoading, pinsError, loadBotPins])
 
   useEffect(() => {
     if (activeSubView !== 'chat') {
@@ -1758,9 +1813,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     originAvatarCacheRef.current = avatars
     return { botNameById: names, originBotAvatarById: avatars }
   }, [allBots])
-  const pinByMessageId = useMemo(
-    () => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])),
-    [pinnedMessages],
+  const pinByMessageId = useMemo(() => {
+    const list = pinsLoaded ? pinnedMessages : Object.values(referencedPins ?? {})
+    return new Map<number, BotMessagePin>(list.map((pin) => [pin.messageId, pin]))
+  }, [pinsLoaded, pinnedMessages, referencedPins])
+
+  const handleLoadToolOutput = useCallback(
+    (messageId: number) => loadToolOutput(bot.id, messageId),
+    [bot.id, loadToolOutput],
   )
 
   const {
@@ -2185,7 +2245,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const items: MenuItem[] = [
       {
-        label: `Pinned messages (${pinnedMessages.length})`,
+        label: `Pinned messages (${pinnedCount})`,
         icon: <Pin />,
         onSelect: () => openPinnedPopover(),
       },
@@ -2603,9 +2663,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           </section>
         )}
 
-        {(pinnedMessages.length > 0 || pinsPopoverOpen) && (
+        {(pinnedCount > 0 || pinsPopoverOpen) && (
           <div ref={pinsAnchorRef} className="og-bots__pinned-anchor">
-            {pinnedMessages.length > 0 && (
+            {pinnedCount > 0 && (
               <button
                 type="button"
                 className={cx('og-bots__pinned-bar', pinsPopoverOpen && 'og-bots__pinned-bar--open')}
@@ -2615,10 +2675,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               >
                 <Pin className="og-bots__pinned-bar-icon" aria-hidden />
                 <span className="og-bots__pinned-bar-count" data-testid="bot-pinned-count">
-                  {pinnedMessages.length}
+                  {pinnedCount}
                 </span>
                 <span className="og-bots__pinned-bar-excerpt" data-testid="bot-pinned-bar-excerpt">
-                  {pinnedMessages[0].excerpt || 'Pinned message'}
+                  {topPin?.excerpt || 'Pinned message'}
                 </span>
                 <ChevronDown
                   className={cx('og-bots__pinned-bar-chevron', pinsPopoverOpen && 'og-bots__pinned-bar-chevron--open')}
@@ -2637,7 +2697,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 <div className="og-bots__pinned-popover-head">
                   <span className="og-bots__pinned-popover-title">
                     <Pin className="og-bots__pinned-bar-icon" aria-hidden />
-                    Pinned messages ({pinnedMessages.length})
+                    Pinned messages ({pinnedCount})
                   </span>
                   <IconButton
                     icon={X}
@@ -2648,7 +2708,23 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                     data-testid="bot-pinned-popover-close"
                   />
                 </div>
-                {pinnedMessages.length === 0 ? (
+                {!pinsLoaded && pinsError ? (
+                  <div className="og-bots__pinned-empty og-bots__pinned-empty--error" data-testid="bot-pinned-error">
+                    <span>{pinsError}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid="bot-pinned-retry"
+                      onClick={() => void loadBotPins(bot.id, { force: true })}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                ) : !pinsLoaded || (pinsLoading && pinnedMessages.length === 0) ? (
+                  <div className="og-bots__pinned-empty" data-testid="bot-pinned-loading">
+                    Loading pinned messages…
+                  </div>
+                ) : pinnedMessages.length === 0 ? (
                   <div className="og-bots__pinned-empty" data-testid="bot-pinned-empty">
                     No pinned messages yet.
                   </div>
@@ -2813,6 +2889,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                       const numericMessageId =
                         item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
                       const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
+                      const toolMessageId =
+                        item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
+                      const cachedToolOutput =
+                        toolMessageId !== null ? toolOutputs?.[toolMessageId] : undefined
                       return (
                         <VirtualTranscriptRow key={itemKey} itemKey={itemKey} observe={observeVirtualItem}>
                           <BotBubbleItem
@@ -2833,8 +2913,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                             onOpenFile={handleOpenBotFile}
                             onOpenFilePath={handleOpenAbsolutePath}
                             liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                            deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
                             attachmentRecordsById={hasAttachments ? attachmentRecordsById : undefined}
                             onInspectAttachment={hasAttachments ? handleInspectAttachment : undefined}
+                            cachedToolOutput={cachedToolOutput}
+                            onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
                             highlighted={highlighted}
                           />
                         </VirtualTranscriptRow>
@@ -2939,6 +3022,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                           botId={bot.id}
                           onPreviewImage={openMessageImagePreview}
                           liveAttachmentIds={liveAttachmentIds}
+                          deletedAttachmentIds={deletedAttachmentIds}
                           attachmentRecordsById={attachmentRecordsById}
                           onInspectAttachment={handleInspectAttachment}
                           onOpenFilePath={handleOpenAbsolutePath}

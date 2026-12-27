@@ -47,6 +47,7 @@ import {
   botAttachmentThumbnailUrl,
   formatMediaDuration,
   type BotAttachmentRecord,
+  type BotToolOutputDetail,
 } from '@shared/bots'
 
 function useResolvedMediaUrl(
@@ -153,6 +154,8 @@ function ImageAttachmentTile({
           className="og-chat__attachment-image"
           src={thumbSrc}
           alt={item.name}
+          loading="lazy"
+          decoding="async"
           onError={() => setFailed(true)}
         />
         <span className="og-chat__attachment-image-badge" aria-hidden>
@@ -168,6 +171,8 @@ function ImageAttachmentTile({
       src={thumbSrc}
       alt={item.name}
       title={item.path ?? item.name}
+      loading="lazy"
+      decoding="async"
       onError={() => setFailed(true)}
     />
   )
@@ -262,6 +267,8 @@ function VideoAttachmentCard({
               className="og-chat__video-poster"
               src={posterSrc}
               alt={item.name}
+              loading="lazy"
+              decoding="async"
               data-testid="chat-attachment-video-thumb"
               onError={() => setPosterFailed(true)}
             />
@@ -383,6 +390,7 @@ export function Attachments({
   botId,
   onPreviewImage,
   liveAttachmentIds,
+  deletedAttachmentIds,
   attachmentRecordsById,
   onInspectAttachment,
   onOpenFilePath,
@@ -393,6 +401,8 @@ export function Attachments({
   onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
   /** When supplied, attachments carrying `attachmentId` absent from this set render as deleted. */
   liveAttachmentIds?: ReadonlySet<string>
+  /** Known deleted attachment IDs when the full attachment list has not been lazily loaded yet. */
+  deletedAttachmentIds?: ReadonlySet<string>
   /** Optional map of stored bot attachment records for media metadata & thumbnail status. */
   attachmentRecordsById?: ReadonlyMap<string, BotAttachmentRecord>
   /** When supplied, clicking a live non-image attachment chip opens its inspector. */
@@ -401,7 +411,11 @@ export function Attachments({
   onOpenFilePath?: (filePath: string) => void
 }) {
   const isDeleted = (item: AgentAttachmentInfo) =>
-    Boolean(item.attachmentId && liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId))
+    Boolean(
+      item.attachmentId &&
+        ((liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId)) ||
+          deletedAttachmentIds?.has(item.attachmentId)),
+    )
 
   const isImageItem = (item: AgentAttachmentInfo) =>
     !item.kind && (Boolean(item.image) || item.attachmentKind === 'image')
@@ -740,26 +754,79 @@ export function ToolItem({
   item,
   actorLabel,
   onAnswer,
+  cachedToolOutput,
+  onLoadToolOutput,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
   actorLabel?: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
+  cachedToolOutput?: BotToolOutputDetail
+  onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   testIdPrefix?: string
 }) {
   const [open, setOpen] = useState(false)
+  const [loadingFull, setLoadingFull] = useState(false)
+  const [loadFullError, setLoadFullError] = useState<string | null>(null)
+  const [retrySeq, setRetrySeq] = useState(0)
   const summaryRef = useRef<HTMLSpanElement>(null)
   const waiting = item.approval?.answer === 'pending'
   const running = item.status === 'running' && !waiting
   const Icon = waiting ? CircleHelp : item.status === 'running' ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
-  const fullCall = toolCallDisplayText(item)
+  const parsedToolMessageId = (() => {
+    if (!item.messageId) return null
+    const num = Number(item.messageId)
+    return Number.isInteger(num) && num > 0 ? num : null
+  })()
+  const needsFullFetch = Boolean(
+    open &&
+      (item.outputTruncated || item.inputTruncated) &&
+      parsedToolMessageId !== null &&
+      !cachedToolOutput &&
+      onLoadToolOutput,
+  )
+
+  useEffect(() => {
+    if (!needsFullFetch || parsedToolMessageId === null || !onLoadToolOutput) return
+    let active = true
+    setLoadingFull(true)
+    setLoadFullError(null)
+    void onLoadToolOutput(parsedToolMessageId)
+      .then((result) => {
+        if (!active) return
+        setLoadingFull(false)
+        if (!result) setLoadFullError('Full tool output is no longer available.')
+      })
+      .catch((cause) => {
+        if (!active) return
+        setLoadingFull(false)
+        setLoadFullError(errorMessage(cause))
+      })
+    return () => {
+      active = false
+    }
+  }, [needsFullFetch, parsedToolMessageId, onLoadToolOutput, retrySeq])
+
+  const resolvedItem =
+    cachedToolOutput !== undefined
+      ? {
+          ...item,
+          ...(cachedToolOutput.input !== undefined ? { input: cachedToolOutput.input } : {}),
+          ...(cachedToolOutput.output !== undefined ? { output: cachedToolOutput.output } : {}),
+        }
+      : item
+  const fullCall = toolCallDisplayText(resolvedItem)
   const headerSummary = toolSummaryPreview(item.summary)
   const overflowing = useIsOverflowing(summaryRef, headerSummary)
   const hasHiddenCallDetails = Boolean(
-    fullCall && (overflowing || item.summary.includes('\n') || (item.input !== undefined && item.input !== item.summary)),
+    fullCall &&
+      (overflowing ||
+        item.summary.includes('\n') ||
+        (resolvedItem.input !== undefined && resolvedItem.input !== item.summary) ||
+        item.inputTruncated),
   )
   const showCall = Boolean(fullCall) && (open || (waiting && hasHiddenCallDetails))
-  const showOutput = open && Boolean(item.output)
+  const showOutput = open && Boolean(resolvedItem.output || loadingFull || loadFullError || item.outputTruncated)
   return (
     <div
       className={cx('og-chat__tool', `og-chat__tool--${item.status}`, running && 'og-chat__tool--active', waiting && 'og-chat__tool--waiting')}
@@ -815,9 +882,30 @@ export function ToolItem({
       {showOutput && (
         <div className="og-chat__tool-section og-chat__tool-section--output">
           <div className="og-chat__tool-section-label">Output</div>
-          <pre className="og-chat__tool-output selectable" data-testid={`${testIdPrefix}-tool-output`}>
-            {item.output}
-          </pre>
+          {loadingFull && !cachedToolOutput && (
+            <div className="og-chat__tool-loading" data-testid={`${testIdPrefix}-tool-output-loading`}>
+              <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+              <span>Loading full output…</span>
+            </div>
+          )}
+          {loadFullError && !cachedToolOutput && (
+            <div className="og-chat__tool-error" data-testid={`${testIdPrefix}-tool-output-error`}>
+              <span>{loadFullError}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid={`${testIdPrefix}-tool-output-retry`}
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+          {resolvedItem.output && (
+            <pre className="og-chat__tool-output selectable" data-testid={`${testIdPrefix}-tool-output`}>
+              {resolvedItem.output}
+            </pre>
+          )}
         </div>
       )}
     </div>

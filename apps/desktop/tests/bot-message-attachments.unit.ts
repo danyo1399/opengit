@@ -1214,8 +1214,10 @@ describe('media thumbnails, range-request streaming protocol, and remote web san
     expect(assistantSanitized.kind).toBe('assistant')
     if (assistantSanitized.kind === 'assistant') {
       expect(assistantSanitized.attachments?.[0].path).toBeUndefined()
-      expect(assistantSanitized.attachments?.[0].thumbnailUrl).toBeUndefined()
-      expect(assistantSanitized.attachments?.[0].image).toContain(`/api/bots/bot-m/attachments/${imgRec.id}/content`)
+      expect(assistantSanitized.attachments?.[0].thumbnailUrl).toBe(
+        `/api/bots/bot-m/attachments/${imgRec.id}/content?thumbnail=1`,
+      )
+      expect(assistantSanitized.attachments?.[0].image).toBeUndefined()
     }
     const sanitizedEv = sanitizeChatEventForWeb(
       {

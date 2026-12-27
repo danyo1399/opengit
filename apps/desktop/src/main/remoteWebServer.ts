@@ -1420,24 +1420,29 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         throw new HttpError(400, 'Invalid bot ID.')
       }
 
+      const toRemoteBotDetailResponse = (
+        detail: Awaited<ReturnType<BotsApi['open']>>,
+      ): RemoteWebBotDetailResponse => ({
+        bot: sanitizeBotSummaryForWeb(detail.bot),
+        transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
+        ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
+        model: detail.model,
+        reasoningEffort: detail.reasoningEffort,
+        models: detail.models,
+        ...(detail.counts ? { counts: detail.counts } : {}),
+        ...(detail.latestPin !== undefined ? { latestPin: detail.latestPin } : {}),
+        ...(detail.referencedPins ? { referencedPins: detail.referencedPins } : {}),
+        ...(detail.referencedAttachments
+          ? { referencedAttachments: detail.referencedAttachments.map(sanitizeAttachmentForWeb) }
+          : {}),
+        timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
+      })
+
       // /api/bots/:botId
       if (segments.length === 3) {
         if (method === 'GET') {
           const detail = await options.bots.open(botId)
-          const body: RemoteWebBotDetailResponse = {
-            bot: sanitizeBotSummaryForWeb(detail.bot),
-            transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
-            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
-            model: detail.model,
-            reasoningEffort: detail.reasoningEffort,
-            models: detail.models,
-            attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
-            knowledge: detail.knowledge ?? [],
-            pins: detail.pins ?? [],
-            routines: detail.routines ?? [],
-            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
-          }
-          sendJson(res, 200, body, responseHeaders)
+          sendJson(res, 200, toRemoteBotDetailResponse(detail), responseHeaders)
           return
         }
         if (method === 'PATCH') {
@@ -1730,24 +1735,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
         const model = parseModelRefInput(body.model)
         const detail = await options.bots.setModel(botId, model)
-        sendJson(
-          res,
-          200,
-          {
-            bot: sanitizeBotSummaryForWeb(detail.bot),
-            transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
-            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
-            model: detail.model,
-            reasoningEffort: detail.reasoningEffort,
-            models: detail.models,
-            attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
-            knowledge: detail.knowledge ?? [],
-            pins: detail.pins ?? [],
-            routines: detail.routines ?? [],
-            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
-          } satisfies RemoteWebBotDetailResponse,
-          responseHeaders,
-        )
+        sendJson(res, 200, toRemoteBotDetailResponse(detail), responseHeaders)
         return
       }
 
@@ -1765,24 +1753,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           if (!effort) throw new HttpError(400, 'Invalid reasoning effort.')
         }
         const detail = await options.bots.setReasoningEffort(botId, effort)
-        sendJson(
-          res,
-          200,
-          {
-            bot: sanitizeBotSummaryForWeb(detail.bot),
-            transcript: sanitizeTranscriptForWeb(detail.transcript, botId),
-            ...(detail.transcriptPage ? { transcriptPage: detail.transcriptPage } : {}),
-            model: detail.model,
-            reasoningEffort: detail.reasoningEffort,
-            models: detail.models,
-            attachments: (detail.attachments ?? []).map(sanitizeAttachmentForWeb),
-            knowledge: detail.knowledge ?? [],
-            pins: detail.pins ?? [],
-            routines: detail.routines ?? [],
-            timezone: safeRoutineTimezone(options.getTimezone?.() ?? DEFAULT_USER_CONTEXT_TIMEZONE),
-          } satisfies RemoteWebBotDetailResponse,
-          responseHeaders,
-        )
+        sendJson(res, 200, toRemoteBotDetailResponse(detail), responseHeaders)
         return
       }
 
@@ -1877,8 +1848,14 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
             return
           }
-          // Verify bot exists before accepting bytes.
-          await options.bots.listAttachments(botId)
+          // Verify bot exists before accepting bytes without hydrating the full attachment list.
+          if (options.getBotHomeDir) {
+            if (!options.getBotHomeDir(botId)) {
+              throw new HttpError(404, 'That bot no longer exists.')
+            }
+          } else {
+            await options.bots.listAttachments(botId)
+          }
 
           pruneExpiredUploads()
           let sessionUploadCount = 0
@@ -2026,24 +2003,72 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             return
           }
 
-          // GET /api/bots/:botId/attachments/:attachmentId/content
+          // GET /api/bots/:botId/attachments/:attachmentId/content[?download=1|?thumbnail=1]
           if (method !== 'GET' && method !== 'HEAD') {
             sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD' })
             return
           }
-          const record = await options.bots.getAttachment(botId, attachmentId)
+          let record = await options.bots.getAttachment(botId, attachmentId)
           if (!record || !record.storedPath) {
             throw new HttpError(404, 'Attachment not found.')
           }
+          const wantThumbnail =
+            searchParams.get('thumbnail') === '1' || searchParams.get('thumbnail') === 'true'
+          const homeDir = options.getBotHomeDir?.(botId) ?? null
+          const expectedAttachmentsDir = homeDir
+            ? await fs.realpath(path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME)).catch(() => null)
+            : null
+
+          if (wantThumbnail) {
+            if (!record.thumbnailPath && record.kind === 'image' && options.bots.getAttachmentThumbnail) {
+              await options.bots.getAttachmentThumbnail(botId, attachmentId).catch(() => null)
+              record = (await options.bots.getAttachment(botId, attachmentId)) ?? record
+            }
+            if (record.thumbnailPath) {
+              const realThumb = await fs.realpath(record.thumbnailPath).catch(() => null)
+              if (realThumb) {
+                const thumbPermitted = expectedAttachmentsDir
+                  ? isInsideRealDir(expectedAttachmentsDir, realThumb)
+                  : path.basename(path.dirname(path.dirname(realThumb))) === BOT_ATTACHMENTS_DIR_NAME
+                if (thumbPermitted) {
+                  const thumbStat = await fs.stat(realThumb).catch(() => null)
+                  if (thumbStat && thumbStat.isFile()) {
+                    const thumbMime = inferMimeTypeFromName(realThumb, 'image/jpeg')
+                    res.writeHead(
+                      200,
+                      securityHeaders({
+                        ...responseHeaders,
+                        'Content-Type': thumbMime,
+                        'Content-Length': String(thumbStat.size),
+                        'Content-Disposition': formatContentDisposition('inline', record.originalName),
+                        'Cache-Control': 'private, max-age=300',
+                        'Content-Security-Policy': 'sandbox',
+                      }),
+                    )
+                    if (method === 'HEAD') {
+                      res.end()
+                      return
+                    }
+                    const stream = createReadStream(realThumb)
+                    stream.on('error', () => {
+                      if (!res.headersSent) sendText(res, 500, 'Failed to read thumbnail.')
+                      else res.destroy()
+                    })
+                    stream.pipe(res)
+                    return
+                  }
+                }
+              }
+            }
+          }
+
           const realStored = await fs.realpath(record.storedPath).catch(() => null)
           if (!realStored) {
             throw new HttpError(404, 'Attachment file not found.')
           }
 
-          const homeDir = options.getBotHomeDir?.(botId) ?? null
           if (homeDir) {
-            const expectedDir = await fs.realpath(path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME)).catch(() => null)
-            if (!expectedDir || !isInsideRealDir(expectedDir, realStored)) {
+            if (!expectedAttachmentsDir || !isInsideRealDir(expectedAttachmentsDir, realStored)) {
               throw new HttpError(403, 'Attachment path is not permitted.')
             }
           } else {
@@ -2318,6 +2343,29 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             throw new HttpError(404, 'Message not found.')
           }
           sendJson(res, 200, sanitizeTranscriptPageForWeb(pageResult, botId), responseHeaders)
+          return
+        }
+
+        if (segments.length === 6 && segments[5] === 'output') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          let rawTarget: string
+          try {
+            rawTarget = decodeURIComponent(segments[4])
+          } catch {
+            throw new HttpError(400, 'Invalid message ID.')
+          }
+          const targetMessageId = parsePositiveIntParam(rawTarget, 'messageId')
+          if (targetMessageId === undefined) {
+            throw new HttpError(400, 'messageId must be a positive integer.')
+          }
+          const toolDetail = await options.bots.getToolOutput(botId, targetMessageId)
+          if (!toolDetail) {
+            throw new HttpError(404, 'Tool output not found.')
+          }
+          sendJson(res, 200, toolDetail, responseHeaders)
           return
         }
 

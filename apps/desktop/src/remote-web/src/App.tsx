@@ -1419,10 +1419,19 @@ function BotChatPanel({
   const draft = useRemoteBots((state) => state.drafts[bot.id] ?? '')
   const storedAttachments = useRemoteBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
-  const storedKnowledgeCount = useRemoteBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
-  const storedRoutinesCount = useRemoteBots((state) => state.routinesByBot[bot.id]?.length ?? 0)
+  const knowledgeLoaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
+  const storedKnowledge = useRemoteBots((state) => state.knowledgeByBot[bot.id])
+  const routinesLoaded = useRemoteBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
+  const storedRoutines = useRemoteBots((state) => state.routinesByBot[bot.id])
   const pinnedMessages = useRemoteBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useRemoteBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
+  const pinsLoading = useRemoteBots((state) => Boolean(state.pinsLoadingByBot[bot.id]))
+  const pinsError = useRemoteBots((state) => state.pinsErrorByBot[bot.id] ?? null)
+  const botCounts = useRemoteBots((state) => state.countsByBot[bot.id] ?? null)
+  const latestPin = useRemoteBots((state) => state.latestPinByBot[bot.id] ?? null)
+  const referencedAttachments = useRemoteBots((state) => state.referencedAttachmentsByBot[bot.id])
+  const referencedPins = useRemoteBots((state) => state.referencedPinsByBot[bot.id])
+  const toolOutputs = useRemoteBots((state) => state.toolOutputsByBot[bot.id])
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const { canInstall, triggerInstall } = usePwaInstall()
 
@@ -1445,6 +1454,7 @@ function BotChatPanel({
     setDraft,
     loadBotPins,
     setMessagePinned,
+    loadToolOutput,
     pushToast,
     logout,
   } = useRemoteBots.getState()
@@ -1558,10 +1568,10 @@ function BotChatPanel({
   }, [menuOpen, pinsOpen])
 
   useEffect(() => {
-    if (!pinsLoaded && loadingBotId !== bot.id) {
+    if (pinsOpen && !pinsLoaded && !pinsLoading && !pinsError) {
       void loadBotPins(bot.id)
     }
-  }, [bot.id, pinsLoaded, loadingBotId, loadBotPins])
+  }, [bot.id, pinsOpen, pinsLoaded, pinsLoading, pinsError, loadBotPins])
 
   useEffect(() => {
     if (!searchOpen) {
@@ -1683,7 +1693,15 @@ function BotChatPanel({
     originAvatarCacheRef.current = avatars
     return { botNameById: names, originBotAvatarById: avatars }
   }, [allBots])
-  const pinByMessageId = useMemo(() => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])), [pinnedMessages])
+  const pinByMessageId = useMemo(() => {
+    const list = pinsLoaded ? pinnedMessages : Object.values(referencedPins ?? {})
+    return new Map<number, BotMessagePin>(list.map((pin) => [pin.messageId, pin]))
+  }, [pinsLoaded, pinnedMessages, referencedPins])
+
+  const handleLoadToolOutput = useCallback(
+    (messageId: number) => loadToolOutput(bot.id, messageId),
+    [bot.id, loadToolOutput],
+  )
 
   const {
     range: virtualRange,
@@ -1967,7 +1985,25 @@ function BotChatPanel({
     if (!attachmentsLoaded) return undefined
     return new Set((storedAttachments ?? []).map((item) => item.id))
   }, [attachmentsLoaded, storedAttachments])
-  const storedAttachmentCount = storedAttachments?.length ?? 0
+  const deletedAttachmentIds = useMemo(() => {
+    if (attachmentsLoaded || !referencedAttachments) return undefined
+    const deleted = new Set<string>()
+    for (const [id, record] of Object.entries(referencedAttachments)) {
+      if (record === null) deleted.add(id)
+    }
+    return deleted.size > 0 ? deleted : undefined
+  }, [attachmentsLoaded, referencedAttachments])
+  const storedAttachmentCount = attachmentsLoaded
+    ? (storedAttachments?.length ?? 0)
+    : (botCounts?.attachments ?? 0)
+  const storedKnowledgeCount = knowledgeLoaded
+    ? (storedKnowledge?.length ?? 0)
+    : (botCounts?.knowledge ?? 0)
+  const storedRoutinesCount = routinesLoaded
+    ? (storedRoutines?.length ?? 0)
+    : (botCounts?.routines ?? 0)
+  const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
+  const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
   const effectiveModel = botModel ?? defaultModel
   const supportedEfforts = modelReasoningLevels(effectiveModel)
@@ -2368,7 +2404,7 @@ function BotChatPanel({
             </section>
           )}
 
-          {pinnedMessages.length > 0 && (
+          {pinnedCount > 0 && (
             <button
               type="button"
               className="rw-pinned-bar"
@@ -2378,10 +2414,10 @@ function BotChatPanel({
             >
               <Pin className="rw-icon-xs rw-pin-icon" aria-hidden />
               <span className="rw-pinned-bar__count" data-testid="bot-pinned-count">
-                {pinnedMessages.length}
+                {pinnedCount}
               </span>
               <span className="rw-pinned-bar__excerpt" data-testid="bot-pinned-bar-excerpt">
-                {pinnedMessages[0].excerpt || 'Pinned message'}
+                {topPin?.excerpt || 'Pinned message'}
               </span>
               <ChevronDown className={cx('rw-icon-xs', pinsOpen && 'rw-rotated')} aria-hidden />
             </button>
@@ -2484,6 +2520,10 @@ function BotChatPanel({
                         const numericId =
                           item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
                         const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined
+                        const toolMessageId =
+                          item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
+                        const cachedToolOutput =
+                          toolMessageId !== null ? toolOutputs?.[toolMessageId] : undefined
                         return (
                           <VirtualTranscriptRow key={itemKey} itemKey={itemKey} observe={observeVirtualItem}>
                             <TranscriptBubble
@@ -2497,6 +2537,9 @@ function BotChatPanel({
                               pin={pin}
                               highlighted={highlighted}
                               liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                              deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
+                              cachedToolOutput={cachedToolOutput}
+                              onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
                               onTogglePin={handleTogglePin}
                               onQuote={handleQuote}
                               onJumpToMessage={jumpToMessage}
@@ -2601,6 +2644,7 @@ function BotChatPanel({
                             botId={bot.id}
                             items={item.attachments}
                             liveAttachmentIds={liveAttachmentIds}
+                            deletedAttachmentIds={deletedAttachmentIds}
                             onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
                             onInspectAttachment={() => switchSubView('attachments')}
                           />
@@ -2886,7 +2930,7 @@ function BotChatPanel({
                 }}
               >
                 <Pin className="rw-icon" aria-hidden />
-                <span>Pinned messages ({pinnedMessages.length})</span>
+                <span>Pinned messages ({pinnedCount})</span>
               </button>
               <button
                 type="button"
@@ -3055,7 +3099,7 @@ function BotChatPanel({
         <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label="Pinned messages" data-testid="bot-pinned-popover" onClick={() => setPinsOpen(false)}>
           <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="rw-sheet__head">
-              <h2>Pinned messages ({pinnedMessages.length})</h2>
+              <h2>Pinned messages ({pinnedCount})</h2>
               <button
                 type="button"
                 className="rw-icon-btn"
@@ -3067,7 +3111,24 @@ function BotChatPanel({
               </button>
             </div>
             <div className="rw-sheet__body">
-              {pinnedMessages.length === 0 ? (
+              {!pinsLoaded && pinsError ? (
+                <div className="rw-empty rw-empty--error" data-testid="bot-pinned-error">
+                  <strong>Could not load pinned messages</strong>
+                  <p>{pinsError}</p>
+                  <button
+                    type="button"
+                    className="rw-btn rw-btn--sm"
+                    data-testid="bot-pinned-retry"
+                    onClick={() => void loadBotPins(bot.id, { force: true })}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : !pinsLoaded || (pinsLoading && pinnedMessages.length === 0) ? (
+                <div className="rw-empty" data-testid="bot-pinned-loading">
+                  Loading pinned messages…
+                </div>
+              ) : pinnedMessages.length === 0 ? (
                 <div className="rw-empty" data-testid="bot-pinned-empty">
                   No pinned messages yet.
                 </div>

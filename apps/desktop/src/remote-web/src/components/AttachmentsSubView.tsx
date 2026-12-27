@@ -21,6 +21,7 @@ import {
 import { formatAttachmentBytes, formatBotMessageTime } from '@shared/bots'
 import {
   remoteWebAttachmentContentUrl,
+  remoteWebAttachmentThumbnailUrl,
   type RemoteWebAttachmentRecord,
   type RemoteWebBotSummary,
 } from '@shared/remoteWeb'
@@ -81,6 +82,7 @@ function AttachmentRow({
   const [loadingText, setLoadingText] = useState(false)
 
   const previewUrl = record.kind === 'image' ? remoteWebAttachmentContentUrl(botId, record.id) : null
+  const thumbUrl = record.kind === 'image' ? remoteWebAttachmentThumbnailUrl(botId, record.id) : null
   const downloadUrl = remoteWebAttachmentContentUrl(botId, record.id, true)
 
   const inlineText = record.kind === 'image' ? record.imageDescription : record.extractedText
@@ -139,7 +141,13 @@ function AttachmentRow({
               })
             }
           >
-            <img className="rw-att-thumb" src={previewUrl} alt={record.originalName} />
+            <img
+              className="rw-att-thumb"
+              src={thumbUrl ?? previewUrl}
+              alt={record.originalName}
+              loading="lazy"
+              decoding="async"
+            />
           </button>
         ) : (
           <span className="rw-att-icon" aria-hidden>
@@ -246,12 +254,23 @@ export function AttachmentsSubView({
 }) {
   const attachments = useRemoteBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
   const loaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const loading = useRemoteBots((state) => Boolean(state.attachmentsLoadingByBot[bot.id]))
+  const loadError = useRemoteBots((state) => state.attachmentsErrorByBot[bot.id] ?? null)
   const knowledge = useRemoteBots((state) => state.knowledgeByBot[bot.id])
+  const knowledgeLoaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
   const loadBotAttachments = useRemoteBots((state) => state.loadBotAttachments)
+  const loadBotKnowledge = useRemoteBots((state) => state.loadBotKnowledge)
 
   useEffect(() => {
     void loadBotAttachments(bot.id)
   }, [bot.id, loadBotAttachments])
+
+  const needsSkillNames = attachments.some((item) => item.knowledgeId !== null && item.knowledgeId !== undefined)
+  useEffect(() => {
+    if (needsSkillNames && !knowledgeLoaded) {
+      void loadBotKnowledge(bot.id)
+    }
+  }, [bot.id, needsSkillNames, knowledgeLoaded, loadBotKnowledge])
 
   const skillNameById = new Map(
     (knowledge ?? []).filter((item) => item.kind === 'skill' && item.name).map((item) => [item.id, item.name!]),
@@ -276,8 +295,23 @@ export function AttachmentsSubView({
       </div>
 
       <div className="rw-subview__body">
-        {!loaded ? (
-          <div className="rw-empty">Loading attachments…</div>
+        {!loaded && loadError ? (
+          <div className="rw-empty rw-empty--error" data-testid="bot-attachments-error">
+            <strong>Could not load attachments</strong>
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              data-testid="bot-attachments-retry"
+              onClick={() => void loadBotAttachments(bot.id, { force: true })}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !loaded || (loading && attachments.length === 0) ? (
+          <div className="rw-empty" data-testid="bot-attachments-loading">
+            Loading attachments…
+          </div>
         ) : attachments.length === 0 ? (
           <div className="rw-empty">
             <strong>No attachments yet</strong>

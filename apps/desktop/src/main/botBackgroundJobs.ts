@@ -172,6 +172,8 @@ export interface BotBackgroundJobsService {
   registerTools(registry: BotToolRegistry): void
   /** Cancel all outstanding (`queued`/`running`) `bot.command` jobs owned by `botId` (suppressing wakes). */
   cancelJobsForBot(botId: string): number
+  /** Return true when `botId` owns any outstanding (`queued`/`running`) background command job. */
+  hasActiveJobsForBot(botId: string): boolean
   /** Cancel all outstanding (`queued`/`running`) `bot.command` jobs whose `cwd` lies inside `worktreePath`. */
   cancelJobsForWorktree(worktreePath: string): number
   /** Unsubscribe listeners and stop the wake consumer cleanly. */
@@ -1434,6 +1436,12 @@ export function createBotBackgroundJobsService(
     }
   }
 
+  function hasActiveJobsForBot(botId: string): boolean {
+    const trimmed = botId.trim()
+    if (!trimmed || shutDown) return false
+    return listActiveBotCommandJobs().some((job) => job.payload.botId === trimmed)
+  }
+
   function cancelJobsForBot(botId: string): number {
     const trimmed = botId.trim()
     if (!trimmed || shutDown) return 0
@@ -1501,6 +1509,7 @@ export function createBotBackgroundJobsService(
     register,
     registerTools,
     cancelJobsForBot,
+    hasActiveJobsForBot,
     cancelJobsForWorktree,
     shutdown,
   }

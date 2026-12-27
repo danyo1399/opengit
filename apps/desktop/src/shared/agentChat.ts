@@ -146,11 +146,21 @@ export type AgentTranscriptItem =
   | {
       kind: 'tool'
       id: string
+      /** Optional persisted SQLite row id for on-demand full tool detail/output retrieval. */
+      messageId?: string
       name: string
       summary: string
       input?: string
+      /** True when `input` in this payload was truncated for transport and can be expanded on demand. */
+      inputTruncated?: boolean
+      /** Full character count of persisted `input` when `inputTruncated` is true. */
+      inputTotalChars?: number
       status: 'running' | 'done' | 'error'
       output: string
+      /** True when `output` in this payload was truncated for transport and can be expanded on demand. */
+      outputTruncated?: boolean
+      /** Full character count of persisted `output` when `outputTruncated` is true. */
+      outputTotalChars?: number
       /** Optional epoch ms timestamp for when this tool call started. */
       at?: number
       /** Epoch ms when the tool started running (reset once approved). */

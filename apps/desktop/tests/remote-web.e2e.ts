@@ -557,6 +557,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail.transcript.items.length },
         }),
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async (_botId, queueId) => {
           steered.push(queueId)
@@ -843,6 +844,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: makeDetail().transcript.items.length },
         }),
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -1268,6 +1270,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: makeDetail().transcript.items.length },
         }),
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -1654,6 +1657,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail.transcript.items.length },
         }),
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -2166,6 +2170,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           }
         },
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -2599,6 +2604,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           }
         },
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async () => undefined,
         steerQueued: async () => undefined,
         removeQueued: async () => undefined,
@@ -3125,6 +3131,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           page: { hasMore: false, hasNewer: false, oldestMessageId: null, newestMessageId: null, loadedCount: detail().transcript.items.length },
         }),
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async (_botId, text) => {
           promptTexts.push(text)
           if (promptTexts.length === 1) {
@@ -4554,6 +4561,7 @@ describe('Remote Access: mobile web interface E2E', () => {
           }
         },
         getMessagesAround: async () => null,
+        getToolOutput: async () => null,
         prompt: async (botId, text) => {
           sentPrompts.push({ botId, text })
           const userId = String(nextId++)

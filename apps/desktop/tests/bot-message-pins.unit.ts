@@ -564,7 +564,9 @@ describe('BotsApi pinning, bots:pins bridge, and visible-only in-chat search', (
     )
 
     const detailBefore = await manager.api.open(botA.id)
-    expect(detailBefore.pins).toEqual([])
+    expect(detailBefore.pins).toBeUndefined()
+    expect(detailBefore.counts?.pins).toBe(0)
+    expect(detailBefore.latestPin).toBeNull()
     const userMsg = detailBefore.transcript.items.find(
       (i): i is Extract<AgentTranscriptItem, { kind: 'user' }> =>
         i.kind === 'user' && i.text.includes('PRECOMPACT_ALPHA'),
@@ -597,7 +599,10 @@ describe('BotsApi pinning, bots:pins bridge, and visible-only in-chat search', (
     expect(bridgedEvents.some((e) => e.event === 'bots:pins')).toBe(true)
 
     const reopened = await manager.api.open(botA.id)
-    expect(reopened.pins).toHaveLength(1)
+    expect(reopened.pins).toBeUndefined()
+    expect(reopened.counts?.pins).toBe(1)
+    expect(reopened.latestPin?.messageId).toBe(Number(asstMsg!.id))
+    expect(reopened.referencedPins).toHaveLength(1)
     expect(await manager.api.listPinnedMessages(botA.id)).toHaveLength(1)
 
     // UI unpin always allowed even on user pins.

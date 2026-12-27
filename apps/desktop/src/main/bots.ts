@@ -40,6 +40,7 @@ import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_PAYLOAD_VERSION,
   BOT_INBOX_QUEUE_NAME,
+  BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
   botAttachmentMediaUrl,
@@ -47,7 +48,12 @@ import {
   botMessagePreview,
   botNameError,
   clampTranscriptPageLimit,
+  collectPageMessageIds,
+  collectReferencedAttachmentIds,
+  compactTranscriptItemsForPayload,
   defaultBotBuiltinGroupCollapseState,
+  DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS,
+  DEFAULT_BOT_MAX_LIVE_SESSIONS,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
   estimatePromptTokens,
@@ -87,6 +93,7 @@ import {
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
+  type BotToolOutputDetail,
   type BotTranscriptAroundOptions,
   type BotTranscriptPageMeta,
   type BotTranscriptPageOptions,
@@ -244,12 +251,18 @@ interface LiveBotSession {
   registry: BotToolRegistry
   handle: AgentChatSessionHandle
   transcript: AgentTranscript
-  /** Maps index in `transcript.items` to its persisted `bot_messages.id` row id. */
-  itemRowIds: Map<number, number>
+  /** Maps stable transcript item key (`tool:<id>`, `approval:<reqId>`, `user:<rowId>`, etc.) to its persisted `bot_messages.id` row id. */
+  rowIdByKey: Map<string, number>
+  /** Weak fallback map from transcript item object reference to persisted `bot_messages.id` before an item gets its string id. */
+  rowIdByItem: WeakMap<AgentTranscriptItem, number>
   /** Tools permanently allowed for this bot (hydrated from `bot_tool_approvals` and updated on "always"). */
   alwaysAllowed: Set<string>
   /** Last activity timestamp (epoch ms) for idle-threshold evaluation. */
   lastActivityAt: number | null
+  /** Last access timestamp (epoch ms) for LRU live-session eviction. */
+  lastAccessedAt: number
+  /** Timestamp (epoch ms) when this live session entered idle state, or `null` while busy/compacting. */
+  idleSinceAt: number | null
   /** Origin of the currently running turn (if any). */
   activeOrigin?: MessageOrigin
   /** Chain metadata of the currently running bot-to-bot turn (if any). */
@@ -268,8 +281,10 @@ interface LiveBotSession {
   pendingImageDescriptions: string[]
   /** Attachments staged by `bot_attach_files` during the active turn, committed on final assistant reply or rolled back on abort/error. */
   stagedAttachments: StagedBotAttachment[]
-  /** Transcript item index at the start of the active turn (used to locate the final assistant message for this turn). */
-  turnStartItemIndex: number
+  /** Stable SQLite row id of the active turn's initiating user message (or latest persisted row id at turn start); invariant across window trims. */
+  activeTurnStartRowId: number | null
+  /** Stable message id of the active turn's initiating user message (kept protected from trimming while the turn runs). */
+  activeTurnUserMessageId: string | null
   /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
   runToken: number
   /** Active mutating built-in sandbox tool executions awaiting `tool_end` for activity logging. */
@@ -282,6 +297,8 @@ interface LiveBotSession {
   compactionTerminalEmitted: boolean
   /** `lastActivityAt` value for which resume compaction was already attempted (prevents retry loops on failed compaction). */
   resumeCompactionAttemptedAt: number | null
+  /** `lastActivityAt` value for which proactive idle compaction was already attempted (prevents retry loops / disposal deadlock). */
+  proactiveCompactionAttemptedAt: number | null
   /** Deferred shell tool update queued while a turn or compaction is active. */
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
@@ -290,6 +307,26 @@ interface LiveBotSession {
   assignedEnabledMcpServers: Set<string>
   unsubscribe: () => void
   disposed: boolean
+}
+
+export interface LiveBotSessionDiagnostic {
+  botId: string
+  transcriptItemCount: number
+  rowIdMapSize: number
+  busy: boolean
+  compacting: boolean
+  lastActivityAt: number | null
+  lastAccessedAt: number
+  idleSinceAt: number | null
+}
+
+export interface BotsLiveSessionStats {
+  activeCount: number
+  pendingCount: number
+  maxLiveSessions: number
+  liveTranscriptWindowLimit: number
+  idleSessionDisposeMs: number
+  sessions: LiveBotSessionDiagnostic[]
 }
 
 interface PendingBotApproval {
@@ -361,6 +398,14 @@ export interface CreateBotsApiOptions {
   mcp?: McpService
   /** Optional lifecycle callback fired when a bot session ends (e.g. bot deleted or live session disposed). */
   onBotSessionEnded?: (botId: string) => void
+  /** Optional predicate returning true when `botId` has pending background/routine work that should block idle live-session disposal. */
+  hasPendingWork?: (botId: string) => boolean
+  /** Maximum number of recent transcript items retained in memory per live session (default `BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT` = 200). */
+  liveTranscriptWindowLimit?: number
+  /** Idle duration (ms) after which an eligible idle live session is safely disposed (`0` disables timer-based disposal; default 15 min). */
+  idleSessionDisposeMs?: number
+  /** Maximum number of concurrent live sessions before LRU eviction of eligible idle sessions (`0` disables cap; default 8). */
+  maxLiveSessions?: number
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -479,6 +524,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   listPersistedAiExchangeSummaries: (botId?: string) => BotAiExchangeSummary[]
   /** Delete persisted AI exchanges when clearing the Bots activity log (scoped to `botId` or all bots). */
   clearPersistedAiExchanges: (botId?: string) => number
+  /** Read-only live-session memory & lifecycle diagnostics (for tests and benchmarks). */
+  getLiveSessionStats: () => BotsLiveSessionStats
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   syncUserContext: (next: UserContextSettings) => Promise<void>
@@ -533,6 +580,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     typeof options.maxSubBotDepth === 'number' && Number.isFinite(options.maxSubBotDepth) && options.maxSubBotDepth >= 0
       ? Math.floor(options.maxSubBotDepth)
       : DEFAULT_BOT_MAX_SUB_BOT_DEPTH
+  const liveTranscriptWindowLimit =
+    typeof options.liveTranscriptWindowLimit === 'number' &&
+    Number.isFinite(options.liveTranscriptWindowLimit) &&
+    options.liveTranscriptWindowLimit >= 1
+      ? Math.floor(options.liveTranscriptWindowLimit)
+      : BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT
+  const idleSessionDisposeMs =
+    typeof options.idleSessionDisposeMs === 'number' &&
+    Number.isFinite(options.idleSessionDisposeMs) &&
+    options.idleSessionDisposeMs >= 0
+      ? Math.floor(options.idleSessionDisposeMs)
+      : DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS
+  const maxLiveSessions =
+    typeof options.maxLiveSessions === 'number' &&
+    Number.isFinite(options.maxLiveSessions) &&
+    options.maxLiveSessions >= 0
+      ? Math.floor(options.maxLiveSessions)
+      : DEFAULT_BOT_MAX_LIVE_SESSIONS
   const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
 
   let db: BotsDb | null = null
@@ -543,6 +608,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const resolvedLive = new Map<string, LiveBotSession>()
   const approvals = new Map<string, PendingBotApproval>()
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const idleDisposeTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const activeExtractions = new Map<string, AbortController>()
   const agentsMdLocks = new Map<string, Promise<void>>()
   const mediaRegistry = new BotMediaRegistry()
@@ -1318,6 +1384,271 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function clearIdleDisposeTimer(botId: string): void {
+    const existing = idleDisposeTimers.get(botId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      idleDisposeTimers.delete(botId)
+    }
+  }
+
+  function clearAllIdleTimers(botId: string): void {
+    clearIdleTimer(botId)
+    clearIdleDisposeTimer(botId)
+  }
+
+  function stableItemKey(item: AgentTranscriptItem): string | null {
+    switch (item.kind) {
+      case 'user':
+        return item.id ? `user:${item.id}` : null
+      case 'assistant':
+        return item.id ? `assistant:${item.id}` : null
+      case 'notice':
+        return item.id ? `notice:${item.id}` : null
+      case 'tool':
+        return item.id ? `tool:${item.id}` : null
+      case 'approval':
+        return item.requestId ? `approval:${item.requestId}` : null
+    }
+  }
+
+  function parseNumericId(raw: string | undefined): number | undefined {
+    if (!raw || !/^\d+$/.test(raw)) return undefined
+    const num = Number(raw)
+    return Number.isSafeInteger(num) && num > 0 ? num : undefined
+  }
+
+  function getItemRowId(session: LiveBotSession, item: AgentTranscriptItem): number | undefined {
+    const key = stableItemKey(item)
+    if (key) {
+      const mapped = session.rowIdByKey.get(key)
+      if (mapped !== undefined) return mapped
+    }
+    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice') {
+      const numeric = parseNumericId(item.id)
+      if (numeric !== undefined) return numeric
+    }
+    return session.rowIdByItem.get(item)
+  }
+
+  function setItemRowId(session: LiveBotSession, item: AgentTranscriptItem, rowId: number): void {
+    const key = stableItemKey(item)
+    if (key) session.rowIdByKey.set(key, rowId)
+    session.rowIdByItem.set(item, rowId)
+  }
+
+  function latestPersistedRowIdInSession(session: LiveBotSession): number | null {
+    const items = session.transcript.items
+    for (let i = items.length - 1; i >= 0; i--) {
+      const rowId = getItemRowId(session, items[i])
+      if (rowId !== undefined) return rowId
+    }
+    return null
+  }
+
+  function isProtectedLiveItem(session: LiveBotSession, item: AgentTranscriptItem): boolean {
+    if (item.kind === 'assistant' && item.streaming) return true
+    if (item.kind === 'tool' && (item.status === 'running' || item.approval?.answer === 'pending')) return true
+    if (item.kind === 'approval' && item.answer === 'pending') return true
+    if (item.kind === 'notice' && isTransientNotice(item)) return session.compacting
+    if (getItemRowId(session, item) === undefined) return true
+    return false
+  }
+
+  /**
+   * Trim settled historical items from the front of `session.transcript.items` so live in-memory
+   * transcript state stays strictly bounded to `liveTranscriptWindowLimit`, while leaving `bots.sqlite`
+   * untouched and never dropping active-turn, streaming, pending-approval, or unpersisted items.
+   */
+  function trimLiveTranscriptWindow(
+    session: LiveBotSession,
+    opts?: { allowDuringTurn?: boolean },
+  ): number {
+    const items = session.transcript.items
+    if (items.length <= liveTranscriptWindowLimit) return 0
+    const turnActive = session.transcript.busy || session.compacting
+    if (turnActive && !opts?.allowDuringTurn) return 0
+
+    let firstProtectedIdx = items.length
+    if (turnActive) {
+      if (session.activeTurnUserMessageId) {
+        const idx = items.findIndex(
+          (item) => item.kind === 'user' && item.id === session.activeTurnUserMessageId,
+        )
+        if (idx >= 0) firstProtectedIdx = Math.min(firstProtectedIdx, idx)
+      }
+      if (session.activeTurnStartRowId !== null) {
+        for (let i = 0; i < firstProtectedIdx; i++) {
+          const rowId = getItemRowId(session, items[i])
+          if (rowId === undefined || rowId >= session.activeTurnStartRowId) {
+            firstProtectedIdx = i
+            break
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < firstProtectedIdx; i++) {
+      if (isProtectedLiveItem(session, items[i])) {
+        firstProtectedIdx = i
+        break
+      }
+    }
+
+    const desiredDrop = items.length - liveTranscriptWindowLimit
+    const dropCount = Math.min(desiredDrop, firstProtectedIdx)
+    if (dropCount <= 0) return 0
+
+    for (let i = 0; i < dropCount; i++) {
+      const key = stableItemKey(items[i])
+      if (key) session.rowIdByKey.delete(key)
+    }
+    session.transcript = {
+      ...session.transcript,
+      items: items.slice(dropCount),
+    }
+    return dropCount
+  }
+
+  function hasPendingApprovalEntryForBot(botId: string): boolean {
+    for (const pending of approvals.values()) {
+      if (pending.botId === botId) return true
+    }
+    return false
+  }
+
+  function canDisposeIdleLiveSession(session: LiveBotSession): boolean {
+    if (closed || session.disposed) return false
+    if (
+      session.transcript.busy ||
+      session.handle.isStreaming ||
+      session.compacting ||
+      session.hasPendingCompactionStart
+    ) {
+      return false
+    }
+    if (hasPendingApproval(session.transcript) || hasPendingApprovalEntryForBot(session.botId)) {
+      return false
+    }
+    if (
+      session.pendingSteers.length > 0 ||
+      session.stagedAttachments.length > 0 ||
+      session.pendingImageDescriptions.length > 0 ||
+      session.pendingBuiltinAudit.size > 0
+    ) {
+      return false
+    }
+    if (dispatchingBots.has(session.botId)) return false
+    if (getDurableQueuedCount(session.botId) > 0) return false
+    if (options.hasPendingWork?.(session.botId)) return false
+    const store = tryEnsureDb()
+    if (store?.hasActiveRoutineRunForBot(session.botId)) return false
+    return true
+  }
+
+  function needsProactiveCompactionBeforeDispose(
+    record: BotRecord | null,
+    session: LiveBotSession,
+  ): boolean {
+    if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return false
+    if (!session.handle.compact || !session.handle.model) return false
+    const lastActivityAt = session.lastActivityAt ?? record?.lastMessageAt ?? null
+    if (lastActivityAt === null) return false
+    if (session.proactiveCompactionAttemptedAt !== null && session.proactiveCompactionAttemptedAt === lastActivityAt) {
+      return false
+    }
+    const stats = session.handle.getContextStats?.()
+    const decision = evaluateResumeCompaction({
+      now: Math.max(now(), lastActivityAt + botsSettings.resumeCompactIdleMs),
+      lastActivityAt,
+      idleThresholdMs: botsSettings.resumeCompactIdleMs,
+      estimatedTokens: stats?.estimatedTokens ?? 0,
+      minTokens: botsSettings.resumeCompactMinTokens,
+      alreadyCompacted: stats?.alreadyCompacted ?? false,
+      hasHistory: stats?.hasHistory ?? false,
+    })
+    return decision.shouldCompact
+  }
+
+  /**
+   * Safely dispose an idle live session handle and in-memory transcript while keeping
+   * SQLite, `chat-history.jsonl`, durable inbox, and background jobs intact.
+   * Synchronous and race-free: re-validates eligibility after flushing coalesced deltas.
+   */
+  function disposeIdleLiveSession(botId: string): boolean {
+    const session = resolvedLive.get(botId)
+    if (!session || !canDisposeIdleLiveSession(session)) return false
+    botEventCoalescer.flush(botId)
+    if (!canDisposeIdleLiveSession(session)) return false
+    clearAllIdleTimers(botId)
+    liveSessions.delete(botId)
+    resolvedLive.delete(botId)
+    session.runToken++
+    session.disposed = true
+    session.unsubscribe()
+    session.handle.dispose()
+    return true
+  }
+
+  function armIdleDisposeTimer(botId: string, session: LiveBotSession): void {
+    clearIdleDisposeTimer(botId)
+    if (closed || session.disposed || idleSessionDisposeMs <= 0) return
+    if (!canDisposeIdleLiveSession(session)) return
+    const record = tryEnsureDb()?.getBot(botId) ?? null
+    if (needsProactiveCompactionBeforeDispose(record, session)) return
+
+    const anchor = session.idleSinceAt ?? session.lastAccessedAt ?? session.lastActivityAt ?? now()
+    const remainingMs = Math.max(0, anchor + idleSessionDisposeMs - now())
+    const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS)
+    const timer = setTimeout(() => {
+      idleDisposeTimers.delete(botId)
+      if (closed || session.disposed) return
+      const live = resolvedLive.get(botId)
+      if (!live || live !== session || live.disposed) return
+      if (!canDisposeIdleLiveSession(live)) return
+      const currentRecord = tryEnsureDb()?.getBot(botId) ?? null
+      if (needsProactiveCompactionBeforeDispose(currentRecord, live)) return
+      const latestAnchor = live.idleSinceAt ?? live.lastAccessedAt ?? live.lastActivityAt ?? now()
+      const stillRemaining = latestAnchor + idleSessionDisposeMs - now()
+      if (stillRemaining > 5) {
+        armIdleDisposeTimer(botId, live)
+        return
+      }
+      disposeIdleLiveSession(botId)
+    }, delayMs)
+    timer.unref?.()
+    idleDisposeTimers.set(botId, timer)
+  }
+
+  function finishBotDispatch(botId: string): void {
+    dispatchingBots.delete(botId)
+    const live = resolvedLive.get(botId)
+    if (live && !live.disposed && canDisposeIdleLiveSession(live)) {
+      if (live.idleSinceAt === null) live.idleSinceAt = now()
+      armIdleDisposeTimer(botId, live)
+      evictLruIdleLiveSessions()
+    }
+  }
+
+  function evictLruIdleLiveSessions(options?: { excludeBotId?: string; targetCount?: number }): number {
+    if (closed || maxLiveSessions <= 0) return 0
+    const target = options?.targetCount ?? maxLiveSessions
+    if (liveSessions.size <= target) return 0
+
+    const candidates = [...resolvedLive.values()]
+      .filter((s) => s.botId !== options?.excludeBotId && canDisposeIdleLiveSession(s))
+      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt || (a.idleSinceAt ?? 0) - (b.idleSinceAt ?? 0))
+
+    let evicted = 0
+    for (const candidate of candidates) {
+      if (liveSessions.size <= target) break
+      if (disposeIdleLiveSession(candidate.botId)) {
+        evicted++
+      }
+    }
+    return evicted
+  }
+
   function broadcastAttachments(botId: string): void {
     if (closed || !db) return
     try {
@@ -1456,14 +1787,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session: LiveBotSession,
     settledImageIds: string[],
     at: number,
+    turnStartRowId: number | null,
   ): void {
     if (session.stagedAttachments.length === 0) return
     const staged = session.stagedAttachments.splice(0)
     if (closed || session.disposed || !db) return
 
     const items = session.transcript.items
+    const candidateLast = items.length > 0 ? items[items.length - 1] : undefined
+    const candidateRowId = candidateLast ? getItemRowId(session, candidateLast) : undefined
+    const belongsToActiveTurn =
+      candidateLast !== undefined &&
+      (turnStartRowId === null || candidateRowId === undefined || candidateRowId > turnStartRowId)
     // If the turn ended in an error with no text reply, treat as failure and roll back newly created records.
-    const lastTurnItem = items.length > session.turnStartItemIndex ? items[items.length - 1] : undefined
+    const lastTurnItem = belongsToActiveTurn ? candidateLast : undefined
     if (lastTurnItem?.kind === 'assistant' && Boolean(lastTurnItem.error) && !lastTurnItem.text.trim()) {
       const newlyCreatedIds = staged
         .filter((entry) => entry.newlyCreated && entry.attachmentId)
@@ -1479,17 +1816,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const store = ensureDb()
 
     let finalMessageRowId: number | null = null
-    if (
-      lastTurnItem?.kind === 'assistant' &&
-      !lastTurnItem.error &&
-      items.length - 1 >= session.turnStartItemIndex
-    ) {
+    if (lastTurnItem?.kind === 'assistant' && !lastTurnItem.error) {
       const idx = items.length - 1
       const mergedAttachments = [...(lastTurnItem.attachments ?? []), ...shownAttachments]
       const updatedItem: AgentTranscriptItem = { ...lastTurnItem, attachments: mergedAttachments }
+      const nextItems = items.slice()
+      nextItems[idx] = updatedItem
       session.transcript = {
         ...session.transcript,
-        items: items.map((entry, i) => (i === idx ? updatedItem : entry)),
+        items: nextItems,
       }
       const rowId = persistItemAt(session, idx, updatedItem.at ?? at)
       if (rowId !== null) {
@@ -1497,10 +1832,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const messageId = String(rowId)
         if (!updatedItem.id) {
           const withId: AgentTranscriptItem = { ...updatedItem, id: messageId, at: updatedItem.at ?? at }
+          const stampedItems = session.transcript.items.slice()
+          stampedItems[idx] = withId
           session.transcript = {
             ...session.transcript,
-            items: session.transcript.items.map((entry, i) => (i === idx ? withId : entry)),
+            items: stampedItems,
           }
+          setItemRowId(session, withId, rowId)
           store.updateMessage(rowId, withId, updatedItem.at ?? at)
         }
         emitAppEvent('bots:event', {
@@ -1917,8 +2255,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: PreparedDispatchPrompt): string | undefined {
-    clearIdleTimer(session.botId)
+    clearAllIdleTimers(session.botId)
     applyPendingShellTool(session)
+    session.lastAccessedAt = now()
+    session.idleSinceAt = null
     session.activeOrigin = entry.item.origin
     session.activeChain = entry.item.chain
     session.activeTurnPromptText = entry.item.text
@@ -1934,7 +2274,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     emit(session, { type: 'queued_removed', id: entry.inboxId })
     const userMessageId = emitUserPromptEntry(session, entry)
     rememberDispatchedInboxId(entry.inboxId)
-    session.turnStartItemIndex = session.transcript.items.length
+    session.activeTurnUserMessageId = userMessageId ?? null
+    session.activeTurnStartRowId =
+      (userMessageId ? parseNumericId(userMessageId) : undefined) ?? latestPersistedRowIdInSession(session) ?? 0
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
@@ -1945,6 +2287,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(session)
       clearActiveTurn(session)
+      session.activeTurnStartRowId = null
+      session.activeTurnUserMessageId = null
+      session.idleSinceAt = now()
       // Release any pending steers back to durable inbox rather than silently losing queued work.
       if (session.pendingSteers.length > 0) {
         const steers = session.pendingSteers.splice(0)
@@ -1983,6 +2328,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         applyPendingMcpReload(session)
         const current = tryEnsureDb()?.getBot(session.botId)
         if (current) armIdleTimer(session.botId, current, session)
+        armIdleDisposeTimer(session.botId, session)
+        evictLruIdleLiveSessions()
       }
     })
     return userMessageId
@@ -2057,7 +2404,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     blockedBots.delete(botId)
-    clearIdleTimer(botId)
+    clearAllIdleTimers(botId)
     const dbLastMessageAt = record.lastMessageAt
     const live = await ensureLiveSession(botId)
     if (closed) {
@@ -2189,7 +2536,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       )
     } finally {
       currentlyDispatchingInboxIds.delete(message.id)
-      dispatchingBots.delete(botId)
+      finishBotDispatch(botId)
     }
   }
 
@@ -2228,7 +2575,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         maxAttempts: 5,
       })
     } catch (error) {
-      if (canAttemptImmediate) dispatchingBots.delete(botId)
+      if (canAttemptImmediate) finishBotDispatch(botId)
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
       throw error
     }
@@ -2288,7 +2635,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
         }
       } finally {
-        dispatchingBots.delete(botId)
+        finishBotDispatch(botId)
       }
     }
 
@@ -2349,7 +2696,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       throw new Error('opengit database is unavailable (degraded mode, writes disabled).')
     }
 
-    clearIdleTimer(botId)
+    clearAllIdleTimers(botId)
     const live = await ensureLiveSession(botId)
     if (!live.handle.model) {
       throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
@@ -2634,7 +2981,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       createdAt: now(),
     }
 
-    clearIdleTimer(input.targetBotId)
+    clearAllIdleTimers(input.targetBotId)
     let delivery: { queued: boolean; inboxId: string; messageId?: string }
     try {
       delivery = await enqueueInboxItemAndMaybeDispatch(input.targetBotId, inboxItem, {
@@ -3211,7 +3558,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const live = resolvedLive.get(target.id)
     const wasRunning = Boolean(live && !live.disposed && (live.transcript.busy || live.compacting))
     if (live && !live.disposed) {
-      clearIdleTimer(target.id)
+      clearAllIdleTimers(target.id)
       live.runToken++
       clearQueuedPrompts(target.id, { session: live })
       denyPendingForBot(target.id)
@@ -3305,21 +3652,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       } finally {
         currentlyDispatchingInboxIds.delete(claimed.id)
-        dispatchingBots.delete(session.botId)
+        finishBotDispatch(session.botId)
       }
     })()
     return true
   }
 
   async function runIdleCompaction(session: LiveBotSession, reason: 'resume' | 'proactive'): Promise<void> {
-    clearIdleTimer(session.botId)
+    clearAllIdleTimers(session.botId)
     if (closed || session.disposed || !session.handle.compact) return
     const startToken = session.runToken
     session.compacting = true
+    session.idleSinceAt = null
+    session.lastAccessedAt = now()
     session.hasPendingCompactionStart = false
     session.compactionTerminalEmitted = false
     if (reason === 'resume') {
       session.resumeCompactionAttemptedAt = session.lastActivityAt ?? -1
+    } else if (reason === 'proactive') {
+      session.proactiveCompactionAttemptedAt = session.lastActivityAt ?? -1
     }
     broadcastList()
     try {
@@ -3355,12 +3706,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       session.hasPendingCompactionStart = false
       session.compacting = false
+      trimLiveTranscriptWindow(session)
       applyPendingShellTool(session)
       if (!closed) broadcastList()
       if (!drainQueuedPrompt(session, startToken)) {
         applyPendingMcpReload(session)
         if (!closed && !session.disposed && getDurableQueuedCount(session.botId) > 0) {
           inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        } else if (!closed && !session.disposed) {
+          session.idleSinceAt = now()
+          armIdleDisposeTimer(session.botId, session)
+          evictLruIdleLiveSessions()
         }
       }
     }
@@ -3403,7 +3759,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         alreadyCompacted: stats?.alreadyCompacted ?? false,
         hasHistory: stats?.hasHistory ?? false,
       })
-      if (!decision.shouldCompact) return
+      if (!decision.shouldCompact) {
+        armIdleDisposeTimer(botId, live)
+        return
+      }
       void runIdleCompaction(live, 'proactive')
     }, delayMs)
     timer.unref?.()
@@ -3422,13 +3781,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!item || closed) return null
     if (item.kind === 'notice' && isTransientNotice(item)) return null
     const store = ensureDb()
-    const existingRowId = session.itemRowIds.get(index)
+    const existingRowId = getItemRowId(session, item)
     if (existingRowId !== undefined) {
       store.updateMessage(existingRowId, item, at)
+      setItemRowId(session, item, existingRowId)
       return existingRowId
     }
     const rowId = store.insertMessage(session.botId, item, at)
-    session.itemRowIds.set(index, rowId)
+    setItemRowId(session, item, rowId)
     return rowId
   }
 
@@ -3443,7 +3803,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       denyPendingForBot(session.botId)
     }
 
-    const prevLength = session.transcript.items.length
+    const prevItems = session.transcript.items
+    const prevLength = prevItems.length
     session.transcript = applyAgentChatEvent(session.transcript, stamped)
     const items = session.transcript.items
     const store = ensureDb()
@@ -3457,16 +3818,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const updatedItem = items[idx]
         if (updatedItem?.kind === 'user') {
           const nextItem: AgentTranscriptItem = { ...updatedItem, id: messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
           session.transcript = {
             ...session.transcript,
-            items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+            items: nextItems,
           }
+          setItemRowId(session, nextItem, rowId)
           store.updateMessage(rowId, nextItem, at)
         }
         stamped = { ...stamped, messageId, timestamp: at }
       }
       session.lastActivityAt = at
+      session.lastAccessedAt = at
+      session.idleSinceAt = null
       session.resumeCompactionAttemptedAt = null
+      session.proactiveCompactionAttemptedAt = null
       const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
       const isRoutineTrigger = stamped.origin?.kind === 'system' && stamped.origin.source === 'routine'
       const userTextPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
@@ -3509,10 +3876,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (rowId !== null) {
           messageId = String(rowId)
           const nextItem: AgentTranscriptItem = { ...item, id: messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
           session.transcript = {
             ...session.transcript,
-            items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+            items: nextItems,
           }
+          setItemRowId(session, nextItem, rowId)
           store.updateMessage(rowId, nextItem, at)
           stamped = { ...stamped, messageId, timestamp: at }
         }
@@ -3529,8 +3899,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
       session.lastActivityAt = at
+      session.lastAccessedAt = at
       session.resumeCompactionAttemptedAt = null
+      session.proactiveCompactionAttemptedAt = null
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
+        trimLiveTranscriptWindow(session, { allowDuringTurn: true })
+      }
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       if (item?.kind === 'assistant') {
         options.eventBus?.publish('bot.message', {
@@ -3568,6 +3943,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ok: !stamped.isError,
           error: stamped.isError ? stamped.output : '',
         })
+      }
+      if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
+        trimLiveTranscriptWindow(session, { allowDuringTurn: true })
       }
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       return
@@ -3613,10 +3991,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           const currentItem = items[idx]
           if (currentItem?.kind === 'notice') {
             const nextItem: AgentTranscriptItem = { ...currentItem, id: messageId, at }
+            const nextItems = items.slice()
+            nextItems[idx] = nextItem
             session.transcript = {
               ...session.transcript,
-              items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+              items: nextItems,
             }
+            setItemRowId(session, nextItem, rowId)
             store.updateMessage(rowId, nextItem, at)
           }
         }
@@ -3649,18 +4030,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       session.pendingBuiltinAudit.clear()
 
-      // Persist any remaining unpersisted or finalized items (e.g. aborted assistant stream, stopped notice, running tools closed on abort).
+      // Persist only unpersisted or settled-modified items (e.g. aborted assistant stream, stopped notice, running tools closed on abort).
       let updatedItems: AgentTranscriptItem[] | null = null
       for (let i = 0; i < items.length; i++) {
         const item = items[i]
         if (item.kind === 'notice' && isTransientNotice(item)) continue
-        const alreadyPersisted = session.itemRowIds.has(i)
-        if (!alreadyPersisted || item.kind === 'tool' || item.kind === 'assistant') {
+        const alreadyPersisted = getItemRowId(session, item) !== undefined
+        const changedOnSettle = i >= prevItems.length || items[i] !== prevItems[i]
+        if (!alreadyPersisted || changedOnSettle) {
           const rowId = persistItemAt(session, i, item.at ?? at)
           if (rowId !== null && (item.kind === 'assistant' || item.kind === 'user' || item.kind === 'notice') && !item.id) {
             const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }
-            if (!updatedItems) updatedItems = [...items]
+            if (!updatedItems) updatedItems = items.slice()
             updatedItems[i] = nextItem
+            setItemRowId(session, nextItem, rowId)
             store.updateMessage(rowId, nextItem, item.at ?? at)
           }
         }
@@ -3669,7 +4052,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.transcript = { ...session.transcript, items: updatedItems }
       }
       session.lastActivityAt = at
+      session.lastAccessedAt = at
+      session.idleSinceAt = at
+      session.activeTurnStartRowId = null
+      session.activeTurnUserMessageId = null
       session.resumeCompactionAttemptedAt = null
+      session.proactiveCompactionAttemptedAt = null
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       const preview = latestMessagePreview(session.transcript.items, at)
       const record = store.getBot(session.botId)
@@ -3680,6 +4068,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           updatedAt: at,
         })
       }
+      trimLiveTranscriptWindow(session)
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       options.eventBus?.publish('bot.settled', {
         botId: session.botId,
@@ -3807,10 +4196,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         applyPendingMcpReload(session)
         const record = ensureDb().getBot(session.botId)
         if (record) armIdleTimer(session.botId, record, session)
+        armIdleDisposeTimer(session.botId, session)
+        evictLruIdleLiveSessions()
         return
       }
+      const turnStartRowId = session.activeTurnStartRowId
       const settledImageIds = session.pendingImageDescriptions.splice(0)
-      commitStagedAttachments(session, settledImageIds, event.at ?? now())
+      commitStagedAttachments(session, settledImageIds, event.at ?? now(), turnStartRowId)
       if (settledImageIds.length > 0) {
         runBackgroundImageDescriptions(
           session.botId,
@@ -3881,7 +4273,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 broadcastList()
               } finally {
                 currentlyDispatchingInboxIds.delete(firstSteer.inboxId)
-                dispatchingBots.delete(session.botId)
+                finishBotDispatch(session.botId)
               }
             })
             return
@@ -3985,7 +4377,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   }
                 } finally {
                   currentlyDispatchingInboxIds.delete(nextClaimed.id)
-                  dispatchingBots.delete(session.botId)
+                  finishBotDispatch(session.botId)
                 }
               })()
             })
@@ -4042,6 +4434,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
       }
       if (record) armIdleTimer(session.botId, record, session)
+      armIdleDisposeTimer(session.botId, session)
+      evictLruIdleLiveSessions()
       return
     }
     emit(session, event)
@@ -4054,20 +4448,31 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const latestRecord = store.getBot(record.id) ?? record
     const personaPrompt = buildPersonaPromptForRecord()
 
+    const initialHydrateLimit = Math.min(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE, liveTranscriptWindowLimit)
     const { transcript, rowIds } = store.hydrateTranscriptPage(record.id, {
-      limit: BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
+      limit: initialHydrateLimit,
     })
+    const rowIdByKey = new Map<string, number>()
+    const rowIdByItem = new WeakMap<AgentTranscriptItem, number>()
+    for (let i = 0; i < transcript.items.length; i++) {
+      const rowId = rowIds.get(i)
+      if (rowId === undefined) continue
+      const item = transcript.items[i]
+      const key = stableItemKey(item)
+      if (key) rowIdByKey.set(key, rowId)
+      rowIdByItem.set(item, rowId)
+    }
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
     let session: LiveBotSession | null = null
 
     const latestMessageIdFor = (targetBotId?: string): number | null => {
       const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
-      if (!target) return null
-      for (let i = target.transcript.items.length - 1; i >= 0; i--) {
-        const rowId = target.itemRowIds.get(i)
-        if (rowId !== undefined) return rowId
+      if (target) {
+        const fromLive = latestPersistedRowIdInSession(target)
+        if (fromLive !== null) return fromLive
       }
-      return null
+      const id = targetBotId ?? record.id
+      return tryEnsureDb()?.getLatestMessageId(id) ?? null
     }
 
     const initialShellTool = activeShellTool()
@@ -4294,6 +4699,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const initialTranscript: AgentTranscript =
       hydratedQueued.length > 0 ? { ...transcript, queued: hydratedQueued } : transcript
 
+    const createdAtNow = now()
     const created: LiveBotSession = {
       botId: record.id,
       botName: latestRecord.name,
@@ -4301,9 +4707,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       registry,
       handle,
       transcript: initialTranscript,
-      itemRowIds: rowIds,
+      rowIdByKey,
+      rowIdByItem,
       alwaysAllowed,
       lastActivityAt: record.lastMessageAt,
+      lastAccessedAt: createdAtNow,
+      idleSinceAt: createdAtNow,
       activeOrigin: undefined,
       activeChain: undefined,
       activeTurnPromptText: '',
@@ -4313,13 +4722,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       pendingSteers: [],
       pendingImageDescriptions: [],
       stagedAttachments: [],
-      turnStartItemIndex: transcript.items.length,
+      activeTurnStartRowId: null,
+      activeTurnUserMessageId: null,
       runToken: 0,
       pendingBuiltinAudit: new Map(),
       compacting: false,
       hasPendingCompactionStart: false,
       compactionTerminalEmitted: false,
       resumeCompactionAttemptedAt: null,
+      proactiveCompactionAttemptedAt: null,
       pendingShellTool: null,
       pendingMcpReload: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
@@ -4336,16 +4747,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     resolvedLive.set(record.id, created)
     syncPiSessionFile(record.id, homeDir, handle)
     scheduleHashBackfill(record.id)
+    armIdleDisposeTimer(record.id, created)
     return created
   }
 
   /** Obtain or lazily create the single live session for `botId`. */
   async function ensureLiveSession(botId: string): Promise<LiveBotSession> {
     const existing = liveSessions.get(botId)
-    if (existing) return existing
+    if (existing) {
+      const resolved = resolvedLive.get(botId)
+      if (resolved && !resolved.disposed) {
+        resolved.lastAccessedAt = now()
+      }
+      return existing
+    }
 
     const record = ensureDb().getBot(botId)
     if (!record) throw new Error('That bot no longer exists.')
+
+    // Enforce bounded live-session LRU cap before starting a new live handle.
+    if (maxLiveSessions > 0 && liveSessions.size >= maxLiveSessions) {
+      evictLruIdleLiveSessions({ excludeBotId: botId, targetCount: Math.max(0, maxLiveSessions - 1) })
+    }
 
     const pending = startLiveSession(record).catch((error) => {
       liveSessions.delete(botId)
@@ -4356,7 +4779,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   async function disposeLiveSession(botId: string): Promise<void> {
-    clearIdleTimer(botId)
+    clearAllIdleTimers(botId)
     denyPendingForBot(botId)
     const livePromise = liveSessions.get(botId)
     liveSessions.delete(botId)
@@ -4399,6 +4822,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function resolvePageReferences(
+    botId: string,
+    store: BotsDb,
+    items: readonly AgentTranscriptItem[],
+    queued?: readonly AgentQueuedMessage[],
+  ): {
+    referencedAttachments: BotAttachmentRecord[]
+    referencedPins: ReturnType<BotsDb['listPinnedMessagesByMessageIds']>
+  } {
+    const refAttIds = collectReferencedAttachmentIds(items, queued)
+    const referencedAttachments =
+      refAttIds.length > 0 ? store.getAttachmentsByIds(botId, refAttIds).map(toAttachmentSummary) : []
+    const pageMsgIds = collectPageMessageIds(items)
+    const referencedPins = pageMsgIds.length > 0 ? store.listPinnedMessagesByMessageIds(botId, pageMsgIds) : []
+    return { referencedAttachments, referencedPins }
+  }
+
   function projectLatestTranscriptPage(
     botId: string,
     store: BotsDb,
@@ -4408,14 +4848,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const clamped = clampTranscriptPageLimit(limit)
     if (!activeLive) {
       const hydrated = store.hydrateTranscriptPage(botId, { limit: clamped })
-      return { transcript: hydrated.transcript, page: hydrated.page }
+      const compactedItems = compactTranscriptItemsForPayload(hydrated.transcript.items, hydrated.rowIds)
+      const transcript: AgentTranscript =
+        compactedItems === hydrated.transcript.items
+          ? hydrated.transcript
+          : { ...hydrated.transcript, items: compactedItems }
+      return { transcript, page: hydrated.page }
     }
 
+    activeLive.lastAccessedAt = now()
     const items = activeLive.transcript.items
     let persistedCount = 0
     let startIdx = 0
     for (let i = items.length - 1; i >= 0; i--) {
-      if (activeLive.itemRowIds.has(i)) {
+      if (getItemRowId(activeLive, items[i]) !== undefined) {
         persistedCount++
         if (persistedCount === clamped) {
           startIdx = i
@@ -4424,12 +4870,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    let sliceItems = startIdx > 0 ? items.slice(startIdx) : items
+    const sliceItems = startIdx > 0 ? items.slice(startIdx) : items
+    let compactedItems = compactTranscriptItemsForPayload(sliceItems, (item) => getItemRowId(activeLive, item))
     let oldestMessageId: number | null = null
     let newestMessageId: number | null = null
     let loadedPersistedCount = 0
     for (let i = startIdx; i < items.length; i++) {
-      const rowId = activeLive.itemRowIds.get(i)
+      const rowId = getItemRowId(activeLive, items[i])
       if (rowId !== undefined) {
         if (oldestMessageId === null || rowId < oldestMessageId) oldestMessageId = rowId
         if (newestMessageId === null || rowId > newestMessageId) newestMessageId = rowId
@@ -4446,8 +4893,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         limit: clamped - loadedPersistedCount,
       })
       if (older.transcript.items.length > 0) {
-        const merged = prependOlderTranscriptItems(sliceItems, older.transcript.items)
-        sliceItems = merged.items
+        const compactedOlder = compactTranscriptItemsForPayload(older.transcript.items, older.rowIds)
+        const merged = prependOlderTranscriptItems(compactedItems, compactedOlder)
+        compactedItems = merged.items
         loadedPersistedCount += merged.addedCount
         if (older.page.oldestMessageId !== null) {
           oldestMessageId = older.page.oldestMessageId
@@ -4459,7 +4907,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const transcript: AgentTranscript =
-      sliceItems === items ? activeLive.transcript : { ...activeLive.transcript, items: sliceItems }
+      compactedItems === items ? activeLive.transcript : { ...activeLive.transcript, items: compactedItems }
     const page: BotTranscriptPageMeta =
       oldestMessageId === null && newestMessageId === null
         ? { ...EMPTY_BOT_TRANSCRIPT_PAGE_META }
@@ -4499,6 +4947,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })()
     const rawEffort = activeLive?.handle.reasoningEffort ?? record.reasoningEffort ?? defaultReasoningEffort()
     const reasoningEffort = clampReasoningEffort(rawEffort, modelReasoningLevels(model))
+    const counts = store.getBotDetailCounts(botId)
+    const latestPin = counts.pins > 0 ? (store.listPinnedMessages(botId, { limit: 1 })[0] ?? null) : null
+    const { referencedAttachments, referencedPins } = resolvePageReferences(
+      botId,
+      store,
+      transcript.items,
+      durableQueued,
+    )
     return {
       bot: summaryOfRecord(record, models, defaultModel),
       transcript,
@@ -4506,11 +4962,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       model,
       reasoningEffort,
       models,
-      attachments: store.listAttachments(botId).map(toAttachmentSummary),
-      knowledge: store.listKnowledge(botId),
-      rules: store.listRules(botId),
-      pins: store.listPinnedMessages(botId),
-      routines: options.getRoutineService?.()?.listRoutines(botId) ?? [],
+      counts,
+      latestPin,
+      referencedPins,
+      referencedAttachments,
     }
   }
 
@@ -5015,9 +5470,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           throw new Error('Invalid beforeMessageId cursor.')
         }
         const hydrated = store.hydrateTranscriptPage(botId, { beforeMessageId: beforeId, limit })
+        const items = compactTranscriptItemsForPayload(hydrated.transcript.items, hydrated.rowIds)
+        const { referencedAttachments, referencedPins } = resolvePageReferences(botId, store, items)
         return {
-          items: hydrated.transcript.items,
+          items,
           page: hydrated.page,
+          referencedAttachments,
+          referencedPins,
         }
       }
 
@@ -5028,6 +5487,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const { transcript: baseTranscript, page } = projectLatestTranscriptPage(botId, store, activeLive, limit)
       const model = resolveModelForRecord(record, models, defaultModel)
       const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
+      const { referencedAttachments, referencedPins } = resolvePageReferences(
+        botId,
+        store,
+        baseTranscript.items,
+        durableQueued,
+      )
       return {
         items: baseTranscript.items,
         page,
@@ -5036,6 +5501,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ? { activityStartedAt: baseTranscript.activityStartedAt }
           : {}),
         ...(durableQueued.length > 0 ? { queued: durableQueued } : {}),
+        referencedAttachments,
+        referencedPins,
       }
     },
 
@@ -5054,6 +5521,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const around = store.hydrateTranscriptAround(botId, messageId, { limit })
       if (!around) return null
 
+      let items = compactTranscriptItemsForPayload(around.transcript.items, around.rowIds)
+
       if (!around.page.hasNewer) {
         const { models, defaultModel } = await currentModels()
         botEventCoalescer.flush(botId)
@@ -5062,36 +5531,41 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const model = resolveModelForRecord(record, models, defaultModel)
         const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
 
-        let items = around.transcript.items
         const page = { ...around.page }
         if (activeLive) {
+          activeLive.lastAccessedAt = now()
           const tailItems: AgentTranscriptItem[] = []
           const newestRowId = page.newestMessageId ?? 0
           for (let i = 0; i < activeLive.transcript.items.length; i++) {
-            const rowId = activeLive.itemRowIds.get(i)
+            const candidate = activeLive.transcript.items[i]
+            const rowId = getItemRowId(activeLive, candidate)
             if (rowId === undefined) {
               // Include trailing unpersisted live items (streaming assistant reply / transient notices)
               // that appear after the newest persisted row.
               const hasLaterPersisted = (() => {
                 for (let j = i + 1; j < activeLive.transcript.items.length; j++) {
-                  const laterId = activeLive.itemRowIds.get(j)
+                  const laterId = getItemRowId(activeLive, activeLive.transcript.items[j])
                   if (laterId !== undefined && laterId <= newestRowId) return true
                 }
                 return false
               })()
               if (!hasLaterPersisted) {
-                tailItems.push(activeLive.transcript.items[i])
+                tailItems.push(candidate)
               }
             } else if (rowId > newestRowId) {
-              tailItems.push(activeLive.transcript.items[i])
+              tailItems.push(candidate)
               page.newestMessageId = Math.max(page.newestMessageId ?? rowId, rowId)
               page.loadedCount++
             }
           }
           if (tailItems.length > 0) {
-            items = [...items, ...tailItems]
+            const compactedTail = compactTranscriptItemsForPayload(tailItems, (item) =>
+              getItemRowId(activeLive, item),
+            )
+            items = [...items, ...compactedTail]
           }
         }
+        const { referencedAttachments, referencedPins } = resolvePageReferences(botId, store, items, durableQueued)
         return {
           items,
           page,
@@ -5100,12 +5574,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ? { activityStartedAt: activeLive.transcript.activityStartedAt }
             : {}),
           ...(durableQueued.length > 0 ? { queued: durableQueued } : {}),
+          referencedAttachments,
+          referencedPins,
         }
       }
 
+      const { referencedAttachments, referencedPins } = resolvePageReferences(botId, store, items)
       return {
-        items: around.transcript.items,
+        items,
         page: around.page,
+        referencedAttachments,
+        referencedPins,
+      }
+    },
+
+    async getToolOutput(botId: string, messageId: number): Promise<BotToolOutputDetail | null> {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      if (!Number.isInteger(messageId) || messageId <= 0) {
+        throw new Error('Invalid message ID.')
+      }
+      const found = store.getPersistedMessageItem(botId, messageId)
+      if (!found || found.item.kind !== 'tool') return null
+      return {
+        messageId: found.id,
+        toolCallId: found.item.id,
+        ...(found.item.input !== undefined ? { input: found.item.input } : {}),
+        output: found.item.output,
       }
     },
 
@@ -5315,15 +5810,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const live = resolvedLive.get(botId)
         const store = tryEnsureDb()
         const record = store?.getBot(botId)
-        if (live && !live.disposed && record) {
-          armIdleTimer(botId, record, live)
+        if (live && !live.disposed) {
+          if (record) armIdleTimer(botId, record, live)
+          armIdleDisposeTimer(botId, live)
         }
       }
       broadcastList()
     },
 
     async abort(botId: string) {
-      clearIdleTimer(botId)
+      clearAllIdleTimers(botId)
       botEventCoalescer.flush(botId)
       const live = resolvedLive.get(botId)
       if (!live || live.disposed) {
@@ -5377,7 +5873,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw new Error('Nothing to compact yet. Send a message first.')
       }
 
-      clearIdleTimer(botId)
+      clearAllIdleTimers(botId)
       const live = await ensureLiveSession(botId)
       if (
         live.transcript.busy ||
@@ -5396,6 +5892,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const startToken = live.runToken
       live.compacting = true
+      live.idleSinceAt = null
+      live.lastAccessedAt = now()
       live.hasPendingCompactionStart = false
       live.compactionTerminalEmitted = false
       broadcastList()
@@ -5424,10 +5922,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         live.hasPendingCompactionStart = false
         live.compacting = false
+        trimLiveTranscriptWindow(live)
         applyPendingShellTool(live)
         if (!closed) broadcastList()
         if (!drainQueuedPrompt(live, startToken)) {
           applyPendingMcpReload(live)
+          if (!closed && !live.disposed) {
+            live.idleSinceAt = now()
+            const current = tryEnsureDb()?.getBot(botId)
+            if (current) armIdleTimer(botId, current, live)
+            armIdleDisposeTimer(botId, live)
+            evictLruIdleLiveSessions()
+          }
         }
       }
     },
@@ -5540,7 +6046,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!existing) return null
       let record = existing
       if ((!record.thumbnailPath || !existsSync(record.thumbnailPath)) && record.kind === 'image') {
-        const prevThumb = record.thumbnailPath
         const ensured = await ensureImageThumbnail({
           store,
           botId,
@@ -5550,9 +6055,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
         if (ensured) {
           record = ensured
-          if (ensured.thumbnailPath && ensured.thumbnailPath !== prevThumb) {
-            broadcastAttachments(botId)
-          }
         }
       }
       if (record.thumbnailPath && existsSync(record.thumbnailPath)) {
@@ -5902,12 +6404,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const latestMessageIdForBot = (botId?: string): number | null => {
       if (!botId) return null
       const target = resolvedLive.get(botId)
-      if (!target) return null
-      for (let i = target.transcript.items.length - 1; i >= 0; i--) {
-        const rowId = target.itemRowIds.get(i)
-        if (rowId !== undefined) return rowId
+      if (target) {
+        const fromLive = latestPersistedRowIdInSession(target)
+        if (fromLive !== null) return fromLive
       }
-      return null
+      return tryEnsureDb()?.getLatestMessageId(botId) ?? null
     }
     const prepareImageForBot = (botId?: string) => {
       if (!botId) return undefined
@@ -6062,6 +6563,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return 0
       }
     },
+    getLiveSessionStats(): BotsLiveSessionStats {
+      return {
+        activeCount: resolvedLive.size,
+        pendingCount: liveSessions.size,
+        maxLiveSessions,
+        liveTranscriptWindowLimit,
+        idleSessionDisposeMs,
+        sessions: [...resolvedLive.values()].map((s) => ({
+          botId: s.botId,
+          transcriptItemCount: s.transcript.items.length,
+          rowIdMapSize: s.rowIdByKey.size,
+          busy: s.transcript.busy,
+          compacting: s.compacting,
+          lastActivityAt: s.lastActivityAt,
+          lastAccessedAt: s.lastAccessedAt,
+          idleSinceAt: s.idleSinceAt,
+        })),
+      }
+    },
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return
@@ -6107,6 +6627,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         } else {
           clearIdleTimer(live.botId)
         }
+        armIdleDisposeTimer(live.botId, live)
       }
     },
     async syncUserContext(next: UserContextSettings) {
@@ -6135,6 +6656,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       for (const timer of idleTimers.values()) clearTimeout(timer)
       idleTimers.clear()
+      for (const timer of idleDisposeTimers.values()) clearTimeout(timer)
+      idleDisposeTimers.clear()
       for (const controller of activeExtractions.values()) controller.abort()
       activeExtractions.clear()
       for (const pending of [...approvals.values()]) pending.resolve('deny')

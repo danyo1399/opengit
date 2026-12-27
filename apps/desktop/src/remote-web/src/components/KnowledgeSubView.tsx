@@ -288,7 +288,10 @@ export function KnowledgeSubView({
 }) {
   const allItems = useRemoteBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
   const loaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
+  const loading = useRemoteBots((state) => Boolean(state.knowledgeLoadingByBot[bot.id]))
+  const loadError = useRemoteBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
   const allAttachments = useRemoteBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
+  const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const loadBotKnowledge = useRemoteBots((state) => state.loadBotKnowledge)
   const loadBotAttachments = useRemoteBots((state) => state.loadBotAttachments)
 
@@ -306,8 +309,14 @@ export function KnowledgeSubView({
     setSearchResults(null)
     setEditing(null)
     void loadBotKnowledge(bot.id)
-    void loadBotAttachments(bot.id)
-  }, [bot.id, loadBotKnowledge, loadBotAttachments])
+  }, [bot.id, loadBotKnowledge])
+
+  const needsSkillAttachments = editing !== null || allItems.some((item) => item.kind === 'skill')
+  useEffect(() => {
+    if (needsSkillAttachments && !attachmentsLoaded) {
+      void loadBotAttachments(bot.id)
+    }
+  }, [bot.id, needsSkillAttachments, attachmentsLoaded, loadBotAttachments])
 
   const trimmedQuery = searchText.trim()
 
@@ -415,8 +424,8 @@ export function KnowledgeSubView({
             onCancel={() => setEditing(null)}
             onSaved={() => {
               setEditing(null)
-              void loadBotKnowledge(bot.id)
-              void loadBotAttachments(bot.id)
+              void loadBotKnowledge(bot.id, { force: true })
+              void loadBotAttachments(bot.id, { force: true })
             }}
           />
         </div>
@@ -476,8 +485,23 @@ export function KnowledgeSubView({
           </div>
 
           <div className="rw-subview__body">
-            {!loaded ? (
-              <div className="rw-empty">Loading knowledge…</div>
+            {!loaded && loadError ? (
+              <div className="rw-empty rw-empty--error" data-testid="bot-knowledge-error">
+                <strong>Could not load knowledge</strong>
+                <p>{loadError}</p>
+                <button
+                  type="button"
+                  className="rw-btn rw-btn--sm"
+                  data-testid="bot-knowledge-retry"
+                  onClick={() => void loadBotKnowledge(bot.id, { force: true })}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !loaded || (loading && allItems.length === 0) ? (
+              <div className="rw-empty" data-testid="bot-knowledge-loading">
+                Loading knowledge…
+              </div>
             ) : searching && searchResults === null ? (
               <div className="rw-empty">Searching…</div>
             ) : displayedItems.length === 0 ? (

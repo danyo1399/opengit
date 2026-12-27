@@ -275,33 +275,17 @@ export function BotRoutinesView({
 }) {
   const routines = useBots((state) => state.routinesByBot[bot.id])
   const loaded = useBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
+  const loading = useBots((state) => Boolean(state.routinesLoadingByBot[bot.id]))
+  const loadError = useBots((state) => state.routinesErrorByBot[bot.id] ?? null)
   const loadBotRoutines = useBots((state) => state.loadBotRoutines)
   const userTimezone = useApp((state) => state.settings.userContext.timezone)
   const showPreferences = useApp((state) => state.showPreferences)
 
-  const [loading, setLoading] = useState(!loaded)
-  const [loadError, setLoadError] = useState<string | null>(null)
-
   const timezone = safeRoutineTimezone(userTimezone)
 
   useEffect(() => {
-    let cancelled = false
-    setLoading(!loaded)
-    setLoadError(null)
-    void loadBotRoutines(bot.id)
-      .then(() => {
-        if (!cancelled) setLoading(false)
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          setLoading(false)
-          setLoadError(cause instanceof Error ? cause.message : String(cause))
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [bot.id, loaded, loadBotRoutines])
+    void loadBotRoutines(bot.id).catch(() => undefined)
+  }, [bot.id, loadBotRoutines])
 
   const sortedRoutines = useMemo(() => sortBotRoutines(routines ?? []), [routines])
 
@@ -342,15 +326,23 @@ export function BotRoutinesView({
       </div>
 
       <div className="og-bots__routines-body">
-        {loading && sortedRoutines.length === 0 ? (
-          <div className="og-bots__routines-empty" data-testid="bot-routines-loading">
-            <LoaderCircle className="og-bots__routine-inline-icon og-chat__spin" aria-hidden />
-            <span>Loading routines…</span>
-          </div>
-        ) : loadError ? (
+        {!loaded && loadError ? (
           <div className="og-bots__routines-empty og-bots__routines-empty--error" data-testid="bot-routines-error">
             <AlertTriangle className="og-bots__routine-inline-icon" aria-hidden />
             <span>{loadError}</span>
+            <button
+              type="button"
+              className="og-bots__routine-action-btn"
+              data-testid="bot-routines-retry"
+              onClick={() => void loadBotRoutines(bot.id, { force: true }).catch(() => undefined)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (!loaded || loading) && sortedRoutines.length === 0 ? (
+          <div className="og-bots__routines-empty" data-testid="bot-routines-loading">
+            <LoaderCircle className="og-bots__routine-inline-icon og-chat__spin" aria-hidden />
+            <span>Loading routines…</span>
           </div>
         ) : sortedRoutines.length === 0 ? (
           <div className="og-bots__routines-empty" data-testid="bot-routines-empty">

@@ -33,7 +33,7 @@ import {
 } from '@shared/bots'
 import { api } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
-import { IconButton } from '@renderer/ui/Button'
+import { Button, IconButton } from '@renderer/ui/Button'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState } from '@renderer/ui/Misc'
 import {
@@ -207,6 +207,8 @@ export function AttachmentRow({
               className="og-bots__att-thumb"
               src={protocolThumbUrl}
               alt={record.originalName}
+              loading="lazy"
+              decoding="async"
               onError={() => setThumbFailed(true)}
             />
           </button>
@@ -223,6 +225,8 @@ export function AttachmentRow({
               className="og-bots__att-thumb"
               src={videoPosterSrc}
               alt={record.originalName}
+              loading="lazy"
+              decoding="async"
               onError={() => setThumbFailed(true)}
             />
             <span className="og-bots__att-thumb-play" aria-hidden>
@@ -416,7 +420,10 @@ export function BotAttachmentsView({
 }) {
   const attachments = useBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
   const loaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const loading = useBots((state) => Boolean(state.attachmentsLoadingByBot[bot.id]))
+  const loadError = useBots((state) => state.attachmentsErrorByBot[bot.id] ?? null)
   const knowledge = useBots((state) => state.knowledgeByBot[bot.id])
+  const knowledgeLoaded = useBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
   const skillNameById = new Map(
     (knowledge ?? []).filter((item) => item.kind === 'skill' && item.name).map((item) => [item.id, item.name!]),
   )
@@ -424,6 +431,13 @@ export function BotAttachmentsView({
   useEffect(() => {
     void useBots.getState().loadBotAttachments(bot.id)
   }, [bot.id])
+
+  const needsSkillNames = attachments.some((item) => item.knowledgeId !== null && item.knowledgeId !== undefined)
+  useEffect(() => {
+    if (needsSkillNames && !knowledgeLoaded) {
+      void useBots.getState().loadBotKnowledge(bot.id)
+    }
+  }, [bot.id, needsSkillNames, knowledgeLoaded])
 
   const totalSizeBytes = attachments.reduce((sum, item) => sum + item.sizeBytes, 0)
 
@@ -450,7 +464,22 @@ export function BotAttachmentsView({
       </div>
 
       <div className="og-bots__att-body">
-        {!loaded ? (
+        {!loaded && loadError ? (
+          <EmptyState
+            title="Could not load attachments"
+            actions={
+              <Button
+                size="sm"
+                data-testid="bot-attachments-retry"
+                onClick={() => void useBots.getState().loadBotAttachments(bot.id, { force: true })}
+              >
+                Retry
+              </Button>
+            }
+          >
+            <span data-testid="bot-attachments-error">{loadError}</span>
+          </EmptyState>
+        ) : !loaded || (loading && attachments.length === 0) ? (
           <EmptyState title="Loading attachments…" />
         ) : attachments.length === 0 ? (
           <EmptyState title="No attachments yet">

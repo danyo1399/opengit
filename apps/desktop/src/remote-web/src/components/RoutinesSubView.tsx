@@ -266,32 +266,16 @@ export function RoutinesSubView({
 }) {
   const routines = useRemoteBots((state) => state.routinesByBot[bot.id])
   const loaded = useRemoteBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
+  const loading = useRemoteBots((state) => Boolean(state.routinesLoadingByBot[bot.id]))
+  const loadError = useRemoteBots((state) => state.routinesErrorByBot[bot.id] ?? null)
   const profileTimezone = useRemoteBots((state) => state.profileTimezone)
   const loadBotRoutines = useRemoteBots((state) => state.loadBotRoutines)
-
-  const [loading, setLoading] = useState(!loaded)
-  const [loadError, setLoadError] = useState<string | null>(null)
 
   const timezone = safeRoutineTimezone(profileTimezone || routines?.[0]?.timezone)
 
   useEffect(() => {
-    let cancelled = false
-    setLoading(!loaded)
-    setLoadError(null)
-    void loadBotRoutines(bot.id)
-      .then(() => {
-        if (!cancelled) setLoading(false)
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          setLoading(false)
-          setLoadError(cause instanceof Error ? cause.message : String(cause))
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [bot.id, loaded, loadBotRoutines])
+    void loadBotRoutines(bot.id).catch(() => undefined)
+  }, [bot.id, loadBotRoutines])
 
   const sortedRoutines = useMemo(() => sortBotRoutines(routines ?? []), [routines])
 
@@ -325,15 +309,23 @@ export function RoutinesSubView({
       </div>
 
       <div className="rw-subview__body">
-        {loading && sortedRoutines.length === 0 ? (
-          <div className="rw-routines__empty" data-testid="bot-routines-loading">
-            <LoaderCircle className="rw-icon rw-icon--xs rw-spin" aria-hidden />
-            <span>Loading routines…</span>
-          </div>
-        ) : loadError ? (
+        {!loaded && loadError ? (
           <div className="rw-routines__empty rw-routines__empty--error" data-testid="bot-routines-error">
             <AlertTriangle className="rw-icon rw-icon--xs" aria-hidden />
             <span>{loadError}</span>
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              data-testid="bot-routines-retry"
+              onClick={() => void loadBotRoutines(bot.id, { force: true }).catch(() => undefined)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (!loaded || loading) && sortedRoutines.length === 0 ? (
+          <div className="rw-routines__empty" data-testid="bot-routines-loading">
+            <LoaderCircle className="rw-icon rw-icon--xs rw-spin" aria-hidden />
+            <span>Loading routines…</span>
           </div>
         ) : sortedRoutines.length === 0 ? (
           <div className="rw-routines__empty" data-testid="bot-routines-empty">

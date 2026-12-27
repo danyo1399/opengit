@@ -21,6 +21,7 @@ import {
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
+  type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
@@ -163,9 +164,13 @@ export interface RemoteWebBotDetailResponse {
   model: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
-  attachments: RemoteWebAttachmentRecord[]
-  knowledge: BotKnowledgeItem[]
-  pins: BotMessagePin[]
+  counts?: BotDetailCounts
+  latestPin?: BotMessagePin | null
+  referencedPins?: BotMessagePin[]
+  referencedAttachments?: RemoteWebAttachmentRecord[]
+  attachments?: RemoteWebAttachmentRecord[]
+  knowledge?: BotKnowledgeItem[]
+  pins?: BotMessagePin[]
   routines?: BotRoutine[]
   timezone?: string
 }
@@ -239,6 +244,11 @@ export function remoteWebAttachmentContentUrl(botId: string, attachmentId: strin
   return download ? `${base}?download=1` : base
 }
 
+/** Build the authenticated thumbnail URL for a stored bot attachment (small preview; full image opens on click). */
+export function remoteWebAttachmentThumbnailUrl(botId: string, attachmentId: string): string {
+  return `/api/bots/${encodeURIComponent(botId)}/attachments/${encodeURIComponent(attachmentId)}/content?thumbnail=1`
+}
+
 /** Build the authenticated, cache-busted URL for a bot's custom avatar image. */
 export function remoteWebBotAvatarUrl(botId: string, version: string): string {
   return `/api/bots/${encodeURIComponent(botId)}/avatar?v=${encodeURIComponent(version)}`
@@ -284,22 +294,23 @@ export function sanitizeMcpServersForWeb(servers: readonly McpServerRecord[]): R
   }))
 }
 
-/** Strip local filesystem paths from an `AgentAttachmentInfo` chip and rewrite image URLs to authenticated endpoints. */
+/** Strip local filesystem paths and inline base64 blobs from an `AgentAttachmentInfo` chip and rewrite image URLs to authenticated thumbnail endpoints. */
 export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: string): AgentAttachmentInfo {
-  const { path: _localPath, detail: _localDetail, image, thumbnailUrl: _thumbnailUrl, ...rest } = info
+  const { path: _localPath, detail: _localDetail, image: _image, thumbnailUrl: _thumbnailUrl, ...rest } = info
   const safeDetail =
     typeof info.sizeBytes === 'number'
       ? `${info.name} (${formatAttachmentBytes(info.sizeBytes)})`
       : info.name
-  const safeImage =
-    info.attachmentId && info.attachmentKind === 'image'
-      ? remoteWebAttachmentContentUrl(botId, info.attachmentId)
-      : image && image.startsWith('data:image/')
-        ? image
-        : undefined
+  const isStoredImage = Boolean(
+    info.attachmentId && (info.attachmentKind === 'image' || Boolean(info.image)),
+  )
+  const safeThumbnailUrl = isStoredImage
+    ? remoteWebAttachmentThumbnailUrl(botId, info.attachmentId!)
+    : undefined
   return {
     ...rest,
-    ...(safeImage ? { image: safeImage } : {}),
+    ...(isStoredImage ? { attachmentKind: 'image' as const } : {}),
+    ...(safeThumbnailUrl ? { thumbnailUrl: safeThumbnailUrl } : {}),
     detail: safeDetail,
   }
 }
@@ -394,6 +405,9 @@ export function sanitizeTranscriptPageForWeb(
     items: result.items.map((item) => sanitizeTranscriptItemForWeb(item, botId)),
     ...(result.queued?.length
       ? { queued: result.queued.map((item) => sanitizeQueuedMessageForWeb(item, botId)) }
+      : {}),
+    ...(result.referencedAttachments !== undefined
+      ? { referencedAttachments: result.referencedAttachments.map(sanitizeAttachmentForWeb) as BotAttachmentRecord[] }
       : {}),
   }
 }

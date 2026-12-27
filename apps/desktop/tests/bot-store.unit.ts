@@ -368,8 +368,11 @@ describe('botStore', () => {
     expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([rule])
     expect(useBots.getState().knowledgeLoadedByBot[bot.id]).toBe(true)
 
+    // Cached call returns already-hydrated knowledge without re-fetching; force: true fetches fresh list.
+    expect(await useBots.getState().loadBotKnowledge(bot.id)).toEqual([rule])
+    expect(botsApiMock.listKnowledge).not.toHaveBeenCalled()
     botsApiMock.listKnowledge.mockResolvedValueOnce([skill, rule])
-    expect(await useBots.getState().loadBotKnowledge(bot.id)).toEqual([skill, rule])
+    expect(await useBots.getState().loadBotKnowledge(bot.id, { force: true })).toEqual([skill, rule])
     expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([skill, rule])
 
     const editedSkill = { ...skill, description: 'Updated release steps' }

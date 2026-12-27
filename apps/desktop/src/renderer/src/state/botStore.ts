@@ -15,6 +15,7 @@ import {
 } from '@shared/agentChat'
 import {
   applyLiveEventsToPaginationState,
+  collectReferencedAttachmentIds,
   defaultBotBuiltinGroupCollapseState,
   initialBotTranscriptPaginationState,
   isBuiltinBotGroupId,
@@ -26,10 +27,12 @@ import {
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
   type BotDetail,
+  type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
   type BotSummary,
+  type BotToolOutputDetail,
   type BotTranscriptPaginationState,
   type BotsDatabaseDegradedInfo,
   type CreateBotInput,
@@ -78,18 +81,36 @@ export interface BotStoreState {
   attachmentsByBot: Record<string, BotAttachmentRecord[]>
   /** Tracks which bots have loaded attachment metadata at least once. */
   attachmentsLoadedByBot: Record<string, boolean>
+  attachmentsLoadingByBot: Record<string, boolean>
+  attachmentsErrorByBot: Record<string, string | null>
+  /** Lightweight metadata for attachment IDs referenced by loaded transcript pages (`null` = known deleted). */
+  referencedAttachmentsByBot: Record<string, Record<string, BotAttachmentRecord | null>>
   /** Saved knowledge entries (rules and skills) keyed by `botId`. */
   knowledgeByBot: Record<string, BotKnowledgeItem[]>
   /** Tracks which bots have loaded knowledge at least once. */
   knowledgeLoadedByBot: Record<string, boolean>
+  knowledgeLoadingByBot: Record<string, boolean>
+  knowledgeErrorByBot: Record<string, string | null>
   /** Pinned chat messages keyed by `botId` (ordered newest-pinned first). */
   pinsByBot: Record<string, BotMessagePin[]>
   /** Tracks which bots have loaded pinned messages at least once. */
   pinsLoadedByBot: Record<string, boolean>
+  pinsLoadingByBot: Record<string, boolean>
+  pinsErrorByBot: Record<string, string | null>
+  /** Newest pinned message preview per bot for rendering the compact pinned bar before loading all pins. */
+  latestPinByBot: Record<string, BotMessagePin | null>
+  /** Pinned entries for messages present in loaded transcript pages (before the full pin list is loaded). */
+  referencedPinsByBot: Record<string, Record<number, BotMessagePin>>
   /** Scheduled routines keyed by `botId`. */
   routinesByBot: Record<string, BotRoutine[]>
   /** Tracks which bots have loaded routines at least once. */
   routinesLoadedByBot: Record<string, boolean>
+  routinesLoadingByBot: Record<string, boolean>
+  routinesErrorByBot: Record<string, string | null>
+  /** Lightweight sub-view counts hydrated from slim `BotDetail` payloads and kept in sync on mutations/events. */
+  countsByBot: Record<string, BotDetailCounts>
+  /** On-demand full tool call inputs/outputs keyed by `botId -> messageId`. */
+  toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -123,21 +144,22 @@ export interface BotStoreState {
   sendPrompt: (botId: string, text: string, attachments?: AgentAttachment[]) => Promise<boolean>
   steerQueuedMessage: (botId: string, queueId: string) => Promise<void>
   removeQueuedMessage: (botId: string, queueId: string) => Promise<void>
-  loadBotAttachments: (botId: string) => Promise<BotAttachmentRecord[]>
+  loadBotAttachments: (botId: string, options?: { force?: boolean }) => Promise<BotAttachmentRecord[]>
   syncBotAttachments: (payload: { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes?: number }) => void
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
-  loadBotKnowledge: (botId: string) => Promise<BotKnowledgeItem[]>
+  loadBotKnowledge: (botId: string, options?: { force?: boolean }) => Promise<BotKnowledgeItem[]>
   syncBotKnowledge: (payload: { botId: string; items: BotKnowledgeItem[] }) => void
   saveBotSkill: (botId: string, input: SaveBotSkillInput) => Promise<BotKnowledgeItem>
   deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
-  loadBotPins: (botId: string) => Promise<BotMessagePin[]>
+  loadBotPins: (botId: string, options?: { force?: boolean }) => Promise<BotMessagePin[]>
   syncBotPins: (payload: { botId: string; pins: BotMessagePin[] }) => void
   setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
-  loadBotRoutines: (botId: string) => Promise<BotRoutine[]>
+  loadBotRoutines: (botId: string, options?: { force?: boolean }) => Promise<BotRoutine[]>
   syncBotRoutines: (payload: BotRoutinesChangedPayload) => void
   setBotRoutineEnabled: (botId: string, routineId: string, enabled: boolean) => Promise<BotRoutine | null>
   deleteBotRoutine: (botId: string, routineId: string) => Promise<boolean>
   runBotRoutineNow: (botId: string, routineId: string) => Promise<boolean>
+  loadToolOutput: (botId: string, messageId: number) => Promise<BotToolOutputDetail | null>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -171,16 +193,68 @@ const INITIAL_STATE = {
   drafts: {} as Record<string, string>,
   attachmentsByBot: {} as Record<string, BotAttachmentRecord[]>,
   attachmentsLoadedByBot: {} as Record<string, boolean>,
+  attachmentsLoadingByBot: {} as Record<string, boolean>,
+  attachmentsErrorByBot: {} as Record<string, string | null>,
+  referencedAttachmentsByBot: {} as Record<string, Record<string, BotAttachmentRecord | null>>,
   knowledgeByBot: {} as Record<string, BotKnowledgeItem[]>,
   knowledgeLoadedByBot: {} as Record<string, boolean>,
+  knowledgeLoadingByBot: {} as Record<string, boolean>,
+  knowledgeErrorByBot: {} as Record<string, string | null>,
   pinsByBot: {} as Record<string, BotMessagePin[]>,
   pinsLoadedByBot: {} as Record<string, boolean>,
+  pinsLoadingByBot: {} as Record<string, boolean>,
+  pinsErrorByBot: {} as Record<string, string | null>,
+  latestPinByBot: {} as Record<string, BotMessagePin | null>,
+  referencedPinsByBot: {} as Record<string, Record<number, BotMessagePin>>,
   routinesByBot: {} as Record<string, BotRoutine[]>,
   routinesLoadedByBot: {} as Record<string, boolean>,
+  routinesLoadingByBot: {} as Record<string, boolean>,
+  routinesErrorByBot: {} as Record<string, string | null>,
+  countsByBot: {} as Record<string, BotDetailCounts>,
+  toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
+}
+
+const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0 }
+
+function mergeReferencedAttachments(
+  existing: Record<string, BotAttachmentRecord | null> | undefined,
+  items: AgentTranscript['items'],
+  queued: AgentTranscript['queued'],
+  referenced: readonly BotAttachmentRecord[] | undefined,
+): Record<string, BotAttachmentRecord | null> {
+  const next: Record<string, BotAttachmentRecord | null> = { ...(existing ?? {}) }
+  const refIds = collectReferencedAttachmentIds(items, queued)
+  if (referenced !== undefined) {
+    const byId = new Map(referenced.map((rec) => [rec.id, rec]))
+    for (const id of refIds) {
+      next[id] = byId.get(id) ?? null
+    }
+    for (const rec of referenced) {
+      next[rec.id] = rec
+    }
+  }
+  return next
+}
+
+function mergeReferencedPins(
+  existing: Record<number, BotMessagePin> | undefined,
+  referenced: readonly BotMessagePin[] | undefined,
+): Record<number, BotMessagePin> {
+  if (!referenced?.length) return existing ?? {}
+  const next: Record<number, BotMessagePin> = { ...(existing ?? {}) }
+  for (const pin of referenced) {
+    next[pin.messageId] = pin
+  }
+  return next
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
   const paginationGeneration = new Map<string, number>()
+  const inflightAttachments = new Map<string, Promise<BotAttachmentRecord[]>>()
+  const inflightKnowledge = new Map<string, Promise<BotKnowledgeItem[]>>()
+  const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
+  const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
+  const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
     const next = getGen(botId) + 1
@@ -251,56 +325,111 @@ export const useBots = create<BotStoreState>()((set, get) => {
     bumpGen(detail.bot.id)
     eventBatcher.clear(detail.bot.id)
     set((state) => {
-      const exists = state.bots.some((item) => item.id === detail.bot.id)
+      const botId = detail.bot.id
+      const exists = state.bots.some((item) => item.id === botId)
       const bots = exists
-        ? state.bots.map((item) => (item.id === detail.bot.id ? detail.bot : item))
+        ? state.bots.map((item) => (item.id === botId ? detail.bot : item))
         : sortBotSummariesForList([detail.bot, ...state.bots])
+      const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+      const nextCounts: BotDetailCounts = detail.counts
+        ? { ...detail.counts }
+        : {
+            attachments: detail.attachments !== undefined ? detail.attachments.length : prevCounts.attachments,
+            knowledge:
+              detail.knowledge !== undefined
+                ? detail.knowledge.length
+                : detail.rules !== undefined
+                  ? detail.rules.length
+                  : prevCounts.knowledge,
+            pins: detail.pins !== undefined ? detail.pins.length : prevCounts.pins,
+            routines: detail.routines !== undefined ? detail.routines.length : prevCounts.routines,
+          }
+      const nextReferencedAtts =
+        detail.referencedAttachments !== undefined
+          ? mergeReferencedAttachments(
+              state.referencedAttachmentsByBot[botId],
+              detail.transcript.items,
+              detail.transcript.queued,
+              detail.referencedAttachments,
+            )
+          : state.referencedAttachmentsByBot[botId]
+      const nextReferencedPins =
+        detail.referencedPins !== undefined
+          ? mergeReferencedPins(state.referencedPinsByBot[botId], detail.referencedPins)
+          : state.referencedPinsByBot[botId]
+      const nextLatestPin =
+        detail.latestPin !== undefined
+          ? detail.latestPin
+          : detail.pins !== undefined
+            ? (detail.pins[0] ?? null)
+            : state.latestPinByBot[botId]
+
       return {
         bots,
         models: detail.models,
-        transcripts: { ...state.transcripts, [detail.bot.id]: detail.transcript },
+        transcripts: { ...state.transcripts, [botId]: detail.transcript },
         transcriptPagination: {
           ...state.transcriptPagination,
-          [detail.bot.id]: initialBotTranscriptPaginationState(detail.transcriptPage, detail.transcript),
+          [botId]: initialBotTranscriptPaginationState(detail.transcriptPage, detail.transcript),
         },
-        botModels: { ...state.botModels, [detail.bot.id]: detail.model },
-        botReasoningEfforts: { ...state.botReasoningEfforts, [detail.bot.id]: detail.reasoningEffort },
-        loadingBotId: state.loadingBotId === detail.bot.id ? null : state.loadingBotId,
+        botModels: { ...state.botModels, [botId]: detail.model },
+        botReasoningEfforts: { ...state.botReasoningEfforts, [botId]: detail.reasoningEffort },
+        loadingBotId: state.loadingBotId === botId ? null : state.loadingBotId,
+        countsByBot: { ...state.countsByBot, [botId]: nextCounts },
+        ...(nextLatestPin !== undefined
+          ? { latestPinByBot: { ...state.latestPinByBot, [botId]: nextLatestPin } }
+          : {}),
+        ...(nextReferencedAtts !== undefined
+          ? { referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextReferencedAtts } }
+          : {}),
+        ...(nextReferencedPins !== undefined
+          ? { referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: nextReferencedPins } }
+          : {}),
         ...(detail.attachments !== undefined
           ? {
-              attachmentsByBot: { ...state.attachmentsByBot, [detail.bot.id]: detail.attachments },
-              attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [detail.bot.id]: true },
+              attachmentsByBot: { ...state.attachmentsByBot, [botId]: detail.attachments },
+              attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+              attachmentsLoadingByBot: { ...state.attachmentsLoadingByBot, [botId]: false },
+              attachmentsErrorByBot: { ...state.attachmentsErrorByBot, [botId]: null },
             }
           : {}),
         ...(detail.knowledge !== undefined
           ? {
-              knowledgeByBot: { ...state.knowledgeByBot, [detail.bot.id]: detail.knowledge },
-              knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
+              knowledgeByBot: { ...state.knowledgeByBot, [botId]: detail.knowledge },
+              knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+              knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
+              knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
             }
           : detail.rules !== undefined
             ? {
                 knowledgeByBot: {
                   ...state.knowledgeByBot,
-                  [detail.bot.id]: detail.rules.map((rule) => ({
+                  [botId]: detail.rules.map((rule) => ({
                     ...rule,
                     kind: 'rule' as const,
                     name: null,
                     description: null,
                   })),
                 },
-                knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
+                knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+                knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
+                knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
               }
             : {}),
         ...(detail.pins !== undefined
           ? {
-              pinsByBot: { ...state.pinsByBot, [detail.bot.id]: detail.pins },
-              pinsLoadedByBot: { ...state.pinsLoadedByBot, [detail.bot.id]: true },
+              pinsByBot: { ...state.pinsByBot, [botId]: detail.pins },
+              pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+              pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+              pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
             }
           : {}),
         ...(detail.routines !== undefined
           ? {
-              routinesByBot: { ...state.routinesByBot, [detail.bot.id]: detail.routines },
-              routinesLoadedByBot: { ...state.routinesLoadedByBot, [detail.bot.id]: true },
+              routinesByBot: { ...state.routinesByBot, [botId]: detail.routines },
+              routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+              routinesLoadingByBot: { ...state.routinesLoadingByBot, [botId]: false },
+              routinesErrorByBot: { ...state.routinesErrorByBot, [botId]: null },
             }
           : {}),
         error: null,
@@ -408,9 +537,28 @@ export const useBots = create<BotStoreState>()((set, get) => {
             merged.addedCount,
             result.items.length,
           )
+          const nextRefAtts =
+            result.referencedAttachments !== undefined
+              ? mergeReferencedAttachments(
+                  state.referencedAttachmentsByBot[botId],
+                  result.items,
+                  result.queued,
+                  result.referencedAttachments,
+                )
+              : undefined
+          const nextRefPins =
+            result.referencedPins !== undefined
+              ? mergeReferencedPins(state.referencedPinsByBot[botId], result.referencedPins)
+              : undefined
           return {
             transcripts: { ...state.transcripts, [botId]: nextTranscript },
             transcriptPagination: { ...state.transcriptPagination, [botId]: nextPage },
+            ...(nextRefAtts !== undefined
+              ? { referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextRefAtts } }
+              : {}),
+            ...(nextRefPins !== undefined
+              ? { referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: nextRefPins } }
+              : {}),
           }
         })
         return true
@@ -479,12 +627,31 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 ...(result.activityStartedAt !== undefined ? { activityStartedAt: result.activityStartedAt } : {}),
                 ...(result.queued?.length ? { queued: result.queued } : {}),
               }
+          const nextRefAtts =
+            result.referencedAttachments !== undefined
+              ? mergeReferencedAttachments(
+                  state.referencedAttachmentsByBot[botId],
+                  result.items,
+                  result.queued,
+                  result.referencedAttachments,
+                )
+              : undefined
+          const nextRefPins =
+            result.referencedPins !== undefined
+              ? mergeReferencedPins(state.referencedPinsByBot[botId], result.referencedPins)
+              : undefined
           return {
             transcripts: { ...state.transcripts, [botId]: nextTranscript },
             transcriptPagination: {
               ...state.transcriptPagination,
               [botId]: initialBotTranscriptPaginationState(result.page, nextTranscript),
             },
+            ...(nextRefAtts !== undefined
+              ? { referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextRefAtts } }
+              : {}),
+            ...(nextRefPins !== undefined
+              ? { referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: nextRefPins } }
+              : {}),
           }
         })
         return true
@@ -529,12 +696,31 @@ export const useBots = create<BotStoreState>()((set, get) => {
             ...(result.activityStartedAt !== undefined ? { activityStartedAt: result.activityStartedAt } : {}),
             ...(result.queued?.length ? { queued: result.queued } : {}),
           }
+          const nextRefAtts =
+            result.referencedAttachments !== undefined
+              ? mergeReferencedAttachments(
+                  state.referencedAttachmentsByBot[botId],
+                  result.items,
+                  result.queued,
+                  result.referencedAttachments,
+                )
+              : undefined
+          const nextRefPins =
+            result.referencedPins !== undefined
+              ? mergeReferencedPins(state.referencedPinsByBot[botId], result.referencedPins)
+              : undefined
           return {
             transcripts: { ...state.transcripts, [botId]: nextTranscript },
             transcriptPagination: {
               ...state.transcriptPagination,
               [botId]: initialBotTranscriptPaginationState(result.page, nextTranscript),
             },
+            ...(nextRefAtts !== undefined
+              ? { referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextRefAtts } }
+              : {}),
+            ...(nextRefPins !== undefined
+              ? { referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: nextRefPins } }
+              : {}),
           }
         })
         return true
@@ -816,6 +1002,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
     deleteBot: async (botId) => {
       await api.bots.delete(botId)
       paginationGeneration.delete(botId)
+      inflightAttachments.delete(botId)
+      inflightKnowledge.delete(botId)
+      inflightPins.delete(botId)
+      inflightRoutines.delete(botId)
       eventBatcher.clear(botId)
       set((state) => {
         const transcripts = { ...state.transcripts }
@@ -826,12 +1016,25 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const drafts = { ...state.drafts }
         const attachmentsByBot = { ...state.attachmentsByBot }
         const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
+        const attachmentsLoadingByBot = { ...state.attachmentsLoadingByBot }
+        const attachmentsErrorByBot = { ...state.attachmentsErrorByBot }
+        const referencedAttachmentsByBot = { ...state.referencedAttachmentsByBot }
         const knowledgeByBot = { ...state.knowledgeByBot }
         const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
+        const knowledgeLoadingByBot = { ...state.knowledgeLoadingByBot }
+        const knowledgeErrorByBot = { ...state.knowledgeErrorByBot }
         const pinsByBot = { ...state.pinsByBot }
         const pinsLoadedByBot = { ...state.pinsLoadedByBot }
+        const pinsLoadingByBot = { ...state.pinsLoadingByBot }
+        const pinsErrorByBot = { ...state.pinsErrorByBot }
+        const latestPinByBot = { ...state.latestPinByBot }
+        const referencedPinsByBot = { ...state.referencedPinsByBot }
         const routinesByBot = { ...state.routinesByBot }
         const routinesLoadedByBot = { ...state.routinesLoadedByBot }
+        const routinesLoadingByBot = { ...state.routinesLoadingByBot }
+        const routinesErrorByBot = { ...state.routinesErrorByBot }
+        const countsByBot = { ...state.countsByBot }
+        const toolOutputsByBot = { ...state.toolOutputsByBot }
         delete transcripts[botId]
         delete transcriptPagination[botId]
         delete botModels[botId]
@@ -840,12 +1043,25 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete drafts[botId]
         delete attachmentsByBot[botId]
         delete attachmentsLoadedByBot[botId]
+        delete attachmentsLoadingByBot[botId]
+        delete attachmentsErrorByBot[botId]
+        delete referencedAttachmentsByBot[botId]
         delete knowledgeByBot[botId]
         delete knowledgeLoadedByBot[botId]
+        delete knowledgeLoadingByBot[botId]
+        delete knowledgeErrorByBot[botId]
         delete pinsByBot[botId]
         delete pinsLoadedByBot[botId]
+        delete pinsLoadingByBot[botId]
+        delete pinsErrorByBot[botId]
+        delete latestPinByBot[botId]
+        delete referencedPinsByBot[botId]
         delete routinesByBot[botId]
         delete routinesLoadedByBot[botId]
+        delete routinesLoadingByBot[botId]
+        delete routinesErrorByBot[botId]
+        delete countsByBot[botId]
+        delete toolOutputsByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -856,12 +1072,25 @@ export const useBots = create<BotStoreState>()((set, get) => {
           drafts,
           attachmentsByBot,
           attachmentsLoadedByBot,
+          attachmentsLoadingByBot,
+          attachmentsErrorByBot,
+          referencedAttachmentsByBot,
           knowledgeByBot,
           knowledgeLoadedByBot,
+          knowledgeLoadingByBot,
+          knowledgeErrorByBot,
           pinsByBot,
           pinsLoadedByBot,
+          pinsLoadingByBot,
+          pinsErrorByBot,
+          latestPinByBot,
+          referencedPinsByBot,
           routinesByBot,
           routinesLoadedByBot,
+          routinesLoadingByBot,
+          routinesErrorByBot,
+          countsByBot,
+          toolOutputsByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -916,37 +1145,110 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadBotAttachments: async (botId) => {
-      try {
-        const result = await api.bots.listAttachments(botId)
-        set((state) => ({
-          attachmentsByBot: { ...state.attachmentsByBot, [botId]: result.attachments },
-          attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
-        }))
-        return result.attachments
-      } catch (cause) {
-        toast('error', 'Could not load attachments', errorMessage(cause))
+    loadBotAttachments: async (botId, opts) => {
+      if (!opts?.force && get().attachmentsLoadedByBot[botId]) {
         return get().attachmentsByBot[botId] ?? []
       }
+      const existing = inflightAttachments.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        attachmentsLoadingByBot: { ...state.attachmentsLoadingByBot, [botId]: true },
+        attachmentsErrorByBot: { ...state.attachmentsErrorByBot, [botId]: null },
+      }))
+      const promise = api.bots
+        .listAttachments(botId)
+        .then((result) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const nextRef: Record<string, BotAttachmentRecord | null> = {
+              ...(state.referencedAttachmentsByBot[botId] ?? {}),
+            }
+            const liveSet = new Set(result.attachments.map((a) => a.id))
+            for (const key of Object.keys(nextRef)) {
+              if (!liveSet.has(key)) nextRef[key] = null
+            }
+            for (const att of result.attachments) {
+              nextRef[att.id] = att
+            }
+            return {
+              attachmentsByBot: { ...state.attachmentsByBot, [botId]: result.attachments },
+              attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+              attachmentsLoadingByBot: { ...state.attachmentsLoadingByBot, [botId]: false },
+              attachmentsErrorByBot: { ...state.attachmentsErrorByBot, [botId]: null },
+              referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextRef },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, attachments: result.attachments.length },
+              },
+            }
+          })
+          return result.attachments
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause)
+          set((state) => ({
+            attachmentsLoadingByBot: { ...state.attachmentsLoadingByBot, [botId]: false },
+            attachmentsErrorByBot: { ...state.attachmentsErrorByBot, [botId]: message },
+          }))
+          toast('error', 'Could not load attachments', message)
+          return get().attachmentsByBot[botId] ?? []
+        })
+        .finally(() => {
+          inflightAttachments.delete(botId)
+        })
+      inflightAttachments.set(botId, promise)
+      return promise
     },
 
     syncBotAttachments: ({ botId, attachments }) => {
-      set((state) => ({
-        attachmentsByBot: { ...state.attachmentsByBot, [botId]: attachments },
-        attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
-      }))
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const nextRef: Record<string, BotAttachmentRecord | null> = {
+          ...(state.referencedAttachmentsByBot[botId] ?? {}),
+        }
+        const liveSet = new Set(attachments.map((a) => a.id))
+        for (const key of Object.keys(nextRef)) {
+          if (!liveSet.has(key)) nextRef[key] = null
+        }
+        for (const att of attachments) {
+          nextRef[att.id] = att
+        }
+        return {
+          attachmentsByBot: { ...state.attachmentsByBot, [botId]: attachments },
+          attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+          attachmentsLoadingByBot: { ...state.attachmentsLoadingByBot, [botId]: false },
+          attachmentsErrorByBot: { ...state.attachmentsErrorByBot, [botId]: null },
+          referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: nextRef },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, attachments: attachments.length },
+          },
+        }
+      })
     },
 
     deleteBotAttachment: async (botId, attachmentId) => {
       try {
         const deleted = await api.bots.deleteAttachment(botId, attachmentId)
         if (deleted) {
-          set((state) => ({
-            attachmentsByBot: {
-              ...state.attachmentsByBot,
-              [botId]: (state.attachmentsByBot[botId] ?? []).filter((item) => item.id !== attachmentId),
-            },
-          }))
+          set((state) => {
+            const nextList = (state.attachmentsByBot[botId] ?? []).filter((item) => item.id !== attachmentId)
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const nextCount = state.attachmentsLoadedByBot[botId]
+              ? nextList.length
+              : Math.max(0, prevCounts.attachments - 1)
+            return {
+              attachmentsByBot: { ...state.attachmentsByBot, [botId]: nextList },
+              referencedAttachmentsByBot: {
+                ...state.referencedAttachmentsByBot,
+                [botId]: { ...(state.referencedAttachmentsByBot[botId] ?? {}), [attachmentId]: null },
+              },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, attachments: nextCount },
+              },
+            }
+          })
         }
         return deleted
       } catch (cause) {
@@ -955,25 +1257,64 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadBotKnowledge: async (botId) => {
-      try {
-        const items = await api.bots.listKnowledge(botId)
-        set((state) => ({
-          knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
-          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
-        }))
-        return items
-      } catch (cause) {
-        toast('error', 'Could not load knowledge', errorMessage(cause))
+    loadBotKnowledge: async (botId, opts) => {
+      if (!opts?.force && get().knowledgeLoadedByBot[botId]) {
         return get().knowledgeByBot[botId] ?? []
       }
+      const existing = inflightKnowledge.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: true },
+        knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
+      }))
+      const promise = api.bots
+        .listKnowledge(botId)
+        .then((items) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+              knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+              knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
+              knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, knowledge: items.length },
+              },
+            }
+          })
+          return items
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause)
+          set((state) => ({
+            knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
+            knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: message },
+          }))
+          toast('error', 'Could not load knowledge', message)
+          return get().knowledgeByBot[botId] ?? []
+        })
+        .finally(() => {
+          inflightKnowledge.delete(botId)
+        })
+      inflightKnowledge.set(botId, promise)
+      return promise
     },
 
     syncBotKnowledge: ({ botId, items }) => {
-      set((state) => ({
-        knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
-        knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
-      }))
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        return {
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+          knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
+          knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, knowledge: items.length },
+          },
+        }
+      })
     },
 
     saveBotSkill: async (botId, input) => {
@@ -981,9 +1322,15 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set((state) => {
         const existing = state.knowledgeByBot[botId] ?? []
         const rest = existing.filter((item) => item.id !== saved.id)
+        const nextList = [saved, ...rest]
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         return {
-          knowledgeByBot: { ...state.knowledgeByBot, [botId]: [saved, ...rest] },
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
           knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, knowledge: nextList.length },
+          },
         }
       })
       return saved
@@ -993,12 +1340,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
       try {
         const deleted = await api.bots.deleteKnowledge(botId, id)
         if (deleted) {
-          set((state) => ({
-            knowledgeByBot: {
-              ...state.knowledgeByBot,
-              [botId]: (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id),
-            },
-          }))
+          set((state) => {
+            const nextList = (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id)
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, knowledge: nextList.length },
+              },
+            }
+          })
         }
         return deleted
       } catch (cause) {
@@ -1007,34 +1359,92 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadBotPins: async (botId) => {
-      try {
-        const pins = await api.bots.listPinnedMessages(botId)
-        set((state) => ({
-          pinsByBot: { ...state.pinsByBot, [botId]: pins },
-          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
-        }))
-        return pins
-      } catch (cause) {
-        toast('error', 'Could not load pinned messages', errorMessage(cause))
+    loadBotPins: async (botId, opts) => {
+      if (!opts?.force && get().pinsLoadedByBot[botId]) {
         return get().pinsByBot[botId] ?? []
       }
+      const existing = inflightPins.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: true },
+        pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
+      }))
+      const promise = api.bots
+        .listPinnedMessages(botId)
+        .then((pins) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const refPins: Record<number, BotMessagePin> = {}
+            for (const pin of pins) refPins[pin.messageId] = pin
+            return {
+              pinsByBot: { ...state.pinsByBot, [botId]: pins },
+              pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+              pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+              pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
+              latestPinByBot: { ...state.latestPinByBot, [botId]: pins[0] ?? null },
+              referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: refPins },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, pins: pins.length },
+              },
+            }
+          })
+          return pins
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause)
+          set((state) => ({
+            pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+            pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: message },
+          }))
+          toast('error', 'Could not load pinned messages', message)
+          return get().pinsByBot[botId] ?? []
+        })
+        .finally(() => {
+          inflightPins.delete(botId)
+        })
+      inflightPins.set(botId, promise)
+      return promise
     },
 
     syncBotPins: ({ botId, pins }) => {
-      set((state) => ({
-        pinsByBot: { ...state.pinsByBot, [botId]: pins },
-        pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
-      }))
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const refPins: Record<number, BotMessagePin> = {}
+        for (const pin of pins) refPins[pin.messageId] = pin
+        return {
+          pinsByBot: { ...state.pinsByBot, [botId]: pins },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+          pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+          pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
+          latestPinByBot: { ...state.latestPinByBot, [botId]: pins[0] ?? null },
+          referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: refPins },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, pins: pins.length },
+          },
+        }
+      })
     },
 
     setMessagePinned: async (botId, messageId, pinned) => {
       try {
         const pins = await api.bots.setMessagePinned(botId, messageId, pinned)
-        set((state) => ({
-          pinsByBot: { ...state.pinsByBot, [botId]: pins },
-          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
-        }))
+        set((state) => {
+          const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+          const refPins: Record<number, BotMessagePin> = {}
+          for (const pin of pins) refPins[pin.messageId] = pin
+          return {
+            pinsByBot: { ...state.pinsByBot, [botId]: pins },
+            pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+            latestPinByBot: { ...state.latestPinByBot, [botId]: pins[0] ?? null },
+            referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: refPins },
+            countsByBot: {
+              ...state.countsByBot,
+              [botId]: { ...prevCounts, pins: pins.length },
+            },
+          }
+        })
         return pins
       } catch (cause) {
         toast('error', pinned ? 'Could not pin message' : 'Could not unpin message', errorMessage(cause))
@@ -1042,20 +1452,63 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadBotRoutines: async (botId) => {
-      const routines = await api.bots.listRoutines(botId)
+    loadBotRoutines: async (botId, opts) => {
+      if (!opts?.force && get().routinesLoadedByBot[botId]) {
+        return get().routinesByBot[botId] ?? []
+      }
+      const existing = inflightRoutines.get(botId)
+      if (existing) return existing
       set((state) => ({
-        routinesByBot: { ...state.routinesByBot, [botId]: routines },
-        routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+        routinesLoadingByBot: { ...state.routinesLoadingByBot, [botId]: true },
+        routinesErrorByBot: { ...state.routinesErrorByBot, [botId]: null },
       }))
-      return routines
+      const promise = api.bots
+        .listRoutines(botId)
+        .then((routines) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              routinesByBot: { ...state.routinesByBot, [botId]: routines },
+              routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+              routinesLoadingByBot: { ...state.routinesLoadingByBot, [botId]: false },
+              routinesErrorByBot: { ...state.routinesErrorByBot, [botId]: null },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, routines: routines.length },
+              },
+            }
+          })
+          return routines
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause)
+          set((state) => ({
+            routinesLoadingByBot: { ...state.routinesLoadingByBot, [botId]: false },
+            routinesErrorByBot: { ...state.routinesErrorByBot, [botId]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          inflightRoutines.delete(botId)
+        })
+      inflightRoutines.set(botId, promise)
+      return promise
     },
 
     syncBotRoutines: ({ botId, routines }) =>
-      set((state) => ({
-        routinesByBot: { ...state.routinesByBot, [botId]: routines },
-        routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
-      })),
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        return {
+          routinesByBot: { ...state.routinesByBot, [botId]: routines },
+          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+          routinesLoadingByBot: { ...state.routinesLoadingByBot, [botId]: false },
+          routinesErrorByBot: { ...state.routinesErrorByBot, [botId]: null },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, routines: routines.length },
+          },
+        }
+      }),
 
     setBotRoutineEnabled: async (botId, routineId, enabled) => {
       const prev = get().routinesByBot[botId]
@@ -1083,13 +1536,18 @@ export const useBots = create<BotStoreState>()((set, get) => {
     deleteBotRoutine: async (botId, routineId) => {
       try {
         const deleted = await api.bots.deleteRoutine(botId, routineId)
-        set((state) => ({
-          routinesByBot: {
-            ...state.routinesByBot,
-            [botId]: (state.routinesByBot[botId] ?? []).filter((item) => item.id !== routineId),
-          },
-          routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
-        }))
+        set((state) => {
+          const nextList = (state.routinesByBot[botId] ?? []).filter((item) => item.id !== routineId)
+          const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+          return {
+            routinesByBot: { ...state.routinesByBot, [botId]: nextList },
+            routinesLoadedByBot: { ...state.routinesLoadedByBot, [botId]: true },
+            countsByBot: {
+              ...state.countsByBot,
+              [botId]: { ...prevCounts, routines: nextList.length },
+            },
+          }
+        })
         return deleted
       } catch (cause) {
         toast('error', 'Could not delete routine', errorMessage(cause))
@@ -1112,6 +1570,32 @@ export const useBots = create<BotStoreState>()((set, get) => {
         toast('error', 'Could not run routine', errorMessage(cause))
         return false
       }
+    },
+
+    loadToolOutput: async (botId, messageId) => {
+      const cached = get().toolOutputsByBot[botId]?.[messageId]
+      if (cached) return cached
+      const key = `${botId}:${messageId}`
+      const existing = inflightToolOutputs.get(key)
+      if (existing) return existing
+      const promise = api.bots
+        .getToolOutput(botId, messageId)
+        .then((detail) => {
+          if (detail) {
+            set((state) => ({
+              toolOutputsByBot: {
+                ...state.toolOutputsByBot,
+                [botId]: { ...(state.toolOutputsByBot[botId] ?? {}), [messageId]: detail },
+              },
+            }))
+          }
+          return detail
+        })
+        .finally(() => {
+          inflightToolOutputs.delete(key)
+        })
+      inflightToolOutputs.set(key, promise)
+      return promise
     },
 
     abortBot: async (botId) => {
@@ -1175,6 +1659,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     reset: () => {
       paginationGeneration.clear()
+      inflightAttachments.clear()
+      inflightKnowledge.clear()
+      inflightPins.clear()
+      inflightRoutines.clear()
+      inflightToolOutputs.clear()
       eventBatcher.clearAll()
       set({ ...INITIAL_STATE })
     },

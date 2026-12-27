@@ -282,7 +282,10 @@ export function BotKnowledgeView({
 }) {
   const allItems = useBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
   const loaded = useBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
+  const loading = useBots((state) => Boolean(state.knowledgeLoadingByBot[bot.id]))
+  const loadError = useBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
   const allAttachments = useBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
+  const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
 
   const [filter, setFilter] = useState<KnowledgeFilter>('all')
   const [searchText, setSearchText] = useState('')
@@ -298,8 +301,14 @@ export function BotKnowledgeView({
     setSearchResults(null)
     setEditing(null)
     void useBots.getState().loadBotKnowledge(bot.id)
-    void useBots.getState().loadBotAttachments(bot.id)
   }, [bot.id])
+
+  const needsSkillAttachments = editing !== null || allItems.some((item) => item.kind === 'skill')
+  useEffect(() => {
+    if (needsSkillAttachments && !attachmentsLoaded) {
+      void useBots.getState().loadBotAttachments(bot.id)
+    }
+  }, [bot.id, needsSkillAttachments, attachmentsLoaded])
 
   const trimmedQuery = searchText.trim()
 
@@ -411,8 +420,8 @@ export function BotKnowledgeView({
             onCancel={() => setEditing(null)}
             onSaved={() => {
               setEditing(null)
-              void useBots.getState().loadBotKnowledge(bot.id)
-              void useBots.getState().loadBotAttachments(bot.id)
+              void useBots.getState().loadBotKnowledge(bot.id, { force: true })
+              void useBots.getState().loadBotAttachments(bot.id, { force: true })
             }}
           />
         </div>
@@ -475,7 +484,22 @@ export function BotKnowledgeView({
           </div>
 
           <div className="og-bots__knowledge-body">
-            {!loaded ? (
+            {!loaded && loadError ? (
+              <EmptyState
+                title="Could not load knowledge"
+                actions={
+                  <Button
+                    size="sm"
+                    data-testid="bot-knowledge-retry"
+                    onClick={() => void useBots.getState().loadBotKnowledge(bot.id, { force: true })}
+                  >
+                    Retry
+                  </Button>
+                }
+              >
+                <span data-testid="bot-knowledge-error">{loadError}</span>
+              </EmptyState>
+            ) : !loaded || (loading && allItems.length === 0) ? (
               <EmptyState title="Loading knowledge…" />
             ) : searching && searchResults === null ? (
               <EmptyState title="Searching…" />

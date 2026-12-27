@@ -1440,6 +1440,32 @@ export interface BotListInfo {
 export const BOT_TRANSCRIPT_MIN_PAGE_SIZE = 1
 export const BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE = 100
 export const BOT_TRANSCRIPT_MAX_PAGE_SIZE = 200
+/** Default maximum number of transcript items retained in main-process memory per live bot session. */
+export const BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT = 200
+/** Default idle duration (ms) after which an eligible idle live bot session is safely disposed. */
+export const DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS = 15 * 60 * 1_000
+/** Default maximum number of concurrent live bot sessions retained in memory (LRU eviction of eligible idle sessions). */
+export const DEFAULT_BOT_MAX_LIVE_SESSIONS = 8
+/** Preview cap for settled tool outputs serialized in initial detail / transcript page payloads. */
+export const BOT_TOOL_OUTPUT_PREVIEW_CHARS = 512
+/** Preview cap for settled tool inputs serialized in initial detail / transcript page payloads. */
+export const BOT_TOOL_INPUT_PREVIEW_CHARS = 600
+
+/** Lightweight sub-view item counts returned in slim `BotDetail` payloads. */
+export interface BotDetailCounts {
+  attachments: number
+  knowledge: number
+  pins: number
+  routines: number
+}
+
+/** Full persisted tool call input/output fetched on demand when expanding a truncated tool card. */
+export interface BotToolOutputDetail {
+  messageId: number
+  toolCallId: string
+  input?: string
+  output: string
+}
 
 /** Keyset pagination cursor metadata for a bot's loaded transcript window. */
 export interface BotTranscriptPageMeta {
@@ -1485,6 +1511,10 @@ export interface BotTranscriptPageResult {
   busy?: boolean
   activityStartedAt?: number
   queued?: AgentQueuedMessage[]
+  /** Minimal lightweight attachment metadata for attachment IDs referenced by this page or queued items. */
+  referencedAttachments?: BotAttachmentRecord[]
+  /** Pinned message entries whose messageId appears in this page. */
+  referencedPins?: BotMessagePin[]
 }
 
 /** Client-side per-bot transcript pagination state held by Desktop and Remote Web stores. */
@@ -1693,6 +1723,141 @@ export function transcriptHasMessageId(
   return false
 }
 
+/** Collect all unique durable `attachmentId` values referenced by transcript items and queued entries. */
+export function collectReferencedAttachmentIds(
+  items: readonly AgentTranscriptItem[],
+  queued?: readonly AgentQueuedMessage[],
+): string[] {
+  const ids = new Set<string>()
+  for (const item of items) {
+    if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+      for (const att of item.attachments) {
+        if (att.attachmentId) ids.add(att.attachmentId)
+      }
+    }
+  }
+  if (queued?.length) {
+    for (const q of queued) {
+      if (!q.attachments?.length) continue
+      for (const att of q.attachments) {
+        if (att.attachmentId) ids.add(att.attachmentId)
+      }
+    }
+  }
+  return [...ids]
+}
+
+/** Collect all unique positive integer message IDs present on user/assistant items in a page. */
+export function collectPageMessageIds(items: readonly AgentTranscriptItem[]): number[] {
+  const ids = new Set<number>()
+  for (const item of items) {
+    if (item.kind === 'user' || item.kind === 'assistant') {
+      const id = parsePositiveIntId(item.id)
+      if (id !== null) ids.add(id)
+    }
+  }
+  return [...ids]
+}
+
+function stripInlineBase64FromAttachments(
+  attachments: readonly NonNullable<Extract<AgentTranscriptItem, { kind: 'user' }>['attachments']>[number][],
+): NonNullable<Extract<AgentTranscriptItem, { kind: 'user' }>['attachments']> {
+  let changed = false
+  const next = attachments.map((att) => {
+    const hasBase64Image = typeof att.image === 'string' && att.image.startsWith('data:')
+    const hasBase64Thumb = typeof att.thumbnailUrl === 'string' && att.thumbnailUrl.startsWith('data:')
+    if (!hasBase64Image && !hasBase64Thumb) return att
+    changed = true
+    const copy = { ...att }
+    if (hasBase64Image) delete copy.image
+    if (hasBase64Thumb) delete copy.thumbnailUrl
+    return copy
+  })
+  return changed ? next : [...attachments]
+}
+
+/**
+ * Compact transcript items for initial detail / paginated transport payloads:
+ * - Strips any base64 `data:` blobs from attachment chips (thumbnails/media stream via protocol/HTTP endpoints).
+ * - Truncates large settled tool outputs (and inputs) to bounded previews while preserving `messageId` and
+ *   total character counts for on-demand full expansion.
+ * - Preserves exact references for items that do not require compaction.
+ */
+export function compactTranscriptItemsForPayload(
+  items: readonly AgentTranscriptItem[],
+  resolveRowId?: ReadonlyMap<number, number> | ((item: AgentTranscriptItem, index: number) => number | undefined),
+  options?: {
+    maxToolOutputChars?: number
+    maxToolInputChars?: number
+  },
+): AgentTranscriptItem[] {
+  const maxOutput = Math.max(32, Math.floor(options?.maxToolOutputChars ?? BOT_TOOL_OUTPUT_PREVIEW_CHARS))
+  const maxInput = Math.max(32, Math.floor(options?.maxToolInputChars ?? BOT_TOOL_INPUT_PREVIEW_CHARS))
+  let changed = false
+
+  const compacted = items.map((item, index) => {
+    if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+      const hasBase64 = item.attachments.some(
+        (att) =>
+          (typeof att.image === 'string' && att.image.startsWith('data:')) ||
+          (typeof att.thumbnailUrl === 'string' && att.thumbnailUrl.startsWith('data:')),
+      )
+      if (hasBase64) {
+        changed = true
+        return { ...item, attachments: stripInlineBase64FromAttachments(item.attachments) }
+      }
+      return item
+    }
+
+    if (item.kind === 'tool') {
+      const waitingApproval = item.approval?.answer === 'pending'
+      if (item.status === 'running' || waitingApproval) return item
+
+      const rowId =
+        typeof resolveRowId === 'function'
+          ? resolveRowId(item, index)
+          : resolveRowId instanceof Map
+            ? resolveRowId.get(index)
+            : parsePositiveIntId(item.messageId) ?? undefined
+      const messageIdStr = item.messageId ?? (rowId !== undefined ? String(rowId) : undefined)
+      const shouldTruncateOutput = Boolean(messageIdStr) && !item.outputTruncated && item.output.length > maxOutput
+      const shouldTruncateInput =
+        Boolean(messageIdStr) &&
+        !item.inputTruncated &&
+        typeof item.input === 'string' &&
+        item.input.length > maxInput
+
+      if (!shouldTruncateOutput && !shouldTruncateInput && (item.messageId === messageIdStr || !messageIdStr)) {
+        return item
+      }
+
+      changed = true
+      return {
+        ...item,
+        ...(messageIdStr ? { messageId: messageIdStr } : {}),
+        ...(shouldTruncateOutput
+          ? {
+              output: `${item.output.slice(0, maxOutput).trimEnd()}…`,
+              outputTruncated: true,
+              outputTotalChars: item.output.length,
+            }
+          : {}),
+        ...(shouldTruncateInput && item.input
+          ? {
+              input: `${item.input.slice(0, maxInput).trimEnd()}…`,
+              inputTruncated: true,
+              inputTotalChars: item.input.length,
+            }
+          : {}),
+      }
+    }
+
+    return item
+  })
+
+  return changed ? compacted : (items as AgentTranscriptItem[])
+}
+
 export interface BotDetail {
   bot: BotSummary
   transcript: AgentTranscript
@@ -1701,15 +1866,23 @@ export interface BotDetail {
   model: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
-  /** Stored attachment metadata for this bot (used to resolve live vs deleted chips and populate the attachments view). */
+  /** Lightweight counts for lazy-loaded sub-views (attachments, knowledge, pins, routines). */
+  counts?: BotDetailCounts
+  /** Newest pinned message preview for the compact chat pinned bar without loading all pins. */
+  latestPin?: BotMessagePin | null
+  /** Pinned message entries whose messageId appears in the loaded transcript page. */
+  referencedPins?: BotMessagePin[]
+  /** Minimal lightweight attachment metadata for attachmentIds referenced in the loaded transcript page / queued items. */
+  referencedAttachments?: BotAttachmentRecord[]
+  /** Stored attachment metadata for this bot (omitted by default; lazy-loaded when the Attachments sub-view opens). */
   attachments?: BotAttachmentRecord[]
-  /** Saved knowledge entries (rules and skills) for this bot ordered most-recently-used / updated first. */
+  /** Saved knowledge entries (rules and skills) for this bot (omitted by default; lazy-loaded when Knowledge opens). */
   knowledge?: BotKnowledgeItem[]
-  /** Saved rules for this bot (ordered most-recently-used / updated first; compatibility view). */
+  /** Saved rules for this bot (compatibility view; omitted by default). */
   rules?: BotRuleItem[]
-  /** Pinned chat messages for this bot ordered newest-pinned first. */
+  /** Pinned chat messages for this bot (omitted by default; lazy-loaded when the Pinned popover opens). */
   pins?: BotMessagePin[]
-  /** Scheduled routines owned by this bot ordered by next run / updated. */
+  /** Scheduled routines owned by this bot (omitted by default; lazy-loaded when Routines opens). */
   routines?: BotRoutine[]
 }
 

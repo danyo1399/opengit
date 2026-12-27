@@ -303,6 +303,7 @@ function makeMockBots(homeDir: string) {
           }
         : null,
     ),
+    getToolOutput: vi.fn(async () => null),
     prompt: vi.fn(async () => undefined),
     steerQueued: vi.fn(async () => undefined),
     removeQueued: vi.fn(async () => undefined),
