@@ -30,10 +30,6 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-latest
-          - name: macOS
-            # Pin to the stable macOS 15 arm64 image: macos-latest (macOS 26 arm64)
-            # jobs were repeatedly cancelled after 15 minutes queued for capacity.
-            os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
