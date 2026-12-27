@@ -13,8 +13,10 @@
  *
  * All tools operate strictly within `ctx.botId`'s own SQLite rows.
  */
-import { formatBotSearchHistorySummary } from '../shared/agentChat'
+import { formatBotSearchHistorySummary, toolSummary } from '../shared/agentChat'
 import {
+  detectSkillScriptRuntime,
+  extractSkillScriptManifest,
   formatAttachmentBytes,
   skillContentError,
   skillNameError,
@@ -24,7 +26,7 @@ import {
   type BotMessagePinAttribution,
 } from '../shared/bots'
 import type { AgentCustomTool } from './aiBackend'
-import { hardDeleteBotKnowledge } from './botAttachmentStore'
+import { hardDeleteBotKnowledge, removeAttachmentFilesFromDisk } from './botAttachmentStore'
 import type { BotMessageRole, BotMessageSearchKind, BotsDb } from './botsDb'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
 
@@ -143,11 +145,44 @@ export interface CreateRetrievalBotToolsOptions {
   /** Optional callback fired after rules are added, updated, or removed (compatibility hook). */
   onRulesChanged?: (botId: string) => void | Promise<void>
   /** Optional callback fired after rules or skills change so UI panes and `AGENTS.md` refresh. */
-  onKnowledgeChanged?: (botId: string, kind: BotKnowledgeKind) => void | Promise<void>
-  /** Optional callback fired when deleting a knowledge entry cascades stored attachments. */
+  onKnowledgeChanged?: (
+    botId: string,
+    kind: BotKnowledgeKind,
+    meta?: { metadataChanged?: boolean },
+  ) => void | Promise<void>
+  /** Optional callback fired when skill attachments are linked via `add_skill` so UI/attachments views refresh. */
+  onAttachmentsLinked?: (botId: string, attachments: BotAttachmentRecord[]) => void
+  /** Optional callback fired when deleting a knowledge entry or removing skill attachments deletes stored attachments. */
   onAttachmentsRemoved?: (botId: string, attachments: BotAttachmentRecord[]) => void
   /** Optional callback fired after pinned messages change so UI panes update live. */
   onPinsChanged?: (botId: string) => void | Promise<void>
+}
+
+function formatAttachmentAuditList(attachments: readonly Pick<BotAttachmentRecord, 'id' | 'originalName'>[]): string {
+  return attachments.map((att) => `${att.originalName} (${att.id})`).join(', ')
+}
+
+function parseOptionalStringIdArray(
+  raw: unknown,
+  fieldName: string,
+): { ok: true; ids: string[] } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, ids: [] }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: `Invalid ${fieldName}: expected an array of non-empty attachment ID strings.` }
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      return { ok: false, error: `Invalid ${fieldName}: every attachment ID must be a non-empty string.` }
+    }
+    const trimmed = entry.trim()
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return { ok: true, ids: out }
 }
 
 function formatPinAttributionForTool(pinnedBy: BotMessagePinAttribution): string {
@@ -157,7 +192,15 @@ function formatPinAttributionForTool(pinnedBy: BotMessagePinAttribution): string
 
 /** Build the SQLite-backed retrieval, pin, rule, and skill `BotTool` definitions. */
 export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions): BotTool[] {
-  const { getDb, getLatestMessageId, onRulesChanged, onKnowledgeChanged, onAttachmentsRemoved, onPinsChanged } = options
+  const {
+    getDb,
+    getLatestMessageId,
+    onRulesChanged,
+    onKnowledgeChanged,
+    onAttachmentsLinked,
+    onAttachmentsRemoved,
+    onPinsChanged,
+  } = options
 
   const searchHistoryTool: BotTool = {
     name: 'bot_search_history',
@@ -900,9 +943,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Load a saved skill’s full Markdown instructions and attachment manifest by name or id',
+    promptSnippet: 'Load a saved skill’s full Markdown instructions, scripts, and attachment manifest by name or id',
     description:
-      'Load one saved skill belonging to this bot by its slug name or numeric id. Returns the full Markdown instructions and a manifest of any attached reference files or scripts (use bot_read_attachment(attachmentId) to read extracted text/descriptions, or storedPath with sandbox tools for scripts).',
+      'Load one saved skill belonging to this bot by its slug name or numeric id. Returns the full Markdown instructions, any runnable skill scripts (execute with run_skill_script — never construct shell commands manually), and the full attachment manifest (use bot_read_attachment(attachmentId) for extracted text/reference files).',
     parameters: {
       type: 'object',
       properties: {
@@ -982,19 +1025,31 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         mimeType: att.mimeType,
         size: att.sizeBytes,
       }))
+      const scripts = extractSkillScriptManifest(attachments)
+      if (scripts.length > 0) {
+        const scriptLines = scripts.map(
+          (script) =>
+            `- ${script.originalName} (id: ${script.id}, runtime: ${script.runtime}, mimeType: ${script.mimeType}, size: ${formatAttachmentBytes(script.size)} [${script.size} bytes], storedPath: ${script.storedPath})`,
+        )
+        sections.push(
+          `Scripts (execute with run_skill_script(skill="${skill.name ?? skill.id}", script="<filename or id>", args=[...]) — do not construct shell commands manually):\n${scriptLines.join('\n')}`,
+        )
+      }
       if (manifest.length > 0) {
         const attLines = manifest.map(
           (att) =>
             `- ${att.originalName} (id: ${att.id}, mimeType: ${att.mimeType}, size: ${formatAttachmentBytes(att.size)} [${att.size} bytes], storedPath: ${att.storedPath})`,
         )
-        sections.push(
-          `Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions, or storedPath for scripts via sandbox tools):\n${attLines.join('\n')}`,
-        )
+        const attHeader =
+          scripts.length > 0
+            ? 'Attachments (use bot_read_attachment(attachmentId) to read text/reference files; execute scripts with run_skill_script):'
+            : 'Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions):'
+        sections.push(`${attHeader}\n${attLines.join('\n')}`)
       }
 
       return {
         text: sections.join('\n\n'),
-        details: { found: true, skill, attachments: manifest },
+        details: { found: true, skill, scripts, attachments: manifest },
       }
     },
   }
@@ -1006,9 +1061,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Save or update a reusable skill (name slug, ≤200-char description, and Markdown instructions)',
+    promptSnippet: 'Save or update a reusable skill (name, ≤200-char description, instructions, and optional linked/removed attachments)',
     description:
-      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions.',
+      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached bot-owned attachment IDs — e.g. files created on disk and stored via bot_attachment_add — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add first); all validations are atomic.',
     parameters: {
       type: 'object',
       properties: {
@@ -1028,16 +1083,24 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           type: 'integer',
           description: 'Optional numeric message ID where this skill came from.',
         },
+        attachmentIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional array of existing unattached bot-owned attachment IDs (e.g. from bot_attachment_add) or IDs already linked to this skill to link additively.',
+        },
+        removeAttachmentIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional array of attachment IDs currently linked to this skill to permanently remove (deletes DB row, search entry, and stored file).',
+        },
       },
       required: ['name', 'description', 'content'],
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      const name = typeof params.name === 'string' ? params.name.trim() : ''
-      const desc = typeof params.description === 'string' ? params.description.replace(/\s+/g, ' ').trim() : ''
-      const combined = name && desc ? `${name}: ${desc}` : name || desc
-      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      return toolSummary('add_skill', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
@@ -1053,21 +1116,89 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return { text: validationError ?? 'Skill description is required.', details: { saved: false }, isError: true }
       }
 
+      const parsedLinkIds = parseOptionalStringIdArray(params.attachmentIds, 'attachmentIds')
+      if (!parsedLinkIds.ok) {
+        return { text: parsedLinkIds.error, details: { saved: false }, isError: true }
+      }
+      const parsedRemoveIds = parseOptionalStringIdArray(params.removeAttachmentIds, 'removeAttachmentIds')
+      if (!parsedRemoveIds.ok) {
+        return { text: parsedRemoveIds.error, details: { saved: false }, isError: true }
+      }
+
       const explicitSource = optionalInt(params.sourceMessageId)
       const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
-      const result = getDb().upsertKnowledge(ctx.botId, {
-        kind: 'skill',
-        name,
-        description: descResult.description,
-        content,
-        sourceMessageId,
-      })
-      await onKnowledgeChanged?.(ctx.botId, 'skill')
+      const db = getDb()
+
+      let result
+      try {
+        result = db.upsertSkillWithAttachments(ctx.botId, {
+          name,
+          description: descResult.description,
+          content,
+          sourceMessageId,
+          attachmentIds: parsedLinkIds.ids,
+          removeAttachmentIds: parsedRemoveIds.ids,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { text: message, details: { saved: false, error: message }, isError: true }
+      }
+
+      if (result.removedAttachments.length > 0) {
+        await removeAttachmentFilesFromDisk(result.removedAttachments)
+        onAttachmentsRemoved?.(ctx.botId, result.removedAttachments)
+      }
+      if (result.linkedAttachments.length > 0) {
+        onAttachmentsLinked?.(ctx.botId, result.linkedAttachments)
+      }
+      await onKnowledgeChanged?.(ctx.botId, 'skill', { metadataChanged: result.metadataChanged })
+
       const verb = result.updated ? 'Updated' : 'Saved'
+      const textLines = [`${verb} skill "${result.item.name}" (id: ${result.item.id}): ${result.item.description}`]
+      const auditParts = [`${verb} skill "${result.item.name}" (#${result.item.id})`]
+
+      if (result.linkedAttachments.length > 0) {
+        const summary = formatAttachmentAuditList(result.linkedAttachments)
+        textLines.push(`Linked attachments: ${summary}`)
+        auditParts.push(`linked: ${summary}`)
+      }
+      if (result.alreadyLinkedAttachments.length > 0) {
+        const summary = formatAttachmentAuditList(result.alreadyLinkedAttachments)
+        textLines.push(`Already linked attachments: ${summary}`)
+      }
+      if (result.removedAttachments.length > 0) {
+        const summary = formatAttachmentAuditList(result.removedAttachments)
+        textLines.push(`Removed attachments: ${summary}`)
+        auditParts.push(`removed: ${summary}`)
+      }
+
+      const toBrief = (att: BotAttachmentRecord) => {
+        const runtime = detectSkillScriptRuntime(att.originalName)
+        return {
+          id: att.id,
+          originalName: att.originalName,
+          mimeType: att.mimeType,
+          size: att.sizeBytes,
+          storedPath: att.storedPath,
+          ...(runtime ? { runtime } : {}),
+        }
+      }
+      const currentAttachments = db.listAttachmentsByKnowledge(ctx.botId, result.item.id)
+
       return {
-        text: `${verb} skill "${result.item.name}" (id: ${result.item.id}): ${result.item.description}`,
-        activityDetail: `${verb} skill "${result.item.name}" (#${result.item.id})`,
-        details: { saved: true, updated: result.updated, skill: result.item },
+        text: textLines.join('\n'),
+        activityDetail: auditParts.join('; '),
+        details: {
+          saved: true,
+          updated: result.updated,
+          metadataChanged: result.metadataChanged,
+          skill: result.item,
+          linkedAttachments: result.linkedAttachments.map(toBrief),
+          alreadyLinkedAttachments: result.alreadyLinkedAttachments.map(toBrief),
+          removedAttachments: result.removedAttachments.map(toBrief),
+          attachments: currentAttachments.map(toBrief),
+          scripts: extractSkillScriptManifest(currentAttachments),
+        },
       }
     },
   }
@@ -1155,10 +1286,14 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (deleted.removedAttachments.length > 0) {
         onAttachmentsRemoved?.(ctx.botId, deleted.removedAttachments)
       }
-      await onKnowledgeChanged?.(ctx.botId, 'skill')
+      await onKnowledgeChanged?.(ctx.botId, 'skill', { metadataChanged: true })
+      const deletedAttSummary =
+        deleted.removedAttachments.length > 0
+          ? `; deleted attachments: ${formatAttachmentAuditList(deleted.removedAttachments)}`
+          : ''
       return {
         text: `Removed skill "${deleted.item.name}" (id: ${deleted.item.id}).`,
-        activityDetail: `Removed skill "${deleted.item.name}" (#${deleted.item.id})`,
+        activityDetail: `Removed skill "${deleted.item.name}" (#${deleted.item.id})${deletedAttSummary}`,
         details: { removed: true, skill: deleted.item, removedAttachments: deleted.removedAttachments.length },
       }
     },

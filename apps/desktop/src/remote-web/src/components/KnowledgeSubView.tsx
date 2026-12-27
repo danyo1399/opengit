@@ -15,15 +15,19 @@ import {
   ScrollText,
   Search,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react'
 import {
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
+  BOT_SKILL_SCRIPT_EXTENSIONS,
+  detectSkillScriptRuntime,
   formatAttachmentBytes,
   normalizeSkillDescription,
   skillContentError,
   skillNameError,
+  skillScriptRuntimeLabel,
   validateSkillDescription,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
@@ -238,46 +242,80 @@ function SkillEditorForm({
           </button>
         </div>
 
+        <span className="rw-field__hint" data-testid="bot-skill-script-hint">
+          Supported scripts ({BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}) run via <code>run_skill_script</code>.
+        </span>
+
         {(visibleExisting.length > 0 || uploadedFiles.length > 0) && (
           <ul className="rw-skill-att-list" data-testid="bot-skill-attachments">
-            {visibleExisting.map((att) => (
-              <li
-                key={att.id}
-                className="rw-chip"
-                data-testid="bot-skill-attachment-item"
-                data-attachment-id={att.id}
-              >
-                <Paperclip className="rw-icon" aria-hidden />
-                <span className="rw-chip__name">{att.originalName}</span>
-                <span className="rw-chip__meta">{formatAttachmentBytes(att.sizeBytes)}</span>
-                <button
-                  type="button"
-                  className="rw-chip__remove"
-                  aria-label={`Remove ${att.originalName}`}
-                  disabled={saving}
-                  data-testid="bot-skill-attachment-remove"
-                  onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
+            {visibleExisting.map((att) => {
+              const scriptRuntime = detectSkillScriptRuntime(att.originalName)
+              return (
+                <li
+                  key={att.id}
+                  className="rw-chip"
+                  data-testid="bot-skill-attachment-item"
+                  data-attachment-id={att.id}
+                  data-script-runtime={scriptRuntime ?? undefined}
                 >
-                  <X className="rw-icon-xs" aria-hidden />
-                </button>
-              </li>
-            ))}
-            {uploadedFiles.map((file) => (
-              <li key={file.uploadId} className="rw-chip rw-chip--pending" data-testid="bot-skill-attachment-pending">
-                <Paperclip className="rw-icon" aria-hidden />
-                <span className="rw-chip__name">{file.name}</span>
-                <span className="rw-chip__meta">{formatAttachmentBytes(file.sizeBytes)}</span>
-                <button
-                  type="button"
-                  className="rw-chip__remove"
-                  aria-label={`Remove ${file.name}`}
-                  disabled={saving}
-                  onClick={() => removeUploaded(file.uploadId)}
+                  {scriptRuntime ? (
+                    <Terminal className="rw-icon" aria-hidden />
+                  ) : (
+                    <Paperclip className="rw-icon" aria-hidden />
+                  )}
+                  <span className="rw-chip__name">{att.originalName}</span>
+                  {scriptRuntime && (
+                    <span className="rw-pill rw-pill--skill" data-testid="bot-skill-attachment-script-badge">
+                      Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                    </span>
+                  )}
+                  <span className="rw-chip__meta">{formatAttachmentBytes(att.sizeBytes)}</span>
+                  <button
+                    type="button"
+                    className="rw-chip__remove"
+                    aria-label={`Remove ${att.originalName}`}
+                    disabled={saving}
+                    data-testid="bot-skill-attachment-remove"
+                    onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
+                  >
+                    <X className="rw-icon-xs" aria-hidden />
+                  </button>
+                </li>
+              )
+            })}
+            {uploadedFiles.map((file) => {
+              const scriptRuntime = detectSkillScriptRuntime(file.name)
+              return (
+                <li
+                  key={file.uploadId}
+                  className="rw-chip rw-chip--pending"
+                  data-testid="bot-skill-attachment-pending"
+                  data-script-runtime={scriptRuntime ?? undefined}
                 >
-                  <X className="rw-icon-xs" aria-hidden />
-                </button>
-              </li>
-            ))}
+                  {scriptRuntime ? (
+                    <Terminal className="rw-icon" aria-hidden />
+                  ) : (
+                    <Paperclip className="rw-icon" aria-hidden />
+                  )}
+                  <span className="rw-chip__name">{file.name}</span>
+                  {scriptRuntime && (
+                    <span className="rw-pill rw-pill--skill" data-testid="bot-skill-attachment-script-badge">
+                      Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                    </span>
+                  )}
+                  <span className="rw-chip__meta">{formatAttachmentBytes(file.sizeBytes)}</span>
+                  <button
+                    type="button"
+                    className="rw-chip__remove"
+                    aria-label={`Remove ${file.name}`}
+                    disabled={saving}
+                    onClick={() => removeUploaded(file.uploadId)}
+                  >
+                    <X className="rw-icon-xs" aria-hidden />
+                  </button>
+                </li>
+              )
+            })}
           </ul>
         )}
       </div>

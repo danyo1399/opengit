@@ -450,6 +450,19 @@ describe('tool calls of agent chat', () => {
       'release-checklist: Cut a release',
     )
     expect(
+      toolSummary('add_skill', {
+        name: 'release-checklist',
+        description: 'Cut a release',
+        attachmentIds: ['att-1', 'att-2'],
+        removeAttachmentIds: ['att-3'],
+      }),
+    ).toBe('release-checklist: Cut a release (+2 attachments, -1 attachment)')
+    expect(toolSummary('run_skill_script', { skill: 'release-checklist', script: 'deploy.sh', args: ['secret'] })).toBe(
+      'release-checklist · deploy.sh',
+    )
+    expect(toolSummary('run_skill_script', { skill: 9, script: 'att-1' })).toBe('#9 · att-1')
+    expect(toolInput('run_skill_script', { skill: 'release-checklist', script: 'deploy.sh', args: ['secret'] }, 'release-checklist · deploy.sh')).toBeUndefined()
+    expect(
       toolInput(
         'add_skill',
         { name: 'release-checklist', description: 'Cut a release', content: '1. Bump version' },

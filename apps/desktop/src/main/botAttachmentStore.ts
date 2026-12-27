@@ -1007,6 +1007,20 @@ export async function prepareAttachmentsForRecipient(options: {
   }
 }
 
+/** Delete stored files and thumbnails on disk for a list of already-deleted attachment records. */
+export async function removeAttachmentFilesFromDisk(
+  attachments: readonly Pick<BotAttachmentRecord, 'storedPath' | 'thumbnailPath'>[],
+): Promise<void> {
+  for (const att of attachments) {
+    if (att.storedPath) {
+      await fs.rm(att.storedPath, { force: true }).catch(() => undefined)
+    }
+    if (att.thumbnailPath) {
+      await fs.rm(att.thumbnailPath, { force: true }).catch(() => undefined)
+    }
+  }
+}
+
 /** Delete a stored attachment's DB row, FTS entry, stored file, and thumbnail on disk. Never touches `bot_messages` or `chat-history.jsonl`. */
 export async function hardDeleteBotAttachment(
   store: BotsDb,
@@ -1015,12 +1029,7 @@ export async function hardDeleteBotAttachment(
 ): Promise<BotAttachmentRecord | null> {
   const deleted = store.deleteAttachment(botId, attachmentId)
   if (!deleted) return null
-  if (deleted.storedPath) {
-    await fs.rm(deleted.storedPath, { force: true }).catch(() => undefined)
-  }
-  if (deleted.thumbnailPath) {
-    await fs.rm(deleted.thumbnailPath, { force: true }).catch(() => undefined)
-  }
+  await removeAttachmentFilesFromDisk([deleted])
   return deleted
 }
 

@@ -1143,11 +1143,25 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'add_skill': {
       const name = text('name')
       const description = text('description').replace(/\s+/g, ' ').trim()
-      const combined = name && description ? `${name}: ${description}` : name || description
+      const addCount = Array.isArray(input.attachmentIds) ? input.attachmentIds.length : 0
+      const removeCount = Array.isArray(input.removeAttachmentIds) ? input.removeAttachmentIds.length : 0
+      const attNotes: string[] = []
+      if (addCount > 0) attNotes.push(`+${addCount} ${addCount === 1 ? 'attachment' : 'attachments'}`)
+      if (removeCount > 0) attNotes.push(`-${removeCount} ${removeCount === 1 ? 'attachment' : 'attachments'}`)
+      const attSuffix = attNotes.length > 0 ? ` (${attNotes.join(', ')})` : ''
+      const combined = (name && description ? `${name}: ${description}` : name || description) + attSuffix
       return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
     }
     case 'remove_skill':
       return text('name') || (input.id !== undefined ? `#${String(input.id)}` : '')
+    case 'run_skill_script': {
+      const skill =
+        typeof input.skill === 'number' && Number.isFinite(input.skill)
+          ? `#${Math.floor(input.skill)}`
+          : text('skill').trim()
+      const script = text('script').trim()
+      return [skill, script].filter(Boolean).join(' · ')
+    }
     case 'message_bot': {
       const target = text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
@@ -1365,6 +1379,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'list_skills':
     case 'get_skill':
     case 'remove_skill':
+    case 'run_skill_script':
     case 'bot_status':
     case 'stop_bot':
     case 'list_bots':

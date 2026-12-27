@@ -202,16 +202,15 @@ agent-driven rule tools (`add_rule` with upsert deduplication and
 `remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
 (capped at 50 items and 4,000 tokens with a truncation note) into each bot's
 `AGENTS.md` `## Rules` section and refresh the file best-effort on rule
-changes, while skill tools (`list_skills`, `get_skill` with attachment
-manifest, `add_skill` with shared Agent Skills slug, single-line ≤200-char
-description normalization/validation, and content validation plus
-upsert-by-name, and `remove_skill`, audited in the activity log) store reusable
+changes, while skill tools (`list_skills`, `get_skill` with first-class `scripts` list and attachment
+manifest pointing to `run_skill_script` / `bot_read_attachment`, `add_skill` with shared Agent Skills slug, single-line ≤200-char
+description normalization/validation, content validation, upsert-by-name, and atomic bot-managed `attachmentIds`/`removeAttachmentIds` linking/removal, `remove_skill` with cascade file cleanup, and sandbox tool `run_skill_script` for executing `.sh`/`.bash`, `.ps1`, `.py`, and `.js`/`.mjs`/`.cjs` skill scripts via literal argv inside a staged temporary workspace with controlled environment, 30s default / 120s max timeout, 64 KiB per-stream output cap, read-only blocking, workflow ineligibility, and bot-scoped activity auditing) store reusable
 skills whose concise descriptions render verbatim into each bot's `AGENTS.md`
 `## Skills` catalog (`updated_at DESC, id DESC`, capped at 50 skills / 4,000
 estimated tokens with whole-line inclusion and an overflow note, refreshing
-best-effort on UI, Remote Web, and bot skill mutations while keeping full
+best-effort on UI, Remote Web, and bot skill metadata/content mutations while skipping `AGENTS.md` rewrites on attachment-only updates, keeping full
 instructions and optional skill-owned attachments in `bot_attachments.knowledge_id`
-on demand via `get_skill` with cascade file cleanup and retaining legacy >200-char
+on demand via `get_skill` with cascade file cleanup, visibly distinguishing script attachments with runtime badges in the Knowledge skill detail and editor views, and retaining legacy >200-char
 descriptions with an editor warning until shortened); users can search, filter (`All · Rules · Skills`),
 open skills in a rendered GFM Markdown detail view (via clickable/keyboard-accessible
 skill rows or the `…` **View** action, showing description, linked attachments,
@@ -362,7 +361,7 @@ retention/warning, bot `add_skill`/`remove_skill` `AGENTS.md` refresh,
 `list_skills` → `get_skill` stand-in model flow, rendered Markdown skill detail
 view with row-click/keyboard/`View` navigation, Back list-state preservation,
 Edit-to-detail save flow, Remove confirmation, and full-height skill editor
-layout/overflow/scroll checks), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
+layout/overflow/scroll checks), `apps/desktop/tests/bots-skill-scripts.e2e.ts` (2 tests: bot-authored script + helper via `bot_attachment_add` → `add_skill(attachmentIds)` → `get_skill` → `run_skill_script` with literal argv and untouched originals, skill detail Script/runtime badges, Bots activity audit, user edit/detach and delete file cleanup; plus user UI create/edit/attach/detach skill script regression and read-only chat script blocking), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
 `apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
@@ -441,7 +440,8 @@ guardrails),
 `apps/desktop/tests/bot-opengit-tools.unit.ts`,
 `apps/desktop/tests/bot-sections.unit.ts`,
 `apps/desktop/tests/bot-appearance.unit.ts`,
-`apps/desktop/tests/bot-knowledge-view.unit.ts`, and
+`apps/desktop/tests/bot-knowledge-view.unit.ts`,
+`apps/desktop/tests/bot-skill-scripts.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 **Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,

@@ -1358,6 +1358,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'get_skill',
       'add_skill',
       'remove_skill',
+      'run_skill_script',
       'bot_read_attachment',
       'bot_attach_files',
       'bot_attachment_add',

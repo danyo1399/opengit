@@ -203,6 +203,7 @@ import {
   type BotToolPolicyBlock,
 } from './botToolRegistry'
 import { registerRetrievalBotTools } from './botTools'
+import { registerSkillScriptBotTools } from './botSkillScripts'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
 import {
   addAttachmentsToKnowledge,
@@ -213,6 +214,7 @@ import {
   hydrateInboxAttachmentChips,
   materializeInboxAttachmentsForModel,
   prepareAttachmentsForRecipient,
+  removeAttachmentFilesFromDisk,
   validateAndResolveBotAttachmentInputs,
 } from './botAttachmentStore'
 import { registerAttachmentBotTools, type StagedBotAttachment } from './botAttachmentTools'
@@ -5195,13 +5197,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       registerRetrievalBotTools(registry, {
         getDb: ensureDb,
         getLatestMessageId: latestMessageIdFor,
-        onKnowledgeChanged: async (id) => {
+        onKnowledgeChanged: async (id, _kind, meta) => {
           broadcastKnowledge(id)
+          if (meta?.metadataChanged === false) return
           if (closed || !db) return
           const current = db.getBot(id)
           if (current) {
             await syncBotAgentsMd(current, db)
           }
+        },
+        onAttachmentsLinked: (id, linked) => {
+          if (linked.length === 0) return
+          broadcastAttachments(id)
         },
         onAttachmentsRemoved: (id, removed) => {
           if (removed.length === 0) return
@@ -5211,6 +5218,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         onPinsChanged: (id) => {
           broadcastPins(id)
         },
+      })
+      registerSkillScriptBotTools(registry, {
+        getDb: ensureDb,
+        now,
       })
       const liveHandlePrepareImage = (targetBotId?: string) => {
         const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
@@ -6886,25 +6897,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!botRecord) throw new Error('That bot no longer exists.')
       const startedAt = now()
       const isEdit = input.id !== undefined
-      const result = store.upsertKnowledge(botId, {
-        kind: 'skill',
+      const result = store.upsertSkillWithAttachments(botId, {
         id: input.id,
         name: input.name,
         description: input.description,
         content: input.content,
         now: startedAt,
         rejectDuplicateName: !isEdit,
+        attachmentIds: input.attachmentIds,
+        removeAttachmentIds: input.removeAttachmentIds,
       })
 
-      let attachmentsChanged = false
-      if (input.removeAttachmentIds?.length) {
-        for (const attachmentId of input.removeAttachmentIds) {
-          const existing = store.getAttachment(botId, attachmentId)
-          if (!existing || existing.knowledgeId !== result.item.id) continue
-          abortExtraction(attachmentId)
-          const deleted = await hardDeleteBotAttachment(store, botId, attachmentId)
-          if (deleted) attachmentsChanged = true
+      let attachmentsChanged = result.linkedAttachments.length > 0 || result.removedAttachments.length > 0
+      if (result.removedAttachments.length > 0) {
+        for (const att of result.removedAttachments) {
+          abortExtraction(att.id)
         }
+        await removeAttachmentFilesFromDisk(result.removedAttachments)
       }
 
       let addedRecords: BotAttachmentRecord[] = []
@@ -6941,20 +6950,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
+      const formatAttList = (list: readonly BotAttachmentRecord[]) =>
+        list.map((att) => `${att.originalName} (${att.id})`).join(', ')
+      const detailParts = [
+        `${isEdit ? 'Updated' : 'Added'} skill "${result.item.name}" (#${result.item.id}) for ${botRecord.name}`,
+      ]
+      const attachedAll = [...result.linkedAttachments, ...addedRecords]
+      if (attachedAll.length > 0) detailParts.push(`added attachments: ${formatAttList(attachedAll)}`)
+      if (result.removedAttachments.length > 0) {
+        detailParts.push(`removed attachments: ${formatAttList(result.removedAttachments)}`)
+      }
+
       recordActivity({
         scope: 'bot',
         botId,
         repoPath: null,
         at: startedAt,
         label: isEdit ? 'User: Edit bot skill' : 'User: Add bot skill',
-        detail: `${isEdit ? 'Updated' : 'Added'} skill "${result.item.name}" (#${result.item.id}) for ${botRecord.name}`,
+        detail: detailParts.join('; '),
         durationMs: Math.max(0, now() - startedAt),
         ok: true,
         error: '',
       })
       broadcastKnowledge(botId)
       if (attachmentsChanged) broadcastAttachments(botId)
-      await syncBotAgentsMd(botRecord, store)
+      if (result.metadataChanged) {
+        await syncBotAgentsMd(botRecord, store)
+      }
       return result.item
     },
 
@@ -6969,6 +6991,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         abortExtraction(att.id)
       }
       const isSkill = removed.item.kind === 'skill'
+      const deletedAttSuffix =
+        removed.removedAttachments.length > 0
+          ? `; deleted attachments: ${removed.removedAttachments.map((a) => `${a.originalName} (${a.id})`).join(', ')}`
+          : ''
       recordActivity({
         scope: 'bot',
         botId,
@@ -6976,7 +7002,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         at: startedAt,
         label: isSkill ? 'User: Remove bot skill' : 'User: Remove bot rule',
         detail: isSkill
-          ? `Removed skill "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}`
+          ? `Removed skill "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}${deletedAttSuffix}`
           : `Removed rule #${removed.item.id} for ${botRecord.name}: ${removed.item.content}`,
         durationMs: Math.max(0, now() - startedAt),
         ok: true,
@@ -7280,13 +7306,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(sharedCatalog, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageIdForBot,
-      onKnowledgeChanged: async (id) => {
+      onKnowledgeChanged: async (id, _kind, meta) => {
         broadcastKnowledge(id)
+        if (meta?.metadataChanged === false) return
         if (closed || !db) return
         const current = db.getBot(id)
         if (current) {
           await syncBotAgentsMd(current, db)
         }
+      },
+      onAttachmentsLinked: (id, linked) => {
+        if (linked.length === 0) return
+        broadcastAttachments(id)
       },
       onAttachmentsRemoved: (id, removed) => {
         if (removed.length === 0) return
@@ -7296,6 +7327,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       onPinsChanged: (id) => {
         broadcastPins(id)
       },
+    })
+    registerSkillScriptBotTools(sharedCatalog, {
+      getDb: ensureDb,
+      now,
     })
     registerAttachmentBotTools(sharedCatalog, {
       getDb: ensureDb,

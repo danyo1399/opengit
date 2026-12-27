@@ -175,4 +175,14 @@ describe('Skill detail and full-height editor layout contracts', () => {
     expect(remoteBaseIdx).toBeGreaterThan(-1)
     expect(remoteInvalidIdx).toBeGreaterThan(remoteBaseIdx)
   })
+
+  it('distinguishes script attachments with runtime badges and script hints in Desktop and Remote Web Knowledge views', () => {
+    expect(knowledgeTsx).toContain('detectSkillScriptRuntime')
+    expect(knowledgeTsx).toContain('data-testid="bot-skill-detail-script-badge"')
+    expect(knowledgeTsx).toContain('data-testid="bot-skill-script-hint"')
+    expect(knowledgeTsx).toContain('run_skill_script')
+    expect(remoteKnowledgeTsx).toContain('detectSkillScriptRuntime')
+    expect(remoteKnowledgeTsx).toContain('data-testid="bot-skill-script-hint"')
+    expect(botsCss).toContain('.og-bots__skill-script-badge')
+  })
 })

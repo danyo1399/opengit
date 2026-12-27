@@ -687,6 +687,8 @@ const ATTACHMENT_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.log': 'text/plain',
   '.sql': 'application/sql',
   '.sh': 'text/x-shellscript',
+  '.bash': 'text/x-shellscript',
+  '.ps1': 'text/x-powershell',
   '.py': 'text/x-python',
   '.js': 'text/javascript',
   '.mjs': 'text/javascript',
@@ -759,6 +761,8 @@ const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   '.log',
   '.sql',
   '.sh',
+  '.bash',
+  '.ps1',
   '.py',
   '.js',
   '.mjs',
@@ -944,9 +948,98 @@ export interface SaveBotSkillInput {
   content: string
   /** New files to copy into `<botHome>/attachments/` and link to this skill. */
   addAttachments?: AgentAttachment[]
+  /** Existing bot-owned unattached (or already-linked) stored attachment IDs to link to this skill. */
+  attachmentIds?: string[]
   /** Stored attachment IDs linked to this skill to permanently remove. */
   removeAttachmentIds?: string[]
 }
+
+export type BotSkillScriptRuntime = 'bash' | 'powershell' | 'python' | 'node'
+
+export interface BotSkillScriptRuntimeInfo {
+  runtime: BotSkillScriptRuntime
+  label: string
+  extensions: readonly string[]
+}
+
+export const BOT_SKILL_SCRIPT_RUNTIMES: readonly BotSkillScriptRuntimeInfo[] = [
+  { runtime: 'bash', label: 'Bash', extensions: ['.sh', '.bash'] },
+  { runtime: 'powershell', label: 'PowerShell', extensions: ['.ps1'] },
+  { runtime: 'python', label: 'Python', extensions: ['.py'] },
+  { runtime: 'node', label: 'Node', extensions: ['.js', '.mjs', '.cjs'] },
+] as const
+
+export const BOT_SKILL_SCRIPT_EXTENSIONS: readonly string[] = BOT_SKILL_SCRIPT_RUNTIMES.flatMap(
+  (entry) => entry.extensions,
+)
+
+const SKILL_SCRIPT_RUNTIME_BY_EXT: Readonly<Record<string, BotSkillScriptRuntime>> = {
+  '.sh': 'bash',
+  '.bash': 'bash',
+  '.ps1': 'powershell',
+  '.py': 'python',
+  '.js': 'node',
+  '.mjs': 'node',
+  '.cjs': 'node',
+}
+
+const SKILL_SCRIPT_RUNTIME_LABELS: Readonly<Record<BotSkillScriptRuntime, string>> = {
+  bash: 'Bash',
+  powershell: 'PowerShell',
+  python: 'Python',
+  node: 'Node',
+}
+
+/** Detect the supported v1 script runtime from a filename's extension, or `null` if unsupported. */
+export function detectSkillScriptRuntime(fileName: string): BotSkillScriptRuntime | null {
+  const ext = lowercaseExt(fileName)
+  return (ext && SKILL_SCRIPT_RUNTIME_BY_EXT[ext]) || null
+}
+
+/** Return true when `fileName` has a supported v1 skill script extension. */
+export function isSkillScriptFilename(fileName: string): boolean {
+  return detectSkillScriptRuntime(fileName) !== null
+}
+
+/** Human-readable display label for a skill script runtime. */
+export function skillScriptRuntimeLabel(runtime: BotSkillScriptRuntime): string {
+  return SKILL_SCRIPT_RUNTIME_LABELS[runtime]
+}
+
+export interface BotSkillScriptManifestEntry {
+  id: string
+  originalName: string
+  runtime: BotSkillScriptRuntime
+  mimeType: string
+  size: number
+  storedPath: string
+}
+
+/** Build the first-class `scripts` manifest from a skill's linked attachments. */
+export function extractSkillScriptManifest(
+  attachments: readonly Pick<BotAttachmentRecord, 'id' | 'originalName' | 'mimeType' | 'sizeBytes' | 'storedPath'>[],
+): BotSkillScriptManifestEntry[] {
+  const scripts: BotSkillScriptManifestEntry[] = []
+  for (const att of attachments) {
+    const runtime = detectSkillScriptRuntime(att.originalName)
+    if (!runtime) continue
+    scripts.push({
+      id: att.id,
+      originalName: att.originalName,
+      runtime,
+      mimeType: att.mimeType,
+      size: att.sizeBytes,
+      storedPath: att.storedPath,
+    })
+  }
+  return scripts
+}
+
+export const BOT_SKILL_SCRIPT_DEFAULT_TIMEOUT_MS = 30_000
+export const BOT_SKILL_SCRIPT_MIN_TIMEOUT_MS = 100
+export const BOT_SKILL_SCRIPT_MAX_TIMEOUT_MS = 120_000
+export const BOT_SKILL_SCRIPT_MAX_OUTPUT_BYTES = 64 * 1024
+export const BOT_SKILL_SCRIPT_MAX_CONCURRENCY = 4
 
 export const BOT_SKILL_NAME_MAX_CHARS = 64
 export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 200
@@ -2215,7 +2308,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '',
       '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
       '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; clean with `list_rules`/`remove_rule`.',
-      '- Skills are reusable procedures listed under `## Skills`; load full instructions and attachments with `get_skill`, search with `list_skills`, save taught procedures with `add_skill`, and remove obsolete ones with `remove_skill`.',
+      '- Skills are reusable procedures listed under `## Skills`; load with `get_skill`, search with `list_skills`, run skill scripts with `run_skill_script` (never via shell), and manage skills/attachments with `add_skill`/`remove_skill`.',
     ].join('\n'),
   )
   sections.push(

@@ -2166,10 +2166,25 @@
 
 .og-bots__skill-att-head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.og-bots__skill-att-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.og-bots__skill-script-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .og-bots__skill-att-list {
@@ -2199,6 +2214,22 @@
   border-radius: var(--radius);
   background: var(--bg-panel);
   font-size: var(--font-size-xs);
+}
+
+.og-bots__skill-att-chip--script {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border-soft));
+}
+
+.og-bots__skill-script-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
 .og-bots__skill-att-name {

@@ -484,7 +484,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Copy a file from disk into this bot’s durable, searchable attachment store',
     description:
-      'Copy a file (e.g. reports, exports, screenshots, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store (deduplicated by SHA-256 content hash) so the user can inspect and search it. Starts best-effort content extraction/indexing asynchronously.',
+      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store (deduplicated by SHA-256 content hash) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]). Starts best-effort content extraction/indexing asynchronously.',
     parameters: {
       type: 'object',
       properties: {

@@ -20,16 +20,20 @@ import {
   ScrollText,
   Search,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react'
 import {
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
+  BOT_SKILL_SCRIPT_EXTENSIONS,
   botAttachmentMediaUrl,
+  detectSkillScriptRuntime,
   formatAttachmentBytes,
   normalizeSkillDescription,
   skillContentError,
   skillNameError,
+  skillScriptRuntimeLabel,
   validateSkillDescription,
   type BotAttachmentRecord,
   type BotKnowledgeItem,
@@ -240,7 +244,16 @@ function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved 
 
         <div className="og-bots__skill-field og-bots__skill-field--attachments">
           <div className="og-bots__skill-att-head">
-            <span className="og-bots__skill-label">Attachments</span>
+            <span className="og-bots__skill-att-heading">
+              <span className="og-bots__skill-label">Attachments</span>
+              <span
+                className="og-bots__skill-hint og-bots__skill-script-hint"
+                data-testid="bot-skill-script-hint"
+                title={`Supported scripts (${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}) run via run_skill_script; all linked files are staged alongside them.`}
+              >
+                · Scripts ({BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}) run via <code>run_skill_script</code>
+              </span>
+            </span>
             <input
               ref={fileInputRef}
               type="file"
@@ -262,49 +275,88 @@ function SkillEditorForm({ botId, skill, existingAttachments, onCancel, onSaved 
           </div>
           {(visibleExistingAttachments.length > 0 || addedFiles.length > 0) && (
             <ul className="og-bots__skill-att-list" data-testid="bot-skill-attachments">
-              {visibleExistingAttachments.map((att) => (
-                <li
-                  key={att.id}
-                  className="og-bots__skill-att-chip"
-                  data-testid="bot-skill-attachment-item"
-                  data-attachment-id={att.id}
-                >
-                  <Paperclip className="og-btn__icon" aria-hidden />
-                  <span className="og-bots__skill-att-name" title={att.storedPath}>
-                    {att.originalName}
-                  </span>
-                  <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
-                  <IconButton
-                    type="button"
-                    icon={X}
-                    label={`Remove ${att.originalName}`}
-                    tip="Remove attachment"
-                    size="sm"
-                    disabled={saving}
-                    data-testid="bot-skill-attachment-remove"
-                    onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
-                  />
-                </li>
-              ))}
-              {addedFiles.map((file) => (
-                <li
-                  key={file.key}
-                  className="og-bots__skill-att-chip og-bots__skill-att-chip--pending"
-                  data-testid="bot-skill-attachment-pending"
-                >
-                  <Paperclip className="og-btn__icon" aria-hidden />
-                  <span className="og-bots__skill-att-name">{file.name}</span>
-                  <IconButton
-                    type="button"
-                    icon={X}
-                    label={`Remove ${file.name}`}
-                    tip="Remove pending attachment"
-                    size="sm"
-                    disabled={saving}
-                    onClick={() => removePending(file.key)}
-                  />
-                </li>
-              ))}
+              {visibleExistingAttachments.map((att) => {
+                const scriptRuntime = detectSkillScriptRuntime(att.originalName)
+                return (
+                  <li
+                    key={att.id}
+                    className={cx('og-bots__skill-att-chip', scriptRuntime && 'og-bots__skill-att-chip--script')}
+                    data-testid="bot-skill-attachment-item"
+                    data-attachment-id={att.id}
+                    data-script-runtime={scriptRuntime ?? undefined}
+                  >
+                    {scriptRuntime ? (
+                      <Terminal className="og-btn__icon" aria-hidden />
+                    ) : (
+                      <Paperclip className="og-btn__icon" aria-hidden />
+                    )}
+                    <span className="og-bots__skill-att-name" title={att.storedPath}>
+                      {att.originalName}
+                    </span>
+                    {scriptRuntime && (
+                      <span
+                        className="og-bots__skill-script-badge"
+                        data-testid="bot-skill-attachment-script-badge"
+                        data-runtime={scriptRuntime}
+                        title={`Runnable ${skillScriptRuntimeLabel(scriptRuntime)} script (run_skill_script)`}
+                      >
+                        Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                      </span>
+                    )}
+                    <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
+                    <IconButton
+                      type="button"
+                      icon={X}
+                      label={`Remove ${att.originalName}`}
+                      tip="Remove attachment"
+                      size="sm"
+                      disabled={saving}
+                      data-testid="bot-skill-attachment-remove"
+                      onClick={() => setRemovedAttachmentIds((prev) => [...prev, att.id])}
+                    />
+                  </li>
+                )
+              })}
+              {addedFiles.map((file) => {
+                const scriptRuntime = detectSkillScriptRuntime(file.name)
+                return (
+                  <li
+                    key={file.key}
+                    className={cx(
+                      'og-bots__skill-att-chip og-bots__skill-att-chip--pending',
+                      scriptRuntime && 'og-bots__skill-att-chip--script',
+                    )}
+                    data-testid="bot-skill-attachment-pending"
+                    data-script-runtime={scriptRuntime ?? undefined}
+                  >
+                    {scriptRuntime ? (
+                      <Terminal className="og-btn__icon" aria-hidden />
+                    ) : (
+                      <Paperclip className="og-btn__icon" aria-hidden />
+                    )}
+                    <span className="og-bots__skill-att-name">{file.name}</span>
+                    {scriptRuntime && (
+                      <span
+                        className="og-bots__skill-script-badge"
+                        data-testid="bot-skill-attachment-script-badge"
+                        data-runtime={scriptRuntime}
+                        title={`Runnable ${skillScriptRuntimeLabel(scriptRuntime)} script (run_skill_script)`}
+                      >
+                        Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                      </span>
+                    )}
+                    <IconButton
+                      type="button"
+                      icon={X}
+                      label={`Remove ${file.name}`}
+                      tip="Remove pending attachment"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() => removePending(file.key)}
+                    />
+                  </li>
+                )
+              })}
             </ul>
           )}
         </div>
@@ -412,53 +464,71 @@ function SkillDetailView({
               Attachments ({attachments.length})
             </div>
             <ul className="og-bots__skill-att-list og-bots__skill-detail-att-list">
-              {attachments.map((att) => (
-                <li
-                  key={att.id}
-                  className="og-bots__skill-att-chip"
-                  data-testid="bot-skill-detail-attachment"
-                  data-attachment-id={att.id}
-                >
-                  <Paperclip className="og-btn__icon" aria-hidden />
-                  <span className="og-bots__skill-att-name" title={att.storedPath}>
-                    {att.originalName}
-                  </span>
-                  <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
-                  {att.kind === 'image' && onPreviewImage && (
+              {attachments.map((att) => {
+                const scriptRuntime = detectSkillScriptRuntime(att.originalName)
+                return (
+                  <li
+                    key={att.id}
+                    className={cx('og-bots__skill-att-chip', scriptRuntime && 'og-bots__skill-att-chip--script')}
+                    data-testid="bot-skill-detail-attachment"
+                    data-attachment-id={att.id}
+                    data-script-runtime={scriptRuntime ?? undefined}
+                  >
+                    {scriptRuntime ? (
+                      <Terminal className="og-btn__icon" aria-hidden />
+                    ) : (
+                      <Paperclip className="og-btn__icon" aria-hidden />
+                    )}
+                    <span className="og-bots__skill-att-name" title={att.storedPath}>
+                      {att.originalName}
+                    </span>
+                    {scriptRuntime && (
+                      <span
+                        className="og-bots__skill-script-badge"
+                        data-testid="bot-skill-detail-script-badge"
+                        data-runtime={scriptRuntime}
+                        title={`Runnable ${skillScriptRuntimeLabel(scriptRuntime)} script (run_skill_script)`}
+                      >
+                        Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                      </span>
+                    )}
+                    <span className="og-bots__skill-att-size">{formatAttachmentBytes(att.sizeBytes)}</span>
+                    {att.kind === 'image' && onPreviewImage && (
+                      <IconButton
+                        icon={Eye}
+                        label={`Preview ${att.originalName}`}
+                        tip="Preview image"
+                        size="sm"
+                        data-testid="bot-skill-detail-attachment-preview"
+                        onClick={() =>
+                          onPreviewImage({
+                            key: att.id,
+                            name: att.originalName,
+                            src: botAttachmentMediaUrl(bot.id, att.id),
+                            detail: `${att.storedName} · ${formatAttachmentBytes(att.sizeBytes)}`,
+                          })
+                        }
+                      />
+                    )}
                     <IconButton
-                      icon={Eye}
-                      label={`Preview ${att.originalName}`}
-                      tip="Preview image"
+                      icon={FolderOpen}
+                      label={`Reveal ${att.originalName} in folder`}
+                      tip={`Reveal stored file\n${att.storedPath}`}
                       size="sm"
-                      data-testid="bot-skill-detail-attachment-preview"
-                      onClick={() =>
-                        onPreviewImage({
-                          key: att.id,
-                          name: att.originalName,
-                          src: botAttachmentMediaUrl(bot.id, att.id),
-                          detail: `${att.storedName} · ${formatAttachmentBytes(att.sizeBytes)}`,
-                        })
-                      }
+                      data-testid="bot-skill-detail-attachment-reveal"
+                      onClick={() => void api.app.showItemInFolder(att.storedPath)}
                     />
-                  )}
-                  <IconButton
-                    icon={FolderOpen}
-                    label={`Reveal ${att.originalName} in folder`}
-                    tip={`Reveal stored file\n${att.storedPath}`}
-                    size="sm"
-                    data-testid="bot-skill-detail-attachment-reveal"
-                    onClick={() => void api.app.showItemInFolder(att.storedPath)}
-                  />
-                  <IconButton
-                    icon={ExternalLink}
-                    label={`Open ${att.originalName}`}
-                    tip="Open with default app"
-                    size="sm"
-                    data-testid="bot-skill-detail-attachment-open"
-                    onClick={() => void api.app.openPath(att.storedPath)}
-                  />
-                </li>
-              ))}
+                    <IconButton
+                      icon={ExternalLink}
+                      label={`Open ${att.originalName}`}
+                      tip="Open with default app"
+                      size="sm"
+                      data-testid="bot-skill-detail-attachment-open"
+                      onClick={() => void api.app.openPath(att.storedPath)}
+                    />
+                  </li>
+                )
+              })}
             </ul>
           </section>
         )}

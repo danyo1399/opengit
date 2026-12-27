@@ -2287,6 +2287,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           const addUploadIds = Array.isArray(body.addUploadIds)
             ? body.addUploadIds.filter((item): item is string => typeof item === 'string')
             : []
+          const attachmentIds = Array.isArray(body.attachmentIds)
+            ? body.attachmentIds.filter((item): item is string => typeof item === 'string')
+            : []
           const removeAttachmentIds = Array.isArray(body.removeAttachmentIds)
             ? body.removeAttachmentIds.filter((item): item is string => typeof item === 'string')
             : []
@@ -2298,6 +2301,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               description: descResult.description,
               content: content.trim(),
               ...(staged ? { addAttachments: staged.attachments } : {}),
+              ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
               ...(removeAttachmentIds.length > 0 ? { removeAttachmentIds } : {}),
             })
             sendJson(res, 200, saved, responseHeaders)

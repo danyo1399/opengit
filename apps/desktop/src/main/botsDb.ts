@@ -237,6 +237,34 @@ export interface UpsertKnowledgeResult {
   pruned: number
 }
 
+export interface UpsertSkillWithAttachmentsInput {
+  id?: number
+  name: string
+  description: string
+  content: string
+  sourceMessageId?: number | null
+  now?: number
+  /** When true and `id` is omitted, throw instead of updating an existing skill with the same normalized name. */
+  rejectDuplicateName?: boolean
+  /** Existing bot-owned unattached (or already-linked-to-target) attachment IDs to link to the skill. */
+  attachmentIds?: readonly string[]
+  /** Attachment IDs currently linked to the target skill to hard-delete from DB + FTS (caller deletes files on disk). */
+  removeAttachmentIds?: readonly string[]
+}
+
+export interface UpsertSkillWithAttachmentsResult {
+  item: BotKnowledgeItem
+  updated: boolean
+  /** True for new skills or when name, description, or content changed. */
+  metadataChanged: boolean
+  /** Attachments newly linked to this skill. */
+  linkedAttachments: BotAttachmentRecord[]
+  /** Attachments from `attachmentIds` that were already linked to this skill. */
+  alreadyLinkedAttachments: BotAttachmentRecord[]
+  /** Attachments removed from this skill (deleted from DB + FTS; caller removes stored files + thumbnails). */
+  removedAttachments: BotAttachmentRecord[]
+}
+
 export interface AddRuleInput {
   content: string
   sourceMessageId?: number | null
@@ -995,6 +1023,10 @@ export interface BotsDb {
     options: { id?: number; name?: string; kind?: BotKnowledgeKind; touch?: boolean; now?: number },
   ): BotKnowledgeItem | null
   upsertKnowledge(botId: string, input: UpsertKnowledgeInput): UpsertKnowledgeResult
+  upsertSkillWithAttachments(
+    botId: string,
+    input: UpsertSkillWithAttachmentsInput,
+  ): UpsertSkillWithAttachmentsResult
   searchKnowledge(
     botId: string,
     options?: { kind?: BotKnowledgeKind; query?: string; limit?: number; now?: number; touch?: boolean },
@@ -3613,6 +3645,218 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           },
           updated: false,
           pruned: 0,
+        }
+      })
+    },
+    upsertSkillWithAttachments(botId, input) {
+      const nameErr = skillNameError(input.name ?? '')
+      if (nameErr) throw new Error(nameErr)
+      const descResult = validateSkillDescription(input.description ?? '')
+      if (!descResult.ok) throw new Error(descResult.error)
+      const contentErr = skillContentError(input.content)
+      if (contentErr) throw new Error(contentErr)
+
+      const normalizeIdList = (raw: readonly string[] | undefined, fieldName: string): string[] => {
+        if (raw === undefined) return []
+        const seen = new Set<string>()
+        const out: string[] = []
+        for (const entry of raw) {
+          if (typeof entry !== 'string' || !entry.trim()) {
+            throw new Error(`Invalid ${fieldName}: every attachment ID must be a non-empty string.`)
+          }
+          const trimmed = entry.trim()
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed)
+            out.push(trimmed)
+          }
+        }
+        return out
+      }
+
+      const linkIds = normalizeIdList(input.attachmentIds, 'attachmentIds')
+      const removeIds = normalizeIdList(input.removeAttachmentIds, 'removeAttachmentIds')
+      const removeIdSet = new Set(removeIds)
+      for (const id of linkIds) {
+        if (removeIdSet.has(id)) {
+          throw new Error(`Attachment "${id}" cannot appear in both attachmentIds and removeAttachmentIds.`)
+        }
+      }
+
+      const now = input.now ?? Date.now()
+      const sourceMessageId =
+        typeof input.sourceMessageId === 'number' && Number.isFinite(input.sourceMessageId)
+          ? Math.floor(input.sourceMessageId)
+          : null
+      const name = (input.name ?? '').trim()
+      const description = descResult.description
+      const content = input.content.trim()
+      const normalizedKey = normalizeSkillNameKey(name)
+
+      const loadAttachmentInTx = (attachmentId: string): { row: Record<string, unknown>; record: BotAttachmentRecord } | null => {
+        const row = stmtGetAttachment.get(botId, attachmentId)
+        if (!row) return null
+        const msgIds = stmtListMessageIdsForAttachment
+          .all(botId, attachmentId)
+          .map((r) => Number(r.message_id))
+        return { row, record: rowToAttachmentRecord(row, msgIds) }
+      }
+
+      return withTransaction(db, () => {
+        const existingSkills = stmtListKnowledgeByKind.all(botId, 'skill').map(rowToKnowledgeItem)
+        let existing: BotKnowledgeItem | null = null
+
+        if (typeof input.id === 'number' && Number.isFinite(input.id)) {
+          const targetId = Math.floor(input.id)
+          existing = existingSkills.find((row) => row.id === targetId) ?? null
+          if (!existing) {
+            throw new Error(`Skill #${targetId} was not found for this bot.`)
+          }
+          const collision = existingSkills.find(
+            (row) => row.id !== targetId && row.name !== null && normalizeSkillNameKey(row.name) === normalizedKey,
+          )
+          if (collision) {
+            throw new Error(`A skill named "${name}" already exists.`)
+          }
+        } else {
+          const duplicate = existingSkills.find(
+            (row) => row.name !== null && normalizeSkillNameKey(row.name) === normalizedKey,
+          )
+          if (duplicate) {
+            if (input.rejectDuplicateName) {
+              throw new Error(`A skill named "${name}" already exists.`)
+            }
+            existing = duplicate
+          }
+        }
+
+        const targetSkillId = existing?.id ?? null
+
+        // Atomically validate all attachmentIds before mutating anything.
+        const toLink: BotAttachmentRecord[] = []
+        const alreadyLinked: BotAttachmentRecord[] = []
+        for (const attachmentId of linkIds) {
+          const found = loadAttachmentInTx(attachmentId)
+          if (!found) {
+            throw new Error(`Attachment "${attachmentId}" was not found for this bot.`)
+          }
+          const att = found.record
+          if (att.knowledgeId !== null && att.knowledgeId !== undefined) {
+            if (targetSkillId !== null && att.knowledgeId === targetSkillId) {
+              alreadyLinked.push(att)
+              continue
+            }
+            throw new Error(
+              `Attachment "${attachmentId}" (${att.originalName}) is already linked to another skill (#${att.knowledgeId}).`,
+            )
+          }
+          if (att.messageId !== null || (att.messageIds && att.messageIds.length > 0)) {
+            throw new Error(
+              `Attachment "${attachmentId}" (${att.originalName}) is owned by a chat message and cannot be moved to a skill. Create an unattached copy with bot_attachment_add first.`,
+            )
+          }
+          toLink.push(att)
+        }
+
+        // Atomically validate all removeAttachmentIds before mutating anything.
+        const toRemove: Array<{ row: Record<string, unknown>; record: BotAttachmentRecord }> = []
+        for (const attachmentId of removeIds) {
+          const found = loadAttachmentInTx(attachmentId)
+          if (!found) {
+            throw new Error(`Attachment "${attachmentId}" was not found for this bot.`)
+          }
+          const att = found.record
+          if (targetSkillId === null || att.knowledgeId !== targetSkillId) {
+            const label = existing?.name ? `"${existing.name}" (#${existing.id})` : `"${name}"`
+            throw new Error(
+              `Attachment "${attachmentId}" (${att.originalName}) is not linked to skill ${label}.`,
+            )
+          }
+          toRemove.push(found)
+        }
+
+        // All validations succeeded — apply skill upsert and attachment mutations atomically.
+        let item: BotKnowledgeItem
+        let updated: boolean
+        let metadataChanged: boolean
+
+        if (existing) {
+          updated = true
+          metadataChanged =
+            existing.name !== name || existing.description !== description || existing.content !== content
+          const nextSourceId = sourceMessageId ?? existing.sourceMessageId
+          const nextUpdatedAt = metadataChanged ? now : existing.updatedAt
+          if (metadataChanged || nextSourceId !== existing.sourceMessageId) {
+            stmtFtsDeleteKnowledge.run(existing.id, existing.content, existing.name, existing.description)
+            stmtUpdateKnowledge.run(name, description, content, nextSourceId, nextUpdatedAt, now, existing.id)
+            stmtFtsInsertKnowledge.run(existing.id, content, name, description)
+          } else {
+            stmtTouchKnowledge.run(now, existing.id)
+          }
+          item = {
+            ...existing,
+            name,
+            description,
+            content,
+            sourceMessageId: nextSourceId,
+            updatedAt: nextUpdatedAt,
+            lastUsedAt: now,
+          }
+        } else {
+          updated = false
+          metadataChanged = true
+          const res = stmtInsertKnowledge.run(
+            botId,
+            'skill',
+            name,
+            description,
+            content,
+            sourceMessageId,
+            now,
+            now,
+            now,
+          )
+          const id = Number(res.lastInsertRowid)
+          stmtFtsInsertKnowledge.run(id, content, name, description)
+          item = {
+            id,
+            botId,
+            kind: 'skill',
+            name,
+            description,
+            content,
+            sourceMessageId,
+            createdAt: now,
+            updatedAt: now,
+            lastUsedAt: now,
+          }
+        }
+
+        const linkedAttachments: BotAttachmentRecord[] = []
+        for (const att of toLink) {
+          stmtLinkAttachmentKnowledge.run(item.id, botId, att.id)
+          linkedAttachments.push({ ...att, knowledgeId: item.id })
+        }
+
+        const removedAttachments: BotAttachmentRecord[] = []
+        for (const entry of toRemove) {
+          const seq = Number(entry.row.seq)
+          stmtFtsDeleteAttachment.run(
+            seq,
+            String(entry.row.original_name ?? ''),
+            String(entry.row.extracted_text ?? ''),
+            String(entry.row.image_description ?? ''),
+          )
+          stmtDeleteAttachment.run(botId, entry.record.id)
+          removedAttachments.push(entry.record)
+        }
+
+        return {
+          item,
+          updated,
+          metadataChanged,
+          linkedAttachments,
+          alreadyLinkedAttachments: alreadyLinked,
+          removedAttachments,
         }
       })
     },
