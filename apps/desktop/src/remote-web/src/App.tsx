@@ -59,6 +59,7 @@ import {
   Sun,
   Trash2,
   WifiOff,
+  Workflow,
   X,
   ZoomIn,
 } from 'lucide-react'
@@ -115,6 +116,7 @@ import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './co
 import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
 import { RoutinesSubView } from './components/RoutinesSubView'
+import { WorkflowsSubView } from './components/WorkflowsSubView'
 import {
   BotAvatar,
   MessageAttachments,
@@ -1423,6 +1425,8 @@ function BotChatPanel({
   const storedKnowledge = useRemoteBots((state) => state.knowledgeByBot[bot.id])
   const routinesLoaded = useRemoteBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
   const storedRoutines = useRemoteBots((state) => state.routinesByBot[bot.id])
+  const workflowsLoaded = useRemoteBots((state) => Boolean(state.workflowsLoadedByBot[bot.id]))
+  const storedWorkflows = useRemoteBots((state) => state.workflowsByBot[bot.id])
   const pinnedMessages = useRemoteBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useRemoteBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const pinsLoading = useRemoteBots((state) => Boolean(state.pinsLoadingByBot[bot.id]))
@@ -1461,7 +1465,7 @@ function BotChatPanel({
 
   const isSubBot = bot.parentBotId !== null
 
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
   const [menuOpen, setMenuOpen] = useState(false)
   const [pinsOpen, setPinsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1615,7 +1619,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'attachments' | 'knowledge' | 'routines') => {
+    (next: 'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows') => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -2002,6 +2006,9 @@ function BotChatPanel({
   const storedRoutinesCount = routinesLoaded
     ? (storedRoutines?.length ?? 0)
     : (botCounts?.routines ?? 0)
+  const storedWorkflowsCount = workflowsLoaded
+    ? (storedWorkflows?.length ?? 0)
+    : (botCounts?.workflows ?? 0)
   const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
   const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
@@ -2209,6 +2216,16 @@ function BotChatPanel({
           </button>
           <button
             type="button"
+            className={cx('rw-icon-btn', activeSubView === 'workflows' && 'rw-icon-btn--active')}
+            aria-label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
+            aria-pressed={activeSubView === 'workflows'}
+            data-testid="bot-workflows-toggle"
+            onClick={() => switchSubView(activeSubView === 'workflows' ? 'chat' : 'workflows')}
+          >
+            <Workflow className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
             className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
             aria-label="Bot menu"
             aria-expanded={menuOpen}
@@ -2294,6 +2311,8 @@ function BotChatPanel({
         />
       ) : activeSubView === 'routines' ? (
         <RoutinesSubView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'workflows' ? (
+        <WorkflowsSubView bot={bot} onBack={() => switchSubView('chat')} />
       ) : (
         <div className="rw-chat__body">
           {searchOpen && (
@@ -2958,6 +2977,15 @@ function BotChatPanel({
               >
                 <CalendarClock className="rw-icon" aria-hidden />
                 <span>Routines{storedRoutinesCount > 0 ? ` (${storedRoutinesCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-workflows"
+                onClick={() => switchSubView(activeSubView === 'workflows' ? 'chat' : 'workflows')}
+              >
+                <Workflow className="rw-icon" aria-hidden />
+                <span>Workflows{storedWorkflowsCount > 0 ? ` (${storedWorkflowsCount})` : ''}</span>
               </button>
               <button
                 type="button"

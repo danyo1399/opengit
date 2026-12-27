@@ -1445,4 +1445,251 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect(buffer).toContain('"avatarEmoji":"🦊"')
     expect(buffer).not.toContain(botHome)
   })
+
+  test('serves read-only bot-owned workflows over HTTP/SSE, scopes out other bots/system/workspace workflows, scrubs local paths, and rejects mutations with 405', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-workflows-unit-'))
+    const botHome = path.join(dir, 'bots', 'helper')
+    const otherHome = path.join(dir, 'bots', 'other')
+    const webDist = path.join(dir, 'web')
+    await fs.mkdir(botHome, { recursive: true })
+    await fs.mkdir(otherHome, { recursive: true })
+    await fs.mkdir(webDist, { recursive: true })
+    await fs.writeFile(path.join(webDist, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+
+    const eventBus = createEventBus({ validatePayloads: false })
+    const helperBot = makeBotSummary({ id: 'helper', name: 'Helper', homeDir: botHome })
+    const otherBot = makeBotSummary({ id: 'other', name: 'Other', homeDir: otherHome })
+
+    const ownedWf = {
+      id: 'wf-helper-1',
+      name: 'Release Notes',
+      description: 'Summarizes commits for /Users/alice/secret-repo',
+      enabled: false,
+      authorKind: 'bot' as const,
+      authorBotId: 'helper',
+      ownerBotId: 'helper',
+      ownerBotName: 'Helper',
+      runAsBotId: 'helper',
+      sourceMessageId: null,
+      currentRevision: 2,
+      code: 'return { ok: true };',
+      permissions: ['opengit-read:*'],
+      createdAt: 1000,
+      updatedAt: 2000,
+    }
+    const otherWf = {
+      ...ownedWf,
+      id: 'wf-other-1',
+      name: 'Other Bot Secret Flow',
+      authorBotId: 'other',
+      ownerBotId: 'other',
+      ownerBotName: 'Other',
+      runAsBotId: 'other',
+    }
+    const systemWf = {
+      ...ownedWf,
+      id: 'system.assign-issue-to-agent',
+      name: 'Assign to Agent',
+      authorKind: 'system' as const,
+      authorBotId: null,
+      ownerBotId: null,
+      ownerBotName: null,
+      runAsBotId: null,
+      enabled: true,
+    }
+    const workspaceWf = {
+      ...ownedWf,
+      id: 'wf-workspace-1',
+      name: 'Legacy Workspace Flow',
+      authorKind: 'user' as const,
+      authorBotId: null,
+      ownerBotId: null,
+      ownerBotName: null,
+      runAsBotId: 'helper',
+      enabled: true,
+    }
+    const allWorkflows = [ownedWf, otherWf, systemWf, workspaceWf]
+
+    const ownedRun = {
+      id: 'run-helper-1',
+      workflowId: ownedWf.id,
+      workflowName: ownedWf.name,
+      revision: 2,
+      codeSnapshot: ownedWf.code,
+      permissionsSnapshot: ownedWf.permissions,
+      runAsBotId: 'helper',
+      status: 'succeeded' as const,
+      input: { repoPath: '/Users/alice/secret-repo', tag: 'v1.0' },
+      output: { summary: 'Done in /Users/alice/secret-repo' },
+      error: null,
+      trigger: { kind: 'bot' as const, actorBotId: 'helper' },
+      waitState: null,
+      createdAt: 2100,
+      startedAt: 2101,
+      finishedAt: 2150,
+      updatedAt: 2150,
+    }
+    const ownedSteps = [
+      {
+        runId: ownedRun.id,
+        seq: 1,
+        name: 'collect',
+        kind: 'step' as const,
+        status: 'succeeded' as const,
+        toolName: null,
+        argsSummary: 'reading /Users/alice/secret-repo',
+        result: { repoPath: '/Users/alice/secret-repo', count: 3 },
+        error: null,
+        attempts: 1,
+        startedAt: 2101,
+        finishedAt: 2140,
+      },
+    ]
+
+    const { bots: botsStub } = makeMockBots(botHome)
+    botsStub.list = vi.fn(async () => ({
+      bots: [helperBot, otherBot],
+      groups: [],
+      builtinGroupCollapsed: { pinned: false, ungrouped: false },
+      defaultModel: SAMPLE_MODEL,
+      defaultReasoningEffort: 'medium' as const,
+      models: [SAMPLE_MODEL],
+      degraded: null,
+    }))
+
+    const workflowsStub = {
+      list: async (opts?: { ownerBotId?: string | null }) =>
+        opts?.ownerBotId !== undefined
+          ? allWorkflows.filter((w) => w.ownerBotId === opts.ownerBotId)
+          : allWorkflows,
+      get: async (id: string) => allWorkflows.find((w) => w.id === id) ?? null,
+      listActions: async () => [
+        {
+          id: 'act-1',
+          name: 'Draft Notes',
+          description: 'Action description',
+          icon: null,
+          placement: 'issue.context-menu' as const,
+          workflowId: ownedWf.id,
+          enabled: false,
+          order: 10,
+          authorKind: 'bot' as const,
+          authorBotId: 'helper',
+          createdAt: 1500,
+          updatedAt: 1500,
+        },
+      ],
+      listRuns: async (opts?: { workflowId?: string; ownerBotId?: string }) => {
+        if (opts?.workflowId) return opts.workflowId === ownedWf.id ? [ownedRun] : []
+        if (opts?.ownerBotId) return opts.ownerBotId === 'helper' ? [ownedRun] : []
+        return [ownedRun]
+      },
+      getRun: async (runId: string) =>
+        runId === ownedRun.id ? { run: ownedRun, steps: ownedSteps, workflow: ownedWf } : null,
+    }
+
+    const server = createRemoteWebServer({
+      dataDir: () => dir,
+      bots: botsStub,
+      getBotHomeDir: (id) => (id === 'helper' ? botHome : id === 'other' ? otherHome : null),
+      workflows: workflowsStub,
+      eventBus,
+      webDistDir: webDist,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    cleanups.push(async () => {
+      await server.close()
+      eventBus.dispose()
+      await fs.rm(dir, { recursive: true, force: true })
+    })
+    const status = await server.start()
+    const { apiKey } = await server.api.generateApiKey()
+
+    // Unauthenticated -> 401
+    const unauth = await fetch(`${status.url}/api/bots/helper/workflows`)
+    expect(unauth.status).toBe(401)
+
+    const loginRes = await fetch(`${status.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey }),
+    })
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+
+    // List returns ONLY helper's owned workflows (not other, system, or workspace)
+    const listRes = await fetch(`${status.url}/api/bots/helper/workflows`, { headers: { Cookie: cookie } })
+    expect(listRes.status).toBe(200)
+    const listBody = (await listRes.json()) as { workflows: Array<{ id: string; description: string; ownerBotName: string; lastRun: { status: string } | null; actionsCount: number }> }
+    expect(listBody.workflows.map((w) => w.id)).toEqual(['wf-helper-1'])
+    expect(listBody.workflows[0]?.ownerBotName).toBe('Helper')
+    expect(listBody.workflows[0]?.lastRun?.status).toBe('succeeded')
+    expect(listBody.workflows[0]?.actionsCount).toBe(1)
+    expect(listBody.workflows[0]?.description).not.toContain('/Users/alice')
+
+    // Detail returns code/actions/runs for owned workflow, 404 for other-bot/system/workspace
+    const detailRes = await fetch(`${status.url}/api/bots/helper/workflows/wf-helper-1`, { headers: { Cookie: cookie } })
+    expect(detailRes.status).toBe(200)
+    const detailBody = (await detailRes.json()) as { workflow: { code: string }; actions: Array<{ name: string }>; runs: Array<{ id: string }> }
+    expect(detailBody.workflow.code).toContain('return { ok: true };')
+    expect(detailBody.actions.map((a) => a.name)).toEqual(['Draft Notes'])
+    expect(detailBody.runs.map((r) => r.id)).toEqual(['run-helper-1'])
+
+    expect((await fetch(`${status.url}/api/bots/helper/workflows/wf-other-1`, { headers: { Cookie: cookie } })).status).toBe(404)
+    expect((await fetch(`${status.url}/api/bots/helper/workflows/system.assign-issue-to-agent`, { headers: { Cookie: cookie } })).status).toBe(404)
+    expect((await fetch(`${status.url}/api/bots/helper/workflows/wf-workspace-1`, { headers: { Cookie: cookie } })).status).toBe(404)
+
+    // Run detail sanitizes local paths and strips repoPath
+    const runRes = await fetch(`${status.url}/api/bots/helper/workflows/wf-helper-1/runs/run-helper-1`, {
+      headers: { Cookie: cookie },
+    })
+    expect(runRes.status).toBe(200)
+    const runBody = (await runRes.json()) as { run: { input: Record<string, unknown>; output: Record<string, unknown> }; steps: Array<{ result: Record<string, unknown> }> }
+    expect(runBody.run.input.repoPath).toBeUndefined()
+    expect(JSON.stringify(runBody)).not.toContain('/Users/alice/secret-repo')
+    expect(runBody.steps[0]?.result.count).toBe(3)
+
+    // Cross-bot run detail -> 404
+    expect((await fetch(`${status.url}/api/bots/other/workflows/wf-helper-1/runs/run-helper-1`, { headers: { Cookie: cookie } })).status).toBe(404)
+
+    // All mutating HTTP methods are rejected with 405 Allow: GET
+    for (const [method, urlPath] of [
+      ['POST', '/api/bots/helper/workflows'],
+      ['PATCH', '/api/bots/helper/workflows/wf-helper-1'],
+      ['DELETE', '/api/bots/helper/workflows/wf-helper-1'],
+      ['POST', '/api/bots/helper/workflows/wf-helper-1/run'],
+    ] as const) {
+      const mutRes = await fetch(`${status.url}${urlPath}`, {
+        method,
+        headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      expect(mutRes.status).toBe(405)
+      expect(mutRes.headers.get('allow')).toBe('GET')
+    }
+
+    // SSE broadcasts bots:workflows ONLY for owned workflows (never system/workspace)
+    const controller = new AbortController()
+    const sseRes = await fetch(`${status.url}/api/events`, {
+      headers: { Cookie: cookie },
+      signal: controller.signal,
+    })
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    await reader.read()
+
+    eventBus.publish('workflows.changed', { kind: 'workflows', workflowId: 'system.assign-issue-to-agent', ownerBotId: null, at: 3000 })
+    eventBus.publish('workflows.changed', { kind: 'run', workflowId: 'wf-helper-1', runId: 'run-helper-1', status: 'succeeded', ownerBotId: 'helper', at: 3001 })
+
+    let buffer = ''
+    while (!buffer.includes('event: bots:workflows')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+    }
+    controller.abort()
+    expect(buffer).toContain('"botId":"helper"')
+    expect(buffer).toContain('"workflowId":"wf-helper-1"')
+    expect(buffer).not.toContain('system.assign-issue-to-agent')
+  })
 })

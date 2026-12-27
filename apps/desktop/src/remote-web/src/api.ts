@@ -28,6 +28,9 @@ import {
   type RemoteWebSessionResponse,
   type RemoteWebSseEventMap,
   type RemoteWebUploadedAttachment,
+  type RemoteWebWorkflowDetailResponse,
+  type RemoteWebWorkflowRunDetailResponse,
+  type RemoteWebWorkflowSummary,
 } from '@shared/remoteWeb'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
 
@@ -544,6 +547,28 @@ export const remoteApi = {
       { method: 'POST' },
     )
   },
+
+  async listWorkflows(botId: string): Promise<{ workflows: RemoteWebWorkflowSummary[] }> {
+    return requestJson<{ workflows: RemoteWebWorkflowSummary[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/workflows`,
+    )
+  },
+
+  async getWorkflow(botId: string, workflowId: string): Promise<RemoteWebWorkflowDetailResponse> {
+    return requestJson<RemoteWebWorkflowDetailResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}`,
+    )
+  },
+
+  async getWorkflowRun(
+    botId: string,
+    workflowId: string,
+    runId: string,
+  ): Promise<RemoteWebWorkflowRunDetailResponse> {
+    return requestJson<RemoteWebWorkflowRunDetailResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`,
+    )
+  },
 }
 
 export interface EventStreamHandlers {
@@ -559,6 +584,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:knowledge',
   'bots:pins',
   'bots:routines',
+  'bots:workflows',
   'mcp:changed',
 ]
 

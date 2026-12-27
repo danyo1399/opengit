@@ -48,6 +48,7 @@ import {
   Settings,
   Square,
   Trash2,
+  Workflow,
   X,
 } from 'lucide-react'
 import {
@@ -95,6 +96,7 @@ import {
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
+import { useWorkflows } from '@renderer/state/workflowsStore'
 import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
@@ -120,6 +122,7 @@ import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
 import { BotKnowledgeView } from './BotKnowledgeView'
 import { BotRoutinesView } from './BotRoutinesView'
+import { BotWorkflowsView } from './BotWorkflowsView'
 import {
   confirmDeleteBot,
   confirmDeleteBotGroup,
@@ -1494,6 +1497,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedKnowledge = useBots((state) => state.knowledgeByBot[bot.id])
   const routinesLoaded = useBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
   const storedRoutines = useBots((state) => state.routinesByBot[bot.id])
+  const workflowsLoaded = useWorkflows((state) => state.loaded)
+  const allWorkflows = useWorkflows((state) => state.workflows)
   const pinnedMessages = useBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
   const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
   const pinsLoading = useBots((state) => Boolean(state.pinsLoadingByBot[bot.id]))
@@ -1525,7 +1530,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
   const [pinsPopoverOpen, setPinsPopoverOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1557,9 +1562,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     scrollHeightBefore: number
     scrollTopBefore: number
   } | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
+  const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
   activeSubViewRef.current = activeSubView
-  const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines'>('chat')
+  const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -1583,7 +1588,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         | 'attachments'
         | 'knowledge'
         | 'routines'
-        | ((prev: 'chat' | 'attachments' | 'knowledge' | 'routines') => 'chat' | 'attachments' | 'knowledge' | 'routines'),
+        | 'workflows'
+        | ((prev: 'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows') => 'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'),
     ) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
@@ -1649,6 +1655,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedRoutinesCount = routinesLoaded
     ? (storedRoutines?.length ?? 0)
     : (botCounts?.routines ?? 0)
+  const storedWorkflowsCount = useMemo(
+    () =>
+      workflowsLoaded
+        ? allWorkflows.filter((wf) => wf.ownerBotId === bot.id).length
+        : (botCounts?.workflows ?? 0),
+    [workflowsLoaded, allWorkflows, bot.id, botCounts?.workflows],
+  )
   const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
   const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
@@ -2268,6 +2281,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => switchSubView((prev) => (prev === 'routines' ? 'chat' : 'routines')),
       },
       {
+        label: storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows',
+        icon: <Workflow />,
+        checked: activeSubView === 'workflows',
+        onSelect: () => switchSubView((prev) => (prev === 'workflows' ? 'chat' : 'workflows')),
+      },
+      {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
         icon: showThinkingAndTools ? <Eye /> : <EyeOff />,
         checked: showThinkingAndTools,
@@ -2410,6 +2429,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             data-testid="bot-routines-toggle"
           />
           <IconButton
+            icon={Workflow}
+            label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
+            tip={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'View bot workflows'}
+            size="sm"
+            active={activeSubView === 'workflows'}
+            aria-pressed={activeSubView === 'workflows'}
+            onClick={() => switchSubView((prev) => (prev === 'workflows' ? 'chat' : 'workflows'))}
+            data-testid="bot-workflows-toggle"
+          />
+          <IconButton
             icon={showThinkingAndTools ? Eye : EyeOff}
             label="Show thinking & tool calls"
             tip={
@@ -2530,6 +2559,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         />
       ) : activeSubView === 'routines' ? (
         <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'workflows' ? (
+        <BotWorkflowsView bot={bot} onBack={() => switchSubView('chat')} />
       ) : (
       <div className="og-chat__body">
         {searchOpen && (

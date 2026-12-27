@@ -1,7 +1,7 @@
 /**
- * Durable code-mode Workflows view:
- * - Workflow list with author badges, revisions, and enabled toggles
- * - JS code editor with ctx/tool API reference
+ * Durable code-mode Workflows admin view:
+ * - Workflow list with owner filter, owner/author badges, descriptions, revisions, and enabled toggles
+ * - JS code editor with ctx/tool API reference, owner assignment/clearing, and run-as locking
  * - Permissions editor with mutating-tool transparency
  * - Custom UI action / placement bindings editor (v1: issue.context-menu)
  * - Manual run with JSON input + live run history & step/tool timeline
@@ -9,76 +9,36 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
-  Pause,
-  Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   Save,
   Trash2,
   Workflow,
-  XCircle,
 } from 'lucide-react'
 import {
-  isToolAllowedByPermissions,
-  mutatingToolsGrantedByPermissions,
   WORKFLOW_DEFAULT_PERMISSIONS,
-  WORKFLOW_PLACEMENTS,
-  type WorkflowActionRecord,
-  type WorkflowPlacement,
   type WorkflowRecord,
-  type WorkflowRunRecord,
 } from '@shared/workflows'
 import { errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
 import { useWorkflows } from '@renderer/state/workflowsStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { confirm } from '@renderer/ui/confirm'
 import { Banner, EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
-import { formatDuration, relativeTime } from '@renderer/util/format'
+import {
+  deleteWorkflowWithConfirm,
+  STARTER_WORKFLOW_CODE,
+  toggleWorkflowEnabledWithConfirm,
+  WorkflowActionsPanel,
+  workflowOwnerDisplayLabel,
+  WorkflowPermissionsPanel,
+  WorkflowRunsPanel,
+} from '@renderer/components/workflows/WorkflowPrimitives'
 import '../styles/workflows.css'
 
 type WorkflowEditorTab = 'code' | 'permissions' | 'actions' | 'runs'
-
-const PERMISSION_PRESETS: ReadonlyArray<{ pattern: string; label: string; description: string }> = [
-  { pattern: 'opengit-read:*', label: 'OpenGit Read', description: 'Read repositories, git status/log, issues, and PRs' },
-  { pattern: 'opengit-action:*', label: 'OpenGit Actions (mutating)', description: 'Create/update/comment/label issues, manage/review/merge PRs, stage, commit' },
-  { pattern: 'retrieval:*', label: 'Bot Retrieval & Workflows', description: 'Search bot rules/skills/history and manage workflows' },
-  { pattern: 'communication:*', label: 'Bot Communication', description: 'Message other bots (requires runAsBotId)' },
-  { pattern: 'agent-management:*', label: 'Sub-bot Management (mutating)', description: 'Create/stop sub-bots (requires runAsBotId)' },
-  { pattern: 'cli-agents:*', label: 'CLI Agents (mutating)', description: 'Start, message, inspect, resume, stop, and clean up managed CLI agents' },
-]
-
-const STARTER_WORKFLOW_CODE = `// Code-mode durable workflow (QuickJS-WASI sandbox)
-// Available globals: ctx, input
-const now = ctx.now();
-const summary = await ctx.step('prepare', () => ({
-  received: input,
-  startedAt: now,
-}));
-return summary;
-`
-
-function statusLabel(status: WorkflowRunRecord['status']): string {
-  switch (status) {
-    case 'queued':
-      return 'Queued'
-    case 'running':
-      return 'Running'
-    case 'waiting':
-      return 'Waiting'
-    case 'paused':
-      return 'Paused'
-    case 'succeeded':
-      return 'Succeeded'
-    case 'failed':
-      return 'Failed'
-    case 'cancelled':
-      return 'Cancelled'
-  }
-}
+type OwnerFilterValue = 'all' | 'system' | 'workspace' | `bot:${string}`
 
 export function WorkflowsView() {
   const workflows = useWorkflows((s) => s.workflows)
@@ -92,35 +52,46 @@ export function WorkflowsView() {
   const error = useWorkflows((s) => s.error)
   const bots = useBots((s) => s.bots)
 
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilterValue>('all')
   const [activeTab, setActiveTab] = useState<WorkflowEditorTab>('code')
   const [creating, setCreating] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
   const [descDraft, setDescDraft] = useState('')
   const [codeDraft, setCodeDraft] = useState('')
   const [permsDraft, setPermsDraft] = useState<string[]>([...WORKFLOW_DEFAULT_PERMISSIONS])
+  const [ownerBotDraft, setOwnerBotDraft] = useState<string>('')
   const [runAsBotDraft, setRunAsBotDraft] = useState<string>('')
-  const [customPermInput, setCustomPermInput] = useState('')
   const [showDocs, setShowDocs] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-
-  // Manual run state
-  const [runInputJson, setRunInputJson] = useState('{}')
-  const [runningManual, setRunningManual] = useState(false)
-
-  // New action form state
-  const [newActionName, setNewActionName] = useState('')
-  const [newActionDesc, setNewActionDesc] = useState('')
-  const [newActionPlacement, setNewActionPlacement] = useState<WorkflowPlacement>('issue.context-menu')
-  const [newActionOrder, setNewActionOrder] = useState('10')
-
-  // askUser answer draft
-  const [askAnswerDraft, setAskAnswerDraft] = useState('')
 
   useEffect(() => {
     void useWorkflows.getState().refresh()
     void useBots.getState().hydrate()
   }, [])
+
+  const filteredWorkflows = useMemo(() => {
+    if (ownerFilter === 'all') return workflows
+    if (ownerFilter === 'system') return workflows.filter((w) => w.authorKind === 'system')
+    if (ownerFilter === 'workspace') return workflows.filter((w) => w.authorKind !== 'system' && !w.ownerBotId)
+    if (ownerFilter.startsWith('bot:')) {
+      const targetBotId = ownerFilter.slice(4)
+      return workflows.filter((w) => w.ownerBotId === targetBotId)
+    }
+    return workflows
+  }, [workflows, ownerFilter])
+
+  const extraOwnerOptions = useMemo(() => {
+    const known = new Set(bots.map((b) => b.id))
+    const extras: Array<{ id: string; label: string }> = []
+    for (const wf of workflows) {
+      if (wf.ownerBotId && !known.has(wf.ownerBotId)) {
+        known.add(wf.ownerBotId)
+        extras.push({ id: wf.ownerBotId, label: wf.ownerBotName ?? 'Deleted bot' })
+      }
+    }
+    return extras
+  }, [bots, workflows])
 
   const selectedWorkflow: WorkflowRecord | null = useMemo(
     () => (creating ? null : workflows.find((w) => w.id === selectedWorkflowId) ?? null),
@@ -134,10 +105,11 @@ export function WorkflowsView() {
       setDescDraft(selectedWorkflow.description)
       setCodeDraft(selectedWorkflow.code)
       setPermsDraft([...selectedWorkflow.permissions])
-      setRunAsBotDraft(selectedWorkflow.runAsBotId ?? '')
+      setOwnerBotDraft(selectedWorkflow.ownerBotId ?? '')
+      setRunAsBotDraft(selectedWorkflow.ownerBotId ?? selectedWorkflow.runAsBotId ?? '')
       setSaveError(null)
     }
-  }, [creating, selectedWorkflow?.id, selectedWorkflow?.currentRevision, selectedWorkflow?.updatedAt])
+  }, [creating, selectedWorkflow?.id, selectedWorkflow?.currentRevision, selectedWorkflow?.updatedAt, selectedWorkflow?.ownerBotId])
 
   const workflowRuns = useMemo(
     () => (selectedWorkflow ? runs.filter((r) => r.workflowId === selectedWorkflow.id) : runs),
@@ -149,35 +121,71 @@ export function WorkflowsView() {
     [actions, selectedWorkflow],
   )
 
-  const grantedMutatingTools = useMemo(
-    () => mutatingToolsGrantedByPermissions(permsDraft, tools),
-    [permsDraft, tools],
-  )
-
   const isReadOnlySystem = selectedWorkflow?.authorKind === 'system'
+  const isOwnedDraft = Boolean(ownerBotDraft)
+
+  const selectExistingWorkflow = (wf: WorkflowRecord) => {
+    setCreating(false)
+    setNameDraft(wf.name)
+    setDescDraft(wf.description)
+    setCodeDraft(wf.code)
+    setPermsDraft([...wf.permissions])
+    setOwnerBotDraft(wf.ownerBotId ?? '')
+    setRunAsBotDraft(wf.ownerBotId ?? wf.runAsBotId ?? '')
+    setSaveError(null)
+    useWorkflows.getState().selectWorkflow(wf.id)
+  }
 
   const startCreateNew = () => {
+    const preselectedOwner = ownerFilter.startsWith('bot:') ? ownerFilter.slice(4) : ''
     setCreating(true)
     setNameDraft('')
     setDescDraft('')
     setCodeDraft(STARTER_WORKFLOW_CODE)
     setPermsDraft([...WORKFLOW_DEFAULT_PERMISSIONS])
-    setRunAsBotDraft('')
+    setOwnerBotDraft(preselectedOwner)
+    setRunAsBotDraft(preselectedOwner)
     setSaveError(null)
     setActiveTab('code')
   }
 
+  const handleOwnerChange = (nextOwner: string) => {
+    setOwnerBotDraft(nextOwner)
+    if (nextOwner) {
+      setRunAsBotDraft(nextOwner)
+    } else if (ownerBotDraft && runAsBotDraft === ownerBotDraft) {
+      setRunAsBotDraft('')
+    }
+  }
+
   const handleSave = async () => {
-    setSaving(true)
     setSaveError(null)
+    const trimmedName = nameDraft.trim()
+    const trimmedDesc = descDraft.trim()
+    if (!trimmedName) {
+      setSaveError('Workflow name must be a non-empty string.')
+      return
+    }
+    if (ownerBotDraft && !trimmedDesc) {
+      setSaveError('Bot-owned workflows require a non-empty description.')
+      return
+    }
+    if (!codeDraft.trim()) {
+      setSaveError('Workflow code cannot be empty.')
+      return
+    }
+    setSaving(true)
     try {
+      const effectiveOwner = ownerBotDraft || null
+      const effectiveRunAs = effectiveOwner ?? (runAsBotDraft || null)
       if (creating) {
         const created = await useWorkflows.getState().createWorkflow({
-          name: nameDraft.trim(),
-          description: descDraft.trim(),
+          name: trimmedName,
+          description: trimmedDesc,
           code: codeDraft,
           permissions: permsDraft,
-          runAsBotId: runAsBotDraft || null,
+          ownerBotId: effectiveOwner,
+          runAsBotId: effectiveRunAs,
           enabled: true,
         })
         setCreating(false)
@@ -185,11 +193,12 @@ export function WorkflowsView() {
         toast('success', `Created workflow "${created.name}"`)
       } else if (selectedWorkflow) {
         const updated = await useWorkflows.getState().updateWorkflow(selectedWorkflow.id, {
-          name: nameDraft.trim(),
-          description: descDraft.trim(),
+          name: trimmedName,
+          description: trimmedDesc,
           code: codeDraft,
           permissions: permsDraft,
-          runAsBotId: runAsBotDraft || null,
+          ownerBotId: effectiveOwner,
+          runAsBotId: effectiveRunAs,
         })
         toast('success', `Saved "${updated.name}" (rev ${updated.currentRevision})`)
       }
@@ -200,132 +209,9 @@ export function WorkflowsView() {
     }
   }
 
-  const handleToggleWorkflowEnabled = async (wf: WorkflowRecord) => {
-    const nextEnabled = !wf.enabled
-    if (nextEnabled) {
-      const mutating = mutatingToolsGrantedByPermissions(wf.permissions, tools)
-      if (mutating.length > 0 && wf.authorKind === 'bot') {
-        const ok = await confirm({
-          title: `Enable "${wf.name}"?`,
-          description: `This bot-authored workflow declares mutating tools: ${mutating.join(', ')}. Enable it?`,
-          confirmLabel: 'Enable workflow',
-        })
-        if (!ok) return
-      }
-    }
-    try {
-      await useWorkflows.getState().updateWorkflow(wf.id, { enabled: nextEnabled })
-    } catch (err) {
-      toast('error', 'Could not update workflow', errorMessage(err))
-    }
-  }
-
   const handleDeleteWorkflow = async () => {
     if (!selectedWorkflow || selectedWorkflow.authorKind === 'system') return
-    const ok = await confirm({
-      title: `Delete "${selectedWorkflow.name}"?`,
-      description: 'This removes the workflow, its revisions, bound actions, and run history.',
-      confirmLabel: 'Delete',
-      danger: true,
-    })
-    if (!ok) return
-    try {
-      await useWorkflows.getState().deleteWorkflow(selectedWorkflow.id)
-      toast('info', `Deleted workflow "${selectedWorkflow.name}"`)
-    } catch (err) {
-      toast('error', 'Could not delete workflow', errorMessage(err))
-    }
-  }
-
-  const togglePermission = (pattern: string) => {
-    if (isReadOnlySystem) return
-    setPermsDraft((current) =>
-      current.includes(pattern) ? current.filter((p) => p !== pattern) : [...current, pattern],
-    )
-  }
-
-  const addCustomPermission = () => {
-    const trimmed = customPermInput.trim()
-    if (!trimmed || isReadOnlySystem) return
-    if (!permsDraft.includes(trimmed)) {
-      setPermsDraft((current) => [...current, trimmed])
-    }
-    setCustomPermInput('')
-  }
-
-  const handleCreateAction = async () => {
-    if (!selectedWorkflow) return
-    const name = newActionName.trim()
-    if (!name) {
-      toast('warning', 'Enter an action name.')
-      return
-    }
-    try {
-      const orderNum = Number.parseInt(newActionOrder, 10)
-      await useWorkflows.getState().createAction({
-        name,
-        description: newActionDesc.trim(),
-        placement: newActionPlacement,
-        workflowId: selectedWorkflow.id,
-        order: Number.isFinite(orderNum) ? orderNum : 10,
-        enabled: true,
-      })
-      setNewActionName('')
-      setNewActionDesc('')
-      toast('success', `Added action "${name}"`)
-    } catch (err) {
-      toast('error', 'Could not create action', errorMessage(err))
-    }
-  }
-
-  const handleToggleActionEnabled = async (action: WorkflowActionRecord) => {
-    const nextEnabled = !action.enabled
-    if (nextEnabled) {
-      const targetWf = workflows.find((w) => w.id === action.workflowId)
-      const mutating = targetWf ? mutatingToolsGrantedByPermissions(targetWf.permissions, tools) : []
-      if (mutating.length > 0 && action.authorKind === 'bot') {
-        const ok = await confirm({
-          title: `Enable action "${action.name}"?`,
-          description: `This action runs "${targetWf?.name ?? action.workflowId}", which can call mutating tools: ${mutating.join(', ')}.`,
-          confirmLabel: 'Enable action',
-        })
-        if (!ok) return
-      }
-    }
-    try {
-      await useWorkflows.getState().updateAction(action.id, { enabled: nextEnabled })
-    } catch (err) {
-      toast('error', 'Could not update action', errorMessage(err))
-    }
-  }
-
-  const handleManualRun = async () => {
-    if (!selectedWorkflow) return
-    let parsed: unknown = {}
-    try {
-      parsed = runInputJson.trim() ? (JSON.parse(runInputJson) as unknown) : {}
-    } catch (err) {
-      toast('error', 'Invalid JSON input', errorMessage(err))
-      return
-    }
-    setRunningManual(true)
-    try {
-      await useWorkflows.getState().runWorkflow(selectedWorkflow.id, parsed)
-      setActiveTab('runs')
-    } catch (err) {
-      toast('error', 'Could not start workflow run', errorMessage(err))
-    } finally {
-      setRunningManual(false)
-    }
-  }
-
-  const handleSubmitAskAnswer = async (runId: string, answer: unknown) => {
-    try {
-      await useWorkflows.getState().answerWait(runId, answer)
-      setAskAnswerDraft('')
-    } catch (err) {
-      toast('error', 'Could not submit answer', errorMessage(err))
-    }
+    await deleteWorkflowWithConfirm(selectedWorkflow)
   }
 
   return (
@@ -353,51 +239,95 @@ export function WorkflowsView() {
 
       <div className="og-workflows__body">
         <aside className="og-workflows__sidebar" data-testid="workflows-list">
-          {workflows.length === 0 ? (
-            <EmptyState title="No workflows yet">Create a durable JavaScript workflow to automate tasks.</EmptyState>
+          <div className="og-workflows__filter-bar">
+            <select
+              className="og-workflows__select og-workflows__filter-select"
+              aria-label="Filter workflows by owner"
+              value={ownerFilter}
+              onChange={(e) => setOwnerFilter(e.target.value as OwnerFilterValue)}
+              data-testid="workflows-owner-filter"
+            >
+              <option value="all">All owners ({workflows.length})</option>
+              <option value="system">System</option>
+              <option value="workspace">Workspace (unowned)</option>
+              {bots.map((bot) => (
+                <option key={bot.id} value={`bot:${bot.id}`}>
+                  Bot: {bot.name}
+                </option>
+              ))}
+              {extraOwnerOptions.map((extra) => (
+                <option key={extra.id} value={`bot:${extra.id}`}>
+                  Bot: {extra.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {filteredWorkflows.length === 0 ? (
+            <EmptyState title="No matching workflows">
+              {workflows.length === 0
+                ? 'Create a durable JavaScript workflow to automate tasks.'
+                : 'No workflows match the selected owner filter.'}
+            </EmptyState>
           ) : (
-            workflows.map((wf) => (
-              <div
-                key={wf.id}
-                role="button"
-                tabIndex={0}
-                className={cx('og-workflows__list-item', !creating && selectedWorkflow?.id === wf.id && 'og-workflows__list-item--active')}
-                onClick={() => {
-                  setCreating(false)
-                  useWorkflows.getState().selectWorkflow(wf.id)
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    setCreating(false)
-                    useWorkflows.getState().selectWorkflow(wf.id)
-                  }
-                }}
-                data-testid={`workflow-item-${wf.id}`}
-                data-workflow-name={wf.name}
-              >
-                <div className="og-workflows__list-meta">
-                  <span className="og-workflows__list-name">{wf.name}</span>
-                  <div className="og-workflows__list-tags">
-                    <span className={cx('og-workflows__badge', `og-workflows__badge--${wf.authorKind}`)}>
-                      {wf.authorKind}
-                    </span>
-                    <span className="mono">rev {wf.currentRevision}</span>
-                    {!wf.enabled && <span className="og-workflows__badge">disabled</span>}
+            filteredWorkflows.map((wf) => {
+              const ownerLabel = workflowOwnerDisplayLabel(wf, bots)
+              return (
+                <div
+                  key={wf.id}
+                  role="button"
+                  tabIndex={0}
+                  className={cx('og-workflows__list-item', !creating && selectedWorkflow?.id === wf.id && 'og-workflows__list-item--active')}
+                  onClick={() => selectExistingWorkflow(wf)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      selectExistingWorkflow(wf)
+                    }
+                  }}
+                  data-testid={`workflow-item-${wf.id}`}
+                  data-workflow-name={wf.name}
+                  data-owner-bot-id={wf.ownerBotId ?? ''}
+                >
+                  <div className="og-workflows__list-meta">
+                    <span className="og-workflows__list-name">{wf.name}</span>
+                    {wf.description && (
+                      <span className="og-workflows__list-desc">{wf.description}</span>
+                    )}
+                    <div className="og-workflows__list-tags">
+                      <span
+                        className={cx(
+                          'og-workflows__badge',
+                          wf.authorKind === 'system'
+                            ? 'og-workflows__badge--system'
+                            : wf.ownerBotId
+                              ? 'og-workflows__badge--owner'
+                              : undefined,
+                        )}
+                        data-testid="workflow-list-owner-badge"
+                      >
+                        {wf.ownerBotId ? `Owner: ${ownerLabel}` : ownerLabel}
+                      </span>
+                      <span className={cx('og-workflows__badge', `og-workflows__badge--${wf.authorKind}`)}>
+                        {wf.authorKind}
+                      </span>
+                      <span className="mono">rev {wf.currentRevision}</span>
+                      {!wf.enabled && <span className="og-workflows__badge">disabled</span>}
+                    </div>
                   </div>
+                  {wf.authorKind !== 'system' && (
+                    <input
+                      type="checkbox"
+                      checked={wf.enabled}
+                      aria-label={`Enable ${wf.name}`}
+                      data-testid={`workflow-toggle-${wf.id}`}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => void toggleWorkflowEnabledWithConfirm(wf, tools)}
+                    />
+                  )}
                 </div>
-                {wf.authorKind !== 'system' && (
-                  <input
-                    type="checkbox"
-                    checked={wf.enabled}
-                    aria-label={`Enable ${wf.name}`}
-                    data-testid={`workflow-toggle-${wf.id}`}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => void handleToggleWorkflowEnabled(wf)}
-                  />
-                )}
-              </div>
-            ))
+              )
+            })
           )}
         </aside>
 
@@ -463,25 +393,54 @@ export function WorkflowsView() {
                         <strong>System workflow (read-only):</strong> Built-in system workflows run through the same durable engine and can be inspected or manually run, but cannot be edited or deleted.
                       </Banner>
                     )}
+
+                    <label className="og-workflows__field">
+                      <span className="og-workflows__label">Name</span>
+                      <input
+                        className="og-workflows__input"
+                        value={nameDraft}
+                        onChange={(e) => setNameDraft(e.target.value)}
+                        disabled={isReadOnlySystem}
+                        placeholder="e.g. Auto-label bug issues"
+                        data-testid="workflow-name-input"
+                      />
+                    </label>
+
                     <div className="og-workflows__field-row">
                       <label className="og-workflows__field">
-                        <span className="og-workflows__label">Name</span>
-                        <input
-                          className="og-workflows__input"
-                          value={nameDraft}
-                          onChange={(e) => setNameDraft(e.target.value)}
-                          disabled={isReadOnlySystem}
-                          placeholder="e.g. Auto-label bug issues"
-                          data-testid="workflow-name-input"
-                        />
-                      </label>
-                      <label className="og-workflows__field">
-                        <span className="og-workflows__label">Run as bot (optional, for bot-scoped tools)</span>
+                        <span className="og-workflows__label">Owner</span>
                         <select
                           className="og-workflows__select"
-                          value={runAsBotDraft}
-                          onChange={(e) => setRunAsBotDraft(e.target.value)}
+                          value={ownerBotDraft}
+                          onChange={(e) => handleOwnerChange(e.target.value)}
                           disabled={isReadOnlySystem}
+                          data-testid="workflow-owner-select"
+                        >
+                          <option value="">Workspace (no owner)</option>
+                          {bots.map((bot) => (
+                            <option key={bot.id} value={bot.id}>
+                              {bot.name}
+                            </option>
+                          ))}
+                          {ownerBotDraft && !bots.some((b) => b.id === ownerBotDraft) && (
+                            <option value={ownerBotDraft}>
+                              {selectedWorkflow?.ownerBotName ?? 'Deleted bot'}
+                            </option>
+                          )}
+                        </select>
+                      </label>
+
+                      <label className="og-workflows__field">
+                        <span className="og-workflows__label">
+                          {isOwnedDraft
+                            ? 'Run as bot (locked to owner)'
+                            : 'Run as bot (optional, for bot-scoped tools)'}
+                        </span>
+                        <select
+                          className="og-workflows__select"
+                          value={isOwnedDraft ? ownerBotDraft : runAsBotDraft}
+                          onChange={(e) => setRunAsBotDraft(e.target.value)}
+                          disabled={isReadOnlySystem || isOwnedDraft}
                           data-testid="workflow-run-as-bot"
                         >
                           <option value="">None (workspace tools only)</option>
@@ -490,12 +449,19 @@ export function WorkflowsView() {
                               {bot.name}
                             </option>
                           ))}
+                          {isOwnedDraft && !bots.some((b) => b.id === ownerBotDraft) && (
+                            <option value={ownerBotDraft}>
+                              {selectedWorkflow?.ownerBotName ?? 'Deleted bot'}
+                            </option>
+                          )}
                         </select>
                       </label>
                     </div>
 
                     <label className="og-workflows__field">
-                      <span className="og-workflows__label">Description</span>
+                      <span className="og-workflows__label">
+                        {isOwnedDraft ? 'Description (required for bot-owned workflows)' : 'Description'}
+                      </span>
                       <input
                         className="og-workflows__input"
                         value={descDraft}
@@ -572,442 +538,31 @@ export function WorkflowsView() {
                 )}
 
                 {activeTab === 'permissions' && (
-                  <>
-                    <div className="og-workflows__card">
-                      <div className="og-workflows__label">Permission presets</div>
-                      <div className="og-workflows__bar-group">
-                        {PERMISSION_PRESETS.map((preset) => {
-                          const active = permsDraft.includes(preset.pattern)
-                          return (
-                            <button
-                              key={preset.pattern}
-                              type="button"
-                              className={cx('og-chip', active && 'og-chip--active')}
-                              disabled={isReadOnlySystem}
-                              onClick={() => togglePermission(preset.pattern)}
-                              title={preset.description}
-                              data-testid={`perm-preset-${preset.pattern}`}
-                            >
-                              {preset.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-
-                      {!isReadOnlySystem && (
-                        <div className="og-workflows__bar-group">
-                          <input
-                            className="og-workflows__input"
-                            value={customPermInput}
-                            onChange={(e) => setCustomPermInput(e.target.value)}
-                            placeholder="Add tool name or pattern (e.g. comment_on_issue)"
-                            data-testid="workflow-custom-perm-input"
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') addCustomPermission()
-                            }}
-                          />
-                          <Button size="sm" onClick={addCustomPermission} data-testid="workflow-custom-perm-add">
-                            Add permission
-                          </Button>
-                        </div>
-                      )}
-
-                      {grantedMutatingTools.length > 0 && (
-                        <Banner tone="warning">
-                          <strong>Mutating tools permitted ({grantedMutatingTools.length}):</strong> {grantedMutatingTools.join(', ')}
-                        </Banner>
-                      )}
-                    </div>
-
-                    <div className="og-workflows__card">
-                      <div className="og-workflows__label">Catalog tools</div>
-                      <div className="og-workflows__perm-grid">
-                        {tools.map((tool) => {
-                          const explicit = permsDraft.includes(tool.name)
-                          const effective = isToolAllowedByPermissions(permsDraft, tool.name, tool.category)
-                          return (
-                            <label key={tool.name} className="og-workflows__perm-item" title={tool.description}>
-                              <input
-                                type="checkbox"
-                                checked={explicit || effective}
-                                disabled={isReadOnlySystem || (!explicit && effective)}
-                                onChange={() => togglePermission(tool.name)}
-                                data-testid={`perm-tool-${tool.name}`}
-                              />
-                              <span className="mono">{tool.name}</span>
-                              {tool.mutating && (
-                                <span className="og-workflows__badge og-workflows__badge--mutating">mutating</span>
-                              )}
-                              {tool.scope === 'bot' && (
-                                <span className="og-workflows__badge og-workflows__badge--bot">bot</span>
-                              )}
-                            </label>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    {!isReadOnlySystem && (
-                      <div className="og-workflows__bar">
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={Save}
-                          disabled={saving}
-                          onClick={() => void handleSave()}
-                          data-testid="workflow-save-perms-btn"
-                        >
-                          {saving ? 'Saving…' : 'Save permissions'}
-                        </Button>
-                      </div>
-                    )}
-                  </>
+                  <WorkflowPermissionsPanel
+                    permsDraft={permsDraft}
+                    tools={tools}
+                    isReadOnly={isReadOnlySystem}
+                    saving={saving}
+                    onChangePerms={setPermsDraft}
+                    onSave={() => void handleSave()}
+                  />
                 )}
 
                 {activeTab === 'actions' && selectedWorkflow && (
-                  <>
-                    <div className="og-workflows__card">
-                      <div className="og-workflows__label">Bind a custom UI action to &ldquo;{selectedWorkflow.name}&rdquo;</div>
-                      <div className="og-workflows__field-row">
-                        <label className="og-workflows__field">
-                          <span className="og-workflows__label">Action label</span>
-                          <input
-                            className="og-workflows__input"
-                            value={newActionName}
-                            onChange={(e) => setNewActionName(e.target.value)}
-                            placeholder="e.g. Comment & tag issue"
-                            data-testid="workflow-action-name-input"
-                          />
-                        </label>
-                        <label className="og-workflows__field">
-                          <span className="og-workflows__label">Placement</span>
-                          <select
-                            className="og-workflows__select"
-                            value={newActionPlacement}
-                            onChange={(e) => setNewActionPlacement(e.target.value as WorkflowPlacement)}
-                            data-testid="workflow-action-placement-select"
-                          >
-                            {WORKFLOW_PLACEMENTS.map((p) => (
-                              <option key={p} value={p}>
-                                {p}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
-                      <div className="og-workflows__field-row">
-                        <label className="og-workflows__field">
-                          <span className="og-workflows__label">Description</span>
-                          <input
-                            className="og-workflows__input"
-                            value={newActionDesc}
-                            onChange={(e) => setNewActionDesc(e.target.value)}
-                            placeholder="Optional description"
-                            data-testid="workflow-action-desc-input"
-                          />
-                        </label>
-                        <label className="og-workflows__field">
-                          <span className="og-workflows__label">Sort order</span>
-                          <input
-                            className="og-workflows__input"
-                            type="number"
-                            value={newActionOrder}
-                            onChange={(e) => setNewActionOrder(e.target.value)}
-                            data-testid="workflow-action-order-input"
-                          />
-                        </label>
-                      </div>
-                      <div>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={Plus}
-                          onClick={() => void handleCreateAction()}
-                          data-testid="workflow-action-create-btn"
-                        >
-                          Add action
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="og-workflows__card" data-testid="workflow-actions-list">
-                      <div className="og-workflows__label">Configured actions</div>
-                      {workflowActions.length === 0 ? (
-                        <EmptyState title="No actions bound">Add an action above to surface this workflow in issue context menus.</EmptyState>
-                      ) : (
-                        workflowActions.map((act) => (
-                          <div
-                            key={act.id}
-                            className="og-workflows__bar"
-                            data-testid={`workflow-action-row-${act.id}`}
-                          >
-                            <div className="og-workflows__bar-group">
-                              <strong>{act.name}</strong>
-                              <span className="og-workflows__badge mono">{act.placement}</span>
-                              <span className={cx('og-workflows__badge', `og-workflows__badge--${act.authorKind}`)}>
-                                {act.authorKind}
-                              </span>
-                              <span className="og-workflows__badge">order {act.order}</span>
-                            </div>
-                            <div className="og-workflows__bar-group">
-                              <label className="og-workflows__bar-group">
-                                <input
-                                  type="checkbox"
-                                  checked={act.enabled}
-                                  onChange={() => void handleToggleActionEnabled(act)}
-                                  data-testid={`workflow-action-toggle-${act.id}`}
-                                />
-                                <span>Enabled</span>
-                              </label>
-                              {act.authorKind !== 'system' && (
-                                <Button
-                                  size="sm"
-                                  variant="danger"
-                                  icon={Trash2}
-                                  onClick={() => void useWorkflows.getState().deleteAction(act.id)}
-                                  data-testid={`workflow-action-delete-${act.id}`}
-                                >
-                                  Delete
-                                </Button>
-                              )}
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </>
+                  <WorkflowActionsPanel
+                    workflow={selectedWorkflow}
+                    actions={workflowActions}
+                    tools={tools}
+                  />
                 )}
 
                 {activeTab === 'runs' && selectedWorkflow && (
-                  <>
-                    <div className="og-workflows__card">
-                      <div className="og-workflows__bar">
-                        <span className="og-workflows__label">Manual run input (JSON)</span>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={Play}
-                          disabled={runningManual}
-                          onClick={() => void handleManualRun()}
-                          data-testid="workflow-manual-run-btn"
-                        >
-                          {runningManual ? 'Starting…' : 'Run workflow'}
-                        </Button>
-                      </div>
-                      <textarea
-                        className="og-workflows__textarea og-workflows__json"
-                        value={runInputJson}
-                        onChange={(e) => setRunInputJson(e.target.value)}
-                        spellCheck={false}
-                        data-testid="workflow-manual-input"
-                      />
-                    </div>
-
-                    <div className="og-workflows__runs-layout">
-                      <div className="og-workflows__runs-list" data-testid="workflow-runs-list">
-                        {workflowRuns.length === 0 ? (
-                          <EmptyState title="No runs yet">Start a manual run or trigger a bound action.</EmptyState>
-                        ) : (
-                          workflowRuns.map((run) => (
-                            <div
-                              key={run.id}
-                              role="button"
-                              tabIndex={0}
-                              className={cx('og-workflows__run-row', selectedRunId === run.id && 'og-workflows__run-row--active')}
-                              onClick={() => void useWorkflows.getState().selectRun(run.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault()
-                                  void useWorkflows.getState().selectRun(run.id)
-                                }
-                              }}
-                              data-testid="workflow-run-row"
-                              data-run-id={run.id}
-                              data-run-status={run.status}
-                            >
-                              <div className="og-workflows__bar">
-                                <span className={cx('og-workflows__badge', `og-workflows__badge--${run.status}`)} data-testid="workflow-run-status">
-                                  {statusLabel(run.status)}
-                                </span>
-                                <span className="mono" style={{ fontSize: 11 }}>
-                                  rev {run.revision} · {relativeTime(run.createdAt)}
-                                </span>
-                              </div>
-                              <div className="og-workflows__bar-group" onClick={(e) => e.stopPropagation()}>
-                                {(run.status === 'queued' || run.status === 'running' || run.status === 'waiting') && (
-                                  <Button
-                                    size="sm"
-                                    icon={Pause}
-                                    onClick={() => void useWorkflows.getState().pauseRun(run.id)}
-                                    data-testid="workflow-run-pause"
-                                  >
-                                    Pause
-                                  </Button>
-                                )}
-                                {run.status === 'paused' && (
-                                  <Button
-                                    size="sm"
-                                    icon={Play}
-                                    onClick={() => void useWorkflows.getState().resumeRun(run.id)}
-                                    data-testid="workflow-run-resume"
-                                  >
-                                    Resume
-                                  </Button>
-                                )}
-                                {(run.status === 'queued' || run.status === 'running' || run.status === 'waiting' || run.status === 'paused') && (
-                                  <Button
-                                    size="sm"
-                                    icon={XCircle}
-                                    onClick={() => void useWorkflows.getState().cancelRun(run.id)}
-                                    data-testid="workflow-run-cancel"
-                                  >
-                                    Cancel
-                                  </Button>
-                                )}
-                                {(run.status === 'failed' || run.status === 'cancelled') && (
-                                  <Button
-                                    size="sm"
-                                    icon={RotateCcw}
-                                    onClick={() => void useWorkflows.getState().retryRun(run.id)}
-                                    data-testid="workflow-run-retry"
-                                  >
-                                    Retry
-                                  </Button>
-                                )}
-                                <Button
-                                  size="sm"
-                                  icon={RefreshCw}
-                                  onClick={() => void useWorkflows.getState().rerun(run.id)}
-                                  data-testid="workflow-run-rerun"
-                                >
-                                  Rerun
-                                </Button>
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      <div className="og-workflows__card" data-testid="workflow-run-detail">
-                        {!selectedRunDetail ? (
-                          <EmptyState title="Select a run">Click a run on the left to inspect its step and tool timeline.</EmptyState>
-                        ) : (
-                          <>
-                            <div className="og-workflows__bar">
-                              <div className="og-workflows__bar-group">
-                                <span
-                                  className={cx('og-workflows__badge', `og-workflows__badge--${selectedRunDetail.run.status}`)}
-                                  data-testid="workflow-detail-status"
-                                >
-                                  {statusLabel(selectedRunDetail.run.status)}
-                                </span>
-                                <span className="mono" style={{ fontSize: 12 }}>
-                                  {selectedRunDetail.run.id}
-                                </span>
-                              </div>
-                              <span className="mono" style={{ fontSize: 11 }}>
-                                rev {selectedRunDetail.run.revision} · trigger: {selectedRunDetail.run.trigger.kind}
-                              </span>
-                            </div>
-
-                            {selectedRunDetail.run.waitState?.kind === 'askUser' &&
-                              (selectedRunDetail.run.status === 'waiting' || selectedRunDetail.run.status === 'paused') && (
-                                <div className="og-workflows__card" data-testid="workflow-ask-user-panel">
-                                  <div className="og-workflows__label">Waiting for your answer</div>
-                                  <div>{selectedRunDetail.run.waitState.prompt}</div>
-                                  {selectedRunDetail.run.waitState.choices && selectedRunDetail.run.waitState.choices.length > 0 && (
-                                    <div className="og-workflows__bar-group">
-                                      {selectedRunDetail.run.waitState.choices.map((choice) => (
-                                        <Button
-                                          key={choice}
-                                          size="sm"
-                                          variant="primary"
-                                          onClick={() => void handleSubmitAskAnswer(selectedRunDetail.run.id, choice)}
-                                          data-testid={`workflow-ask-choice-${choice}`}
-                                        >
-                                          {choice}
-                                        </Button>
-                                      ))}
-                                    </div>
-                                  )}
-                                  <div className="og-workflows__bar-group">
-                                    <input
-                                      className="og-workflows__input"
-                                      style={{ flex: 1 }}
-                                      value={askAnswerDraft}
-                                      onChange={(e) => setAskAnswerDraft(e.target.value)}
-                                      placeholder={selectedRunDetail.run.waitState.placeholder ?? 'Type your answer…'}
-                                      data-testid="workflow-ask-input"
-                                    />
-                                    <Button
-                                      size="sm"
-                                      variant="primary"
-                                      onClick={() => void handleSubmitAskAnswer(selectedRunDetail.run.id, askAnswerDraft)}
-                                      data-testid="workflow-ask-submit"
-                                    >
-                                      Submit answer
-                                    </Button>
-                                  </div>
-                                </div>
-                              )}
-
-                            {selectedRunDetail.run.error && (
-                              <Banner tone="danger">
-                                <strong>Run error:</strong> {selectedRunDetail.run.error}
-                              </Banner>
-                            )}
-
-                            <div className="og-workflows__label">Step &amp; Tool Timeline ({selectedRunDetail.steps.length})</div>
-                            {selectedRunDetail.steps.length === 0 ? (
-                              <div style={{ fontSize: 12, color: 'var(--ink-2)' }}>No steps recorded yet.</div>
-                            ) : (
-                              selectedRunDetail.steps.map((step) => {
-                                const dur =
-                                  step.finishedAt !== null ? formatDuration(Math.max(0, step.finishedAt - step.startedAt)) : 'running…'
-                                return (
-                                  <div key={step.seq} className="og-workflows__step-row" data-testid="workflow-step-row">
-                                    <div className="og-workflows__bar">
-                                      <div className="og-workflows__bar-group">
-                                        <span className="mono">#{step.seq}</span>
-                                        <span className="og-workflows__badge">{step.kind}</span>
-                                        <strong>{step.toolName ?? step.name}</strong>
-                                        <span className={cx('og-workflows__badge', `og-workflows__badge--${step.status}`)}>
-                                          {step.status}
-                                        </span>
-                                      </div>
-                                      <span className="mono" style={{ fontSize: 11 }}>
-                                        attempts: {step.attempts} · {dur}
-                                      </span>
-                                    </div>
-                                    {step.argsSummary && (
-                                      <div style={{ fontSize: 12, color: 'var(--ink-1)' }}>{step.argsSummary}</div>
-                                    )}
-                                    {step.error && (
-                                      <pre className="og-workflows__pre" style={{ color: 'var(--danger, #e5484d)' }}>
-                                        {step.error}
-                                      </pre>
-                                    )}
-                                    {step.result !== null && step.result !== undefined && (
-                                      <pre className="og-workflows__pre">{JSON.stringify(step.result, null, 2)}</pre>
-                                    )}
-                                  </div>
-                                )
-                              })
-                            )}
-
-                            {selectedRunDetail.run.output !== null && selectedRunDetail.run.output !== undefined && (
-                              <>
-                                <div className="og-workflows__label">Run Output</div>
-                                <pre className="og-workflows__pre" data-testid="workflow-run-output">
-                                  {JSON.stringify(selectedRunDetail.run.output, null, 2)}
-                                </pre>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </>
+                  <WorkflowRunsPanel
+                    workflow={selectedWorkflow}
+                    runs={workflowRuns}
+                    selectedRunId={selectedRunId}
+                    selectedRunDetail={selectedRunDetail}
+                  />
                 )}
               </div>
             </>

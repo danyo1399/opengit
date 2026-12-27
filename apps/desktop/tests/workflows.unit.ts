@@ -789,25 +789,44 @@ describe('Permission gating, activity auditing, run-as-bot context, and bot auth
       emit: () => undefined,
     }
 
+    // Missing description rejected for bot-owned workflow
+    const missingDescRes = await h.catalog.executeTool(
+      'create_workflow',
+      { name: 'No Desc', code: 'return 1;' },
+      botCtx,
+    )
+    expect(missingDescRes.isError).toBe(true)
+    expect(missingDescRes.text).toMatch(/description/i)
+
     // Syntax error returned cleanly
     const badRes = await h.catalog.executeTool(
       'create_workflow',
-      { name: 'Broken', code: 'const x = ;' },
+      { name: 'Broken', description: 'Invalid syntax test', code: 'const x = ;' },
       botCtx,
     )
     expect(badRes.isError).toBe(true)
     expect(badRes.text).toMatch(/syntax/i)
 
-    // Valid bot-created workflow starts disabled and defaults runAsBotId = bot-author
+    // Valid bot-created workflow starts disabled and sets ownerBotId = runAsBotId = bot-author
     const createRes = await h.catalog.executeTool(
       'create_workflow',
-      { name: 'Bot Draft', code: 'return { ok: true, got: input.x };', permissions: ['opengit-read:*'] },
+      {
+        name: 'Bot Draft',
+        description: 'Echoes input for testing',
+        code: 'return { ok: true, got: input.x };',
+        permissions: ['opengit-read:*'],
+      },
       botCtx,
     )
     expect(createRes.isError).toBeFalsy()
-    const createdWf = (createRes.details as { workflow: { id: string; enabled: boolean; authorKind: string; runAsBotId: string | null } }).workflow
+    const createdWf = (
+      createRes.details as {
+        workflow: { id: string; enabled: boolean; authorKind: string; ownerBotId: string | null; runAsBotId: string | null }
+      }
+    ).workflow
     expect(createdWf.enabled).toBe(false)
     expect(createdWf.authorKind).toBe('bot')
+    expect(createdWf.ownerBotId).toBe('bot-author')
     expect(createdWf.runAsBotId).toBe('bot-author')
 
     // Bot-created action also starts disabled
@@ -1551,11 +1570,11 @@ describe('Dogfooding: Assign to Agent system workflow parity', () => {
 
     const botAuthoredWf = await h.workflows.api.create({
       name: 'Bot Authored Workflow',
+      description: 'Authored by bot-1 for createdBy attribution test',
       code: 'return { ok: true };',
       enabled: true,
       authorKind: 'bot',
       authorBotId: 'bot-1',
-      runAsBotId: null,
     })
     const botAuthorRun = await h.workflows.api.run(botAuthoredWf.id, {}, { trigger: { kind: 'manual' } })
 
@@ -1603,5 +1622,362 @@ describe('Dogfooding: Assign to Agent system workflow parity', () => {
       botName: 'Helper Bot',
     })
     expect(h.jobs.getSummary('legacy-wf-user')?.createdBy).toEqual({ kind: 'user' })
+  })
+})
+
+describe('Bot-owned workflows: migration v10, ownership invariants, bot deletion, and scoped bot tools', () => {
+  it('migrates v9 opengit.sqlite to v10 preserving system/workspace workflows and backfilling bot-authored ownership', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'v9-workflows.sqlite')
+    const raw = openSqliteConnection(dbPath)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      migrations: OPENGIT_MIGRATIONS.filter((m) => m.version <= 9),
+      maxKnownVersion: 9,
+    })
+
+    // Seed v9 workflows: system, legacy workspace user (with run_as_bot_id), and bot-authored
+    raw.exec(`
+      INSERT INTO workflows (id, name, description, enabled, author_kind, author_bot_id, run_as_bot_id, current_revision, created_at, updated_at)
+      VALUES
+        ('sys-1', 'System Flow', 'Built-in', 1, 'system', NULL, NULL, 1, 100, 100),
+        ('ws-1', 'Legacy Workspace', 'Workspace flow', 1, 'user', NULL, 'bot-legacy', 1, 101, 101),
+        ('bot-wf-1', 'Bot Authored', 'Created by bot', 0, 'bot', 'bot-alpha', NULL, 1, 102, 102);
+      INSERT INTO workflow_revisions (workflow_id, revision, code, permissions, created_at)
+      VALUES
+        ('sys-1', 1, 'return 1;', '[]', 100),
+        ('ws-1', 1, 'return 2;', '[]', 101),
+        ('bot-wf-1', 1, 'return 3;', '["opengit-read:*"]', 102);
+    `)
+    raw.close()
+
+    const upgraded = openOpengitDb(dbPath)
+    closeables.push(() => upgraded.close())
+    expect(upgraded.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
+
+    const rows = upgraded.rawDb
+      .prepare('SELECT id, author_kind, author_bot_id, owner_bot_id, run_as_bot_id FROM workflows ORDER BY id ASC')
+      .all() as Array<Record<string, unknown>>
+    const byId = new Map(rows.map((r) => [String(r.id), r]))
+
+    expect(byId.get('sys-1')?.owner_bot_id).toBeNull()
+    expect(byId.get('sys-1')?.run_as_bot_id).toBeNull()
+
+    expect(byId.get('ws-1')?.owner_bot_id).toBeNull()
+    expect(byId.get('ws-1')?.run_as_bot_id).toBe('bot-legacy')
+
+    expect(byId.get('bot-wf-1')?.owner_bot_id).toBe('bot-alpha')
+    expect(byId.get('bot-wf-1')?.run_as_bot_id).toBe('bot-alpha')
+  })
+
+  it('enforces ownerBotId/runAsBotId invariants, non-empty name/description for owned workflows, and ownerBotName fallback', async () => {
+    const knownBots = new Map<string, { botId: string; botName: string; homeDir: string }>([
+      ['bot-a', { botId: 'bot-a', botName: 'Alpha Bot', homeDir: '/tmp/a' }],
+      ['bot-b', { botId: 'bot-b', botName: 'Beta Bot', homeDir: '/tmp/b' }],
+    ])
+    const h = await createTestHarness({
+      resolveBotContext: (id) => knownBots.get(id) ?? null,
+    })
+
+    // Legacy workspace user workflow allows empty description and optional runAsBotId
+    const wsWf = await h.workflows.api.create({
+      name: 'Workspace Helper',
+      code: 'return { ok: true };',
+      runAsBotId: 'bot-a',
+    })
+    expect(wsWf.ownerBotId).toBeNull()
+    expect(wsWf.ownerBotName).toBeNull()
+    expect(wsWf.runAsBotId).toBe('bot-a')
+
+    // Bot-owned workflow requires non-empty description
+    await expect(
+      h.workflows.api.create({
+        name: 'Missing Desc',
+        description: '   ',
+        code: 'return 1;',
+        ownerBotId: 'bot-a',
+      }),
+    ).rejects.toThrow(/non-empty description/i)
+
+    // Bot-owned workflow rejects mismatched runAsBotId
+    await expect(
+      h.workflows.api.create({
+        name: 'Mismatched RunAs',
+        description: 'Has description',
+        code: 'return 1;',
+        ownerBotId: 'bot-a',
+        runAsBotId: 'bot-b',
+      }),
+    ).rejects.toThrow(/cannot differ from ownerBotId/i)
+
+    // Creating owned workflow auto-syncs runAsBotId = ownerBotId and resolves ownerBotName
+    const owned = await h.workflows.api.create({
+      name: 'Owned Flow',
+      description: 'Summarizes daily PRs',
+      code: 'return { ok: true };',
+      ownerBotId: 'bot-a',
+    })
+    expect(owned.ownerBotId).toBe('bot-a')
+    expect(owned.ownerBotName).toBe('Alpha Bot')
+    expect(owned.runAsBotId).toBe('bot-a')
+    expect(h.workflows.countByOwner('bot-a')).toBe(1)
+
+    // Cannot update owned workflow with mismatched runAsBotId or blank description
+    await expect(h.workflows.api.update(owned.id, { runAsBotId: 'bot-b' })).rejects.toThrow(/cannot differ/i)
+    await expect(h.workflows.api.update(owned.id, { description: '   ' })).rejects.toThrow(/non-empty description/i)
+    await expect(h.workflows.api.run(owned.id, {}, { runAsBotId: 'bot-b' })).rejects.toThrow(/cannot differ/i)
+
+    // Reassigning owner syncs runAsBotId to new owner
+    const reassigned = await h.workflows.api.update(owned.id, { ownerBotId: 'bot-b' })
+    expect(reassigned.ownerBotId).toBe('bot-b')
+    expect(reassigned.ownerBotName).toBe('Beta Bot')
+    expect(reassigned.runAsBotId).toBe('bot-b')
+
+    // Deleted/missing bot falls back cleanly for ownerBotName
+    knownBots.delete('bot-b')
+    const withFallback = await h.workflows.api.get(owned.id)
+    expect(withFallback?.ownerBotId).toBe('bot-b')
+    expect(withFallback?.ownerBotName).toBe('Deleted bot')
+
+    // Clearing owner clears locked runAsBotId
+    const unowned = await h.workflows.api.update(owned.id, { ownerBotId: null })
+    expect(unowned.ownerBotId).toBeNull()
+    expect(unowned.ownerBotName).toBeNull()
+    expect(unowned.runAsBotId).toBeNull()
+  })
+
+  it('preserves and disables owned workflows on bot deletion and blocks linked actions until re-enabled', async () => {
+    const h = await createTestHarness({
+      resolveBotContext: (id) => (id === 'bot-a' ? { botId: 'bot-a', botName: 'Alpha', homeDir: '/tmp/a' } : null),
+    })
+
+    const wf = await h.workflows.api.create({
+      name: 'Issue Triage Flow',
+      description: 'Triages newly opened issues',
+      code: 'return { triaged: true };',
+      ownerBotId: 'bot-a',
+      enabled: true,
+    })
+    const action = await h.workflows.api.createAction({
+      name: 'Run Triage',
+      placement: 'issue.context-menu',
+      workflowId: wf.id,
+      enabled: true,
+    })
+    const run = await h.workflows.api.run(wf.id, { issue: 1 })
+    await h.pumpAll()
+    expect((await h.workflows.api.getRun(run.id))?.run.status).toBe('succeeded')
+
+    // Delete owning bot -> clears owner_bot_id & run_as_bot_id, disables workflow, preserves code/runs/actions
+    const changed = h.workflows.onBotDeleted('bot-a')
+    expect(changed).toBe(1)
+
+    const preserved = await h.workflows.api.get(wf.id)
+    expect(preserved).not.toBeNull()
+    expect(preserved?.ownerBotId).toBeNull()
+    expect(preserved?.runAsBotId).toBeNull()
+    expect(preserved?.enabled).toBe(false)
+    expect(preserved?.code).toBe('return { triaged: true };')
+
+    // Run history and linked action are preserved
+    expect((await h.workflows.api.listRuns({ workflowId: wf.id })).length).toBe(1)
+    expect((await h.workflows.api.listActions()).some((a) => a.id === action.id)).toBe(true)
+
+    // Linked action must not invoke while workflow is disabled
+    await expect(h.workflows.api.invokeAction(action.id, {})).rejects.toThrow(/disabled/i)
+
+    // User can re-enable later and invoke action again
+    await h.workflows.api.update(wf.id, { enabled: true })
+    const invoked = await h.workflows.api.invokeAction(action.id, {})
+    expect(invoked.workflowId).toBe(wf.id)
+  })
+
+  it('enforces bot tool ownership scoping, discovery filters, delete_workflow guards, run inspection bounds, bounded wait, and bot audit', async () => {
+    const h = await createTestHarness({
+      systemWorkflows: [createAssignIssueToAgentSeed()],
+      resolveBotContext: (id) =>
+        id === 'bot-a'
+          ? { botId: 'bot-a', botName: 'Alpha', homeDir: '/tmp/a' }
+          : id === 'bot-b'
+            ? { botId: 'bot-b', botName: 'Beta', homeDir: '/tmp/b' }
+            : null,
+    })
+    registerWorkflowBotTools(h.catalog, { getService: () => h.workflows })
+
+    const makeCtx = (botId: string, botName: string) => ({
+      botId,
+      botName,
+      actor: { kind: 'bot' as const, botId, botName },
+      profileIdentity: { profileId: 'default', profileName: 'Default', authorName: 'Test', email: 'test@example.com' },
+      emit: () => undefined,
+    })
+    const ctxA = makeCtx('bot-a', 'Alpha')
+    const ctxB = makeCtx('bot-b', 'Beta')
+
+    // Create a legacy workspace workflow assigned to runAsBotId = bot-a
+    const legacyWf = await h.workflows.api.create({
+      name: 'Legacy Assigned Flow',
+      description: 'Workspace workflow running as Alpha',
+      code: 'return { from: "legacy" };',
+      runAsBotId: 'bot-a',
+      enabled: true,
+    })
+
+    // Bot A creates an owned workflow
+    const auditEntries: Array<{ botId?: string; toolName: string; ok: boolean }> = []
+    const recordAudit = (entry: { botId?: string; toolName: string; ok: boolean }) => auditEntries.push(entry)
+    const createA = await h.catalog.executeTool(
+      'create_workflow',
+      {
+        name: 'Alpha Reporter',
+        description: 'Generates release notes summary',
+        code: 'const s = await ctx.step("prep", () => ({ big: "x".repeat(5000), ok: true })); return s;',
+        permissions: ['opengit-read:*'],
+      },
+      ctxA,
+      { recordAudit },
+    )
+    expect(createA.isError).toBeFalsy()
+    const wfA = (createA.details as { workflow: { id: string; ownerBotId: string; runAsBotId: string; enabled: boolean } }).workflow
+    expect(wfA.ownerBotId).toBe('bot-a')
+    expect(wfA.runAsBotId).toBe('bot-a')
+    expect(wfA.enabled).toBe(false)
+    expect(auditEntries.some((e) => e.toolName === 'create_workflow' && e.botId === 'bot-a' && e.ok)).toBe(true)
+
+    // Bot A cannot set mismatched runAsBotId
+    const badRunAs = await h.catalog.executeTool(
+      'create_workflow',
+      { name: 'Spoof', description: 'Try spoof', code: 'return 1;', runAsBotId: 'bot-b' },
+      ctxA,
+    )
+    expect(badRunAs.isError).toBe(true)
+
+    // Bot B creates its own workflow
+    const createB = await h.catalog.executeTool(
+      'create_workflow',
+      {
+        name: 'Beta Cleaner',
+        description: 'Cleans stale branches',
+        code: 'return { cleaned: true };',
+      },
+      ctxB,
+    )
+    expect(createB.isError).toBeFalsy()
+    const wfB = (createB.details as { workflow: { id: string } }).workflow
+
+    // list_workflows scoping & filters:
+    // Bot A sees wfA + legacyWf (NOT wfB, NOT system workflow)
+    const listAllA = await h.catalog.executeTool('list_workflows', {}, ctxA)
+    expect(listAllA.isError).toBeFalsy()
+    const listAIds = ((listAllA.details as { workflows: Array<{ id: string }> }).workflows).map((w) => w.id)
+    expect(listAIds).toContain(wfA.id)
+    expect(listAIds).toContain(legacyWf.id)
+    expect(listAIds).not.toContain(wfB.id)
+    expect(listAIds).not.toContain(SYSTEM_ASSIGN_WORKFLOW_ID)
+    expect(listAllA.text).toContain('Generates release notes summary')
+    expect(listAllA.text).toContain('Alpha')
+
+    // mineOnly excludes legacy unowned workflow
+    const listMineA = await h.catalog.executeTool('list_workflows', { mineOnly: true }, ctxA)
+    expect(((listMineA.details as { workflows: Array<{ id: string }> }).workflows).map((w) => w.id)).toEqual([wfA.id])
+
+    // query matches description
+    const listQueryA = await h.catalog.executeTool('list_workflows', { query: 'release notes' }, ctxA)
+    expect(((listQueryA.details as { workflows: Array<{ id: string }> }).workflows).map((w) => w.id)).toEqual([wfA.id])
+
+    // enabled filter
+    const listEnabledA = await h.catalog.executeTool('list_workflows', { enabled: true }, ctxA)
+    expect(((listEnabledA.details as { workflows: Array<{ id: string }> }).workflows).map((w) => w.id)).toEqual([legacyWf.id])
+
+    // Filtering by another bot's ownerBotId is rejected
+    const crossOwnerList = await h.catalog.executeTool('list_workflows', { ownerBotId: 'bot-b' }, ctxA)
+    expect(crossOwnerList.isError).toBe(true)
+
+    // Cross-bot get_workflow, update_workflow, run_workflow, create_workflow_action, delete_workflow are all rejected
+    expect((await h.catalog.executeTool('get_workflow', { id: wfB.id }, ctxA)).isError).toBe(true)
+    expect((await h.catalog.executeTool('update_workflow', { id: wfB.id, description: 'Hacked' }, ctxA)).isError).toBe(true)
+    expect((await h.catalog.executeTool('run_workflow', { workflowId: wfB.id }, ctxA)).isError).toBe(true)
+    expect(
+      (await h.catalog.executeTool('create_workflow_action', { name: 'Act', placement: 'issue.context-menu', workflowId: wfB.id }, ctxA))
+        .isError,
+    ).toBe(true)
+    expect((await h.catalog.executeTool('delete_workflow', { id: wfB.id }, ctxA)).isError).toBe(true)
+    expect((await h.catalog.executeTool('delete_workflow', { id: SYSTEM_ASSIGN_WORKFLOW_ID }, ctxA)).isError).toBe(true)
+    expect((await h.catalog.executeTool('delete_workflow', { id: legacyWf.id }, ctxA)).isError).toBe(true)
+
+    // Bot A update resets enabled to false and rejects blank description
+    await h.workflows.api.update(wfA.id, { enabled: true })
+    expect((await h.catalog.executeTool('update_workflow', { id: wfA.id, description: '   ' }, ctxA)).isError).toBe(true)
+    const updA = await h.catalog.executeTool(
+      'update_workflow',
+      { id: wfA.id, description: 'Updated release notes summary' },
+      ctxA,
+    )
+    expect(updA.isError).toBeFalsy()
+    expect((updA.details as { workflow: { enabled: boolean; ownerBotId: string } }).workflow.enabled).toBe(false)
+    expect((updA.details as { workflow: { ownerBotId: string } }).workflow.ownerBotId).toBe('bot-a')
+
+    // Run & inspect via list_durable_workflow_runs / get_workflow_run (including output bounds & cross-bot denial)
+    const runA = await h.catalog.executeTool('run_workflow', { workflowId: wfA.id }, ctxA, { recordAudit })
+    expect(runA.isError).toBeFalsy()
+    const runAId = (runA.details as { run: { id: string } }).run.id
+    await h.pumpAll()
+
+    const listRunsA = await h.catalog.executeTool('list_durable_workflow_runs', { workflowId: wfA.id }, ctxA)
+    expect(listRunsA.isError).toBeFalsy()
+    expect((listRunsA.details as { count: number }).count).toBe(1)
+
+    const listRunsCross = await h.catalog.executeTool('list_durable_workflow_runs', { workflowId: wfA.id }, ctxB)
+    expect(listRunsCross.isError).toBe(true)
+
+    const getRunA = await h.catalog.executeTool('get_workflow_run', { runId: runAId }, ctxA)
+    expect(getRunA.isError).toBeFalsy()
+    const runADetails = getRunA.details as { steps: Array<{ resultTruncated?: boolean }>; run: { status: string } }
+    expect(runADetails.run.status).toBe('succeeded')
+    expect(runADetails.steps[0]?.resultTruncated).toBe(true)
+
+    // Cross-bot get_workflow_run & cancel_workflow_run denied
+    expect((await h.catalog.executeTool('get_workflow_run', { runId: runAId }, ctxB)).isError).toBe(true)
+    expect((await h.catalog.executeTool('cancel_workflow_run', { runId: runAId }, ctxB)).isError).toBe(true)
+
+    // Bounded wait: sleeping workflow settles cleanly as `waiting` without hanging; queued unpumped run returns `timedOut: true`
+    const waitWfRes = await h.catalog.executeTool(
+      'create_workflow',
+      {
+        name: 'Sleeper Draft',
+        description: 'Sleeps before finishing',
+        code: 'await ctx.sleep(60000); return { done: true };',
+      },
+      ctxA,
+    )
+    const waitWfId = (waitWfRes.details as { workflow: { id: string } }).workflow.id
+    const timedOutRun = await h.catalog.executeTool(
+      'run_workflow',
+      { workflowId: waitWfId, wait: true, timeoutMs: 80 },
+      ctxA,
+    )
+    expect(timedOutRun.isError).toBeFalsy()
+    expect((timedOutRun.details as { timedOut?: boolean }).timedOut).toBe(true)
+    const sleepingRunId = (timedOutRun.details as { run: { id: string } }).run.id
+
+    // Pump so it reaches `waiting`, then wait_for_workflow_run settles immediately as `waiting`
+    await h.pumpAll()
+    const waitedRes = await h.catalog.executeTool(
+      'wait_for_workflow_run',
+      { runId: sleepingRunId, timeoutMs: 500 },
+      ctxA,
+    )
+    expect(waitedRes.isError).toBeFalsy()
+    expect((waitedRes.details as { timedOut?: boolean; run: { status: string } }).timedOut).toBe(false)
+    expect((waitedRes.details as { run: { status: string } }).run.status).toBe('waiting')
+
+    // Bot A cancels its own waiting run and deletes its own workflow
+    const cancelOwn = await h.catalog.executeTool('cancel_workflow_run', { runId: sleepingRunId }, ctxA, { recordAudit })
+    expect(cancelOwn.isError).toBeFalsy()
+    const delOwn = await h.catalog.executeTool('delete_workflow', { id: waitWfId }, ctxA, { recordAudit })
+    expect(delOwn.isError).toBeFalsy()
+    expect(await h.workflows.api.get(waitWfId)).toBeNull()
+    expect(auditEntries.some((e) => e.toolName === 'delete_workflow' && e.botId === 'bot-a' && e.ok)).toBe(true)
+    expect(auditEntries.some((e) => e.toolName === 'cancel_workflow_run' && e.botId === 'bot-a' && e.ok)).toBe(true)
   })
 })

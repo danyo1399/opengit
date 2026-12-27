@@ -374,6 +374,8 @@ export interface CreateBotsApiOptions {
   queues?: QueuesService
   /** Optional routine service accessor for routine API delegation, turn settlement, timezone sync, and cleanup. */
   getRoutineService?: () => RoutineService | null
+  /** Optional workflows service accessor for owned-workflow counts and bot-deletion preservation/disabling. */
+  getWorkflowsService?: () => { onBotDeleted(botId: string): number; countByOwner(botId: string): number } | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
@@ -4947,7 +4949,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })()
     const rawEffort = activeLive?.handle.reasoningEffort ?? record.reasoningEffort ?? defaultReasoningEffort()
     const reasoningEffort = clampReasoningEffort(rawEffort, modelReasoningLevels(model))
-    const counts = store.getBotDetailCounts(botId)
+    const rawCounts = store.getBotDetailCounts(botId)
+    const workflowsSvc = options.getWorkflowsService?.()
+    const counts = workflowsSvc
+      ? { ...rawCounts, workflows: workflowsSvc.countByOwner(botId) }
+      : rawCounts
     const latestPin = counts.pins > 0 ? (store.listPinnedMessages(botId, { limit: 1 })[0] ?? null) : null
     const { referencedAttachments, referencedPins } = resolvePageReferences(
       botId,
@@ -5431,6 +5437,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       abortAllExtractionsForBot(botId)
       mediaRegistry.clearBot(botId)
       options.getRoutineService?.()?.onBotDeleted(botId)
+      options.getWorkflowsService?.()?.onBotDeleted(botId)
       botEventCoalescer.clear(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)

@@ -91,13 +91,13 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v9', async () => {
+  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v10', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(9)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(10)
     expect(handle.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(handle.getJournalMode()).toBe('wal')
 
@@ -151,6 +151,7 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'idx_workflow_runs_status',
       'idx_workflow_runs_workflow',
       'idx_workflow_steps_run',
+      'idx_workflows_owner',
       'idx_workflows_updated',
     ])
 

@@ -25,6 +25,7 @@ import {
   isWorkflowPlacement,
   isWorkflowRunStatus,
   normalizeWorkflowPermissions,
+  resolveWorkflowOwnerDisplayName,
   WORKFLOW_ADVANCE_JOB_KIND,
   WORKFLOW_INBOX_QUEUE,
   WORKFLOW_RETENTION_MAX_AGE_MS,
@@ -32,6 +33,7 @@ import {
   type CreateWorkflowActionInput,
   type CreateWorkflowInput,
   type ListWorkflowRunsOptions,
+  type ListWorkflowsOptions,
   type RunWorkflowOptions,
   type UpdateWorkflowActionInput,
   type UpdateWorkflowInput,
@@ -208,7 +210,7 @@ export function formatWorkflowAdvanceTarget(
  */
 export function resolveWorkflowAdvanceCreatedBy(
   run: Pick<WorkflowRunRecord, 'trigger' | 'runAsBotId'> | null | undefined,
-  workflow: Pick<WorkflowRecord, 'authorKind' | 'authorBotId'> | null | undefined,
+  workflow: Pick<WorkflowRecord, 'authorKind' | 'authorBotId'> & { ownerBotId?: string | null } | null | undefined,
   resolveBotName?: (botId: string) => string | null | undefined,
 ): JobCreatedBy {
   const toBotActor = (botId: string): JobCreatedBy => {
@@ -223,6 +225,9 @@ export function resolveWorkflowAdvanceCreatedBy(
 
   const runAsBotId = typeof run?.runAsBotId === 'string' ? run.runAsBotId.trim() : ''
   if (runAsBotId) return toBotActor(runAsBotId)
+
+  const ownerBotId = typeof workflow?.ownerBotId === 'string' ? workflow.ownerBotId.trim() : ''
+  if (ownerBotId) return toBotActor(ownerBotId)
 
   const authorBotId =
     workflow?.authorKind === 'bot' && typeof workflow.authorBotId === 'string' ? workflow.authorBotId.trim() : ''
@@ -361,6 +366,12 @@ export interface WorkflowsService {
   pushInbox(message: WorkflowInboxMessage, options?: { availableAt?: number; delayMs?: number }): string
   /** Wait for all currently active in-memory slices to finish. */
   waitForIdle(): Promise<void>
+  /** Handle bot deletion: clear `owner_bot_id` (and matching `run_as_bot_id`) and disable workflows owned by `botId` while preserving code/history/actions. */
+  onBotDeleted(botId: string): number
+  /** Return the number of workflows currently owned by `botId`. */
+  countByOwner(botId: string): number
+  /** Subscribe to status transitions for a single run ID (used for bounded waits). */
+  subscribeRunChanged(runId: string, listener: (status: WorkflowRunStatus) => void): () => void
   readonly api: WorkflowsApi
 }
 
@@ -381,8 +392,14 @@ function nullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value)
 }
 
-function rowToWorkflowRecord(row: Record<string, unknown>, revisionRow?: Record<string, unknown>): WorkflowRecord {
+function rowToWorkflowRecord(
+  row: Record<string, unknown>,
+  resolveBotContext?: WorkflowBotContextResolver,
+  revisionRow?: Record<string, unknown>,
+): WorkflowRecord {
   const authorKind: WorkflowAuthorKind = isWorkflowAuthorKind(row.author_kind) ? row.author_kind : 'user'
+  const ownerBotId = nullableString(row.owner_bot_id)
+  const resolvedOwnerName = ownerBotId ? resolveBotContext?.(ownerBotId)?.botName ?? null : null
   return {
     id: String(row.id),
     name: String(row.name),
@@ -390,6 +407,8 @@ function rowToWorkflowRecord(row: Record<string, unknown>, revisionRow?: Record<
     enabled: Number(row.enabled) !== 0,
     authorKind,
     authorBotId: nullableString(row.author_bot_id),
+    ownerBotId,
+    ownerBotName: resolveWorkflowOwnerDisplayName(ownerBotId, resolvedOwnerName),
     runAsBotId: nullableString(row.run_as_bot_id),
     sourceMessageId: nullableNumber(row.source_message_id),
     currentRevision: Number(row.current_revision ?? 1),
@@ -498,6 +517,16 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
   const activeSlices = new Map<string, { controller: AbortController; controlReason: 'pause' | 'cancel' | null; promise: Promise<void> }>()
   /** Active durable #104 event subscriptions keyed by `runId`. */
   const activeWaitSubscriptions = new Map<string, { subscriberId: string; subscription: DurableSubscription }>()
+  /** In-memory listeners waiting on status updates for a specific `runId`. */
+  const runChangeListeners = new Map<string, Set<(status: WorkflowRunStatus) => void>>()
+
+  function lookupOwnerBotId(workflowId: string | undefined): string | null | undefined {
+    if (!workflowId) return undefined
+    const db = tryGetDb()
+    if (!db) return undefined
+    const row = db.prepare('SELECT owner_bot_id FROM workflows WHERE id = ?').get(workflowId)
+    return row ? nullableString(row.owner_bot_id) : undefined
+  }
 
   function tryGetDb(): SqliteDatabase | null {
     if (shutDown) return null
@@ -520,7 +549,25 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
   }
 
   function emitChange(payload: Omit<WorkflowsChangedPayload, 'at'>): void {
-    const full: WorkflowsChangedPayload = { ...payload, at: now() }
+    const ownerBotId =
+      payload.ownerBotId !== undefined ? payload.ownerBotId : lookupOwnerBotId(payload.workflowId)
+    const full: WorkflowsChangedPayload = {
+      ...payload,
+      ...(ownerBotId !== undefined ? { ownerBotId } : {}),
+      at: now(),
+    }
+    if (payload.kind === 'run' && payload.runId && payload.status) {
+      const listeners = runChangeListeners.get(payload.runId)
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          try {
+            listener(payload.status)
+          } catch {
+            // Ignore listener errors.
+          }
+        }
+      }
+    }
     try {
       options.onChanged?.(full)
     } catch (error) {
@@ -643,7 +690,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         WHERE w.id = ?
       `)
       .get(id)
-    return row ? rowToWorkflowRecord(row) : null
+    return row ? rowToWorkflowRecord(row, options.resolveBotContext) : null
   }
 
   function loadRunRow(db: SqliteDatabase, runId: string): WorkflowRunRecord | null {
@@ -742,8 +789,8 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
             db.prepare(`
               INSERT INTO workflows (
                 id, name, description, enabled, author_kind, author_bot_id,
-                run_as_bot_id, source_message_id, current_revision, created_at, updated_at
-              ) VALUES (?, ?, ?, 1, 'system', NULL, NULL, NULL, 1, ?, ?)
+                owner_bot_id, run_as_bot_id, source_message_id, current_revision, created_at, updated_at
+              ) VALUES (?, ?, ?, 1, 'system', NULL, NULL, NULL, NULL, 1, ?, ?)
             `).run(wf.id, wf.name, wf.description, ts, ts)
             db.prepare(`
               INSERT INTO workflow_revisions (workflow_id, revision, code, permissions, created_at)
@@ -1363,7 +1410,20 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
     const trigger: WorkflowTrigger = runOptions.trigger ?? { kind: 'manual' }
     const triggerJson = JSON.stringify(trigger)
     const permissionsJson = JSON.stringify(workflow.permissions)
-    const runAsBotId = runOptions.runAsBotId !== undefined ? runOptions.runAsBotId : workflow.runAsBotId
+    let runAsBotId: string | null
+    if (workflow.ownerBotId !== null) {
+      if (
+        runOptions.runAsBotId !== undefined &&
+        runOptions.runAsBotId !== null &&
+        runOptions.runAsBotId.trim() !== '' &&
+        runOptions.runAsBotId.trim() !== workflow.ownerBotId
+      ) {
+        throw new Error('Bot-owned workflows always run as their owner bot; runAsBotId cannot differ from ownerBotId.')
+      }
+      runAsBotId = workflow.ownerBotId
+    } else {
+      runAsBotId = runOptions.runAsBotId !== undefined ? (runOptions.runAsBotId?.trim() || null) : workflow.runAsBotId
+    }
 
     withTransaction(
       db,
@@ -1398,19 +1458,44 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
   }
 
   const api: WorkflowsApi = {
-    async list(): Promise<WorkflowRecord[]> {
+    async list(listOptions?: ListWorkflowsOptions): Promise<WorkflowRecord[]> {
       const db = tryGetDb()
       if (!db) return []
+      const clauses: string[] = []
+      const params: unknown[] = []
+      if (listOptions?.ownerBotId !== undefined) {
+        if (listOptions.ownerBotId === null) {
+          clauses.push('w.owner_bot_id IS NULL')
+        } else {
+          const ownerId = listOptions.ownerBotId.trim()
+          if (!ownerId) return []
+          clauses.push('w.owner_bot_id = ?')
+          params.push(ownerId)
+        }
+      }
+      if (typeof listOptions?.enabled === 'boolean') {
+        clauses.push('w.enabled = ?')
+        params.push(listOptions.enabled ? 1 : 0)
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
       const rows = db
         .prepare(`
           SELECT w.*, r.code, r.permissions
           FROM workflows w
           JOIN workflow_revisions r
             ON r.workflow_id = w.id AND r.revision = w.current_revision
+          ${where}
           ORDER BY CASE WHEN w.author_kind = 'system' THEN 0 ELSE 1 END ASC, w.updated_at DESC
         `)
-        .all()
-      return rows.map((row) => rowToWorkflowRecord(row))
+        .all(...params)
+      let records = rows.map((row) => rowToWorkflowRecord(row, options.resolveBotContext))
+      const q = typeof listOptions?.query === 'string' ? listOptions.query.trim().toLowerCase() : ''
+      if (q) {
+        records = records.filter(
+          (wf) => wf.name.toLowerCase().includes(q) || wf.description.toLowerCase().includes(q),
+        )
+      }
+      return records
     },
 
     async get(id: string): Promise<WorkflowRecord | null> {
@@ -1432,6 +1517,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       const db = requireDbForWrite()
       const name = typeof input.name === 'string' ? input.name.trim() : ''
       if (!name) throw new Error('Workflow name must be a non-empty string.')
+      const description = typeof input.description === 'string' ? input.description.trim() : ''
       const validation = await validateWorkflowCode(input.code, { maxCodeBytes: options.limits?.codeMaxBytes })
       if (!validation.valid) {
         throw new Error(validation.error ?? 'Invalid workflow code.')
@@ -1442,12 +1528,40 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         throw new Error('Cannot create system workflows through the user API.')
       }
       const authorBotId = authorKind === 'bot' ? (input.authorBotId?.trim() || null) : null
-      // Agent-authored workflows always start disabled/draft and default to running as the authoring bot.
+      let ownerBotId: string | null
+      if (authorKind === 'bot') {
+        const explicitOwner = input.ownerBotId !== undefined ? (input.ownerBotId?.trim() || null) : undefined
+        if (explicitOwner !== undefined && authorBotId && explicitOwner !== authorBotId) {
+          throw new Error('Bot-authored workflows must be owned by the authoring bot.')
+        }
+        ownerBotId = explicitOwner !== undefined ? explicitOwner : authorBotId
+      } else {
+        ownerBotId = input.ownerBotId?.trim() || null
+      }
+
+      if (ownerBotId !== null && !description) {
+        throw new Error('Bot-owned workflows require a non-empty description.')
+      }
+
+      // Agent-authored workflows always start disabled/draft.
       const enabled = authorKind === 'bot' ? false : input.enabled !== false
-      const runAsBotId =
-        input.runAsBotId !== undefined
-          ? (input.runAsBotId?.trim() || null)
-          : authorBotId
+      let runAsBotId: string | null
+      if (ownerBotId !== null) {
+        if (
+          input.runAsBotId !== undefined &&
+          input.runAsBotId !== null &&
+          input.runAsBotId.trim() !== '' &&
+          input.runAsBotId.trim() !== ownerBotId
+        ) {
+          throw new Error('Bot-owned workflows always run as their owner bot; runAsBotId cannot differ from ownerBotId.')
+        }
+        runAsBotId = ownerBotId
+      } else {
+        runAsBotId =
+          input.runAsBotId !== undefined
+            ? (input.runAsBotId?.trim() || null)
+            : authorBotId
+      }
       const permissions = normalizeWorkflowPermissions(input.permissions)
       const ts = now()
       const id = generateUuidV7(ts)
@@ -1458,15 +1572,16 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
           db.prepare(`
             INSERT INTO workflows (
               id, name, description, enabled, author_kind, author_bot_id,
-              run_as_bot_id, source_message_id, current_revision, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+              owner_bot_id, run_as_bot_id, source_message_id, current_revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           `).run(
             id,
             name,
-            typeof input.description === 'string' ? input.description.trim() : '',
+            description,
             enabled ? 1 : 0,
             authorKind,
             authorBotId,
+            ownerBotId,
             runAsBotId,
             input.sourceMessageId ?? null,
             ts,
@@ -1481,7 +1596,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       )
 
       const record = loadWorkflowRow(db, id)!
-      emitChange({ kind: 'workflows', workflowId: id })
+      emitChange({ kind: 'workflows', workflowId: id, ownerBotId })
       return record
     },
 
@@ -1496,6 +1611,12 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       const nextName = patch.name !== undefined ? patch.name.trim() : existing.name
       if (!nextName) throw new Error('Workflow name must be a non-empty string.')
       const nextDescription = patch.description !== undefined ? patch.description.trim() : existing.description
+      const nextOwnerBotId =
+        patch.ownerBotId !== undefined ? (patch.ownerBotId?.trim() || null) : existing.ownerBotId
+      if (nextOwnerBotId !== null && !nextDescription) {
+        throw new Error('Bot-owned workflows require a non-empty description.')
+      }
+
       const nextCode = patch.code !== undefined ? patch.code : existing.code
       if (patch.code !== undefined) {
         const validation = await validateWorkflowCode(nextCode, { maxCodeBytes: options.limits?.codeMaxBytes })
@@ -1506,8 +1627,25 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       const nextPermissions =
         patch.permissions !== undefined ? normalizeWorkflowPermissions(patch.permissions) : existing.permissions
       const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : existing.enabled
-      const nextRunAsBotId =
-        patch.runAsBotId !== undefined ? (patch.runAsBotId?.trim() || null) : existing.runAsBotId
+      let nextRunAsBotId: string | null
+      if (nextOwnerBotId !== null) {
+        if (
+          patch.runAsBotId !== undefined &&
+          patch.runAsBotId !== null &&
+          patch.runAsBotId.trim() !== '' &&
+          patch.runAsBotId.trim() !== nextOwnerBotId
+        ) {
+          throw new Error('Bot-owned workflows always run as their owner bot; runAsBotId cannot differ from ownerBotId.')
+        }
+        nextRunAsBotId = nextOwnerBotId
+      } else if (patch.runAsBotId !== undefined) {
+        nextRunAsBotId = patch.runAsBotId?.trim() || null
+      } else if (existing.ownerBotId !== null) {
+        // Clearing ownership also clears the previous owner's locked runAsBotId unless an explicit runAsBotId was supplied.
+        nextRunAsBotId = null
+      } else {
+        nextRunAsBotId = existing.runAsBotId
+      }
 
       const permissionsJson = JSON.stringify(nextPermissions)
       const prevPermissionsJson = JSON.stringify(existing.permissions)
@@ -1526,16 +1664,21 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
           }
           db.prepare(`
             UPDATE workflows
-            SET name = ?, description = ?, enabled = ?, run_as_bot_id = ?,
+            SET name = ?, description = ?, enabled = ?, owner_bot_id = ?, run_as_bot_id = ?,
                 current_revision = ?, updated_at = ?
             WHERE id = ?
-          `).run(nextName, nextDescription, nextEnabled ? 1 : 0, nextRunAsBotId, nextRevision, ts, id)
+          `).run(nextName, nextDescription, nextEnabled ? 1 : 0, nextOwnerBotId, nextRunAsBotId, nextRevision, ts, id)
         },
         'IMMEDIATE',
       )
 
       const updated = loadWorkflowRow(db, id)!
-      emitChange({ kind: 'workflows', workflowId: id })
+      emitChange({
+        kind: 'workflows',
+        workflowId: id,
+        ownerBotId: nextOwnerBotId,
+        ...(existing.ownerBotId !== nextOwnerBotId ? { previousOwnerBotId: existing.ownerBotId } : {}),
+      })
       return updated
     },
 
@@ -1568,8 +1711,8 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         },
         'IMMEDIATE',
       )
-      emitChange({ kind: 'workflows', workflowId: id })
-      emitChange({ kind: 'actions' })
+      emitChange({ kind: 'workflows', workflowId: id, ownerBotId: existing.ownerBotId })
+      emitChange({ kind: 'actions', workflowId: id, ownerBotId: existing.ownerBotId })
       return true
     },
 
@@ -1711,7 +1854,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         },
         'IMMEDIATE',
       )
-      emitChange({ kind: 'actions', actionId: id })
+      emitChange({ kind: 'actions', actionId: id, workflowId: existing.workflowId })
       return true
     },
 
@@ -1757,6 +1900,10 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       if (listOptions.workflowId) {
         clauses.push('r.workflow_id = ?')
         params.push(listOptions.workflowId)
+      }
+      if (listOptions.ownerBotId) {
+        clauses.push('w.owner_bot_id = ?')
+        params.push(listOptions.ownerBotId.trim())
       }
       if (listOptions.statuses && listOptions.statuses.length > 0) {
         const valid = listOptions.statuses.filter(isWorkflowRunStatus)
@@ -2055,6 +2202,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         entry.controller.abort()
       }
       activeSlices.clear()
+      runChangeListeners.clear()
       for (const runId of [...activeWaitSubscriptions.keys()]) {
         unsubscribeWaitFor(runId)
       }
@@ -2067,6 +2215,60 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       const promises = [...activeSlices.values()].map((entry) => entry.promise)
       if (promises.length > 0) {
         await Promise.allSettled(promises)
+      }
+    },
+
+    onBotDeleted(botId: string): number {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) return 0
+      const db = tryGetDb()
+      if (!db) return 0
+      const ts = now()
+      let updatedCount = 0
+      withTransaction(
+        db,
+        () => {
+          const res = db
+            .prepare(`
+              UPDATE workflows
+              SET owner_bot_id = NULL,
+                  run_as_bot_id = CASE WHEN run_as_bot_id = ? THEN NULL ELSE run_as_bot_id END,
+                  enabled = 0,
+                  updated_at = ?
+              WHERE owner_bot_id = ?
+            `)
+            .run(trimmed, ts, trimmed)
+          updatedCount = Number(res.changes ?? 0)
+        },
+        'IMMEDIATE',
+      )
+      if (updatedCount > 0) {
+        emitChange({ kind: 'workflows', ownerBotId: null, previousOwnerBotId: trimmed })
+      }
+      return updatedCount
+    },
+
+    countByOwner(botId: string): number {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) return 0
+      const db = tryGetDb()
+      if (!db) return 0
+      const row = db.prepare('SELECT COUNT(*) AS count FROM workflows WHERE owner_bot_id = ?').get(trimmed)
+      return Number(row?.count ?? 0) || 0
+    },
+
+    subscribeRunChanged(runId: string, listener: (status: WorkflowRunStatus) => void): () => void {
+      let set = runChangeListeners.get(runId)
+      if (!set) {
+        set = new Set()
+        runChangeListeners.set(runId, set)
+      }
+      set.add(listener)
+      return () => {
+        const current = runChangeListeners.get(runId)
+        if (!current) return
+        current.delete(listener)
+        if (current.size === 0) runChangeListeners.delete(runId)
       }
     },
 

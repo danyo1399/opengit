@@ -100,6 +100,8 @@ export interface WorkflowRecord {
   enabled: boolean
   authorKind: WorkflowAuthorKind
   authorBotId: string | null
+  ownerBotId: string | null
+  ownerBotName: string | null
   runAsBotId: string | null
   sourceMessageId: number | null
   currentRevision: number
@@ -283,6 +285,8 @@ export interface WorkflowsChangedPayload {
   actionId?: string
   runId?: string
   status?: WorkflowRunStatus
+  ownerBotId?: string | null
+  previousOwnerBotId?: string | null
   at: number
 }
 
@@ -307,6 +311,7 @@ export interface CreateWorkflowInput {
   enabled?: boolean
   authorKind?: WorkflowAuthorKind
   authorBotId?: string | null
+  ownerBotId?: string | null
   runAsBotId?: string | null
   sourceMessageId?: number | null
 }
@@ -317,7 +322,17 @@ export interface UpdateWorkflowInput {
   code?: string
   permissions?: readonly string[]
   enabled?: boolean
+  ownerBotId?: string | null
   runAsBotId?: string | null
+}
+
+export interface ListWorkflowsOptions {
+  /** Filter by owner: bot ID string for one bot's owned workflows, `null` for unowned (workspace/system) workflows, omit for all. */
+  ownerBotId?: string | null
+  /** Optional case-insensitive substring query across name and description. */
+  query?: string
+  /** Optional enabled state filter. */
+  enabled?: boolean
 }
 
 export interface CreateWorkflowActionInput {
@@ -344,6 +359,7 @@ export interface UpdateWorkflowActionInput {
 
 export interface ListWorkflowRunsOptions {
   workflowId?: string
+  ownerBotId?: string
   statuses?: readonly WorkflowRunStatus[]
   limit?: number
 }
@@ -355,7 +371,7 @@ export interface RunWorkflowOptions {
 
 /** Typed IPC surface exposed under `api.workflows`. */
 export interface WorkflowsApi {
-  list(): Promise<WorkflowRecord[]>
+  list(options?: ListWorkflowsOptions): Promise<WorkflowRecord[]>
   get(id: string): Promise<WorkflowRecord | null>
   listRevisions(workflowId: string): Promise<WorkflowRevisionRecord[]>
   create(input: CreateWorkflowInput): Promise<WorkflowRecord>
@@ -491,6 +507,20 @@ export function buildWorkflowIssueInput(options: {
         }
       : {}),
   }
+}
+
+/** Fallback display label for a workflow whose owner bot no longer exists. */
+export const DELETED_WORKFLOW_OWNER_LABEL = 'Deleted bot'
+
+/** Resolve display label for a workflow's owner bot given optional resolved name. */
+export function resolveWorkflowOwnerDisplayName(
+  ownerBotId: string | null | undefined,
+  resolvedBotName: string | null | undefined,
+): string | null {
+  const id = typeof ownerBotId === 'string' ? ownerBotId.trim() : ''
+  if (!id) return null
+  const name = typeof resolvedBotName === 'string' ? resolvedBotName.trim() : ''
+  return name || DELETED_WORKFLOW_OWNER_LABEL
 }
 
 /** Built-in default descriptor for the shipped "Assign to agent…" action so synchronous menu builders stay deterministic before IPC hydrates. */

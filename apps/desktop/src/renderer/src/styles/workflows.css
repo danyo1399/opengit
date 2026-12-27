@@ -327,3 +327,66 @@
   padding: 1px 4px;
   border-radius: 3px;
 }
+
+.og-workflows__filter-bar {
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-0);
+}
+
+.og-workflows__filter-select {
+  width: 100%;
+  font-size: 12px;
+}
+
+.og-workflows__list-desc {
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-workflows__badge--owner {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--ink-0);
+}
+
+.og-workflows__field-row--stack {
+  grid-template-columns: 1fr;
+}
+
+.og-workflows__runs-layout--compact {
+  grid-template-columns: 1fr;
+}
+
+.og-workflows__input--error {
+  border-color: var(--danger, #e5484d);
+}
+
+.og-workflows__field-error {
+  font-size: 11px;
+  color: var(--danger, #e5484d);
+}
+
+.og-workflows__meta-small {
+  font-size: 11px;
+}
+
+.og-workflows__muted {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.og-workflows__step-args {
+  font-size: 12px;
+  color: var(--ink-1);
+}
+
+.og-workflows__pre--danger {
+  color: var(--danger, #e5484d);
+}
+
+.og-workflows__flex-1 {
+  flex: 1;
+}

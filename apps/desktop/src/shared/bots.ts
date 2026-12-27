@@ -1457,6 +1457,7 @@ export interface BotDetailCounts {
   knowledge: number
   pins: number
   routines: number
+  workflows?: number
 }
 
 /** Full persisted tool call input/output fetched on demand when expanding a truncated tool card. */
@@ -2059,7 +2060,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repositories, PRs, issues, actions, workflows, and background jobs (`list_repositories` finds repos; bot workflows/actions start disabled; `list_jobs`/`get_job`/`cancel_job`/`retry_job` manage non-internal jobs).',
+      '- OpenGit tools cover repos, PRs, issues, actions, workflows, and jobs (`list_repositories` finds repos; discover/test owned workflows via `list_workflows`/`get_workflow`/`run_workflow`, drafts start disabled; `list_jobs`/`get_job`/`cancel_job`/`retry_job` manage non-internal jobs).',
     ].join('\n'),
   )
   sections.push(

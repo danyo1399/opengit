@@ -407,10 +407,21 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
   },
 }))
 
-/** Return enabled `issue.context-menu` actions sorted by `order ASC, createdAt ASC`. */
-export function getEnabledIssueWorkflowActions(actions: readonly WorkflowActionRecord[] = useWorkflows.getState().actions): WorkflowActionRecord[] {
+/** Return enabled `issue.context-menu` actions sorted by `order ASC, createdAt ASC`, skipping actions whose bound workflow is disabled. */
+export function getEnabledIssueWorkflowActions(
+  actions: readonly WorkflowActionRecord[] = useWorkflows.getState().actions,
+  workflows: readonly WorkflowRecord[] = useWorkflows.getState().workflows,
+): WorkflowActionRecord[] {
+  const workflowMap = workflows.length > 0 ? new Map(workflows.map((w) => [w.id, w])) : null
   return actions
-    .filter((a) => a.placement === 'issue.context-menu' && a.enabled)
+    .filter((a) => {
+      if (a.placement !== 'issue.context-menu' || !a.enabled) return false
+      if (workflowMap) {
+        const wf = workflowMap.get(a.workflowId)
+        if (wf && !wf.enabled) return false
+      }
+      return true
+    })
     .slice()
     .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
 }

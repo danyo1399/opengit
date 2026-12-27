@@ -16,6 +16,19 @@ import type {
   MessageOrigin,
 } from './agentChat'
 import type { BotRoutine, BotRoutinesChangedPayload } from './routines'
+import type {
+  WorkflowActionRecord,
+  WorkflowAuthorKind,
+  WorkflowPlacement,
+  WorkflowRecord,
+  WorkflowRunRecord,
+  WorkflowRunStatus,
+  WorkflowStepKind,
+  WorkflowStepRecord,
+  WorkflowStepStatus,
+  WorkflowTrigger,
+  WorkflowWaitState,
+} from './workflows'
 import {
   formatAttachmentBytes,
   type BotAttachmentKind,
@@ -131,6 +144,109 @@ export interface RemoteWebMcpServerSummary {
   description?: string
 }
 
+/** Compact last-run summary embedded on a Remote Web workflow list item. */
+export interface RemoteWebWorkflowLastRunSummary {
+  id: string
+  status: WorkflowRunStatus
+  revision: number
+  createdAt: number
+  startedAt: number | null
+  finishedAt: number | null
+  error: string | null
+}
+
+/** Read-only summary of a bot-owned workflow returned by `GET /api/bots/:id/workflows`. */
+export interface RemoteWebWorkflowSummary {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+  authorKind: WorkflowAuthorKind
+  authorBotId: string | null
+  ownerBotId: string
+  ownerBotName: string | null
+  runAsBotId: string | null
+  currentRevision: number
+  permissions: string[]
+  createdAt: number
+  updatedAt: number
+  lastRun: RemoteWebWorkflowLastRunSummary | null
+  actionsCount: number
+}
+
+/** Read-only summary of a linked workflow UI action. */
+export interface RemoteWebWorkflowActionSummary {
+  id: string
+  name: string
+  description: string
+  icon: string | null
+  placement: WorkflowPlacement
+  workflowId: string
+  enabled: boolean
+  order: number
+  authorKind: WorkflowAuthorKind
+}
+
+/** Read-only summary of a workflow run (sanitized for Remote Web). */
+export interface RemoteWebWorkflowRunSummary {
+  id: string
+  workflowId: string
+  workflowName?: string
+  revision: number
+  status: WorkflowRunStatus
+  trigger: WorkflowTrigger
+  createdAt: number
+  startedAt: number | null
+  finishedAt: number | null
+  updatedAt: number
+  error: string | null
+  hasOutput: boolean
+  outputPreview: string | null
+}
+
+/** Read-only step entry in a Remote Web workflow run timeline (sanitized). */
+export interface RemoteWebWorkflowStepSummary {
+  runId: string
+  seq: number
+  name: string
+  kind: WorkflowStepKind
+  status: WorkflowStepStatus
+  toolName: string | null
+  argsSummary: string | null
+  result: unknown
+  error: string | null
+  attempts: number
+  startedAt: number
+  finishedAt: number | null
+}
+
+/** Response for `GET /api/bots/:id/workflows/:workflowId`. */
+export interface RemoteWebWorkflowDetailResponse {
+  workflow: RemoteWebWorkflowSummary & { code: string }
+  actions: RemoteWebWorkflowActionSummary[]
+  runs: RemoteWebWorkflowRunSummary[]
+}
+
+/** Response for `GET /api/bots/:id/workflows/:workflowId/runs/:runId`. */
+export interface RemoteWebWorkflowRunDetailResponse {
+  run: RemoteWebWorkflowRunSummary & {
+    input: unknown
+    output: unknown
+    waitState: WorkflowWaitState | null
+  }
+  steps: RemoteWebWorkflowStepSummary[]
+}
+
+/** Scoped SSE change notification for a bot's owned workflows. */
+export interface RemoteWebWorkflowsChangedEvent {
+  botId: string
+  kind: 'workflows' | 'actions' | 'run'
+  workflowId?: string
+  runId?: string
+  status?: WorkflowRunStatus
+  at: number
+}
+
 /** Response for `GET /api/session` and `POST /api/auth/login`. */
 export interface RemoteWebSessionResponse {
   authenticated: boolean
@@ -200,6 +316,7 @@ export interface RemoteWebSseEventMap {
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
   'bots:pins': { botId: string; pins: BotMessagePin[] }
   'bots:routines': BotRoutinesChangedPayload
+  'bots:workflows': RemoteWebWorkflowsChangedEvent
   'mcp:changed': { servers: RemoteWebMcpServerSummary[] }
 }
 
@@ -495,4 +612,159 @@ export function botAvatarToneIndex(id: string): number {
   let hash = 0
   for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0
   return hash % 6
+}
+
+/** Recursively strip local filesystem paths from strings inside arbitrary JSON-like values. */
+export function sanitizeUnknownForWeb(value: unknown, maxDepth = 6): unknown {
+  if (value === null || value === undefined) return value
+  if (typeof value === 'string') return stripLocalPathsFromText(value)
+  if (typeof value !== 'object') return value
+  if (maxDepth <= 0) return '[truncated]'
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeUnknownForWeb(item, maxDepth - 1))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'repoPath' || key === 'homeDir' || key === 'storedPath' || key === 'originalPath' || key === 'cwd') {
+      continue
+    }
+    out[key] = sanitizeUnknownForWeb(entry, maxDepth - 1)
+  }
+  return out
+}
+
+function summarizeOutputPreview(output: unknown): { hasOutput: boolean; outputPreview: string | null } {
+  if (output === null || output === undefined) return { hasOutput: false, outputPreview: null }
+  try {
+    const safe = sanitizeUnknownForWeb(output)
+    const serialized = typeof safe === 'string' ? safe : JSON.stringify(safe)
+    const stripped = stripLocalPathsFromText(serialized)
+    return {
+      hasOutput: true,
+      outputPreview: stripped.length > 240 ? `${stripped.slice(0, 239)}…` : stripped,
+    }
+  } catch {
+    return { hasOutput: true, outputPreview: null }
+  }
+}
+
+/** Project a bot-owned `WorkflowRecord` into a read-only Remote Web summary DTO. */
+export function sanitizeWorkflowSummaryForWeb(
+  wf: WorkflowRecord,
+  lastRun: WorkflowRunRecord | null,
+  actionsCount: number,
+): RemoteWebWorkflowSummary {
+  return {
+    id: wf.id,
+    name: wf.name,
+    description: stripLocalPathsFromText(wf.description),
+    enabled: wf.enabled,
+    authorKind: wf.authorKind,
+    authorBotId: wf.authorBotId,
+    ownerBotId: wf.ownerBotId ?? '',
+    ownerBotName: wf.ownerBotName,
+    runAsBotId: wf.runAsBotId,
+    currentRevision: wf.currentRevision,
+    permissions: [...wf.permissions],
+    createdAt: wf.createdAt,
+    updatedAt: wf.updatedAt,
+    lastRun: lastRun
+      ? {
+          id: lastRun.id,
+          status: lastRun.status,
+          revision: lastRun.revision,
+          createdAt: lastRun.createdAt,
+          startedAt: lastRun.startedAt,
+          finishedAt: lastRun.finishedAt,
+          error: lastRun.error ? stripLocalPathsFromText(lastRun.error) : null,
+        }
+      : null,
+    actionsCount,
+  }
+}
+
+/** Project a `WorkflowActionRecord` into a read-only Remote Web action summary DTO. */
+export function sanitizeWorkflowActionForWeb(action: WorkflowActionRecord): RemoteWebWorkflowActionSummary {
+  return {
+    id: action.id,
+    name: action.name,
+    description: stripLocalPathsFromText(action.description),
+    icon: action.icon,
+    placement: action.placement,
+    workflowId: action.workflowId,
+    enabled: action.enabled,
+    order: action.order,
+    authorKind: action.authorKind,
+  }
+}
+
+/** Project a `WorkflowRunRecord` into a sanitized Remote Web run summary DTO. */
+export function sanitizeWorkflowRunSummaryForWeb(run: WorkflowRunRecord): RemoteWebWorkflowRunSummary {
+  const { hasOutput, outputPreview } = summarizeOutputPreview(run.output)
+  return {
+    id: run.id,
+    workflowId: run.workflowId,
+    ...(run.workflowName !== undefined ? { workflowName: run.workflowName } : {}),
+    revision: run.revision,
+    status: run.status,
+    trigger: run.trigger,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    updatedAt: run.updatedAt,
+    error: run.error ? stripLocalPathsFromText(run.error) : null,
+    hasOutput,
+    outputPreview,
+  }
+}
+
+/** Project a `WorkflowStepRecord` into a sanitized Remote Web step summary DTO. */
+export function sanitizeWorkflowStepForWeb(step: WorkflowStepRecord): RemoteWebWorkflowStepSummary {
+  return {
+    runId: step.runId,
+    seq: step.seq,
+    name: step.name,
+    kind: step.kind,
+    status: step.status,
+    toolName: step.toolName,
+    argsSummary: step.argsSummary ? stripLocalPathsFromText(step.argsSummary) : null,
+    result: sanitizeUnknownForWeb(step.result),
+    error: step.error ? stripLocalPathsFromText(step.error) : null,
+    attempts: step.attempts,
+    startedAt: step.startedAt,
+    finishedAt: step.finishedAt,
+  }
+}
+
+/** Project a bot-owned workflow + linked actions + recent runs into a read-only Remote Web detail DTO. */
+export function sanitizeWorkflowDetailForWeb(
+  wf: WorkflowRecord,
+  actions: readonly WorkflowActionRecord[],
+  runs: readonly WorkflowRunRecord[],
+): RemoteWebWorkflowDetailResponse {
+  const lastRun = runs[0] ?? null
+  return {
+    workflow: {
+      ...sanitizeWorkflowSummaryForWeb(wf, lastRun, actions.length),
+      code: wf.code,
+    },
+    actions: actions.map(sanitizeWorkflowActionForWeb),
+    runs: runs.map(sanitizeWorkflowRunSummaryForWeb),
+  }
+}
+
+/** Project a single run + steps into a sanitized Remote Web run detail DTO. */
+export function sanitizeWorkflowRunDetailForWeb(
+  run: WorkflowRunRecord,
+  steps: readonly WorkflowStepRecord[],
+): RemoteWebWorkflowRunDetailResponse {
+  return {
+    run: {
+      ...sanitizeWorkflowRunSummaryForWeb(run),
+      input: sanitizeUnknownForWeb(run.input),
+      output: sanitizeUnknownForWeb(run.output),
+      waitState: run.waitState ? (sanitizeUnknownForWeb(run.waitState) as WorkflowWaitState) : null,
+    },
+    steps: steps.map(sanitizeWorkflowStepForWeb),
+  }
 }

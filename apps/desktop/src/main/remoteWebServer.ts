@@ -64,6 +64,9 @@ import {
   sanitizeMcpServersForWeb,
   sanitizeTranscriptForWeb,
   sanitizeTranscriptPageForWeb,
+  sanitizeWorkflowDetailForWeb,
+  sanitizeWorkflowRunDetailForWeb,
+  sanitizeWorkflowSummaryForWeb,
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebGenerateKeyResult,
@@ -77,6 +80,7 @@ import { validReasoningEffort } from '../shared/settings'
 import { safeRoutineTimezone } from '../shared/routines'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
 import type { AiModelRef, ThemeId } from '../shared/types'
+import type { WorkflowRunRecord, WorkflowsApi } from '../shared/workflows'
 import { recordActivity, recordActivityError } from './activity'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { EventBus, Unsubscribe } from './events'
@@ -205,6 +209,8 @@ export interface CreateRemoteWebServerOptions {
   getBotHomeDir?: (botId: string) => string | null
   getTimezone?: () => string
   mcp?: Pick<McpApi, 'list'>
+  workflows?: Pick<WorkflowsApi, 'list' | 'get' | 'listActions' | 'listRuns' | 'getRun'>
+  getWorkflows?: () => Pick<WorkflowsApi, 'list' | 'get' | 'listActions' | 'listRuns' | 'getRun'> | null
   eventBus?: Pick<EventBus, 'subscribe'>
   getProfileName?: () => string
   getTheme?: () => ThemeId
@@ -722,6 +728,27 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           routines: payload.routines,
           timezone: payload.timezone,
         })
+      }),
+      options.eventBus.subscribe('workflows.changed', (payload) => {
+        // Strictly scope Remote Web SSE workflow notifications to bot-owned workflows;
+        // never leak system or unowned workspace workflow IDs over Remote Web.
+        const targetBotIds = new Set<string>()
+        if (typeof payload.ownerBotId === 'string' && payload.ownerBotId.trim()) {
+          targetBotIds.add(payload.ownerBotId.trim())
+        }
+        if (typeof payload.previousOwnerBotId === 'string' && payload.previousOwnerBotId.trim()) {
+          targetBotIds.add(payload.previousOwnerBotId.trim())
+        }
+        for (const ownerBotId of targetBotIds) {
+          broadcastSse('bots:workflows', {
+            botId: ownerBotId,
+            kind: payload.kind,
+            ...(payload.workflowId ? { workflowId: payload.workflowId } : {}),
+            ...(payload.runId ? { runId: payload.runId } : {}),
+            ...(payload.status ? { status: payload.status } : {}),
+            at: payload.at,
+          })
+        }
       }),
       options.eventBus.subscribe('mcp.changed', (payload) => {
         broadcastSse('mcp:changed', {
@@ -2222,6 +2249,116 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           return
         }
         sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
+        return
+      }
+
+      // Read-only bot-owned workflows:
+      // - GET /api/bots/:botId/workflows
+      // - GET /api/bots/:botId/workflows/:workflowId
+      // - GET /api/bots/:botId/workflows/:workflowId/runs/:runId
+      if (sub === 'workflows') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'Workflows are read-only on Remote Web. Ask the bot in chat to make changes.' },
+            { Allow: 'GET' },
+          )
+          return
+        }
+        const botExists = options.getBotHomeDir
+          ? Boolean(options.getBotHomeDir(botId))
+          : (await options.bots.list()).bots.some((b) => b.id === botId)
+        if (!botExists) {
+          sendJson(res, 404, { error: 'Bot not found.' }, responseHeaders)
+          return
+        }
+        const workflowsApi = options.getWorkflows?.() ?? options.workflows ?? null
+        if (!workflowsApi) {
+          if (segments.length === 4) {
+            sendJson(res, 200, { workflows: [] }, responseHeaders)
+            return
+          }
+          sendJson(res, 404, { error: 'Workflow not found.' }, responseHeaders)
+          return
+        }
+
+        if (segments.length === 4) {
+          const [ownedRaw, allActions, botRuns] = await Promise.all([
+            workflowsApi.list({ ownerBotId: botId }),
+            workflowsApi.listActions(),
+            workflowsApi.listRuns({ ownerBotId: botId, limit: 200 }),
+          ])
+          // Double-check strict owner scoping so system/workspace/other-bot workflows never leak.
+          const owned = ownedRaw.filter((wf) => wf.ownerBotId === botId && wf.authorKind !== 'system')
+          const lastRunByWf = new Map<string, WorkflowRunRecord>()
+          for (const run of botRuns) {
+            if (!lastRunByWf.has(run.workflowId)) {
+              lastRunByWf.set(run.workflowId, run)
+            }
+          }
+          const actionCountByWf = new Map<string, number>()
+          for (const action of allActions) {
+            actionCountByWf.set(action.workflowId, (actionCountByWf.get(action.workflowId) ?? 0) + 1)
+          }
+          const summaries = owned.map((wf) =>
+            sanitizeWorkflowSummaryForWeb(wf, lastRunByWf.get(wf.id) ?? null, actionCountByWf.get(wf.id) ?? 0),
+          )
+          sendJson(res, 200, { workflows: summaries }, responseHeaders)
+          return
+        }
+
+        let workflowId: string
+        try {
+          workflowId = decodeURIComponent(segments[4] ?? '')
+        } catch {
+          throw new HttpError(400, 'Invalid workflow ID.')
+        }
+        if (!workflowId || workflowId.length > 128) {
+          throw new HttpError(400, 'Invalid workflow ID.')
+        }
+
+        if (segments.length === 5) {
+          const wf = await workflowsApi.get(workflowId)
+          if (!wf || wf.ownerBotId !== botId || wf.authorKind === 'system') {
+            sendJson(res, 404, { error: 'Workflow not found.' }, responseHeaders)
+            return
+          }
+          const [allActions, runs] = await Promise.all([
+            workflowsApi.listActions(),
+            workflowsApi.listRuns({ workflowId, limit: 25 }),
+          ])
+          const actions = allActions.filter((a) => a.workflowId === workflowId)
+          sendJson(res, 200, sanitizeWorkflowDetailForWeb(wf, actions, runs), responseHeaders)
+          return
+        }
+
+        if (segments.length === 7 && segments[5] === 'runs') {
+          let runId: string
+          try {
+            runId = decodeURIComponent(segments[6] ?? '')
+          } catch {
+            throw new HttpError(400, 'Invalid run ID.')
+          }
+          if (!runId || runId.length > 128) {
+            throw new HttpError(400, 'Invalid run ID.')
+          }
+          const detail = await workflowsApi.getRun(runId)
+          if (
+            !detail ||
+            detail.run.workflowId !== workflowId ||
+            !detail.workflow ||
+            detail.workflow.ownerBotId !== botId ||
+            detail.workflow.authorKind === 'system'
+          ) {
+            sendJson(res, 404, { error: 'Workflow run not found.' }, responseHeaders)
+            return
+          }
+          sendJson(res, 200, sanitizeWorkflowRunDetailForWeb(detail.run, detail.steps), responseHeaders)
+          return
+        }
+
+        sendJson(res, 404, { error: 'Not found.' }, responseHeaders)
         return
       }
 

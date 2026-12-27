@@ -214,7 +214,7 @@ const INITIAL_STATE = {
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
 }
 
-const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0 }
+const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
 
 function mergeReferencedAttachments(
   existing: Record<string, BotAttachmentRecord | null> | undefined,
@@ -352,6 +352,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
                   : prevCounts.knowledge,
             pins: detail.pins !== undefined ? detail.pins.length : prevCounts.pins,
             routines: detail.routines !== undefined ? detail.routines.length : prevCounts.routines,
+            workflows: prevCounts.workflows ?? 0,
           }
       const nextReferencedAtts =
         detail.referencedAttachments !== undefined

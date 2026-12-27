@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 9
+export const OPENGIT_SCHEMA_VERSION = 10
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -357,6 +357,32 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_jobs_created_by_bot
           ON jobs(created_by_bot_id)
           WHERE created_by_bot_id IS NOT NULL;
+      `)
+    },
+  },
+  {
+    version: 10,
+    description: 'Add workflows.owner_bot_id column, owner index, and backfill bot-authored workflows',
+    up({ db }) {
+      const columns = db.prepare('PRAGMA table_info(workflows)').all()
+      const colNames = new Set(columns.map((col) => String(col.name)))
+      if (!colNames.has('owner_bot_id')) {
+        db.exec('ALTER TABLE workflows ADD COLUMN owner_bot_id TEXT;')
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_workflows_owner
+          ON workflows(owner_bot_id, updated_at DESC);
+      `)
+      // Preserve system workflows (owner_bot_id = NULL) and legacy workspace user workflows (owner_bot_id = NULL),
+      // while backfilling existing bot-authored workflows to be owned by and run as their authoring bot.
+      db.exec(`
+        UPDATE workflows
+        SET owner_bot_id = author_bot_id,
+            run_as_bot_id = author_bot_id
+        WHERE author_kind = 'bot'
+          AND author_bot_id IS NOT NULL
+          AND TRIM(author_bot_id) != ''
+          AND owner_bot_id IS NULL;
       `)
     },
   },

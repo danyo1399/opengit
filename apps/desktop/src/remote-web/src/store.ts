@@ -41,6 +41,10 @@ import type {
   RemoteWebBotSummary,
   RemoteWebDegradedInfo,
   RemoteWebMcpServerSummary,
+  RemoteWebWorkflowDetailResponse,
+  RemoteWebWorkflowRunDetailResponse,
+  RemoteWebWorkflowSummary,
+  RemoteWebWorkflowsChangedEvent,
 } from '@shared/remoteWeb'
 import type { BotRoutine, BotRoutinesChangedPayload } from '@shared/routines'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
@@ -164,6 +168,16 @@ export interface RemoteBotsStore {
   routinesLoadedByBot: Record<string, boolean>
   routinesLoadingByBot: Record<string, boolean>
   routinesErrorByBot: Record<string, string | null>
+  workflowsByBot: Record<string, RemoteWebWorkflowSummary[]>
+  workflowsLoadedByBot: Record<string, boolean>
+  workflowsLoadingByBot: Record<string, boolean>
+  workflowsErrorByBot: Record<string, string | null>
+  workflowDetailsByKey: Record<string, RemoteWebWorkflowDetailResponse>
+  workflowDetailLoadingByKey: Record<string, boolean>
+  workflowDetailErrorByKey: Record<string, string | null>
+  workflowRunDetailsByKey: Record<string, RemoteWebWorkflowRunDetailResponse>
+  workflowRunDetailLoadingByKey: Record<string, boolean>
+  workflowRunDetailErrorByKey: Record<string, string | null>
   countsByBot: Record<string, BotDetailCounts>
   toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
   profileTimezone: string | null
@@ -242,6 +256,18 @@ export interface RemoteBotsStore {
   setBotRoutineEnabled: (botId: string, routineId: string, enabled: boolean) => Promise<BotRoutine | null>
   deleteBotRoutine: (botId: string, routineId: string) => Promise<boolean>
   runBotRoutineNow: (botId: string, routineId: string) => Promise<boolean>
+  loadBotWorkflows: (botId: string, options?: { force?: boolean }) => Promise<RemoteWebWorkflowSummary[]>
+  loadBotWorkflowDetail: (
+    botId: string,
+    workflowId: string,
+    options?: { force?: boolean },
+  ) => Promise<RemoteWebWorkflowDetailResponse>
+  loadBotWorkflowRunDetail: (
+    botId: string,
+    workflowId: string,
+    runId: string,
+    options?: { force?: boolean },
+  ) => Promise<RemoteWebWorkflowRunDetailResponse>
   loadToolOutput: (botId: string, messageId: number) => Promise<BotToolOutputDetail | null>
 }
 
@@ -284,12 +310,22 @@ const INITIAL_DATA_STATE = {
   routinesLoadedByBot: {} as Record<string, boolean>,
   routinesLoadingByBot: {} as Record<string, boolean>,
   routinesErrorByBot: {} as Record<string, string | null>,
+  workflowsByBot: {} as Record<string, RemoteWebWorkflowSummary[]>,
+  workflowsLoadedByBot: {} as Record<string, boolean>,
+  workflowsLoadingByBot: {} as Record<string, boolean>,
+  workflowsErrorByBot: {} as Record<string, string | null>,
+  workflowDetailsByKey: {} as Record<string, RemoteWebWorkflowDetailResponse>,
+  workflowDetailLoadingByKey: {} as Record<string, boolean>,
+  workflowDetailErrorByKey: {} as Record<string, string | null>,
+  workflowRunDetailsByKey: {} as Record<string, RemoteWebWorkflowRunDetailResponse>,
+  workflowRunDetailLoadingByKey: {} as Record<string, boolean>,
+  workflowRunDetailErrorByKey: {} as Record<string, string | null>,
   countsByBot: {} as Record<string, BotDetailCounts>,
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
   profileTimezone: null as string | null,
 }
 
-const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0 }
+const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
 
 function mergeReferencedAttachments(
   existing: Record<string, RemoteWebAttachmentRecord | null> | undefined,
@@ -343,6 +379,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   const inflightKnowledge = new Map<string, Promise<BotKnowledgeItem[]>>()
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
+  const inflightWorkflows = new Map<string, Promise<RemoteWebWorkflowSummary[]>>()
+  const inflightWorkflowDetails = new Map<string, Promise<RemoteWebWorkflowDetailResponse>>()
+  const inflightWorkflowRunDetails = new Map<string, Promise<RemoteWebWorkflowRunDetailResponse>>()
   const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
@@ -530,6 +569,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             knowledgeLoadedByBot: {},
             pinsLoadedByBot: {},
             routinesLoadedByBot: {},
+            workflowsLoadedByBot: {},
+            workflowDetailsByKey: {},
+            workflowRunDetailsByKey: {},
           })
           void get().hydrate()
           const activeId = get().activeBotId
@@ -733,6 +775,28 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           })
           return
         }
+        if (name === 'bots:workflows') {
+          const data = payload as RemoteWebWorkflowsChangedEvent
+          const state = get()
+          if (state.workflowsLoadedByBot[data.botId] || state.activeBotId === data.botId) {
+            void state.loadBotWorkflows(data.botId, { force: true }).catch(() => undefined)
+          }
+          if (data.workflowId) {
+            const detailKey = `${data.botId}:${data.workflowId}`
+            if (state.workflowDetailsByKey[detailKey]) {
+              void state.loadBotWorkflowDetail(data.botId, data.workflowId, { force: true }).catch(() => undefined)
+            }
+            if (data.runId) {
+              const runKey = `${data.botId}:${data.workflowId}:${data.runId}`
+              if (state.workflowRunDetailsByKey[runKey]) {
+                void state
+                  .loadBotWorkflowRunDetail(data.botId, data.workflowId, data.runId, { force: true })
+                  .catch(() => undefined)
+              }
+            }
+          }
+          return
+        }
         if (name === 'mcp:changed') {
           const data = payload as { servers: RemoteWebMcpServerSummary[] }
           set({ mcpServers: data.servers })
@@ -872,6 +936,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightKnowledge.clear()
       inflightPins.clear()
       inflightRoutines.clear()
+      inflightWorkflows.clear()
+      inflightWorkflowDetails.clear()
+      inflightWorkflowRunDetails.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       try {
@@ -896,6 +963,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightKnowledge.clear()
       inflightPins.clear()
       inflightRoutines.clear()
+      inflightWorkflows.clear()
+      inflightWorkflowDetails.clear()
+      inflightWorkflowRunDetails.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       set({
@@ -1450,6 +1520,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightKnowledge.delete(botId)
       inflightPins.delete(botId)
       inflightRoutines.delete(botId)
+      inflightWorkflows.delete(botId)
       eventBatcher.clear(botId)
       const wasActive = get().activeBotId === botId
       set((state) => {
@@ -1478,6 +1549,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const routinesLoadedByBot = { ...state.routinesLoadedByBot }
         const routinesLoadingByBot = { ...state.routinesLoadingByBot }
         const routinesErrorByBot = { ...state.routinesErrorByBot }
+        const workflowsByBot = { ...state.workflowsByBot }
+        const workflowsLoadedByBot = { ...state.workflowsLoadedByBot }
+        const workflowsLoadingByBot = { ...state.workflowsLoadingByBot }
+        const workflowsErrorByBot = { ...state.workflowsErrorByBot }
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
         delete transcripts[botId]
@@ -1505,6 +1580,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         delete routinesLoadedByBot[botId]
         delete routinesLoadingByBot[botId]
         delete routinesErrorByBot[botId]
+        delete workflowsByBot[botId]
+        delete workflowsLoadedByBot[botId]
+        delete workflowsLoadingByBot[botId]
+        delete workflowsErrorByBot[botId]
         delete countsByBot[botId]
         delete toolOutputsByBot[botId]
         return {
@@ -1534,6 +1613,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           routinesLoadedByBot,
           routinesLoadingByBot,
           routinesErrorByBot,
+          workflowsByBot,
+          workflowsLoadedByBot,
+          workflowsLoadingByBot,
+          workflowsErrorByBot,
           countsByBot,
           toolOutputsByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
@@ -1947,6 +2030,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
         .finally(() => {
           inflightRoutines.delete(botId)
+      inflightWorkflows.delete(botId)
         })
       inflightRoutines.set(botId, promise)
       return promise
@@ -2012,6 +2096,121 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         get().pushToast('error', 'Could not run routine', remoteErrorMessage(cause))
         return false
       }
+    },
+
+    loadBotWorkflows: async (botId, opts) => {
+      if (!opts?.force && get().workflowsLoadedByBot[botId]) {
+        return get().workflowsByBot[botId] ?? []
+      }
+      const existing = inflightWorkflows.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        workflowsLoadingByBot: { ...state.workflowsLoadingByBot, [botId]: true },
+        workflowsErrorByBot: { ...state.workflowsErrorByBot, [botId]: null },
+      }))
+      const promise = remoteApi
+        .listWorkflows(botId)
+        .then(({ workflows }) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              workflowsByBot: { ...state.workflowsByBot, [botId]: workflows },
+              workflowsLoadedByBot: { ...state.workflowsLoadedByBot, [botId]: true },
+              workflowsLoadingByBot: { ...state.workflowsLoadingByBot, [botId]: false },
+              workflowsErrorByBot: { ...state.workflowsErrorByBot, [botId]: null },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, workflows: workflows.length },
+              },
+            }
+          })
+          return workflows
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set((state) => ({
+            workflowsLoadingByBot: { ...state.workflowsLoadingByBot, [botId]: false },
+            workflowsErrorByBot: { ...state.workflowsErrorByBot, [botId]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          inflightWorkflows.delete(botId)
+        })
+      inflightWorkflows.set(botId, promise)
+      return promise
+    },
+
+    loadBotWorkflowDetail: async (botId, workflowId, opts) => {
+      const key = `${botId}:${workflowId}`
+      if (!opts?.force && get().workflowDetailsByKey[key]) {
+        return get().workflowDetailsByKey[key]
+      }
+      const existing = inflightWorkflowDetails.get(key)
+      if (existing) return existing
+      set((state) => ({
+        workflowDetailLoadingByKey: { ...state.workflowDetailLoadingByKey, [key]: true },
+        workflowDetailErrorByKey: { ...state.workflowDetailErrorByKey, [key]: null },
+      }))
+      const promise = remoteApi
+        .getWorkflow(botId, workflowId)
+        .then((detail) => {
+          set((state) => ({
+            workflowDetailsByKey: { ...state.workflowDetailsByKey, [key]: detail },
+            workflowDetailLoadingByKey: { ...state.workflowDetailLoadingByKey, [key]: false },
+            workflowDetailErrorByKey: { ...state.workflowDetailErrorByKey, [key]: null },
+          }))
+          return detail
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set((state) => ({
+            workflowDetailLoadingByKey: { ...state.workflowDetailLoadingByKey, [key]: false },
+            workflowDetailErrorByKey: { ...state.workflowDetailErrorByKey, [key]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          inflightWorkflowDetails.delete(key)
+        })
+      inflightWorkflowDetails.set(key, promise)
+      return promise
+    },
+
+    loadBotWorkflowRunDetail: async (botId, workflowId, runId, opts) => {
+      const key = `${botId}:${workflowId}:${runId}`
+      if (!opts?.force && get().workflowRunDetailsByKey[key]) {
+        return get().workflowRunDetailsByKey[key]
+      }
+      const existing = inflightWorkflowRunDetails.get(key)
+      if (existing) return existing
+      set((state) => ({
+        workflowRunDetailLoadingByKey: { ...state.workflowRunDetailLoadingByKey, [key]: true },
+        workflowRunDetailErrorByKey: { ...state.workflowRunDetailErrorByKey, [key]: null },
+      }))
+      const promise = remoteApi
+        .getWorkflowRun(botId, workflowId, runId)
+        .then((detail) => {
+          set((state) => ({
+            workflowRunDetailsByKey: { ...state.workflowRunDetailsByKey, [key]: detail },
+            workflowRunDetailLoadingByKey: { ...state.workflowRunDetailLoadingByKey, [key]: false },
+            workflowRunDetailErrorByKey: { ...state.workflowRunDetailErrorByKey, [key]: null },
+          }))
+          return detail
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set((state) => ({
+            workflowRunDetailLoadingByKey: { ...state.workflowRunDetailLoadingByKey, [key]: false },
+            workflowRunDetailErrorByKey: { ...state.workflowRunDetailErrorByKey, [key]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          inflightWorkflowRunDetails.delete(key)
+        })
+      inflightWorkflowRunDetails.set(key, promise)
+      return promise
     },
 
     loadToolOutput: async (botId, messageId) => {

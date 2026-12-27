@@ -539,6 +539,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
 
   let routineServiceRef: RoutineService | null = null
+  let workflowsServiceRef: WorkflowsService | null = null
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
@@ -551,6 +552,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     toolCatalog,
     eventBus: events,
     getRoutineService: () => routineServiceRef,
+    getWorkflowsService: () => workflowsServiceRef,
     onBotSessionEnded: (botId) => {
       botBackgroundJobsRef?.cancelJobsForBot(botId)
     },
@@ -603,6 +605,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
     getTimezone: () => bots.getUserContext().timezone,
     mcp: mcp.api,
+    getWorkflows: () => workflowsServiceRef?.api ?? null,
     eventBus: events,
     getProfileName: () => activeProfile().name,
     getTheme: () => currentTheme,
@@ -621,6 +624,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     systemWorkflows: [createAssignIssueToAgentSeed()],
     onChanged: (payload) => events.publish('workflows.changed', payload),
   })
+  workflowsServiceRef = workflows
   registerWorkflowBotTools(toolCatalog, { getService: () => workflows })
   workflows.register()
 
