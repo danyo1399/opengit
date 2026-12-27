@@ -38,6 +38,8 @@ export interface AutoScrollController {
   restore: (snapshot: AutoScrollSnapshot) => void
   /** Preserve the current viewport position after older items are prepended above it. */
   adjustForPrepend: (scrollHeightBefore: number, scrollTopBefore: number) => void
+  /** Shift scrollTop by an exact pixel delta (e.g. from an anchored top item's viewport shift) while unpinned. */
+  adjustScrollByDelta: (delta: number) => void
   handleScroll: () => void
   handleWheel: (deltaY: number) => void
   dispose: () => void
@@ -174,6 +176,23 @@ export function createAutoScrollController(options: {
       setPinned(false)
     },
 
+    adjustScrollByDelta(delta) {
+      cancelPendingFrame()
+      const el = options.getElement()
+      if (!el) {
+        setPinned(false)
+        return
+      }
+      const scrollHeight = el.scrollHeight
+      const clientHeight = el.clientHeight
+      const maxScroll = Math.max(0, scrollHeight - clientHeight)
+      const safeDelta = Number.isFinite(delta) ? delta : 0
+      const targetScrollTop = Math.max(0, Math.min(el.scrollTop + safeDelta, maxScroll))
+      el.scrollTop = targetScrollTop
+      lastScrollTop = targetScrollTop
+      setPinned(false)
+    },
+
     handleScroll() {
       const el = options.getElement()
       if (!el) return
@@ -227,6 +246,10 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
       controller.adjustForPrepend(scrollHeightBefore, scrollTopBefore),
     [controller],
   )
+  const adjustScrollByDelta = useCallback(
+    (delta: number) => controller.adjustScrollByDelta(delta),
+    [controller],
+  )
   const handleScroll = useCallback(() => controller.handleScroll(), [controller])
   const handleWheel = useCallback((deltaY: number) => controller.handleWheel(deltaY), [controller])
 
@@ -238,6 +261,7 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
     scrollToBottom,
     restore,
     adjustForPrepend,
+    adjustScrollByDelta,
     handleScroll,
     handleWheel,
   }

@@ -854,6 +854,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           get().pushToast('error', 'Message not found', 'That message is no longer in this conversation.')
           return false
         }
+        eventBatcher.clear(botId)
         set((state) => {
           const existing = state.transcripts[botId]
           const nextTranscript: AgentTranscript = result.page.hasNewer
@@ -912,6 +913,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       try {
         const result = await remoteApi.listMessagesPage(botId)
         if (getGen(botId) !== gen) return false
+        eventBatcher.clear(botId)
         set((state) => {
           const nextTranscript: AgentTranscript = {
             items: result.items,

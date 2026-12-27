@@ -1476,9 +1476,11 @@ function BotChatPanel({
   const highlightTimerRef = useRef<number | null>(null)
   const pendingPrependAnchorRef = useRef<{
     botId: string
+    prevPrependSeq: number
+    anchorMessageId: string | null
+    anchorOffsetBefore: number | null
     scrollHeightBefore: number
     scrollTopBefore: number
-    prevItemsLength: number
   } | null>(null)
   const activeSubViewRef = useRef(activeSubView)
   activeSubViewRef.current = activeSubView
@@ -1497,6 +1499,7 @@ function BotChatPanel({
     scrollToBottom,
     restore: restoreScroll,
     adjustForPrepend,
+    adjustScrollByDelta,
     handleScroll,
     handleWheel,
   } = useTranscriptAutoScroll(scrollerRef)
@@ -1639,24 +1642,48 @@ function BotChatPanel({
 
   const handleLoadOlder = useCallback(() => {
     const el = scrollerRef.current
-    const currentTranscript = useRemoteBots.getState().transcripts[bot.id]
-    if (el && currentTranscript) {
+    const prevPrependSeq = useRemoteBots.getState().transcriptPagination[bot.id]?.prependSeq ?? 0
+    if (el) {
+      const containerRect = el.getBoundingClientRect()
+      const rows = el.querySelectorAll<HTMLElement>('[data-message-id]')
+      let anchorEl: HTMLElement | null = null
+      for (const row of rows) {
+        if (!row.dataset.messageId) continue
+        if (row.getBoundingClientRect().bottom >= containerRect.top) {
+          anchorEl = row
+          break
+        }
+      }
+      if (!anchorEl) {
+        for (const row of rows) {
+          if (row.dataset.messageId) {
+            anchorEl = row
+            break
+          }
+        }
+      }
       pendingPrependAnchorRef.current = {
         botId: bot.id,
+        prevPrependSeq,
+        anchorMessageId: anchorEl?.dataset.messageId ?? null,
+        anchorOffsetBefore: anchorEl ? anchorEl.getBoundingClientRect().top - containerRect.top : null,
         scrollHeightBefore: el.scrollHeight,
         scrollTopBefore: el.scrollTop,
-        prevItemsLength: currentTranscript.items.length,
       }
     }
     setPinned(false)
-    void loadOlderMessages(bot.id).then((ok) => {
-      if (!ok && pendingPrependAnchorRef.current?.botId === bot.id) {
+    void loadOlderMessages(bot.id).finally(() => {
+      const curAnchor = pendingPrependAnchorRef.current
+      if (!curAnchor || curAnchor.botId !== bot.id || curAnchor.prevPrependSeq !== prevPrependSeq) return
+      const nextSeq = useRemoteBots.getState().transcriptPagination[bot.id]?.prependSeq ?? 0
+      if (nextSeq <= prevPrependSeq) {
         pendingPrependAnchorRef.current = null
       }
     })
   }, [bot.id, loadOlderMessages, setPinned])
 
   const handleJumpToLatest = useCallback(() => {
+    pendingPrependAnchorRef.current = null
     if (useRemoteBots.getState().transcriptPagination[bot.id]?.hasNewer) {
       void loadLatestMessages(bot.id).then((ok) => {
         if (ok && botIdRef.current === bot.id) {
@@ -1681,6 +1708,7 @@ function BotChatPanel({
       const numericId = parseNumericMessageId(messageId)
       if (numericId === null) return
       const seq = ++jumpSeqRef.current
+      pendingPrependAnchorRef.current = null
       setPinned(false)
       void loadMessagesAround(bot.id, numericId).then((loaded) => {
         if (!loaded || jumpSeqRef.current !== seq || botIdRef.current !== bot.id) return
@@ -1706,12 +1734,25 @@ function BotChatPanel({
 
   useLayoutEffect(() => {
     const anchor = pendingPrependAnchorRef.current
-    if (!anchor || anchor.botId !== bot.id || !transcript) return
-    if (transcript.items.length > anchor.prevItemsLength) {
-      pendingPrependAnchorRef.current = null
-      adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+    if (!anchor || anchor.botId !== bot.id) return
+    const currentSeq = transcriptPagination?.prependSeq ?? 0
+    if (currentSeq <= anchor.prevPrependSeq) return
+    pendingPrependAnchorRef.current = null
+    const el = scrollerRef.current
+    if (el && anchor.anchorMessageId && anchor.anchorOffsetBefore !== null) {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(anchor.anchorMessageId)
+          : anchor.anchorMessageId.replace(/"/g, '\\"')
+      const anchorEl = el.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      if (anchorEl) {
+        const nextOffset = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top
+        adjustScrollByDelta(nextOffset - anchor.anchorOffsetBefore)
+        return
+      }
     }
-  }, [transcript?.items, bot.id, adjustForPrepend])
+    adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+  }, [transcriptPagination?.prependSeq, bot.id, adjustForPrepend, adjustScrollByDelta])
 
   useLayoutEffect(() => {
     const prev = prevSubViewRef.current

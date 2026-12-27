@@ -461,6 +461,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           toast('error', 'Message not found', 'That message is no longer in this conversation.')
           return false
         }
+        eventBatcher.clear(botId)
         set((state) => {
           const existing = state.transcripts[botId]
           const nextTranscript: AgentTranscript = result.page.hasNewer
@@ -518,6 +519,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       try {
         const result = await api.bots.listMessagesPage(botId)
         if (getGen(botId) !== gen) return false
+        eventBatcher.clear(botId)
         set((state) => {
           const nextTranscript: AgentTranscript = {
             items: result.items,

@@ -1494,6 +1494,8 @@ export interface BotTranscriptPaginationState extends BotTranscriptPageMeta {
   error: string | null
   /** True when live streaming/message events arrived while viewing a detached historical window (`hasNewer === true`). */
   liveUpdatesPending: boolean
+  /** Monotonic counter incremented only when older items are actually prepended (`addedCount > 0`). */
+  prependSeq: number
 }
 
 /** Clamp a requested transcript page size to `[1, BOT_TRANSCRIPT_MAX_PAGE_SIZE]`. */
@@ -1554,6 +1556,7 @@ export function initialBotTranscriptPaginationState(
     loadingLatest: false,
     error: null,
     liveUpdatesPending: false,
+    prependSeq: 0,
   }
 }
 
@@ -1630,6 +1633,7 @@ export function mergeOlderTranscriptPageState(
     loadedCount: current.loadedCount + addedCount,
     loadingOlder: false,
     error: null,
+    prependSeq: addedCount > 0 ? current.prependSeq + 1 : current.prependSeq,
   }
 }
 

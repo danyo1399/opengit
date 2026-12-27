@@ -734,10 +734,20 @@ describe('shared transcript merge, stable keys, and auto-scroll prepend preserva
       loadedCount: 7,
       loadingOlder: false,
       error: null,
+      prependSeq: 1,
     })
+
+    // Merging 0 newly added items (empty or all duplicates) must NOT increment prependSeq
+    const noOpPage = mergeOlderTranscriptPageState(
+      nextPage,
+      { hasMore: false, hasNewer: true, oldestMessageId: 99, newestMessageId: 100, loadedCount: 2 },
+      0,
+      2,
+    )
+    expect(noOpPage.prependSeq).toBe(1)
   })
 
-  it('adjustForPrepend preserves visual viewport offset without post-write jump or spurious re-pin', () => {
+  it('adjustForPrepend and adjustScrollByDelta preserve visual viewport offset without spurious re-pin', () => {
     const pinnedChanges: boolean[] = []
     let scrollHeight = 2000
     let scrollTop = 20
@@ -779,6 +789,14 @@ describe('shared transcript merge, stable keys, and auto-scroll prepend preserva
     controller.handleScroll()
     expect(controller.isPinned()).toBe(false)
     expect(pinnedChanges.at(-1)).toBe(false)
+
+    // adjustScrollByDelta shifts scrollTop by the anchored element's exact viewport delta even when bottom grew too
+    scrollHeight = 7200
+    controller.adjustScrollByDelta(1200)
+    expect(scrollTop).toBe(4720)
+    expect(controller.isPinned()).toBe(false)
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
   })
 })
 
@@ -1025,5 +1043,135 @@ describe('useBots store transcript pagination, around-window jump, and live even
     expect(await useBots.getState().sendPrompt(bot.id, 'Back at latest')).toBe(true)
     expect(useBots.getState().transcriptPagination[bot.id].hasNewer).toBe(false)
     expect(botsApiMock.prompt).toHaveBeenCalledWith(bot.id, 'Back at latest', undefined)
+  })
+
+  it('clears in-flight batched live events before committing loadLatestMessages and loadMessagesAround and only bumps prependSeq when items are actually prepended', async () => {
+    const pendingFrames: Array<() => void> = []
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+    let nextRafId = 1
+    const rafCallbacks = new Map<number, () => void>()
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafCallbacks.set(id, () => cb(Date.now()))
+      pendingFrames.push(() => {
+        const fn = rafCallbacks.get(id)
+        if (fn) {
+          rafCallbacks.delete(id)
+          fn()
+        }
+      })
+      return id
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafCallbacks.delete(id)
+    }) as typeof cancelAnimationFrame
+
+    try {
+      vi.resetModules()
+      vi.doMock('@renderer/api/client', () => ({
+        api: { bots: botsApiMock },
+        errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      }))
+      vi.doMock('@renderer/state/uiStore', () => ({
+        toast: vi.fn(),
+      }))
+      const mod = await import('../src/renderer/src/state/botStore')
+      const store = mod.useBots
+      store.getState().reset()
+
+      const bot = makeBot()
+      botsApiMock.open.mockResolvedValueOnce({
+        bot,
+        transcript: {
+          items: [{ kind: 'user', id: '201', text: 'Msg 201', at: 201 }],
+          busy: false,
+        },
+        transcriptPage: {
+          hasMore: true,
+          hasNewer: false,
+          oldestMessageId: 201,
+          newestMessageId: 201,
+          loadedCount: 1,
+        },
+        model: MODEL,
+        reasoningEffort: 'medium',
+        models: [MODEL],
+      })
+      await store.getState().openBot(bot.id)
+      expect(store.getState().transcriptPagination[bot.id].prependSeq).toBe(0)
+
+      // Empty / all-duplicate older page does NOT increment prependSeq
+      botsApiMock.listMessagesPage.mockResolvedValueOnce({
+        items: [{ kind: 'user', id: '201', text: 'Duplicate 201', at: 201 }],
+        page: { hasMore: false, hasNewer: true, oldestMessageId: 201, newestMessageId: 201, loadedCount: 1 },
+      })
+      await store.getState().loadOlderMessages(bot.id)
+      expect(store.getState().transcriptPagination[bot.id].prependSeq).toBe(0)
+
+      // Deferred loadLatestMessages: emit live delta events while request is in flight
+      let resolveLatest!: (val: BotTranscriptPageResult) => void
+      botsApiMock.listMessagesPage.mockReturnValueOnce(
+        new Promise<BotTranscriptPageResult>((resolve) => {
+          resolveLatest = resolve
+        }),
+      )
+      const latestPromise = store.getState().loadLatestMessages(bot.id)
+
+      // Live streaming delta arrives while loadLatestMessages is in flight (queued in eventBatcher until rAF)
+      store.getState().observeEvent(bot.id, { type: 'text', delta: 'STALE_INFLIGHT_DELTA' })
+      expect(rafCallbacks.size).toBeGreaterThan(0)
+
+      // Resolve with fresh snapshot already containing the finalized assistant message
+      resolveLatest({
+        items: [
+          { kind: 'user', id: '201', text: 'Msg 201', at: 201 },
+          { kind: 'assistant', id: '202', text: 'Final latest reply', thinking: '', streaming: false, at: 202 },
+        ],
+        page: { hasMore: false, hasNewer: false, oldestMessageId: 201, newestMessageId: 202, loadedCount: 2 },
+        busy: false,
+      })
+      await latestPromise
+
+      // Flush any scheduled rAF callbacks — stale in-flight delta must have been cleared!
+      for (const run of pendingFrames.splice(0)) run()
+      expect(store.getState().transcripts[bot.id].items).toHaveLength(2)
+      expect(store.getState().transcripts[bot.id].items[1]).toMatchObject({
+        kind: 'assistant',
+        id: '202',
+        text: 'Final latest reply',
+      })
+
+      // Deferred loadMessagesAround: emit live delta events while around-window request is in flight
+      let resolveAround!: (val: BotTranscriptPageResult | null) => void
+      botsApiMock.getMessagesAround.mockReturnValueOnce(
+        new Promise<BotTranscriptPageResult | null>((resolve) => {
+          resolveAround = resolve
+        }),
+      )
+      const aroundPromise = store.getState().loadMessagesAround(bot.id, 10)
+      store.getState().observeEvent(bot.id, { type: 'text', delta: 'STALE_AROUND_DELTA' })
+      expect(rafCallbacks.size).toBeGreaterThan(0)
+
+      resolveAround({
+        items: [
+          { kind: 'user', id: '10', text: 'Old target 10', at: 10 },
+          { kind: 'assistant', id: '11', text: 'Old reply 11', thinking: '', streaming: false, at: 11 },
+        ],
+        page: { hasMore: true, hasNewer: true, oldestMessageId: 10, newestMessageId: 11, loadedCount: 2 },
+      })
+      await aroundPromise
+
+      for (const run of pendingFrames.splice(0)) run()
+      expect(store.getState().transcripts[bot.id].items).toHaveLength(2)
+      expect(store.getState().transcripts[bot.id].items.map((i) => (i.kind === 'user' || i.kind === 'assistant' ? i.id : ''))).toEqual([
+        '10',
+        '11',
+      ])
+      expect(store.getState().transcriptPagination[bot.id].liveUpdatesPending).toBe(false)
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
+    }
   })
 })
