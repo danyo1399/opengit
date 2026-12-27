@@ -481,8 +481,11 @@ mobile standalone PWAs, unmodified Return inserts a newline with
 `enterKeyHint="enter"` while the Send button submits — superseding #140's mobile
 Enter-to-submit — whereas desktop and narrow desktop browsers keep IME-safe
 unmodified Enter-to-send with `enterKeyHint="send"`, Shift+Enter newlines on all
-platforms, active IME composition / `keyCode` 229 guards, and CSP-safe removal
-of redundant bottom safe-area padding while the on-screen keyboard is open), and
+platforms, active IME composition / `keyCode` 229 guards, CSP-safe removal
+of redundant bottom safe-area padding while the on-screen keyboard is open, and
+first-tap Send/Queue and adjacent composer control focus preservation with
+mid-tap keyboard-close layout deferral so iOS Safari/PWA taps submit on the
+first tap while preserving desktop click and keyboard button activation), and
 profile-scoped browser notification device subscriptions with Web Push delivery
 for `notify_user` (`opengit.sqlite` schema v11 `push_devices`, OS-keychain-encrypted
 profile VAPID keys in `0600` `remote-push-vapid.json`, session-scoped CSRF-protected

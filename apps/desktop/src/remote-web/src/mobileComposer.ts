@@ -10,8 +10,11 @@
 export const IME_PROCESS_KEY_CODE = 229
 export const REMOTE_KEYBOARD_OPEN_ATTR = 'data-keyboard-open'
 export const REMOTE_VIEWPORT_HEIGHT_CSS_VAR = '--rw-viewport-height'
+export const REMOTE_COMPOSER_ACTION_ATTR = 'data-composer-action'
 export const REMOTE_KEYBOARD_MIN_SHRINK_PX = 100
 export const REMOTE_KEYBOARD_SCALE_TOLERANCE = 0.02
+export const REMOTE_COMPOSER_PRESS_SAFETY_TIMEOUT_MS = 1500
+export const REMOTE_COMPOSER_RELEASE_GRACE_MS = 120
 
 export type ComposerKeyDownAction = 'submit' | 'newline' | 'ignore'
 export type ComposerEnterKeyHint = 'enter' | 'send'
@@ -331,5 +334,215 @@ export function applyKeyboardViewportState(
     } else {
       el.style.removeProperty(REMOTE_VIEWPORT_HEIGHT_CSS_VAR)
     }
+  }
+}
+
+export interface ComposerActionPressEventInput {
+  /** Whether the target control is currently disabled. */
+  disabled?: boolean
+  /** Mouse/PointerEvent `button` (0 = primary button / touch contact). */
+  button?: number
+  /** PointerEvent `isPrimary` flag (`false` for secondary multi-touch contacts). */
+  isPrimary?: boolean
+}
+
+/**
+ * Decide whether a `pointerdown`/`mousedown` event on a composer action button
+ * should call `preventDefault()` so tapping or clicking the button does not
+ * steal focus from the composer textarea before `click` lands.
+ *
+ * Keyboard activation (`Tab` + `Enter`/`Space`) never triggers pointer/mouse
+ * down events, so accessibility and keyboard activation remain untouched.
+ */
+export function shouldPreserveFocusOnComposerPress(input: ComposerActionPressEventInput): boolean {
+  if (input.disabled) return false
+  if (input.isPrimary === false) return false
+  if (typeof input.button === 'number' && input.button !== 0) return false
+  return true
+}
+
+export interface ComposerActionTargetLike {
+  closest?: (selector: string) => ComposerActionControlLike | null
+  parentElement?: { closest?: (selector: string) => ComposerActionControlLike | null } | null
+}
+
+export interface ComposerActionControlLike {
+  disabled?: boolean
+  getAttribute?: (name: string) => string | null
+}
+
+/**
+ * Return `true` when an event target belongs to an enabled composer action
+ * button marked with `data-composer-action="true"`.
+ */
+export function isEnabledComposerActionElement(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false
+  const node = target as ComposerActionTargetLike
+  const selector = `[${REMOTE_COMPOSER_ACTION_ATTR}="true"]`
+  const control =
+    typeof node.closest === 'function'
+      ? node.closest(selector)
+      : typeof node.parentElement?.closest === 'function'
+        ? node.parentElement.closest(selector)
+        : null
+  if (!control) return false
+  if (control.disabled === true) return false
+  if (typeof control.getAttribute === 'function' && control.getAttribute('aria-disabled') === 'true') {
+    return false
+  }
+  return true
+}
+
+export interface KeyboardViewportTransitionState {
+  keyboardOpen: boolean
+  viewportHeightPx: number | null
+  viewportWidth: number
+}
+
+/**
+ * Reconcile a newly evaluated keyboard-viewport decision with the previous
+ * state so that an in-progress tap/press on a composer action button does not
+ * collapse `data-keyboard-open` or expand `--rw-viewport-height` between
+ * `pointerdown`/`touchstart` and `click`.
+ *
+ * Orientation / viewport-width changes are never deferred.
+ */
+export function reconcileKeyboardViewportDecision(
+  previous: KeyboardViewportTransitionState | null,
+  next: KeyboardViewportDecision,
+  options: {
+    deferKeyboardClose: boolean
+    viewportWidth: number
+  },
+): KeyboardViewportDecision {
+  if (
+    !options.deferKeyboardClose ||
+    !previous ||
+    !previous.keyboardOpen ||
+    previous.viewportWidth !== options.viewportWidth
+  ) {
+    return next
+  }
+
+  const isClosing = !next.keyboardOpen
+  const isExpanding =
+    previous.viewportHeightPx !== null &&
+    (next.viewportHeightPx === null || next.viewportHeightPx > previous.viewportHeightPx)
+
+  if (isClosing || isExpanding) {
+    return {
+      keyboardOpen: true,
+      viewportHeightPx: previous.viewportHeightPx,
+      nextBaselineHeight: next.nextBaselineHeight,
+    }
+  }
+
+  return next
+}
+
+export interface ComposerActionPressTrackerOptions {
+  /** Invoked when a previously active press finishes and viewport state should re-sync. */
+  onRelease: () => void
+  /** Grace period after pointerup/touchend/mouseup waiting for synthesized click. */
+  releaseGraceMs?: number
+  /** Upper bound safety timeout in case neither pointerup nor pointercancel arrives. */
+  safetyTimeoutMs?: number
+  scheduleTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  cancelTimeout?: (id: ReturnType<typeof setTimeout>) => void
+  scheduleFrame?: (fn: () => void) => number
+  cancelFrame?: (id: number) => void
+}
+
+export interface ComposerActionPressTracker {
+  isActive: () => boolean
+  startPress: () => void
+  releasePress: () => void
+  completeClick: () => void
+  cancelPress: () => void
+  dispose: () => void
+}
+
+/**
+ * Track whether a touch/pointer press on an enabled composer action button is
+ * currently in progress so keyboard-close layout transitions can be deferred
+ * until after the synthesized `click` lands (or the gesture cancels/times out).
+ */
+export function createComposerActionPressTracker(
+  options: ComposerActionPressTrackerOptions,
+): ComposerActionPressTracker {
+  const releaseGraceMs = options.releaseGraceMs ?? REMOTE_COMPOSER_RELEASE_GRACE_MS
+  const safetyTimeoutMs = options.safetyTimeoutMs ?? REMOTE_COMPOSER_PRESS_SAFETY_TIMEOUT_MS
+  const scheduleTimeout = options.scheduleTimeout ?? ((fn, ms) => globalThis.setTimeout(fn, ms))
+  const cancelTimeout = options.cancelTimeout ?? ((id) => globalThis.clearTimeout(id))
+  const scheduleFrame =
+    options.scheduleFrame ??
+    ((fn) =>
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(fn)
+        : (globalThis.setTimeout(fn, 0) as unknown as number))
+  const cancelFrame =
+    options.cancelFrame ??
+    ((id) => {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(id)
+      } else {
+        globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>)
+      }
+    })
+
+  let active = false
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null
+  let clickFrame: number | null = null
+
+  const clearTimers = () => {
+    if (releaseTimer !== null) {
+      cancelTimeout(releaseTimer)
+      releaseTimer = null
+    }
+    if (safetyTimer !== null) {
+      cancelTimeout(safetyTimer)
+      safetyTimer = null
+    }
+    if (clickFrame !== null) {
+      cancelFrame(clickFrame)
+      clickFrame = null
+    }
+  }
+
+  const finishAndNotify = () => {
+    clearTimers()
+    if (!active) return
+    active = false
+    options.onRelease()
+  }
+
+  return {
+    isActive: () => active,
+    startPress: () => {
+      clearTimers()
+      active = true
+      safetyTimer = scheduleTimeout(finishAndNotify, safetyTimeoutMs)
+    },
+    releasePress: () => {
+      if (!active) return
+      if (releaseTimer !== null) {
+        cancelTimeout(releaseTimer)
+      }
+      releaseTimer = scheduleTimeout(finishAndNotify, releaseGraceMs)
+    },
+    completeClick: () => {
+      if (!active) return
+      clearTimers()
+      clickFrame = scheduleFrame(finishAndNotify)
+    },
+    cancelPress: () => {
+      if (!active) return
+      finishAndNotify()
+    },
+    dispose: () => {
+      clearTimers()
+      active = false
+    },
   }
 }

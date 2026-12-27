@@ -5199,4 +5199,625 @@ describe('Remote Access: mobile web interface E2E', () => {
     },
     90_000,
   )
+
+  test(
+    'sends on first tap while mobile keyboard is open, preserves focus/layout across composer actions, and preserves desktop click and keyboard activation without CSP violations',
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-first-tap-send-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+      const model: AgentModelInfo = {
+        provider: 'openai',
+        providerName: 'OpenAI',
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        reasoning: false,
+        images: true,
+      }
+
+      const composerBot: BotSummary = {
+        id: 'first-tap-bot',
+        name: 'First Tap Bot',
+        parentBotId: null,
+        groupId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_001_000,
+        about: 'Tests first-tap mobile Send and composer controls while keyboard is open',
+        model: { provider: model.provider, id: model.id },
+        resolvedModel: model,
+        reasoningEffort: 'medium',
+        settings: defaultBotSettings(),
+        mcpServers: [],
+        homeDir: dataDir,
+        piSessionFile: 'chat-history.jsonl',
+        greeted: true,
+        lastMessage: 'Ready for first-tap testing.',
+        lastMessageAt: 1_700_000_001_000,
+        unread: 0,
+        pinned: false,
+        avatarKind: 'emoji',
+        avatarColor: 'blue',
+        avatarEmoji: '⚡',
+        avatarImageVersion: null,
+        busy: false,
+        compacting: false,
+        waitingApproval: false,
+      }
+
+      const transcriptItems: AgentTranscriptItem[] = [
+        {
+          kind: 'user',
+          id: '1',
+          text: 'Earlier user message to quote',
+          at: 1_700_000_000_000,
+        },
+        {
+          kind: 'assistant',
+          id: '2',
+          text: 'Earlier assistant reply ready for quoting.',
+          thinking: '',
+          streaming: false,
+          at: 1_700_000_001_000,
+        },
+      ]
+
+      let nextId = transcriptItems.length + 1
+      let stayBusyMode = false
+      const sentPrompts: Array<{
+        botId: string
+        text: string
+        hasQuote: boolean
+        quoteMessageId?: string
+        attachmentNames: string[]
+      }> = []
+      const abortCalls: string[] = []
+      const eventBus = createEventBus({ validatePayloads: false })
+
+      const detailFor = (): BotDetail => ({
+        bot: { ...composerBot },
+        transcript: { ...EMPTY_TRANSCRIPT, busy: composerBot.busy, items: [...transcriptItems] },
+        model,
+        reasoningEffort: 'medium',
+        models: [model],
+        attachments: [],
+        knowledge: [],
+        pins: [],
+      })
+
+      const bots: BotsApi = {
+        list: async () => ({
+          bots: [{ ...composerBot }],
+          defaultModel: null,
+          defaultReasoningEffort: 'medium',
+          groups: [],
+          builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+          models: [model],
+        }),
+        create: async () => composerBot,
+        update: async () => composerBot,
+        setAvatarImage: async () => composerBot,
+        removeAvatarImage: async () => composerBot,
+        setPinned: async () => composerBot,
+        createGroup: async () => {
+          throw new Error('not used')
+        },
+        renameGroup: async () => {
+          throw new Error('not used')
+        },
+        deleteGroup: async () => undefined,
+        reorderGroups: async () => [],
+        setGroupCollapsed: async () => undefined,
+        setBotGroup: async () => composerBot,
+        delete: async () => undefined,
+        open: async () => detailFor(),
+        listMessagesPage: async () => ({
+          items: [...transcriptItems],
+          page: {
+            hasMore: false,
+            hasNewer: false,
+            oldestMessageId: null,
+            newestMessageId: null,
+            loadedCount: transcriptItems.length,
+          },
+        }),
+        getMessagesAround: async () => null,
+        getToolOutput: async () => null,
+        prompt: async (botId, text, options) => {
+          sentPrompts.push({
+            botId,
+            text,
+            hasQuote: Boolean(options?.quote),
+            quoteMessageId: options?.quote?.messageId,
+            attachmentNames: (options?.attachments ?? []).map((item) =>
+              'name' in item && typeof item.name === 'string'
+                ? item.name
+                : 'path' in item && typeof item.path === 'string'
+                  ? path.basename(item.path)
+                  : '',
+            ),
+          })
+          const userId = String(nextId++)
+          const userMsg: AgentTranscriptItem = {
+            kind: 'user',
+            id: userId,
+            text,
+            ...(options?.quote ? { quote: options.quote } : {}),
+            at: Date.now(),
+          }
+          transcriptItems.push(userMsg)
+          eventBus.publish('bot.event', {
+            botId,
+            event: { type: 'user', text, messageId: userId, at: userMsg.at, ...(options?.quote ? { quote: options.quote } : {}) },
+          })
+          if (stayBusyMode) {
+            composerBot.busy = true
+            eventBus.publish('bot.event', {
+              botId,
+              event: { type: 'text', delta: 'Working on it…' },
+            })
+          } else {
+            eventBus.publish('bot.event', {
+              botId,
+              event: { type: 'settled', aborted: false },
+            })
+          }
+        },
+        steerQueued: async () => undefined,
+        removeQueued: async () => undefined,
+        abort: async (botId) => {
+          abortCalls.push(botId)
+          stayBusyMode = false
+          composerBot.busy = false
+          eventBus.publish('bot.event', {
+            botId,
+            event: { type: 'settled', aborted: true },
+          })
+        },
+        compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        setModel: async () => detailFor(),
+        setReasoningEffort: async () => detailFor(),
+        answer: async () => undefined,
+        markRead: async () => undefined,
+        listAttachments: async () => ({ attachments: [], totalSizeBytes: 0 }),
+        getAttachment: async () => null,
+        deleteAttachment: async () => false,
+        getAttachmentThumbnail: async () => null,
+        saveAttachmentThumbnail: async () => null,
+        getAttachmentMediaUrl: async () => null,
+        listKnowledge: async () => [],
+        saveSkill: async () => {
+          throw new Error('not used')
+        },
+        deleteKnowledge: async () => false,
+        listRules: async () => [],
+        deleteRule: async () => false,
+        listPinnedMessages: async () => [],
+        setMessagePinned: async () => [],
+        searchMessages: async () => [],
+        getAiExchange: async () => null,
+        listAiExchanges: async () => [],
+        listRoutines: async () => [],
+        createRoutine: async () => {
+          throw new Error('not used')
+        },
+        updateRoutine: async () => {
+          throw new Error('not used')
+        },
+        setRoutineEnabled: async () => {
+          throw new Error('not used')
+        },
+        deleteRoutine: async () => false,
+        runRoutineNow: async () => {
+          throw new Error('not used')
+        },
+        getMetricsDashboard: async () => {
+          throw new Error('not used')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not used')
+        },
+        getMetricsTraceDetail: async () => null,
+      }
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots,
+        getBotHomeDir: () => dataDir,
+        eventBus,
+        getProfileName: () => 'FirstTapProfile',
+        getTheme: () => 'dark',
+        webDistDir: path.join(buildDir, 'remote-web'),
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+      })
+      cleanups.push(async () => {
+        await server.close()
+        eventBus.dispose()
+      })
+
+      const status = await server.start()
+      const { apiKey } = await server.api.generateApiKey()
+      const baseUrl = status.url!
+
+      const IOS_SAFARI_UA =
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+      const DESKTOP_CHROME_UA =
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+      browser = await chromium.launch({ headless: true })
+
+      // === Context 1: iOS Safari / standalone PWA mobile viewport ===
+      const iosContext = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        userAgent: IOS_SAFARI_UA,
+      })
+      const page = await iosContext.newPage()
+      const cspConsoleErrors: string[] = []
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __cspViolations?: string[]
+          __simVv?: { height: number | null; scale: number }
+        }
+        w.__cspViolations = []
+        w.__simVv = { height: null, scale: 1 }
+        Object.defineProperty(navigator, 'standalone', { value: true, configurable: true })
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
+        })
+        if (window.visualViewport) {
+          const vv = window.visualViewport
+          Object.defineProperty(vv, 'height', {
+            configurable: true,
+            get: () => (w.__simVv?.height !== null && w.__simVv?.height !== undefined ? w.__simVv.height : window.innerHeight),
+          })
+          Object.defineProperty(vv, 'scale', {
+            configurable: true,
+            get: () => w.__simVv?.scale ?? 1,
+          })
+        }
+      })
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          cspConsoleErrors.push(msg.text())
+        }
+      })
+
+      try {
+        const docResponse = await page.goto(baseUrl)
+        const cspHeader = docResponse?.headers()['content-security-policy'] ?? ''
+        expect(cspHeader).toContain("style-src 'self'")
+        expect(cspHeader).not.toContain('unsafe-inline')
+
+        await page.getByTestId('remote-login-key').fill(apiKey)
+        await page.getByTestId('remote-login-submit').click()
+        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
+
+        await page.locator('[data-testid="bot-row"][data-bot-id="first-tap-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => page.getByTestId('bot-input').isVisible()).toBe(true)
+
+        const input = page.getByTestId('bot-input')
+        const sendBtn = page.getByTestId('bot-send')
+
+        const setSimulatedViewport = async (height: number | null, scale = 1) => {
+          await page.evaluate(
+            ({ nextHeight, nextScale }) => {
+              const w = window as unknown as { __simVv?: { height: number | null; scale: number } }
+              w.__simVv = { height: nextHeight, scale: nextScale }
+              window.visualViewport?.dispatchEvent(new Event('resize'))
+            },
+            { nextHeight: height, nextScale: scale },
+          )
+        }
+
+        const readComposerState = async () =>
+          page.evaluate(() => {
+            const composer = document.querySelector('[data-testid="bot-composer"]') as HTMLElement
+            const textarea = document.querySelector('[data-testid="bot-input"]') as HTMLTextAreaElement
+            const cRect = composer.getBoundingClientRect()
+            return {
+              activeIsInput: document.activeElement === textarea,
+              keyboardOpenAttr: document.documentElement.getAttribute('data-keyboard-open'),
+              viewportHeightVar: document.documentElement.style.getPropertyValue('--rw-viewport-height'),
+              composerPaddingBottom: parseFloat(getComputedStyle(composer).paddingBottom),
+              composerBottom: cRect.bottom,
+              docScrollWidth: document.documentElement.scrollWidth,
+              docClientWidth: document.documentElement.clientWidth,
+            }
+          })
+
+        await page.evaluate(() => {
+          document.documentElement.style.setProperty('--rw-safe-area-bottom', '34px')
+        })
+
+        // Open software keyboard (844 -> 500) with textarea focused
+        await input.focus()
+        await setSimulatedViewport(500, 1)
+        const openState = await readComposerState()
+        expect(openState.activeIsInput).toBe(true)
+        expect(openState.keyboardOpenAttr).toBe('true')
+        expect(openState.viewportHeightVar).toBe('500px')
+        expect(openState.composerPaddingBottom).toBe(8)
+        expect(Math.abs(openState.composerBottom - 500)).toBeLessThanOrEqual(1)
+
+        // Track textarea blur events during first-tap Send
+        await page.evaluate(() => {
+          const w = window as unknown as { __inputBlurCount?: number }
+          w.__inputBlurCount = 0
+          const textarea = document.querySelector('[data-testid="bot-input"]') as HTMLTextAreaElement
+          textarea.addEventListener('blur', () => {
+            w.__inputBlurCount = (w.__inputBlurCount ?? 0) + 1
+          })
+        })
+
+        // 1. First tap on Send with keyboard open submits ONCE, clears draft, does not blur textarea or collapse keyboard
+        await page.keyboard.type('First tap hello')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(1)
+        expect(sentPrompts[0]).toMatchObject({ botId: 'first-tap-bot', text: 'First tap hello', hasQuote: false })
+        await expect.poll(() => input.inputValue()).toBe('')
+        expect(await sendBtn.isDisabled()).toBe(true)
+
+        const afterFirstTap = await readComposerState()
+        expect(afterFirstTap.activeIsInput).toBe(true)
+        expect(afterFirstTap.keyboardOpenAttr).toBe('true')
+        expect(afterFirstTap.viewportHeightVar).toBe('500px')
+        expect(afterFirstTap.composerPaddingBottom).toBe(8)
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // 2. Immediately typing a second message and tapping Send works on first tap too (no duplicate, empty stays disabled)
+        await page.keyboard.type('Second tap hello')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(2)
+        expect(sentPrompts[1]).toMatchObject({ botId: 'first-tap-bot', text: 'Second tap hello' })
+        await expect.poll(() => input.inputValue()).toBe('')
+        expect(await sendBtn.isDisabled()).toBe(true)
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // 3. Forced focusout + visualViewport expansion mid-tap (between pointerdown and click) does not shift layout before click;
+        //    click still sends once, and closed-keyboard safe-area padding restores cleanly afterwards.
+        await page.keyboard.type('Forced blur mid-tap')
+        const midTapState = await page.evaluate(async () => {
+          const send = document.querySelector('[data-testid="bot-send"]') as HTMLButtonElement
+          const textarea = document.querySelector('[data-testid="bot-input"]') as HTMLTextAreaElement
+          const composer = document.querySelector('[data-testid="bot-composer"]') as HTMLElement
+          const w = window as unknown as { __simVv?: { height: number | null; scale: number } }
+
+          // Begin press on Send
+          send.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, button: 0 }))
+          // Simulate browser forcing blur + keyboard dismiss resize before click lands
+          textarea.blur()
+          w.__simVv = { height: 844, scale: 1 }
+          window.visualViewport?.dispatchEvent(new Event('resize'))
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+
+          const beforeClick = {
+            keyboardOpenAttr: document.documentElement.getAttribute('data-keyboard-open'),
+            viewportHeightVar: document.documentElement.style.getPropertyValue('--rw-viewport-height'),
+            composerBottom: composer.getBoundingClientRect().bottom,
+            composerPaddingBottom: parseFloat(getComputedStyle(composer).paddingBottom),
+          }
+
+          // Now finish press and dispatch click
+          send.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, button: 0 }))
+          send.click()
+
+          return beforeClick
+        })
+        expect(midTapState.keyboardOpenAttr).toBe('true')
+        expect(midTapState.viewportHeightVar).toBe('500px')
+        expect(midTapState.composerPaddingBottom).toBe(8)
+        expect(Math.abs(midTapState.composerBottom - 500)).toBeLessThanOrEqual(1)
+
+        await expect.poll(() => sentPrompts.length).toBe(3)
+        expect(sentPrompts[2]).toMatchObject({ botId: 'first-tap-bot', text: 'Forced blur mid-tap' })
+        await expect.poll(() => input.inputValue()).toBe('')
+
+        // After click completes, deferred keyboard-close sync restores closed safe-area layout (42px)
+        await expect.poll(async () => (await readComposerState()).keyboardOpenAttr).toBeNull()
+        const settledClosed = await readComposerState()
+        expect(settledClosed.composerPaddingBottom).toBe(42)
+        expect(Math.abs(settledClosed.composerBottom - 844)).toBeLessThanOrEqual(1)
+
+        // 4. Adjacent composer controls while textarea is focused and keyboard is open:
+        //    Quote clear + sending with quote
+        await page.locator('[data-message-id="2"] [data-testid="bot-quote-btn"]').click()
+        await expect.poll(() => page.getByTestId('bot-composer-quote').isVisible()).toBe(true)
+        await input.focus()
+        await setSimulatedViewport(500, 1)
+        await page.evaluate(() => {
+          ;(window as unknown as { __inputBlurCount?: number }).__inputBlurCount = 0
+        })
+
+        // First tap on quote clear removes quote without blurring textarea or collapsing keyboard
+        await page.getByTestId('bot-composer-quote-clear').tap()
+        await expect.poll(() => page.getByTestId('bot-composer-quote').count()).toBe(0)
+        expect((await readComposerState()).activeIsInput).toBe(true)
+        expect((await readComposerState()).keyboardOpenAttr).toBe('true')
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // Quote again and send with quote on first tap
+        await page.locator('[data-message-id="2"] [data-testid="bot-quote-btn"]').click()
+        await expect.poll(() => page.getByTestId('bot-composer-quote').isVisible()).toBe(true)
+        await input.focus()
+        await page.keyboard.type('Quoted first tap')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(4)
+        expect(sentPrompts[3]).toMatchObject({
+          botId: 'first-tap-bot',
+          text: 'Quoted first tap',
+          hasQuote: true,
+          quoteMessageId: '2',
+        })
+        await expect.poll(() => page.getByTestId('bot-composer-quote').count()).toBe(0)
+        expect((await readComposerState()).activeIsInput).toBe(true)
+
+        // 5. Attach button opens file picker on first tap; remove attachment preserves focus; attachment-only Send works on first tap
+        const notePath = path.join(dataDir, 'first-tap-note.txt')
+        await fs.writeFile(notePath, 'hello attachment', 'utf8')
+
+        const [fileChooser] = await Promise.all([
+          page.waitForEvent('filechooser'),
+          page.getByTestId('bot-attach').tap(),
+        ])
+        await fileChooser.setFiles(notePath)
+        await expect.poll(() => page.getByTestId('bot-attachments').isVisible()).toBe(true)
+
+        // Refocus textarea with keyboard open and remove pending attachment on first tap without blurring
+        await input.focus()
+        await setSimulatedViewport(500, 1)
+        await page.evaluate(() => {
+          ;(window as unknown as { __inputBlurCount?: number }).__inputBlurCount = 0
+        })
+        await page.locator('.rw-chip__remove').tap()
+        await expect.poll(() => page.getByTestId('bot-attachments').count()).toBe(0)
+        expect((await readComposerState()).activeIsInput).toBe(true)
+        expect((await readComposerState()).keyboardOpenAttr).toBe('true')
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // Attach again and submit attachment-only prompt on first tap
+        const [fileChooser2] = await Promise.all([
+          page.waitForEvent('filechooser'),
+          page.getByTestId('bot-attach').tap(),
+        ])
+        await fileChooser2.setFiles(notePath)
+        await expect.poll(() => page.getByTestId('bot-attachments').isVisible()).toBe(true)
+        await input.focus()
+        await setSimulatedViewport(500, 1)
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(5)
+        expect(sentPrompts[4]).toMatchObject({
+          botId: 'first-tap-bot',
+          text: '',
+          attachmentNames: ['first-tap-note.txt'],
+        })
+        await expect.poll(() => page.getByTestId('bot-attachments').count()).toBe(0)
+        expect((await readComposerState()).activeIsInput).toBe(true)
+
+        // 6. Busy bot: Queue label + Stop button work on first tap without losing textarea focus
+        stayBusyMode = true
+        await page.keyboard.type('Start busy turn')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(6)
+        await expect.poll(() => page.getByTestId('bot-abort').isVisible()).toBe(true)
+        expect(await sendBtn.textContent()).toContain('Queue')
+
+        await input.focus()
+        await setSimulatedViewport(500, 1)
+        await page.evaluate(() => {
+          ;(window as unknown as { __inputBlurCount?: number }).__inputBlurCount = 0
+        })
+        await page.keyboard.type('Queued while busy')
+        await sendBtn.tap()
+        await expect.poll(() => sentPrompts.length).toBe(7)
+        expect(sentPrompts[6]).toMatchObject({ botId: 'first-tap-bot', text: 'Queued while busy' })
+        expect((await readComposerState()).activeIsInput).toBe(true)
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // First tap on Stop aborts without blurring textarea or collapsing keyboard state
+        await page.getByTestId('bot-abort').tap()
+        await expect.poll(() => abortCalls.length).toBe(1)
+        expect(abortCalls[0]).toBe('first-tap-bot')
+        await expect.poll(() => page.getByTestId('bot-abort').count()).toBe(0)
+        expect((await readComposerState()).activeIsInput).toBe(true)
+        expect((await readComposerState()).keyboardOpenAttr).toBe('true')
+        expect(await page.evaluate(() => (window as unknown as { __inputBlurCount?: number }).__inputBlurCount ?? 0)).toBe(0)
+
+        // 7. No horizontal overflow and zero CSP violations
+        const finalState = await readComposerState()
+        expect(finalState.docScrollWidth).toBeLessThanOrEqual(finalState.docClientWidth)
+        const inlineStyleCount = await page.evaluate(() => {
+          const listStyles =
+            document.querySelector('[data-testid="remote-bot-list-view"]')?.querySelectorAll('[style]').length ?? 0
+          const mainStyles = document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0
+          return listStyles + mainStyles
+        })
+        expect(inlineStyleCount).toBe(0)
+        expect(
+          await page.evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        ).toEqual([])
+        expect(cspConsoleErrors).toEqual([])
+      } finally {
+        await iosContext.close()
+      }
+
+      // === Context 2: Desktop mouse click + keyboard button activation (accessibility) ===
+      const desktopContext = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        hasTouch: false,
+        isMobile: false,
+        userAgent: DESKTOP_CHROME_UA,
+      })
+      const desktopPage = await desktopContext.newPage()
+      const desktopCspErrors: string[] = []
+      await desktopPage.addInitScript(() => {
+        const w = window as unknown as { __cspViolations?: string[] }
+        w.__cspViolations = []
+        document.addEventListener('securitypolicyviolation', (event) => {
+          w.__cspViolations?.push(`${event.violatedDirective}:${event.blockedURI}`)
+        })
+      })
+      desktopPage.on('console', (msg) => {
+        if (msg.type() === 'error' && /content security policy|csp/i.test(msg.text())) {
+          desktopCspErrors.push(msg.text())
+        }
+      })
+
+      try {
+        await desktopPage.goto(baseUrl)
+        await desktopPage.getByTestId('remote-login-key').fill(apiKey)
+        await desktopPage.getByTestId('remote-login-submit').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-row').count()).toBe(1)
+
+        await desktopPage.locator('[data-testid="bot-row"][data-bot-id="first-tap-bot"] .rw-bot-row__btn').click()
+        await expect.poll(() => desktopPage.getByTestId('bot-input').isVisible()).toBe(true)
+
+        const desktopInput = desktopPage.getByTestId('bot-input')
+        const desktopSend = desktopPage.getByTestId('bot-send')
+
+        // Desktop mouse click on Send sends once and keeps textarea focused
+        await desktopInput.focus()
+        await desktopPage.keyboard.type('Desktop click send')
+        await desktopSend.click()
+        await expect.poll(() => sentPrompts.length).toBe(8)
+        expect(sentPrompts[7]).toMatchObject({ botId: 'first-tap-bot', text: 'Desktop click send' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+        expect(
+          await desktopPage.evaluate(
+            () => document.activeElement === document.querySelector('[data-testid="bot-input"]'),
+          ),
+        ).toBe(true)
+
+        // Keyboard focus + Enter activation on Send button sends once
+        await desktopInput.fill('Desktop keyboard Enter button')
+        await desktopSend.focus()
+        expect(
+          await desktopPage.evaluate(
+            () => document.activeElement === document.querySelector('[data-testid="bot-send"]'),
+          ),
+        ).toBe(true)
+        await desktopPage.keyboard.press('Enter')
+        await expect.poll(() => sentPrompts.length).toBe(9)
+        expect(sentPrompts[8]).toMatchObject({ botId: 'first-tap-bot', text: 'Desktop keyboard Enter button' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        // Keyboard focus + Space activation on Send button sends once
+        await desktopInput.fill('Desktop keyboard Space button')
+        await desktopSend.focus()
+        await desktopPage.keyboard.press('Space')
+        await expect.poll(() => sentPrompts.length).toBe(10)
+        expect(sentPrompts[9]).toMatchObject({ botId: 'first-tap-bot', text: 'Desktop keyboard Space button' })
+        await expect.poll(() => desktopInput.inputValue()).toBe('')
+
+        expect(
+          await desktopPage.evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        ).toEqual([])
+        expect(desktopCspErrors).toEqual([])
+      } finally {
+        await desktopContext.close()
+      }
+    },
+    90_000,
+  )
 })

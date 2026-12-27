@@ -1,15 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyKeyboardViewportState,
+  createComposerActionPressTracker,
   evaluateKeyboardViewport,
   getComposerEnterKeyHint,
   IME_PROCESS_KEY_CODE,
   isEditableElement,
+  isEnabledComposerActionElement,
   isMobileComposerPlatform,
+  reconcileKeyboardViewportDecision,
+  REMOTE_COMPOSER_ACTION_ATTR,
   REMOTE_KEYBOARD_MIN_SHRINK_PX,
   REMOTE_KEYBOARD_OPEN_ATTR,
   REMOTE_VIEWPORT_HEIGHT_CSS_VAR,
   resolveComposerKeyDown,
+  shouldPreserveFocusOnComposerPress,
   shouldSubmitComposerKeyDown,
   type KeyboardViewportTarget,
 } from '../src/remote-web/src/mobileComposer'
@@ -522,5 +527,217 @@ describe('remote-web mobile keyboard viewport detection and CSP-safe DOM applica
     applyKeyboardViewportState({ keyboardOpen: false, viewportHeightPx: null }, target)
     expect(attrs.has(REMOTE_KEYBOARD_OPEN_ATTR)).toBe(false)
     expect(styles.has(REMOTE_VIEWPORT_HEIGHT_CSS_VAR)).toBe(false)
+  })
+})
+
+describe('remote-web mobile composer first-tap focus preservation and layout deferral', () => {
+  it('preserves focus only for primary pointer/mouse presses on enabled composer controls', () => {
+    // Primary touch/mouse press on enabled control
+    expect(shouldPreserveFocusOnComposerPress({ disabled: false, button: 0, isPrimary: true })).toBe(true)
+    expect(shouldPreserveFocusOnComposerPress({})).toBe(true)
+
+    // Disabled control must not preventDefault
+    expect(shouldPreserveFocusOnComposerPress({ disabled: true, button: 0, isPrimary: true })).toBe(false)
+
+    // Secondary mouse buttons (middle/right click) must not be intercepted
+    expect(shouldPreserveFocusOnComposerPress({ disabled: false, button: 1, isPrimary: true })).toBe(false)
+    expect(shouldPreserveFocusOnComposerPress({ disabled: false, button: 2, isPrimary: true })).toBe(false)
+
+    // Non-primary multi-touch pointer must not be intercepted
+    expect(shouldPreserveFocusOnComposerPress({ disabled: false, button: 0, isPrimary: false })).toBe(false)
+  })
+
+  it('detects enabled composer action controls from elements, nested children, and text nodes', () => {
+    const enabledButton = {
+      disabled: false,
+      getAttribute: (name: string) => (name === REMOTE_COMPOSER_ACTION_ATTR ? 'true' : null),
+    }
+    const disabledButton = {
+      disabled: true,
+      getAttribute: (name: string) => (name === REMOTE_COMPOSER_ACTION_ATTR ? 'true' : null),
+    }
+    const ariaDisabledButton = {
+      disabled: false,
+      getAttribute: (name: string) =>
+        name === REMOTE_COMPOSER_ACTION_ATTR ? 'true' : name === 'aria-disabled' ? 'true' : null,
+    }
+
+    const expectedSelector = `[${REMOTE_COMPOSER_ACTION_ATTR}="true"]`
+
+    // Direct or nested element inside enabled composer action button
+    expect(
+      isEnabledComposerActionElement({
+        closest: (selector: string) => (selector === expectedSelector ? enabledButton : null),
+      }),
+    ).toBe(true)
+
+    // Text node target whose parentElement resolves to enabled composer action button
+    expect(
+      isEnabledComposerActionElement({
+        parentElement: {
+          closest: (selector: string) => (selector === expectedSelector ? enabledButton : null),
+        },
+      }),
+    ).toBe(true)
+
+    // Disabled and aria-disabled controls are ignored
+    expect(
+      isEnabledComposerActionElement({
+        closest: (selector: string) => (selector === expectedSelector ? disabledButton : null),
+      }),
+    ).toBe(false)
+    expect(
+      isEnabledComposerActionElement({
+        closest: (selector: string) => (selector === expectedSelector ? ariaDisabledButton : null),
+      }),
+    ).toBe(false)
+
+    // Non-composer elements and invalid targets
+    expect(isEnabledComposerActionElement({ closest: () => null })).toBe(false)
+    expect(isEnabledComposerActionElement(null)).toBe(false)
+    expect(isEnabledComposerActionElement(undefined)).toBe(false)
+  })
+
+  it('defers keyboard-close and viewport-expansion layout shifts while a composer action press is in progress', () => {
+    const prevOpen = { keyboardOpen: true, viewportHeightPx: 500, viewportWidth: 390 }
+    const closingNext = { keyboardOpen: false, viewportHeightPx: null, nextBaselineHeight: 844 }
+    const expandingNext = { keyboardOpen: true, viewportHeightPx: 640, nextBaselineHeight: 844 }
+
+    // Keyboard close (e.g. focusout or vv expansion to full height) is held steady during press
+    expect(
+      reconcileKeyboardViewportDecision(prevOpen, closingNext, {
+        deferKeyboardClose: true,
+        viewportWidth: 390,
+      }),
+    ).toEqual({
+      keyboardOpen: true,
+      viewportHeightPx: 500,
+      nextBaselineHeight: 844,
+    })
+
+    // Intermediate keyboard-dismiss resize animation frames are also held steady during press
+    expect(
+      reconcileKeyboardViewportDecision(prevOpen, expandingNext, {
+        deferKeyboardClose: true,
+        viewportWidth: 390,
+      }),
+    ).toEqual({
+      keyboardOpen: true,
+      viewportHeightPx: 500,
+      nextBaselineHeight: 844,
+    })
+
+    // Once press finishes, keyboard close applies immediately
+    expect(
+      reconcileKeyboardViewportDecision(prevOpen, closingNext, {
+        deferKeyboardClose: false,
+        viewportWidth: 390,
+      }),
+    ).toEqual(closingNext)
+
+    // Orientation / width change is never deferred
+    expect(
+      reconcileKeyboardViewportDecision(prevOpen, closingNext, {
+        deferKeyboardClose: true,
+        viewportWidth: 844,
+      }),
+    ).toEqual(closingNext)
+
+    // If keyboard was already closed, never fabricates keyboard-open
+    expect(
+      reconcileKeyboardViewportDecision(
+        { keyboardOpen: false, viewportHeightPx: null, viewportWidth: 390 },
+        closingNext,
+        { deferKeyboardClose: true, viewportWidth: 390 },
+      ),
+    ).toEqual(closingNext)
+  })
+
+  it('tracks composer action press lifecycle across click completion, release grace, cancellation, safety timeout, and dispose', () => {
+    let nextTimerId = 1
+    const timers = new Map<number, { fn: () => void; ms: number }>()
+    let nextFrameId = 1
+    const frames = new Map<number, () => void>()
+    let releaseCount = 0
+
+    const tracker = createComposerActionPressTracker({
+      onRelease: () => {
+        releaseCount++
+      },
+      releaseGraceMs: 120,
+      safetyTimeoutMs: 1500,
+      scheduleTimeout: (fn, ms) => {
+        const id = nextTimerId++
+        timers.set(id, { fn, ms })
+        return id as unknown as ReturnType<typeof setTimeout>
+      },
+      cancelTimeout: (id) => {
+        timers.delete(id as unknown as number)
+      },
+      scheduleFrame: (fn) => {
+        const id = nextFrameId++
+        frames.set(id, fn)
+        return id
+      },
+      cancelFrame: (id) => {
+        frames.delete(id)
+      },
+    })
+
+    // 1. Normal tap: startPress -> releasePress -> completeClick -> frame fires release once
+    expect(tracker.isActive()).toBe(false)
+    tracker.startPress()
+    expect(tracker.isActive()).toBe(true)
+    tracker.releasePress()
+    expect(tracker.isActive()).toBe(true)
+    tracker.completeClick()
+    expect(tracker.isActive()).toBe(true)
+    expect(timers.size).toBe(0)
+    expect(frames.size).toBe(1)
+    for (const fn of frames.values()) fn()
+    frames.clear()
+    expect(tracker.isActive()).toBe(false)
+    expect(releaseCount).toBe(1)
+
+    // 2. Press lifted off-button (no click): release grace timer fires and releases
+    tracker.startPress()
+    tracker.releasePress()
+    expect(tracker.isActive()).toBe(true)
+    const graceEntry = Array.from(timers.values()).find((t) => t.ms === 120)
+    expect(graceEntry).toBeDefined()
+    graceEntry?.fn()
+    expect(tracker.isActive()).toBe(false)
+    expect(releaseCount).toBe(2)
+
+    // 3. Cancelled gesture releases immediately
+    tracker.startPress()
+    expect(tracker.isActive()).toBe(true)
+    tracker.cancelPress()
+    expect(tracker.isActive()).toBe(false)
+    expect(releaseCount).toBe(3)
+
+    // 4. Safety timeout releases if neither release nor cancel arrives
+    tracker.startPress()
+    const safetyEntry = Array.from(timers.values()).find((t) => t.ms === 1500)
+    expect(safetyEntry).toBeDefined()
+    safetyEntry?.fn()
+    expect(tracker.isActive()).toBe(false)
+    expect(releaseCount).toBe(4)
+
+    // 5. Rapid re-press cancels pending click frame without prematurely releasing
+    tracker.startPress()
+    tracker.completeClick()
+    expect(frames.size).toBe(1)
+    tracker.startPress()
+    expect(frames.size).toBe(0)
+    expect(tracker.isActive()).toBe(true)
+    expect(releaseCount).toBe(4)
+
+    // 6. Dispose cleans up silently without firing onRelease
+    tracker.dispose()
+    expect(tracker.isActive()).toBe(false)
+    expect(timers.size).toBe(0)
+    expect(frames.size).toBe(0)
+    expect(releaseCount).toBe(4)
   })
 })

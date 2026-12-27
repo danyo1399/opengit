@@ -16,6 +16,7 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react'
@@ -134,11 +135,17 @@ import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './stor
 import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './displayZoom'
 import {
   applyKeyboardViewportState,
+  createComposerActionPressTracker,
   evaluateKeyboardViewport,
   getComposerEnterKeyHint,
   isEditableElement,
+  isEnabledComposerActionElement,
   isMobileComposerPlatform,
+  reconcileKeyboardViewportDecision,
+  REMOTE_COMPOSER_ACTION_ATTR,
   resolveComposerKeyDown,
+  shouldPreserveFocusOnComposerPress,
+  type KeyboardViewportTransitionState,
 } from './mobileComposer'
 import { usePwaInstall } from './pwa'
 import { SW_OPEN_BOT_CHAT_MESSAGE, SW_PUSH_SUBSCRIPTION_CHANGED_MESSAGE } from './swPush'
@@ -188,11 +195,41 @@ function readIsMobileOrTouchViewport(): boolean {
   return false
 }
 
+const composerActionAttrProps = {
+  [REMOTE_COMPOSER_ACTION_ATTR]: 'true',
+} as const
+
+const composerActionFocusProps = {
+  ...composerActionAttrProps,
+  onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (
+      shouldPreserveFocusOnComposerPress({
+        disabled: event.currentTarget.disabled,
+        button: event.button,
+        isPrimary: event.isPrimary,
+      })
+    ) {
+      event.preventDefault()
+    }
+  },
+  onMouseDown: (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (
+      shouldPreserveFocusOnComposerPress({
+        disabled: event.currentTarget.disabled,
+        button: event.button,
+      })
+    ) {
+      event.preventDefault()
+    }
+  },
+} as const
+
 function useKeyboardViewportSync(): void {
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return
 
     const baseline = { width: window.innerWidth, height: null as number | null }
+    let lastDecision: KeyboardViewportTransitionState | null = null
     let focusOutFrame: number | null = null
 
     const sync = () => {
@@ -205,7 +242,7 @@ function useKeyboardViewportSync(): void {
       const vv = window.visualViewport
       const visualViewportHeight = vv ? vv.height : innerHeight
       const visualViewportScale = vv ? vv.scale : 1
-      const decision = evaluateKeyboardViewport({
+      const evaluated = evaluateKeyboardViewport({
         innerWidth,
         innerHeight,
         visualViewportHeight,
@@ -214,12 +251,63 @@ function useKeyboardViewportSync(): void {
         isMobileOrTouch: readIsMobileOrTouchViewport(),
         baselineHeight: baseline.height,
       })
+      const decision = reconcileKeyboardViewportDecision(lastDecision, evaluated, {
+        deferKeyboardClose: pressTracker.isActive(),
+        viewportWidth: innerWidth,
+      })
       baseline.height = decision.nextBaselineHeight
+      lastDecision = {
+        keyboardOpen: decision.keyboardOpen,
+        viewportHeightPx: decision.viewportHeightPx,
+        viewportWidth: innerWidth,
+      }
       applyKeyboardViewportState(decision)
-      if (decision.keyboardOpen && decision.viewportHeightPx !== null && window.scrollY !== 0) {
+      if (
+        !pressTracker.isActive() &&
+        decision.keyboardOpen &&
+        decision.viewportHeightPx !== null &&
+        window.scrollY !== 0
+      ) {
         if (typeof window.scrollTo === 'function') {
           window.scrollTo(0, 0)
         }
+      }
+    }
+
+    const pressTracker = createComposerActionPressTracker({
+      onRelease: sync,
+    })
+
+    const onPressStart = (event: Event) => {
+      if (!isEnabledComposerActionElement(event.target)) return
+      if (typeof PointerEvent !== 'undefined' && event instanceof PointerEvent) {
+        if (
+          !shouldPreserveFocusOnComposerPress({
+            button: event.button,
+            isPrimary: event.isPrimary,
+          })
+        ) {
+          return
+        }
+      } else if (typeof MouseEvent !== 'undefined' && event instanceof MouseEvent) {
+        if (!shouldPreserveFocusOnComposerPress({ button: event.button })) {
+          return
+        }
+      }
+      pressTracker.startPress()
+    }
+
+    const onPressRelease = () => {
+      pressTracker.releasePress()
+    }
+
+    const onPressCancel = () => {
+      pressTracker.cancelPress()
+    }
+
+    const onDocumentClick = () => {
+      if (pressTracker.isActive()) {
+        pressTracker.completeClick()
       }
     }
 
@@ -240,15 +328,34 @@ function useKeyboardViewportSync(): void {
     window.addEventListener('orientationchange', sync)
     document.addEventListener('focusin', sync)
     document.addEventListener('focusout', onFocusOut)
+    document.addEventListener('pointerdown', onPressStart, true)
+    document.addEventListener('touchstart', onPressStart, { capture: true, passive: true })
+    document.addEventListener('mousedown', onPressStart, true)
+    document.addEventListener('pointerup', onPressRelease, true)
+    document.addEventListener('touchend', onPressRelease, { capture: true, passive: true })
+    document.addEventListener('mouseup', onPressRelease, true)
+    document.addEventListener('pointercancel', onPressCancel, true)
+    document.addEventListener('touchcancel', onPressCancel, { capture: true, passive: true })
+    document.addEventListener('click', onDocumentClick)
 
     return () => {
       if (focusOutFrame !== null) cancelAnimationFrame(focusOutFrame)
+      pressTracker.dispose()
       vv?.removeEventListener('resize', sync)
       vv?.removeEventListener('scroll', sync)
       window.removeEventListener('resize', sync)
       window.removeEventListener('orientationchange', sync)
       document.removeEventListener('focusin', sync)
       document.removeEventListener('focusout', onFocusOut)
+      document.removeEventListener('pointerdown', onPressStart, true)
+      document.removeEventListener('touchstart', onPressStart, true)
+      document.removeEventListener('mousedown', onPressStart, true)
+      document.removeEventListener('pointerup', onPressRelease, true)
+      document.removeEventListener('touchend', onPressRelease, true)
+      document.removeEventListener('mouseup', onPressRelease, true)
+      document.removeEventListener('pointercancel', onPressCancel, true)
+      document.removeEventListener('touchcancel', onPressCancel, true)
+      document.removeEventListener('click', onDocumentClick)
       applyKeyboardViewportState({ keyboardOpen: false, viewportHeightPx: null })
     }
   }, [])
@@ -2728,6 +2835,7 @@ function BotChatPanel({
                             className="rw-btn rw-btn--sm"
                             disabled={item.steering || bot.compacting || !canSteer}
                             data-testid="bot-queued-steer"
+                            {...composerActionFocusProps}
                             onClick={() => void steerQueuedMessage(bot.id, item.id)}
                           >
                             {item.steering ? (
@@ -2744,6 +2852,7 @@ function BotChatPanel({
                             className="rw-icon-btn"
                             aria-label="Remove queued message"
                             data-testid="bot-queued-remove"
+                            {...composerActionFocusProps}
                             onClick={() => void removeQueuedMessage(bot.id, item.id)}
                           >
                             <X className="rw-icon" aria-hidden />
@@ -2780,6 +2889,7 @@ function BotChatPanel({
                   className="rw-icon-btn"
                   aria-label="Remove quote"
                   data-testid="bot-composer-quote-clear"
+                  {...composerActionFocusProps}
                   onClick={() => setPendingQuote(bot.id, null)}
                 >
                   <X className="rw-icon" aria-hidden />
@@ -2796,6 +2906,7 @@ function BotChatPanel({
                         type="button"
                         className="rw-chip__preview-btn"
                         aria-label={`Preview ${item.upload.name}`}
+                        {...composerActionAttrProps}
                         onClick={() =>
                           setImagePreview({
                             items: [{ key: item.upload.uploadId, name: item.upload.name, src: item.previewUrl! }],
@@ -2816,6 +2927,7 @@ function BotChatPanel({
                       type="button"
                       className="rw-chip__remove"
                       aria-label={`Remove ${item.upload.name}`}
+                      {...composerActionFocusProps}
                       onClick={() => removePendingUpload(item.upload.uploadId)}
                     >
                       <X className="rw-icon-xs" aria-hidden />
@@ -2916,6 +3028,7 @@ function BotChatPanel({
                   title="Attach files"
                   disabled={!effectiveModel || uploadingFiles}
                   data-testid="bot-attach"
+                  {...composerActionFocusProps}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Paperclip className="rw-icon" aria-hidden />
@@ -2927,6 +3040,7 @@ function BotChatPanel({
                   title="Take photo"
                   disabled={!effectiveModel || uploadingFiles}
                   data-testid="bot-camera"
+                  {...composerActionFocusProps}
                   onClick={() => cameraInputRef.current?.click()}
                 >
                   <Camera className="rw-icon" aria-hidden />
@@ -2940,6 +3054,7 @@ function BotChatPanel({
                     type="button"
                     className="rw-btn rw-btn--danger rw-btn--sm"
                     data-testid="bot-abort"
+                    {...composerActionFocusProps}
                     onClick={() => void abortBot(bot.id)}
                   >
                     <Square className="rw-icon" aria-hidden />
@@ -2951,6 +3066,7 @@ function BotChatPanel({
                   className="rw-btn rw-btn--primary rw-btn--sm"
                   disabled={!canSend}
                   data-testid="bot-send"
+                  {...composerActionFocusProps}
                   onClick={handleSend}
                 >
                   <Send className="rw-icon" aria-hidden />
