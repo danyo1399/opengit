@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#sqlite", "#migrations", "#remote", "#events", "#ux"]
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
 related: [docs/specs/bots/bots.md, docs/specs/app/sqlite-migrations.md, docs/specs/app/event-bus.md]
 ---
 
@@ -47,6 +47,7 @@ This spec defines profile-scoped, collapsible, reorderable bot sections with bui
 - **FR-12** — Remote Web UI must render the same section hierarchy, counts, collapse/expand controls, and aggregated indicators, and provide **New section**, inline rename, touch-friendly section action sheets (**Rename**, **Move up**, **Move down**, **Delete section…**), and touch-friendly **Move to section** sheets for top-level bots so mobile viewports never depend on drag-and-drop, while also supporting pointer drag-and-drop on desktop viewports.
 - **FR-13** — All section mutations (create, rename, delete, reorder, collapse/expand, bot assignment) performed in desktop or Remote Web must synchronize live to all open desktop windows and connected Remote Web clients without reloading, and persist across restarts and browser reloads.
 - **FR-14** — When the profile's Bots database is in degraded mode, all section and assignment mutations must be disabled in both UIs and rejected server-side with the existing degraded database banner and error behavior.
+- **FR-15** — Each top-level bot assigned to a custom section must include its custom section name in its generated `AGENTS.md` instruction file in both YAML frontmatter (`section`) and its identity intro sentence (`You belong to the "<section>" section.`). **Ungrouped** bots (and bots whose assigned section was deleted) must omit both; built-in **Pinned** is UI state and must never be rendered as a section (a pinned bot retains and renders its stored custom section, if any). Sub-bots must inherit their root parent bot's custom section in `AGENTS.md` (omitted when the parent is Ungrouped) while keeping their existing parent frontmatter and sub-bot identity note unchanged. Moving a bot to/from a section, renaming a section, or deleting a section must refresh `AGENTS.md` for every affected top-level bot and all of its sub-bot descendants, whereas creating a section, reordering sections, collapsing/expanding sections, or pinning/unpinning bots must not rewrite `AGENTS.md` unless the rendered section name changes (see [issue #161](https://github.com/danyo1399/opengit/issues/161)).
 
 ## Technical requirements
 
@@ -56,6 +57,7 @@ This spec defines profile-scoped, collapsible, reorderable bot sections with bui
 - **TR-4** — The main Bots API and authenticated Remote Web HTTP API must expose validated operations for creating, renaming, deleting, reordering, and toggling collapse on sections, and assigning/moving top-level bots (including atomic move-and-unpin), emitting live `bots:list` updates over the main-process event bus and Remote Web SSE stream after every successful mutation. Remote Web routes must enforce existing cookie authentication, same-origin CSRF checks, input validation, and sanitized error responses.
 - **TR-5** — Remote Web section UI must strictly adhere to Remote Web's Content Security Policy (`style-src 'self'`, `script-src 'self'`): zero inline `style` attributes and zero inline scripts.
 - **TR-6** — DB migration and CRUD/invariants, main service API and broadcasts, shared destination/grouping derivation, desktop store and renderer behavior, Remote Web HTTP routes and SSE sync, and end-to-end desktop (with restart persistence) and Remote Web (mobile + desktop viewports, reload persistence, CSP check) workflows must be verified by automated unit and Playwright E2E tests.
+- **TR-7** — `AGENTS.md` section rendering must accept an optional section name, format it safely as a YAML scalar in frontmatter and as single-line quote-escaped text in the identity intro (preventing YAML syntax/type errors, line breaks, and Markdown heading injection), and parse optional `section` frontmatter backward-compatibly for legacy `AGENTS.md` files lacking it. Section-triggered refreshes must reuse the existing atomic, content-diffed, failure-isolated `AGENTS.md` sync (skipping unchanged files, keeping SQLite state and sibling refreshes intact if one write fails, and letting live sessions pick up updated files on the next turn) without any schema migration or per-turn persona-prompt additions.
 
 ## Constraints
 
@@ -87,9 +89,11 @@ This spec defines profile-scoped, collapsible, reorderable bot sections with bui
 | FR-12 | Remote Web Playwright E2E tests (mobile and desktop viewports) covering section creation, rename, collapse, reorder, delete, and touch-friendly **Move to section** sheets |
 | FR-13 | Unit broadcast, Remote Web server SSE, desktop restart E2E, and Remote Web reload + desktop ↔ Remote Web live sync E2E tests |
 | FR-14 | Unit DB/service/store and renderer tests verifying degraded database disables UI mutations and rejects server mutations |
+| FR-15 | Unit rendering/service tests and Electron E2E test verifying custom-section `AGENTS.md` frontmatter and intro sentence, omission when Ungrouped, pinned bots retaining custom section and never rendering `Pinned`, sub-bot inheritance from root parent, refresh on move/rename/delete for affected bots and descendants, persistence across restart, and zero rewrites on create/reorder/collapse/pin/unpin |
 | TR-1 | Unit migration tests upgrading a real v16 database to v17 preserving existing bots/messages/attachments/knowledge/pins, verifying replay safety, FK `ON DELETE SET NULL`, and profile isolation |
 | TR-2 | Unit DB tests verifying dense positions after create/reorder/delete and atomic rejection of invalid permutations |
 | TR-3 | Typecheck and unit tests verifying `BotSummary.groupId`, `BotListInfo`/`bots:list` group payloads, sanitized Remote Web DTOs, and shared view-model helper |
 | TR-4 | Unit Remote Web server tests verifying auth, CSRF, validation, error codes, and SSE broadcasts across all section and bot-group routes |
 | TR-5 | Remote Web Playwright E2E check asserting zero inline `style` attributes in the rendered DOM |
 | TR-6 | Full typecheck, unit test suite, and desktop + Remote Web Playwright E2E test suites passing |
+| TR-7 | Unit tests verifying YAML/quote/newline-safe section rendering and backward-compatible parsing, content-diff skip-when-unchanged, failure isolation preserving SQLite state, and Electron E2E test verifying on-disk `AGENTS.md` updates across move, rename, restart, and delete |

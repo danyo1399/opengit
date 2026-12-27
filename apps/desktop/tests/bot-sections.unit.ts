@@ -15,6 +15,7 @@ import {
   defaultBotSettings,
   moveBotGroupInOrder,
   nextDefaultBotGroupName,
+  parseBotAgentsMd,
   reorderBotGroupIds,
   resolveBotRenderDestination,
   type BotGroup,
@@ -561,6 +562,220 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     await expect(mgr.api.reorderGroups(['grp-1'])).rejects.toThrow(/degraded mode/i)
     await expect(mgr.api.setGroupCollapsed('ungrouped', true)).rejects.toThrow(/degraded mode/i)
     await expect(mgr.api.setBotGroup('bot-1', null)).rejects.toThrow(/degraded mode/i)
+  })
+
+  it('refreshes AGENTS.md on move, rename, and delete for affected top-level bots and all descendants, skips unchanged/non-section mutations, and isolates write failures', async () => {
+    const dir = await makeTempDir('opengit-bots-section-agents-md-')
+    const writtenPaths: string[] = []
+    let failWriteForPath: ((filePath: string) => boolean) | null = null
+
+    const writeAgentsMd = async (filePath: string, content: string): Promise<void> => {
+      if (failWriteForPath?.(filePath)) {
+        throw new Error(`Simulated write failure for ${filePath}`)
+      }
+      writtenPaths.push(filePath)
+      const tmp = `${filePath}.tmp-${Date.now()}-${Math.random().toString(16).slice(2)}`
+      await fs.writeFile(tmp, content, 'utf8')
+      await fs.rename(tmp, filePath)
+    }
+
+    const mgr = createBotsApi({
+      dataDir: () => dir,
+      backend: makeFakeBackend(),
+      writeAgentsMd,
+    })
+    closeables.push(() => mgr.shutdown())
+    await mgr.ready
+
+    const readAgents = (bot: BotSummary) => fs.readFile(path.join(bot.homeDir, 'AGENTS.md'), 'utf8')
+    const botAgentsPath = (bot: BotSummary) => path.join(bot.homeDir, 'AGENTS.md')
+
+    const alpha = await mgr.api.create({ name: 'Alpha', about: 'Top-level Alpha' })
+    const alphaChild = await mgr.api.create({ name: 'Alpha Child', about: 'Child of Alpha', parentBotId: alpha.id })
+    const alphaGrandchild = await mgr.api.create({
+      name: 'Alpha Grandchild',
+      about: 'Grandchild of Alpha',
+      parentBotId: alphaChild.id,
+    })
+    const beta = await mgr.api.create({ name: 'Beta', about: 'Top-level Beta' })
+    const gamma = await mgr.api.create({ name: 'Gamma', about: 'Ungrouped Gamma' })
+
+    // Initially all bots are Ungrouped -> no section in frontmatter or intro
+    for (const bot of [alpha, alphaChild, alphaGrandchild, beta, gamma]) {
+      const md = await readAgents(bot)
+      expect(md).not.toContain('\nsection:')
+      expect(md).not.toContain('You belong to the')
+      expect(parseBotAgentsMd(md).section).toBeUndefined()
+    }
+
+    // Create sections, reorder, collapse/expand, and pin/unpin must NOT rewrite AGENTS.md
+    writtenPaths.length = 0
+    const secEng = await mgr.api.createGroup('Release Engineering')
+    const secOps = await mgr.api.createGroup('Operations')
+    const secEmpty = await mgr.api.createGroup('Empty Section')
+    await mgr.api.reorderGroups([secOps.id, secEng.id, secEmpty.id])
+    await mgr.api.setGroupCollapsed(secEng.id, true)
+    await mgr.api.setGroupCollapsed('pinned', true)
+    await mgr.api.setGroupCollapsed('ungrouped', true)
+    await mgr.api.setPinned(gamma.id, true)
+    expect(writtenPaths).toEqual([])
+    // Pinned ungrouped bot must never render "Pinned"
+    const pinnedGammaMd = await readAgents(gamma)
+    expect(pinnedGammaMd).not.toContain('Pinned')
+    expect(pinnedGammaMd).not.toContain('\nsection:')
+    await mgr.api.setPinned(gamma.id, false)
+    expect(writtenPaths).toEqual([])
+
+    // Move Alpha into Release Engineering -> refreshes Alpha + child + grandchild, not Beta or Gamma
+    writtenPaths.length = 0
+    await mgr.api.setBotGroup(alpha.id, secEng.id)
+    expect(writtenPaths.sort()).toEqual(
+      [botAgentsPath(alpha), botAgentsPath(alphaChild), botAgentsPath(alphaGrandchild)].sort(),
+    )
+    for (const bot of [alpha, alphaChild, alphaGrandchild]) {
+      const md = await readAgents(bot)
+      expect(parseBotAgentsMd(md).section).toBe('Release Engineering')
+      expect(md).toContain('You belong to the "Release Engineering" section.')
+    }
+    expect(parseBotAgentsMd(await readAgents(alphaChild)).parentBotId).toBe(alpha.id)
+    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).parentBotId).toBe(alphaChild.id)
+    expect(parseBotAgentsMd(await readAgents(beta)).section).toBeUndefined()
+
+    // Newly created sub-bot under a grouped parent immediately inherits the parent's section
+    const alphaChild2 = await mgr.api.create({ name: 'Alpha Child 2', about: 'Second child', parentBotId: alpha.id })
+    expect(parseBotAgentsMd(await readAgents(alphaChild2)).section).toBe('Release Engineering')
+
+    // Pinning Alpha does NOT rewrite AGENTS.md and keeps its custom section (never "Pinned")
+    writtenPaths.length = 0
+    await mgr.api.setPinned(alpha.id, true)
+    expect(writtenPaths).toEqual([])
+    expect(parseBotAgentsMd(await readAgents(alpha)).section).toBe('Release Engineering')
+    expect(await readAgents(alpha)).not.toContain('section: Pinned')
+
+    // Dragging pinned Alpha onto the SAME section with unpin=true does NOT rewrite AGENTS.md
+    writtenPaths.length = 0
+    await mgr.api.setBotGroup(alpha.id, secEng.id, { unpin: true })
+    expect(writtenPaths).toEqual([])
+
+    // Move Beta into Release Engineering too, and keep Alpha pinned
+    await mgr.api.setBotGroup(beta.id, secEng.id)
+    await mgr.api.setPinned(alpha.id, true)
+
+    // No-op exact same-name rename does NOT rewrite AGENTS.md
+    writtenPaths.length = 0
+    await mgr.api.renameGroup(secEng.id, '  Release Engineering  ')
+    expect(writtenPaths).toEqual([])
+
+    // Rename Release Engineering -> Core Platform refreshes Alpha (+ descendants) and Beta, NOT Gamma
+    writtenPaths.length = 0
+    await mgr.api.renameGroup(secEng.id, 'Core Platform')
+    expect(writtenPaths.sort()).toEqual(
+      [
+        botAgentsPath(alpha),
+        botAgentsPath(alphaChild),
+        botAgentsPath(alphaGrandchild),
+        botAgentsPath(alphaChild2),
+        botAgentsPath(beta),
+      ].sort(),
+    )
+    for (const bot of [alpha, alphaChild, alphaGrandchild, alphaChild2, beta]) {
+      const md = await readAgents(bot)
+      expect(parseBotAgentsMd(md).section).toBe('Core Platform')
+      expect(md).toContain('You belong to the "Core Platform" section.')
+      expect(md).not.toContain('Pinned')
+    }
+    expect(parseBotAgentsMd(await readAgents(gamma)).section).toBeUndefined()
+
+    // Case-only rename refreshes affected bots
+    writtenPaths.length = 0
+    await mgr.api.renameGroup(secEng.id, 'core platform')
+    expect(writtenPaths).toHaveLength(5)
+    expect(parseBotAgentsMd(await readAgents(alpha)).section).toBe('core platform')
+
+    // Move Beta to Operations -> only Beta refreshes
+    writtenPaths.length = 0
+    await mgr.api.setBotGroup(beta.id, secOps.id)
+    expect(writtenPaths).toEqual([botAgentsPath(beta)])
+    expect(parseBotAgentsMd(await readAgents(beta)).section).toBe('Operations')
+
+    // Deleting an empty section does NOT rewrite any AGENTS.md
+    writtenPaths.length = 0
+    await mgr.api.deleteGroup(secEmpty.id)
+    expect(writtenPaths).toEqual([])
+
+    // Failure isolation on deleteGroup: failing write for Alpha leaves SQLite updated, Alpha's old file intact,
+    // and still refreshes all descendants cleanly
+    const alphaBeforeFailedDelete = await readAgents(alpha)
+    writtenPaths.length = 0
+    failWriteForPath = (filePath) => filePath === botAgentsPath(alpha)
+    await expect(mgr.api.deleteGroup(secEng.id)).resolves.toBeUndefined()
+    failWriteForPath = null
+
+    // SQLite state reflects deletion (Alpha is now Ungrouped, section gone)
+    const afterDeleteList = await mgr.api.list()
+    expect(afterDeleteList.groups.map((g) => g.id)).toEqual([secOps.id])
+    expect(afterDeleteList.bots.find((b) => b.id === alpha.id)?.groupId).toBeNull()
+    // Alpha's file was left intact on write error, while all descendants were updated to omit section
+    expect(await readAgents(alpha)).toBe(alphaBeforeFailedDelete)
+    for (const desc of [alphaChild, alphaGrandchild, alphaChild2]) {
+      const md = await readAgents(desc)
+      expect(parseBotAgentsMd(md).section).toBeUndefined()
+      expect(md).not.toContain('You belong to the')
+    }
+    // Beta (in Operations) remained untouched
+    expect(parseBotAgentsMd(await readAgents(beta)).section).toBe('Operations')
+
+    // Layout-ensure / open refreshes Alpha's stale AGENTS.md and content-diff skips unchanged bots
+    writtenPaths.length = 0
+    await mgr.api.open(alpha.id)
+    expect(writtenPaths).toEqual([botAgentsPath(alpha)])
+    expect(parseBotAgentsMd(await readAgents(alpha)).section).toBeUndefined()
+
+    // Second refreshAll skips every already-up-to-date file
+    writtenPaths.length = 0
+    await mgr.refreshAgentsMd()
+    expect(writtenPaths).toEqual([])
+
+    // Startup refresh on a fresh manager picks up current section when AGENTS.md is stale
+    await fs.writeFile(botAgentsPath(beta), 'stale content\n', 'utf8')
+    const mgr2Writes: string[] = []
+    const mgr2 = createBotsApi({
+      dataDir: () => dir,
+      backend: makeFakeBackend(),
+      writeAgentsMd: async (filePath, content) => {
+        mgr2Writes.push(filePath)
+        await fs.writeFile(filePath, content, 'utf8')
+      },
+    })
+    closeables.push(() => mgr2.shutdown())
+    await mgr2.ready
+    expect(mgr2Writes).toEqual([botAgentsPath(beta)])
+    expect(parseBotAgentsMd(await readAgents(beta)).section).toBe('Operations')
+
+    // Failure isolation on setBotGroup and renameGroup leaves SQLite state intact
+    const gammaBeforeFailMove = await readAgents(gamma)
+    failWriteForPath = (filePath) => filePath === botAgentsPath(gamma)
+    await expect(mgr.api.setBotGroup(gamma.id, secOps.id)).resolves.toMatchObject({ id: gamma.id, groupId: secOps.id })
+    expect((await mgr.api.list()).bots.find((b) => b.id === gamma.id)?.groupId).toBe(secOps.id)
+    expect(await readAgents(gamma)).toBe(gammaBeforeFailMove)
+
+    await expect(mgr.api.renameGroup(secOps.id, 'Site Reliability')).resolves.toMatchObject({
+      id: secOps.id,
+      name: 'Site Reliability',
+    })
+    failWriteForPath = null
+    expect((await mgr.api.list()).groups.find((g) => g.id === secOps.id)?.name).toBe('Site Reliability')
+    // Beta (sibling in same section) still refreshed despite Gamma's write failure
+    expect(parseBotAgentsMd(await readAgents(beta)).section).toBe('Site Reliability')
+    expect(await readAgents(gamma)).toBe(gammaBeforeFailMove)
+
+    // Deleting a grouped root bot refreshes its orphaned child and grandchild to remove inherited section
+    await mgr.api.setBotGroup(alpha.id, secOps.id)
+    expect(parseBotAgentsMd(await readAgents(alphaChild)).section).toBe('Site Reliability')
+    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).section).toBe('Site Reliability')
+    await mgr.api.delete(alpha.id)
+    expect(parseBotAgentsMd(await readAgents(alphaChild)).section).toBeUndefined()
+    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).section).toBeUndefined()
   })
 })
 

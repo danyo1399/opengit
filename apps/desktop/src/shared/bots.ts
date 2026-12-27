@@ -2240,14 +2240,38 @@ export function botAvatarColor(id: string): string {
 }
 
 const YAML_SAFE_BARE = /^[A-Za-z0-9][A-Za-z0-9 ._/-]*[A-Za-z0-9]$|^[A-Za-z0-9]$/
-const YAML_KEYWORDS = /^(?:true|false|yes|no|on|off|null|~|y|n)$/i
+const YAML_KEYWORDS = /^(?:true|false|yes|no|on|off|null|~|y|n|inf|nan|[+-]?\.inf|\.nan)$/i
 const YAML_NUMBER = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+|0x[0-9a-f]+|0o[0-7]+)$/i
+const YAML_ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2})?.*)?$/
 
 function formatYamlScalar(value: string): string {
-  if (YAML_SAFE_BARE.test(value) && !YAML_KEYWORDS.test(value) && !YAML_NUMBER.test(value) && !value.includes(': ') && !value.includes(' #')) {
+  if (
+    YAML_SAFE_BARE.test(value) &&
+    !YAML_KEYWORDS.test(value) &&
+    !YAML_NUMBER.test(value) &&
+    !YAML_ISO_DATE.test(value) &&
+    !value.includes(': ') &&
+    !value.includes(' #')
+  ) {
     return value
   }
   return JSON.stringify(value)
+}
+
+// eslint-disable-next-line no-control-regex
+const SECTION_CONTROL_CHAR_STRIP = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g
+
+function normalizeSectionNameForAgentsMd(section: string | null | undefined): string {
+  if (typeof section !== 'string') return ''
+  return section
+    .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
+    .replace(SECTION_CONTROL_CHAR_STRIP, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function formatSectionNameForIntro(section: string): string {
+  return section.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
 export interface BotAgentsMdData {
@@ -2258,6 +2282,7 @@ export interface BotAgentsMdData {
   homeDir?: string
   parentBotId?: string | null
   parentBotName?: string | null
+  section?: string | null
   maxSubBotDepth?: number
   model?: AiModelRef | null
   rules?: readonly BotPromptRule[]
@@ -2272,15 +2297,22 @@ export interface BotAgentsMdData {
 export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const created = new Date(bot.createdAt).toISOString().slice(0, 10)
   const parentId = bot.parentBotId?.trim() || ''
+  const section = normalizeSectionNameForAgentsMd(bot.section)
   const lines = ['---', `id: ${formatYamlScalar(bot.id)}`, `name: ${formatYamlScalar(bot.name.trim())}`, `created: ${created}`]
   if (parentId) {
     lines.push(`parent: ${formatYamlScalar(parentId)}`)
+  }
+  if (section) {
+    lines.push(`section: ${formatYamlScalar(section)}`)
   }
   if (bot.model && bot.model.provider.trim() && bot.model.id.trim()) {
     lines.push(`model: { provider: ${formatYamlScalar(bot.model.provider.trim())}, id: ${formatYamlScalar(bot.model.id.trim())} }`)
   }
   lines.push('---')
-  const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
+  const intro = section
+    ? `You are "${bot.name.trim()}", a persistent AI assistant inside opengit. You belong to the "${formatSectionNameForIntro(section)}" section.`
+    : `You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`
+  const sections: string[] = [intro]
   if (bot.homeDir?.trim()) {
     sections.push(`Your dedicated home folder is ${bot.homeDir.trim()}.`)
   }
@@ -2371,6 +2403,7 @@ export interface ParsedBotAgentsMd {
   name: string
   created: string
   parentBotId?: string
+  section?: string
   model: AiModelRef | null
   about: string
 }
@@ -2395,6 +2428,15 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
         ? raw.created
         : String(raw.created ?? '')
   const parentBotId = typeof raw.parent === 'string' && raw.parent.trim() ? raw.parent.trim() : undefined
+  const rawSection =
+    raw.section instanceof Date
+      ? raw.section.toISOString().slice(0, 10)
+      : typeof raw.section === 'string'
+        ? raw.section
+        : typeof raw.section === 'number' || typeof raw.section === 'boolean'
+          ? String(raw.section)
+          : ''
+  const section = normalizeSectionNameForAgentsMd(rawSection) || undefined
   let model: AiModelRef | null = null
   if (raw.model && typeof raw.model === 'object') {
     const m = raw.model as { provider?: unknown; id?: unknown }
@@ -2423,7 +2465,15 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   } else {
     about = rawBody.endsWith('\n') ? rawBody.slice(0, -1) : rawBody
   }
-  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, about }
+  return {
+    id,
+    name,
+    created,
+    ...(parentBotId ? { parentBotId } : {}),
+    ...(section ? { section } : {}),
+    model,
+    about,
+  }
 }
 
 /** Estimate token count for plain prompt text using the conservative chars/4 heuristic. */

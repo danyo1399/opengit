@@ -1266,12 +1266,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return path.join(botHomeDir(botId), BOT_CHAT_HISTORY_FILENAME)
   }
 
+  /**
+   * Resolve the effective custom section name for a bot's `AGENTS.md`:
+   * - Top-level bot: resolves `record.groupId` via `store.getGroup(groupId)` (null when Ungrouped or deleted).
+   * - Sub-bot: inherits its root ancestor's custom section (walking `parentBotId` with cycle protection;
+   *   null when the ancestor is missing or Ungrouped).
+   * - Pinned state is UI-only and never rendered as a section.
+   */
+  function resolveBotSectionName(record: BotRecord, store: BotsDb): string | null {
+    let effective: BotRecord = record
+    if (record.parentBotId !== null) {
+      const visited = new Set<string>([record.id])
+      let cursor: BotRecord | null = record
+      while (cursor && cursor.parentBotId !== null && !visited.has(cursor.parentBotId)) {
+        const parent = store.getBot(cursor.parentBotId)
+        if (!parent) return null
+        visited.add(parent.id)
+        cursor = parent
+      }
+      if (!cursor || cursor.parentBotId !== null) return null
+      effective = cursor
+    }
+    if (!effective.groupId || isBuiltinBotGroupId(effective.groupId)) return null
+    const group = store.getGroup(effective.groupId)
+    return group?.name ?? null
+  }
+
   function renderAgentsMdForRecord(
     record: BotRecord,
     store: BotsDb,
     overrides?: { name?: string; about?: string; model?: AiModelRef | null },
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
+    const section = resolveBotSectionName(record, store)
     const rules = store.listKnowledgeForAgentsMd(record.id)
     const skills = store.listSkillsForAgentsMd(record.id)
     return renderBotAgentsMd({
@@ -1282,6 +1309,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       homeDir: botHomeDir(record.id),
       parentBotId: record.parentBotId,
       ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
+      ...(section ? { section } : {}),
       maxSubBotDepth,
       model: overrides && 'model' in overrides ? overrides.model : record.model,
       rules,
@@ -1362,6 +1390,49 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return { agentsMdPath: fallbackPath, written: false }
       }
     })
+  }
+
+  function collectBotAndDescendantIds(rootBotIds: readonly string[], store: BotsDb): string[] {
+    if (rootBotIds.length === 0) return []
+    const allBots = store.listBots()
+    const childrenByParent = new Map<string, string[]>()
+    for (const bot of allBots) {
+      if (bot.parentBotId) {
+        let list = childrenByParent.get(bot.parentBotId)
+        if (!list) {
+          list = []
+          childrenByParent.set(bot.parentBotId, list)
+        }
+        list.push(bot.id)
+      }
+    }
+    const result: string[] = []
+    const seen = new Set<string>()
+    const queue = [...rootBotIds]
+    while (queue.length > 0) {
+      const id = queue.shift()!
+      if (seen.has(id)) continue
+      seen.add(id)
+      result.push(id)
+      const children = childrenByParent.get(id)
+      if (children) {
+        for (const childId of children) {
+          if (!seen.has(childId)) queue.push(childId)
+        }
+      }
+    }
+    return result
+  }
+
+  async function refreshAgentsMdForBotsAndDescendants(rootBotIds: readonly string[], store: BotsDb): Promise<void> {
+    if (closed || !db || rootBotIds.length === 0) return
+    const targetIds = collectBotAndDescendantIds(rootBotIds, store)
+    for (const targetId of targetIds) {
+      if (closed || !db) return
+      const record = store.getBot(targetId)
+      if (!record) continue
+      await syncBotAgentsMd(record, store)
+    }
   }
 
   async function refreshAllAgentsMd(): Promise<void> {
@@ -6078,6 +6149,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
+      if (!previous || previous.name !== updated.name) {
+        const affectedBotIds = store
+          .listBots()
+          .filter((bot) => bot.parentBotId === null && bot.groupId === updated.id)
+          .map((bot) => bot.id)
+        await refreshAgentsMdForBotsAndDescendants(affectedBotIds, store)
+      }
       broadcastList()
       return updated
     },
@@ -6104,6 +6182,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
+      if (result.ungroupedBotIds.length > 0) {
+        await refreshAgentsMdForBotsAndDescendants(result.ungroupedBotIds, store)
+      }
       broadcastList()
     },
 
@@ -6137,6 +6218,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       const unpin = Boolean(groupOptions?.unpin)
       const startedAt = now()
+      const existing = store.getBot(id)
+      const previousGroupId = existing?.groupId ?? null
       const targetGroup = groupId ? store.getGroup(groupId.trim()) : null
       const updated = store.setBotGroup(id, groupId, { unpin, now: startedAt })
       recordActivity({
@@ -6152,6 +6235,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
+      if (previousGroupId !== updated.groupId) {
+        await refreshAgentsMdForBotsAndDescendants([updated.id], store)
+      }
       const { models, defaultModel } = await currentModels()
       const summary = summaryOfRecord(updated, models, defaultModel)
       broadcastList()
@@ -6163,7 +6249,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const existing = store.getBot(botId)
       if (!existing) return
       const homeDir = botHomeDir(botId)
-      const childIds = store.listChildBots(botId).map((child) => child.id)
+      const descendantIds = collectBotAndDescendantIds([botId], store).filter((id) => id !== botId)
       abortAllExtractionsForBot(botId)
       mediaRegistry.clearBot(botId)
       options.getRoutineService?.()?.onBotDeleted(botId)
@@ -6178,10 +6264,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (!closed && db) store.deleteBot(botId)
       })
       if (!closed && db) {
-        for (const childId of childIds) {
+        for (const descendantId of descendantIds) {
           if (closed || !db) break
-          const child = store.getBot(childId)
-          if (child) await syncBotAgentsMd(child, store)
+          const descendant = store.getBot(descendantId)
+          if (descendant) await syncBotAgentsMd(descendant, store)
         }
       }
       broadcastList()

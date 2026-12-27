@@ -573,6 +573,153 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(guidanceWords.length).toBeLessThanOrEqual(275)
   })
 
+  it('renders optional custom section in frontmatter and identity intro, inherits for sub-bots, escapes special characters, and parses legacy files without section', () => {
+    // 1. Top-level bot in a custom section
+    const grouped = renderBotAgentsMd({
+      id: 'bot-rel001',
+      name: 'Release Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Coordinates releases.',
+      section: 'Release Engineering',
+    })
+    expect(grouped).toContain('\nsection: Release Engineering\n')
+    expect(grouped).toContain(
+      'You are "Release Bot", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
+    )
+    expect(parseBotAgentsMd(grouped)).toEqual({
+      id: 'bot-rel001',
+      name: 'Release Bot',
+      created: '2026-12-20',
+      section: 'Release Engineering',
+      model: null,
+      about: 'Coordinates releases.',
+    })
+    // Static guidance word budget remains within limit.
+    const guidanceStart = grouped.indexOf('## Conversation history and rules')
+    const guidanceWords = grouped.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+    expect(guidanceWords.length).toBeLessThanOrEqual(275)
+
+    // 2. Ungrouped / null / blank section omits frontmatter field and intro sentence
+    for (const blank of [undefined, null, '', '   ', '\n\t']) {
+      const ungrouped = renderBotAgentsMd({
+        id: 'bot-ung001',
+        name: 'Solo Bot',
+        createdAt: Date.UTC(2026, 11, 20),
+        about: 'General helper.',
+        section: blank,
+      })
+      expect(ungrouped).not.toContain('\nsection:')
+      expect(ungrouped).not.toContain('You belong to the')
+      expect(ungrouped).toContain('You are "Solo Bot", a persistent AI assistant inside opengit.\n')
+      expect(parseBotAgentsMd(ungrouped)).toEqual({
+        id: 'bot-ung001',
+        name: 'Solo Bot',
+        created: '2026-12-20',
+        model: null,
+        about: 'General helper.',
+      })
+    }
+
+    // 3. Sub-bot with inherited custom section keeps parent frontmatter & identity note unchanged
+    const groupedSub = renderBotAgentsMd({
+      id: 'bot-sub222',
+      name: 'Release Helper',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Assists with changelogs.',
+      parentBotId: 'bot-rel001',
+      parentBotName: 'Release Bot',
+      section: 'Release Engineering',
+    })
+    expect(groupedSub).toContain('\nparent: bot-rel001\nsection: Release Engineering\n')
+    expect(groupedSub).toContain(
+      'You are "Release Helper", a persistent AI assistant inside opengit. You belong to the "Release Engineering" section.',
+    )
+    expect(groupedSub).toContain(
+      'You are a sub-bot of "Release Bot" (id: bot-rel001). When you finish a run, a summary of your response is automatically sent to your parent.',
+    )
+    expect(parseBotAgentsMd(groupedSub)).toEqual({
+      id: 'bot-sub222',
+      name: 'Release Helper',
+      created: '2026-12-20',
+      parentBotId: 'bot-rel001',
+      section: 'Release Engineering',
+      model: null,
+      about: 'Assists with changelogs.',
+    })
+
+    // 4. YAML/quote-safe section names round-trip cleanly without breaking YAML or intro quotes
+    const trickyNames = [
+      'Ops: "Prod" #1',
+      'Back\\slash & "Quotes"',
+      'true',
+      'null',
+      '42',
+      '2026-12-20',
+      '~',
+      'x'.repeat(60),
+    ]
+    for (const tricky of trickyNames) {
+      const rendered = renderBotAgentsMd({
+        id: 'bot-tricky1',
+        name: 'Tricky',
+        createdAt: Date.UTC(2026, 11, 20),
+        about: 'Handles edge cases.',
+        section: tricky,
+      })
+      const parsed = parseBotAgentsMd(rendered)
+      expect(parsed.section).toBe(tricky)
+      expect(parsed.about).toBe('Handles edge cases.')
+    }
+    const quotedRendered = renderBotAgentsMd({
+      id: 'bot-quote1',
+      name: 'Quoter',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'About text.',
+      section: 'Back\\slash & "Quotes"',
+    })
+    expect(quotedRendered).toContain('You belong to the "Back\\\\slash & \\"Quotes\\"" section.')
+
+    // 5. Embedded line breaks and Markdown heading injection are collapsed to safe single-line text
+    const injected = renderBotAgentsMd({
+      id: 'bot-safe01',
+      name: 'Safe Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Real about text.',
+      section: 'Release\n## About\r\n---\n### Fake',
+    })
+    expect(injected).not.toContain('\n## About\r')
+    expect(injected).not.toContain('\n### Fake')
+    expect(injected).toContain('You belong to the "Release ## About --- ### Fake" section.')
+    const parsedInjected = parseBotAgentsMd(injected)
+    expect(parsedInjected.section).toBe('Release ## About --- ### Fake')
+    expect(parsedInjected.about).toBe('Real about text.')
+
+    // 6. Legacy AGENTS.md without `section` frontmatter parses cleanly
+    const legacyNoSection = [
+      '---',
+      'id: bot-legacy1',
+      'name: Legacy Bot',
+      'created: 2026-12-20',
+      '---',
+      '',
+      'You are "Legacy Bot", a persistent AI assistant inside opengit.',
+      '',
+      '## About',
+      '',
+      'Legacy instructions.',
+      '',
+    ].join('\n')
+    const parsedLegacy = parseBotAgentsMd(legacyNoSection)
+    expect(parsedLegacy).toEqual({
+      id: 'bot-legacy1',
+      name: 'Legacy Bot',
+      created: '2026-12-20',
+      model: null,
+      about: 'Legacy instructions.',
+    })
+    expect('section' in parsedLegacy).toBe(false)
+  })
+
   it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
     const emptyPrompt = renderBotPersonaPrompt()
     expect(emptyPrompt).toBe('')

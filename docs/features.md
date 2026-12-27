@@ -182,7 +182,11 @@ and per-bot knowledge (rules and skills) in `bots.sqlite` (WAL mode, cascading `
 `AGENTS.md` is atomically generated from SQLite on create and update (write-first
 so a failed write aborts the update), serving as the bot's sole instruction
 source (loaded home-only with no ancestor/global discovery) with its identity
-intro, home-folder note, `## About` heading describing the bot (with legacy `## Profile` parse compatibility and startup refresh, backed by schema v19 `bots.about`), `## About the user` heading describing the profile user (`AppSettings.userContext`: optional trimmed display name omitted when blank plus required IANA timezone defaulting to the resolved system timezone or `UTC` and stored per profile, shared by all bots including sub-bots without rendering current time or UTC offsets), and bot-facing `## Chat history`
+intro (including optional custom section context in YAML frontmatter `section`
+and intro text, inherited by sub-bots from their root parent, omitted when
+Ungrouped, never rendering `Pinned`, and atomically refreshed with content-diff
+and failure isolation when moving bots, renaming sections, or deleting
+sections), home-folder note, `## About` heading describing the bot (with legacy `## Profile` parse compatibility and startup refresh, backed by schema v19 `bots.about`), `## About the user` heading describing the profile user (`AppSettings.userContext`: optional trimmed display name omitted when blank plus required IANA timezone defaulting to the resolved system timezone or `UTC` and stored per profile, shared by all bots including sub-bots without rendering current time or UTC offsets), and bot-facing `## Chat history`
 reference to `chat-history.jsonl` (without duplicating those in the app-added
 system prompt), while keeping frontmatter unchanged. Sessions are created lazily
 on the first message at the single fixed `<botHome>/chat-history.jsonl` path
