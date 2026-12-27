@@ -19,16 +19,25 @@ import {
   DEFAULT_JOB_MAX_ATTEMPTS,
   DEFAULT_JOB_RETENTION_MAX_AGE_MS,
   DEFAULT_JOB_RETENTION_MAX_PER_KIND,
+  formatJobCreatedBy,
+  isJobCreatedByKind,
+  isJobSortField,
   isJobState,
   isTerminalJobState,
   NonRetryableJobError,
+  normalizeJobCreatedBy,
   type JobChangeEvent,
+  type JobCreatedBy,
   type JobEventType,
   type JobListOptions,
+  type JobQueryOptions,
+  type JobQueryResult,
   type JobRecord,
   type JobResultTone,
   type JobsApi,
   type JobsChangedPayload,
+  type JobSortDirection,
+  type JobSortField,
   type JobState,
   type JobSummary,
   type JobWaitingReason,
@@ -38,6 +47,7 @@ import { recordActivityError } from './activity'
 import type { SharedOpengitDb } from './db/opengitDb'
 import { withTransaction, type SqliteDatabase } from './db/sqlite'
 import { logger } from './log'
+import { redact } from './logFile'
 import {
   computeBackoffDelayMs,
   createLeaseHeartbeat,
@@ -108,6 +118,8 @@ export interface JobKindDefinition<TPayload = unknown, TResult = unknown> {
   describeResult?: (result: TResult, payload: TPayload) => string | null | undefined
   /** Optional helper classifying the outcome tone of `result` (e.g. `'warning'` when a `done` job reports an inner failure). */
   describeResultTone?: (result: TResult, payload: TPayload) => JobResultTone | null | undefined
+  /** Optional helper deriving legacy `createdBy` provenance from payload/domain records when creator columns are null. */
+  resolveCreatedBy?: (payload: TPayload) => JobCreatedBy | null | undefined
   /** Handler executing one job attempt. Must be idempotent (at-least-once delivery). */
   handler: (payload: TPayload, ctx: JobHandlerContext) => TResult | Promise<TResult>
 }
@@ -123,6 +135,8 @@ export interface JobEnqueueOptions {
   priority?: number
   /** Maximum attempts before failing (defaults to handler `maxAttempts` or 3). */
   maxAttempts?: number
+  /** Actor that created this job (defaults to `{ kind: 'system' }`). */
+  createdBy?: JobCreatedBy
 }
 
 export interface JobScheduleOptions {
@@ -136,6 +150,8 @@ export interface JobScheduleOptions {
   priority?: number
   /** Maximum attempts before failing (defaults to handler `maxAttempts` or 3). */
   maxAttempts?: number
+  /** Actor that created/scheduled this job (defaults to `{ kind: 'system' }` on insert). */
+  createdBy?: JobCreatedBy
 }
 
 export interface JobEnqueueResult<TPayload = unknown> {
@@ -217,6 +233,8 @@ export interface CreateJobsServiceOptions {
   recordFailureErrors?: boolean
   /** Activity error sink override for unit tests. */
   onActivityError?: (entry: { label: string; detail: string; error: unknown }) => void
+  /** Optional live bot display name resolver used to enrich `createdBy` for bot-created jobs. */
+  resolveBotName?: (botId: string) => string | null | undefined
 }
 
 export interface JobsService {
@@ -251,12 +269,18 @@ export interface JobsService {
   list(options?: JobListOptions): JobRecord[]
   /** List renderer-safe job summaries (with labels, targets, result summaries, and waiting reasons). */
   listSummaries(options?: JobListOptions): JobSummary[]
+  /** Query renderer-safe job summaries across the full matching dataset with search, filter, sort, and pagination. */
+  querySummaries(options?: JobQueryOptions): JobQueryResult
   /** Look up a single job by ID. */
   get(id: string): JobRecord | null
+  /** Look up a single renderer-safe job summary by ID. */
+  getSummary(id: string): JobSummary | null
   /** Look up a single job by its globally unique key. */
   getByUniqueKey(uniqueKey: string): JobRecord | null
   /** Look up the currently queued job for `schedulerKey`, or `null`. */
   getScheduled(schedulerKey: string): JobRecord | null
+  /** Whether a registered job kind is classified as internal. */
+  isInternalKind(kind: string): boolean
   /** Reclaim any `running` rows whose visibility lease has expired. */
   reclaimExpiredLeases(): JobLeaseReclaimResult
   /** Prune retained terminal (`done`/`failed`/`cancelled`) rows by age and per-kind count. */
@@ -291,6 +315,7 @@ interface NormalizedHandler {
   describeTarget?: (payload: unknown) => string | null | undefined
   describeResult?: (result: unknown, payload: unknown) => string | null | undefined
   describeResultTone?: (result: unknown, payload: unknown) => JobResultTone | null | undefined
+  resolveCreatedBy?: (payload: unknown) => JobCreatedBy | null | undefined
   handler: (payload: unknown, ctx: JobHandlerContext) => unknown | Promise<unknown>
 }
 
@@ -376,14 +401,161 @@ function nullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value)
 }
 
-function rowToJobRecord<TPayload = unknown, TResult = unknown>(
+function serializeCreatedBy(createdBy?: JobCreatedBy): {
+  kind: 'bot' | 'user' | 'system'
+  botId: string | null
+  name: string | null
+} {
+  const actor = normalizeJobCreatedBy(createdBy)
+  if (actor.kind === 'bot') {
+    const safeName = actor.botName ? redact(actor.botName).trim() : ''
+    return { kind: 'bot', botId: actor.botId, name: safeName || null }
+  }
+  if (actor.kind === 'user') {
+    return { kind: 'user', botId: null, name: null }
+  }
+  const safeSource = actor.source ? redact(actor.source).trim() : ''
+  return { kind: 'system', botId: null, name: safeSource || null }
+}
+
+function sanitizeOptionalActorLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = redact(value).replace(/\s+/g, ' ').trim()
+  return cleaned || undefined
+}
+
+function deriveLegacyWorkflowCreatedBy(
+  db: SqliteDatabase,
+  runId: string,
+  resolveBotName?: (botId: string) => string | null | undefined,
+): JobCreatedBy | null {
+  try {
+    const row = db
+      .prepare(`
+        SELECT r.trigger, r.run_as_bot_id, w.author_kind, w.author_bot_id
+        FROM workflow_runs r
+        LEFT JOIN workflows w ON w.id = r.workflow_id
+        WHERE r.id = ?
+      `)
+      .get(runId)
+    if (!row) return null
+
+    let triggerKind: string | undefined
+    let actorBotId: string | undefined
+    if (typeof row.trigger === 'string' && row.trigger.trim()) {
+      try {
+        const parsed = JSON.parse(row.trigger) as Record<string, unknown>
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.kind === 'string') triggerKind = parsed.kind
+          if (typeof parsed.actorBotId === 'string' && parsed.actorBotId.trim()) {
+            actorBotId = parsed.actorBotId.trim()
+          }
+        }
+      } catch {
+        // Ignore malformed legacy trigger JSON.
+      }
+    }
+
+    const withBotName = (botId: string): JobCreatedBy => {
+      const resolvedName = sanitizeOptionalActorLabel(resolveBotName?.(botId))
+      return resolvedName ? { kind: 'bot', botId, botName: resolvedName } : { kind: 'bot', botId }
+    }
+
+    if (actorBotId) return withBotName(actorBotId)
+    const runAsBotId = typeof row.run_as_bot_id === 'string' ? row.run_as_bot_id.trim() : ''
+    if (runAsBotId) return withBotName(runAsBotId)
+    const authorKind = typeof row.author_kind === 'string' ? row.author_kind.trim() : ''
+    const authorBotId = typeof row.author_bot_id === 'string' ? row.author_bot_id.trim() : ''
+    if (authorKind === 'bot' && authorBotId) return withBotName(authorBotId)
+    if (triggerKind === 'manual' || triggerKind === 'action' || triggerKind === 'rerun') {
+      return { kind: 'user' }
+    }
+    return { kind: 'system' }
+  } catch {
+    return null
+  }
+}
+
+function matchesSummarySearch(summary: JobSummary, needle: string): boolean {
+  const fields: Array<string | null | undefined> = [
+    summary.id,
+    summary.kind,
+    summary.label,
+    summary.description,
+    summary.target,
+    summary.resultSummary,
+    summary.lastError,
+    summary.uniqueKey,
+    summary.schedulerKey,
+    summary.mutexKey,
+    summary.createdBy.kind,
+    summary.createdBy.kind === 'bot' ? summary.createdBy.botId : undefined,
+    summary.createdBy.kind === 'bot' ? summary.createdBy.botName : undefined,
+    summary.createdBy.kind === 'system' ? summary.createdBy.source : undefined,
+    formatJobCreatedBy(summary.createdBy),
+  ]
+  for (const field of fields) {
+    if (typeof field === 'string' && field.toLowerCase().includes(needle)) {
+      return true
+    }
+  }
+  return false
+}
+
+function compareNullableNumber(a: number | null, b: number | null, dir: number): number {
+  if (a === null && b === null) return 0
+  if (a === null) return 1
+  if (b === null) return -1
+  return (a - b) * dir
+}
+
+function compareJobSummaries(a: JobSummary, b: JobSummary, sortBy: JobSortField, sortDir: JobSortDirection): number {
+  const dir = sortDir === 'asc' ? 1 : -1
+  let cmp = 0
+  switch (sortBy) {
+    case 'createdAt':
+      cmp = (a.createdAt - b.createdAt) * dir
+      break
+    case 'updatedAt':
+      cmp = (a.updatedAt - b.updatedAt) * dir
+      break
+    case 'startedAt':
+      cmp = compareNullableNumber(a.startedAt, b.startedAt, dir)
+      break
+    case 'finishedAt':
+      cmp = compareNullableNumber(a.finishedAt, b.finishedAt, dir)
+      break
+    case 'runAt':
+      cmp = (a.runAt - b.runAt) * dir
+      break
+    case 'priority':
+      cmp = (a.priority - b.priority) * dir
+      break
+    case 'attempts':
+      cmp = (a.attempts - b.attempts) * dir
+      break
+    case 'state':
+      cmp = a.state.localeCompare(b.state) * dir
+      break
+    case 'kind':
+      cmp = a.kind.localeCompare(b.kind) * dir
+      break
+  }
+  if (cmp !== 0) return cmp
+  return a.id.localeCompare(b.id)
+}
+
+function rawRowToJobRecord<TPayload = unknown, TResult = unknown>(
   row: Record<string, unknown>,
+  resolveCreatedBy: (row: Record<string, unknown>, kind: string, payload: unknown) => JobCreatedBy,
 ): JobRecord<TPayload, TResult> {
   const state: JobState = isJobState(row.state) ? row.state : 'queued'
+  const kind = String(row.kind)
+  const payload = parseJson(row.payload) as TPayload
   return {
     id: String(row.id),
-    kind: String(row.kind),
-    payload: parseJson(row.payload) as TPayload,
+    kind,
+    payload,
     uniqueKey: nullableString(row.unique_key),
     schedulerKey: nullableString(row.scheduler_key),
     mutexKey: nullableString(row.mutex_key),
@@ -398,6 +570,7 @@ function rowToJobRecord<TPayload = unknown, TResult = unknown>(
     result: row.result === null || row.result === undefined ? null : (parseJson(row.result) as TResult),
     leaseUntil: nullableNumber(row.lease_until),
     claimedBy: nullableString(row.claimed_by),
+    createdBy: resolveCreatedBy(row, kind, payload),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   }
@@ -527,6 +700,78 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
   function tryGetDb(): SqliteDatabase | null {
     if (shutDown) return null
     return options.db ?? options.sharedDb?.getRawDb() ?? null
+  }
+
+  function enrichCreatedBy(actor: JobCreatedBy): JobCreatedBy {
+    const normalized = normalizeJobCreatedBy(actor)
+    if (normalized.kind === 'bot') {
+      const liveName = sanitizeOptionalActorLabel(options.resolveBotName?.(normalized.botId))
+      const storedName = sanitizeOptionalActorLabel(normalized.botName)
+      const effectiveName = liveName ?? storedName
+      return effectiveName
+        ? { kind: 'bot', botId: normalized.botId, botName: effectiveName }
+        : { kind: 'bot', botId: normalized.botId }
+    }
+    if (normalized.kind === 'system') {
+      const safeSource = sanitizeOptionalActorLabel(normalized.source)
+      return safeSource ? { kind: 'system', source: safeSource } : { kind: 'system' }
+    }
+    return normalized
+  }
+
+  function resolveCreatedByFromRow(row: Record<string, unknown>, kind: string, payload: unknown): JobCreatedBy {
+    const rawKind = row.created_by_kind
+    if (isJobCreatedByKind(rawKind)) {
+      if (rawKind === 'bot') {
+        const botId = nullableString(row.created_by_bot_id)?.trim() ?? ''
+        if (botId) {
+          const storedName = sanitizeOptionalActorLabel(row.created_by_name)
+          return enrichCreatedBy(storedName ? { kind: 'bot', botId, botName: storedName } : { kind: 'bot', botId })
+        }
+      } else if (rawKind === 'user') {
+        return { kind: 'user' }
+      } else if (rawKind === 'system') {
+        const source = sanitizeOptionalActorLabel(row.created_by_name)
+        return source ? { kind: 'system', source } : { kind: 'system' }
+      }
+    }
+
+    // Legacy row (NULL creator columns): best-effort derivation from registered handler or payload/workflow records.
+    const def = handlers.get(kind)
+    if (def?.resolveCreatedBy) {
+      try {
+        const derived = def.resolveCreatedBy(payload)
+        if (derived) return enrichCreatedBy(derived)
+      } catch {
+        // Fall through to generic legacy derivation.
+      }
+    }
+
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const rec = payload as Record<string, unknown>
+      if (kind === 'workflow.advance' && typeof rec.runId === 'string' && rec.runId.trim()) {
+        const db = tryGetDb()
+        if (db) {
+          const derived = deriveLegacyWorkflowCreatedBy(db, rec.runId.trim(), options.resolveBotName)
+          if (derived) return enrichCreatedBy(derived)
+        }
+      }
+      if (typeof rec.botId === 'string' && rec.botId.trim()) {
+        const botId = rec.botId.trim()
+        const payloadBotName = sanitizeOptionalActorLabel(rec.botName)
+        return enrichCreatedBy(
+          payloadBotName ? { kind: 'bot', botId, botName: payloadBotName } : { kind: 'bot', botId },
+        )
+      }
+    }
+
+    return { kind: 'system' }
+  }
+
+  function rowToJobRecord<TPayload = unknown, TResult = unknown>(
+    row: Record<string, unknown>,
+  ): JobRecord<TPayload, TResult> {
+    return rawRowToJobRecord<TPayload, TResult>(row, resolveCreatedByFromRow)
   }
 
   function requireDbForWrite(): SqliteDatabase {
@@ -689,30 +934,37 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       resultSummary,
       resultTone,
       waitingReason,
+      createdBy: job.createdBy,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
     }
   }
 
-  function queryJobs(db: SqliteDatabase, listOptions: JobListOptions = {}): JobRecord[] {
+  function buildFilterClauses(filter: {
+    states?: readonly JobState[]
+    kinds?: readonly string[]
+    includeInternal?: boolean
+    createdByKind?: JobCreatedBy['kind']
+    createdByBotId?: string
+  }): { clauses: string[]; params: unknown[]; empty: boolean } {
     const clauses: string[] = []
     const params: unknown[] = []
 
-    if (listOptions.states && listOptions.states.length > 0) {
-      const validStates = listOptions.states.filter(isJobState)
-      if (validStates.length === 0) return []
+    if (filter.states && filter.states.length > 0) {
+      const validStates = filter.states.filter(isJobState)
+      if (validStates.length === 0) return { clauses, params, empty: true }
       clauses.push(`state IN (${validStates.map(() => '?').join(', ')})`)
       params.push(...validStates)
     }
 
-    if (listOptions.kinds && listOptions.kinds.length > 0) {
-      const validKinds = listOptions.kinds.map((k) => k.trim()).filter(Boolean)
-      if (validKinds.length === 0) return []
+    if (filter.kinds && filter.kinds.length > 0) {
+      const validKinds = filter.kinds.map((k) => k.trim()).filter(Boolean)
+      if (validKinds.length === 0) return { clauses, params, empty: true }
       clauses.push(`kind IN (${validKinds.map(() => '?').join(', ')})`)
       params.push(...validKinds)
     }
 
-    if (listOptions.includeInternal === false) {
+    if (filter.includeInternal === false) {
       const internalKinds: string[] = []
       for (const def of handlers.values()) {
         if (def.internal) internalKinds.push(def.kind)
@@ -723,12 +975,44 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       }
     }
 
+    // Use indexed created_by_* columns while keeping legacy rows (created_by_kind IS NULL) eligible for derived matching.
+    if (filter.createdByKind && isJobCreatedByKind(filter.createdByKind)) {
+      clauses.push('(created_by_kind = ? OR created_by_kind IS NULL)')
+      params.push(filter.createdByKind)
+    }
+    if (filter.createdByBotId && filter.createdByBotId.trim()) {
+      clauses.push('(created_by_bot_id = ? OR created_by_kind IS NULL)')
+      params.push(filter.createdByBotId.trim())
+    }
+
+    return { clauses, params, empty: false }
+  }
+
+  function matchesCreatedByFilter(
+    createdBy: JobCreatedBy,
+    filter: { createdByKind?: JobCreatedBy['kind']; createdByBotId?: string },
+  ): boolean {
+    if (filter.createdByKind && createdBy.kind !== filter.createdByKind) return false
+    const targetBotId = filter.createdByBotId?.trim()
+    if (targetBotId) {
+      if (createdBy.kind !== 'bot' || createdBy.botId !== targetBotId) return false
+    }
+    return true
+  }
+
+  function queryJobs(db: SqliteDatabase, listOptions: JobListOptions = {}): JobRecord[] {
+    const built = buildFilterClauses(listOptions)
+    if (built.empty) return []
+
     const limit =
       listOptions.limit !== undefined && Number.isFinite(listOptions.limit) && listOptions.limit >= 1
         ? Math.floor(listOptions.limit)
         : DEFAULT_JOB_LIST_LIMIT
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const needsCreatedByPostFilter = Boolean(listOptions.createdByKind || listOptions.createdByBotId?.trim())
+    const where = built.clauses.length > 0 ? `WHERE ${built.clauses.join(' AND ')}` : ''
+    const sqlLimit = needsCreatedByPostFilter ? '' : 'LIMIT ?'
+    const queryParams = needsCreatedByPostFilter ? built.params : [...built.params, limit]
     const rows = db
       .prepare(`
         SELECT *
@@ -746,10 +1030,12 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
           CASE WHEN state = 'queued' THEN created_at END ASC,
           CASE WHEN state NOT IN ('running', 'queued') THEN -COALESCE(finished_at, updated_at) END ASC,
           id ASC
-        LIMIT ?
+        ${sqlLimit}
       `)
-      .all(...params, limit)
-    return rows.map((row) => rowToJobRecord(row))
+      .all(...queryParams)
+    const records = rows.map((row) => rowToJobRecord(row))
+    if (!needsCreatedByPostFilter) return records
+    return records.filter((rec) => matchesCreatedByFilter(rec.createdBy, listOptions)).slice(0, limit)
   }
 
   function buildSummaries(db: SqliteDatabase, listOptions?: JobListOptions): JobSummary[] {
@@ -757,6 +1043,57 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
     const runningKeys = getRunningCoordinationKeys(db)
     const records = queryJobs(db, listOptions)
     return records.map((job) => toJobSummary(job, runningKeys, currentNow))
+  }
+
+  function runQuerySummaries(db: SqliteDatabase, queryOptions: JobQueryOptions = {}): JobQueryResult {
+    const limit =
+      queryOptions.limit !== undefined && Number.isFinite(queryOptions.limit)
+        ? Math.max(1, Math.min(100, Math.floor(queryOptions.limit)))
+        : 20
+    const offset =
+      queryOptions.offset !== undefined && Number.isFinite(queryOptions.offset)
+        ? Math.max(0, Math.floor(queryOptions.offset))
+        : 0
+    const sortBy: JobSortField =
+      queryOptions.sortBy && isJobSortField(queryOptions.sortBy) ? queryOptions.sortBy : 'updatedAt'
+    const sortDir: JobSortDirection = queryOptions.sortDir === 'asc' ? 'asc' : 'desc'
+
+    const built = buildFilterClauses({
+      states: queryOptions.states,
+      kinds: queryOptions.kinds,
+      includeInternal: queryOptions.includeInternal ?? false,
+      createdByKind: queryOptions.createdByKind,
+      createdByBotId: queryOptions.createdByBotId,
+    })
+    if (built.empty) {
+      return { jobs: [], total: 0, limit, offset, hasMore: false }
+    }
+
+    const where = built.clauses.length > 0 ? `WHERE ${built.clauses.join(' AND ')}` : ''
+    const rows = db.prepare(`SELECT * FROM jobs ${where}`).all(...built.params)
+    const currentNow = now()
+    const runningKeys = getRunningCoordinationKeys(db)
+    const needle = typeof queryOptions.search === 'string' ? queryOptions.search.trim().toLowerCase() : ''
+
+    const matched: JobSummary[] = []
+    for (const row of rows) {
+      const record = rowToJobRecord(row)
+      if (!matchesCreatedByFilter(record.createdBy, queryOptions)) continue
+      const summary = toJobSummary(record, runningKeys, currentNow)
+      if (needle && !matchesSummarySearch(summary, needle)) continue
+      matched.push(summary)
+    }
+
+    matched.sort((a, b) => compareJobSummaries(a, b, sortBy, sortDir))
+    const total = matched.length
+    const page = matched.slice(offset, offset + limit)
+    return {
+      jobs: page,
+      total,
+      limit,
+      offset,
+      hasMore: offset + page.length < total,
+    }
   }
 
   function logJobFailureToActivity(job: JobRecord, error: unknown): void {
@@ -1647,6 +1984,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
         describeTarget: definition.describeTarget as NormalizedHandler['describeTarget'],
         describeResult: definition.describeResult as NormalizedHandler['describeResult'],
         describeResultTone: definition.describeResultTone as NormalizedHandler['describeResultTone'],
+        resolveCreatedBy: definition.resolveCreatedBy as NormalizedHandler['resolveCreatedBy'],
         handler: definition.handler as NormalizedHandler['handler'],
       })
 
@@ -1783,6 +2121,7 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       const runAt = normalizeRunAt(enqueueOptions.runAt, currentNow)
       const def = handlers.get(normalizedKind)
       const maxAttempts = normalizeMaxAttempts(enqueueOptions.maxAttempts, def?.maxAttempts ?? defaultMaxAttempts)
+      const createdByCols = serializeCreatedBy(enqueueOptions.createdBy)
 
       const outcome = withTransaction(db, () => {
         if (uniqueKey !== null) {
@@ -1805,8 +2144,10 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
               id, kind, payload, unique_key, scheduler_key, mutex_key,
               state, priority, attempts, max_attempts, run_at,
               started_at, finished_at, last_error, result,
-              lease_until, claimed_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, NULL, ?, 'queued', ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
+              lease_until, claimed_by,
+              created_by_kind, created_by_bot_id, created_by_name,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, ?, 'queued', ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
           `).run(
             id,
             normalizedKind,
@@ -1816,6 +2157,9 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
             priority,
             maxAttempts,
             runAt,
+            createdByCols.kind,
+            createdByCols.botId,
+            createdByCols.name,
             currentNow,
             currentNow,
           )
@@ -1863,6 +2207,8 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       const runAt = normalizeRunAt(scheduleOptions.runAt, currentNow)
       const def = handlers.get(normalizedKind)
       const maxAttempts = normalizeMaxAttempts(scheduleOptions.maxAttempts, def?.maxAttempts ?? defaultMaxAttempts)
+      const hasExplicitCreatedBy = scheduleOptions.createdBy !== undefined
+      const createdByCols = serializeCreatedBy(scheduleOptions.createdBy)
 
       const outcome = withTransaction(db, () => {
         const runningSameKey = db
@@ -1885,16 +2231,43 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
               `Job schedulerKey "${schedulerKey}" is already queued with kind "${existing.kind}", cannot schedule as "${normalizedKind}".`,
             )
           }
-          db.prepare(`
-            UPDATE jobs
-            SET payload = ?,
-                mutex_key = ?,
-                priority = ?,
-                max_attempts = ?,
-                run_at = ?,
-                updated_at = ?
-            WHERE id = ? AND state = 'queued'
-          `).run(serializedPayload, mutexKey, priority, maxAttempts, runAt, currentNow, existing.id)
+          if (hasExplicitCreatedBy) {
+            db.prepare(`
+              UPDATE jobs
+              SET payload = ?,
+                  mutex_key = ?,
+                  priority = ?,
+                  max_attempts = ?,
+                  run_at = ?,
+                  created_by_kind = ?,
+                  created_by_bot_id = ?,
+                  created_by_name = ?,
+                  updated_at = ?
+              WHERE id = ? AND state = 'queued'
+            `).run(
+              serializedPayload,
+              mutexKey,
+              priority,
+              maxAttempts,
+              runAt,
+              createdByCols.kind,
+              createdByCols.botId,
+              createdByCols.name,
+              currentNow,
+              existing.id,
+            )
+          } else {
+            db.prepare(`
+              UPDATE jobs
+              SET payload = ?,
+                  mutex_key = ?,
+                  priority = ?,
+                  max_attempts = ?,
+                  run_at = ?,
+                  updated_at = ?
+              WHERE id = ? AND state = 'queued'
+            `).run(serializedPayload, mutexKey, priority, maxAttempts, runAt, currentNow, existing.id)
+          }
           const updated = rowToJobRecord<TPayload>(db.prepare('SELECT * FROM jobs WHERE id = ?').get(existing.id)!)
           return { job: updated, created: false, previousState: 'queued' as JobState }
         }
@@ -1905,8 +2278,10 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
             id, kind, payload, unique_key, scheduler_key, mutex_key,
             state, priority, attempts, max_attempts, run_at,
             started_at, finished_at, last_error, result,
-            lease_until, claimed_by, created_at, updated_at
-          ) VALUES (?, ?, ?, NULL, ?, ?, 'queued', ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
+            lease_until, claimed_by,
+            created_by_kind, created_by_bot_id, created_by_name,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, NULL, ?, ?, 'queued', ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
         `).run(
           id,
           normalizedKind,
@@ -1916,6 +2291,9 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
           priority,
           maxAttempts,
           runAt,
+          createdByCols.kind,
+          createdByCols.botId,
+          createdByCols.name,
           currentNow,
           currentNow,
         )
@@ -2027,6 +2405,22 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       return buildSummaries(db, listOptions)
     },
 
+    querySummaries(queryOptions?: JobQueryOptions): JobQueryResult {
+      const db = tryGetDb()
+      if (!db) {
+        const limit =
+          queryOptions?.limit !== undefined && Number.isFinite(queryOptions.limit)
+            ? Math.max(1, Math.min(100, Math.floor(queryOptions.limit)))
+            : 20
+        const offset =
+          queryOptions?.offset !== undefined && Number.isFinite(queryOptions.offset)
+            ? Math.max(0, Math.floor(queryOptions.offset))
+            : 0
+        return { jobs: [], total: 0, limit, offset, hasMore: false }
+      }
+      return runQuerySummaries(db, queryOptions)
+    },
+
     get(id: string): JobRecord | null {
       const db = tryGetDb()
       if (!db) return null
@@ -2034,6 +2428,23 @@ export function createJobsService(options: CreateJobsServiceOptions): JobsServic
       if (!normalizedId) return null
       const row = db.prepare('SELECT * FROM jobs WHERE id = ?').get(normalizedId)
       return row ? rowToJobRecord(row) : null
+    },
+
+    getSummary(id: string): JobSummary | null {
+      const db = tryGetDb()
+      if (!db) return null
+      const normalizedId = typeof id === 'string' ? id.trim() : ''
+      if (!normalizedId) return null
+      const row = db.prepare('SELECT * FROM jobs WHERE id = ?').get(normalizedId)
+      if (!row) return null
+      const record = rowToJobRecord(row)
+      return toJobSummary(record, getRunningCoordinationKeys(db), now())
+    },
+
+    isInternalKind(kind: string): boolean {
+      const normalized = typeof kind === 'string' ? kind.trim() : ''
+      if (!normalized) return false
+      return handlers.get(normalized)?.internal === true
     },
 
     getByUniqueKey(uniqueKey: string): JobRecord | null {

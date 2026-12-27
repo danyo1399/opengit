@@ -38,6 +38,82 @@ export const DEFAULT_JOB_LIST_LIMIT = 200
 /** Semantic tone for a completed job's result (`warning`/`danger` when an inner task failed). */
 export type JobResultTone = 'default' | 'warning' | 'danger'
 
+export const JOB_CREATED_BY_KINDS = ['bot', 'user', 'system'] as const
+
+export type JobCreatedByKind = (typeof JOB_CREATED_BY_KINDS)[number]
+
+/** Creator provenance stored on durable background jobs. */
+export type JobCreatedBy =
+  | { kind: 'bot'; botId: string; botName?: string }
+  | { kind: 'user' }
+  | { kind: 'system'; source?: string }
+
+export const JOB_SORT_FIELDS = [
+  'createdAt',
+  'updatedAt',
+  'startedAt',
+  'finishedAt',
+  'runAt',
+  'priority',
+  'attempts',
+  'state',
+  'kind',
+] as const
+
+export type JobSortField = (typeof JOB_SORT_FIELDS)[number]
+
+export type JobSortDirection = 'asc' | 'desc'
+
+export function isJobCreatedByKind(value: unknown): value is JobCreatedByKind {
+  return value === 'bot' || value === 'user' || value === 'system'
+}
+
+export function isJobSortField(value: unknown): value is JobSortField {
+  return (
+    value === 'createdAt' ||
+    value === 'updatedAt' ||
+    value === 'startedAt' ||
+    value === 'finishedAt' ||
+    value === 'runAt' ||
+    value === 'priority' ||
+    value === 'attempts' ||
+    value === 'state' ||
+    value === 'kind'
+  )
+}
+
+/** Normalize an optional `JobCreatedBy` actor into a clean canonical value (defaults to `{ kind: 'system' }`). */
+export function normalizeJobCreatedBy(input: JobCreatedBy | null | undefined): JobCreatedBy {
+  if (!input || typeof input !== 'object') return { kind: 'system' }
+  if (input.kind === 'bot') {
+    const botId = typeof input.botId === 'string' ? input.botId.trim() : ''
+    if (!botId) return { kind: 'system' }
+    const botName = typeof input.botName === 'string' ? input.botName.trim() : ''
+    return botName ? { kind: 'bot', botId, botName } : { kind: 'bot', botId }
+  }
+  if (input.kind === 'user') {
+    return { kind: 'user' }
+  }
+  if (input.kind === 'system') {
+    const source = typeof input.source === 'string' ? input.source.trim() : ''
+    return source ? { kind: 'system', source } : { kind: 'system' }
+  }
+  return { kind: 'system' }
+}
+
+/** Format human-readable creator text for Background jobs UI and tool output. */
+export function formatJobCreatedBy(createdBy: JobCreatedBy | null | undefined): string {
+  const actor = normalizeJobCreatedBy(createdBy)
+  switch (actor.kind) {
+    case 'bot':
+      return `Created by ${actor.botName || actor.botId}`
+    case 'user':
+      return 'Created by you'
+    case 'system':
+      return actor.source ? `Created by system (${actor.source})` : 'Created by system'
+  }
+}
+
 export function isJobState(value: unknown): value is JobState {
   return value === 'queued' || value === 'running' || value === 'done' || value === 'failed' || value === 'cancelled'
 }
@@ -86,6 +162,7 @@ export interface JobRecord<TPayload = unknown, TResult = unknown> {
   result: TResult | null
   leaseUntil: number | null
   claimedBy: string | null
+  createdBy: JobCreatedBy
   createdAt: number
   updatedAt: number
 }
@@ -122,6 +199,8 @@ export interface JobSummary {
   /** Semantic tone for `resultSummary` (`warning`/`danger` when the job completed but its inner task failed). */
   resultTone: JobResultTone
   waitingReason: JobWaitingReason | null
+  /** Actor that created or triggered this job. */
+  createdBy: JobCreatedBy
   createdAt: number
   updatedAt: number
 }
@@ -132,7 +211,33 @@ export interface JobListOptions {
   kinds?: readonly string[]
   /** Whether to include internal job kinds (default `true` for backward compatibility). */
   includeInternal?: boolean
+  createdByKind?: JobCreatedByKind
+  createdByBotId?: string
   limit?: number
+}
+
+/** Query options for full-dataset search, filtering, sorting, and pagination over job summaries. */
+export interface JobQueryOptions {
+  search?: string
+  states?: readonly JobState[]
+  kinds?: readonly string[]
+  /** Whether to include internal job kinds (default `false` in bot queries). */
+  includeInternal?: boolean
+  createdByKind?: JobCreatedByKind
+  createdByBotId?: string
+  sortBy?: JobSortField
+  sortDir?: JobSortDirection
+  limit?: number
+  offset?: number
+}
+
+/** Paginated result from querying job summaries across the full matching dataset. */
+export interface JobQueryResult {
+  jobs: JobSummary[]
+  total: number
+  limit: number
+  offset: number
+  hasMore: boolean
 }
 
 /** Lifecycle transition types emitted by the background jobs service. */

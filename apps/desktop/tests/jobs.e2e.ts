@@ -662,4 +662,204 @@ describe('background jobs service and Background jobs view E2E', () => {
     await expect.poll(() => app!.page.locator('[data-testid="job-row"]').count()).toBe(6)
     expect(await app!.page.getByTestId('jobs-filter-all').innerText()).toContain('6')
   })
+
+  test('displays creator context for bot, user, system, and legacy jobs including long names and missing bots', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-jobs-creator-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    const dbPath = path.join(userDataDir, 'opengit.sqlite')
+
+    // Launch 1: initialize schema v9 and run a manual (user-triggered) workflow.
+    app = await launchApp({ userDataDir })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    await waitFor(() => existsSync(dbPath), (ok) => ok, 'opengit.sqlite to exist')
+
+    const wfRes = await page.evaluate(() =>
+      window.opengit.invoke<{ id: string }>('workflows.create', [
+        {
+          name: 'Manual User Workflow',
+          description: 'User-triggered workflow for creator check',
+          code: 'return { ok: true };',
+          enabled: true,
+        },
+      ]),
+    )
+    expect(wfRes.ok).toBe(true)
+    const wfId = wfRes.ok ? wfRes.value.id : ''
+
+    const runRes = await page.evaluate(
+      (id) => window.opengit.invoke<{ id: string }>('workflows.run', [id, {}]),
+      wfId,
+    )
+    expect(runRes.ok).toBe(true)
+    const runId = runRes.ok ? runRes.value.id : ''
+
+    await waitFor(
+      async () => {
+        const res = await page.evaluate(
+          (id) => window.opengit.invoke<{ run: { status: string } }>('workflows.getRun', [id]),
+          runId,
+        )
+        return res.ok ? res.value.run.status : null
+      },
+      (status) => status === 'succeeded',
+      'manual workflow run to succeed',
+      15_000,
+    )
+
+    await app.close()
+    app = null
+
+    // Seed bot (long name), deleted/nameless bot, system (with source), and legacy (NULL creator columns) jobs.
+    const now = Date.now()
+    const longBotName = 'Autonomous Release Coordinator Bot With An Extraordinarily Long Display Name'
+    const longBotJobId = generateUuidV7(now - 50)
+    const missingBotJobId = generateUuidV7(now - 40)
+    const systemJobId = generateUuidV7(now - 30)
+    const legacyBotJobId = generateUuidV7(now - 20)
+    const legacySystemJobId = generateUuidV7(now - 10)
+
+    const seed = openSqliteConnection(dbPath)
+    try {
+      const insertWithCreator = seed.prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, unique_key, scheduler_key, mutex_key,
+          state, priority, attempts, max_attempts, run_at,
+          started_at, finished_at, last_error, result,
+          lease_until, claimed_by,
+          created_by_kind, created_by_bot_id, created_by_name,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, NULL, NULL, 'done', 0, 1, 1, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?)
+      `)
+
+      insertWithCreator.run(
+        longBotJobId,
+        'test.work',
+        JSON.stringify({ target: 'Long bot name task', summary: 'Finished cleanly' }),
+        now - 50,
+        now - 50,
+        now - 49,
+        JSON.stringify({ summary: 'Finished cleanly' }),
+        'bot',
+        'bot-long-1',
+        longBotName,
+        now - 50,
+        now - 49,
+      )
+      insertWithCreator.run(
+        missingBotJobId,
+        'test.work',
+        JSON.stringify({ target: 'Deleted bot task', summary: 'Done before deletion' }),
+        now - 40,
+        now - 40,
+        now - 39,
+        JSON.stringify({ summary: 'Done before deletion' }),
+        'bot',
+        'bot-deleted-42',
+        null,
+        now - 40,
+        now - 39,
+      )
+      insertWithCreator.run(
+        systemJobId,
+        'test.work',
+        JSON.stringify({ target: 'Housekeeping task', summary: 'Pruned' }),
+        now - 30,
+        now - 30,
+        now - 29,
+        JSON.stringify({ summary: 'Pruned' }),
+        'system',
+        null,
+        'nightly-maintenance',
+        now - 30,
+        now - 29,
+      )
+      // Legacy bot.command row with NULL created_by_* columns (derives bot from payload).
+      insertWithCreator.run(
+        legacyBotJobId,
+        'bot.command',
+        JSON.stringify({ botId: 'bot-legacy-9', botName: 'Legacy Runner', command: 'echo legacy', cwd: '/tmp' }),
+        now - 20,
+        now - 20,
+        now - 19,
+        JSON.stringify({ status: 'exited', exitCode: 0, timedOut: false, durationMs: 5, outputBytes: 6, truncated: false, outputPreview: 'legacy', outputPath: null, summary: 'Exit 0 (5ms)' }),
+        null,
+        null,
+        null,
+        now - 20,
+        now - 19,
+      )
+      // Legacy generic row with NULL created_by_* columns and no botId (falls back to system).
+      insertWithCreator.run(
+        legacySystemJobId,
+        'test.work',
+        JSON.stringify({ target: 'Legacy generic task', summary: 'Old ok' }),
+        now - 10,
+        now - 10,
+        now - 9,
+        JSON.stringify({ summary: 'Old ok' }),
+        null,
+        null,
+        null,
+        now - 10,
+        now - 9,
+      )
+      seed.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+    } finally {
+      seed.close()
+    }
+
+    // Launch 2: open Background jobs and verify creator provenance across all rows.
+    app = await launchApp({
+      userDataDir,
+      env: { OPENGIT_TEST_JOBS_FIXTURE: '1' },
+    })
+    await app.page.getByTestId('welcome-view').waitFor()
+    await openBackgroundJobsView(app)
+
+    const p = app.page
+
+    // Long bot name row: displays truncated creator label + full tooltip with botId + expanded detail.
+    const longRow = p.locator(`[data-testid="job-row"][data-job-id="${longBotJobId}"]`)
+    await longRow.waitFor()
+    expect(await longRow.getAttribute('data-job-created-by-kind')).toBe('bot')
+    expect(await longRow.getByTestId('job-created-by').textContent()).toBe(`Created by ${longBotName}`)
+    expect(await longRow.getByTestId('job-created-by').getAttribute('data-tip')).toBe(
+      `Created by ${longBotName} (bot-long-1)`,
+    )
+    await longRow.locator('.og-jobs__row-main').click()
+    expect(await longRow.getByTestId('job-created-by-detail').textContent()).toBe(
+      `Created by ${longBotName} (bot-long-1)`,
+    )
+
+    // Missing/deleted bot with null botName falls back gracefully to botId.
+    const missingRow = p.locator(`[data-testid="job-row"][data-job-id="${missingBotJobId}"]`)
+    expect(await missingRow.getAttribute('data-job-created-by-kind')).toBe('bot')
+    expect(await missingRow.getByTestId('job-created-by').textContent()).toBe('Created by bot-deleted-42')
+
+    // System row with source displays "Created by system" and tooltip with source.
+    const systemRow = p.locator(`[data-testid="job-row"][data-job-id="${systemJobId}"]`)
+    expect(await systemRow.getAttribute('data-job-created-by-kind')).toBe('system')
+    expect(await systemRow.getByTestId('job-created-by').textContent()).toBe('Created by system')
+    expect(await systemRow.getByTestId('job-created-by').getAttribute('data-tip')).toBe(
+      'Created by system (nightly-maintenance)',
+    )
+
+    // Legacy bot.command row derives bot name from payload.
+    const legacyBotRow = p.locator(`[data-testid="job-row"][data-job-id="${legacyBotJobId}"]`)
+    expect(await legacyBotRow.getAttribute('data-job-created-by-kind')).toBe('bot')
+    expect(await legacyBotRow.getByTestId('job-created-by').textContent()).toBe('Created by Legacy Runner')
+
+    // Legacy generic row falls back to system.
+    const legacySysRow = p.locator(`[data-testid="job-row"][data-job-id="${legacySystemJobId}"]`)
+    expect(await legacySysRow.getAttribute('data-job-created-by-kind')).toBe('system')
+    expect(await legacySysRow.getByTestId('job-created-by').textContent()).toBe('Created by system')
+
+    // Toggle Show internal jobs ON to verify user-triggered workflow displays "Created by you".
+    await p.getByTestId('jobs-show-internal').click()
+    const wfRow = p.locator('[data-testid="job-row"][data-job-kind="workflow.advance"]').first()
+    await wfRow.waitFor()
+    expect(await wfRow.getAttribute('data-job-created-by-kind')).toBe('user')
+    expect(await wfRow.getByTestId('job-created-by').textContent()).toBe('Created by you')
+  })
 })

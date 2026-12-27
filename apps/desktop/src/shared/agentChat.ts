@@ -982,7 +982,28 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'run_in_background':
       return text('command')
     case 'cancel_background':
+    case 'get_job':
+    case 'cancel_job':
+    case 'retry_job':
       return text('jobId')
+    case 'list_jobs': {
+      const parts: string[] = []
+      const search = text('search').trim()
+      const createdByKind = text('createdByKind').trim()
+      const createdByBotId = text('createdByBotId').trim()
+      if (input.mineOnly === true) parts.push('mine')
+      if (Array.isArray(input.states) && input.states.length > 0) {
+        parts.push(input.states.filter((s): s is string => typeof s === 'string').join(','))
+      }
+      if (Array.isArray(input.kinds) && input.kinds.length > 0) {
+        parts.push(input.kinds.filter((k): k is string => typeof k === 'string').join(','))
+      }
+      if (createdByKind) parts.push(`by:${createdByKind}`)
+      if (createdByBotId) parts.push(`bot:${createdByBotId}`)
+      if (input.includeInternal === true) parts.push('+internal')
+      if (search) parts.push(`"${search}"`)
+      return parts.join(' · ') || 'all'
+    }
     case 'read':
     case 'write':
     case 'edit':
@@ -1251,6 +1272,10 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'wait_cli_agent':
     case 'stop_cli_agent':
     case 'remove_cli_worktree':
+    case 'list_jobs':
+    case 'get_job':
+    case 'cancel_job':
+    case 'retry_job':
       return undefined
     case 'start_cli_agent': {
       const task = (text('task') || text('prompt')).trim()

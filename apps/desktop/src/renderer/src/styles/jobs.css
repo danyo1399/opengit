@@ -265,6 +265,20 @@
   min-width: 0;
 }
 
+.og-jobs__creator {
+  flex: 0 1 auto;
+  max-width: 240px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.og-jobs__detail-meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
 .og-jobs__attempts {
   flex: none;
 }

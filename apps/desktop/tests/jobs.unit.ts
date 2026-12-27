@@ -161,6 +161,8 @@ describe('opengit.sqlite v3 -> v4 migration for jobs', () => {
       .map((row) => ({ name: String(row.name), sql: String(row.sql) }))
     expect(indexes.map((idx) => idx.name)).toEqual([
       'idx_jobs_claim',
+      'idx_jobs_created_by_bot',
+      'idx_jobs_created_by_kind',
       'idx_jobs_mutex_running',
       'idx_jobs_scheduler_queued',
       'idx_jobs_scheduler_running',
@@ -1261,5 +1263,151 @@ describe('jobs service: recovery, shutdown, cancellation, retention, unknown kin
     expect(okSlice.resultSummary).toBe('Slice ok')
     expect(okSlice.resultTone).toBe('default')
     expect(okUser.resultTone).toBe('default')
+  })
+
+  it('persists createdBy provenance on enqueue/schedule, derives legacy rows, enriches bot names, and filters/searches summaries', async () => {
+    const clock = createFakeClock(10_000)
+    const { db } = await openTestDb(clock.now)
+    const liveBotNames = new Map<string, string>([
+      ['bot-live', 'Live Ops Bot'],
+      ['bot-renamed', 'Renamed Bot'],
+    ])
+
+    const jobs = createJobsService({
+      db,
+      now: clock.now,
+      timers: clock.timers,
+      manual: true,
+      retention: { enabled: false },
+      resolveBotName: (botId) => liveBotNames.get(botId) ?? null,
+    })
+    closeables.push(() => jobs.shutdown())
+
+    jobs.register<{ secret?: string; target?: string; botId?: string }, { ok: boolean }>('demo.work', {
+      label: 'Demo work',
+      description: 'General work item',
+      describeTarget: (p) => p.target ?? null,
+      handler: async () => ({ ok: true }),
+    })
+    jobs.register<{ ownerBotId?: string }, { ok: boolean }>('custom.legacy', {
+      label: 'Custom legacy',
+      resolveCreatedBy: (p) => (p.ownerBotId ? { kind: 'bot', botId: p.ownerBotId } : null),
+      handler: async () => ({ ok: true }),
+    })
+    jobs.start()
+
+    // 1. Default createdBy is { kind: 'system' }
+    const defaultJob = jobs.enqueue('demo.work', { target: 'Default item', secret: 'ghp_superSecretToken12345678901234567890' }).job
+    expect(defaultJob.createdBy).toEqual({ kind: 'system' })
+
+    // 2. Explicit system with source, user, and bot creators persist cleanly.
+    const systemSourceJob = jobs.enqueue(
+      'demo.work',
+      { target: 'Startup check' },
+      { createdBy: { kind: 'system', source: 'startup' } },
+    ).job
+    expect(systemSourceJob.createdBy).toEqual({ kind: 'system', source: 'startup' })
+
+    const userJob = jobs.enqueue('demo.work', { target: 'Manual job' }, { createdBy: { kind: 'user' } }).job
+    expect(userJob.createdBy).toEqual({ kind: 'user' })
+
+    const botJob = jobs.enqueue(
+      'demo.work',
+      { target: 'Bot task' },
+      { createdBy: { kind: 'bot', botId: 'bot-renamed', botName: 'Old Bot Name' } },
+    ).job
+    // Live resolveBotName enriches renamed bot name while deleted bots keep stored botName.
+    expect(botJob.createdBy).toEqual({ kind: 'bot', botId: 'bot-renamed', botName: 'Renamed Bot' })
+
+    const deletedBotJob = jobs.enqueue(
+      'demo.work',
+      { target: 'Deleted bot task' },
+      { createdBy: { kind: 'bot', botId: 'bot-deleted', botName: 'Former Bot' } },
+    ).job
+    expect(deletedBotJob.createdBy).toEqual({ kind: 'bot', botId: 'bot-deleted', botName: 'Former Bot' })
+
+    const deletedBotNoNameJob = jobs.enqueue(
+      'demo.work',
+      { target: 'Nameless deleted bot task' },
+      { createdBy: { kind: 'bot', botId: 'bot-nameless' } },
+    ).job
+    expect(deletedBotNoNameJob.createdBy).toEqual({ kind: 'bot', botId: 'bot-nameless' })
+
+    // 3. schedule() persists createdBy on insert, preserves it on update when omitted, and updates when provided.
+    const sched1 = jobs.schedule(
+      'demo.work',
+      { target: 'Scheduled v1' },
+      { schedulerKey: 'sched:1', runAt: clock.now() + 1_000, createdBy: { kind: 'bot', botId: 'bot-live' } },
+    ).job
+    expect(sched1.createdBy).toEqual({ kind: 'bot', botId: 'bot-live', botName: 'Live Ops Bot' })
+
+    const sched2 = jobs.schedule(
+      'demo.work',
+      { target: 'Scheduled v2' },
+      { schedulerKey: 'sched:1', runAt: clock.now() + 2_000 },
+    ).job
+    expect(sched2.id).toBe(sched1.id)
+    expect(sched2.createdBy).toEqual({ kind: 'bot', botId: 'bot-live', botName: 'Live Ops Bot' })
+
+    const sched3 = jobs.schedule(
+      'demo.work',
+      { target: 'Scheduled v3' },
+      { schedulerKey: 'sched:1', runAt: clock.now() + 3_000, createdBy: { kind: 'user' } },
+    ).job
+    expect(sched3.createdBy).toEqual({ kind: 'user' })
+
+    // 4. Legacy rows (NULL created_by_* columns):
+    //    - custom handler resolveCreatedBy
+    //    - generic payload.botId / payload.botName derivation
+    //    - fallback to { kind: 'system' }
+    db.prepare(`
+      INSERT INTO jobs (
+        id, kind, payload, state, priority, attempts, max_attempts, run_at,
+        created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+      ) VALUES (?, ?, ?, 'done', 0, 1, 3, 1000, NULL, NULL, NULL, 1000, 1000)
+    `).run('legacy-custom', 'custom.legacy', JSON.stringify({ ownerBotId: 'bot-live' }))
+
+    db.prepare(`
+      INSERT INTO jobs (
+        id, kind, payload, state, priority, attempts, max_attempts, run_at,
+        created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+      ) VALUES (?, ?, ?, 'done', 0, 1, 3, 1000, NULL, NULL, NULL, 1000, 1000)
+    `).run('legacy-payload-bot', 'demo.work', JSON.stringify({ botId: 'bot-gone', botName: 'Legacy Helper', target: 'Legacy bot job' }))
+
+    db.prepare(`
+      INSERT INTO jobs (
+        id, kind, payload, state, priority, attempts, max_attempts, run_at,
+        created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+      ) VALUES (?, ?, ?, 'done', 0, 1, 3, 1000, NULL, NULL, NULL, 1000, 1000)
+    `).run('legacy-system', 'demo.work', JSON.stringify({ target: 'Legacy system job' }))
+
+    expect(jobs.getSummary('legacy-custom')?.createdBy).toEqual({
+      kind: 'bot',
+      botId: 'bot-live',
+      botName: 'Live Ops Bot',
+    })
+    expect(jobs.getSummary('legacy-payload-bot')?.createdBy).toEqual({
+      kind: 'bot',
+      botId: 'bot-gone',
+      botName: 'Legacy Helper',
+    })
+    expect(jobs.getSummary('legacy-system')?.createdBy).toEqual({ kind: 'system' })
+
+    // 5. Filtering by createdByKind / createdByBotId matches both persisted AND legacy rows.
+    const liveBotResults = jobs.querySummaries({ createdByBotId: 'bot-live', includeInternal: true })
+    expect(liveBotResults.jobs.map((j) => j.id)).toEqual(['legacy-custom'])
+
+    const userResults = jobs.querySummaries({ createdByKind: 'user', includeInternal: true })
+    expect(userResults.jobs.map((j) => j.id).sort()).toEqual([sched3.id, userJob.id].sort())
+
+    // 6. Safe search matches creator botName/botId and NEVER searches raw payload secrets.
+    const searchByCreator = jobs.querySummaries({ search: 'Renamed Bot', includeInternal: true })
+    expect(searchByCreator.jobs.map((j) => j.id)).toEqual([botJob.id])
+
+    const searchByBotId = jobs.querySummaries({ search: 'bot-nameless', includeInternal: true })
+    expect(searchByBotId.jobs.map((j) => j.id)).toEqual([deletedBotNoNameJob.id])
+
+    const searchSecret = jobs.querySummaries({ search: 'ghp_superSecretToken', includeInternal: true })
+    expect(searchSecret.total).toBe(0)
   })
 })

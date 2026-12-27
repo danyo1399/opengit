@@ -43,6 +43,7 @@ import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
 import { createBotBackgroundJobsService, type BotBackgroundJobsService } from './botBackgroundJobs'
+import { registerJobBotTools } from './botJobTools'
 import { createRoutineService, type RoutineService } from './botRoutines'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { BotToolRegistry } from './botToolRegistry'
@@ -232,6 +233,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   // Initialize durable queues before feature services so they can register consumers
   // in phase 1 before `queues.start()` launches recovery and worker loops in phase 2.
+  let botsRef: ReturnType<typeof createBotsApi> | null = null
   const queues = createQueuesService({
     sharedDb: sharedOpengitDb,
     eventBus: events,
@@ -239,6 +241,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const jobs = createJobsService({
     sharedDb: sharedOpengitDb,
     eventBus: events,
+    resolveBotName: (botId) => botsRef?.getBotContext(botId)?.botName ?? null,
     onChanged: (payload) => events.publish('job.list', payload),
   })
   const testJobsLog = process.env.OPENGIT_TEST_JOBS_LOG
@@ -471,7 +474,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       },
     },
   })
-  let botsRef: ReturnType<typeof createBotsApi> | null = null
   const mcp = createMcpService({
     dataDir: () => activeProfileDataDir(),
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
@@ -585,6 +587,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   botBackgroundJobsRef = botBackgroundJobs
   botBackgroundJobs.registerTools(toolCatalog)
+  registerJobBotTools(toolCatalog, { jobs })
   botBackgroundJobs.register()
   const unsubWorktreeRemovedForBgJobs = events.subscribe('worktree.removed', (payload) => {
     botBackgroundJobs.cancelJobsForWorktree(payload.worktreePath)

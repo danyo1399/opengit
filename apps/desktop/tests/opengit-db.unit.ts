@@ -91,13 +91,13 @@ describe('shared/uuid UUIDv7', () => {
 })
 
 describe('main/db/opengitDb schema & migration integration', () => {
-  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v8', async () => {
+  it('creates event_streams, events, event_cursors, cli_agents, cli_agent_messages, cli_agent_sync_state, queue_messages, jobs, workflows tables, and required indexes via migrateDatabase() v9', async () => {
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'opengit.sqlite')
     const handle = openOpengitDb(dbPath)
     closeables.push(() => handle.close())
 
-    expect(OPENGIT_SCHEMA_VERSION).toBe(8)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(9)
     expect(handle.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
     expect(handle.getJournalMode()).toBe('wal')
 
@@ -138,6 +138,8 @@ describe('main/db/opengitDb schema & migration integration', () => {
       'idx_events_stream_seq',
       'idx_events_type_seq',
       'idx_jobs_claim',
+      'idx_jobs_created_by_bot',
+      'idx_jobs_created_by_kind',
       'idx_jobs_mutex_running',
       'idx_jobs_scheduler_queued',
       'idx_jobs_scheduler_running',
@@ -341,6 +343,76 @@ describe('main/db/opengitDb schema & migration integration', () => {
     expect(db.getSyncState(agentId)?.parserVersion).toBe(0)
     db.upsertSyncState({ ...migratedSync!, parserVersion: null, updatedAt: 5000 })
     expect(db.getSyncState(agentId)?.parserVersion).toBeNull()
+  })
+
+  it('migrates v8 -> v9 adding nullable createdBy provenance columns and indexes to jobs while preserving existing rows', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+
+    // Seed a genuine v8 database with existing jobs rows (no created_by_* columns yet).
+    const v8Migrations = OPENGIT_MIGRATIONS.filter((m) => m.version <= 8)
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      filePath: dbPath,
+      migrations: v8Migrations,
+      maxKnownVersion: 8,
+    })
+    expect(getUserVersion(raw)).toBe(8)
+    const legacyCols = raw
+      .prepare('PRAGMA table_info(jobs)')
+      .all()
+      .map((c) => String(c.name))
+    expect(legacyCols).not.toContain('created_by_kind')
+    expect(legacyCols).not.toContain('created_by_bot_id')
+    expect(legacyCols).not.toContain('created_by_name')
+
+    const legacyJobId = generateUuidV7(5_000)
+    raw
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, unique_key, scheduler_key, mutex_key,
+          state, priority, attempts, max_attempts, run_at,
+          started_at, finished_at, last_error, result,
+          lease_until, claimed_by, created_at, updated_at
+        ) VALUES (?, 'bot.command', ?, 'u:legacy', NULL, NULL, 'done', 0, 1, 1, 5000, 5000, 5100, NULL, '{"summary":"ok"}', NULL, NULL, 5000, 5100)
+      `)
+      .run(legacyJobId, JSON.stringify({ botId: 'bot-legacy', botName: 'Legacy Bot', command: 'echo hi', cwd: '/tmp' }))
+    raw.close()
+
+    // Upgrade v8 -> v9 via openOpengitDb.
+    const db = openOpengitDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(OPENGIT_SCHEMA_VERSION)
+    expect(OPENGIT_SCHEMA_VERSION).toBeGreaterThanOrEqual(9)
+
+    const migratedRow = db.rawDb.prepare('SELECT * FROM jobs WHERE id = ?').get(legacyJobId) as Record<string, unknown>
+    expect(migratedRow).toBeTruthy()
+    expect(migratedRow.kind).toBe('bot.command')
+    expect(migratedRow.unique_key).toBe('u:legacy')
+    expect(migratedRow.created_by_kind).toBeNull()
+    expect(migratedRow.created_by_bot_id).toBeNull()
+    expect(migratedRow.created_by_name).toBeNull()
+
+    const indexes = db.rawDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs' AND name LIKE 'idx_jobs_%' ORDER BY name ASC")
+      .all()
+      .map((r) => String(r.name))
+    expect(indexes).toContain('idx_jobs_created_by_kind')
+    expect(indexes).toContain('idx_jobs_created_by_bot')
+
+    // CHECK constraint rejects invalid created_by_kind values.
+    expect(() =>
+      db.rawDb
+        .prepare(`
+          INSERT INTO jobs (
+            id, kind, payload, state, priority, attempts, max_attempts, run_at,
+            created_by_kind, created_at, updated_at
+          ) VALUES ('bad-kind', 'demo', '{}', 'queued', 0, 0, 3, 1000, 'invalid', 1000, 1000)
+        `)
+        .run(),
+    ).toThrow(/CHECK constraint failed/i)
   })
 })
 

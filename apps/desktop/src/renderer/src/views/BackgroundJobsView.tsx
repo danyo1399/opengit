@@ -4,7 +4,13 @@
  */
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Clock, Layers, RefreshCw, RotateCcw, XCircle } from 'lucide-react'
-import { isTerminalJobState, type JobSummary, type JobWaitingReason } from '@shared/jobs'
+import {
+  isTerminalJobState,
+  normalizeJobCreatedBy,
+  type JobCreatedByKind,
+  type JobSummary,
+  type JobWaitingReason,
+} from '@shared/jobs'
 import { useJobs, type JobFilterChip } from '@renderer/state/jobsStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Toggle } from '@renderer/ui/Field'
@@ -48,6 +54,31 @@ function formatWaitingReason(reason: JobWaitingReason | null): string | null {
       return `waiting on ${reason.key} (${reason.limit} running)`
     case 'unknown-kind':
       return `unregistered kind (${reason.kind})`
+  }
+}
+
+function formatCreatorDisplay(createdBy: JobSummary['createdBy']): {
+  text: string
+  tip: string
+  kind: JobCreatedByKind
+  botId?: string
+} {
+  const actor = normalizeJobCreatedBy(createdBy)
+  switch (actor.kind) {
+    case 'bot': {
+      const displayName = actor.botName || actor.botId
+      const text = `Created by ${displayName}`
+      const tip =
+        actor.botName && actor.botName !== actor.botId ? `Created by ${actor.botName} (${actor.botId})` : text
+      return { text, tip, kind: 'bot', botId: actor.botId }
+    }
+    case 'user':
+      return { text: 'Created by you', tip: 'Created by you', kind: 'user' }
+    case 'system': {
+      const text = 'Created by system'
+      const tip = actor.source ? `Created by system (${actor.source})` : text
+      return { text, tip, kind: 'system' }
+    }
   }
 }
 
@@ -110,6 +141,7 @@ function JobRow({
   const [expanded, setExpanded] = useState(false)
   const waitingText = job.state === 'queued' ? formatWaitingReason(job.waitingReason) : null
   const timing = formatTiming(job, now)
+  const creator = formatCreatorDisplay(job.createdBy)
   const canCancel = job.state === 'queued' || job.state === 'running'
   const canRetry = isTerminalJobState(job.state)
   const hasDetail = Boolean(job.lastError || job.resultSummary)
@@ -129,6 +161,8 @@ function JobRow({
       data-job-kind={job.kind}
       data-job-internal={job.internal ? 'true' : 'false'}
       data-job-result-tone={resultTone}
+      data-job-created-by-kind={creator.kind}
+      data-job-created-by-bot-id={creator.botId}
     >
       <div
         className="og-jobs__row-main"
@@ -168,6 +202,14 @@ function JobRow({
             </div>
           )}
           <div className="og-jobs__meta-line">
+            <span
+              className={cx('og-jobs__creator og-truncate', `og-jobs__creator--${creator.kind}`)}
+              data-testid="job-created-by"
+              data-created-by-kind={creator.kind}
+              data-tip={creator.tip}
+            >
+              {creator.text}
+            </span>
             <span className="og-jobs__attempts mono" data-testid="job-attempts">
               Attempt {job.attempts}/{job.maxAttempts}
             </span>
@@ -234,6 +276,9 @@ function JobRow({
 
       {expanded && hasDetail && (
         <div className="og-jobs__details">
+          <div className="og-jobs__detail-meta selectable" data-testid="job-created-by-detail">
+            {creator.tip}
+          </div>
           {job.resultSummary && (
             <pre
               className={cx(

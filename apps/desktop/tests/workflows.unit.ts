@@ -33,6 +33,7 @@ import {
   createWorkflowsService,
   formatWorkflowAdvanceResult,
   formatWorkflowAdvanceTarget,
+  resolveWorkflowAdvanceCreatedBy,
   shortWorkflowRunSuffix,
   type CreateWorkflowsServiceOptions,
   type WorkflowAdvanceJobPayload,
@@ -1474,5 +1475,133 @@ describe('Dogfooding: Assign to Agent system workflow parity', () => {
     expect(formatWorkflowAdvanceResult({ status: 'missing', skipped: true })).toBe('Skipped (run not found)')
     expect(formatWorkflowAdvanceResult({ status: 'succeeded' })).toBe('Workflow succeeded')
     expect(formatWorkflowAdvanceTarget({ runId: legacyMissingId })).toBe('Workflow run · …c62c7f57')
+  })
+
+  it('attributes workflow.advance createdBy by precedence (trigger.actorBotId > runAsBotId > bot author > user > system) and resolves legacy rows', async () => {
+    const h = await createTestHarness({
+      resolveBotContext: (botId) =>
+        botId === 'bot-1' ? { botId: 'bot-1', botName: 'Helper Bot', homeDir: '/tmp/bot-1' } : null,
+    })
+
+    const names: Record<string, string> = {
+      'bot-actor': 'Actor Bot',
+      'bot-runas': 'RunAs Bot',
+      'bot-author': 'Author Bot',
+    }
+    const resolveName = (id: string) => names[id] ?? null
+
+    // 1. trigger.actorBotId beats runAsBotId and author_bot_id
+    expect(
+      resolveWorkflowAdvanceCreatedBy(
+        { trigger: { kind: 'bot', actorBotId: 'bot-actor' }, runAsBotId: 'bot-runas' },
+        { authorKind: 'bot', authorBotId: 'bot-author' },
+        resolveName,
+      ),
+    ).toEqual({ kind: 'bot', botId: 'bot-actor', botName: 'Actor Bot' })
+
+    // 2. runAsBotId beats author_bot_id and manual trigger
+    expect(
+      resolveWorkflowAdvanceCreatedBy(
+        { trigger: { kind: 'manual' }, runAsBotId: 'bot-runas' },
+        { authorKind: 'bot', authorBotId: 'bot-author' },
+        resolveName,
+      ),
+    ).toEqual({ kind: 'bot', botId: 'bot-runas', botName: 'RunAs Bot' })
+
+    // 3. bot workflow author beats manual trigger when actorBotId & runAsBotId absent
+    expect(
+      resolveWorkflowAdvanceCreatedBy(
+        { trigger: { kind: 'manual' }, runAsBotId: null },
+        { authorKind: 'bot', authorBotId: 'bot-author' },
+        resolveName,
+      ),
+    ).toEqual({ kind: 'bot', botId: 'bot-author', botName: 'Author Bot' })
+
+    // 4. manual / action / rerun triggers without bot attribution -> user
+    for (const kind of ['manual', 'action', 'rerun'] as const) {
+      expect(
+        resolveWorkflowAdvanceCreatedBy(
+          { trigger: { kind }, runAsBotId: null },
+          { authorKind: 'user', authorBotId: null },
+          resolveName,
+        ),
+      ).toEqual({ kind: 'user' })
+    }
+
+    // 5. Fallback when no bot or manual/action/rerun trigger -> system
+    expect(
+      resolveWorkflowAdvanceCreatedBy(
+        { trigger: { kind: 'bot' }, runAsBotId: null },
+        { authorKind: 'system', authorBotId: null },
+        resolveName,
+      ),
+    ).toEqual({ kind: 'system' })
+
+    // End-to-end persisted workflow.advance createdBy checks through WorkflowsService + JobsService.
+    const userWf = await h.workflows.api.create({
+      name: 'User Workflow',
+      code: 'return { ok: true };',
+      enabled: true,
+      authorKind: 'user',
+    })
+    const manualRun = await h.workflows.api.run(userWf.id, {})
+    const botTriggeredRun = await h.workflows.api.run(userWf.id, {}, {
+      trigger: { kind: 'bot', actorBotId: 'bot-1' },
+    })
+
+    const botAuthoredWf = await h.workflows.api.create({
+      name: 'Bot Authored Workflow',
+      code: 'return { ok: true };',
+      enabled: true,
+      authorKind: 'bot',
+      authorBotId: 'bot-1',
+      runAsBotId: null,
+    })
+    const botAuthorRun = await h.workflows.api.run(botAuthoredWf.id, {}, { trigger: { kind: 'manual' } })
+
+    const runAsWf = await h.workflows.api.create({
+      name: 'RunAs Workflow',
+      code: 'return { ok: true };',
+      enabled: true,
+      authorKind: 'user',
+      runAsBotId: 'bot-1',
+    })
+    const runAsRun = await h.workflows.api.run(runAsWf.id, {}, { trigger: { kind: 'manual' } })
+
+    await h.pumpAll()
+
+    const summaries = h.jobs.listSummaries({ includeInternal: true })
+    const byRunId = (runId: string) => summaries.find((s) => s.mutexKey === `workflow.run:${runId}`)!
+
+    expect(byRunId(manualRun.id).createdBy).toEqual({ kind: 'user' })
+    expect(byRunId(botTriggeredRun.id).createdBy).toEqual({ kind: 'bot', botId: 'bot-1', botName: 'Helper Bot' })
+    expect(byRunId(botAuthorRun.id).createdBy).toEqual({ kind: 'bot', botId: 'bot-1', botName: 'Helper Bot' })
+    expect(byRunId(runAsRun.id).createdBy).toEqual({ kind: 'bot', botId: 'bot-1', botName: 'Helper Bot' })
+
+    // Legacy workflow.advance row (NULL created_by_* columns) derives createdBy from workflow_runs/workflows.
+    h.dbHandle.rawDb
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, state, priority, attempts, max_attempts, run_at,
+          created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+        ) VALUES ('legacy-wf-bot', ?, ?, 'done', 0, 1, 3, 1, NULL, NULL, NULL, 1, 2)
+      `)
+      .run(WORKFLOW_ADVANCE_JOB_KIND, JSON.stringify({ runId: botTriggeredRun.id }))
+
+    h.dbHandle.rawDb
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, state, priority, attempts, max_attempts, run_at,
+          created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+        ) VALUES ('legacy-wf-user', ?, ?, 'done', 0, 1, 3, 1, NULL, NULL, NULL, 1, 2)
+      `)
+      .run(WORKFLOW_ADVANCE_JOB_KIND, JSON.stringify({ runId: manualRun.id }))
+
+    expect(h.jobs.getSummary('legacy-wf-bot')?.createdBy).toEqual({
+      kind: 'bot',
+      botId: 'bot-1',
+      botName: 'Helper Bot',
+    })
+    expect(h.jobs.getSummary('legacy-wf-user')?.createdBy).toEqual({ kind: 'user' })
   })
 })

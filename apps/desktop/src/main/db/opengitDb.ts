@@ -30,7 +30,7 @@ import { migrateDatabase, type Migration, type MigratorOptions } from './migrato
 import { openManagedDatabase, type ManagedDatabaseDegradedState, type OpenManagedDatabaseOptions } from './recovery'
 import { configureSqliteConnection, getUserVersion, openSqliteConnection, withTransaction, type SqliteDatabase } from './sqlite'
 
-export const OPENGIT_SCHEMA_VERSION = 8
+export const OPENGIT_SCHEMA_VERSION = 9
 
 /**
  * Forward-only schema migrations for `opengit.sqlite`.
@@ -332,6 +332,32 @@ export const OPENGIT_MIGRATIONS: readonly Migration[] = [
       if (!hasParserVersion) {
         db.exec('ALTER TABLE cli_agent_sync_state ADD COLUMN parser_version INTEGER;')
       }
+    },
+  },
+  {
+    version: 9,
+    description: 'Add createdBy provenance columns and indexes to jobs table',
+    up({ db }) {
+      const columns = db.prepare('PRAGMA table_info(jobs)').all()
+      const colNames = new Set(columns.map((col) => String(col.name)))
+      if (!colNames.has('created_by_kind')) {
+        db.exec(
+          "ALTER TABLE jobs ADD COLUMN created_by_kind TEXT CHECK (created_by_kind IS NULL OR created_by_kind IN ('bot', 'user', 'system'));",
+        )
+      }
+      if (!colNames.has('created_by_bot_id')) {
+        db.exec('ALTER TABLE jobs ADD COLUMN created_by_bot_id TEXT;')
+      }
+      if (!colNames.has('created_by_name')) {
+        db.exec('ALTER TABLE jobs ADD COLUMN created_by_name TEXT;')
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_jobs_created_by_kind
+          ON jobs(created_by_kind);
+        CREATE INDEX IF NOT EXISTS idx_jobs_created_by_bot
+          ON jobs(created_by_bot_id)
+          WHERE created_by_bot_id IS NOT NULL;
+      `)
     },
   },
 ]

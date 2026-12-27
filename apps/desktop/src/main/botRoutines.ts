@@ -279,11 +279,17 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       ...(params.previousError ? { previousError: params.previousError } : {}),
       ...(params.previousSummary ? { previousSummary: params.previousSummary } : {}),
     }
+    const db = options.getDb()
+    const resolvedBotName = options.bots.getBotName?.(routine.botId) ?? db?.getBot(routine.botId)?.name ?? undefined
+    const trimmedBotName = resolvedBotName?.trim() || undefined
     options.jobs.schedule<RoutineFireJobPayload>(ROUTINE_FIRE_JOB_KIND, payload, {
       schedulerKey: routineSchedulerKey(routine.id),
       mutexKey: routineMutexKey(routine.id),
       runAt: Math.floor(params.runAt),
       maxAttempts: 3,
+      createdBy: trimmedBotName
+        ? { kind: 'bot', botId: routine.botId, botName: trimmedBotName }
+        : { kind: 'bot', botId: routine.botId },
     })
   }
 
@@ -658,6 +664,14 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           return `Dispatched (${result.runId})`
         }
         return 'Done'
+      },
+      resolveCreatedBy: (payload) => {
+        const db = options.getDb()
+        const routine = payload?.routineId ? db?.getRoutine(payload.routineId) : null
+        const botId = (routine?.botId ?? payload?.botId ?? '').trim()
+        if (!botId) return null
+        const resolvedName = (options.bots.getBotName?.(botId) ?? db?.getBot(botId)?.name ?? '').trim()
+        return resolvedName ? { kind: 'bot', botId, botName: resolvedName } : { kind: 'bot', botId }
       },
       handler: async (payload) => {
         const db = options.getDb()

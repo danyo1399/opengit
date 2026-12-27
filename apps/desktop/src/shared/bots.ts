@@ -1605,7 +1605,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repositories, PRs, issues, actions, and durable workflows (`list_repositories` finds repo paths; bot-authored workflows/actions start disabled until enabled).',
+      '- OpenGit tools cover repositories, PRs, issues, actions, workflows, and background jobs (`list_repositories` finds repos; bot workflows/actions start disabled; `list_jobs`/`get_job`/`cancel_job`/`retry_job` manage non-internal jobs).',
     ].join('\n'),
   )
   sections.push(

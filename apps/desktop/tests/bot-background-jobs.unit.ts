@@ -1014,4 +1014,63 @@ describe('bot background tool execution (issue #130)', () => {
     expect(stats.queued).toBe(0)
     expect(stats.claimed).toBe(0)
   })
+
+  it('persists createdBy bot provenance on bot.command jobs and derives legacy bot.command rows', async () => {
+    const dir = await makeTempDir('opengit-bot-bg-createdby-')
+    const dbHandle = openOpengitDb(path.join(dir, 'opengit.sqlite'))
+    const queues = createQueuesService({ db: dbHandle.rawDb, manual: true, retention: { enabled: false } })
+    const jobs = createJobsService({ db: dbHandle.rawDb, manual: true, retention: { enabled: false } })
+    const registry = new BotToolRegistry()
+    const bg = createBotBackgroundJobsService({
+      jobs,
+      queues,
+      getBotContext: (botId) => (botId === 'bot-owner' ? { botId, botName: 'Owner Bot', homeDir: dir } : null),
+      deliverWake: async () => ({ status: 'delivered' }),
+    })
+    bg.register()
+    bg.registerTools(registry)
+    jobs.start()
+
+    cleanups.push(() => {
+      bg.shutdown()
+      jobs.shutdown()
+      queues.shutdown()
+      dbHandle.close()
+    })
+
+    const res = await registry.executeTool(
+      'run_in_background',
+      { command: 'echo hello' },
+      {
+        botId: 'bot-owner',
+        botName: 'Owner Bot',
+        homeDir: dir,
+        profileIdentity: defaultBotProfileIdentity(),
+        emit: () => undefined,
+      },
+    )
+    expect(res.isError).toBeFalsy()
+    const jobId = (res.details as { jobId: string }).jobId
+    expect(jobs.get(jobId)?.createdBy).toEqual({ kind: 'bot', botId: 'bot-owner', botName: 'Owner Bot' })
+    expect(jobs.getSummary(jobId)?.createdBy).toEqual({ kind: 'bot', botId: 'bot-owner', botName: 'Owner Bot' })
+
+    // Legacy bot.command row with NULL created_by_* columns derives createdBy from payload.
+    dbHandle.rawDb
+      .prepare(`
+        INSERT INTO jobs (
+          id, kind, payload, state, priority, attempts, max_attempts, run_at,
+          created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+        ) VALUES ('legacy-bot-cmd', ?, ?, 'done', 0, 1, 1, 1000, NULL, NULL, NULL, 1000, 1000)
+      `)
+      .run(
+        BOT_COMMAND_JOB_KIND,
+        JSON.stringify({ botId: 'bot-gone', botName: 'Deleted Runner', command: 'ls', cwd: dir, timeoutMs: 5000 }),
+      )
+
+    expect(jobs.getSummary('legacy-bot-cmd')?.createdBy).toEqual({
+      kind: 'bot',
+      botId: 'bot-gone',
+      botName: 'Deleted Runner',
+    })
+  })
 })

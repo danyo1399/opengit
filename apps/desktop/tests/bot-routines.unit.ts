@@ -1120,6 +1120,31 @@ describe('BotsManager integration: no bot-to-bot budget consumption & bot-list p
       const list = await bots.api.list()
       const summary = list.bots.find((b) => b.id === bot.id)!
       expect(summary.lastMessage).toBe('Routine result: all checks green!')
+
+      // Scheduled routine.fire jobs persist createdBy pointing to the routine's owning bot.
+      const routineJobs = jobs.listSummaries({ kinds: ['routine.fire'] })
+      expect(routineJobs.length).toBeGreaterThan(0)
+      expect(routineJobs[0].createdBy).toEqual({
+        kind: 'bot',
+        botId: bot.id,
+        botName: 'Watcher',
+      })
+
+      // Legacy routine.fire row with NULL created_by_* columns derives owning bot.
+      opengitDb.rawDb
+        .prepare(`
+          INSERT INTO jobs (
+            id, kind, payload, state, priority, attempts, max_attempts, run_at,
+            created_by_kind, created_by_bot_id, created_by_name, created_at, updated_at
+          ) VALUES ('legacy-routine-fire', 'routine.fire', ?, 'done', 0, 1, 3, 1000, NULL, NULL, NULL, 1000, 1000)
+        `)
+        .run(JSON.stringify({ routineId: routine.id, botId: bot.id, scheduledFor: 1000, attempt: 1 }))
+
+      expect(jobs.getSummary('legacy-routine-fire')?.createdBy).toEqual({
+        kind: 'bot',
+        botId: bot.id,
+        botName: 'Watcher',
+      })
     } finally {
       bots.shutdown()
       jobs.shutdown()

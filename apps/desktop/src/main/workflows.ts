@@ -18,6 +18,7 @@ import {
   type EventTopic,
 } from '../shared/events'
 import { generateUuidV7 } from '../shared/uuid'
+import type { JobCreatedBy } from '../shared/jobs'
 import {
   isTerminalWorkflowRunStatus,
   isWorkflowAuthorKind,
@@ -195,6 +196,44 @@ export function formatWorkflowAdvanceTarget(
   if (suffix) parts.push(suffix)
 
   return parts.join(' · ')
+}
+
+/**
+ * Resolve `createdBy` attribution for a `workflow.advance` background job:
+ * 1. `trigger.actorBotId` when present
+ * 2. `run.runAsBotId` when present
+ * 3. Bot workflow author (`workflow.authorKind === 'bot'` -> `workflow.authorBotId`)
+ * 4. `user` for manual/action/rerun runs
+ * 5. `system` fallback
+ */
+export function resolveWorkflowAdvanceCreatedBy(
+  run: Pick<WorkflowRunRecord, 'trigger' | 'runAsBotId'> | null | undefined,
+  workflow: Pick<WorkflowRecord, 'authorKind' | 'authorBotId'> | null | undefined,
+  resolveBotName?: (botId: string) => string | null | undefined,
+): JobCreatedBy {
+  const toBotActor = (botId: string): JobCreatedBy => {
+    const trimmedId = botId.trim()
+    const rawName = resolveBotName?.(trimmedId)
+    const botName = typeof rawName === 'string' && rawName.trim() ? sanitizeDisplayText(rawName, 120) : undefined
+    return botName ? { kind: 'bot', botId: trimmedId, botName } : { kind: 'bot', botId: trimmedId }
+  }
+
+  const actorBotId = typeof run?.trigger?.actorBotId === 'string' ? run.trigger.actorBotId.trim() : ''
+  if (actorBotId) return toBotActor(actorBotId)
+
+  const runAsBotId = typeof run?.runAsBotId === 'string' ? run.runAsBotId.trim() : ''
+  if (runAsBotId) return toBotActor(runAsBotId)
+
+  const authorBotId =
+    workflow?.authorKind === 'bot' && typeof workflow.authorBotId === 'string' ? workflow.authorBotId.trim() : ''
+  if (authorBotId) return toBotActor(authorBotId)
+
+  const triggerKind = run?.trigger?.kind
+  if (triggerKind === 'manual' || triggerKind === 'action' || triggerKind === 'rerun') {
+    return { kind: 'user' }
+  }
+
+  return { kind: 'system' }
 }
 
 /** Format a readable outcome summary for a `workflow.advance` job result (redacting any failure text). */
@@ -571,7 +610,13 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
     try {
       const db = tryGetDb()
       const run = db ? loadRunRow(db, runId) : null
+      const workflow = db && run ? loadWorkflowRow(db, run.workflowId) : null
       const payload = buildWorkflowAdvancePayload(runId, run)
+      const createdBy = resolveWorkflowAdvanceCreatedBy(
+        run,
+        workflow,
+        (botId) => options.resolveBotContext?.(botId)?.botName ?? null,
+      )
       options.jobs.schedule(
         WORKFLOW_ADVANCE_JOB_KIND,
         payload,
@@ -580,6 +625,7 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
           mutexKey: `workflow.run:${runId}`,
           runAt: now(),
           maxAttempts: 3,
+          createdBy,
         },
       )
     } catch (error) {
@@ -1935,6 +1981,20 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
             return 'warning'
           }
           return 'default'
+        },
+        resolveCreatedBy: (payload) => {
+          const runId = typeof payload?.runId === 'string' ? payload.runId.trim() : ''
+          if (!runId) return null
+          const db = tryGetDb()
+          if (!db) return null
+          const run = loadRunRow(db, runId)
+          if (!run) return null
+          const workflow = loadWorkflowRow(db, run.workflowId)
+          return resolveWorkflowAdvanceCreatedBy(
+            run,
+            workflow,
+            (botId) => options.resolveBotContext?.(botId)?.botName ?? null,
+          )
         },
         handler: async (payload, ctx) => executeAdvanceJob(payload, ctx.signal),
       })

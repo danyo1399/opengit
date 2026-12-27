@@ -1212,6 +1212,15 @@ export function createBotBackgroundJobsService(
         const parsed = parseBotCommandResult(result)
         return parsed?.summary || null
       },
+      resolveCreatedBy: (payload) => {
+        if (!isBotCommandPayload(payload)) return null
+        const botId = payload.botId.trim()
+        if (!botId) return null
+        const liveName = options.getBotContext(botId)?.botName?.trim()
+        const storedName = payload.botName?.trim()
+        const botName = liveName || storedName || undefined
+        return botName ? { kind: 'bot', botId, botName } : { kind: 'bot', botId }
+      },
       handler: async (payload, ctx) => {
         if (!isBotCommandPayload(payload)) {
           throw new NonRetryableJobError('Invalid bot.command job payload.')
@@ -1340,6 +1349,11 @@ export function createBotBackgroundJobsService(
     try {
       const { job } = options.jobs.enqueue(BOT_COMMAND_JOB_KIND, payload, {
         maxAttempts: 1,
+        createdBy: {
+          kind: 'bot',
+          botId: input.botId,
+          ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
+        },
       })
       return {
         ok: true,

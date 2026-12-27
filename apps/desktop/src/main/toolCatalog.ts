@@ -35,6 +35,7 @@ export const BOT_TOOL_CATEGORIES = [
   'retrieval',
   'communication',
   'routines',
+  'jobs',
   'opengit-read',
   'opengit-action',
   'agent-management',
@@ -192,6 +193,7 @@ export const DEFAULT_CATEGORY_APPROVAL: Readonly<Record<BotToolCategory, BotTool
   retrieval: 'none',
   communication: 'none',
   routines: 'none',
+  jobs: 'none',
   'opengit-read': 'none',
   'opengit-action': 'none',
   'agent-management': 'none',
@@ -213,6 +215,7 @@ export function defaultScopeForCategory(category: BotToolCategory): ToolScope {
     case 'retrieval':
     case 'communication':
     case 'routines':
+    case 'jobs':
     case 'agent-management':
     case 'mcp':
       return 'bot'
@@ -227,6 +230,7 @@ export function isBotToolMutating(tool: Pick<CatalogTool, 'name' | 'category' | 
   if (typeof tool.mutating === 'boolean') return tool.mutating
   switch (tool.category) {
     case 'routines':
+    case 'jobs':
     case 'opengit-action':
     case 'agent-management':
     case 'cli-agents':
@@ -251,6 +255,7 @@ export function isBotToolReadOnlySafe(
       return true
     case 'communication':
     case 'routines':
+    case 'jobs':
       return !isBotToolMutating(tool)
     case 'sandbox':
       return !isBotToolMutating(tool)
@@ -641,6 +646,7 @@ export class ToolCatalog {
       tool.category === 'sandbox' ||
       tool.category === 'mcp' ||
       tool.category === 'routines' ||
+      tool.category === 'jobs' ||
       isSandboxToolName(name) ||
       isMcpToolName(name)
         ? false
