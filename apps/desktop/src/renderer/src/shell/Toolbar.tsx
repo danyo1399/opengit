@@ -229,7 +229,10 @@ export function Toolbar() {
   const botsOpen = useBots((state) => state.paneOpen)
   const bots = useBots((state) => state.bots)
   const hasBusyBot = bots.some((bot) => bot.busy)
-  const unreadBotsCount = bots.reduce((total, bot) => total + (bot.unread > 0 ? bot.unread : 0), 0)
+  const unreadBotsCount = bots.reduce(
+    (total, bot) => total + (bot.parentBotId === null && bot.unread > 0 ? bot.unread : 0),
+    0,
+  )
   const hasUnreadBot = unreadBotsCount > 0
   const botsBadge = hasBusyBot ? 'busy' : hasUnreadBot ? 'unread' : undefined
   const head = useRepo((state) => state.status?.head)

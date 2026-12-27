@@ -515,7 +515,8 @@ export function evaluateRegisteredToolPolicy(
   }
 
   if (entry.category === 'communication') {
-    const limits = entry.name !== 'notify_user' ? options.communicationLimits : undefined
+    const limits =
+      entry.name !== 'notify_user' && entry.name !== 'read_channel' ? options.communicationLimits : undefined
     if (limits) {
       const maxDepth = limits.maxDepth ?? DEFAULT_COMMUNICATION_MAX_DEPTH
       if (typeof limits.depth === 'number' && limits.depth >= maxDepth) {

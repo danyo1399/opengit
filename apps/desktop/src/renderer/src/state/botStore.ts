@@ -581,15 +581,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
               newestSeq: combined.length > 0 ? combined[combined.length - 1].seq : detail.newestSeq,
             }
           }
-          const prevViewed = state.channelLastViewedSeqById[channelId] ?? 0
           return {
             channelsById: { ...state.channelsById, [channelId]: mergedDetail },
             channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
             channelErrorById: { ...state.channelErrorById, [channelId]: null },
-            channelLastViewedSeqById: {
-              ...state.channelLastViewedSeqById,
-              [channelId]: Math.max(prevViewed, detail.latestSeq),
-            },
           }
         })
         return detail

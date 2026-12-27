@@ -36,7 +36,8 @@ import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/bo
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
 import { createEventBus } from '../src/main/events'
-import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { BotToolRegistry, evaluateRegisteredBotToolPolicy } from '../src/main/botToolRegistry'
+import { registerCommunicationBotTools } from '../src/main/botCommunication'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -814,5 +815,69 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     expect(grouped.sections[0].totalBotCount).toBe(1)
     expect(grouped.sections[0].unreadCount).toBe(1)
     expect(grouped.sections[0].hasBusy).toBe(false)
+  })
+
+  it('exempts read_channel from communicationLimits (depth >= maxDepth and budgetRemaining === 0) while still blocking message_bot', () => {
+    const registry = new BotToolRegistry()
+    registerCommunicationBotTools(registry, {
+      dispatchMessage: async () => ({
+        ok: true,
+        targetBotId: 'b',
+        targetBotName: 'B',
+        chain: { chainId: 'c1', hops: 1, path: ['a', 'b'] },
+        queued: true,
+        messageId: 'm1',
+      }),
+      notifyUser: async () => ({
+        ok: true,
+        notificationId: 'n1',
+        botId: 'root-1',
+        botName: 'Root',
+        at: 1000,
+      }),
+      readChannel: async () => ({
+        ok: true as const,
+        channelId: 'root-1',
+        events: [],
+        previousHighWaterMark: 0,
+        highWaterMark: 0,
+        latestSeq: 0,
+        hasMore: false,
+      }),
+    })
+
+    const readEntry = registry.get('read_channel')
+    const msgEntry = registry.get('message_bot')
+
+    const atMaxDepth = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', { limit: 20 }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
+    })
+    expect(atMaxDepth.decision).toBe('allow')
+
+    const exhaustedBudget = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', { limit: 20 }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
+    })
+    expect(exhaustedBudget.decision).toBe('allow')
+
+    const bothExhausted = evaluateRegisteredBotToolPolicy(readEntry, 'read_channel', {}, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 6, maxDepth: 5, budgetRemaining: 0 },
+    })
+    expect(bothExhausted.decision).toBe('allow')
+
+    // Outbound message_bot remains subject to communicationLimits.
+    const msgBlockedDepth = evaluateRegisteredBotToolPolicy(msgEntry, 'message_bot', { botId: 'root-1', text: 'hi' }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
+    })
+    expect(msgBlockedDepth.decision).toBe('block')
+
+    const msgBlockedBudget = evaluateRegisteredBotToolPolicy(msgEntry, 'message_bot', { botId: 'root-1', text: 'hi' }, {
+      botId: 'sub-1',
+      communicationLimits: { depth: 0, maxDepth: 5, budgetRemaining: 0 },
+    })
+    expect(msgBlockedBudget.decision).toBe('block')
   })
 })

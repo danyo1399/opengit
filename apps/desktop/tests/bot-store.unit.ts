@@ -46,6 +46,7 @@ const botsApiMock = {
   listPinnedMessages: vi.fn(),
   setMessagePinned: vi.fn(),
   searchMessages: vi.fn(),
+  getChannel: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -578,5 +579,103 @@ describe('botStore', () => {
     expect(await useBots.getState().deleteGroup('grp-a')).toBe(false)
     expect(useBots.getState().groups.map((g) => g.id)).toEqual(['grp-a', 'grp-c'])
     expect(useBots.getState().bots[0].groupId).toBe('grp-a')
+  })
+
+  it('does not mark a channel viewed during background loadChannel reloads triggered by observeChannelEvent', async () => {
+    const owner = makeBot({
+      id: 'bot-owner',
+      name: 'Owner',
+      channel: {
+        channelId: 'bot-owner',
+        subBotCount: 0,
+        activeSubBotCount: 0,
+        latestSeq: 1,
+        latestEventAt: 1000,
+        latestEventType: 'channel.created',
+        latestEventPreview: 'Channel created',
+      },
+    })
+    useBots.getState().syncBots({ bots: [owner], models: [MODEL], defaultModel: MODEL })
+
+    const initialDetail = {
+      channelId: owner.id,
+      ownerBotId: owner.id,
+      participants: [
+        {
+          botId: owner.id,
+          name: owner.name,
+          role: 'owner' as const,
+          status: 'idle' as const,
+          busy: false,
+          compacting: false,
+          waitingApproval: false,
+          queuedCount: 0,
+          avatarKind: 'emoji' as const,
+          avatarColor: 'blue' as const,
+          avatarEmoji: '🤖',
+          avatarImageVersion: null,
+          highWaterMark: 1,
+          leftAt: null,
+        },
+      ],
+      events: [
+        {
+          channelId: owner.id,
+          seq: 1,
+          type: 'channel.created' as const,
+          actorBotId: owner.id,
+          payload: { ownerBotId: owner.id, ownerName: owner.name },
+          at: 1000,
+        },
+      ],
+      hasMore: false,
+      oldestSeq: 1,
+      newestSeq: 1,
+      latestSeq: 1,
+      totalEvents: 1,
+    }
+
+    botsApiMock.getChannel.mockResolvedValueOnce(initialDetail)
+    await useBots.getState().loadChannel(owner.id)
+    // loadChannel alone does not mark the channel viewed; BotChannelView calls markChannelViewed when mounted.
+    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBeUndefined()
+
+    useBots.getState().markChannelViewed(owner.id, 1)
+    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(1)
+
+    // Simulate Channel sub-view closed while a live bot.joined event arrives and triggers a background reload.
+    const joinedEvent = {
+      channelId: owner.id,
+      seq: 2,
+      type: 'bot.joined' as const,
+      actorBotId: owner.id,
+      payload: { botId: 'bot-sub', botName: 'Worker', role: 'sub-bot' as const },
+      at: 2000,
+    }
+    botsApiMock.getChannel.mockResolvedValueOnce({
+      ...initialDetail,
+      events: [...initialDetail.events, joinedEvent],
+      newestSeq: 2,
+      latestSeq: 2,
+      totalEvents: 2,
+    })
+
+    useBots.getState().observeChannelEvent({
+      channelId: owner.id,
+      event: joinedEvent,
+      latestSeq: 2,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(botsApiMock.getChannel).toHaveBeenCalledTimes(2)
+    expect(useBots.getState().channelsById[owner.id]?.latestSeq).toBe(2)
+    expect(useBots.getState().bots[0].channel?.latestSeq).toBe(2)
+    // Unseen activity indicator remains active (last viewed stays at 1 < latestSeq 2) until explicitly viewed.
+    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(1)
+
+    // Re-opening Channel view explicitly marks it viewed up to seq 2.
+    useBots.getState().markChannelViewed(owner.id, 2)
+    expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(2)
   })
 })
