@@ -238,11 +238,16 @@ describe('Bots: sub-bots and monitoring', () => {
       db.close()
     }
 
+    // Sub-bot is hidden from main Bots list and visible inside Lead Bot's Channel sub-view.
     await page.getByTestId('bot-back').click()
-    const childRow = page.locator(`[data-testid="bot-row"][data-bot-id="${childId}"]`)
-    await childRow.waitFor()
-    expect(await childRow.getAttribute('data-parent-bot-id')).toBe(parentId)
-    expect(await childRow.getByTestId('bot-parent-badge').textContent()).toContain('Sub-bot of Lead Bot')
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).waitFor()
+    expect(await page.locator(`[data-testid="bot-row"][data-bot-id="${childId}"]`).count()).toBe(0)
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).hover()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).getByTestId('bot-row-channel-btn').click()
+    await page.getByTestId('bot-channel-view').waitFor()
+    const childParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${childId}"]`)
+    await childParticipant.waitFor()
+    expect(await childParticipant.textContent()).toContain('Docs Worker')
   })
 
   test('settled child run auto-notifies its parent with a system-origin summary message', async () => {

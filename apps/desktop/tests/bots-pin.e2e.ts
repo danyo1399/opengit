@@ -112,24 +112,15 @@ describe('Bots pin and unpin E2E', () => {
     await page.getByTestId('welcome-bots').click()
     await page.getByTestId('bots-list').waitFor()
 
-    // Initial order is strictly recency DESC; nothing pinned yet.
-    expect(await rowIds(page)).toEqual(['bot-child', 'bot-gamma', 'bot-beta', 'bot-alpha'])
+    // Initial order is strictly recency DESC for top-level bots only (sub-bot is hidden from main list).
+    expect(await rowIds(page)).toEqual(['bot-gamma', 'bot-beta', 'bot-alpha'])
     expect(await rowPinnedStates(page)).toEqual({
-      'bot-child': 'false',
       'bot-gamma': 'false',
       'bot-beta': 'false',
       'bot-alpha': 'false',
     })
     expect(await page.getByTestId('bot-pin-indicator').count()).toBe(0)
-
-    // Sub-bot row has no hover pin button and no context-menu pin item.
-    const childRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]')
-    expect(await childRow.getByTestId('bot-row-pin-btn').count()).toBe(0)
-    await childRow.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Open chat' }).waitFor()
-    expect(await page.getByRole('menuitem', { name: 'Pin to top' }).count()).toBe(0)
-    expect(await page.getByRole('menuitem', { name: 'Unpin from top' }).count()).toBe(0)
-    await page.keyboard.press('Escape')
+    expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
 
     // Server-side IPC rejects pinning a sub-bot.
     const subBotPinResult = await page.evaluate(async () => {
@@ -144,7 +135,7 @@ describe('Bots pin and unpin E2E', () => {
     const alphaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
     await alphaRow.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Pin to top' }).click()
-    await expect.poll(() => rowIds(page)).toEqual(['bot-alpha', 'bot-child', 'bot-gamma', 'bot-beta'])
+    await expect.poll(() => rowIds(page)).toEqual(['bot-alpha', 'bot-gamma', 'bot-beta'])
     expect(await alphaRow.getAttribute('data-pinned')).toBe('true')
     expect(await alphaRow.getByTestId('bot-pin-indicator').count()).toBe(1)
 
@@ -152,12 +143,11 @@ describe('Bots pin and unpin E2E', () => {
     const gammaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-gamma"]')
     await gammaRow.hover()
     await gammaRow.getByTestId('bot-row-pin-btn').click()
-    await expect.poll(() => rowIds(page)).toEqual(['bot-gamma', 'bot-alpha', 'bot-child', 'bot-beta'])
+    await expect.poll(() => rowIds(page)).toEqual(['bot-gamma', 'bot-alpha', 'bot-beta'])
     expect(await page.getByTestId('bots-list').isVisible()).toBe(true)
     expect(await rowPinnedStates(page)).toEqual({
       'bot-gamma': 'true',
       'bot-alpha': 'true',
-      'bot-child': 'false',
       'bot-beta': 'false',
     })
     expect(await page.getByTestId('bot-pin-indicator').count()).toBe(2)
@@ -182,11 +172,10 @@ describe('Bots pin and unpin E2E', () => {
     await page.getByTestId('welcome-bots').click()
     await page.getByTestId('bots-list').waitFor()
 
-    expect(await rowIds(page)).toEqual(['bot-gamma', 'bot-alpha', 'bot-child', 'bot-beta'])
+    expect(await rowIds(page)).toEqual(['bot-gamma', 'bot-alpha', 'bot-beta'])
     expect(await rowPinnedStates(page)).toEqual({
       'bot-gamma': 'true',
       'bot-alpha': 'true',
-      'bot-child': 'false',
       'bot-beta': 'false',
     })
     expect(await page.getByTestId('bot-pin-indicator').count()).toBe(2)
@@ -194,15 +183,14 @@ describe('Bots pin and unpin E2E', () => {
     // Unpin Gamma via context menu.
     await page.locator('[data-testid="bot-row"][data-bot-id="bot-gamma"]').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Unpin from top' }).click()
-    await expect.poll(() => rowIds(page)).toEqual(['bot-alpha', 'bot-child', 'bot-gamma', 'bot-beta'])
+    await expect.poll(() => rowIds(page)).toEqual(['bot-alpha', 'bot-gamma', 'bot-beta'])
 
     // Unpin Alpha via hover action button.
     const alphaAfterRestart = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
     await alphaAfterRestart.hover()
     await alphaAfterRestart.getByTestId('bot-row-pin-btn').click()
-    await expect.poll(() => rowIds(page)).toEqual(['bot-child', 'bot-gamma', 'bot-beta', 'bot-alpha'])
+    await expect.poll(() => rowIds(page)).toEqual(['bot-gamma', 'bot-beta', 'bot-alpha'])
     expect(await rowPinnedStates(page)).toEqual({
-      'bot-child': 'false',
       'bot-gamma': 'false',
       'bot-beta': 'false',
       'bot-alpha': 'false',

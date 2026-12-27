@@ -491,6 +491,7 @@ function App() {
     notifyBotEvent(botId, event)
   })
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
+  useAppEvent('bots:channel', (payload) => useBots.getState().observeChannelEvent(payload))
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
   useAppEvent('bots:pins', (payload) => useBots.getState().syncBotPins(payload))

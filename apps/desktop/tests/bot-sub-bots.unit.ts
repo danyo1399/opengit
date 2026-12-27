@@ -266,28 +266,26 @@ function makeDbBotRecord(id: string, name: string, parentBotId: string | null = 
 }
 
 describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () => {
-  it('creates schema v4 with parent_bot_id, lists children, and sets NULL when a parent is deleted', async () => {
+  it('creates schema v24 with flat parentage, rejects nested sub-bots, and cascades direct sub-bots on root delete', async () => {
     const dataDir = await makeTempDir()
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
-    db.insertBot(makeDbBotRecord('grand-1', 'Grandchild', 'child-1'))
+    expect(() => db.insertBot(makeDbBotRecord('grand-1', 'Grandchild', 'child-1'))).toThrow(/sub-bots cannot create/i)
 
     expect(db.getBot('parent-1')?.parentBotId).toBeNull()
     expect(db.getBot('child-1')?.parentBotId).toBe('parent-1')
     expect(db.listChildBots('parent-1').map((b) => b.id)).toEqual(['child-1'])
-    expect(db.listChildBots('child-1').map((b) => b.id)).toEqual(['grand-1'])
 
-    // Deleting a parent must succeed under PRAGMA foreign_keys = ON and detach its children cleanly.
+    // Deleting a root bot cascades deletion of its direct sub-bots and channel records.
     expect(db.deleteBot('parent-1')).toBe(true)
     expect(db.getBot('parent-1')).toBeNull()
-    expect(db.getBot('child-1')?.parentBotId).toBeNull()
-    expect(db.getBot('grand-1')?.parentBotId).toBe('child-1')
+    expect(db.getBot('child-1')).toBeNull()
   })
 
   it('migrates an existing v3 SQLite database cleanly to v4 preserving rows', async () => {
@@ -414,7 +412,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
   ]
 
   it('computes depths safely including corrupted parent cycles', () => {
-    expect(DEFAULT_BOT_MAX_SUB_BOT_DEPTH).toBe(2)
+    expect(DEFAULT_BOT_MAX_SUB_BOT_DEPTH).toBe(1)
     expect(getBotDepth('root-a', tree)).toBe(0)
     expect(getBotDepth('child-a1', tree)).toBe(1)
     expect(getBotDepth('grand-a1', tree)).toBe(2)
@@ -428,15 +426,16 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(isDescendantBot('x', 'z', cyclic)).toBe(false)
   })
 
-  it('enforces the 2-level sub-bot creation depth cap', () => {
+  it('enforces flat channel creation (owner-only; sub-bots cannot create sub-bots)', () => {
     expect(canCreateSubBot('root-a', tree)).toEqual({ allowed: true, callerDepth: 0, nextDepth: 1 })
-    expect(canCreateSubBot('child-a1', tree)).toEqual({ allowed: true, callerDepth: 1, nextDepth: 2 })
-    const denied = canCreateSubBot('grand-a1', tree)
-    expect(denied).toMatchObject({ allowed: false, code: 'depth_cap' })
+    const subDenied = canCreateSubBot('child-a1', tree)
+    expect(subDenied).toMatchObject({ allowed: false, code: 'depth_cap' })
+    const grandDenied = canCreateSubBot('grand-a1', tree)
+    expect(grandDenied).toMatchObject({ allowed: false, code: 'depth_cap' })
     expect(canCreateSubBot('missing', tree)).toMatchObject({ allowed: false, code: 'not_found' })
   })
 
-  it('enforces descendant-only inspect/stop access and lists direct children or all descendants', () => {
+  it('enforces owner-only stop and same-channel inspect access', () => {
     expect(isDescendantBot('root-a', 'child-a1', tree)).toBe(true)
     expect(isDescendantBot('root-a', 'grand-a1', tree)).toBe(true)
     expect(isDescendantBot('root-a', 'root-a', tree)).toBe(false)
@@ -451,27 +450,29 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     ])
 
     expect(canBotManageDescendant('root-a', 'child-a1', tree, 'stop')).toEqual({ allowed: true })
-    expect(canBotManageDescendant('root-a', 'grand-a1', tree, 'inspect')).toEqual({ allowed: true })
+    expect(canBotManageDescendant('root-a', 'child-a1', tree, 'inspect')).toEqual({ allowed: true })
+    // Sub-bots may inspect same-channel members (owner and fellow sub-bots), but stop is owner-only.
+    expect(canBotManageDescendant('child-a1', 'root-a', tree, 'inspect')).toEqual({ allowed: true })
+    expect(canBotManageDescendant('child-a1', 'child-a2', tree, 'inspect')).toEqual({ allowed: true })
+    expect(canBotManageDescendant('child-a1', 'child-b1', tree, 'inspect')).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotManageDescendant('root-a', 'root-a', tree, 'stop')).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotManageDescendant('root-a', 'root-b', tree, 'stop')).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotManageDescendant('root-a', 'child-b1', tree, 'stop')).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotManageDescendant('child-a1', 'root-a', tree, 'inspect')).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotManageDescendant('child-a1', 'child-a2', tree, 'stop')).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotManageDescendant('child-a1', 'root-a', tree, 'stop')).toMatchObject({ allowed: false, code: 'access_denied' })
   })
 
-  it('enforces descendant-only messaging for sub-bots while preserving top-level peer messaging', () => {
-    // Top-level peers and own descendants allowed.
+  it('allows symmetric messaging within the same flat channel while blocking cross-channel sub-bot access', () => {
+    // Top-level peers and same-channel members allowed symmetrically.
     expect(canBotMessageTarget('root-a', 'root-b', tree)).toEqual({ allowed: true })
     expect(canBotMessageTarget('root-a', 'child-a1', tree)).toEqual({ allowed: true })
-    expect(canBotMessageTarget('root-a', 'grand-a1', tree)).toEqual({ allowed: true })
-    expect(canBotMessageTarget('child-a1', 'grand-a1', tree)).toEqual({ allowed: true })
+    expect(canBotMessageTarget('child-a1', 'root-a', tree)).toEqual({ allowed: true })
+    expect(canBotMessageTarget('child-a1', 'child-a2', tree)).toEqual({ allowed: true })
 
-    // Cross-parent sub-bot messaging denied.
+    // Cross-channel sub-bot messaging denied.
     expect(canBotMessageTarget('root-a', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    // Sub-bot cannot message parent, sibling, or top-level peer.
-    expect(canBotMessageTarget('child-a1', 'root-a', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
-    expect(canBotMessageTarget('child-a1', 'child-a2', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
     expect(canBotMessageTarget('child-a1', 'root-b', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(canBotMessageTarget('child-a1', 'child-b1', tree)).toMatchObject({ allowed: false, code: 'access_denied' })
   })
 
   it('applies depth cap, cycle detection, sender budget, target token budget, and system-inbound budgets to system-origin messages', () => {
@@ -582,8 +583,9 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
   })
 
-  it('resolves list_bots scopes (including includeDescendants back-compat) and filters bots by scope', () => {
-    expect(resolveListBotsScope({})).toEqual({ ok: true, scope: 'children' })
+  it('resolves list_bots scopes (including channel default and includeDescendants back-compat) and filters bots by scope', () => {
+    expect(resolveListBotsScope({})).toEqual({ ok: true, scope: 'channel' })
+    expect(resolveListBotsScope({ scope: 'channel' })).toEqual({ ok: true, scope: 'channel' })
     expect(resolveListBotsScope({ scope: 'children' })).toEqual({ ok: true, scope: 'children' })
     expect(resolveListBotsScope({ scope: 'descendants' })).toEqual({ ok: true, scope: 'descendants' })
     expect(resolveListBotsScope({ scope: 'peers' })).toEqual({ ok: true, scope: 'peers' })
@@ -594,37 +596,39 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
 
     expect(listBotsByScope('missing', tree, 'peers')).toMatchObject({ ok: false, code: 'not_found' })
 
-    const rootChildren = listBotsByScope('root-a', tree, 'children')
+    const flatTree = [
+      { id: 'root-a', name: 'Root A', parentBotId: null },
+      { id: 'root-b', name: 'Root B', parentBotId: null },
+      { id: 'child-a1', name: 'Child A1', parentBotId: 'root-a' },
+      { id: 'child-a2', name: 'Child A2', parentBotId: 'root-a' },
+      { id: 'child-b1', name: 'Child B1', parentBotId: 'root-b' },
+    ]
+
+    const rootChildren = listBotsByScope('root-a', flatTree, 'children')
     expect(rootChildren.ok && rootChildren.callerIsSubBot).toBe(false)
     expect(rootChildren.ok && rootChildren.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
 
-    const rootDescendants = listBotsByScope('root-a', tree, 'descendants')
-    expect(rootDescendants.ok && rootDescendants.bots.map((b) => ({ id: b.id, depth: b.depth }))).toEqual([
-      { id: 'child-a1', depth: 1 },
-      { id: 'child-a2', depth: 1 },
-      { id: 'grand-a1', depth: 2 },
-    ])
+    const rootChannel = listBotsByScope('root-a', flatTree, 'channel')
+    expect(rootChannel.ok && rootChannel.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
 
-    const rootPeers = listBotsByScope('root-a', tree, 'peers')
+    const rootPeers = listBotsByScope('root-a', flatTree, 'peers')
     expect(rootPeers.ok && rootPeers.bots.map((b) => ({ id: b.id, depth: b.depth }))).toEqual([
       { id: 'root-b', depth: 0 },
     ])
 
-    const rootAll = listBotsByScope('root-a', tree, 'all')
-    expect(rootAll.ok && rootAll.bots.map((b) => b.id)).toEqual([
-      'root-b',
-      'child-a1',
-      'child-a2',
-      'grand-a1',
-    ])
+    const rootAll = listBotsByScope('root-a', flatTree, 'all')
+    expect(rootAll.ok && rootAll.bots.map((b) => b.id)).toEqual(['root-b', 'child-a1', 'child-a2'])
 
-    const subPeers = listBotsByScope('child-a1', tree, 'peers')
-    expect(subPeers).toEqual({ ok: true, callerIsSubBot: true, bots: [] })
+    // Sub-bots are strictly scoped to their own channel (no cross-channel discovery).
+    const subPeers = listBotsByScope('child-a1', flatTree, 'peers')
+    expect(subPeers.ok && subPeers.callerIsSubBot).toBe(true)
+    expect(subPeers.ok && subPeers.bots.map((b) => b.id)).toEqual(['root-a', 'child-a2'])
 
-    const subAll = listBotsByScope('child-a1', tree, 'all')
-    expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['grand-a1'])
+    const subAll = listBotsByScope('child-a1', flatTree, 'all')
+    expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['root-a', 'child-a2'])
 
-    expect(toolSummary('list_bots', {})).toBe('children')
+    expect(toolSummary('list_bots', {})).toBe('channel')
+    expect(toolSummary('list_bots', { scope: 'channel' })).toBe('channel')
     expect(toolSummary('list_bots', { scope: 'peers' })).toBe('peers')
     expect(toolSummary('list_bots', { scope: 'all' })).toBe('all')
     expect(toolSummary('list_bots', { scope: 'descendants' })).toBe('all descendants')
@@ -650,7 +654,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       expect(listEntry.tool.label).toBe('List bots')
       expect(listEntry.tool.description).toMatch(/peers/i)
       expect(listEntry.tool.promptSnippet ?? '').toMatch(/peer/i)
-      expect(listEntry.tool.summarize?.({})).toBe('children')
+      expect(listEntry.tool.summarize?.({})).toBe('channel')
+      expect(listEntry.tool.summarize?.({ scope: 'channel' })).toBe('channel')
       expect(listEntry.tool.summarize?.({ scope: 'peers' })).toBe('peers')
       expect(listEntry.tool.summarize?.({ scope: 'all' })).toBe('all')
       expect(listEntry.tool.summarize?.({ scope: 'descendants' })).toBe('all descendants')
@@ -676,7 +681,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     }
   })
 
-  it('runs create_bot without prompting and enforces the 2-level depth cap', async () => {
+  it('runs create_bot without prompting for root owners and rejects sub-bot callers server-side', async () => {
     const dataDir = await makeTempDir()
     const events: Array<AppEvents['bots:event']> = []
     const settledWaiters: Array<() => void> = []
@@ -684,7 +689,6 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     const toolResults: Record<string, FakeToolResult> = {}
     let childId = ''
-    let grandchildId = ''
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
@@ -698,20 +702,12 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
           const bot = (res.details as { bot?: { id: string } } | undefined)?.bot
           if (bot?.id) childId = bot.id
         } else if (message.includes('CREATE_GRANDCHILD')) {
-          const res = await callTool('create_bot', {
-            name: 'Grandchild Worker',
-            about: 'Leaf task runner.',
-          })
-          toolResults[message] = res
-          const bot = (res.details as { bot?: { id: string } } | undefined)?.bot
-          if (bot?.id) grandchildId = bot.id
-        } else if (message.includes('CREATE_TOO_DEEP')) {
           toolResults[message] = await callTool('create_bot', {
-            name: 'Too Deep Bot',
-            about: 'Should be blocked.',
+            name: 'Grandchild Worker',
+            about: 'Should be blocked in flat channels.',
           })
         } else if (message.includes('LIST_READONLY')) {
-          toolResults[message] = await callTool('list_bots', { includeDescendants: true })
+          toolResults[message] = await callTool('list_bots', {})
         }
         emit({ type: 'text', delta: `Done on ${sessionId}` })
         emit({ type: 'message_end' })
@@ -753,25 +749,19 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     expect(activityLog('bot', root.id).some((entry) => entry.label.includes('Create sub-bot') && entry.ok)).toBe(true)
 
-    // 2. Depth 1 child can create depth 2 grandchild without prompting.
+    // 2. Sub-bots MUST NOT create child sub-bots (blocked server-side with clear error).
     await manager.api.prompt(childId, 'CREATE_GRANDCHILD')
-    await waitFor(() => grandchildId, (id) => Boolean(id))
+    await waitFor(() => toolResults.CREATE_GRANDCHILD, (res) => Boolean(res))
+    expect(toolResults.CREATE_GRANDCHILD.isError).toBe(true)
+    expect(toolResults.CREATE_GRANDCHILD.text).toMatch(/sub-bots cannot create/i)
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // 3. Depth 2 grandchild is still blocked by the depth cap (with no approval prompt).
-    await manager.api.prompt(grandchildId, 'CREATE_TOO_DEEP')
-    await waitFor(() => toolResults.CREATE_TOO_DEEP, (res) => Boolean(res))
-    expect(toolResults.CREATE_TOO_DEEP.blocked).toBe(true)
-    expect(toolResults.CREATE_TOO_DEEP.text).toMatch(/depth/i)
-    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
-
-    // 4. list_bots works without prompting.
+    // 3. list_bots works without prompting.
     await manager.api.prompt(root.id, 'LIST_READONLY')
     await waitFor(() => toolResults.LIST_READONLY, (res) => Boolean(res))
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
     expect(toolResults.LIST_READONLY.isError).toBe(false)
     expect(toolResults.LIST_READONLY.text).toContain('Child Worker')
-    expect(toolResults.LIST_READONLY.text).toContain('Grandchild Worker')
   })
 
   it('monitors running/idle state via bot_status and list_bots, runs stop_bot without prompting, and blocks non-descendants', async () => {
@@ -852,7 +842,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.statusAfterStop.text).toContain('State: idle')
     expect(results.stopIdle.text).toContain('already idle')
     expect(results.stopOther.blocked).toBe(true)
-    expect(results.stopOther.text).toMatch(/not a descendant/i)
+    expect(results.stopOther.text).toMatch(/not a sub-bot in this channel/i)
     expect(results.statusOther.blocked).toBe(true)
 
     // Aborted child run must NOT auto-notify its parent.
@@ -920,11 +910,13 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       origin?: { kind: string; source?: string; label?: string }
       chain?: { hops: number; path: string[] }
     }
-    expect(payload.origin).toEqual({
+    expect(payload.origin).toMatchObject({
       kind: 'system',
       source: 'sub-bot-settle',
       label: 'Sub-bot Worker',
+      channelId: lead.id,
     })
+    expect(typeof (payload.origin as { channelSeq?: number }).channelSeq).toBe('number')
     expect(payload.chain?.hops).toBe(2)
     expect(payload.chain?.path).toEqual([lead.id, worker.id, lead.id])
 
@@ -994,7 +986,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const rootA = await manager.api.create({ name: 'Alpha Lead', about: '' })
     const peerB = await manager.api.create({ name: 'Beta Peer', about: '' })
     const childA = await manager.api.create({ name: 'Alpha Child', about: '', parentBotId: rootA.id })
-    const grandA = await manager.api.create({ name: 'Alpha Grandchild', about: '', parentBotId: childA.id })
+    const childA2 = await manager.api.create({ name: 'Alpha Sibling', about: '', parentBotId: rootA.id })
     const otherChild = await manager.api.create({ name: 'Beta Child', about: '', parentBotId: peerB.id })
 
     // Give peerB a last message and unread count so snapshot fields are verified.
@@ -1028,18 +1020,18 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(childAgentsMd).toContain(`You are a sub-bot of "Alpha Lead" (id: ${rootA.id}).`)
     expect(childAgentsMd).not.toContain('Available peer bots:')
     expect(childAgentsMd).not.toContain('Your child bots:')
-    expect(childAgentsMd).not.toContain(grandA.id)
+    expect(childAgentsMd).not.toContain(childA2.id)
 
     // Top-level scopes.
     expect(results.children.isError).toBe(false)
     expect(results.children.text).toContain('Alpha Child')
-    expect(results.children.text).not.toContain('Alpha Grandchild')
+    expect(results.children.text).toContain('Alpha Sibling')
     expect(results.children.text).not.toContain('Beta Peer')
 
     expect(results.descendants.text).toContain('Alpha Child')
-    expect(results.descendants.text).toContain('Alpha Grandchild')
+    expect(results.descendants.text).toContain('Alpha Sibling')
     expect(results.descendants.text).not.toContain('Beta Peer')
-    expect(results.legacyDescendants.text).toContain('Alpha Grandchild')
+    expect(results.legacyDescendants.text).toContain('Alpha Sibling')
 
     expect(results.peers.isError).toBe(false)
     expect(results.peers.text).toContain(`Beta Peer (${peerB.id})`)
@@ -1063,21 +1055,24 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.all.isError).toBe(false)
     expect(results.all.text).toContain('Beta Peer')
     expect(results.all.text).toContain('Alpha Child')
-    expect(results.all.text).toContain('Alpha Grandchild')
+    expect(results.all.text).toContain('Alpha Sibling')
     expect(results.all.text).not.toContain(otherChild.id)
 
     expect(results.invalid.isError).toBe(true)
     expect(results.invalid.text).toMatch(/Invalid scope/i)
 
-    // Sub-bot scopes: explanatory empty result (not an error) for peers; own descendants only for all.
+    // Sub-bot scopes: strictly scoped to same channel (owner + fellow sub-bots, zero cross-channel discovery).
     expect(results.subPeers.isError).toBe(false)
-    expect(results.subPeers.text).toMatch(/Sub-bots cannot message peer bots/i)
-    expect(results.subPeers.details).toEqual({ scope: 'peers', count: 0, bots: [] })
+    expect(results.subPeers.text).toContain('Alpha Lead')
+    expect(results.subPeers.text).toContain('Alpha Sibling')
+    expect(results.subPeers.text).not.toContain('Beta Peer')
+    expect(results.subPeers.text).not.toContain('Beta Child')
 
     expect(results.subAll.isError).toBe(false)
-    expect(results.subAll.text).toContain('Alpha Grandchild')
+    expect(results.subAll.text).toContain('Alpha Lead')
+    expect(results.subAll.text).toContain('Alpha Sibling')
     expect(results.subAll.text).not.toContain('Beta Peer')
-    expect(results.subAll.text).not.toContain('Alpha Lead')
+    expect(results.subAll.text).not.toContain('Beta Child')
 
     // Solo top-level bot calling peers returns explanatory empty result.
     expect(results.soloPeers.isError).toBe(false)

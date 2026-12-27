@@ -3606,10 +3606,15 @@ export function App() {
     : null
 
   const requestDeleteBot = (bot: RemoteWebBotSummary) => {
+    const subBotCount =
+      bot.channel?.subBotCount ?? bots.filter((candidate) => candidate.parentBotId === bot.id).length
+    const description =
+      bot.parentBotId === null && subBotCount > 0
+        ? `Any active session will be stopped, all conversation history and attachments will be permanently deleted, and ${subBotCount} ${subBotCount === 1 ? 'sub-bot' : 'sub-bots'} plus the channel history will also be permanently deleted.`
+        : 'Any active session will be stopped, and all conversation history and attachments will be permanently deleted.'
     setConfirmState({
       title: `Delete "${bot.name}"?`,
-      description:
-        'Any active session will be stopped, and all conversation history and attachments will be permanently deleted.',
+      description,
       confirmLabel: 'Delete bot',
       onConfirm: () => deleteBot(bot.id),
     })

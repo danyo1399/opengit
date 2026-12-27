@@ -370,7 +370,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(msgTool.description).toMatch(/hop limit/i)
     expect(msgTool.description).toMatch(/cycle detection/i)
     expect(msgTool.description).toMatch(/hourly per-bot budget/i)
-    expect(msgTool.description).toMatch(/sub-bots may only message their own descendants/i)
+    expect(msgTool.description).toMatch(/all channel members/i)
 
     const replyPrompt = renderBotPersonaPrompt({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },
@@ -513,7 +513,7 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      emitEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
+      emitEvent: <K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
         events.push({ event, payload })
       },
     })

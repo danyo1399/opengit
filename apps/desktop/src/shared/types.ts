@@ -11,6 +11,7 @@ import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSumma
 import type {
   BotAttachmentRecord,
   BotBuiltinGroupCollapseState,
+  BotChannelLiveEventPayload,
   BotGroup,
   BotKnowledgeItem,
   BotMessagePin,
@@ -1217,6 +1218,8 @@ export interface AppEvents {
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
+  /** A top-level bot channel appended a new immutable event. */
+  'bots:channel': BotChannelLiveEventPayload
   /** A bot's durable attachment store changed (added, extracted, or deleted). */
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
   /** A bot's saved knowledge entries (rules or skills) changed (added, updated, pruned, or removed). */

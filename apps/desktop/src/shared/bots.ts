@@ -20,6 +20,53 @@ import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types
 import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
+import type { BotChannelSummary } from './botChannels'
+
+export {
+  areBotsInSameChannel,
+  BOT_CHANNEL_EVENT_TYPES,
+  BOT_CHANNEL_LIFECYCLE_EVENT_TYPES,
+  BOT_CHANNEL_MESSAGE_EVENT_TYPES,
+  BOT_CHANNEL_READ_DEFAULT_LIMIT,
+  BOT_CHANNEL_READ_MAX_LIMIT,
+  BOT_CHANNEL_UI_DEFAULT_LIMIT,
+  BOT_CHANNEL_UI_MAX_LIMIT,
+  clampChannelReadLimit,
+  clampChannelUiLimit,
+  formatChannelEventSummary,
+  isValidBotChannelEventType,
+  listChannelMembers,
+  matchesChannelEventFilter,
+  matchesChannelEventSearch,
+  projectChannelMessageText,
+  resolveBotChannelId,
+  resolveChannelDisplayName,
+  resolveChannelMentionFromText,
+  resolveExplicitChannelMention,
+  type BotChannelAttachmentMeta,
+  type BotChannelCursor,
+  type BotChannelDetail,
+  type BotChannelEvent,
+  type BotChannelEventFilter,
+  type BotChannelEventPayload,
+  type BotChannelEventType,
+  type BotChannelLiveEventPayload,
+  type BotChannelMemberRef,
+  type BotChannelMention,
+  type BotChannelParticipant,
+  type BotChannelPayloadMap,
+  type BotChannelQueryOptions,
+  type BotChannelReadBatch,
+  type BotChannelSummary,
+  type BotJoinedPayload,
+  type BotLeftPayload,
+  type BotRenamedPayload,
+  type BotTurnSettledPayload,
+  type ChannelCreatedPayload,
+  type ChannelMessagePostedPayload,
+  type MentionCandidate,
+  type ResolveChannelMentionResult,
+} from './botChannels'
 
 export {
   BOT_INBOX_PAYLOAD_VERSION,
@@ -1161,7 +1208,7 @@ export const BOT_RULE_PROMPT_MAX_TOKENS = 4_000
 export const BOT_SKILL_PROMPT_MAX_ITEMS = 50
 export const BOT_SKILL_PROMPT_MAX_TOKENS = 4_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
-export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 2
+export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 1
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
 export const DEFAULT_BOT_HOURLY_TOKEN_BUDGET = 100_000
 export const DEFAULT_BOT_BUDGET_WINDOW_MS = 60 * 60 * 1_000
@@ -1265,6 +1312,8 @@ export interface BotSummary {
   queuedCount?: number
   /** Visible blocked reason when durable inbox items cannot currently drain (e.g. no AI model configured). */
   queueBlockedReason?: string | null
+  /** Channel summary for top-level bots (`parentBotId === null`), including direct sub-bot count and latest stream activity. */
+  channel?: BotChannelSummary | null
 }
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60
@@ -1526,14 +1575,19 @@ export interface BotListViewModel<T extends GroupableBotSummary> {
 
 /**
  * Shared single-source view-model derivation for both desktop and remote-web Bots lists.
+ *
+ * Only top-level bots (`parentBotId === null`) are displayed in the main Bots list;
+ * sub-bots live inside their owner's flat Bot Channel and are excluded from list rows,
+ * section counts/order, and pinning.
  */
 export function buildBotListViewModel<T extends GroupableBotSummary>(
   bots: readonly T[],
   groups: readonly BotGroup[],
   builtinGroupCollapsed: BotBuiltinGroupCollapseState = defaultBotBuiltinGroupCollapseState(),
 ): BotListViewModel<T> {
+  const topLevelBots = bots.filter((bot) => bot.parentBotId === null)
   const sortedGroups = sortBotGroups(groups)
-  const sortedBots = sortBotSummariesForList(bots)
+  const sortedBots = sortBotSummariesForList(topLevelBots)
   const hasPinnedTopLevel = sortedBots.some(isEffectivelyPinnedBot)
   const hasCustomGroups = sortedGroups.length > 0
 
@@ -1551,39 +1605,6 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
   }
   const customGroupIds = new Set(sortedGroups.map((group) => group.id))
 
-  const childrenByParentId = new Map<string, T[]>()
-  const rootBots: T[] = []
-  for (const bot of sortedBots) {
-    if (bot.parentBotId !== null && bot.parentBotId !== bot.id && botsById.has(bot.parentBotId)) {
-      let list = childrenByParentId.get(bot.parentBotId)
-      if (!list) {
-        list = []
-        childrenByParentId.set(bot.parentBotId, list)
-      }
-      list.push(bot)
-    } else {
-      rootBots.push(bot)
-    }
-  }
-
-  const expandTree = (root: T): BotRenderRow<T>[] => {
-    const out: BotRenderRow<T>[] = []
-    const visited = new Set<string>()
-    const visit = (node: T, depth: number, parentName: string | null) => {
-      if (visited.has(node.id)) return
-      visited.add(node.id)
-      out.push({ bot: node, depth, parentName })
-      const children = childrenByParentId.get(node.id)
-      if (!children) return
-      for (const child of children) {
-        visit(child, depth + 1, node.name)
-      }
-    }
-    const orphanParentName = root.parentBotId ? (botsById.get(root.parentBotId)?.name ?? root.parentBotId) : null
-    visit(root, 0, orphanParentName)
-    return out
-  }
-
   const pinnedRows: BotRenderRow<T>[] = []
   const customRowsById = new Map<string, BotRenderRow<T>[]>()
   const assignedCountByGroupId = new Map<string, number>()
@@ -1594,20 +1615,20 @@ export function buildBotListViewModel<T extends GroupableBotSummary>(
   const ungroupedRows: BotRenderRow<T>[] = []
 
   for (const bot of sortedBots) {
-    if (bot.parentBotId === null && bot.groupId && customGroupIds.has(bot.groupId)) {
+    if (bot.groupId && customGroupIds.has(bot.groupId)) {
       assignedCountByGroupId.set(bot.groupId, (assignedCountByGroupId.get(bot.groupId) ?? 0) + 1)
     }
   }
 
-  for (const root of rootBots) {
+  for (const root of sortedBots) {
     const dest = resolveBotRenderDestination(root, botsById, customGroupIds)
-    const expanded = expandTree(root)
+    const row: BotRenderRow<T> = { bot: root, depth: 0, parentName: null }
     if (dest.kind === 'pinned') {
-      pinnedRows.push(...expanded)
+      pinnedRows.push(row)
     } else if (dest.kind === 'custom') {
-      customRowsById.get(dest.id)?.push(...expanded)
+      customRowsById.get(dest.id)?.push(row)
     } else {
-      ungroupedRows.push(...expanded)
+      ungroupedRows.push(row)
     }
   }
 
@@ -2355,13 +2376,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## Bot-to-bot messaging',
       '',
-      '- When replying to a message from another bot, answer once directly in your response; do not call `message_bot` to acknowledge or continue a ping-pong loop unless a genuinely new escalation is required.',
+      '- Use `message_bot` with `@<name>` (or `botId`) in your flat channel and call `read_channel` to catch up from your cursor. On bot-origin messages, answer once directly in your response without ping-pong loops.',
     ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
-    '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
+    '- Channels are flat (sub-bots cannot create sub-bots). When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -2614,20 +2635,42 @@ export function renderBotSkillsSection(
  */
 export function renderBotPersonaPrompt(
   bot: {
-    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
-    activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+    activeBotOrigin?: {
+      botId: string
+      botName?: string
+      hops: number
+      maxHops: number
+      channelId?: string
+      channelSeq?: number
+    }
+    activeSystemOrigin?: {
+      source?: string
+      label?: string
+      hops?: number
+      maxHops?: number
+      channelId?: string
+      channelSeq?: number
+    }
   } = {},
 ): string {
   const sections: string[] = []
   if (bot.activeBotOrigin) {
     const senderLabel = bot.activeBotOrigin.botName?.trim() || bot.activeBotOrigin.botId
-    sections.push(
-      [
-        '## Active turn: replying to a bot-origin message',
-        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}).`,
-        'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
-      ].join('\n'),
+    const channelMeta =
+      bot.activeBotOrigin.channelId && typeof bot.activeBotOrigin.channelSeq === 'number'
+        ? `, channel: ${bot.activeBotOrigin.channelId}, seq: ${bot.activeBotOrigin.channelSeq}`
+        : ''
+    const lines = [
+      '## Active turn: replying to a bot-origin message',
+      `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
+    ]
+    if (bot.activeBotOrigin.channelId) {
+      lines.push('Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.')
+    }
+    lines.push(
+      'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
     )
+    sections.push(lines.join('\n'))
   } else if (bot.activeSystemOrigin) {
     const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
     if (bot.activeSystemOrigin.source === 'background-job') {
@@ -2660,13 +2703,19 @@ export function renderBotPersonaPrompt(
         typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
           ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
           : ''
-      sections.push(
-        [
-          '## Active turn: system notification',
-          `This message is a system notification (${label}${hopSuffix}).`,
-          'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.',
-        ].join('\n'),
-      )
+      const channelSuffix =
+        bot.activeSystemOrigin.channelId && typeof bot.activeSystemOrigin.channelSeq === 'number'
+          ? `, channel ${bot.activeSystemOrigin.channelId} seq ${bot.activeSystemOrigin.channelSeq}`
+          : ''
+      const lines = [
+        '## Active turn: system notification',
+        `This message is a system notification (${label}${hopSuffix}${channelSuffix}).`,
+      ]
+      if (bot.activeSystemOrigin.channelId) {
+        lines.push('Call `read_channel` if you need to catch up on full channel activity from your high-water mark.')
+      }
+      lines.push('Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.')
+      sections.push(lines.join('\n'))
     }
   }
   return sections.join('\n\n')
@@ -2696,13 +2745,32 @@ export function parseMessageQuote(raw: unknown): MessageQuote | undefined {
 /** Validate and normalize a persisted `origin` object from `bot_messages.payload`. */
 export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const item = raw as { kind?: unknown; botId?: unknown; botName?: unknown; source?: unknown; label?: unknown }
+  const item = raw as {
+    kind?: unknown
+    botId?: unknown
+    botName?: unknown
+    source?: unknown
+    label?: unknown
+    channelId?: unknown
+    channelSeq?: unknown
+  }
+  const channelId = typeof item.channelId === 'string' && item.channelId.trim() ? item.channelId.trim() : undefined
+  const channelSeq =
+    typeof item.channelSeq === 'number' && Number.isSafeInteger(item.channelSeq) && item.channelSeq > 0
+      ? item.channelSeq
+      : undefined
   if (item.kind === 'user') return { kind: 'user' }
   if (item.kind === 'bot') {
     const botId = typeof item.botId === 'string' ? item.botId.trim() : ''
     if (!botId) return undefined
     const botName = typeof item.botName === 'string' && item.botName.trim() ? item.botName.trim() : undefined
-    return botName ? { kind: 'bot', botId, botName } : { kind: 'bot', botId }
+    return {
+      kind: 'bot',
+      botId,
+      ...(botName ? { botName } : {}),
+      ...(channelId ? { channelId } : {}),
+      ...(channelSeq !== undefined ? { channelSeq } : {}),
+    }
   }
   if (item.kind === 'system') {
     const rawSys = item as Record<string, unknown>
@@ -2736,6 +2804,8 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
       kind: 'system',
       ...(source ? { source } : {}),
       ...(label ? { label } : {}),
+      ...(channelId ? { channelId } : {}),
+      ...(channelSeq !== undefined ? { channelSeq } : {}),
       ...(routineId ? { routineId } : {}),
       ...(routineName ? { routineName } : {}),
       ...(runId ? { runId } : {}),
@@ -2773,12 +2843,25 @@ export function formatOriginPrompt(
   if (origin?.kind === 'bot') {
     const sender = origin.botName?.trim() || origin.botId
     const hopInfo = chain ? `, hop ${chain.hops}/${maxHops}` : ''
-    return `[Message from bot "${sender}" (id: ${origin.botId}${hopInfo}):]\n\n${text}`
+    const channelInfo =
+      origin.channelId && typeof origin.channelSeq === 'number'
+        ? `, channel: ${origin.channelId}, seq: ${origin.channelSeq}`
+        : origin.channelId
+          ? `, channel: ${origin.channelId}`
+          : ''
+    const catchUpHint = origin.channelId
+      ? ' Call read_channel to catch up on channel activity before acting.'
+      : ''
+    return `[Message from bot "${sender}" (id: ${origin.botId}${hopInfo}${channelInfo}):${catchUpHint}]\n\n${text}`
   }
   if (origin?.kind === 'system') {
     if (origin.source === 'routine') return text
     const label = origin.label?.trim()
-    return `[System message${label ? ` (${label})` : ''}:]\n\n${text}`
+    const channelInfo =
+      origin.channelId && typeof origin.channelSeq === 'number'
+        ? ` — channel ${origin.channelId} seq ${origin.channelSeq}`
+        : ''
+    return `[System message${label ? ` (${label})` : ''}${channelInfo}:]\n\n${text}`
   }
   return text
 }

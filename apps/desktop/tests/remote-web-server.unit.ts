@@ -340,6 +340,17 @@ function makeMockBots(homeDir: string) {
     searchMessages: vi.fn(async () => [
       { id: 10, role: 'assistant' as const, kind: 'text' as const, at: 1_700_000_001_000, excerpt: 'Important answer', rank: -1 },
     ]),
+    getChannel: vi.fn(async (channelId: string) => ({
+      channelId,
+      ownerBotId: channelId,
+      participants: [],
+      events: [],
+      hasMore: false,
+      oldestSeq: null,
+      newestSeq: null,
+      latestSeq: 0,
+      totalEvents: 0,
+    })),
     getAiExchange: vi.fn(async () => null),
     listAiExchanges: vi.fn(async () => []),
     listRoutines: vi.fn(async () => []),

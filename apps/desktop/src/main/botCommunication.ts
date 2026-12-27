@@ -7,6 +7,8 @@
 import { randomUUID } from 'node:crypto'
 import { toolSummary, type BotNotificationPushSummary, type MessageChainMeta } from '../shared/agentChat'
 import {
+  BOT_CHANNEL_READ_DEFAULT_LIMIT,
+  BOT_CHANNEL_READ_MAX_LIMIT,
   BOT_NOTIFICATION_MESSAGE_MAX_CHARS,
   BOT_NOTIFICATION_TITLE_MAX_CHARS,
   DEFAULT_BOT_BUDGET_WINDOW_MS,
@@ -14,7 +16,11 @@ import {
   DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
   DEFAULT_BOT_MESSAGE_MAX_HOPS,
   formatBotNotificationPreview,
+  formatChannelEventSummary,
   validateBotUserNotificationInput,
+  type BotChannelEvent,
+  type BotChannelMention,
+  type MentionCandidate,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { BotToolRegistry, BotTool, BotToolContext } from './botToolRegistry'
@@ -383,12 +389,40 @@ export type DispatchBotMessageResult =
       chain: MessageChainMeta
       queued: boolean
       messageId?: string
+      channelId?: string
+      channelSeq?: number
+      mentions?: BotChannelMention[]
       attachmentCount?: number
       attachmentNames?: string[]
     }
   | {
       ok: false
-      code: BotCommunicationRefusalCode | 'not_found' | 'invalid_args' | 'no_model' | 'access_denied'
+      code:
+        | BotCommunicationRefusalCode
+        | 'not_found'
+        | 'invalid_args'
+        | 'no_model'
+        | 'access_denied'
+        | 'unknown_mention'
+        | 'ambiguous_mention'
+        | 'multiple_recipients'
+      reason: string
+      candidates?: MentionCandidate[]
+    }
+
+export type ReadChannelToolResult =
+  | {
+      ok: true
+      channelId: string
+      events: Array<BotChannelEvent & { actorName: string; summary: string }>
+      previousHighWaterMark: number
+      highWaterMark: number
+      latestSeq: number
+      hasMore: boolean
+    }
+  | {
+      ok: false
+      code: 'not_found' | 'invalid_args' | 'degraded'
       reason: string
     }
 
@@ -412,10 +446,15 @@ export type DeliverUserNotificationResult =
 export interface CreateCommunicationBotToolsOptions {
   dispatchMessage: (input: {
     senderBotId: string
-    targetBotId: string
+    targetBotId?: string
+    mention?: string
     text: string
     attachments?: readonly unknown[]
   }) => Promise<DispatchBotMessageResult>
+  readChannel?: (input: {
+    botId: string
+    limit?: number
+  }) => Promise<ReadChannelToolResult>
   notifyUser?: (input: {
     botId: string
     title?: string
@@ -424,9 +463,9 @@ export interface CreateCommunicationBotToolsOptions {
   }) => Promise<DeliverUserNotificationResult>
 }
 
-export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot', 'notify_user']
+export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot', 'read_channel', 'notify_user']
 
-/** Build the `message_bot(botId, text, attachments?)` tool registered under category `'communication'`. */
+/** Build the `message_bot` tool registered under category `'communication'`. */
 export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
   return {
     name: 'message_bot',
@@ -435,19 +474,27 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Send a message (with optional file attachments) to another bot and wake it to run headless',
+    promptSnippet:
+      'Send a message to a channel member by @<name> mention or botId (or to a top-level peer bot) and wake it to run headless',
     description:
-      'Send a message (and optionally 1–20 file attachments) to another bot by its botId when collaboration is needed, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Each attachment specifies exactly one of attachmentId (from your own store) or path (absolute or relative to your home folder), optional name override, and store boolean (default true copies into the recipient’s durable Attachments store with dedupe; false delivers a path-only reference). Use list_bots (scope: "peers" or "all") to discover bots you can message; sub-bots may only message their own descendants. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a message (and optionally 1–20 file attachments) to another bot and wake it to run headless. Inside your flat channel, address a member with mention: "@<name>" (or include @<name> in text, or pass explicit botId); all channel members (owner and direct sub-bots) can mention each other symmetrically. One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds). Top-level bots may also message other top-level peers across channels by botId (kept outside the channel stream). Use list_bots (scope: "channel", "peers", or "all") to discover bot IDs and names. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
-          description: 'The ID of the target bot to message (discoverable via list_bots).',
+          description:
+            'Explicit target bot ID (canonical identity; required for cross-channel top-level peers or disambiguating duplicate names; may also accept "@<name>" for same-channel mentions).',
+        },
+        mention: {
+          type: 'string',
+          description:
+            'Optional same-channel recipient addressed by "@<name>" (resolved at send time against current channel members).',
         },
         text: {
           type: 'string',
-          description: 'The message text to send to the target bot (may be empty only when attachments are provided).',
+          description:
+            'The message text to send (may include @<name> when botId and mention are omitted; may be empty only when attachments and a target are provided).',
         },
         attachments: {
           type: 'array',
@@ -480,7 +527,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           },
         },
       },
-      required: ['botId', 'text'],
+      required: ['text'],
       additionalProperties: false,
     },
     summarize(args) {
@@ -491,7 +538,8 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         return { text: 'Aborted.', details: { delivered: false, aborted: true }, isError: true }
       }
       const params = asRecord(args)
-      const targetBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
+      const rawBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
+      const rawMention = typeof params.mention === 'string' ? params.mention.trim() : ''
       const text = typeof params.text === 'string' ? params.text.trim() : ''
       const hasAttachmentsParam = params.attachments !== undefined
       if (hasAttachmentsParam && !Array.isArray(params.attachments)) {
@@ -509,9 +557,16 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           isError: true,
         }
       }
-      if (!targetBotId || (!text && (!attachments || attachments.length === 0))) {
+      if (!text && (!attachments || attachments.length === 0)) {
         return {
-          text: 'Provide a non-empty target botId and message text (or attachments).',
+          text: 'Provide non-empty message text (or attachments).',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (!rawBotId && !rawMention && !text.includes('@')) {
+        return {
+          text: 'Provide a target botId, mention ("@<name>"), or include an @<name> mention in text.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
@@ -519,7 +574,8 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
 
       const result = await options.dispatchMessage({
         senderBotId: ctx.botId,
-        targetBotId,
+        ...(rawBotId ? { targetBotId: rawBotId } : {}),
+        ...(rawMention ? { mention: rawMention } : {}),
         text,
         ...(attachments?.length ? { attachments } : {}),
       })
@@ -527,7 +583,12 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
       if (!result.ok) {
         return {
           text: result.reason,
-          details: { delivered: false, code: result.code, reason: result.reason },
+          details: {
+            delivered: false,
+            code: result.code,
+            reason: result.reason,
+            ...(result.candidates ? { candidates: result.candidates } : {}),
+          },
           isError: true,
         }
       }
@@ -537,8 +598,12 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         result.attachmentCount && result.attachmentCount > 0
           ? ` with ${result.attachmentCount} ${result.attachmentCount === 1 ? 'attachment' : 'attachments'}`
           : ''
+      const channelNote =
+        result.channelId && typeof result.channelSeq === 'number'
+          ? `, channel seq #${result.channelSeq}`
+          : ''
       return {
-        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        text: `Message${attNote} ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}${channelNote}).`,
         details: {
           delivered: true,
           targetBotId: result.targetBotId,
@@ -546,8 +611,106 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           chain: result.chain,
           queued: result.queued,
           ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.channelId ? { channelId: result.channelId } : {}),
+          ...(result.channelSeq !== undefined ? { channelSeq: result.channelSeq } : {}),
+          ...(result.mentions ? { mentions: result.mentions } : {}),
           ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
           ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
+        },
+      }
+    },
+  }
+}
+
+/** Build the `read_channel({ limit? })` tool registered under category `'communication'`. */
+export function createReadChannelTool(options: {
+  readChannel: NonNullable<CreateCommunicationBotToolsOptions['readChannel']>
+}): BotTool {
+  return {
+    name: 'read_channel',
+    label: 'Read channel',
+    category: 'communication',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    botEligible: true,
+    workflowEligible: false,
+    promptSnippet:
+      'Catch up on unseen channel events after your durable high-water mark (atomically advances your cursor)',
+    description:
+      `Read unseen events from your flat bot channel in ascending sequence order (seq > your persisted high-water mark), bounded by limit (default ${BOT_CHANNEL_READ_DEFAULT_LIMIT}, max ${BOT_CHANNEL_READ_MAX_LIMIT}). Atomically advances your durable high-water mark to the highest returned event seq without skipping unread events. Call this when woken by a channel mention or after being idle, restarted, or compacted. If hasMore is true, call read_channel again to continue catching up.`,
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: BOT_CHANNEL_READ_MAX_LIMIT,
+          description: `Maximum number of events to return in this batch (1–${BOT_CHANNEL_READ_MAX_LIMIT}, default ${BOT_CHANNEL_READ_DEFAULT_LIMIT}).`,
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('read_channel', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { aborted: true }, isError: true }
+      }
+      const params = asRecord(args)
+      let limit: number | undefined
+      if (params.limit !== undefined && params.limit !== null) {
+        if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1) {
+          return {
+            text: `Invalid limit: expected a positive integer (1–${BOT_CHANNEL_READ_MAX_LIMIT}).`,
+            details: { code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        limit = params.limit
+      }
+
+      const result = await options.readChannel({ botId: ctx.botId, limit })
+      if (!result.ok) {
+        return {
+          text: result.reason,
+          details: { code: result.code, reason: result.reason },
+          isError: true,
+        }
+      }
+
+      const header = `Channel ${result.channelId} — highWaterMark: ${result.highWaterMark} (was ${result.previousHighWaterMark}), latestSeq: ${result.latestSeq}, hasMore: ${result.hasMore}`
+      if (result.events.length === 0) {
+        return {
+          text: `${header}\nNo new channel events.`,
+          details: {
+            channelId: result.channelId,
+            events: [],
+            previousHighWaterMark: result.previousHighWaterMark,
+            highWaterMark: result.highWaterMark,
+            latestSeq: result.latestSeq,
+            hasMore: result.hasMore,
+          },
+        }
+      }
+
+      const lines = result.events.map((ev) => {
+        const ts = new Date(ev.at).toISOString()
+        const summary = ev.summary || formatChannelEventSummary(ev)
+        return `#${ev.seq} [${ev.type}] (${ts}) ${summary}`
+      })
+      const tail = result.hasMore ? '\nMore unread channel events remain; call read_channel again to continue catching up.' : ''
+      return {
+        text: `${header}\n${lines.join('\n')}${tail}`,
+        details: {
+          channelId: result.channelId,
+          events: result.events,
+          previousHighWaterMark: result.previousHighWaterMark,
+          highWaterMark: result.highWaterMark,
+          latestSeq: result.latestSeq,
+          hasMore: result.hasMore,
         },
       }
     },
@@ -691,12 +854,15 @@ export function createNotifyUserTool(options: {
   }
 }
 
-/** Register bot communication tools (`message_bot` and, when configured, `notify_user`) into `registry`. */
+/** Register bot communication tools (`message_bot`, `read_channel`, and `notify_user`) into `registry`. */
 export function registerCommunicationBotTools(
   registry: BotToolRegistry,
   options: CreateCommunicationBotToolsOptions,
 ): void {
   registry.register(createMessageBotTool(options))
+  if (options.readChannel) {
+    registry.register(createReadChannelTool({ readChannel: options.readChannel }))
+  }
   if (options.notifyUser) {
     registry.register(createNotifyUserTool({ notifyUser: options.notifyUser }))
   }

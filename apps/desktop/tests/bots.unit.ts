@@ -815,24 +815,16 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(messageBot.description).toMatch(/hop limit/i)
     expect(messageBot.description).toMatch(/cycle detection/i)
     expect(messageBot.description).toMatch(/hourly per-bot budget/i)
-    expect(messageBot.description).toMatch(/sub-bots may only message their own descendants/i)
+    expect(messageBot.description).toMatch(/all channel members/i)
 
     // Sub-bot tool details dropped from AGENTS.md live in agent-management tool metadata.
     const createBot = toolOf('create_bot')
-    expect(createBot.description).toContain('2 levels')
-    expect(createBot.promptSnippet).toContain('max depth 2')
-
-    const customCreateBot = createSubBotTools({
-      maxDepth: 3,
-      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
-      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
-      listBots: async () => ({ ok: true, bots: [] }),
-      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
-    }).find((tool) => tool.name === 'create_bot')!
-    expect(customCreateBot.description).toContain('3 levels')
-    expect(customCreateBot.promptSnippet).toContain('max depth 3')
+    expect(createBot.description).toMatch(/flat channel/i)
+    expect(createBot.description).toMatch(/sub-bots are rejected/i)
+    expect(createBot.promptSnippet).toMatch(/sub-bots cannot create sub-bots/i)
 
     const listBots = toolOf('list_bots')
+    expect(listBots.description).toMatch(/"channel"/)
     expect(listBots.description).toMatch(/"children"/)
     expect(listBots.description).toMatch(/"descendants"/)
     expect(listBots.description).toMatch(/"peers"/)
@@ -841,11 +833,11 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     const botStatus = toolOf('bot_status')
     expect(botStatus.description).toMatch(/running or idle/i)
     expect(botStatus.description).toMatch(/unread/i)
-    expect(botStatus.description).toMatch(/only inspect your own descendants/i)
+    expect(botStatus.description).toMatch(/caller’s channel/i)
 
     const stopBot = toolOf('stop_bot')
     expect(stopBot.description).toMatch(/live run/i)
-    expect(stopBot.description).toMatch(/only stop your own descendants/i)
+    expect(stopBot.description).toMatch(/owner-only/i)
 
     // OpenGit inventory details dropped from AGENTS.md live in OpenGit tool metadata.
     const listRepos = toolOf('list_repositories')
@@ -1511,6 +1503,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_attachment_add',
       'bot_attachment_delete',
       'message_bot',
+      'read_channel',
       'notify_user',
       'create_bot',
       'bot_status',
@@ -3851,7 +3844,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.about).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.about).toBe('')
@@ -3922,7 +3915,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     const parent = db.getBot('v18-parent')
     const child = db.getBot('v18-child')
@@ -4511,17 +4504,10 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     const sys2 = systemPromptForTurn('Turn 2')
     expect(sys2).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
 
-    // 7. Deleting the parent detaches the child (ON DELETE SET NULL), refreshes its AGENTS.md to remove parent
-    //    frontmatter & note, and propagates to the live child session on the next turn.
+    // 7. Deleting the root parent cascades deletion of its direct sub-bots (home folders, DB rows, channel).
     await mgr5.api.delete(parent.id)
-    const detachedAgentsMd = await fs.readFile(childAgentsPath, 'utf8')
-    expect(detachedAgentsMd).not.toContain('parent:')
-    expect(detachedAgentsMd).not.toContain('You are a sub-bot')
-    const s3 = waitSettled()
-    await mgr5.api.prompt(child.id, 'Turn 3')
-    await s3
-    const sys3 = systemPromptForTurn('Turn 3')
-    expect(sys3).not.toContain('You are a sub-bot')
+    expect(existsSync(childAgentsPath)).toBe(false)
+    expect((await mgr5.api.list()).bots.some((b) => b.id === child.id)).toBe(false)
   })
 
   it('handles immediate shutdown while startup AGENTS.md refresh is in flight with sub-bots', async () => {
@@ -5158,7 +5144,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -5219,7 +5205,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -5356,7 +5342,7 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     const all = db.listKnowledge('know-bot')
     expect(all).toHaveLength(1)
@@ -6013,7 +5999,7 @@ describe('schema v13 migration and bot_search_history structured filters', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
 
     const rows = db.listMessages('mig-bot')
     expect(rows.map((r) => ({ kind: r.kind, toolName: r.toolName }))).toEqual([

@@ -186,6 +186,8 @@ import type {
 import type {
   BotAttachmentRecord,
   BotAttachmentsListResult,
+  BotChannelDetail,
+  BotChannelQueryOptions,
   BotCompactionResult,
   BotDetail,
   BotGroup,
@@ -1148,6 +1150,8 @@ export interface BotsApi {
   setMessagePinned(botId: string, messageId: number, pinned: boolean): Promise<BotMessagePin[]>
   /** Search a bot's persisted visible user/assistant text messages via FTS5/BM25 (max 50). */
   searchMessages(botId: string, options: BotMessageSearchQuery): Promise<BotMessageSearchHit[]>
+  /** Read a root bot's flat channel roster and paginated/filtered immutable event stream. */
+  getChannel(channelId: string, options?: BotChannelQueryOptions): Promise<BotChannelDetail>
   /** Fetch one persisted full AI request/response exchange by opaque id for the activity-log inspector. */
   getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null>
   /** List persisted AI exchange summaries (newest first, lightweight without payloads), optionally filtered to one bot. */

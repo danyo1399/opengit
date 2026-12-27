@@ -16,11 +16,13 @@ export interface MessageQuote {
 /** Attribution metadata recording who sent an inbound message to a bot. */
 export type MessageOrigin =
   | { kind: 'user' }
-  | { kind: 'bot'; botId: string; botName?: string }
+  | { kind: 'bot'; botId: string; botName?: string; channelId?: string; channelSeq?: number }
   | {
       kind: 'system'
       source?: string
       label?: string
+      channelId?: string
+      channelSeq?: number
       routineId?: string
       routineName?: string
       runId?: string
@@ -1163,7 +1165,7 @@ export function toolSummary(tool: string, args: unknown): string {
       return [skill, script].filter(Boolean).join(' · ')
     }
     case 'message_bot': {
-      const target = text('botId')
+      const target = text('mention') || text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments.length : 0
       const attSuffix = atts > 0 ? ` (+${atts} ${atts === 1 ? 'attachment' : 'attachments'})` : ''
@@ -1171,6 +1173,10 @@ export function toolSummary(tool: string, args: unknown): string {
       if (target && snippet) return `to ${target}: ${snippet}${attSuffix}`
       if (target && attSuffix) return `to ${target}${attSuffix}`
       return target ? `to ${target}` : `${snippet}${attSuffix}`.trim()
+    }
+    case 'read_channel': {
+      const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) ? Math.floor(input.limit) : null
+      return limit ? `limit ${limit}` : 'catch up'
     }
     case 'notify_user': {
       const title = text('title').replace(/\s+/g, ' ').trim()
@@ -1186,11 +1192,12 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('botId')
     case 'list_bots': {
       const scope = text('scope')
+      if (scope === 'channel') return 'channel'
       if (scope === 'peers') return 'peers'
       if (scope === 'all') return 'all'
       if (scope === 'descendants') return 'all descendants'
       if (scope === 'children') return 'children'
-      return input.includeDescendants ? 'all descendants' : 'children'
+      return input.includeDescendants ? 'all descendants' : 'channel'
     }
     case 'list_cli_agents': {
       const parts: string[] = []
@@ -1457,7 +1464,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'message_bot': {
-      const target = text('botId').trim()
+      const target = text('mention').trim() || text('botId').trim()
       const body = text('text').trim()
       const atts = Array.isArray(input.attachments) ? input.attachments : []
       const attLines = atts

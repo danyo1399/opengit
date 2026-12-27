@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#sqlite", "#migrations", "#remote", "#events", "#ux"]
 created: 2026-12-26
-updated: 2026-12-27
+updated: 2026-12-28
 related: [docs/specs/bots/bots.md, docs/specs/app/sqlite-migrations.md, docs/specs/app/event-bus.md]
 ---
 
@@ -40,7 +40,7 @@ This spec defines profile-scoped, collapsible, reorderable bot sections with bui
 - **FR-5** — Built-in **Ungrouped** must appear as the final section whenever at least one custom section exists (even if Ungrouped is empty, so it remains a drop target) or when **Pinned** is visible. When no custom sections exist and no top-level bots are pinned, the list must preserve the existing flat headerless bot list.
 - **FR-6** — Built-in **Pinned** and **Ungrouped** sections must support persisted collapse/expand state and must reject rename, delete, and reorder operations (and omit those actions from their UI controls).
 - **FR-7** — Custom empty sections must remain visible with a subtle empty/drop placeholder and must not be automatically deleted.
-- **FR-8** — Each top-level bot must belong to at most one custom section (`groupId: string | null`) and start **Ungrouped** (`null`) on creation. Assigning a sub-bot to a section must be rejected; sub-bots must always render beneath their parent bot inside the parent's section with their existing parent attribution badge, without independent drag/section-assignment actions.
+- **FR-8** — Each top-level bot must belong to at most one custom section (`groupId: string | null`) and start **Ungrouped** (`null`) on creation. Assigning a sub-bot to a section must be rejected; sub-bots are hidden from the main Desktop and Remote Web Bots lists (excluded from section rows, counts, and pinning) and surfaced inside their owner's flat Bot Channel while still inheriting their root parent's custom section context in `AGENTS.md`.
 - **FR-9** — Deleting a custom section must never delete any bots or conversation history; all bots assigned to the deleted section (including pinned bots whose stored assignment referenced that section) must become **Ungrouped** (`groupId = null`). Deleting a non-empty custom section in the UI must ask for confirmation explaining that bots will move to **Ungrouped**.
 - **FR-10** — Section headers must show a collapse chevron with accessible expanded state, section name, bot count, and aggregated unread and busy/waiting status indicators. Collapsing a section must hide its bot rows (including parent-owned sub-bots) while preserving aggregated unread counts and running/waiting indicators on the header.
 - **FR-11** — Desktop UI must provide a discoverable **New section** action with immediate inline naming, inline rename (`Enter` commits, `Escape` cancels, blur commits valid changes or reverts empty input, rejecting empty/duplicate names with feedback and restoring the original name), custom section header hover/menu actions (**Rename**, **Move up**, **Move down**, **Delete section…**) plus a drag handle and keyboard reorder support, drag-and-drop bot assignment onto sections, and a top-level bot context menu **Move to section** submenu listing custom sections and **Ungrouped** with the current section checked and disabled.

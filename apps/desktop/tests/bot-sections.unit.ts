@@ -156,7 +156,7 @@ describe('Shared bot section helpers', () => {
     expect(reorderBotGroupIds(groups, 'grp-a', 'grp-b', 'before')).toBeNull()
   })
 
-  it('derives flat list when no custom sections and no pinned bots exist', () => {
+  it('derives flat list of top-level bots only when no custom sections and no pinned bots exist', () => {
     const alpha = makeBotSummary({ id: 'a', name: 'Alpha', createdAt: 1000, lastMessageAt: 1000 })
     const beta = makeBotSummary({ id: 'b', name: 'Beta', createdAt: 2000, lastMessageAt: 2000 })
     const child = makeBotSummary({ id: 'c', name: 'Child', parentBotId: 'a', createdAt: 3000, lastMessageAt: 3000 })
@@ -164,10 +164,10 @@ describe('Shared bot section helpers', () => {
     const vm = buildBotListViewModel([alpha, beta, child], [], defaultBotBuiltinGroupCollapseState())
     expect(vm.isFlat).toBe(true)
     expect(vm.sections).toEqual([])
-    expect(vm.flatBots.map((b) => b.id)).toEqual(['c', 'b', 'a'])
+    expect(vm.flatBots.map((b) => b.id)).toEqual(['b', 'a'])
   })
 
-  it('derives Pinned -> custom -> Ungrouped sections with sub-bot parent ownership and aggregated indicators', () => {
+  it('derives Pinned -> custom -> Ungrouped sections with top-level bots only (hiding sub-bots from list and counts)', () => {
     const gWork = makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })
     const gEmpty = makeGroup({ id: 'grp-empty', name: 'Empty', position: 1, collapsed: false })
 
@@ -178,6 +178,7 @@ describe('Shared bot section helpers', () => {
       groupId: 'grp-work',
       lastMessageAt: 1000,
       unread: 2,
+      busy: true,
     })
     const pinnedChild = makeBotSummary({
       id: 'bot-pin-child',
@@ -193,6 +194,7 @@ describe('Shared bot section helpers', () => {
       groupId: 'grp-work',
       lastMessageAt: 2000,
       unread: 3,
+      waitingApproval: true,
     })
     const workChild = makeBotSummary({
       id: 'bot-work-child',
@@ -201,12 +203,6 @@ describe('Shared bot section helpers', () => {
       lastMessageAt: 6000,
       waitingApproval: true,
     })
-    const workGrandchild = makeBotSummary({
-      id: 'bot-work-grandchild',
-      name: 'Work Grandchild',
-      parentBotId: 'bot-work-child',
-      lastMessageAt: 7000,
-    })
     const ungroupedBot = makeBotSummary({
       id: 'bot-free',
       name: 'Free Bot',
@@ -214,7 +210,7 @@ describe('Shared bot section helpers', () => {
       lastMessageAt: 1500,
     })
 
-    const all = [pinnedInWork, pinnedChild, workParent, workChild, workGrandchild, ungroupedBot]
+    const all = [pinnedInWork, pinnedChild, workParent, workChild, ungroupedBot]
     const map = new Map(all.map((b) => [b.id, b]))
     const groupIds = new Set(['grp-work', 'grp-empty'])
 
@@ -228,11 +224,6 @@ describe('Shared bot section helpers', () => {
       id: BUILTIN_BOT_GROUP_PINNED,
       ownerBotId: 'bot-pin',
     })
-    expect(resolveBotRenderDestination(workGrandchild, map, groupIds)).toEqual({
-      kind: 'custom',
-      id: 'grp-work',
-      ownerBotId: 'bot-work',
-    })
 
     const vm = buildBotListViewModel(all, [gEmpty, gWork], { pinned: false, ungrouped: true })
     expect(vm.isFlat).toBe(false)
@@ -244,21 +235,14 @@ describe('Shared bot section helpers', () => {
     ])
 
     const [pinnedSec, workSec, emptySec, ungroupedSec] = vm.sections
-    // Pinned section contains pinned bot + its sub-bot
-    expect(pinnedSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([
-      ['bot-pin', 0, null],
-      ['bot-pin-child', 1, 'Pinned Bot'],
-    ])
-    expect(pinnedSec.unreadCount).toBe(3)
+    // Pinned section contains only the pinned top-level bot (sub-bots are hidden from Bots list)
+    expect(pinnedSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([['bot-pin', 0, null]])
+    expect(pinnedSec.unreadCount).toBe(2)
     expect(pinnedSec.hasBusy).toBe(true)
 
-    // Work section shows workParent + descendants (NOT pinnedInWork while pinned, but assignedCount includes both!)
-    expect(workSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([
-      ['bot-work', 0, null],
-      ['bot-work-child', 1, 'Work Parent'],
-      ['bot-work-grandchild', 2, 'Work Child'],
-    ])
-    expect(workSec.totalBotCount).toBe(3)
+    // Work section shows only top-level workParent (NOT pinnedInWork while pinned, and NOT hidden sub-bots)
+    expect(workSec.rows.map((r) => [r.bot.id, r.depth, r.parentName])).toEqual([['bot-work', 0, null]])
+    expect(workSec.totalBotCount).toBe(1)
     expect(workSec.topLevelCount).toBe(1)
     expect(workSec.assignedCount).toBe(2)
     expect(workSec.unreadCount).toBe(3)
@@ -322,7 +306,7 @@ describe('bots.sqlite v16 -> v17 migration and BotsDb group operations', () => {
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(23)
+    expect(BOTS_SCHEMA_VERSION).toBe(24)
     expect(db.getBot('bot-lead')).toMatchObject({
       id: 'bot-lead',
       groupId: null,
@@ -592,16 +576,16 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
 
     const alpha = await mgr.api.create({ name: 'Alpha', about: 'Top-level Alpha' })
     const alphaChild = await mgr.api.create({ name: 'Alpha Child', about: 'Child of Alpha', parentBotId: alpha.id })
-    const alphaGrandchild = await mgr.api.create({
-      name: 'Alpha Grandchild',
-      about: 'Grandchild of Alpha',
-      parentBotId: alphaChild.id,
+    const alphaChildB = await mgr.api.create({
+      name: 'Alpha Child B',
+      about: 'Sibling child of Alpha',
+      parentBotId: alpha.id,
     })
     const beta = await mgr.api.create({ name: 'Beta', about: 'Top-level Beta' })
     const gamma = await mgr.api.create({ name: 'Gamma', about: 'Ungrouped Gamma' })
 
     // Initially all bots are Ungrouped -> no section in frontmatter or intro
-    for (const bot of [alpha, alphaChild, alphaGrandchild, beta, gamma]) {
+    for (const bot of [alpha, alphaChild, alphaChildB, beta, gamma]) {
       const md = await readAgents(bot)
       expect(md).not.toContain('\nsection:')
       expect(md).not.toContain('You belong to the')
@@ -626,19 +610,19 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     await mgr.api.setPinned(gamma.id, false)
     expect(writtenPaths).toEqual([])
 
-    // Move Alpha into Release Engineering -> refreshes Alpha + child + grandchild, not Beta or Gamma
+    // Move Alpha into Release Engineering -> refreshes Alpha + its direct sub-bots, not Beta or Gamma
     writtenPaths.length = 0
     await mgr.api.setBotGroup(alpha.id, secEng.id)
     expect(writtenPaths.sort()).toEqual(
-      [botAgentsPath(alpha), botAgentsPath(alphaChild), botAgentsPath(alphaGrandchild)].sort(),
+      [botAgentsPath(alpha), botAgentsPath(alphaChild), botAgentsPath(alphaChildB)].sort(),
     )
-    for (const bot of [alpha, alphaChild, alphaGrandchild]) {
+    for (const bot of [alpha, alphaChild, alphaChildB]) {
       const md = await readAgents(bot)
       expect(parseBotAgentsMd(md).section).toBe('Release Engineering')
       expect(md).toContain('You belong to the "Release Engineering" section.')
     }
     expect(parseBotAgentsMd(await readAgents(alphaChild)).parentBotId).toBe(alpha.id)
-    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).parentBotId).toBe(alphaChild.id)
+    expect(parseBotAgentsMd(await readAgents(alphaChildB)).parentBotId).toBe(alpha.id)
     expect(parseBotAgentsMd(await readAgents(beta)).section).toBeUndefined()
 
     // Newly created sub-bot under a grouped parent immediately inherits the parent's section
@@ -666,19 +650,19 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     await mgr.api.renameGroup(secEng.id, '  Release Engineering  ')
     expect(writtenPaths).toEqual([])
 
-    // Rename Release Engineering -> Core Platform refreshes Alpha (+ descendants) and Beta, NOT Gamma
+    // Rename Release Engineering -> Core Platform refreshes Alpha (+ direct sub-bots) and Beta, NOT Gamma
     writtenPaths.length = 0
     await mgr.api.renameGroup(secEng.id, 'Core Platform')
     expect(writtenPaths.sort()).toEqual(
       [
         botAgentsPath(alpha),
         botAgentsPath(alphaChild),
-        botAgentsPath(alphaGrandchild),
+        botAgentsPath(alphaChildB),
         botAgentsPath(alphaChild2),
         botAgentsPath(beta),
       ].sort(),
     )
-    for (const bot of [alpha, alphaChild, alphaGrandchild, alphaChild2, beta]) {
+    for (const bot of [alpha, alphaChild, alphaChildB, alphaChild2, beta]) {
       const md = await readAgents(bot)
       expect(parseBotAgentsMd(md).section).toBe('Core Platform')
       expect(md).toContain('You belong to the "Core Platform" section.')
@@ -704,7 +688,7 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     expect(writtenPaths).toEqual([])
 
     // Failure isolation on deleteGroup: failing write for Alpha leaves SQLite updated, Alpha's old file intact,
-    // and still refreshes all descendants cleanly
+    // and still refreshes all sub-bots cleanly
     const alphaBeforeFailedDelete = await readAgents(alpha)
     writtenPaths.length = 0
     failWriteForPath = (filePath) => filePath === botAgentsPath(alpha)
@@ -715,9 +699,9 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     const afterDeleteList = await mgr.api.list()
     expect(afterDeleteList.groups.map((g) => g.id)).toEqual([secOps.id])
     expect(afterDeleteList.bots.find((b) => b.id === alpha.id)?.groupId).toBeNull()
-    // Alpha's file was left intact on write error, while all descendants were updated to omit section
+    // Alpha's file was left intact on write error, while all sub-bots were updated to omit section
     expect(await readAgents(alpha)).toBe(alphaBeforeFailedDelete)
-    for (const desc of [alphaChild, alphaGrandchild, alphaChild2]) {
+    for (const desc of [alphaChild, alphaChildB, alphaChild2]) {
       const md = await readAgents(desc)
       expect(parseBotAgentsMd(md).section).toBeUndefined()
       expect(md).not.toContain('You belong to the')
@@ -769,13 +753,15 @@ describe('Main Bots service (createBotsApi) section APIs, broadcasts, and degrad
     expect(parseBotAgentsMd(await readAgents(beta)).section).toBe('Site Reliability')
     expect(await readAgents(gamma)).toBe(gammaBeforeFailMove)
 
-    // Deleting a grouped root bot refreshes its orphaned child and grandchild to remove inherited section
+    // Deleting a grouped root bot cascades deletion of its direct sub-bots (and their homes)
     await mgr.api.setBotGroup(alpha.id, secOps.id)
     expect(parseBotAgentsMd(await readAgents(alphaChild)).section).toBe('Site Reliability')
-    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).section).toBe('Site Reliability')
+    expect(parseBotAgentsMd(await readAgents(alphaChildB)).section).toBe('Site Reliability')
     await mgr.api.delete(alpha.id)
-    expect(parseBotAgentsMd(await readAgents(alphaChild)).section).toBeUndefined()
-    expect(parseBotAgentsMd(await readAgents(alphaGrandchild)).section).toBeUndefined()
+    const remainingIds = (await mgr.api.list()).bots.map((b) => b.id)
+    expect(remainingIds).not.toContain(alpha.id)
+    expect(remainingIds).not.toContain(alphaChild.id)
+    expect(remainingIds).not.toContain(alphaChildB.id)
   })
 })
 
@@ -849,23 +835,25 @@ describe('Desktop BotListView renderer output', () => {
       expect(groupedHtml).toContain('data-group-id="grp-work"')
       expect(groupedHtml).toContain('data-group-id="grp-empty"')
       expect(groupedHtml).toContain('data-builtin-group="ungrouped"')
-      // Pinned row is visible; collapsed Work rows (both parent and sub-bot) are hidden while header preserves aggregated unread (5) & busy
+      // Pinned row is visible; collapsed Work row is hidden while header preserves top-level unread (2) & busy (sub-bots are hidden from list)
       expect(groupedHtml).toContain('Pinned Bot')
       expect(groupedHtml).not.toContain('Work Bot')
       expect(groupedHtml).not.toContain('Work Sub')
       expect(groupedHtml).toContain('aria-expanded="false"')
       expect(groupedHtml).toContain('data-testid="bot-group-unread"')
-      expect(groupedHtml).toContain('5 unread')
+      expect(groupedHtml).toContain('2 unread')
       expect(groupedHtml).toContain('data-testid="bot-group-busy"')
       // Empty custom section + empty Ungrouped show empty placeholders
       expect(groupedHtml).toContain('Drop a bot here')
       expect(groupedHtml).toContain('No ungrouped bots')
 
-      // 3. Expanded Work shows sub-bot under parent with badge, and built-in headers omit rename/delete/reorder
+      // 3. Expanded Work shows only top-level Work Bot (sub-bot stays hidden), and built-in headers omit rename/delete/reorder
       storeState.groups = [makeGroup({ id: 'grp-work', name: 'Work', position: 0, collapsed: false })]
       const expandedHtml = renderToStaticMarkup(createElement(BotListView, { onClose: () => {} }))
-      expect(expandedHtml).toContain('Sub-bot of Work Bot')
-      expect(expandedHtml).toContain('data-sub-bot="true"')
+      expect(expandedHtml).toContain('Work Bot')
+      expect(expandedHtml).not.toContain('Work Sub')
+      expect(expandedHtml).not.toContain('Sub-bot of Work Bot')
+      expect(expandedHtml).not.toContain('data-sub-bot="true"')
       expect(expandedHtml.match(/data-testid="bot-group-menu"/g)?.length).toBe(1)
       expect(expandedHtml.match(/data-testid="bot-group-drag-handle"/g)?.length).toBe(1)
 

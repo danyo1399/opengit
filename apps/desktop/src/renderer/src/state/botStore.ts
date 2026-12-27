@@ -26,6 +26,10 @@ import {
   transcriptHasMessageId,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
+  type BotChannelDetail,
+  type BotChannelEventFilter,
+  type BotChannelLiveEventPayload,
+  type BotChannelQueryOptions,
   type BotDetail,
   type BotDetailCounts,
   type BotGroup,
@@ -111,10 +115,30 @@ export interface BotStoreState {
   countsByBot: Record<string, BotDetailCounts>
   /** On-demand full tool call inputs/outputs keyed by `botId -> messageId`. */
   toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
+  /** Loaded flat channel details keyed by `channelId` (root bot ID). */
+  channelsById: Record<string, BotChannelDetail>
+  channelLoadingById: Record<string, boolean>
+  channelErrorById: Record<string, string | null>
+  /** Active UI filter/search per channel so live events only append when matching. */
+  channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
+  /** Highest channel `seq` seen by the user in Desktop UI (for activity indicator dots). */
+  channelLastViewedSeqById: Record<string, number>
+  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button). */
+  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
-  openBot: (botId: string) => Promise<BotDetail | null>
+  openBot: (
+    botId: string,
+    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' },
+  ) => Promise<BotDetail | null>
+  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  loadChannel: (
+    channelId: string,
+    options?: BotChannelQueryOptions & { appendOlder?: boolean },
+  ) => Promise<BotChannelDetail | null>
+  markChannelViewed: (channelId: string, seq?: number) => void
+  observeChannelEvent: (payload: BotChannelLiveEventPayload) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
   loadLatestMessages: (botId: string) => Promise<boolean>
@@ -212,6 +236,12 @@ const INITIAL_STATE = {
   routinesErrorByBot: {} as Record<string, string | null>,
   countsByBot: {} as Record<string, BotDetailCounts>,
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
+  channelsById: {} as Record<string, BotChannelDetail>,
+  channelLoadingById: {} as Record<string, boolean>,
+  channelErrorById: {} as Record<string, string | null>,
+  channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
+  channelLastViewedSeqById: {} as Record<string, number>,
+  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
@@ -488,10 +518,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    openBot: async (botId) => {
+    openBot: async (botId, openOptions) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
-      set({ paneOpen: true, activeBotId: botId, loadingBotId: botId, error: null })
+      set({
+        paneOpen: true,
+        activeBotId: botId,
+        loadingBotId: botId,
+        error: null,
+        pendingSubView: openOptions?.subView ?? null,
+      })
       try {
         const detail = await api.bots.open(botId)
         adoptDetail(detail)
@@ -504,6 +540,138 @@ export const useBots = create<BotStoreState>()((set, get) => {
         }))
         toast('error', 'Could not open bot', message)
         return null
+      }
+    },
+
+    consumePendingSubView: () => {
+      const next = get().pendingSubView
+      if (next !== null) {
+        set({ pendingSubView: null })
+      }
+      return next
+    },
+
+    loadChannel: async (channelId, queryOptions) => {
+      const filter: BotChannelEventFilter = queryOptions?.filter ?? 'all'
+      const query = (queryOptions?.query ?? '').trim()
+      const appendOlder = Boolean(queryOptions?.appendOlder)
+      set((state) => ({
+        channelLoadingById: { ...state.channelLoadingById, [channelId]: true },
+        channelErrorById: { ...state.channelErrorById, [channelId]: null },
+        channelQueryById: { ...state.channelQueryById, [channelId]: { filter, query } },
+      }))
+      try {
+        const detail = await api.bots.getChannel(channelId, {
+          beforeSeq: queryOptions?.beforeSeq,
+          filter,
+          query: query || undefined,
+          limit: queryOptions?.limit,
+        })
+        set((state) => {
+          const existing = state.channelsById[channelId]
+          let mergedDetail = detail
+          if (appendOlder && existing) {
+            const seenSeq = new Set(existing.events.map((e) => e.seq))
+            const olderUnique = detail.events.filter((e) => !seenSeq.has(e.seq))
+            const combined = [...olderUnique, ...existing.events].sort((a, b) => a.seq - b.seq)
+            mergedDetail = {
+              ...detail,
+              events: combined,
+              oldestSeq: combined.length > 0 ? combined[0].seq : detail.oldestSeq,
+              newestSeq: combined.length > 0 ? combined[combined.length - 1].seq : detail.newestSeq,
+            }
+          }
+          const prevViewed = state.channelLastViewedSeqById[channelId] ?? 0
+          return {
+            channelsById: { ...state.channelsById, [channelId]: mergedDetail },
+            channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
+            channelErrorById: { ...state.channelErrorById, [channelId]: null },
+            channelLastViewedSeqById: {
+              ...state.channelLastViewedSeqById,
+              [channelId]: Math.max(prevViewed, detail.latestSeq),
+            },
+          }
+        })
+        return detail
+      } catch (cause) {
+        const message = errorMessage(cause)
+        set((state) => ({
+          channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
+          channelErrorById: { ...state.channelErrorById, [channelId]: message },
+        }))
+        return null
+      }
+    },
+
+    markChannelViewed: (channelId, seq) => {
+      set((state) => {
+        const knownLatest =
+          seq ??
+          state.channelsById[channelId]?.latestSeq ??
+          state.bots.find((b) => b.id === channelId)?.channel?.latestSeq ??
+          0
+        const prev = state.channelLastViewedSeqById[channelId] ?? 0
+        if (knownLatest <= prev) return state
+        return {
+          channelLastViewedSeqById: {
+            ...state.channelLastViewedSeqById,
+            [channelId]: knownLatest,
+          },
+        }
+      })
+    },
+
+    observeChannelEvent: (payload) => {
+      const { channelId, event, latestSeq } = payload
+      let shouldReloadChannel = false
+      set((state) => {
+        const existing = state.channelsById[channelId]
+        const bots = state.bots.map((bot) => {
+          if (bot.id !== channelId || !bot.channel) return bot
+          return {
+            ...bot,
+            channel: {
+              ...bot.channel,
+              latestSeq: Math.max(bot.channel.latestSeq, latestSeq),
+              latestEventAt: event.at,
+              latestEventType: event.type,
+            },
+          }
+        })
+        if (!existing) {
+          return { bots }
+        }
+        const activeQuery = state.channelQueryById[channelId] ?? { filter: 'all' as const, query: '' }
+        const matchesFilter =
+          activeQuery.filter === 'all' ||
+          (activeQuery.filter === 'messages' ? event.type === 'message.posted' : event.type !== 'message.posted')
+        const hasSearch = activeQuery.query.length > 0
+        if (event.type === 'bot.joined' || event.type === 'bot.left' || event.type === 'bot.renamed') {
+          shouldReloadChannel = true
+        }
+        const alreadyHas = existing.events.some((e) => e.seq === event.seq)
+        const nextEvents =
+          !alreadyHas && matchesFilter && !hasSearch
+            ? [...existing.events, event].sort((a, b) => a.seq - b.seq)
+            : existing.events
+        return {
+          bots,
+          channelsById: {
+            ...state.channelsById,
+            [channelId]: {
+              ...existing,
+              events: nextEvents,
+              latestSeq: Math.max(existing.latestSeq, latestSeq),
+              newestSeq: nextEvents.length > 0 ? nextEvents[nextEvents.length - 1].seq : existing.newestSeq,
+              oldestSeq: nextEvents.length > 0 ? nextEvents[0].seq : existing.oldestSeq,
+              totalEvents: alreadyHas ? existing.totalEvents : existing.totalEvents + 1,
+            },
+          },
+        }
+      })
+      if (shouldReloadChannel) {
+        const activeQuery = get().channelQueryById[channelId]
+        void get().loadChannel(channelId, activeQuery)
       }
     },
 
@@ -1049,6 +1217,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const routinesErrorByBot = { ...state.routinesErrorByBot }
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
+        const channelsById = { ...state.channelsById }
+        const channelLoadingById = { ...state.channelLoadingById }
+        const channelErrorById = { ...state.channelErrorById }
+        const channelQueryById = { ...state.channelQueryById }
+        const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
+        delete channelsById[botId]
+        delete channelLoadingById[botId]
+        delete channelErrorById[botId]
+        delete channelQueryById[botId]
+        delete channelLastViewedSeqById[botId]
         delete transcripts[botId]
         delete transcriptPagination[botId]
         delete botModels[botId]
@@ -1077,7 +1255,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete countsByBot[botId]
         delete toolOutputsByBot[botId]
         return {
-          bots: state.bots.filter((bot) => bot.id !== botId),
+          bots: state.bots.filter((bot) => bot.id !== botId && bot.parentBotId !== botId),
           transcripts,
           transcriptPagination,
           botModels,
@@ -1105,6 +1283,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
           routinesErrorByBot,
           countsByBot,
           toolOutputsByBot,
+          channelsById,
+          channelLoadingById,
+          channelErrorById,
+          channelQueryById,
+          channelLastViewedSeqById,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })

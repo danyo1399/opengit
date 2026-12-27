@@ -116,6 +116,7 @@ export interface EventMap {
 
   // Bots
   'bot.event': AppEvents['bots:event']
+  'bot.channel': AppEvents['bots:channel']
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']

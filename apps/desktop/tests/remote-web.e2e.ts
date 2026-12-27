@@ -600,6 +600,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -891,6 +902,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -1330,6 +1352,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -1730,6 +1763,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -2256,6 +2300,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -2703,6 +2758,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => pins,
         setMessagePinned: async () => pins,
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -3300,6 +3366,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -3785,9 +3862,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.getByTestId('remote-login-submit').click()
         await page.getByTestId('bots-list').waitFor()
 
-        // 1. Flat headerless list when no sections and no pinned bots exist; mobile list omits row action buttons
+        // 1. Flat headerless list when no sections and no pinned bots exist; sub-bots are hidden and mobile list omits row action buttons
         expect(await page.getByTestId('bot-group').count()).toBe(0)
-        expect(await page.getByTestId('bot-row').count()).toBe(3)
+        expect(await page.getByTestId('bot-row').count()).toBe(2)
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
         expect(await page.locator('.rw-bot-row__actions').count()).toBe(0)
         expect(await page.getByTestId('bot-row-move-section-btn').count()).toBe(0)
         expect(await page.getByTestId('bot-row-pin-btn').count()).toBe(0)
@@ -3819,10 +3897,10 @@ describe('Remote Access: mobile web interface E2E', () => {
         const listAfterReorder = await botsMgr.api.list()
         expect(listAfterReorder.groups.map((g) => g.name)).toEqual(['Ops', 'Work'])
 
-        // 5. Move Alpha Bot to Work via bot overflow menu -> Move to section sheet on mobile; sub-bot follows Alpha into Work
+        // 5. Move Alpha Bot to Work via bot overflow menu -> Move to section sheet on mobile; sub-bot stays hidden from Bots list & counts
         const ungroupedBeforeMove = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
-        // Aggregated unread on Ungrouped header before opening Alpha = Alpha (2) + Child (1) = 3
-        expect(await ungroupedBeforeMove.getByTestId('bot-group-unread').textContent()).toBe('3')
+        // Aggregated unread on Ungrouped header excludes hidden sub-bots: Alpha (2) only
+        expect(await ungroupedBeforeMove.getByTestId('bot-group-unread').textContent()).toBe('2')
 
         const alphaRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
         await alphaRow.locator('.rw-bot-row__btn').click()
@@ -3840,16 +3918,16 @@ describe('Remote Access: mobile web interface E2E', () => {
           .poll(async () =>
             workSection.getByTestId('bot-row').evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id'))),
           )
-          .toEqual(['bot-alpha', 'bot-child'])
-        expect(await workSection.getByTestId('bot-parent-badge').textContent()).toContain('Sub-bot of Alpha Bot')
-        // Opening Alpha cleared Alpha's unread (2 -> 0); Work retains Child's unread (1)
-        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('1')
+          .toEqual(['bot-alpha'])
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
+        // Opening Alpha cleared Alpha's unread (2 -> 0); hidden sub-bot unread (1) does not count in section badges
+        expect(await workSection.getByTestId('bot-group-unread').count()).toBe(0)
 
-        // 6. Collapse Work and Ungrouped -> rows hidden, aggregated unread preserved, persists across reload
+        // 6. Collapse Work and Ungrouped -> rows hidden, collapse state persists across reload
         await workSection.getByTestId('bot-group-collapse').click()
         await expect.poll(() => workSection.getAttribute('data-collapsed')).toBe('true')
         expect(await workSection.getByTestId('bot-row').count()).toBe(0)
-        expect(await workSection.getByTestId('bot-group-unread').textContent()).toBe('1')
+        expect(await workSection.getByTestId('bot-group-unread').count()).toBe(0)
 
         const ungroupedSection = page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]')
         await ungroupedSection.getByTestId('bot-group-collapse').click()
@@ -3875,7 +3953,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         await botsMgr.api.setPinned('bot-beta', false)
         await expect.poll(groupNames).toEqual(['Ops', 'Work', 'Ungrouped'])
 
-        // Desktop viewport preserves Move to section button on top-level rows while omitting it on sub-bots
+        // Desktop viewport preserves Move to section button on top-level rows while keeping sub-bots hidden
         await page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getByTestId('bot-group-collapse').click()
         await expect
           .poll(() => page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getAttribute('data-collapsed'))
@@ -3886,14 +3964,9 @@ describe('Remote Access: mobile web interface E2E', () => {
             .getByTestId('bot-row-move-section-btn')
             .isVisible(),
         ).toBe(true)
-        expect(
-          await page
-            .locator('[data-testid="bot-row"][data-bot-id="bot-child"]')
-            .getByTestId('bot-row-move-section-btn')
-            .count(),
-        ).toBe(0)
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
 
-        // 7. Delete non-empty Work section -> confirms and moves Alpha (+ sub-bot) to Ungrouped without deleting bots
+        // 7. Delete non-empty Work section -> confirms and moves Alpha to Ungrouped without deleting bots (sub-bot remains hidden)
         await page.locator('[data-testid="bot-group"][data-builtin-group="ungrouped"]').getByTestId('bot-group-collapse').click()
         await page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getByTestId('bot-group-menu').click()
         await page.getByTestId('bot-group-action-delete').click()
@@ -3909,7 +3982,8 @@ describe('Remote Access: mobile web interface E2E', () => {
               .getByTestId('bot-row')
               .evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id'))),
           )
-          .toEqual(['bot-beta', 'bot-alpha', 'bot-child'])
+          .toEqual(['bot-beta', 'bot-alpha'])
+        expect((await botsMgr.api.list()).bots.some((b) => b.id === 'bot-child')).toBe(true)
 
         // 8. Strict CSP check: zero inline style attributes inside the Bots sidebar/sections and zero CSP violations
         const sidebarInlineStyles = await page.evaluate(
@@ -4327,7 +4401,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.getByTestId('remote-login-key').fill(apiKey)
         await page.getByTestId('remote-login-submit').click()
         await page.getByTestId('bots-list').waitFor()
-        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(3)
+        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(2)
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"]').count()).toBe(0)
 
         // 1. Mobile viewport (< 768px): zero right-side row action buttons in DOM
         expect(await page.locator('.rw-bot-row__actions').count()).toBe(0)
@@ -4335,12 +4410,12 @@ describe('Remote Access: mobile web interface E2E', () => {
           expect(await page.getByTestId(testId).count(), `mobile omits ${testId}`).toBe(0)
         }
 
-        // 2. Mobile row uses full width, preserves metadata/indicators/tooltips/sub-bot indent, and has no overflow
+        // 2. Mobile row uses full width, preserves metadata/indicators/tooltips, hides sub-bots, and has no overflow
         const mobileMetrics = await page.evaluate((expectedLongName) => {
           const longRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-long"]') as HTMLElement
           const longBtn = longRow.querySelector('.rw-bot-row__btn') as HTMLElement
           const longNameEl = longRow.querySelector('.rw-bot-row__name') as HTMLElement
-          const subRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-sub"]') as HTMLElement
+          const subRow = document.querySelector('[data-testid="bot-row"][data-bot-id="bot-sub"]')
           return {
             docScrollWidth: document.documentElement.scrollWidth,
             docClientWidth: document.documentElement.clientWidth,
@@ -4352,8 +4427,7 @@ describe('Remote Access: mobile web interface E2E', () => {
             hasTime: Boolean(longRow.querySelector('.rw-bot-row__time')?.textContent?.trim()),
             previewText: longRow.querySelector('.rw-bot-row__preview')?.textContent?.trim() ?? '',
             unreadText: longRow.querySelector('[data-testid="bot-unread-badge"]')?.textContent?.trim() ?? '',
-            subParentBadge: subRow.querySelector('[data-testid="bot-parent-badge"]')?.textContent?.trim() ?? '',
-            subPaddingLeft: parseFloat(getComputedStyle(subRow).paddingLeft),
+            hasSubRow: Boolean(subRow),
           }
         }, longBotName)
 
@@ -4364,10 +4438,9 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(mobileMetrics.hasTime).toBe(true)
         expect(mobileMetrics.previewText).toContain('Release pipeline ready')
         expect(mobileMetrics.unreadText).toBe('3')
-        expect(mobileMetrics.subParentBadge).toContain(`Sub-bot of ${longBotName}`)
-        expect(mobileMetrics.subPaddingLeft).toBeGreaterThanOrEqual(16)
+        expect(mobileMetrics.hasSubRow).toBe(false)
 
-        // Keyboard Tab from first bot row goes directly to the next row (no hidden focusable row action buttons)
+        // Keyboard Tab from first bot row goes directly to the next top-level row (no hidden focusable row action buttons)
         const firstRowBtn = page.getByTestId('bot-row').nth(0).locator('.rw-bot-row__btn')
         await firstRowBtn.focus()
         await page.keyboard.press('Tab')
@@ -4381,7 +4454,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         })
         expect(focusedTestId.testId).toBeNull()
         expect(focusedTestId.className).toContain('rw-bot-row__btn')
-        expect(focusedTestId.rowBotId).toBe('bot-sub')
+        expect(focusedTestId.rowBotId).toBe('bot-second')
 
         // 3. Tapping row opens bot, clears unread, and exposes Pin/Unpin, Move to section, Edit, Delete in bot menu
         await page.locator('[data-testid="bot-row"][data-bot-id="bot-long"] .rw-bot-row__btn').click()
@@ -4444,19 +4517,11 @@ describe('Remote Access: mobile web interface E2E', () => {
           .poll(async () =>
             engSection.getByTestId('bot-row').evaluateAll((els) => els.map((el) => el.getAttribute('data-bot-id'))),
           )
-          .toEqual(['bot-long', 'bot-sub'])
+          .toEqual(['bot-long'])
 
-        // 4. Sub-bot menu omits Pin and Move to section while keeping Edit and Delete
-        await page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"] .rw-bot-row__btn').click()
-        await expect.poll(() => page.getByTestId('bot-chat-title').textContent()).toBe('Sub Helper')
-        await page.getByTestId('bot-menu').click()
-        await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
-        expect(await page.getByTestId('bot-menu-pin').count()).toBe(0)
-        expect(await page.getByTestId('bot-menu-move-section').count()).toBe(0)
-        expect(await page.getByTestId('bot-edit').isVisible()).toBe(true)
-        expect(await page.getByTestId('bot-delete').isVisible()).toBe(true)
-        await page.keyboard.press('Escape')
-        await page.getByTestId('bot-back').click()
+        // 4. Sub-bot stays hidden from the Remote Web Bots list while remaining persisted in the channel
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"]').count()).toBe(0)
+        expect((await botsMgr.api.list()).bots.some((b) => b.id === 'bot-sub')).toBe(true)
 
         // 5. Edit and confirmed Delete via mobile bot menu (with cancel check first)
         await page.locator('[data-testid="bot-row"][data-bot-id="bot-second"] .rw-bot-row__btn').click()
@@ -4478,23 +4543,24 @@ describe('Remote Access: mobile web interface E2E', () => {
         await page.getByTestId('bot-delete').click()
         await page.getByTestId('confirm-ok').click()
         await expect.poll(() => page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
-        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(2)
+        await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
 
-        // 6. Desktop viewport (>= 768px): split-pane list retains visible, functional row action buttons
+        // 6. Desktop viewport (>= 768px): split-pane list retains visible, functional row action buttons; sub-bot stays hidden
         await page.setViewportSize({ width: 1280, height: 800 })
         const longDesktopRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]')
-        const subDesktopRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"]')
 
         await expect.poll(() => longDesktopRow.getByTestId('bot-row-pin-btn').isVisible()).toBe(true)
         expect(await longDesktopRow.getByTestId('bot-row-move-section-btn').isVisible()).toBe(true)
         expect(await longDesktopRow.getByTestId('bot-row-edit-btn').isVisible()).toBe(true)
         expect(await longDesktopRow.getByTestId('bot-row-delete-btn').isVisible()).toBe(true)
+        expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"]').count()).toBe(0)
 
-        // Sub-bot retains edit/delete on desktop but has no pin/move buttons
-        expect(await subDesktopRow.getByTestId('bot-row-edit-btn').isVisible()).toBe(true)
-        expect(await subDesktopRow.getByTestId('bot-row-delete-btn').isVisible()).toBe(true)
-        expect(await subDesktopRow.getByTestId('bot-row-pin-btn').count()).toBe(0)
-        expect(await subDesktopRow.getByTestId('bot-row-move-section-btn').count()).toBe(0)
+        // Root delete confirmation explicitly states cascaded sub-bot count before cancelling
+        await longDesktopRow.getByTestId('bot-row-delete-btn').click()
+        await expect.poll(() => page.getByTestId('confirm-dialog').isVisible()).toBe(true)
+        expect(await page.getByTestId('confirm-dialog').textContent()).toContain('1 sub-bot')
+        await page.getByTestId('confirm-cancel').click()
+        await expect.poll(() => page.getByTestId('confirm-dialog').count()).toBe(0)
 
         // Exercise desktop row pin & move-to-section buttons
         await longDesktopRow.getByTestId('bot-row-pin-btn').click()
@@ -4704,6 +4770,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],
@@ -5442,6 +5519,17 @@ describe('Remote Access: mobile web interface E2E', () => {
         listPinnedMessages: async () => [],
         setMessagePinned: async () => [],
         searchMessages: async () => [],
+        getChannel: async (channelId) => ({
+          channelId,
+          ownerBotId: channelId,
+          participants: [],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 0,
+          totalEvents: 0,
+        }),
         getAiExchange: async () => null,
         listAiExchanges: async () => [],
         listRoutines: async () => [],

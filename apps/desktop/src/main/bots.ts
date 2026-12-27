@@ -72,6 +72,7 @@ import {
 import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_PAYLOAD_VERSION,
+  areBotsInSameChannel,
   BOT_INBOX_QUEUE_NAME,
   BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
@@ -91,9 +92,12 @@ import {
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
   estimatePromptTokens,
   evaluateResumeCompaction,
+  fallbackBotAvatarColor,
+  fallbackBotAvatarEmoji,
   formatAttachmentBytes,
   formatAttachmentSummaryPreview,
   formatBotNotificationPreview,
+  formatChannelEventSummary,
   formatOriginPrompt,
   formatQuotedPrompt,
   inboxPromptKindFromOrigin,
@@ -104,6 +108,7 @@ import {
   isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
+  listChannelMembers,
   normalizeBotSettings,
   parseBotInboxPartitionKey,
   parseMessageOrigin,
@@ -112,11 +117,22 @@ import {
   prependOlderTranscriptItems,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
+  resolveBotChannelId,
+  resolveChannelDisplayName,
+  resolveChannelMentionFromText,
+  resolveExplicitChannelMention,
   sortBotSummariesForList,
   validateBotAvatarEmoji,
   type BotAttachmentRecord,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotChannelAttachmentMeta,
+  type BotChannelDetail,
+  type BotChannelEvent,
+  type BotChannelMention,
+  type BotChannelParticipant,
+  type BotChannelQueryOptions,
+  type BotChannelSummary,
   type BotDetail,
   type BotGroup,
   type BotInboxAttachmentRef,
@@ -198,6 +214,7 @@ import {
   type BotCommunicationGuardConfig,
   type DeliverUserNotificationResult,
   type DispatchBotMessageResult,
+  type ReadChannelToolResult,
 } from './botCommunication'
 import {
   canBotManageDescendant,
@@ -447,7 +464,12 @@ export interface CreateBotsApiOptions {
   /** Optional workflows service accessor for owned-workflow counts and bot-deletion preservation/disabling. */
   getWorkflowsService?: () => { onBotDeleted(botId: string): number; countByOwner(botId: string): number } | null
   /** Optional broadcaster override for unit tests outside Electron. */
-  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <
+    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+  >(
+    event: K,
+    payload: AppEvents[K],
+  ) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -622,13 +644,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
-  const dispatchAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(
+  const dispatchAppEvent: <
+    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+  >(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
     if (options.eventBus) {
       if (event === 'bots:event') {
         options.eventBus.publish('bot.event', payload as AppEvents['bots:event'])
+      } else if (event === 'bots:channel') {
+        options.eventBus.publish('bot.channel', payload as AppEvents['bots:channel'])
       } else if (event === 'bots:list') {
         options.eventBus.publish('bot.list', payload as AppEvents['bots:list'])
       } else if (event === 'bots:attachments') {
@@ -650,7 +676,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const botEventCoalescer = createTimedDeltaCoalescer<string>((botId, event) => {
     dispatchAppEvent('bots:event', { botId, event })
   })
-  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(
+  const emitAppEvent: <
+    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+  >(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
@@ -1839,11 +1867,56 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return defaultModel ?? models[0] ?? null
   }
 
+  function buildChannelSummaryForOwner(
+    ownerId: string,
+    allRecords?: readonly BotRecord[],
+    channelMetaMap?: ReturnType<BotsDb['getChannelSummaryMap']>,
+  ): BotChannelSummary | null {
+    const store = tryEnsureDb()
+    if (!store) return null
+    const records = allRecords ?? store.listBots()
+    const subBots = records.filter((b) => b.parentBotId === ownerId)
+    let activeSubBotCount = 0
+    for (const sub of subBots) {
+      const live = resolvedLive.get(sub.id)
+      if (live && !live.disposed && (live.transcript.busy || live.compacting || hasPendingApproval(live.transcript))) {
+        activeSubBotCount++
+      }
+    }
+    const meta = channelMetaMap ? channelMetaMap.get(ownerId) : store.getChannelSummaryMap().get(ownerId)
+    const nameById = new Map(records.map((b) => [b.id, b.name]))
+    let latestEventPreview: string | null = null
+    if (meta?.latestEventType && meta.latestEventPayload) {
+      const synthetic = {
+        channelId: ownerId,
+        seq: meta.latestSeq,
+        type: meta.latestEventType,
+        actorBotId: ownerId,
+        payload: meta.latestEventPayload,
+        at: meta.latestEventAt ?? 0,
+      } as BotChannelEvent
+      latestEventPreview = formatChannelEventSummary(synthetic, nameById)
+    }
+    return {
+      channelId: ownerId,
+      subBotCount: subBots.length,
+      activeSubBotCount,
+      latestSeq: meta?.latestSeq ?? 0,
+      latestEventAt: meta?.latestEventAt ?? null,
+      latestEventType: meta?.latestEventType ?? null,
+      latestEventPreview,
+    }
+  }
+
   function summaryOfRecord(
     record: BotRecord,
     models: readonly AgentModelInfo[],
     defaultModel: AgentModelInfo | null,
     queuedCounts?: ReadonlyMap<string, number>,
+    channelContext?: {
+      allRecords: readonly BotRecord[]
+      channelMetaMap: ReturnType<BotsDb['getChannelSummaryMap']>
+    },
   ): BotSummary {
     const live = resolvedLive.get(record.id)
     const activeLive = live && !live.disposed ? live : null
@@ -1857,6 +1930,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const queueBlockedReason =
       queuedCount > 0
         ? (blockedBots.get(record.id) ?? (!resolvedModel ? BOT_INBOX_NO_MODEL_REASON : null))
+        : null
+    const channel =
+      record.parentBotId === null
+        ? buildChannelSummaryForOwner(record.id, channelContext?.allRecords, channelContext?.channelMetaMap)
         : null
     return {
       id: record.id,
@@ -1887,6 +1964,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
       queuedCount,
       ...(queueBlockedReason ? { queueBlockedReason } : {}),
+      ...(channel ? { channel } : {}),
     }
   }
 
@@ -1919,13 +1997,32 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const groups = store.listGroups()
     const builtinGroupCollapsed = store.getBuiltinGroupCollapsed()
     const queuedCounts = getDurableQueuedCountsByBot()
+    const channelContext = {
+      allRecords: records,
+      channelMetaMap: store.getChannelSummaryMap(),
+    }
     return {
-      bots: sortBotSummariesForList(records.map((record) => summaryOfRecord(record, models, defaultModel, queuedCounts))),
+      bots: sortBotSummariesForList(
+        records.map((record) => summaryOfRecord(record, models, defaultModel, queuedCounts, channelContext)),
+      ),
       groups,
       builtinGroupCollapsed,
       defaultModel,
       defaultReasoningEffort: defaultReasoningEffort(),
       models,
+    }
+  }
+
+  function emitChannelEvent(event: BotChannelEvent): void {
+    if (closed) return
+    try {
+      emitAppEvent('bots:channel', {
+        channelId: event.channelId,
+        event,
+        latestSeq: event.seq,
+      })
+    } catch (error) {
+      log.debug('failed to emit bots:channel event', { channelId: event.channelId, seq: event.seq, error })
     }
   }
 
@@ -2649,8 +2746,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function buildPersonaPromptForRecord(
     activeContext?: {
-      activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
-      activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+      activeBotOrigin?: {
+        botId: string
+        botName?: string
+        hops: number
+        maxHops: number
+        channelId?: string
+        channelSeq?: number
+      }
+      activeSystemOrigin?: {
+        source?: string
+        label?: string
+        hops?: number
+        maxHops?: number
+        channelId?: string
+        channelSeq?: number
+      }
     },
   ): string {
     return renderBotPersonaPrompt({
@@ -2660,8 +2771,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function activePromptContextFor(origin?: MessageOrigin, chain?: MessageChainMeta): {
-    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
-    activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+    activeBotOrigin?: {
+      botId: string
+      botName?: string
+      hops: number
+      maxHops: number
+      channelId?: string
+      channelSeq?: number
+    }
+    activeSystemOrigin?: {
+      source?: string
+      label?: string
+      hops?: number
+      maxHops?: number
+      channelId?: string
+      channelSeq?: number
+    }
   } {
     if (origin?.kind === 'bot') {
       return {
@@ -2670,6 +2795,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           botName: origin.botName,
           hops: chain?.hops ?? 1,
           maxHops: communicationGuard.maxHops,
+          ...(origin.channelId ? { channelId: origin.channelId } : {}),
+          ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
         },
       }
     }
@@ -2679,6 +2806,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           source: origin.source,
           label: origin.label,
           ...(chain ? { hops: chain.hops, maxHops: communicationGuard.maxHops } : {}),
+          ...(origin.channelId ? { channelId: origin.channelId } : {}),
+          ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
         },
       }
     }
@@ -3034,6 +3163,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         armIdleDisposeTimer(session.botId, session)
         evictLruIdleLiveSessions()
       }
+    }).finally(() => {
+      if (!closed && !session.disposed && !session.transcript.busy && !session.compacting && getDurableQueuedCount(session.botId) > 0) {
+        inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+      }
     })
     return userMessageId
   }
@@ -3289,6 +3422,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     enqueueOptions?: {
       dedupeKey?: string
       allowQueueWhenBusy?: boolean
+      /** Optional callback invoked immediately after durable enqueue succeeds and before dispatch/claim. */
+      onEnqueued?: (inboxId: string) => BotInboxItem | void
     },
   ): Promise<{ queued: boolean; inboxId: string; messageId?: string }> {
     if (closed) {
@@ -3329,6 +3464,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (canAttemptImmediate) finishBotDispatch(botId)
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item))
       throw error
+    }
+
+    let effectiveItem = item
+    if (enqueueOptions?.onEnqueued) {
+      const updatedPayload = enqueueOptions.onEnqueued(inboxId)
+      if (updatedPayload) {
+        effectiveItem = updatedPayload
+        try {
+          inboxQueues.updateQueuedMessage<BotInboxItem>(BOT_INBOX_QUEUE_NAME, inboxId, () => ({
+            payload: updatedPayload,
+          }))
+        } catch {
+          // Best-effort update before claim.
+        }
+      }
     }
 
     const core = inboxQueues.getCore()
@@ -3396,7 +3546,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id: inboxId,
       queue: BOT_INBOX_QUEUE_NAME,
       partitionKey: botInboxPartitionKey(botId),
-      payload: item,
+      payload: effectiveItem,
       dedupeKey: enqueueOptions?.dedupeKey ?? null,
       mutexKey: null,
       priority: 0,
@@ -3630,24 +3780,142 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  async function readChannelForTool(input: {
+    botId: string
+    limit?: number
+  }): Promise<ReadChannelToolResult> {
+    if (closed) {
+      return { ok: false, code: 'degraded', reason: 'Bots service has shut down.' }
+    }
+    const store = tryEnsureDb()
+    if (!store) {
+      return { ok: false, code: 'degraded', reason: 'Bots database is unavailable (degraded mode).' }
+    }
+    const allBots = store.listBots()
+    const channelId = resolveBotChannelId(input.botId, allBots)
+    if (!channelId) {
+      return { ok: false, code: 'not_found', reason: `Bot "${input.botId}" does not exist.` }
+    }
+    const batch = store.consumeChannelEvents(channelId, input.botId, {
+      limit: input.limit,
+      now: now(),
+    })
+    const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
+    const projectedEvents = batch.events.map((ev) => {
+      let fallbackActorName = ev.actorBotId
+      if (ev.type === 'channel.created') fallbackActorName = ev.payload.ownerName
+      else if (ev.type === 'bot.joined' || ev.type === 'bot.left') fallbackActorName = ev.payload.botName
+      else if (ev.type === 'bot.renamed') fallbackActorName = ev.payload.newName
+      else if (ev.type === 'message.posted') fallbackActorName = ev.payload.senderNameAtSend
+      else if (ev.type === 'bot.turn.settled') fallbackActorName = ev.payload.botNameAtSend
+      const actorName = resolveChannelDisplayName(ev.actorBotId, fallbackActorName, currentNameById)
+      return {
+        ...ev,
+        actorName,
+        summary: formatChannelEventSummary(ev, currentNameById),
+      }
+    })
+    return {
+      ok: true,
+      channelId: batch.channelId,
+      events: projectedEvents,
+      previousHighWaterMark: batch.previousHighWaterMark,
+      highWaterMark: batch.highWaterMark,
+      latestSeq: batch.latestSeq,
+      hasMore: batch.hasMore,
+    }
+  }
+
   async function dispatchBotMessage(input: {
     senderBotId: string
-    targetBotId: string
+    targetBotId?: string
+    mention?: string
     text: string
     attachments?: readonly unknown[]
   }): Promise<DispatchBotMessageResult> {
     const store = ensureDb()
     const allBots = store.listBots()
-    const target = allBots.find((b) => b.id === input.targetBotId)
+    const senderRecord = allBots.find((b) => b.id === input.senderBotId)
+    if (!senderRecord) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Sender bot "${input.senderBotId}" does not exist.`,
+      }
+    }
+
+    const senderChannelId = resolveBotChannelId(input.senderBotId, allBots)
+    const channelMembers = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
+
+    let resolvedTargetBotId = ''
+    let resolvedMention: BotChannelMention | null = null
+    const rawTargetId = typeof input.targetBotId === 'string' ? input.targetBotId.trim() : ''
+    const rawMention = typeof input.mention === 'string' ? input.mention.trim() : ''
+
+    if (rawMention || rawTargetId.startsWith('@')) {
+      const mentionInput = rawMention || rawTargetId
+      const mentionResult = resolveExplicitChannelMention({
+        rawMention: mentionInput,
+        senderBotId: input.senderBotId,
+        members: channelMembers,
+      })
+      if (!mentionResult.ok) {
+        return {
+          ok: false,
+          code:
+            mentionResult.code === 'self_mention'
+              ? 'self_message'
+              : mentionResult.code === 'invalid_mention'
+                ? 'invalid_args'
+                : mentionResult.code,
+          reason: mentionResult.reason,
+          ...(mentionResult.candidates ? { candidates: mentionResult.candidates } : {}),
+        }
+      }
+      if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== mentionResult.mention.botId) {
+        return {
+          ok: false,
+          code: 'multiple_recipients',
+          reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${mentionInput}" (${mentionResult.mention.botId}). Only one recipient is allowed per message.`,
+        }
+      }
+      resolvedTargetBotId = mentionResult.mention.botId
+      resolvedMention = mentionResult.mention
+    } else if (rawTargetId) {
+      resolvedTargetBotId = rawTargetId
+    } else {
+      const textMentionResult = resolveChannelMentionFromText({
+        text: input.text,
+        senderBotId: input.senderBotId,
+        members: channelMembers,
+      })
+      if (!textMentionResult.ok) {
+        return {
+          ok: false,
+          code:
+            textMentionResult.code === 'self_mention'
+              ? 'self_message'
+              : textMentionResult.code === 'invalid_mention'
+                ? 'invalid_args'
+                : textMentionResult.code,
+          reason: textMentionResult.reason,
+          ...(textMentionResult.candidates ? { candidates: textMentionResult.candidates } : {}),
+        }
+      }
+      resolvedTargetBotId = textMentionResult.mention.botId
+      resolvedMention = textMentionResult.mention
+    }
+
+    const target = allBots.find((b) => b.id === resolvedTargetBotId)
     if (!target) {
       return {
         ok: false,
         code: 'not_found',
-        reason: `Target bot "${input.targetBotId}" does not exist.`,
+        reason: `Target bot "${resolvedTargetBotId}" does not exist.`,
       }
     }
 
-    const access = canBotMessageTarget(input.senderBotId, input.targetBotId, allBots)
+    const access = canBotMessageTarget(input.senderBotId, resolvedTargetBotId, allBots)
     if (!access.allowed) {
       return {
         ok: false,
@@ -3656,8 +3924,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const senderRecord = allBots.find((b) => b.id === input.senderBotId)
-    const senderName = senderRecord?.name ?? input.senderBotId
+    const sameChannel = areBotsInSameChannel(input.senderBotId, resolvedTargetBotId, allBots)
+    const channelId = sameChannel ? senderChannelId : null
+    if (sameChannel && !resolvedMention) {
+      resolvedMention = { botId: target.id, nameAtSend: target.name }
+    }
+
+    const senderName = senderRecord.name
     const senderLive = resolvedLive.get(input.senderBotId)
     const activeChain = senderLive?.activeChain ?? null
     const senderHomeDir = senderLive?.homeDir ?? botHomeDir(input.senderBotId)
@@ -3689,7 +3962,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     // Dry-run guard checks before hydrating target so refused messages never wake it or consume budget.
     const dryRun = communicationGuard.evaluate({
       senderBotId: input.senderBotId,
-      targetBotId: input.targetBotId,
+      targetBotId: resolvedTargetBotId,
       activeChain,
       estimatedTokens: dryRunTokens,
       originKind: 'bot',
@@ -3702,7 +3975,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const targetLive = await ensureLiveSession(input.targetBotId)
+    const targetLive = await ensureLiveSession(resolvedTargetBotId)
     if (!targetLive.handle.model) {
       return {
         ok: false,
@@ -3725,7 +3998,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (validatedAttachments?.ok && validatedAttachments.items.length > 0) {
       try {
         prepared = await prepareAttachmentsForRecipient({
-          recipientBotId: input.targetBotId,
+          recipientBotId: resolvedTargetBotId,
           recipientHomeDir: targetLive.homeDir,
           store,
           items: validatedAttachments.items,
@@ -3755,7 +4028,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const committed = communicationGuard.checkAndRecordCall({
       senderBotId: input.senderBotId,
-      targetBotId: input.targetBotId,
+      targetBotId: resolvedTargetBotId,
       activeChain,
       estimatedTokens: finalEstimatedTokens,
       originKind: 'bot',
@@ -3763,7 +4036,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!committed.allowed) {
       if (prepared?.newlyCreatedRecords.length) {
         cleanupUnlinkedAttachments(
-          input.targetBotId,
+          resolvedTargetBotId,
           prepared.newlyCreatedRecords.map((r) => r.id),
         )
       }
@@ -3780,20 +4053,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const newlyCreatedIdSet = new Set(prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : [])
 
     if (prepared && prepared.newlyCreatedRecords.length > 0) {
-      broadcastAttachments(input.targetBotId)
+      broadcastAttachments(resolvedTargetBotId)
       for (const attRecord of prepared.newlyCreatedRecords) {
         options.eventBus?.publish('attachment.added', {
-          botId: input.targetBotId,
+          botId: resolvedTargetBotId,
           attachment: toAttachmentSummary(attRecord),
         })
         if (attRecord.kind === 'document' || attRecord.kind === 'text' || attRecord.kind === 'file') {
-          runBackgroundExtraction(input.targetBotId, attRecord)
+          runBackgroundExtraction(resolvedTargetBotId, attRecord)
         }
       }
     }
 
     // Build structured durable attachment refs (no base64 or inline document text).
     const inboxAttachmentRefs: BotInboxAttachmentRef[] = []
+    const channelAttachments: BotChannelAttachmentMeta[] = []
     if (validatedAttachments?.ok && prepared) {
       let storedIdx = 0
       for (const item of validatedAttachments.items) {
@@ -3813,6 +4087,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ...(rec.kind === 'image' && newlyCreated ? { needsImageDescription: true } : {}),
             ...(fallbackDesc ? { fallbackImageDescription: fallbackDesc } : {}),
           })
+          channelAttachments.push({
+            name: item.displayName,
+            kind: rec.kind,
+            attachmentId: rec.id,
+          })
         } else {
           inboxAttachmentRefs.push({
             mode: 'path-only',
@@ -3824,6 +4103,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ...(item.sourceRecord?.imageDescription.trim()
               ? { imageDescription: item.sourceRecord.imageDescription.trim() }
               : {}),
+          })
+          channelAttachments.push({
+            name: item.displayName,
+            kind: item.kind,
           })
         }
       }
@@ -3842,7 +4125,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const inboxItem: BotInboxItem = {
       version: BOT_INBOX_PAYLOAD_VERSION,
-      botId: input.targetBotId,
+      botId: resolvedTargetBotId,
       kind: 'bot',
       text: trimmed,
       origin,
@@ -3852,11 +4135,51 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       createdAt: now(),
     }
 
-    clearAllIdleTimers(input.targetBotId)
+    let appendedChannelEvent: Extract<BotChannelEvent, { type: 'message.posted' }> | null = null
+    clearAllIdleTimers(resolvedTargetBotId)
     let delivery: { queued: boolean; inboxId: string; messageId?: string }
     try {
-      delivery = await enqueueInboxItemAndMaybeDispatch(input.targetBotId, inboxItem, {
+      delivery = await enqueueInboxItemAndMaybeDispatch(resolvedTargetBotId, inboxItem, {
         allowQueueWhenBusy: true,
+        onEnqueued:
+          channelId && resolvedMention
+            ? () => {
+                // Delivery accepted: append immutable `message.posted` event to channel stream.
+                // Note: posting does NOT advance the sender's high-water mark cursor.
+                const eventAt = now()
+                const sourceTurnId = senderLineage?.turnId ?? null
+                const posted = store.appendChannelEvent({
+                  channelId,
+                  type: 'message.posted',
+                  actorBotId: input.senderBotId,
+                  payload: {
+                    senderBotId: input.senderBotId,
+                    senderNameAtSend: senderName,
+                    recipientBotId: target.id,
+                    mentions: [resolvedMention],
+                    text: trimmed,
+                    ...(channelAttachments.length > 0 ? { attachments: channelAttachments } : {}),
+                    ...(sourceTurnId ? { sourceTurnId } : {}),
+                    chainId: committed.nextChain.chainId,
+                    hops: committed.nextChain.hops,
+                  },
+                  at: eventAt,
+                })
+                appendedChannelEvent = posted
+                emitChannelEvent(posted)
+                broadcastList()
+                return {
+                  ...inboxItem,
+                  origin: {
+                    kind: 'bot',
+                    botId: input.senderBotId,
+                    botName: senderName,
+                    channelId,
+                    channelSeq: posted.seq,
+                  },
+                }
+              }
+            : undefined,
       })
     } catch (error) {
       return {
@@ -3888,6 +4211,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: committed.nextChain,
       queued: delivery.queued,
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+      ...(appendedChannelEvent
+        ? {
+            channelId: (appendedChannelEvent as Extract<BotChannelEvent, { type: 'message.posted' }>).channelId,
+            channelSeq: (appendedChannelEvent as Extract<BotChannelEvent, { type: 'message.posted' }>).seq,
+            mentions: (appendedChannelEvent as Extract<BotChannelEvent, { type: 'message.posted' }>).payload.mentions,
+          }
+        : {}),
       ...(attachmentNames.length > 0 ? { attachmentCount: attachmentNames.length, attachmentNames } : {}),
     }
   }
@@ -3903,6 +4233,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     summaryText: string
     activeChain: MessageChainMeta | null
     childLineage?: BotTurnLineage | null
+    channelSeq?: number
   }): Promise<void> {
     if (closed || deletingBots.has(input.parentId)) return
     const store = tryEnsureDb()
@@ -3970,7 +4301,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     try {
       await enqueueOrDispatchPrompt(input.parentId, {
         text: input.summaryText,
-        origin: { kind: 'system', source: 'sub-bot-settle', label: `Sub-bot ${input.childName}` },
+        origin: {
+          kind: 'system',
+          source: 'sub-bot-settle',
+          label: `Sub-bot ${input.childName}`,
+          channelId: input.parentId,
+          ...(input.channelSeq !== undefined ? { channelSeq: input.channelSeq } : {}),
+        },
         chain: committed.nextChain,
         lineage: settleLineage,
         allowQueueWhenBusy: true,
@@ -4534,6 +4871,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw error
       }
     })
+
+    if (parentBotId) {
+      const latestPage = store.listChannelEventsPage(parentBotId, { limit: 1 })
+      const joinedEvent = latestPage.events[latestPage.events.length - 1]
+      if (joinedEvent && joinedEvent.type === 'bot.joined' && joinedEvent.payload.botId === record.id) {
+        emitChannelEvent(joinedEvent)
+      }
+    }
 
     const { models, defaultModel } = await currentModels()
     const summary = summaryOfRecord(record, models, defaultModel)
@@ -5636,6 +5981,44 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           replyText,
           errorText,
         })
+        const boundedSummary = (() => {
+          const raw = replyText || (errorText ? `Run ended with error: ${errorText}` : 'Completed with no text response.')
+          return raw.length > 1_500 ? `${raw.slice(0, 1_499).trimEnd()}…` : raw
+        })()
+        const boundedError = errorText
+          ? errorText.length > 500
+            ? `${errorText.slice(0, 499).trimEnd()}…`
+            : errorText
+          : null
+        let settledChannelSeq: number | undefined
+        const storeForSettle = tryEnsureDb()
+        if (storeForSettle && storeForSettle.getBot(parentId)) {
+          try {
+            const settleEv = storeForSettle.appendChannelEvent({
+              channelId: parentId,
+              type: 'bot.turn.settled',
+              actorBotId: record.id,
+              payload: {
+                botId: record.id,
+                botNameAtSend: record.name,
+                parentBotId: parentId,
+                status: boundedError ? 'error' : 'completed',
+                summary: boundedSummary,
+                ...(boundedError ? { error: boundedError } : {}),
+                ...(settledLineage?.turnId ? { sourceTurnId: settledLineage.turnId } : {}),
+              },
+              at: now(),
+            })
+            settledChannelSeq = settleEv.seq
+            emitChannelEvent(settleEv)
+          } catch (error) {
+            log.warn('failed to append bot.turn.settled channel event', {
+              botId: record.id,
+              parentBotId: parentId,
+              error,
+            })
+          }
+        }
         trackBackgroundTask(
           dispatchSystemNotification({
             childId: record.id,
@@ -5644,6 +6027,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             summaryText,
             activeChain: settledChain,
             childLineage: settledLineage,
+            ...(settledChannelSeq !== undefined ? { channelSeq: settledChannelSeq } : {}),
           }).catch((error: unknown) => {
             if (closed || deletingBots.has(parentId)) return
             log.warn('sub-bot settle notification failed', {
@@ -5788,6 +6172,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
       registerCommunicationBotTools(registry, {
         dispatchMessage: dispatchBotMessage,
+        readChannel: readChannelForTool,
         notifyUser: deliverUserNotification,
       })
       registerSubBotTools(registry, {
@@ -5870,16 +6255,51 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           checkCommunicationPolicy: (commCall) => {
             if (commCall.toolName === 'message_bot') {
               const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
-              const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
+              const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
+              const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
               const text = typeof args.text === 'string' ? args.text : ''
-              if (targetBotId) {
-                const access = canBotMessageTarget(session!.botId, targetBotId, ensureDb().listBots())
+              const allBots = ensureDb().listBots()
+              let resolvedTargetId = ''
+              if (rawMention || rawTargetId.startsWith('@')) {
+                const senderChannelId = resolveBotChannelId(session!.botId, allBots)
+                const members = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
+                const resolved = resolveExplicitChannelMention({
+                  rawMention: rawMention || rawTargetId,
+                  senderBotId: session!.botId,
+                  members,
+                })
+                if (!resolved.ok) {
+                  return { reason: resolved.reason }
+                }
+                if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== resolved.mention.botId) {
+                  return {
+                    reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${rawMention || rawTargetId}" (${resolved.mention.botId}). Only one recipient is allowed per message.`,
+                  }
+                }
+                resolvedTargetId = resolved.mention.botId
+              } else if (rawTargetId) {
+                resolvedTargetId = rawTargetId
+              } else if (text.includes('@')) {
+                const senderChannelId = resolveBotChannelId(session!.botId, allBots)
+                const members = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
+                const resolved = resolveChannelMentionFromText({
+                  text,
+                  senderBotId: session!.botId,
+                  members,
+                })
+                if (!resolved.ok) {
+                  return { reason: resolved.reason }
+                }
+                resolvedTargetId = resolved.mention.botId
+              }
+              if (resolvedTargetId) {
+                const access = canBotMessageTarget(session!.botId, resolvedTargetId, allBots)
                 if (!access.allowed) {
                   return { reason: access.reason }
                 }
                 const check = communicationGuard.evaluate({
                   senderBotId: session!.botId,
-                  targetBotId,
+                  targetBotId: resolvedTargetId,
                   activeChain: session!.activeChain ?? null,
                   estimatedTokens: estimatePromptTokens(text),
                   originKind: 'bot',
@@ -6431,6 +6851,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           updated.mcpServers.some((name, idx) => name !== previousMcpServers[idx]))
 
       if (updated.name !== previousName && !closed && db) {
+        const channelId = updated.parentBotId ?? updated.id
+        try {
+          const renamedEvent = store.appendChannelEvent({
+            channelId,
+            type: 'bot.renamed',
+            actorBotId: updated.id,
+            payload: {
+              botId: updated.id,
+              previousName,
+              newName: updated.name,
+            },
+            at: now(),
+          })
+          emitChannelEvent(renamedEvent)
+        } catch (error) {
+          log.warn('failed to append bot.renamed channel event', { botId: updated.id, channelId, error })
+        }
         for (const child of store.listChildBots(updated.id)) {
           if (closed || !db) break
           await syncBotAgentsMd(child, store)
@@ -6718,39 +7155,86 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const existing = store.getBot(botId)
       if (!existing) return
+
+      const isRootBot = existing.parentBotId === null
+      const childIds = isRootBot
+        ? collectBotAndDescendantIds([botId], store).filter((id) => id !== botId)
+        : []
+      const allDeletingIds = [botId, ...childIds]
+
       let releaseDelete!: () => void
       const deleteGate = new Promise<void>((resolve) => {
         releaseDelete = resolve
       })
-      deletingBots.set(botId, deleteGate)
+      for (const targetId of allDeletingIds) {
+        if (!deletingBots.has(targetId)) {
+          deletingBots.set(targetId, deleteGate)
+        }
+      }
+
       try {
+        // Clean up sub-bots first (when deleting a root bot) and then the target bot itself.
+        const cleanupOrder = [...childIds, botId]
+        for (const targetId of cleanupOrder) {
+          abortAllExtractionsForBot(targetId)
+          mediaRegistry.clearBot(targetId)
+          options.getRoutineService?.()?.onBotDeleted(targetId)
+          options.getWorkflowsService?.()?.onBotDeleted(targetId)
+          options.onBotDeleted?.(targetId)
+          botEventCoalescer.clear(targetId)
+          await disposeLiveSession(targetId)
+          await waitForBotBackgroundTasks(targetId)
+          communicationGuard.reset(targetId)
+        }
+
+        // Remove home folders for any cascaded sub-bots first, then delete the target home + DB rows.
+        for (const childId of childIds) {
+          const childHome = botHomeDir(childId)
+          await withAgentsMdLock(childId, async () => {
+            if (closed || !db) return
+            await fs.rm(childHome, { recursive: true, force: true })
+          })
+        }
+
         const homeDir = botHomeDir(botId)
-        const descendantIds = collectBotAndDescendantIds([botId], store).filter((id) => id !== botId)
-        abortAllExtractionsForBot(botId)
-        mediaRegistry.clearBot(botId)
-        options.getRoutineService?.()?.onBotDeleted(botId)
-        options.getWorkflowsService?.()?.onBotDeleted(botId)
-        options.onBotDeleted?.(botId)
-        botEventCoalescer.clear(botId)
-        await disposeLiveSession(botId)
-        await waitForBotBackgroundTasks(botId)
-        communicationGuard.reset(botId)
         await withAgentsMdLock(botId, async () => {
           if (closed || !db) return
           await fs.rm(homeDir, { recursive: true, force: true })
           if (!closed && db) store.deleteBot(botId)
         })
-        if (!closed && db) {
-          for (const descendantId of descendantIds) {
-            if (closed || !db) break
-            const descendant = store.getBot(descendantId)
-            if (descendant) await syncBotAgentsMd(descendant, store)
+
+        // Deleting an individual sub-bot appends `bot.left` to its owner's channel while retaining channel history.
+        if (!isRootBot && existing.parentBotId && !closed && db && !deletingBots.has(existing.parentBotId)) {
+          if (store.getBot(existing.parentBotId)) {
+            try {
+              const leftEvent = store.appendChannelEvent({
+                channelId: existing.parentBotId,
+                type: 'bot.left',
+                actorBotId: existing.id,
+                payload: {
+                  botId: existing.id,
+                  botName: existing.name,
+                  reason: 'deleted',
+                },
+                at: now(),
+              })
+              emitChannelEvent(leftEvent)
+            } catch (error) {
+              log.warn('failed to append bot.left channel event', {
+                botId: existing.id,
+                channelId: existing.parentBotId,
+                error,
+              })
+            }
           }
         }
+
         broadcastList()
       } finally {
-        if (deletingBots.get(botId) === deleteGate) {
-          deletingBots.delete(botId)
+        for (const targetId of allDeletingIds) {
+          if (deletingBots.get(targetId) === deleteGate) {
+            deletingBots.delete(targetId)
+          }
         }
         releaseDelete()
       }
@@ -7683,6 +8167,102 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
     },
 
+    async getChannel(channelId: string, queryOptions?: BotChannelQueryOptions): Promise<BotChannelDetail> {
+      const store = ensureDb()
+      const owner = store.getBot(channelId)
+      if (!owner) throw new Error('That bot channel no longer exists.')
+      if (owner.parentBotId !== null) {
+        throw new Error('Only top-level bots own a channel.')
+      }
+      const allBots = store.listBots()
+      const currentNameById = new Map(allBots.map((b) => [b.id, b.name]))
+      const queuedCounts = getDurableQueuedCountsByBot()
+      const cursorsByBotId = new Map(store.listChannelCursors(channelId).map((c) => [c.botId, c.lastSeenSeq]))
+
+      const toParticipant = (record: BotRecord, role: 'owner' | 'sub-bot'): BotChannelParticipant => {
+        const live = resolvedLive.get(record.id)
+        const activeLive = live && !live.disposed ? live : null
+        const busy = activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false
+        const compacting = activeLive ? activeLive.compacting : false
+        const waitingApproval = activeLive ? hasPendingApproval(activeLive.transcript) : false
+        const homeDir = botHomeDir(record.id)
+        const hasValidAvatarImage =
+          record.avatarKind === 'image' &&
+          record.avatarImageVersion !== null &&
+          resolveBotAvatarImageFile(homeDir, record.avatarImageVersion) !== null
+        const status: BotChannelParticipant['status'] = waitingApproval
+          ? 'waiting'
+          : busy
+            ? 'active'
+            : 'idle'
+        return {
+          botId: record.id,
+          name: record.name,
+          role,
+          status,
+          busy,
+          compacting,
+          waitingApproval,
+          queuedCount: queuedCounts.get(record.id) ?? 0,
+          avatarKind: hasValidAvatarImage ? 'image' : 'emoji',
+          avatarColor: record.avatarColor,
+          avatarEmoji: record.avatarEmoji,
+          avatarImageVersion: hasValidAvatarImage ? record.avatarImageVersion : null,
+          highWaterMark: cursorsByBotId.get(record.id) ?? 0,
+          leftAt: null,
+        }
+      }
+
+      const directSubBots = allBots
+        .filter((b) => b.parentBotId === channelId)
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      const liveIds = new Set<string>([owner.id, ...directSubBots.map((b) => b.id)])
+      const participants: BotChannelParticipant[] = [
+        toParticipant(owner, 'owner'),
+        ...directSubBots.map((sub) => toParticipant(sub, 'sub-bot')),
+      ]
+
+      for (const left of store.listChannelLeftParticipants(channelId)) {
+        if (liveIds.has(left.botId)) continue
+        participants.push({
+          botId: left.botId,
+          name: left.name,
+          role: 'sub-bot',
+          status: 'left',
+          busy: false,
+          compacting: false,
+          waitingApproval: false,
+          queuedCount: 0,
+          avatarKind: 'emoji',
+          avatarColor: fallbackBotAvatarColor(left.botId),
+          avatarEmoji: fallbackBotAvatarEmoji(left.botId),
+          avatarImageVersion: null,
+          highWaterMark: null,
+          leftAt: left.leftAt,
+        })
+      }
+
+      const page = store.listChannelEventsPage(channelId, {
+        beforeSeq: queryOptions?.beforeSeq,
+        filter: queryOptions?.filter,
+        query: queryOptions?.query,
+        limit: queryOptions?.limit,
+        currentNameById,
+      })
+
+      return {
+        channelId,
+        ownerBotId: owner.id,
+        participants,
+        events: page.events,
+        hasMore: page.hasMore,
+        oldestSeq: page.oldestSeq,
+        newestSeq: page.newestSeq,
+        latestSeq: page.latestSeq,
+        totalEvents: page.totalEvents,
+      }
+    },
+
     async getAiExchange(exchangeId: string): Promise<BotAiExchangeDetail | null> {
       const store = tryEnsureDb()
       if (!store) return null
@@ -8128,6 +8708,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     registerCommunicationBotTools(sharedCatalog, {
       dispatchMessage: dispatchBotMessage,
+      readChannel: readChannelForTool,
       notifyUser: deliverUserNotification,
     })
     registerSubBotTools(sharedCatalog, {

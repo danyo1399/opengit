@@ -36,6 +36,8 @@ import {
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
+  type BotChannelEvent,
+  type BotChannelLiveEventPayload,
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
@@ -387,6 +389,7 @@ export interface RemoteWebSseEventMap {
     degraded?: RemoteWebDegradedInfo | null
   }
   'bots:event': { botId: string; event: AgentChatEvent }
+  'bots:channel': BotChannelLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
   'bots:pins': { botId: string; pins: BotMessagePin[] }
@@ -469,13 +472,50 @@ export function remoteWebBotAvatarUrl(botId: string, version: string): string {
 
 /** Strip local filesystem paths (`homeDir`, `piSessionFile`) from a `BotSummary` for remote web clients. */
 export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
-  const { homeDir: _homeDir, piSessionFile, queueBlockedReason, ...rest } = bot
+  const { homeDir: _homeDir, piSessionFile, queueBlockedReason, channel, ...rest } = bot
+  const safeChannel = channel
+    ? {
+        ...channel,
+        latestEventPreview: channel.latestEventPreview ? stripLocalPathsFromText(channel.latestEventPreview) : null,
+      }
+    : channel
   return {
     ...rest,
+    ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
     ...(queueBlockedReason !== undefined
       ? { queueBlockedReason: queueBlockedReason ? stripLocalPathsFromText(queueBlockedReason) : queueBlockedReason }
       : {}),
     hasSession: Boolean(piSessionFile),
+  }
+}
+
+/** Strip local filesystem paths from a live `bot.channel` / `bots:channel` SSE payload. */
+export function sanitizeBotChannelLiveEventForWeb(
+  payload: BotChannelLiveEventPayload,
+): BotChannelLiveEventPayload {
+  const { event, ...rest } = payload
+  let safeEvent: BotChannelEvent = event
+  if (event.type === 'message.posted') {
+    safeEvent = {
+      ...event,
+      payload: {
+        ...event.payload,
+        text: stripLocalPathsFromText(event.payload.text),
+      },
+    }
+  } else if (event.type === 'bot.turn.settled') {
+    safeEvent = {
+      ...event,
+      payload: {
+        ...event.payload,
+        ...(event.payload.summary ? { summary: stripLocalPathsFromText(event.payload.summary) } : {}),
+        ...(event.payload.error ? { error: stripLocalPathsFromText(event.payload.error) } : {}),
+      },
+    }
+  }
+  return {
+    ...rest,
+    event: safeEvent,
   }
 }
 

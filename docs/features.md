@@ -255,20 +255,10 @@ retaining `bot_tool_approvals` persistence for any tool that explicitly opts
 into `approval: 'required'`, bot commits inherit
 the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
-originating bot name. Bots can also create and monitor sub-bots through four
-`agent-management` tools: `create_bot(name, about, model?)`
-(with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
-`AGENTS.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
-cap in v1), `list_bots(scope?)` (`children`, `descendants`, `peers`, and `all` for peer discovery and sub-bot monitoring, keeping `includeDescendants` as a compatibility alias), `bot_status(botId)`, and
-`stop_bot(botId)`. Settled child runs auto-notify their parent
-via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
-and loop-prevention guards (depth, cycle, sender budget, target token budget,
-and system-inbound hourly budgets), while enforcing descendant-only access for
-sub-bot messaging, inspection, and termination (preserving peer messaging
-between top-level bots). Top-level bots can also be pinned and unpinned to the
+originating bot name. Bots can also create and monitor sub-bots inside flat, event-sourced **Bot Channels** (`bots.sqlite` schema v24 `bot_channel_events` and `bot_channel_cursors`, migrating nested sub-bot trees flat to their top-level channel owner and seeding `channel.created`/`bot.joined` events and caught-up cursors without backfilling old transcripts): each top-level bot owns one flat channel containing itself and its direct sub-bots (sub-bots are rejected server-side from calling `create_bot`, hidden from the Desktop and Remote Web Bots lists, section counts/order, and pinning, and surfaced via the Desktop read-only **Channel** sub-view with participant roster, active/waiting/idle/left status, chronological live-updating event stream, pagination, search, message/lifecycle filters, click-to-open participant debug transcript drawer, per-sub-bot transcript/stop/delete actions, and root row/header channel entry points with activity indicators). All channel members can `@<name>` mention and message each other symmetrically (one recipient per message in v1, self-mention rejected, ambiguous names rejected with candidate bot IDs, rename-safe `{ botId, nameAtSend }` mention storage projected to current names with `nameAtSend` fallback, `bot.renamed` appended on renames without mutating history, and explicit `botId` compatibility for same-channel and cross-channel top-level peer messaging), inspect same-channel member status via `list_bots` (`channel`, `children`, `descendants`, `peers`, `all`, strictly scoped to the same channel for sub-bots) and `bot_status`, and catch up deterministically across idle disposal, compaction, or restarts via `read_channel` (atomically and monotonically advancing the caller's persisted high-water mark cursor without skipping unread events, while mention wake-ups include channel/sequence metadata and posting does not advance the sender's cursor). Management (`create_bot`, `stop_bot`, and delete) remains owner-only; settled sub-bot runs append `bot.turn.settled` and auto-notify their parent via manager-origin `system` delivery (`sub-bot-settle`) under existing loop/budget guards; deleting a root bot confirms the sub-bot count and cascades deletion of all direct sub-bots and channel history/cursors; and deleting an individual sub-bot confirms deletion, removes its home/transcript/cursor, appends `bot.left`, and retains channel event history. Top-level bots can also be pinned and unpinned to the
 top of the Bots sidebar list via row context menu or hover pin action (with
 pinned rows displaying a pin indicator and preserving recency order within
-pinned and unpinned groups, while sub-bots remain non-pinnable), and organized
+pinned and unpinned groups, while sub-bots remain hidden from the main list and non-pinnable), and organized
 into profile-scoped collapsible, reorderable **Bot sections** (`bot_groups` and
 `bot_ui_state` plus nullable `bots.group_id REFERENCES bot_groups(id) ON DELETE
 SET NULL` in `bots.sqlite` schema v17): built-in **Pinned** appears at the top
@@ -281,8 +271,7 @@ placeholders, and non-empty delete confirmation that moves bots to Ungrouped
 without ever deleting bots), followed by built-in **Ungrouped** last whenever
 any custom section or pinned bot exists (preserving the flat headerless list
 when neither exists), with profile-side persisted collapse state, aggregated
-unread/busy header indicators, parent-owned sub-bots rendered beneath their
-parent within the parent's section, degraded-database write guards, and live
+unread/busy header indicators across top-level bots, degraded-database write guards, and live
 `bots:list` / Remote Web SSE synchronization across desktop and Remote Web. Each
 bot also has persisted customizable **Bot appearance** (`avatar_kind`,
 `avatar_color`, `avatar_emoji`, and `avatar_image_version` in `bots.sqlite`

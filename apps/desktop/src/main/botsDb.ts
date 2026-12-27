@@ -41,6 +41,8 @@ import {
   BOT_RULE_MAX_PER_BOT,
   botGroupNameError,
   botMessagePreview,
+  clampChannelReadLimit,
+  clampChannelUiLimit,
   clampTranscriptPageLimit,
   defaultBotBuiltinGroupCollapseState,
   EMPTY_BOT_TRANSCRIPT_PAGE_META,
@@ -50,9 +52,12 @@ import {
   isValidBotAvatarColor,
   isValidBotAvatarImageVersion,
   isValidBotAvatarKind,
+  isValidBotChannelEventType,
   isValidBotKnowledgeKind,
   isValidCustomBotGroupId,
   legacyBotAvatarColorId,
+  matchesChannelEventFilter,
+  matchesChannelEventSearch,
   nextDefaultBotGroupName,
   normalizeBotAvatarFields,
   normalizeSkillNameKey,
@@ -72,6 +77,13 @@ import {
   type BotAttachmentSearchHit,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotChannelCursor,
+  type BotChannelEvent,
+  type BotChannelEventFilter,
+  type BotChannelEventPayload,
+  type BotChannelEventType,
+  type BotChannelPayloadMap,
+  type BotChannelReadBatch,
   type BotDetailCounts,
   type BotBuiltinGroupCollapseState,
   type BotGroup,
@@ -315,7 +327,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 23
+export const BOTS_SCHEMA_VERSION = 24
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -1183,6 +1195,49 @@ export interface BotsDb {
     options?: { limit?: number },
   ): HydratedTranscriptPage | null
   hydrateTranscript(botId: string, options?: { limit?: number }): HydratedTranscriptPage
+  appendChannelEvent<T extends BotChannelEventType>(input: {
+    channelId: string
+    type: T
+    actorBotId: string
+    payload: BotChannelPayloadMap[T]
+    at?: number
+  }): Extract<BotChannelEvent, { type: T }>
+  getChannelLatestSeq(channelId: string): number
+  getChannelCursor(channelId: string, botId: string): BotChannelCursor | null
+  listChannelCursors(channelId: string): BotChannelCursor[]
+  setChannelCursor(channelId: string, botId: string, seq: number, updatedAt?: number): BotChannelCursor
+  consumeChannelEvents(
+    channelId: string,
+    botId: string,
+    options?: { limit?: number; now?: number },
+  ): BotChannelReadBatch
+  listChannelEventsPage(
+    channelId: string,
+    options?: {
+      beforeSeq?: number
+      filter?: BotChannelEventFilter
+      query?: string
+      limit?: number
+      currentNameById?: ReadonlyMap<string, string>
+    },
+  ): {
+    events: BotChannelEvent[]
+    hasMore: boolean
+    oldestSeq: number | null
+    newestSeq: number | null
+    latestSeq: number
+    totalEvents: number
+  }
+  listChannelLeftParticipants(channelId: string): Array<{ botId: string; name: string; leftAt: number }>
+  getChannelSummaryMap(): Map<
+    string,
+    {
+      latestSeq: number
+      latestEventAt: number | null
+      latestEventType: BotChannelEventType | null
+      latestEventPayload: BotChannelEventPayload | null
+    }
+  >
   close(): void
 }
 
@@ -2203,6 +2258,175 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 24,
+    description:
+      'Flatten nested sub-bot trees to channel owners, add bot_channel_events and bot_channel_cursors, seed migration events and cursors, and cascade sub-bot deletion on root delete',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_channel_events (
+          channel_id   TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          seq          INTEGER NOT NULL,
+          type         TEXT NOT NULL,
+          actor_bot_id TEXT NOT NULL,
+          payload      TEXT NOT NULL,
+          at           INTEGER NOT NULL,
+          PRIMARY KEY (channel_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_channel_events_channel_type_seq
+          ON bot_channel_events(channel_id, type, seq);
+        CREATE INDEX IF NOT EXISTS idx_bot_channel_events_channel_at
+          ON bot_channel_events(channel_id, at);
+
+        CREATE TABLE IF NOT EXISTS bot_channel_cursors (
+          channel_id    TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          last_seen_seq INTEGER NOT NULL DEFAULT 0,
+          updated_at    INTEGER NOT NULL,
+          PRIMARY KEY (channel_id, bot_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_channel_cursors_bot
+          ON bot_channel_cursors(bot_id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_bots_cascade_children
+        BEFORE DELETE ON bots
+        FOR EACH ROW
+        WHEN OLD.parent_bot_id IS NULL
+        BEGIN
+          DELETE FROM bots WHERE parent_bot_id = OLD.id;
+        END;
+      `)
+
+      const rows = db
+        .prepare('SELECT id, name, parent_bot_id, created_at FROM bots ORDER BY created_at ASC, id ASC')
+        .all() as Array<{
+        id: string
+        name: string
+        parent_bot_id: string | null
+        created_at: number
+      }>
+
+      const byId = new Map<string, { id: string; name: string; parentBotId: string | null; createdAt: number }>()
+      for (const row of rows) {
+        byId.set(String(row.id), {
+          id: String(row.id),
+          name: String(row.name ?? ''),
+          parentBotId: row.parent_bot_id === null || row.parent_bot_id === undefined ? null : String(row.parent_bot_id),
+          createdAt: Number(row.created_at ?? Date.now()),
+        })
+      }
+
+      // Flatten nested sub-bot trees: reparent all descendants directly to their top-level channel owner.
+      const resolvedOwnerById = new Map<string, string>()
+      const stmtReparentToOwner = db.prepare(
+        'UPDATE bots SET parent_bot_id = ?, group_id = NULL, pinned = 0 WHERE id = ?',
+      )
+      const stmtPromoteOrphan = db.prepare('UPDATE bots SET parent_bot_id = NULL WHERE id = ?')
+
+      for (const bot of byId.values()) {
+        if (bot.parentBotId === null) {
+          resolvedOwnerById.set(bot.id, bot.id)
+          continue
+        }
+        const visited = new Set<string>([bot.id])
+        let cursor = bot
+        let rootId = bot.id
+        while (cursor.parentBotId !== null) {
+          if (visited.has(cursor.parentBotId)) {
+            // Break corrupted cycle by treating cursor as a top-level owner.
+            rootId = cursor.id
+            break
+          }
+          const parent = byId.get(cursor.parentBotId)
+          if (!parent) {
+            // Missing parent row: treat cursor as a top-level owner.
+            rootId = cursor.id
+            break
+          }
+          visited.add(parent.id)
+          cursor = parent
+          rootId = parent.id
+        }
+        resolvedOwnerById.set(bot.id, rootId)
+        if (rootId === bot.id) {
+          stmtPromoteOrphan.run(bot.id)
+          bot.parentBotId = null
+        } else if (bot.parentBotId !== rootId) {
+          stmtReparentToOwner.run(rootId, bot.id)
+          bot.parentBotId = rootId
+        }
+      }
+
+      // Group flattened members by channel owner.
+      const owners: Array<{ id: string; name: string; createdAt: number }> = []
+      const childrenByOwner = new Map<string, Array<{ id: string; name: string; createdAt: number }>>()
+      for (const bot of byId.values()) {
+        if (bot.parentBotId === null) {
+          owners.push({ id: bot.id, name: bot.name, createdAt: bot.createdAt })
+          if (!childrenByOwner.has(bot.id)) childrenByOwner.set(bot.id, [])
+        } else {
+          const list = childrenByOwner.get(bot.parentBotId) ?? []
+          list.push({ id: bot.id, name: bot.name, createdAt: bot.createdAt })
+          childrenByOwner.set(bot.parentBotId, list)
+        }
+      }
+
+      const stmtCheckChannelHasEvents = db.prepare(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_channel_events WHERE channel_id = ?',
+      )
+      const stmtSeedEvent = db.prepare(
+        'INSERT INTO bot_channel_events (channel_id, seq, type, actor_bot_id, payload, at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      const stmtSeedCursor = db.prepare(
+        'INSERT OR IGNORE INTO bot_channel_cursors (channel_id, bot_id, last_seen_seq, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      const nowMs = Date.now()
+
+      for (const owner of owners) {
+        const existingRow = stmtCheckChannelHasEvents.get(owner.id)
+        let latestSeq = Number(existingRow?.max_seq ?? 0)
+        const directChildren = childrenByOwner.get(owner.id) ?? []
+
+        if (latestSeq === 0) {
+          latestSeq = 1
+          stmtSeedEvent.run(
+            owner.id,
+            latestSeq,
+            'channel.created',
+            owner.id,
+            JSON.stringify({ ownerBotId: owner.id, ownerName: owner.name }),
+            owner.createdAt,
+          )
+          latestSeq = 2
+          stmtSeedEvent.run(
+            owner.id,
+            latestSeq,
+            'bot.joined',
+            owner.id,
+            JSON.stringify({ botId: owner.id, botName: owner.name, role: 'owner', migrated: true }),
+            owner.createdAt,
+          )
+          for (const child of directChildren) {
+            latestSeq += 1
+            stmtSeedEvent.run(
+              owner.id,
+              latestSeq,
+              'bot.joined',
+              child.id,
+              JSON.stringify({ botId: child.id, botName: child.name, role: 'sub-bot', migrated: true }),
+              child.createdAt,
+            )
+          }
+        }
+
+        // Seed cursors at the channel's migrated latest seq so migration events are not replayed as unread work.
+        stmtSeedCursor.run(owner.id, owner.id, latestSeq, nowMs)
+        for (const child of directChildren) {
+          stmtSeedCursor.run(owner.id, child.id, latestSeq, nowMs)
+        }
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -2257,6 +2481,130 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListChildBots = db.prepare(
     'SELECT * FROM bots WHERE parent_bot_id = ? ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
   )
+  const stmtChannelLatestSeq = db.prepare(
+    'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_channel_events WHERE channel_id = ?',
+  )
+  const stmtInsertChannelEvent = db.prepare(`
+    INSERT INTO bot_channel_events (channel_id, seq, type, actor_bot_id, payload, at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `)
+  const stmtListChannelEventsAfter = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND seq > ?
+    ORDER BY seq ASC
+    LIMIT ?
+  `)
+  const stmtListChannelEventsLatest = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ?
+    ORDER BY seq DESC
+    LIMIT ?
+  `)
+  const stmtListChannelEventsBefore = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND seq < ?
+    ORDER BY seq DESC
+    LIMIT ?
+  `)
+  const stmtListChannelEventsAllDesc = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ?
+    ORDER BY seq DESC
+  `)
+  const stmtListChannelEventsBeforeAllDesc = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND seq < ?
+    ORDER BY seq DESC
+  `)
+  const stmtCountChannelEvents = db.prepare('SELECT COUNT(*) AS count FROM bot_channel_events WHERE channel_id = ?')
+  const stmtListChannelLeftEvents = db.prepare(`
+    SELECT channel_id, seq, type, actor_bot_id, payload, at
+    FROM bot_channel_events
+    WHERE channel_id = ? AND type = 'bot.left'
+    ORDER BY seq DESC
+  `)
+  const stmtGetChannelCursor = db.prepare(
+    'SELECT channel_id, bot_id, last_seen_seq, updated_at FROM bot_channel_cursors WHERE channel_id = ? AND bot_id = ?',
+  )
+  const stmtListChannelCursors = db.prepare(
+    'SELECT channel_id, bot_id, last_seen_seq, updated_at FROM bot_channel_cursors WHERE channel_id = ?',
+  )
+  const stmtUpsertChannelCursorMonotonic = db.prepare(`
+    INSERT INTO bot_channel_cursors (channel_id, bot_id, last_seen_seq, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(channel_id, bot_id) DO UPDATE SET
+      last_seen_seq = MAX(bot_channel_cursors.last_seen_seq, excluded.last_seen_seq),
+      updated_at = excluded.updated_at
+  `)
+  const stmtListChannelLatestEvents = db.prepare(`
+    SELECT e.channel_id, e.seq, e.type, e.payload, e.at
+    FROM bot_channel_events e
+    JOIN (
+      SELECT channel_id, MAX(seq) AS max_seq
+      FROM bot_channel_events
+      GROUP BY channel_id
+    ) latest ON latest.channel_id = e.channel_id AND latest.max_seq = e.seq
+  `)
+
+  function rowToChannelEvent(row: Record<string, unknown>): BotChannelEvent {
+    const rawType = String(row.type ?? '')
+    const type: BotChannelEventType = isValidBotChannelEventType(rawType) ? rawType : 'channel.created'
+    let payload: unknown = {}
+    try {
+      payload = JSON.parse(String(row.payload ?? '{}'))
+    } catch {
+      payload = {}
+    }
+    return {
+      channelId: String(row.channel_id),
+      seq: Number(row.seq),
+      type,
+      actorBotId: String(row.actor_bot_id),
+      payload,
+      at: Number(row.at),
+    } as BotChannelEvent
+  }
+
+  function rowToChannelCursor(row: Record<string, unknown>): BotChannelCursor {
+    return {
+      channelId: String(row.channel_id),
+      botId: String(row.bot_id),
+      lastSeenSeq: Number(row.last_seen_seq ?? 0),
+      updatedAt: Number(row.updated_at ?? 0),
+    }
+  }
+
+  function appendChannelEventInTx<T extends BotChannelEventType>(input: {
+    channelId: string
+    type: T
+    actorBotId: string
+    payload: BotChannelPayloadMap[T]
+    at: number
+  }): Extract<BotChannelEvent, { type: T }> {
+    const row = stmtChannelLatestSeq.get(input.channelId)
+    const nextSeq = Number(row?.max_seq ?? 0) + 1
+    stmtInsertChannelEvent.run(
+      input.channelId,
+      nextSeq,
+      input.type,
+      input.actorBotId,
+      JSON.stringify(input.payload),
+      input.at,
+    )
+    return {
+      channelId: input.channelId,
+      seq: nextSeq,
+      type: input.type,
+      actorBotId: input.actorBotId,
+      payload: input.payload,
+      at: input.at,
+    } as Extract<BotChannelEvent, { type: T }>
+  }
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
@@ -2871,28 +3219,71 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         },
         bot.id,
       )
-      stmtInsertBot.run(
-        bot.id,
-        bot.name,
-        parentBotId,
-        groupId,
-        bot.createdAt,
-        bot.updatedAt,
-        bot.about,
-        serializeModelJson(bot.model),
-        bot.reasoningEffort,
-        serializeBotSettingsJson(bot.settings),
-        serializeMcpServersJson(bot.mcpServers ?? []),
-        bot.piSessionFile,
-        bot.greeted ? 1 : 0,
-        bot.lastMessage,
-        bot.lastMessageAt,
-        bot.unread,
-        bot.pinned ? 1 : 0,
-        avatar.avatarKind,
-        avatar.avatarColor,
-        avatar.avatarEmoji,
-        avatar.avatarImageVersion,
+      withTransaction(
+        db,
+        () => {
+          if (parentBotId !== null) {
+            const parentRow = stmtGetBot.get(parentBotId)
+            if (!parentRow) {
+              throw new Error(`Parent bot "${parentBotId}" does not exist.`)
+            }
+            if (parentRow.parent_bot_id !== null && parentRow.parent_bot_id !== undefined) {
+              throw new Error(
+                'Sub-bots cannot create child sub-bots. Channels are flat: only top-level bots may create sub-bots.',
+              )
+            }
+          }
+          stmtInsertBot.run(
+            bot.id,
+            bot.name,
+            parentBotId,
+            groupId,
+            bot.createdAt,
+            bot.updatedAt,
+            bot.about,
+            serializeModelJson(bot.model),
+            bot.reasoningEffort,
+            serializeBotSettingsJson(bot.settings),
+            serializeMcpServersJson(bot.mcpServers ?? []),
+            bot.piSessionFile,
+            bot.greeted ? 1 : 0,
+            bot.lastMessage,
+            bot.lastMessageAt,
+            bot.unread,
+            bot.pinned ? 1 : 0,
+            avatar.avatarKind,
+            avatar.avatarColor,
+            avatar.avatarEmoji,
+            avatar.avatarImageVersion,
+          )
+          if (parentBotId === null) {
+            appendChannelEventInTx({
+              channelId: bot.id,
+              type: 'channel.created',
+              actorBotId: bot.id,
+              payload: { ownerBotId: bot.id, ownerName: bot.name },
+              at: bot.createdAt,
+            })
+            const joined = appendChannelEventInTx({
+              channelId: bot.id,
+              type: 'bot.joined',
+              actorBotId: bot.id,
+              payload: { botId: bot.id, botName: bot.name, role: 'owner' },
+              at: bot.createdAt,
+            })
+            stmtUpsertChannelCursorMonotonic.run(bot.id, bot.id, joined.seq, bot.createdAt)
+          } else {
+            const joined = appendChannelEventInTx({
+              channelId: parentBotId,
+              type: 'bot.joined',
+              actorBotId: bot.id,
+              payload: { botId: bot.id, botName: bot.name, role: 'sub-bot' },
+              at: bot.createdAt,
+            })
+            stmtUpsertChannelCursorMonotonic.run(parentBotId, bot.id, joined.seq, bot.createdAt)
+          }
+        },
+        'IMMEDIATE',
       )
     },
     updateBot(id, patch) {
@@ -3129,32 +3520,58 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       return Number(res.changes) > 0
     },
     deleteBot(id) {
-      return withTransaction(db, () => {
-        const msgRows = stmtListMessagesForDelete.all(id)
-        for (const row of msgRows) {
-          stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
-        }
-        const knowledgeRows = stmtListKnowledgeForDelete.all(id)
-        for (const row of knowledgeRows) {
-          stmtFtsDeleteKnowledge.run(
-            Number(row.id),
-            String(row.content ?? ''),
-            row.name === null || row.name === undefined ? null : String(row.name),
-            row.description === null || row.description === undefined ? null : String(row.description),
-          )
-        }
-        const attRows = stmtListAttachmentsForDelete.all(id)
-        for (const row of attRows) {
-          stmtFtsDeleteAttachment.run(
-            Number(row.seq),
-            String(row.original_name ?? ''),
-            String(row.extracted_text ?? ''),
-            String(row.image_description ?? ''),
-          )
-        }
-        const res = stmtDeleteBot.run(id)
-        return Number(res.changes) > 0
-      })
+      return withTransaction(
+        db,
+        () => {
+          const targetRow = stmtGetBot.get(id)
+          if (!targetRow) return false
+
+          // When deleting a root bot, cascade-delete all direct sub-bots (and clean their FTS rows first).
+          const idsToDelete: string[] = []
+          if (targetRow.parent_bot_id === null || targetRow.parent_bot_id === undefined) {
+            const childRows = stmtListChildBots.all(id)
+            for (const child of childRows) {
+              idsToDelete.push(String(child.id))
+            }
+          }
+          idsToDelete.push(id)
+
+          for (const targetId of idsToDelete) {
+            const msgRows = stmtListMessagesForDelete.all(targetId)
+            for (const row of msgRows) {
+              stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
+            }
+            const knowledgeRows = stmtListKnowledgeForDelete.all(targetId)
+            for (const row of knowledgeRows) {
+              stmtFtsDeleteKnowledge.run(
+                Number(row.id),
+                String(row.content ?? ''),
+                row.name === null || row.name === undefined ? null : String(row.name),
+                row.description === null || row.description === undefined ? null : String(row.description),
+              )
+            }
+            const attRows = stmtListAttachmentsForDelete.all(targetId)
+            for (const row of attRows) {
+              stmtFtsDeleteAttachment.run(
+                Number(row.seq),
+                String(row.original_name ?? ''),
+                String(row.extracted_text ?? ''),
+                String(row.image_description ?? ''),
+              )
+            }
+          }
+
+          let deletedTarget = false
+          for (const targetId of idsToDelete) {
+            const res = stmtDeleteBot.run(targetId)
+            if (targetId === id && Number(res.changes) > 0) {
+              deletedTarget = true
+            }
+          }
+          return deletedTarget
+        },
+        'IMMEDIATE',
+      )
     },
     insertMessage(botId, item, at) {
       const { role, kind, toolName } = classifyTranscriptItem(item)
@@ -4974,6 +5391,171 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     },
     hydrateTranscript(botId, options = {}) {
       return this.hydrateTranscriptPage(botId, options)
+    },
+    appendChannelEvent<T extends BotChannelEventType>(input: {
+      channelId: string
+      type: T
+      actorBotId: string
+      payload: BotChannelPayloadMap[T]
+      at?: number
+    }): Extract<BotChannelEvent, { type: T }> {
+      const at = typeof input.at === 'number' && Number.isFinite(input.at) ? Math.floor(input.at) : Date.now()
+      return withTransaction(
+        db,
+        () =>
+          appendChannelEventInTx({
+            channelId: input.channelId,
+            type: input.type,
+            actorBotId: input.actorBotId,
+            payload: input.payload,
+            at,
+          }),
+        'IMMEDIATE',
+      )
+    },
+    getChannelLatestSeq(channelId) {
+      const row = stmtChannelLatestSeq.get(channelId)
+      return Number(row?.max_seq ?? 0)
+    },
+    getChannelCursor(channelId, botId) {
+      const row = stmtGetChannelCursor.get(channelId, botId)
+      return row ? rowToChannelCursor(row) : null
+    },
+    listChannelCursors(channelId) {
+      return stmtListChannelCursors.all(channelId).map(rowToChannelCursor)
+    },
+    setChannelCursor(channelId, botId, seq, updatedAt = Date.now()) {
+      const safeSeq = Math.max(0, Math.floor(seq))
+      const safeAt = Number.isFinite(updatedAt) ? Math.floor(updatedAt) : Date.now()
+      return withTransaction(
+        db,
+        () => {
+          stmtUpsertChannelCursorMonotonic.run(channelId, botId, safeSeq, safeAt)
+          const row = stmtGetChannelCursor.get(channelId, botId)
+          return row
+            ? rowToChannelCursor(row)
+            : { channelId, botId, lastSeenSeq: safeSeq, updatedAt: safeAt }
+        },
+        'IMMEDIATE',
+      )
+    },
+    consumeChannelEvents(channelId, botId, options = {}) {
+      const limit = clampChannelReadLimit(options.limit)
+      const nowMs = typeof options.now === 'number' && Number.isFinite(options.now) ? Math.floor(options.now) : Date.now()
+      return withTransaction(
+        db,
+        () => {
+          const cursorRow = stmtGetChannelCursor.get(channelId, botId)
+          const previousHighWaterMark = cursorRow ? Number(cursorRow.last_seen_seq ?? 0) : 0
+          const latestRow = stmtChannelLatestSeq.get(channelId)
+          const latestSeq = Number(latestRow?.max_seq ?? 0)
+          const fetched = stmtListChannelEventsAfter
+            .all(channelId, previousHighWaterMark, limit + 1)
+            .map(rowToChannelEvent)
+          const hasMore = fetched.length > limit
+          const events = hasMore ? fetched.slice(0, limit) : fetched
+          const highWaterMark = events.length > 0 ? events[events.length - 1].seq : previousHighWaterMark
+          // Monotonically advance cursor to highest returned event seq (never backward, never beyond batch).
+          stmtUpsertChannelCursorMonotonic.run(channelId, botId, highWaterMark, nowMs)
+          return {
+            channelId,
+            botId,
+            events,
+            previousHighWaterMark,
+            highWaterMark,
+            latestSeq,
+            hasMore,
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+    listChannelEventsPage(channelId, options = {}) {
+      const limit = clampChannelUiLimit(options.limit)
+      const filter: BotChannelEventFilter =
+        options.filter === 'messages' || options.filter === 'lifecycle' ? options.filter : 'all'
+      const query = typeof options.query === 'string' ? options.query.trim() : ''
+      const beforeSeq =
+        typeof options.beforeSeq === 'number' && Number.isSafeInteger(options.beforeSeq) && options.beforeSeq > 0
+          ? options.beforeSeq
+          : undefined
+      const latestSeq = Number(stmtChannelLatestSeq.get(channelId)?.max_seq ?? 0)
+      const totalEvents = Number(stmtCountChannelEvents.get(channelId)?.count ?? 0)
+
+      let descEvents: BotChannelEvent[]
+      let hasMore: boolean
+      if (filter === 'all' && !query) {
+        const rawRows =
+          beforeSeq !== undefined
+            ? stmtListChannelEventsBefore.all(channelId, beforeSeq, limit + 1)
+            : stmtListChannelEventsLatest.all(channelId, limit + 1)
+        hasMore = rawRows.length > limit
+        descEvents = (hasMore ? rawRows.slice(0, limit) : rawRows).map(rowToChannelEvent)
+      } else {
+        const rawRows =
+          beforeSeq !== undefined
+            ? stmtListChannelEventsBeforeAllDesc.all(channelId, beforeSeq)
+            : stmtListChannelEventsAllDesc.all(channelId)
+        const currentNameById = options.currentNameById ?? new Map<string, string>()
+        const matched: BotChannelEvent[] = []
+        hasMore = false
+        for (const row of rawRows) {
+          const ev = rowToChannelEvent(row)
+          if (!matchesChannelEventFilter(ev, filter)) continue
+          if (query && !matchesChannelEventSearch(ev, query, currentNameById)) continue
+          if (matched.length >= limit) {
+            hasMore = true
+            break
+          }
+          matched.push(ev)
+        }
+        descEvents = matched
+      }
+
+      const events = descEvents.reverse()
+      return {
+        events,
+        hasMore,
+        oldestSeq: events.length > 0 ? events[0].seq : null,
+        newestSeq: events.length > 0 ? events[events.length - 1].seq : null,
+        latestSeq,
+        totalEvents,
+      }
+    },
+    listChannelLeftParticipants(channelId) {
+      const rows = stmtListChannelLeftEvents.all(channelId).map(rowToChannelEvent)
+      const seen = new Set<string>()
+      const out: Array<{ botId: string; name: string; leftAt: number }> = []
+      for (const ev of rows) {
+        if (ev.type !== 'bot.left') continue
+        const leftBotId = ev.payload.botId
+        if (!leftBotId || seen.has(leftBotId)) continue
+        seen.add(leftBotId)
+        out.push({ botId: leftBotId, name: ev.payload.botName || leftBotId, leftAt: ev.at })
+      }
+      return out
+    },
+    getChannelSummaryMap() {
+      const rows = stmtListChannelLatestEvents.all()
+      const map = new Map<
+        string,
+        {
+          latestSeq: number
+          latestEventAt: number | null
+          latestEventType: BotChannelEventType | null
+          latestEventPayload: BotChannelEventPayload | null
+        }
+      >()
+      for (const row of rows) {
+        const ev = rowToChannelEvent(row)
+        map.set(ev.channelId, {
+          latestSeq: ev.seq,
+          latestEventAt: ev.at,
+          latestEventType: ev.type,
+          latestEventPayload: ev.payload,
+        })
+      }
+      return map
     },
     close() {
       db.close()

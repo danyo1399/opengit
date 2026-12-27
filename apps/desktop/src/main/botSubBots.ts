@@ -7,7 +7,12 @@
  * - `list_bots(scope?)` — list children (default), descendants, messageable peers, or all
  * - `stop_bot(botId)` — abort a live descendant run
  */
-import { botNameError, DEFAULT_BOT_MAX_SUB_BOT_DEPTH } from '../shared/bots'
+import {
+  areBotsInSameChannel,
+  botNameError,
+  DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
+  resolveBotChannelId,
+} from '../shared/bots'
 import type { AiModelRef } from '../shared/types'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
 
@@ -91,9 +96,9 @@ export function isDescendantBot(
   return false
 }
 
-export type ListBotsScope = 'children' | 'descendants' | 'peers' | 'all'
+export type ListBotsScope = 'channel' | 'children' | 'descendants' | 'peers' | 'all'
 
-const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['children', 'descendants', 'peers', 'all']
+const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['channel', 'children', 'descendants', 'peers', 'all']
 
 /** Resolve `list_bots` scope from `scope` or deprecated `includeDescendants` alias. */
 export function resolveListBotsScope(args: {
@@ -106,20 +111,25 @@ export function resolveListBotsScope(args: {
     }
     return {
       ok: false,
-      reason: 'Invalid scope. Must be one of "children", "descendants", "peers", or "all".',
+      reason: 'Invalid scope. Must be one of "channel", "children", "descendants", "peers", or "all".',
     }
   }
   if (args.includeDescendants) {
     return { ok: true, scope: 'descendants' }
   }
-  return { ok: true, scope: 'children' }
+  return { ok: true, scope: 'channel' }
 }
 
 export type ListBotsByScopeResult<T extends BotParentageNode> =
   | { ok: true; callerIsSubBot: boolean; bots: Array<T & { depth: number }> }
   | { ok: false; code: 'not_found'; reason: string }
 
-/** List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order. */
+/**
+ * List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order.
+ *
+ * Sub-bots are strictly scoped to their own flat channel (owner + fellow direct sub-bots)
+ * with zero cross-channel discovery.
+ */
 export function listBotsByScope<T extends BotParentageNode>(
   callerBotId: string,
   bots: ReadonlyArray<T>,
@@ -134,8 +144,16 @@ export function listBotsByScope<T extends BotParentageNode>(
     }
   }
   const callerIsSubBot = caller.parentBotId !== null
+  const callerChannelId = resolveBotChannelId(callerBotId, bots)
   const result: Array<T & { depth: number }> = []
   switch (scope) {
+    case 'channel':
+      for (const bot of bots) {
+        if (bot.id !== callerBotId && callerChannelId && resolveBotChannelId(bot.id, bots) === callerChannelId) {
+          result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
+        }
+      }
+      break
     case 'children':
       for (const bot of bots) {
         if (bot.parentBotId === callerBotId) {
@@ -151,7 +169,14 @@ export function listBotsByScope<T extends BotParentageNode>(
       }
       break
     case 'peers':
-      if (!callerIsSubBot) {
+      if (callerIsSubBot) {
+        // Sub-bot peer discovery is strictly scoped to fellow members of the same channel.
+        for (const bot of bots) {
+          if (bot.id !== callerBotId && callerChannelId && resolveBotChannelId(bot.id, bots) === callerChannelId) {
+            result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
+          }
+        }
+      } else {
         for (const bot of bots) {
           if (bot.id !== callerBotId && bot.parentBotId === null) {
             result.push({ ...bot, depth: 0 })
@@ -190,33 +215,51 @@ export function listDescendantBots<T extends BotParentageNode>(
   return result
 }
 
-/** Enforce the v1 sub-bot creation depth cap (default: 2 levels beneath root). */
+/**
+ * Enforce flat channel membership for `create_bot`:
+ * only top-level bots (`parentBotId === null`) may create direct sub-bots;
+ * sub-bots MUST NOT create child sub-bots.
+ */
 export function canCreateSubBot(
   callerBotId: string,
   bots: ReadonlyArray<BotParentageNode>,
   maxDepth: number = DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
 ): BotCreationCheckResult {
+  const byId = buildNodeMap(bots)
+  const caller = byId.get(callerBotId)
   const callerDepth = getBotDepth(callerBotId, bots)
-  if (callerDepth < 0) {
+  if (!caller || callerDepth < 0) {
     return {
       allowed: false,
       code: 'not_found',
       reason: `Cannot create sub-bot: caller bot "${callerBotId}" does not exist.`,
     }
   }
-  const normalizedMax = Math.max(0, Math.floor(maxDepth))
+  if (caller.parentBotId !== null || callerDepth > 0) {
+    return {
+      allowed: false,
+      code: 'depth_cap',
+      reason:
+        'Cannot create sub-bot: sub-bots cannot create child sub-bots. Channels are flat: only the top-level channel owner may create sub-bots.',
+    }
+  }
+  const normalizedMax = Math.max(0, Math.min(1, Math.floor(maxDepth)))
   const nextDepth = callerDepth + 1
   if (nextDepth > normalizedMax) {
     return {
       allowed: false,
       code: 'depth_cap',
-      reason: `Cannot create sub-bot: maximum sub-bot creation depth of ${normalizedMax} levels reached (caller is at depth ${callerDepth}).`,
+      reason: `Cannot create sub-bot: maximum sub-bot creation depth of ${normalizedMax} level reached.`,
     }
   }
   return { allowed: true, callerDepth, nextDepth }
 }
 
-/** Enforce that a bot can only inspect or stop its own strict descendants. */
+/**
+ * Enforce flat channel management & status permissions:
+ * - `'stop'` is owner-only (top-level channel owner stopping its own direct sub-bot).
+ * - `'inspect'` (`bot_status`) is allowed for any member inspecting another member of the same channel.
+ */
 export function canBotManageDescendant(
   callerBotId: string,
   targetBotId: string,
@@ -224,7 +267,8 @@ export function canBotManageDescendant(
   action: 'stop' | 'inspect',
 ): BotAccessCheckResult {
   const byId = buildNodeMap(bots)
-  if (!byId.has(callerBotId)) {
+  const caller = byId.get(callerBotId)
+  if (!caller) {
     return {
       allowed: false,
       code: 'not_found',
@@ -243,22 +287,45 @@ export function canBotManageDescendant(
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Cannot ${action} self ("${targetBotId}"). Only descendant sub-bots may be managed.`,
+      reason:
+        action === 'stop'
+          ? `Cannot stop self ("${targetBotId}"). Only direct sub-bots may be stopped by the channel owner.`
+          : `Cannot inspect self ("${targetBotId}"). Specify another channel member’s botId.`,
+    }
+  }
+  if (action === 'inspect') {
+    if (!areBotsInSameChannel(callerBotId, targetBotId, bots)) {
+      return {
+        allowed: false,
+        code: 'access_denied',
+        reason: `Access denied: cannot inspect "${target.name || targetBotId}" (${targetBotId}) because it is not a member of this channel.`,
+      }
+    }
+    return { allowed: true }
+  }
+  // action === 'stop' is owner-only.
+  if (caller.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: sub-bots cannot stop other bots. Only the channel owner may stop sub-bots.`,
     }
   }
   if (!isDescendantBot(callerBotId, targetBotId, bots)) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: cannot ${action} "${target.name || targetBotId}" (${targetBotId}) because it is not a descendant of this bot.`,
+      reason: `Access denied: cannot stop "${target.name || targetBotId}" (${targetBotId}) because it is not a sub-bot in this channel.`,
     }
   }
   return { allowed: true }
 }
 
 /**
- * Enforce descendant-only access for sub-bot messaging while preserving #62
- * peer messaging between top-level bots (`parentBotId === null`).
+ * Enforce flat channel messaging permissions:
+ * - All members of the same channel (owner + direct sub-bots) can message each other symmetrically.
+ * - Top-level bots may also message other top-level peer bots across channels.
+ * - Sub-bots cannot message bots outside their own channel, and top-level bots cannot message another channel's sub-bots.
  */
 export function canBotMessageTarget(
   senderBotId: string,
@@ -285,23 +352,24 @@ export function canBotMessageTarget(
   if (senderBotId === targetBotId) {
     return { allowed: true }
   }
-  // Sub-bots may only message their own descendants.
-  if (sender.parentBotId !== null) {
-    if (!isDescendantBot(senderBotId, targetBotId, bots)) {
-      return {
-        allowed: false,
-        code: 'access_denied',
-        reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message its own descendants, not "${target.name || targetBotId}" (${targetBotId}).`,
-      }
-    }
+  // Same flat channel: owner and all direct sub-bots can message each other symmetrically.
+  if (areBotsInSameChannel(senderBotId, targetBotId, bots)) {
     return { allowed: true }
   }
-  // Top-level bots may message top-level peers or their own descendants, not another bot's sub-bots.
-  if (target.parentBotId !== null && !isDescendantBot(senderBotId, targetBotId, bots)) {
+  // Cross-channel: sub-bots cannot message outside their own channel.
+  if (sender.parentBotId !== null) {
     return {
       allowed: false,
       code: 'access_denied',
-      reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it is not a descendant of this bot.`,
+      reason: `Access denied: sub-bot "${sender.name || senderBotId}" can only message members of its own channel, not "${target.name || targetBotId}" (${targetBotId}).`,
+    }
+  }
+  // Cross-channel: top-level bots may message other top-level peers, not another channel's sub-bots.
+  if (target.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: cannot message sub-bot "${target.name || targetBotId}" (${targetBotId}) because it belongs to another channel.`,
     }
   }
   return { allowed: true }
@@ -439,7 +507,6 @@ function formatModelLabel(model: AiModelRef | null): string {
 
 /** Build the four `agent-management` sub-bot and monitoring tools. */
 export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] {
-  const maxDepth = options.maxDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
 
   const createBotTool: BotTool = {
     name: 'create_bot',
@@ -447,8 +514,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     category: 'agent-management',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: `Create a child sub-bot with its own home folder and About text (max depth ${maxDepth})`,
-    description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Creation depth is capped at ${maxDepth} levels.`,
+    promptSnippet: 'Create a direct sub-bot in this top-level bot’s flat channel (owner-only; sub-bots cannot create sub-bots)',
+    description:
+      'Create a new direct sub-bot in this top-level bot’s flat channel, provisioning its home folder, generated AGENTS.md, channel membership, and database row. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side.',
     parameters: {
       type: 'object',
       properties: {
@@ -531,15 +599,15 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Check a descendant sub-bot’s state (running/idle, last message, unread)',
+    promptSnippet: 'Check a same-channel member’s state (running/idle, last message, unread)',
     description:
-      'Inspect the current state of one of this bot’s descendants: whether it is running or idle, its last message preview and timestamp, unread count, queued messages, depth, and model. You may only inspect your own descendants.',
+      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its last message preview and timestamp, unread count, queued messages, role, and model. Scoped strictly to members of the caller’s channel.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
-          description: 'The ID of the descendant sub-bot to inspect.',
+          description: 'The ID of the channel member to inspect.',
         },
       },
       required: ['botId'],
@@ -567,8 +635,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         }
       }
       const s = result.status
+      const roleLabel = s.parentBotId === null ? 'Channel owner' : 'Sub-bot'
       const lines = [
-        `Sub-bot "${s.name}" (${s.id})`,
+        `${roleLabel} "${s.name}" (${s.id})`,
         `- State: ${s.state}${s.compacting ? ' (compacting)' : ''}${s.waitingApproval ? ' (waiting for approval)' : ''}`,
         `- Parent: ${s.parentBotId ?? 'none'} (depth ${s.depth})`,
         `- Unread: ${s.unread}`,
@@ -590,17 +659,17 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List child/descendant sub-bots or messageable peer bots and their status',
+    promptSnippet: 'List channel members (owner/sub-bots) or messageable top-level peer bots and their status',
     description:
-      'List bots visible to this caller by scope: "children" (default, direct child sub-bots), "descendants" (all descendant sub-bots), "peers" (other top-level bots this bot can message; sub-bots receive an explanatory empty result), or "all" (messageable peers plus descendants). Shows ID, name, running/idle state, waiting-approval tag, unread count, and last message.',
+      'List bots visible to this caller by scope: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots for top-level callers; same-channel peers for sub-bots with zero cross-channel discovery), or "all" (all messageable bots). Shows ID, name, role, running/idle state, waiting-approval tag, unread count, and last message.',
     parameters: {
       type: 'object',
       properties: {
         scope: {
           type: 'string',
-          enum: ['children', 'descendants', 'peers', 'all'],
+          enum: ['channel', 'children', 'descendants', 'peers', 'all'],
           description:
-            'Which bots to list: "children" (default), "descendants", "peers" (other top-level bots for top-level callers), or "all" (peers plus descendants).',
+            'Which bots to list: "channel" (default, same-channel roster), "children", "descendants", "peers" (other top-level bots for owners; same-channel members for sub-bots), or "all" (all messageable bots).',
         },
         includeDescendants: {
           type: 'boolean',
@@ -611,11 +680,12 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     },
     summarize(args) {
       const params = asRecord(args)
+      if (params.scope === 'channel') return 'channel'
       if (params.scope === 'peers') return 'peers'
       if (params.scope === 'all') return 'all'
       if (params.scope === 'descendants') return 'all descendants'
       if (params.scope === 'children') return 'children'
-      return params.includeDescendants ? 'all descendants' : 'children'
+      return params.includeDescendants ? 'all descendants' : 'channel'
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -641,16 +711,21 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       }
       if (result.bots.length === 0) {
         let emptyText: string
-        if (scope === 'peers' && result.callerIsSubBot) {
-          emptyText = 'Sub-bots cannot message peer bots. Use list_bots (scope: "children" or "descendants") to list your descendants.'
+        if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
+          emptyText =
+            'Sub-bots cannot have child sub-bots in flat channels. Use list_bots (scope: "channel") to view channel members.'
+        } else if (scope === 'channel') {
+          emptyText = 'No other members in this channel.'
+        } else if (scope === 'peers' && result.callerIsSubBot) {
+          emptyText = 'No other members in this channel.'
         } else if (scope === 'peers') {
           emptyText = 'No peer bots found.'
         } else if (scope === 'all' && result.callerIsSubBot) {
-          emptyText = 'No messageable bots found (sub-bots can only message their own descendants, and this bot has no descendant sub-bots).'
+          emptyText = 'No other channel members found.'
         } else if (scope === 'all') {
-          emptyText = 'No peer or descendant bots found.'
+          emptyText = 'No peer or sub-bot members found.'
         } else if (scope === 'descendants') {
-          emptyText = 'This bot has no descendant sub-bots.'
+          emptyText = 'This bot has no sub-bots.'
         } else {
           emptyText = 'This bot has no child sub-bots.'
         }
@@ -662,11 +737,30 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const lines = result.bots.map((b) => {
         const last = b.lastMessage ? `last: "${b.lastMessage}"` : 'no messages yet'
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
-        const relation = b.depth === 0 ? 'peer' : `depth ${b.depth}`
+        const relation =
+          b.depth === 0 ? (result.callerIsSubBot ? 'channel owner' : 'peer') : `sub-bot (depth ${b.depth})`
         return `- ${b.name} (${b.id}) — ${relation}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}`
       })
-      const singular = scope === 'peers' ? 'peer bot' : scope === 'all' ? 'bot' : 'sub-bot'
-      const plural = scope === 'peers' ? 'peer bots' : scope === 'all' ? 'bots' : 'sub-bots'
+      const singular =
+        scope === 'channel'
+          ? 'channel member'
+          : scope === 'peers'
+            ? result.callerIsSubBot
+              ? 'channel member'
+              : 'peer bot'
+            : scope === 'all'
+              ? 'bot'
+              : 'sub-bot'
+      const plural =
+        scope === 'channel'
+          ? 'channel members'
+          : scope === 'peers'
+            ? result.callerIsSubBot
+              ? 'channel members'
+              : 'peer bots'
+            : scope === 'all'
+              ? 'bots'
+              : 'sub-bots'
       return {
         text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}`,
         details: { scope, count: result.bots.length, bots: result.bots },
@@ -680,9 +774,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     category: 'agent-management',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Abort a live run on one of this bot’s descendants',
+    promptSnippet: 'Abort a live run on one of this channel owner’s direct sub-bots (owner-only)',
     description:
-      'Abort an active live run on one of this bot’s descendant sub-bots. You may only stop your own descendants.',
+      'Abort an active live run on one of this channel owner’s direct sub-bots. Management is owner-only: sub-bots cannot stop other bots.',
     parameters: {
       type: 'object',
       properties: {

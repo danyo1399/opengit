@@ -60,6 +60,7 @@ import {
   REMOTE_WEB_SSE_HEARTBEAT_MS,
   normalizeRemoteWebPort,
   sanitizeAttachmentForWeb,
+  sanitizeBotChannelLiveEventForWeb,
   sanitizeBotSummaryForWeb,
   sanitizeChatEventForWeb,
   sanitizeDegradedInfoForWeb,
@@ -717,6 +718,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           botId: payload.botId,
           event: sanitizeChatEventForWeb(payload.event, payload.botId),
         })
+      }),
+      options.eventBus.subscribe('bot.channel', (payload) => {
+        broadcastSse('bots:channel', sanitizeBotChannelLiveEventForWeb(payload))
       }),
       options.eventBus.subscribe('bot.attachments', (payload) => {
         broadcastSse('bots:attachments', {

@@ -354,10 +354,33 @@ export async function confirmDeleteBotGroup(group: BotGroup, botCount: number): 
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */
-export async function confirmDeleteBot(bot: BotSummary): Promise<boolean> {
+export async function confirmDeleteBot(
+  bot: Pick<BotSummary, 'id' | 'name' | 'parentBotId' | 'channel'>,
+): Promise<boolean> {
+  const isSubBot = bot.parentBotId !== null
+  if (isSubBot) {
+    const confirmed = await confirm({
+      title: `Delete sub-bot "${bot.name}"?`,
+      description:
+        'Any active session will be stopped and the sub-bot’s home folder, transcript, and channel cursor will be permanently deleted. Channel event history will be retained.',
+      confirmLabel: 'Delete sub-bot',
+      danger: true,
+    })
+    if (!confirmed) return false
+    await useBots.getState().deleteBot(bot.id)
+    return true
+  }
+
+  const subBotCount =
+    bot.channel?.subBotCount ??
+    useBots.getState().bots.filter((candidate) => candidate.parentBotId === bot.id).length
+  const description =
+    subBotCount > 0
+      ? `Any active session will be stopped, the bot’s home folder and conversation history will be permanently deleted, and ${subBotCount} ${subBotCount === 1 ? 'sub-bot' : 'sub-bots'} plus the channel history (homes, transcripts, channel events, and cursors) will also be permanently deleted.`
+      : 'Any active session will be stopped, the bot’s home folder will be removed, and all conversation history and channel history will be permanently deleted.'
   const confirmed = await confirm({
     title: `Delete "${bot.name}"?`,
-    description: 'Any active session will be stopped, the bot’s home folder will be removed, and all conversation history will be permanently deleted.',
+    description,
     confirmLabel: 'Delete bot',
     danger: true,
   })

@@ -1529,6 +1529,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'chat.sessions': 'chat:sessions',
   'chat.defaultModel': 'chat:defaultModel',
   'bot.event': 'bots:event',
+  'bot.channel': 'bots:channel',
   'bot.list': 'bots:list',
   'bot.attachments': 'bots:attachments',
   'bot.knowledge': 'bots:knowledge',
