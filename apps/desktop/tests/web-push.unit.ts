@@ -3,14 +3,21 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { OPENGIT_GITHUB_URL } from '../src/shared/aboutInfo'
 import {
+  DEFAULT_VAPID_SUBJECT,
   REMOTE_WEB_CSRF_HEADER,
+  VAPID_SUBJECT_ENV_VAR,
   defaultPushDeviceName,
+  normalizeRemoteWebSettings,
   parseUserAgentSummary,
   redactPushEndpoint,
   validatePushDeviceName,
   validatePushSubscriptionInput,
+  validateVapidSubject,
+  vapidSubjectError,
 } from '../src/shared/remoteWeb'
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import type { AgentModelInfo, BotNotificationPushSummary } from '../src/shared/agentChat'
 import type { BotsApi } from '../src/shared/api'
 import { defaultBotBuiltinGroupCollapseState } from '../src/shared/bots'
@@ -198,7 +205,9 @@ describe('RFC 8291 aes128gcm encryption & RFC 8292 VAPID signing', () => {
     expect(JSON.parse(Buffer.from(h, 'base64url').toString('utf8'))).toEqual({ typ: 'JWT', alg: 'ES256' })
     const claims = JSON.parse(Buffer.from(p, 'base64url').toString('utf8')) as Record<string, unknown>
     expect(claims.aud).toBe('https://fcm.googleapis.com')
-    expect(claims.sub).toBe('mailto:notifications@opengit.local')
+    expect(claims.sub).toBe(DEFAULT_VAPID_SUBJECT)
+    expect(claims.sub).toBe(OPENGIT_GITHUB_URL)
+    expect(String(claims.sub)).not.toContain('.local')
     expect(typeof claims.exp).toBe('number')
 
     const verified = cryptoVerify(
@@ -208,6 +217,269 @@ describe('RFC 8291 aes128gcm encryption & RFC 8292 VAPID signing', () => {
       Buffer.from(s, 'base64url'),
     )
     expect(verified).toBe(true)
+  })
+
+  it('validates VAPID contact subjects, supports custom mailto:/https: JWT overrides, and rejects .local placeholders', () => {
+    const vapid = generateVapidKeyPair(1_700_000_000_000)
+
+    expect(DEFAULT_VAPID_SUBJECT).toBe(OPENGIT_GITHUB_URL)
+    expect(validateVapidSubject(DEFAULT_VAPID_SUBJECT)).toEqual({ ok: true, subject: OPENGIT_GITHUB_URL })
+
+    // Valid mailto: and https: overrides
+    expect(validateVapidSubject('  MAILTO:Alerts@Example.COM  ')).toEqual({
+      ok: true,
+      subject: 'mailto:Alerts@example.com',
+    })
+    expect(validateVapidSubject('HTTPS://push.example.com/contact')).toEqual({
+      ok: true,
+      subject: 'https://push.example.com/contact',
+    })
+    expect(vapidSubjectError('')).toBeUndefined()
+    expect(vapidSubjectError('   ')).toBeUndefined()
+    expect(vapidSubjectError('mailto:ops@example.com')).toBeUndefined()
+
+    // Invalid / Apple-rejected subjects
+    const invalidSubjects = [
+      'mailto:notifications@opengit.local',
+      'https://opengit.local/contact',
+      'mailto:admin@localhost',
+      'https://localhost/contact',
+      'https://127.0.0.1/contact',
+      'https://[::1]/contact',
+      'http://example.com/contact',
+      'mailto:not-an-email',
+      'mailto:user@example.com?subject=hi',
+      'https://user:pass@example.com/contact',
+      'mailto:user@host.internal',
+      'mailto:user@host.invalid',
+      'javascript:alert(1)',
+      'mailto:ops@example.com\nX-Inject: 1',
+      '',
+    ]
+    for (const bad of invalidSubjects) {
+      expect(validateVapidSubject(bad).ok).toBe(false)
+      if (bad.trim() !== '') {
+        expect(vapidSubjectError(bad)).toBeTruthy()
+      }
+    }
+
+    // JWT header override with valid mailto: and https: subjects
+    const mailtoAuth = createVapidAuthorizationHeader({
+      endpoint: 'https://web.push.apple.com/QSomeAppleToken',
+      vapid,
+      subject: 'mailto:ops@example.com',
+      nowMs: 1_700_000_000_000,
+    })
+    const mailtoClaims = JSON.parse(Buffer.from(mailtoAuth.jwt.split('.')[1]!, 'base64url').toString('utf8')) as {
+      aud: string
+      sub: string
+    }
+    expect(mailtoClaims.aud).toBe('https://web.push.apple.com')
+    expect(mailtoClaims.sub).toBe('mailto:ops@example.com')
+
+    const httpsAuth = createVapidAuthorizationHeader({
+      endpoint: 'https://web.push.apple.com/QSomeAppleToken',
+      vapid,
+      subject: 'https://example.org/push-contact',
+      nowMs: 1_700_000_000_000,
+    })
+    const httpsClaims = JSON.parse(Buffer.from(httpsAuth.jwt.split('.')[1]!, 'base64url').toString('utf8')) as {
+      sub: string
+    }
+    expect(httpsClaims.sub).toBe('https://example.org/push-contact')
+
+    // Reject .local placeholder in createVapidAuthorizationHeader
+    expect(() =>
+      createVapidAuthorizationHeader({
+        endpoint: 'https://web.push.apple.com/QSomeAppleToken',
+        vapid,
+        subject: 'mailto:notifications@opengit.local',
+      }),
+    ).toThrow(/public domain/i)
+  })
+
+  it('normalizes and preserves remoteWeb.vapidSubject in settings patches', () => {
+    expect(DEFAULT_SETTINGS.remoteWeb.vapidSubject).toBeUndefined()
+
+    const withOverride = mergeSettings(DEFAULT_SETTINGS, {
+      remoteWeb: { vapidSubject: 'mailto:ops@example.com' },
+    })
+    expect(withOverride.remoteWeb.vapidSubject).toBe('mailto:ops@example.com')
+
+    // Unrelated remoteWeb patches preserve vapidSubject.
+    const toggled = mergeSettings(withOverride, { remoteWeb: { enabled: true, port: 9090 } })
+    expect(toggled.remoteWeb).toEqual({
+      enabled: true,
+      port: 9090,
+      vapidSubject: 'mailto:ops@example.com',
+    })
+
+    // Invalid value leaves existing valid setting intact.
+    const invalidPatch = normalizeRemoteWebSettings(
+      { vapidSubject: 'mailto:notifications@opengit.local' },
+      toggled.remoteWeb,
+    )
+    expect(invalidPatch.vapidSubject).toBe('mailto:ops@example.com')
+
+    // Blank/empty string clears back to default (undefined).
+    const cleared = mergeSettings(toggled, { remoteWeb: { vapidSubject: '' } })
+    expect(cleared.remoteWeb.vapidSubject).toBeUndefined()
+  })
+
+  it('applies VAPID subject precedence across service option, OPENGIT_VAPID_SUBJECT env var, profile settings, and default', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'opengit.sqlite')
+    const sharedDb = createSharedOpengitDb({ filePath: () => dbPath, backup: { mode: 'destructive-only' } })
+    cleanups.push(async () => sharedDb.close())
+    sharedDb.open()
+
+    const origEnv = process.env[VAPID_SUBJECT_ENV_VAR]
+    cleanups.push(async () => {
+      if (origEnv === undefined) delete process.env[VAPID_SUBJECT_ENV_VAR]
+      else process.env[VAPID_SUBJECT_ENV_VAR] = origEnv
+    })
+
+    const decodeDispatchedSub = (req: WebPushTransportRequest): string => {
+      const auth = req.headers.Authorization ?? ''
+      const match = /^vapid t=([^,]+),\s*k=/.exec(auth)
+      expect(match).toBeTruthy()
+      const payload = JSON.parse(Buffer.from(match![1]!.split('.')[1]!, 'base64url').toString('utf8')) as {
+        sub: string
+      }
+      return payload.sub
+    }
+
+    const deviceKeys = makeBrowserPushKeys()
+    const sent: WebPushTransportRequest[] = []
+    const transport = async (req: WebPushTransportRequest) => {
+      sent.push(req)
+      return { status: 201 }
+    }
+
+    // 1. Default subject (no env, no settings, no explicit option)
+    delete process.env[VAPID_SUBJECT_ENV_VAR]
+    const defaultSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+    })
+    expect(defaultSvc.getVapidSubject()).toBe(DEFAULT_VAPID_SUBJECT)
+    defaultSvc.enrollDevice({
+      sessionId: 'sess-vapid-sub',
+      subscription: {
+        endpoint: 'https://web.push.apple.com/QDeviceToken123456',
+        keys: { p256dh: deviceKeys.p256dh, auth: deviceKeys.auth },
+      },
+      name: 'iPhone PWA',
+      standalone: true,
+    })
+    await defaultSvc.dispatchNotification({
+      notificationId: 'notif_sub_default',
+      botId: 'bot-1',
+      botName: 'Bot',
+      message: 'Default subject check',
+      at: 1_700_000_000_000,
+    })
+    expect(decodeDispatchedSub(sent.at(-1)!)).toBe(DEFAULT_VAPID_SUBJECT)
+
+    // 2. Persisted initialSettings.vapidSubject + live applySettings updates and reset
+    const settingsSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+      initialSettings: { vapidSubject: 'mailto:profile@example.com' },
+    })
+    expect(settingsSvc.getVapidSubject()).toBe('mailto:profile@example.com')
+    await settingsSvc.dispatchNotification({
+      notificationId: 'notif_sub_settings',
+      botId: 'bot-1',
+      botName: 'Bot',
+      message: 'Settings subject check',
+      at: 1_700_000_001_000,
+    })
+    expect(decodeDispatchedSub(sent.at(-1)!)).toBe('mailto:profile@example.com')
+
+    settingsSvc.applySettings({ vapidSubject: 'https://notify.example.org/contact' })
+    expect(settingsSvc.getVapidSubject()).toBe('https://notify.example.org/contact')
+    await settingsSvc.dispatchNotification({
+      notificationId: 'notif_sub_updated',
+      botId: 'bot-1',
+      botName: 'Bot',
+      message: 'Updated settings subject check',
+      at: 1_700_000_002_000,
+    })
+    expect(decodeDispatchedSub(sent.at(-1)!)).toBe('https://notify.example.org/contact')
+
+    settingsSvc.applySettings({ vapidSubject: undefined })
+    expect(settingsSvc.getVapidSubject()).toBe(DEFAULT_VAPID_SUBJECT)
+
+    // 3. OPENGIT_VAPID_SUBJECT env var overrides initialSettings, while explicit options.subject wins over env
+    process.env[VAPID_SUBJECT_ENV_VAR] = 'mailto:env-override@example.com'
+    const envSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+      initialSettings: { vapidSubject: 'mailto:profile@example.com' },
+    })
+    expect(envSvc.getVapidSubject()).toBe('mailto:env-override@example.com')
+    await envSvc.dispatchNotification({
+      notificationId: 'notif_sub_env',
+      botId: 'bot-1',
+      botName: 'Bot',
+      message: 'Env subject check',
+      at: 1_700_000_003_000,
+    })
+    expect(decodeDispatchedSub(sent.at(-1)!)).toBe('mailto:env-override@example.com')
+
+    const explicitSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+      subject: 'https://explicit.example.net/push',
+      initialSettings: { vapidSubject: 'mailto:profile@example.com' },
+    })
+    expect(explicitSvc.getVapidSubject()).toBe('https://explicit.example.net/push')
+    await explicitSvc.dispatchNotification({
+      notificationId: 'notif_sub_explicit',
+      botId: 'bot-1',
+      botName: 'Bot',
+      message: 'Explicit subject check',
+      at: 1_700_000_004_000,
+    })
+    expect(decodeDispatchedSub(sent.at(-1)!)).toBe('https://explicit.example.net/push')
+
+    // 4. Invalid OPENGIT_VAPID_SUBJECT falls back cleanly to initialSettings / default
+    process.env[VAPID_SUBJECT_ENV_VAR] = 'mailto:notifications@opengit.local'
+    const fallbackSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+      initialSettings: { vapidSubject: 'mailto:fallback@example.com' },
+    })
+    expect(fallbackSvc.getVapidSubject()).toBe('mailto:fallback@example.com')
+
+    const fallbackDefaultSvc = createWebPushService({
+      dataDir: () => dir,
+      sharedDb,
+      crypto: createFakeSecretCrypto(true),
+      transport,
+    })
+    expect(fallbackDefaultSvc.getVapidSubject()).toBe(DEFAULT_VAPID_SUBJECT)
+
+    // 5. Explicit invalid options.subject throws immediately
+    expect(() =>
+      createWebPushService({
+        dataDir: () => dir,
+        sharedDb,
+        crypto: createFakeSecretCrypto(true),
+        subject: 'mailto:notifications@opengit.local',
+      }),
+    ).toThrow(/public domain/i)
   })
 })
 

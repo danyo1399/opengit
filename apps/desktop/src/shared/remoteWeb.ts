@@ -6,6 +6,7 @@
  * the main-process HTTP server, Electron desktop Preferences, and the
  * standalone mobile-first web bundle.
  */
+import { OPENGIT_GITHUB_URL } from './aboutInfo'
 import type {
   AgentAttachmentInfo,
   AgentChatEvent,
@@ -104,6 +105,19 @@ export const PUSH_UA_MAX_CHARS = 300
 /** Maximum allowed length for a platform label string. */
 export const PUSH_PLATFORM_MAX_CHARS = 80
 
+/** Maximum allowed length for a configured RFC 8292 VAPID contact subject URI. */
+export const VAPID_SUBJECT_MAX_CHARS = 255
+
+/**
+ * Default RFC 8292 VAPID `sub` contact URI used when no override is configured.
+ * Must be a valid public `mailto:` or `https:` URI (Apple Web Push rejects `.local`
+ * and other non-public placeholder domains with HTTP 403 `BadJwtToken`).
+ */
+export const DEFAULT_VAPID_SUBJECT = OPENGIT_GITHUB_URL
+
+/** Environment variable name for overriding the VAPID `sub` contact URI at the app level. */
+export const VAPID_SUBJECT_ENV_VAR = 'OPENGIT_VAPID_SUBJECT'
+
 /** Public/non-secret metadata for an enlisted Web Push notification device (never contains endpoint or keys). */
 export interface RemoteWebPushDeviceSummary {
   id: string
@@ -148,6 +162,11 @@ export interface RemoteWebSettings {
   enabled: boolean
   /** Loopback TCP port to listen on (default `8787`). */
   port: number
+  /**
+   * Optional RFC 8292 VAPID contact URI (`mailto:` or `https:`) override for Web Push JWT `sub` claims.
+   * When omitted, falls back to `OPENGIT_VAPID_SUBJECT` (if set) or `DEFAULT_VAPID_SUBJECT`.
+   */
+  vapidSubject?: string
 }
 
 /** Default remote web settings (disabled by default on port 8787). */
@@ -405,9 +424,30 @@ export function normalizeRemoteWebSettings(
     return { ...base }
   }
   const obj = raw as Record<string, unknown>
+  const baseVapid =
+    typeof base.vapidSubject === 'string' && validateVapidSubject(base.vapidSubject).ok
+      ? validateVapidSubject(base.vapidSubject)
+      : null
+  let vapidSubject: string | undefined = baseVapid?.ok ? baseVapid.subject : undefined
+  if ('vapidSubject' in obj) {
+    const candidate = obj.vapidSubject
+    if (
+      candidate === undefined ||
+      candidate === null ||
+      (typeof candidate === 'string' && candidate.trim() === '')
+    ) {
+      vapidSubject = undefined
+    } else {
+      const checked = validateVapidSubject(candidate)
+      if (checked.ok) {
+        vapidSubject = checked.subject
+      }
+    }
+  }
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
     port: 'port' in obj ? normalizeRemoteWebPort(obj.port, base.port) : base.port,
+    ...(vapidSubject ? { vapidSubject } : {}),
   }
 }
 
@@ -1014,4 +1054,107 @@ export function redactPushEndpoint(endpoint: string): string {
   } catch {
     return '[redacted-push-endpoint]'
   }
+}
+
+const RESERVED_VAPID_TLDS = new Set(['local', 'localhost', 'localdomain', 'internal', 'invalid'])
+const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
+const DNS_TLD_PATTERN = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i
+const MAILTO_LOCAL_PART_PATTERN = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/
+
+function isPublicVapidDomain(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/\.$/, '')
+  if (!clean || clean.length > 253) return false
+  // Reject IPv6 literals, IPv4 addresses, and bare/single-label hostnames (e.g. localhost).
+  if (clean.includes(':') || clean.startsWith('[') || IPV4_PATTERN.test(clean)) return false
+  const labels = clean.split('.')
+  if (labels.length < 2) return false
+  const tld = labels[labels.length - 1]!
+  if (RESERVED_VAPID_TLDS.has(tld) || !DNS_TLD_PATTERN.test(tld)) return false
+  return labels.every((label) => DNS_LABEL_PATTERN.test(label))
+}
+
+/**
+ * Validate an RFC 8292 VAPID `sub` contact URI (`mailto:` or `https:`).
+ * Rejects non-public/placeholder domains (such as `.local`, `localhost`, and IP literals)
+ * that strict push services like Apple Web Push reject with HTTP 403 `BadJwtToken`.
+ */
+export function validateVapidSubject(
+  raw: unknown,
+): { ok: true; subject: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'VAPID contact subject must be a mailto: or https: URI.' }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'VAPID contact subject cannot be empty.' }
+  }
+  if (trimmed.length > VAPID_SUBJECT_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `VAPID contact subject must be at most ${VAPID_SUBJECT_MAX_CHARS} characters.`,
+    }
+  }
+  if (PUSH_CONTROL_CHARS.test(trimmed) || /\s/.test(trimmed)) {
+    return { ok: false, error: 'VAPID contact subject must not contain whitespace or control characters.' }
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, error: 'Enter a valid mailto: or https: URI (for example, mailto:you@example.com or https://example.com).' }
+  }
+
+  if (parsed.protocol === 'https:') {
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'VAPID https: contact URI must not contain credentials.' }
+    }
+    if (!isPublicVapidDomain(parsed.hostname)) {
+      return {
+        ok: false,
+        error: 'VAPID contact URI must use a public domain (not .local, localhost, or an IP address).',
+      }
+    }
+    return { ok: true, subject: trimmed.replace(/^https:/i, 'https:') }
+  }
+
+  if (parsed.protocol === 'mailto:') {
+    if (parsed.search || parsed.hash) {
+      return { ok: false, error: 'VAPID mailto: contact URI must be a plain email address without query parameters.' }
+    }
+    const addr = parsed.pathname
+    const atIndex = addr.indexOf('@')
+    if (atIndex <= 0 || atIndex !== addr.lastIndexOf('@')) {
+      return { ok: false, error: 'Enter a valid mailto: email address (for example, mailto:you@example.com).' }
+    }
+    const localPart = addr.slice(0, atIndex)
+    const domainPart = addr.slice(atIndex + 1)
+    if (
+      localPart.length > 64 ||
+      localPart.startsWith('.') ||
+      localPart.endsWith('.') ||
+      localPart.includes('..') ||
+      !MAILTO_LOCAL_PART_PATTERN.test(localPart)
+    ) {
+      return { ok: false, error: 'Enter a valid mailto: email address (for example, mailto:you@example.com).' }
+    }
+    if (!isPublicVapidDomain(domainPart)) {
+      return {
+        ok: false,
+        error: 'VAPID mailto: address must use a public domain (not .local, localhost, or an IP address).',
+      }
+    }
+    return { ok: true, subject: `mailto:${localPart}@${domainPart.toLowerCase()}` }
+  }
+
+  return { ok: false, error: 'VAPID contact subject must start with mailto: or https:.' }
+}
+
+/** Validate an optional user-configured VAPID subject input; blank/empty is allowed (reverts to default). */
+export function vapidSubjectError(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string' && value.trim() === '') return undefined
+  const check = validateVapidSubject(value)
+  return check.ok ? undefined : check.error
 }

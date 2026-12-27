@@ -6,12 +6,17 @@
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, Bell, Check, Copy, KeyRound, LogOut, Pencil, RefreshCw, ShieldAlert, Smartphone, Trash2, X } from 'lucide-react'
 import {
+  DEFAULT_VAPID_SUBJECT,
   PUSH_DEVICE_NAME_MAX_CHARS,
   REMOTE_WEB_DEFAULT_PORT,
   REMOTE_WEB_HOST,
+  VAPID_SUBJECT_ENV_VAR,
+  VAPID_SUBJECT_MAX_CHARS,
   normalizeRemoteWebPort,
   remoteWebPortError,
   validatePushDeviceName,
+  validateVapidSubject,
+  vapidSubjectError,
   type RemoteWebPushDeviceSummary,
   type RemoteWebStatus,
 } from '@shared/remoteWeb'
@@ -33,6 +38,8 @@ export function RemoteAccessPreferences() {
   const [status, setStatus] = useState<RemoteWebStatus | null>(null)
   const [portInput, setPortInput] = useState(() => String(settings.remoteWeb?.port ?? REMOTE_WEB_DEFAULT_PORT))
   const [portError, setPortError] = useState<string | null>(null)
+  const [vapidSubjectInput, setVapidSubjectInput] = useState(() => settings.remoteWeb?.vapidSubject ?? '')
+  const [vapidSubjectFieldError, setVapidSubjectFieldError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [revealedKey, setRevealedKey] = useState<string | null>(null)
   const [pushConfigured, setPushConfigured] = useState<boolean | null>(null)
@@ -61,6 +68,10 @@ export function RemoteAccessPreferences() {
   useEffect(() => {
     setPortInput(String(settings.remoteWeb?.port ?? REMOTE_WEB_DEFAULT_PORT))
   }, [settings.remoteWeb?.port])
+
+  useEffect(() => {
+    setVapidSubjectInput(settings.remoteWeb?.vapidSubject ?? '')
+  }, [settings.remoteWeb?.vapidSubject])
 
   useEffect(() => {
     let active = true
@@ -96,6 +107,7 @@ export function RemoteAccessPreferences() {
 
   const enabled = settings.remoteWeb?.enabled ?? false
   const configuredPort = settings.remoteWeb?.port ?? REMOTE_WEB_DEFAULT_PORT
+  const configuredVapidSubject = settings.remoteWeb?.vapidSubject ?? ''
   const displayPort = status?.port ?? configuredPort
   const localUrl = status?.url ?? `http://${REMOTE_WEB_HOST}:${displayPort}`
   const tunnelCommand = `cloudflared tunnel --url http://${REMOTE_WEB_HOST}:${displayPort}`
@@ -130,6 +142,30 @@ export function RemoteAccessPreferences() {
       toast('info', `Remote Access port set to ${nextPort}`)
     } catch (cause) {
       toast('error', 'Could not update port', errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleApplyVapidSubject = async () => {
+    const trimmed = vapidSubjectInput.trim()
+    const err = vapidSubjectError(trimmed)
+    if (err) {
+      setVapidSubjectFieldError(err)
+      return
+    }
+    const normalized = trimmed ? (validateVapidSubject(trimmed) as { ok: true; subject: string }).subject : ''
+    setVapidSubjectFieldError(null)
+    if (normalized === configuredVapidSubject) return
+    setBusy(true)
+    try {
+      await updateSettings({ remoteWeb: { vapidSubject: normalized } })
+      toast(
+        'info',
+        normalized ? 'Updated Web Push VAPID contact subject' : 'Reset Web Push VAPID contact subject to default',
+      )
+    } catch (cause) {
+      toast('error', 'Could not update VAPID contact subject', errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -543,6 +579,54 @@ export function RemoteAccessPreferences() {
             >
               {pushConfigured === false ? 'Unavailable' : 'Ready'}
             </span>
+          </div>
+        </div>
+
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>VAPID contact subject</div>
+            <div className="og-hint">
+              Optional RFC 8292 contact URI (<code>mailto:</code> or <code>https:</code>) sent in Web Push JWTs. Leave
+              blank to use <code>{DEFAULT_VAPID_SUBJECT}</code> (or set <code>{VAPID_SUBJECT_ENV_VAR}</code>).
+            </div>
+            {vapidSubjectFieldError && (
+              <div
+                className="og-remote-access__field-error"
+                role="alert"
+                data-testid="remote-web-vapid-subject-error"
+              >
+                {vapidSubjectFieldError}
+              </div>
+            )}
+          </div>
+          <div className="og-pref__control">
+            <div className="og-pref__inline">
+              <input
+                type="text"
+                className="og-input og-remote-access__vapid-subject-input"
+                aria-label="VAPID contact subject"
+                placeholder={DEFAULT_VAPID_SUBJECT}
+                maxLength={VAPID_SUBJECT_MAX_CHARS}
+                data-testid="remote-web-vapid-subject"
+                value={vapidSubjectInput}
+                disabled={busy}
+                onChange={(event) => {
+                  setVapidSubjectInput(event.target.value)
+                  if (vapidSubjectFieldError) setVapidSubjectFieldError(null)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void handleApplyVapidSubject()
+                }}
+              />
+              <Button
+                size="sm"
+                disabled={busy || vapidSubjectInput.trim() === configuredVapidSubject}
+                data-testid="remote-web-vapid-subject-apply"
+                onClick={() => void handleApplyVapidSubject()}
+              >
+                Apply
+              </Button>
+            </div>
           </div>
         </div>
 

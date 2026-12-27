@@ -30,15 +30,19 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { BotNotificationPushSummary } from '../shared/agentChat'
 import {
+  DEFAULT_VAPID_SUBJECT,
   PUSH_UA_MAX_CHARS,
+  VAPID_SUBJECT_ENV_VAR,
   defaultPushDeviceName,
   parseUserAgentSummary,
   redactPushEndpoint,
   validatePushDeviceName,
   validatePushSubscriptionInput,
+  validateVapidSubject,
   type RemoteWebPushDeviceSummary,
   type RemoteWebPushDevicesListResult,
   type RemoteWebPushSubscriptionInput,
+  type RemoteWebSettings,
 } from '../shared/remoteWeb'
 import { recordActivity } from './activity'
 import type { SharedOpengitDb } from './db/opengitDb'
@@ -48,9 +52,10 @@ import { createElectronSecretCrypto, type SecretCrypto } from './secrets'
 
 const log = logger('webPush')
 
+export { DEFAULT_VAPID_SUBJECT, VAPID_SUBJECT_ENV_VAR }
+
 export const VAPID_STORE_FILENAME = 'remote-push-vapid.json'
 const VAPID_STORE_VERSION = 1
-const DEFAULT_VAPID_SUBJECT = 'mailto:notifications@opengit.local'
 const DEFAULT_PUSH_TTL_SECONDS = 24 * 60 * 60
 const DEFAULT_VAPID_JWT_EXP_SECONDS = 12 * 60 * 60
 const DEFAULT_PUSH_DISPATCH_TIMEOUT_MS = 8_000
@@ -151,13 +156,27 @@ export interface CreateWebPushServiceOptions {
   crypto?: SecretCrypto
   transport?: WebPushTransport
   now?: () => number
+  /**
+   * Explicit RFC 8292 VAPID `sub` contact URI (`mailto:` or `https:`) override.
+   * Configuration precedence:
+   * 1. Explicit `options.subject` (throws if invalid)
+   * 2. `OPENGIT_VAPID_SUBJECT` environment variable (falls back with warning if invalid)
+   * 3. Profile persisted setting `initialSettings.vapidSubject` / `applySettings(...)`
+   * 4. `DEFAULT_VAPID_SUBJECT` (`https://github.com/danyo1399/opengit`)
+   */
   subject?: string
+  /** Optional profile-level Remote Web settings (`vapidSubject` override). */
+  initialSettings?: Pick<RemoteWebSettings, 'vapidSubject'>
   timeoutMs?: number
   allowLoopbackHttp?: boolean
   onDevicesChanged?: (result: RemoteWebPushDevicesListResult) => void
 }
 
 export interface WebPushService {
+  /** Return the currently effective RFC 8292 VAPID `sub` contact URI. */
+  getVapidSubject(): string
+  /** Apply updated profile Remote Web settings (updates persisted `vapidSubject` override at runtime). */
+  applySettings(settings: Pick<RemoteWebSettings, 'vapidSubject'>): void
   /** Ensure the profile's VAPID key pair exists and return its base64url public key. */
   getVapidPublicKey(): Promise<string | null>
   /** Return whether VAPID keys can be loaded/generated and DB is available. */
@@ -260,12 +279,20 @@ export function createVapidAuthorizationHeader(input: {
   const audience = new URL(input.endpoint).origin
   const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000)
   const exp = nowSec + (input.expSeconds ?? DEFAULT_VAPID_JWT_EXP_SECONDS)
+  let resolvedSubject = DEFAULT_VAPID_SUBJECT
+  if (input.subject !== undefined) {
+    const check = validateVapidSubject(input.subject)
+    if (!check.ok) {
+      throw new Error(check.error)
+    }
+    resolvedSubject = check.subject
+  }
   const header = base64UrlEncode(JSON.stringify({ typ: 'JWT', alg: 'ES256' }))
   const payload = base64UrlEncode(
     JSON.stringify({
       aud: audience,
       exp,
-      sub: input.subject ?? DEFAULT_VAPID_SUBJECT,
+      sub: resolvedSubject,
     }),
   )
   const signingInput = `${header}.${payload}`
@@ -478,7 +505,44 @@ export function createWebPushService(options: CreateWebPushServiceOptions): WebP
   const cryptoAdapter = options.crypto ?? createElectronSecretCrypto()
   const transport = options.transport ?? defaultWebPushTransport
   const now = options.now ?? Date.now
-  const subject = options.subject ?? DEFAULT_VAPID_SUBJECT
+
+  let explicitSubject: string | undefined
+  if (options.subject !== undefined) {
+    const check = validateVapidSubject(options.subject)
+    if (!check.ok) {
+      throw new Error(check.error)
+    }
+    explicitSubject = check.subject
+  }
+
+  let envSubject: string | undefined
+  const rawEnvSubject = process.env[VAPID_SUBJECT_ENV_VAR]?.trim()
+  if (rawEnvSubject) {
+    const check = validateVapidSubject(rawEnvSubject)
+    if (check.ok) {
+      envSubject = check.subject
+    } else {
+      log.warn(`Ignoring invalid ${VAPID_SUBJECT_ENV_VAR} environment variable; falling back`, {
+        reason: check.error,
+      })
+    }
+  }
+
+  const normalizeOptionalSettingSubject = (raw: string | undefined): string | undefined => {
+    const trimmed = raw?.trim()
+    if (!trimmed) return undefined
+    const check = validateVapidSubject(trimmed)
+    if (check.ok) return check.subject
+    log.warn('Ignoring invalid configured VAPID subject; falling back', { reason: check.error })
+    return undefined
+  }
+
+  let settingsSubject = normalizeOptionalSettingSubject(options.initialSettings?.vapidSubject)
+
+  const resolveEffectiveSubject = (): string =>
+    explicitSubject ?? envSubject ?? settingsSubject ?? DEFAULT_VAPID_SUBJECT
+
+  let subject = resolveEffectiveSubject()
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_PUSH_DISPATCH_TIMEOUT_MS)
   const allowLoopbackHttp =
     options.allowLoopbackHttp ?? process.env.OPENGIT_TEST_PUSH_ALLOW_LOOPBACK === '1'
@@ -1117,7 +1181,16 @@ export function createWebPushService(options: CreateWebPushServiceOptions): WebP
     }
   }
 
+  const getVapidSubject = (): string => subject
+
+  const applySettings = (nextSettings: Pick<RemoteWebSettings, 'vapidSubject'>): void => {
+    settingsSubject = normalizeOptionalSettingSubject(nextSettings.vapidSubject)
+    subject = resolveEffectiveSubject()
+  }
+
   return {
+    getVapidSubject,
+    applySettings,
     getVapidPublicKey,
     isConfigured,
     rotateVapidKeys,

@@ -547,6 +547,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const webPush = createWebPushService({
     dataDir: () => activeProfileDataDir(),
     sharedDb: sharedOpengitDb,
+    initialSettings: initialSettings.remoteWeb,
     onDevicesChanged: (result) => {
       events.publish('remoteWeb.pushDevices', result)
       if (remoteWebRef) {
@@ -712,6 +713,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
           })
         }
         if (patch.remoteWeb !== undefined) {
+          webPush.applySettings(settings.remoteWeb)
           await remoteWeb.applySettings(settings.remoteWeb)
         }
         return settings

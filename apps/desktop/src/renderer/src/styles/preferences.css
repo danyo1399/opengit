@@ -1207,6 +1207,11 @@
   max-width: 110px !important;
 }
 
+.og-remote-access__vapid-subject-input {
+  width: 280px !important;
+  max-width: 100% !important;
+}
+
 .og-remote-access__field-error {
   margin-top: 4px;
   font-size: var(--font-size-sm);
