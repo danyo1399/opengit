@@ -15,7 +15,13 @@
  * - `stop_cli_agent`: idempotently stop a live CLI agent terminal while preserving history and resumability.
  * - `remove_cli_worktree`: remove a linked CLI agent worktree (and optionally branches) with safety guards.
  */
-import { AGENTS, CUSTOM_AGENT, findAgentById } from '../shared/agents'
+import {
+  AGENTS,
+  CUSTOM_AGENT,
+  MAX_SESSION_NAME_LENGTH,
+  findAgentById,
+  validateSessionName,
+} from '../shared/agents'
 import { toolSummary } from '../shared/agentChat'
 import {
   cliAgentLaunchedByBotIdOf,
@@ -771,9 +777,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout',
+    promptSnippet: 'Start a managed CLI agent in a new worktree (default) or an existing checkout (optional sessionName)',
     description:
-      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
+      'Launch a managed CLI coding agent (known agent id from list_cli_agents availableAgents, or "custom" with command) using OpenGit’s managed terminal, status hooks, transcript recording, and user Preferences (model, allowAllTools, setup commands, workspace pre-trust, plugins). Pass optional sessionName for a clear single-line display name (otherwise derived from task). Defaults to creating a new worktree off the repository’s effective default branch (or baseBranch/baseCommit with optional newBranch); pass worktreePath to run in an existing checkout (including the main checkout) without switching its branch.',
     parameters: {
       type: 'object',
       properties: {
@@ -788,7 +794,11 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         },
         task: { type: 'string', description: 'Optional initial task/prompt (omit or empty to start interactively).' },
         prompt: { type: 'string', description: 'Alias for task.' },
-        sessionName: { type: 'string', description: 'Optional short display name for the session.' },
+        sessionName: {
+          type: 'string',
+          maxLength: MAX_SESSION_NAME_LENGTH,
+          description: `Optional single-line display name for the session (max ${MAX_SESSION_NAME_LENGTH} characters; blank/omitted falls back to a task-derived name).`,
+        },
         worktreePath: {
           type: 'string',
           description: 'Optional existing checkout path (main checkout or linked worktree). Omit to create a new worktree.',
@@ -827,9 +837,21 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       if (!repoPath) return errorResult('repoPath is required.', { code: 'invalid_input' })
       if (!agent) return errorResult('agent is required.', { code: 'invalid_input' })
 
+      if (params.sessionName !== undefined && params.sessionName !== null && typeof params.sessionName !== 'string') {
+        return errorResult('sessionName must be a string.', { code: 'invalid_input' }, repoPath)
+      }
+      const validatedSessionName = validateSessionName(typeof params.sessionName === 'string' ? params.sessionName : undefined)
+      if (validatedSessionName.error) {
+        return errorResult(
+          validatedSessionName.error,
+          { code: 'invalid_input', maxLength: MAX_SESSION_NAME_LENGTH },
+          repoPath,
+        )
+      }
+
       const command = stringParam(params.command)
       const task = typeof params.task === 'string' ? params.task : typeof params.prompt === 'string' ? params.prompt : undefined
-      const sessionName = stringParam(params.sessionName)
+      const sessionName = validatedSessionName.value
       const worktreePath = stringParam(params.worktreePath) ?? stringParam(params.cwd)
       const baseBranch = stringParam(params.baseBranch)
       const newBranch = stringParam(params.newBranch)
@@ -858,6 +880,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           `Repository: ${result.repoPath}`,
           `Checkout (cwd): ${result.cwd}${result.worktreePath ? ' (new/linked worktree)' : ' (main checkout)'}`,
           ...(result.branch ? [`Branch: ${result.branch}`] : []),
+          ...(result.sessionName ? [`Session name: ${result.sessionName}`] : []),
           `Status: ${result.status}`,
           ...(sanitizedConfig?.launchCommand ? [`Launch command: ${sanitizedConfig.launchCommand}`] : []),
         ]
@@ -979,6 +1002,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
           `terminalId: ${result.terminalId}`,
           `Checkout (cwd): ${result.cwd}`,
           ...(result.branch ? [`Branch: ${result.branch}`] : []),
+          ...(result.sessionName ? [`Session name: ${result.sessionName}`] : []),
           `Status: ${result.status}`,
           ...(message ? [`Initial message sent: ${result.messageSent ? 'yes' : 'no'}`] : []),
         ]
@@ -996,6 +1020,7 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
             worktreePath: result.worktreePath,
             cwd: result.cwd,
             branch: result.branch,
+            sessionName: result.sessionName,
             harnessSessionId: result.harnessSessionId,
             status: result.status,
             resumed: true,

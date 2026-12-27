@@ -1,5 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent } from 'react'
 import { FileText, GitFork, Paperclip, X } from 'lucide-react'
+import {
+  MAX_SESSION_NAME_LENGTH,
+  normalizeSessionName,
+  sanitizeSessionNameInput,
+  sessionNameError,
+} from '@shared/agents'
 import type { StagedAttachmentInput } from '@shared/api'
 import { IconButton } from '@renderer/ui/Button'
 import { FilterableSelect, TextField } from '@renderer/ui/Field'
@@ -19,6 +25,7 @@ export interface PendingSessionAttachment {
 
 export interface SessionDialogDraft {
   prompt: string
+  sessionName: string
   attachments: PendingSessionAttachment[]
   branch: string
   newWorktree: boolean
@@ -95,6 +102,7 @@ export function StartAgentSessionBody({
   promptPlaceholder,
 }: StartAgentSessionBodyProps) {
   const [prompt, setPrompt] = useState(draftRef.current.prompt)
+  const [sessionName, setSessionName] = useState(draftRef.current.sessionName)
   const [attachments, setAttachments] = useState<PendingSessionAttachment[]>(draftRef.current.attachments)
   const [branch, setBranch] = useState(draftRef.current.branch)
   const [newWorktree, setNewWorktree] = useState(draftRef.current.newWorktree)
@@ -102,6 +110,8 @@ export function StartAgentSessionBody({
   const [dropping, setDropping] = useState(false)
   const [previewKey, setPreviewKey] = useState<number | null>(null)
   const promptId = useId()
+  const sessionNameId = useId()
+  const sessionNameHintId = useId()
   const worktreeId = useId()
   const pickerRef = useRef<HTMLInputElement>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
@@ -119,6 +129,12 @@ export function StartAgentSessionBody({
   const updatePrompt = (value: string) => {
     setPrompt(value)
     draftRef.current.prompt = value
+  }
+
+  const updateSessionName = (value: string) => {
+    const next = sanitizeSessionNameInput(value)
+    setSessionName(next)
+    draftRef.current.sessionName = next
   }
 
   const updateBranch = (value: string) => {
@@ -184,6 +200,8 @@ export function StartAgentSessionBody({
   }
 
   const hasPromptOrFiles = Boolean(prompt.trim() || attachments.length > 0)
+  const normalizedSessionName = normalizeSessionName(sessionName)
+  const sessionNameValidationError = sessionNameError(sessionName)
   const hasBranches = branches.length > 0
   const trimmedNewBranch = newBranch.trim()
   const newBranchError = trimmedNewBranch ? (refNameError(trimmedNewBranch) ?? refNameTaken(trimmedNewBranch, branches)) : undefined
@@ -193,7 +211,9 @@ export function StartAgentSessionBody({
       ? trimmedNewBranch
         ? `Creates a new worktree off ${branch} on branch ${trimmedNewBranch}.`
         : hasPromptOrFiles
-          ? `Creates a new worktree off ${branch} with an AI-generated branch and session name.`
+          ? normalizedSessionName
+            ? `Creates a new worktree off ${branch} with an AI-generated branch name.`
+            : `Creates a new worktree off ${branch} with an AI-generated branch and session name.`
           : `Creates a new worktree off ${branch} (e.g. ${fallbackBranch}).`
     : checkedOutBranches.has(branch)
       ? `Runs directly in the existing checkout of ${branch}.`
@@ -201,7 +221,7 @@ export function StartAgentSessionBody({
 
   useLayoutEffect(() => {
     if (promptRef.current) syncDialogTextAreaHeight(promptRef.current)
-  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, issueContext, contextNotice, form.values.agent])
+  }, [prompt, sessionName, sessionNameValidationError, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, issueContext, contextNotice, form.values.agent])
 
   useEffect(() => {
     const textarea = promptRef.current
@@ -370,16 +390,45 @@ export function StartAgentSessionBody({
         </div>
       </div>
 
-      {hasBranches && (
-        <FilterableSelect
-          label="Branch"
-          aria-label="Branch"
-          filterPlaceholder="Filter branches…"
-          value={branch}
-          options={branches.map((name) => ({ value: name, label: name }))}
-          onChange={updateBranch}
-        />
-      )}
+      <div className={cx(hasBranches && 'og-session-row')}>
+        <div className="og-field">
+          <div className="og-session-name__label-row">
+            <label className="og-field__label" htmlFor={sessionNameId}>
+              Session name
+            </label>
+            <span id={sessionNameHintId} className="og-session-name__hint" data-testid="session-name-hint">
+              {normalizedSessionName
+                ? `${normalizedSessionName.length}/${MAX_SESSION_NAME_LENGTH}`
+                : `Optional · max ${MAX_SESSION_NAME_LENGTH}`}
+            </span>
+          </div>
+          <div className="og-input-wrap">
+            <input
+              id={sessionNameId}
+              className={cx('og-input', sessionNameValidationError && 'og-input--invalid')}
+              aria-label="Session name"
+              aria-describedby={sessionNameHintId}
+              aria-invalid={sessionNameValidationError ? true : undefined}
+              data-testid="session-name"
+              placeholder="Leave blank to auto-name"
+              value={sessionName}
+              onChange={(event) => updateSessionName(event.target.value)}
+            />
+          </div>
+          {sessionNameValidationError && <div className="og-error-text">{sessionNameValidationError}</div>}
+        </div>
+
+        {hasBranches && (
+          <FilterableSelect
+            label="Branch"
+            aria-label="Branch"
+            filterPlaceholder="Filter branches…"
+            value={branch}
+            options={branches.map((name) => ({ value: name, label: name }))}
+            onChange={updateBranch}
+          />
+        )}
+      </div>
 
       <div className="og-field">
         <label className={cx('og-session-worktree', newWorktree && 'og-session-worktree--checked', !hasBranches && 'og-session-worktree--disabled')} htmlFor={worktreeId}>

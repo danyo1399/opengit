@@ -2282,7 +2282,27 @@ body.og-resizing-row * {
 .og-session-dialog {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+}
+
+.og-session-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.og-session-name__label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-session-name__hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+  white-space: nowrap;
 }
 
 .og-session-issue {

@@ -887,6 +887,7 @@ export interface AiApi {
     attachmentNames?: string[]
     existingBranches?: string[]
     needBranch: boolean
+    needSessionName?: boolean
   }): Promise<AgentSessionMeta>
   summarizeIssue(input: SummarizeIssueInput): Promise<SummarizeIssueResult>
 }

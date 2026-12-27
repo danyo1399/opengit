@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   AGENTS,
   CUSTOM_AGENT,
+  MAX_SESSION_NAME_LENGTH,
   agentCommand,
   agentResumeCommand,
   agentTrustArgs,
@@ -17,8 +18,12 @@ import {
   findAgentByName,
   formatPromptWithAttachments,
   inlineAttachmentMode,
+  normalizeSessionName,
+  sanitizeSessionNameInput,
+  sessionNameError,
   shellQuote,
   taskSlug,
+  validateSessionName,
 } from '../src/shared/agents'
 import { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId } from '@renderer/ui/AgentIcon'
 import { agentTerminalLabel, sessionTip } from '@renderer/util/agentSession'
@@ -335,6 +340,35 @@ describe('cleanSessionTitle', () => {
     expect(cleanSessionTitle('`Refactor auth middleware`')).toBe('Refactor auth middleware')
     expect(cleanSessionTitle('word '.repeat(20), 18)).toBe('word word word')
     expect(cleanSessionTitle('   \n   ')).toBe('')
+    expect(cleanSessionTitle('\x1b[31mAlert\x1b[0m \x07now')).toBe('Alert now')
+  })
+})
+
+describe('session name normalization and validation', () => {
+  it('sanitizes control characters and line breaks into a single line while preserving user spacing in inputs', () => {
+    expect(sanitizeSessionNameInput('Line 1\r\nLine 2\t\x00\x07 ')).toBe('Line 1 Line 2  ')
+    expect(sanitizeSessionNameInput('\x1b[32mAuth audit\x1b[0m\u2028part 2')).toBe('Auth audit part 2')
+    expect(normalizeSessionName('  Fix\r\n  login\t\x07bug  ')).toBe('Fix login bug')
+    expect(normalizeSessionName('  "Keep quotes" 日本語 🚀  ')).toBe('"Keep quotes" 日本語 🚀')
+    expect(normalizeSessionName('   \n\r\t\x00\x07\x1b[31m\x1b[0m   ')).toBe('')
+  })
+
+  it('enforces the shared maximum length cap and treats blank values as fallback (undefined)', () => {
+    const exactMax = 'a'.repeat(MAX_SESSION_NAME_LENGTH)
+    const tooLong = 'a'.repeat(MAX_SESSION_NAME_LENGTH + 1)
+    expect(sessionNameError('')).toBeUndefined()
+    expect(sessionNameError(`  ${exactMax}  `)).toBeUndefined()
+    expect(sessionNameError(tooLong)).toBe(`Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`)
+
+    expect(validateSessionName(undefined)).toEqual({ value: undefined })
+    expect(validateSessionName(null)).toEqual({ value: undefined })
+    expect(validateSessionName('   \n\t\x07  ')).toEqual({ value: undefined })
+    expect(validateSessionName('  Deploy\nchecks  ')).toEqual({ value: 'Deploy checks' })
+    expect(validateSessionName(`  ${exactMax}  `)).toEqual({ value: exactMax })
+    expect(validateSessionName(tooLong)).toEqual({
+      value: undefined,
+      error: `Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`,
+    })
   })
 })
 
@@ -467,9 +501,10 @@ describe('session attachments, prompt files, and agent launch options', () => {
     expect(dirs).toEqual(['/tmp/shots', '/other'])
   })
 
-  it('passes --name for pi and claude and ignores it on agents without nameFlag', () => {
+  it('passes --name for pi and claude (normalized to a single line) and ignores it on agents without nameFlag', () => {
     expect(agentCommand(byId.get('pi')!, 'Fix login', [], { sessionName: 'Fix login' })).toBe("pi --name 'Fix login' 'Fix login'")
-    expect(agentCommand(byId.get('claude')!, '', [], { sessionName: 'Audit auth' })).toBe("claude --name 'Audit auth'")
+    expect(agentCommand(byId.get('claude')!, '', [], { sessionName: '  Audit\nauth\x07  ' })).toBe("claude --name 'Audit auth'")
+    expect(agentCommand(byId.get('claude')!, 'Fix login', [], { sessionName: '  \n\t  ' })).toBe("claude 'Fix login'")
     expect(agentCommand(byId.get('codex')!, 'Fix login', [], { sessionName: 'Fix login' })).toBe("codex 'Fix login'")
   })
 

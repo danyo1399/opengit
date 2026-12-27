@@ -14,12 +14,15 @@ import type { Branch, Worktree } from '@opengit/core'
 import {
   AGENTS,
   CUSTOM_AGENT,
+  MAX_SESSION_NAME_LENGTH,
   buildResumeSessionCommand,
   buildSessionCommand,
   cleanSessionTitle,
   findAgentById,
   inlineAttachmentMode,
+  normalizeSessionName,
   taskSlug,
+  validateSessionName,
 } from '../shared/agents'
 import { generateWorkspaceName } from '../shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../shared/agentPluginAutoInstall'
@@ -654,6 +657,13 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const launchedByBotId = origin === 'bot' ? (input.launchedByBotId?.trim() || null) : null
     enforceBotConcurrencyCap(origin, launchedByBotId)
 
+    const validatedSessionName = validateSessionName(input.sessionName)
+    if (validatedSessionName.error) {
+      throw new CliAgentRuntimeError('invalid_input', validatedSessionName.error, {
+        maxLength: MAX_SESSION_NAME_LENGTH,
+      })
+    }
+
     const resolvedRepo = await resolveRepoTarget(input.repoPath)
     const agentSelection = await validateAgentSelection(input.agent, input.command)
     const settings = await deps.app.getSettings()
@@ -856,11 +866,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     const allowAllTools = Boolean(settings.agents?.configs?.[agentSelection.harnessId]?.allowAllTools)
     const model = settings.agents?.configs?.[agentSelection.harnessId]?.defaultModel?.trim() || undefined
     const sessionName =
-      typeof input.sessionName === 'string' && input.sessionName.trim()
-        ? input.sessionName.trim()
-        : rawTask
-          ? cleanSessionTitle(rawTask) || undefined
-          : undefined
+      validatedSessionName.value ??
+      (rawTask ? cleanSessionTitle(rawTask) || undefined : undefined)
 
     const openOptions: TerminalAgentOpenOptions = {
       ...(agentSelection.hooks ? { hooks: agentSelection.hooks } : {}),
@@ -1152,7 +1159,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       cwd = saved.cwd
       repoPath = saved.repoPath
       task = saved.task ?? ''
-      sessionName = saved.sessionName
+      const savedSessionName = saved.sessionName ? normalizeSessionName(saved.sessionName) || undefined : undefined
+      sessionName = savedSessionName
       preferredAgentName = saved.agentName
 
       // Resolve an existing persisted record by (cwd, harnessId, harnessSessionId)
@@ -1179,7 +1187,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
           worktreePath = matched.worktreePath
           branch = matched.branch
           task = matched.task ?? task
-          sessionName = saved.sessionName?.trim() || matched.sessionName || undefined
+          sessionName = savedSessionName || matched.sessionName || undefined
           preferredAgentName = matched.config?.agentName || saved.agentName
         }
       }

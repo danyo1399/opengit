@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { MAX_SESSION_NAME_LENGTH } from '../src/shared/agents'
 import { toolInput, toolSummary } from '../src/shared/agentChat'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import { isToolAllowedByPermissions, WORKFLOW_DEFAULT_PERMISSIONS } from '../src/shared/workflows'
@@ -289,6 +290,23 @@ describe('cli-agents tool category, policy, permissions, and summaries', () => {
     expect(toolSummary('start_cli_agent', { agent: 'claude', repoPath: '/repos/demo', newBranch: 'feat/x', task: 'Fix bug' })).toBe(
       'claude · demo · feat/x · Fix bug',
     )
+    expect(
+      toolSummary('start_cli_agent', {
+        agent: 'claude',
+        repoPath: '/repos/demo',
+        newBranch: 'feat/x',
+        sessionName: '  Auth\nAudit  ',
+        task: 'Fix bug',
+      }),
+    ).toBe('claude · demo · feat/x · Auth Audit · Fix bug')
+    const startEntry = h.registry.get('start_cli_agent')!
+    expect(startEntry.kind).toBe('custom')
+    if (startEntry.kind === 'custom') {
+      expect(startEntry.tool.promptSnippet).toContain('sessionName')
+      expect(startEntry.tool.description).toContain('sessionName')
+      const sessionNameSchema = (startEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> }).properties?.sessionName
+      expect(sessionNameSchema).toMatchObject({ type: 'string', maxLength: MAX_SESSION_NAME_LENGTH })
+    }
     expect(toolSummary('send_cli_agent_message', { cliAgentId: 'a1', text: 'Commit and push' })).toBe('a1: Commit and push')
     expect(toolSummary('remove_cli_worktree', { worktreePath: '/repos/demo.worktrees/feat-x', deleteBranch: true, force: true })).toBe(
       'feat-x (deleteBranch, force)',
@@ -910,5 +928,99 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
     expect(waitDetails.recentMessages.some((m) => m.role === 'assistant' && m.text.includes('Completed issue #130'))).toBe(true)
     expect(waitDetails.recentMessages.some((m) => m.kind === 'tool_result')).toBe(true)
     expect(h.cliAgents.getSyncStateInfo(waitSessionId)?.parserVersion).toBe(TRANSCRIPT_PARSER_VERSIONS.antigravity)
+  })
+
+  it('start_cli_agent validates, normalizes, reports, and preserves sessionName across list/get/resume and falls back when blank or omitted', async () => {
+    const h = await setupToolPlatform()
+
+    // 1. Non-string sessionName rejected.
+    const nonString = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      worktreePath: h.repoDir,
+      sessionName: 12345,
+    })
+    expect(nonString.isError).toBe(true)
+    expect(nonString.text).toContain('sessionName must be a string')
+    expect((nonString.details as { code?: string }).code).toBe('invalid_input')
+
+    // 2. Over-length sessionName rejected cleanly.
+    const tooLong = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      worktreePath: h.repoDir,
+      sessionName: 'n'.repeat(MAX_SESSION_NAME_LENGTH + 1),
+      task: 'Should not launch',
+    })
+    expect(tooLong.isError).toBe(true)
+    expect(tooLong.text).toContain(`${MAX_SESSION_NAME_LENGTH} characters or fewer`)
+    expect((tooLong.details as { code?: string }).code).toBe('invalid_input')
+
+    // 3. Valid sessionName with newlines/control chars is normalized and returned in both text and details.
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      worktreePath: h.repoDir,
+      sessionName: '  Release\nChecklist\x07 #151  ',
+      task: 'Verify release checklist items',
+    })
+    expect(started.isError).toBeFalsy()
+    expect(started.text).toContain('Session name: Release Checklist #151')
+    const startDetails = started.details as {
+      cliAgentId: string
+      terminalId: string
+      sessionName: string
+      config: { sessionName: string; launchCommand: string }
+    }
+    expect(startDetails.sessionName).toBe('Release Checklist #151')
+    expect(startDetails.config.sessionName).toBe('Release Checklist #151')
+    expect(startDetails.config.launchCommand).toContain("--name 'Release Checklist #151'")
+
+    // 4. list_cli_agents & get_cli_agent report the chosen sessionName.
+    const listed = await h.exec('list_cli_agents', {})
+    expect(listed.text).toContain('Release Checklist #151')
+    expect((listed.details as { agents: Array<{ sessionName: string }> }).agents[0].sessionName).toBe('Release Checklist #151')
+
+    const got = await h.exec('get_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    expect(got.text).toContain('Session name: Release Checklist #151')
+    expect((got.details as { sessionName: string }).sessionName).toBe('Release Checklist #151')
+
+    // 5. stop_cli_agent + resume_cli_agent preserves sessionName in text, details, list, and get.
+    h.cliAgents.handleHookNote(startDetails.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-release-151',
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-release-151' },
+    })
+    await h.exec('stop_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    const resumed = await h.exec('resume_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    expect(resumed.isError).toBeFalsy()
+    expect(resumed.text).toContain('Session name: Release Checklist #151')
+    expect((resumed.details as { sessionName: string }).sessionName).toBe('Release Checklist #151')
+
+    const gotResumed = await h.exec('get_cli_agent', { cliAgentId: startDetails.cliAgentId })
+    expect(gotResumed.text).toContain('Session name: Release Checklist #151')
+    expect((gotResumed.details as { sessionName: string }).sessionName).toBe('Release Checklist #151')
+
+    // 6. Blank/control-only sessionName falls back to task-derived cleanSessionTitle, and omitted with empty task has null sessionName.
+    const blankFallback = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      worktreePath: h.repoDir,
+      sessionName: '   \r\n\t\x00  ',
+      task: 'Audit login middleware\nSecond line ignored',
+    })
+    expect(blankFallback.isError).toBeFalsy()
+    expect(blankFallback.text).toContain('Session name: Audit login middleware')
+    expect((blankFallback.details as { sessionName: string }).sessionName).toBe('Audit login middleware')
+
+    const omittedNoTask = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      worktreePath: h.repoDir,
+    })
+    expect(omittedNoTask.isError).toBeFalsy()
+    expect(omittedNoTask.text).not.toContain('Session name:')
+    expect((omittedNoTask.details as { sessionName: string | null }).sessionName).toBeNull()
   })
 })

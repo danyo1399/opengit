@@ -171,6 +171,7 @@ describe('assign issue to agent', () => {
     expect(await dialog.getByTestId('session-issue-context').innerText()).toContain('GitHub')
     expect(await dialog.getByTestId('session-issue-context').innerText()).toContain('#7')
     expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+    expect(await dialog.getByTestId('session-name').inputValue()).toBe('Nothing works')
     expect(await dialog.getByTestId('session-new-branch').inputValue()).toBe('issue-7-nothing-works')
     const menuPrompt = await dialog.getByTestId('session-prompt').inputValue()
     expect(menuPrompt).toContain('Complete the work described in this GitHub issue (#7): Nothing works')
@@ -196,6 +197,9 @@ describe('assign issue to agent', () => {
 
     dialog = page.getByRole('dialog')
     await dialog.waitFor()
+    expect(await dialog.getByTestId('session-name').inputValue()).toBe('Nothing works')
+    // User can edit the prefilled preset session name before starting.
+    await dialog.getByTestId('session-name').fill('Fix #7 login crash')
     await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
     await dialog.getByLabel('Command', { exact: true }).fill(agent)
     await dialog.getByRole('button', { name: 'Start Session' }).click()
@@ -205,7 +209,7 @@ describe('assign issue to agent', () => {
     const receivedPrompt = await fs.readFile(path.join(worktree, 'agent-prompt.txt'), 'utf8')
     expect(receivedPrompt).toContain('Complete the work described in this GitHub issue (#7): Nothing works')
     expect(receivedPrompt).toContain('Initial **issue** description.')
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Nothing works')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Fix #7 login crash')
 
     // 3. Re-opening Assign auto-suffixes the branch name when issue-7-nothing-works is already taken.
     // Starting the session switches the repo tab in-place to the new worktree, so reopen issue #7.
@@ -215,6 +219,7 @@ describe('assign issue to agent', () => {
     await page.getByTestId('issue-assign-agent').click()
     dialog = page.getByRole('dialog')
     await dialog.waitFor()
+    expect(await dialog.getByTestId('session-name').inputValue()).toBe('Nothing works')
     expect(await dialog.getByTestId('session-new-branch').inputValue()).toBe('issue-7-nothing-works-2')
     await dialog.getByRole('button', { name: 'Cancel' }).click()
   })

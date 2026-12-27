@@ -5,7 +5,7 @@
  * Must stay free of Node and DOM APIs.
  */
 import type { AgentActivity, AgentHooks } from './agentStatus'
-import { CUSTOM_AGENT, findAgentById, type SessionAttachment } from './agents'
+import { CUSTOM_AGENT, findAgentById, normalizeSessionName, type SessionAttachment } from './agents'
 import { needsAttention, type WorktreeStatusCheckout, type WorktreeStatusContext } from './worktreeStatus'
 
 export const CLI_AGENT_STREAM_KIND = 'cli_agent'
@@ -509,7 +509,7 @@ export function buildCliAgentLaunchConfig(input: BuildCliAgentLaunchConfigInput)
     typeof input.launchCommand === 'string' && input.launchCommand.trim()
       ? redactCliConfigText(input.launchCommand.trim())
       : null
-  const sessionName = typeof input.sessionName === 'string' && input.sessionName.trim() ? input.sessionName.trim() : null
+  const sessionName = typeof input.sessionName === 'string' ? normalizeSessionName(input.sessionName) || null : null
   const harnessSessionId =
     typeof input.harnessSessionId === 'string' && input.harnessSessionId.trim() ? input.harnessSessionId.trim() : null
   const origin: CliAgentLaunchOrigin | undefined =
@@ -609,7 +609,7 @@ export function normalizeCliAgentLaunchConfig(raw: unknown): CliAgentLaunchConfi
     trustPaths,
     attachments,
     task: typeof obj.task === 'string' && obj.task.trim() ? redactCliConfigText(obj.task.trim()) : null,
-    sessionName: typeof obj.sessionName === 'string' && obj.sessionName.trim() ? obj.sessionName.trim() : null,
+    sessionName: typeof obj.sessionName === 'string' ? normalizeSessionName(obj.sessionName) || null : null,
     harnessSessionId:
       typeof obj.harnessSessionId === 'string' && obj.harnessSessionId.trim() ? obj.harnessSessionId.trim() : null,
     resumed: Boolean(obj.resumed),

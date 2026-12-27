@@ -2,6 +2,7 @@
  * Built-in agent chat types and transcript reducer, shared between the main
  * process and the renderer. Independent of any specific agent harness.
  */
+import { normalizeSessionName } from './agents'
 import type { AiReasoningEffort } from './types'
 import { getTranscriptItemsChange, recordTranscriptItemsChange } from './transcriptProjection'
 
@@ -1159,9 +1160,10 @@ export function toolSummary(tool: string, args: unknown): string {
       const repo = text('repoPath').trim()
       const repoLabel = repo ? repo.split(/[\\/]/).pop() || repo : ''
       const target = text('newBranch').trim() || (text('worktreePath').trim() ? text('worktreePath').trim().split(/[\\/]/).pop() || '' : '')
+      const sessionName = normalizeSessionName(text('sessionName'))
       const task = (text('task') || text('prompt')).replace(/\s+/g, ' ').trim()
       const snippet = task.length > 80 ? `${task.slice(0, 79).trimEnd()}…` : task
-      return [agent, repoLabel, target, snippet].filter(Boolean).join(' · ')
+      return [agent, repoLabel, target, sessionName, snippet].filter(Boolean).join(' · ')
     }
     case 'send_cli_agent_message': {
       const id = text('cliAgentId').trim()

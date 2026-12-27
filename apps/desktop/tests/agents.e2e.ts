@@ -3298,4 +3298,116 @@ setInterval(() => {
     await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(branch)
   })
+
+  test('names a CLI agent session at creation, validates invalid names and cancel, preserves manual name over AI metadata, and reflects it across terminal, Agents, and CLI Sessions', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      const fakeClaude = [
+        '#!/bin/sh',
+        'printf "%s\\n" "$@" > received-args.txt',
+        'echo done > agent-done.txt',
+        '',
+      ].join('\n')
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), fakeClaude, { mode: 0o755 })
+    })
+
+    const endpoint = await standInAi(
+      () => JSON.stringify({ sessionName: 'AI Generated Title', branchName: 'feat/ai-picked-branch' }),
+      'openai',
+    )
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      // 1. Open dialog, verify Session name field exists, test over-length validation & cancel.
+      await showAgents(page)
+      await page.getByTestId('start-agent-session').click()
+      let dialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+      await dialog.waitFor()
+      const nameInput = dialog.getByTestId('session-name')
+      await nameInput.waitFor()
+      expect(await nameInput.inputValue()).toBe('')
+
+      const beforeWorktrees = worktreeCount(fixture)
+      await nameInput.fill('x'.repeat(101))
+      await expect.poll(() => dialog.getByText('Session name must be 100 characters or fewer.').first().isVisible()).toBe(true)
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+      // Still open and no worktree created.
+      expect(await dialog.isVisible()).toBe(true)
+      expect(worktreeCount(fixture)).toBe(beforeWorktrees)
+
+      // Cancel closes dialog without creating a session or worktree.
+      await nameInput.fill('Will Cancel')
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect.poll(() => dialog.count()).toBe(0)
+      expect(worktreeCount(fixture)).toBe(beforeWorktrees)
+      expect(await page.getByTestId('terminal-tab').count()).toBe(0)
+
+      // 2. Manual session name with prompt + AI configured: manual name wins over AI metadata,
+      // AI generates branch name only, --name flag is passed to claude, and name appears everywhere.
+      await page.getByTestId('start-agent-session').click()
+      dialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+      await dialog.waitFor()
+      await dialog.getByLabel('Coding agent', { exact: true }).selectOption('claude')
+      await dialog.getByTestId('session-prompt').fill('Refactor auth token validation')
+      await dialog.getByTestId('session-name').fill('  Auth\tAudit  ')
+      await expect.poll(() => dialog.getByTestId('session-name-hint').innerText()).toContain('10/100')
+      await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain(
+        'Creates a new worktree off main with an AI-generated branch name.',
+      )
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const namedWorktree = await worktreeOf(fixture, 'feat-ai-picked-branch')
+      await waitFor(() => exists(path.join(namedWorktree, 'agent-done.txt')), (done) => done, 'named claude session to finish')
+      const claudeArgs = await fs.readFile(path.join(namedWorktree, 'received-args.txt'), 'utf8')
+      expect(claudeArgs).toContain('--name\nAuth Audit\n')
+      expect(endpoint.asked[0]?.prompt).toContain('Generate branchName only (omit sessionName).')
+
+      // Reflected in Agents panel card and terminal tab.
+      const namedCard = cardOf(page, namedWorktree)
+      await namedCard.waitFor()
+      await expect.poll(() => namedCard.getByTestId('agent-session-name').innerText()).toBe('Auth Audit')
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Auth Audit')
+
+      // Reflected in CLI Sessions view (row title, frozen launch config session name & redacted command).
+      await app.electron.evaluate(({ BrowserWindow, Menu }) => {
+        const viewMenu = Menu.getApplicationMenu()!.getMenuItemById('view')!
+        const item = viewMenu.submenu!.items.find((entry) => entry.label === 'CLI Sessions')!
+        const win = BrowserWindow.getAllWindows()[0]
+        item.click(undefined as never, win, win.webContents)
+      })
+      await page.getByTestId('cli-sessions-view').waitFor()
+      await expect.poll(() => page.getByTestId('cli-session-row-title').first().innerText()).toBe('Auth Audit')
+      await page.getByTestId('cli-session-row').first().click()
+      await page.getByTestId('cli-session-header').waitFor()
+      expect(await page.getByTestId('cli-session-config-session-name').innerText()).toBe('Auth Audit')
+      expect(await page.getByTestId('cli-session-launch-command').innerText()).toContain("--name 'Auth Audit'")
+
+      // Return to repo tab and verify blank Session name preserves AI auto-generation as before.
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await showAgents(page)
+      await page.getByTestId('start-agent-session').click()
+      dialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+      await dialog.waitFor()
+      await dialog.getByLabel('Coding agent', { exact: true }).selectOption('claude')
+      await dialog.getByTestId('session-prompt').fill('Fix navbar spacing')
+      await dialog.getByTestId('session-new-branch').fill('feat/navbar-spacing')
+      expect(await dialog.getByTestId('session-name').inputValue()).toBe('')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const autoWorktree = await worktreeOf(fixture, 'feat-navbar-spacing')
+      await waitFor(() => exists(path.join(autoWorktree, 'agent-done.txt')), (done) => done, 'auto-named claude session to finish')
+      const autoCard = cardOf(page, autoWorktree)
+      await autoCard.waitFor()
+      await expect.poll(() => autoCard.getByTestId('agent-session-name').innerText()).toBe('AI Generated Title')
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('AI Generated Title')
+    } finally {
+      await endpoint.close()
+    }
+  })
 })

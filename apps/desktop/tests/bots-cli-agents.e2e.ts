@@ -297,6 +297,7 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
               repoPath: realRepoPath,
               agent: 'claude',
               newBranch: 'feat-bot-cli',
+              sessionName: '  Bot\nWidget Build  ',
               task: 'Build initial widget',
             },
           }
@@ -314,6 +315,14 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
           }
         }
         if (turnStep === 3) {
+          if (!lastTool.includes('E2E_INITIAL_DONE:')) {
+            return {
+              type: 'tool_call',
+              id: `tc-3-retry-${Date.now()}`,
+              name: 'wait_cli_agent',
+              args: { cliAgentId: worktreeAgentId, timeoutSeconds: 20 },
+            }
+          }
           toolResults.push({ step: 'wait_initial', text: lastTool })
           turnStep = 4
           return { type: 'tool_call', id: 'tc-4', name: 'get_cli_agent', args: { cliAgentId: worktreeAgentId } }
@@ -476,6 +485,9 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
 
     const byStep = new Map(toolResults.map((r) => [r.step, r.text]))
     expect(byStep.get('list_initial')).toContain('claude (Claude Code)')
+    expect(byStep.get('start_worktree')).toContain('Session name: Bot Widget Build')
+    expect(byStep.get('start_worktree')).toContain("--name 'Bot Widget Build'")
+    expect(byStep.get('get_agent')).toContain('Session name: Bot Widget Build')
     expect(byStep.get('get_agent')).toContain('Origin: bot')
     expect(byStep.get('get_agent')).toContain('model: sonnet')
     expect(byStep.get('get_agent')).toContain('allowAllTools: true')
@@ -499,11 +511,12 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
       'live bot CLI agent in runtime',
       10_000,
     )
-    // Open left-panel Agents tab and confirm the bot-created worktree card & session appear in UI.
+    // Open left-panel Agents tab and confirm the bot-created worktree card & named session appear in UI.
     const agentsTab = page.getByTestId('left-tab-agents')
     if (await agentsTab.isVisible()) {
       await agentsTab.click()
       await page.getByText('feat-bot-cli').first().waitFor({ timeout: 10_000 })
+      await page.getByText('Bot Widget Build').first().waitFor({ timeout: 10_000 })
     }
 
     // Make the worktree dirty so remove_cli_worktree without force triggers both dirty & live-agent guards.
@@ -519,11 +532,13 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(byStep2.get('stop_first')).toContain('Stopped CLI agent')
     expect(byStep2.get('stop_first')).toContain('resumable: yes')
     expect(byStep2.get('resume_agent')).toContain('Resumed Claude Code')
+    expect(byStep2.get('resume_agent')).toContain('Session name: Bot Widget Build')
     expect(byStep2.get('remove_refused')).toContain('Refused to remove worktree')
     expect(byStep2.get('remove_refused')).toContain('uncommitted or untracked')
     expect(byStep2.get('remove_forced')).toContain('Removed worktree')
     expect(byStep2.get('remove_forced')).toContain('Deleted local branch: feat-bot-cli')
     expect(byStep2.get('start_main')).toContain('(main checkout)')
+    expect(byStep2.get('start_main')).toContain('Session name: Quick main checkout check')
     expect(byStep2.get('remove_main_rejected')).toContain('Cannot remove the main repository checkout')
 
     // Confirm worktree folder was removed while historical cli_agents records remain persisted,
@@ -531,17 +546,26 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(existsSync(worktreePath)).toBe(false)
     const preserved = await page.evaluate(
       async ({ id1, id2 }) => {
-        const a1 = (await window.opengit.invoke('cliAgents.get', [id1])) as { ok: boolean; value?: { id: string; endedAt: number | null; config?: { resumed?: boolean } | null } }
-        const a2 = (await window.opengit.invoke('cliAgents.get', [id2])) as { ok: boolean; value?: { id: string; endedAt: number | null } }
+        const a1 = (await window.opengit.invoke('cliAgents.get', [id1])) as {
+          ok: boolean
+          value?: { id: string; sessionName: string | null; endedAt: number | null; config?: { resumed?: boolean; sessionName?: string | null } | null }
+        }
+        const a2 = (await window.opengit.invoke('cliAgents.get', [id2])) as {
+          ok: boolean
+          value?: { id: string; sessionName: string | null; endedAt: number | null }
+        }
         const all = (await window.opengit.invoke('cliAgents.list', [])) as { ok: boolean; value?: Array<{ id: string }> }
         return { a1: a1.value ?? null, a2: a2.value ?? null, allIds: (all.value ?? []).map((item) => item.id) }
       },
       { id1: worktreeAgentId, id2: mainAgentId },
     )
     expect(preserved.a1?.id).toBe(worktreeAgentId)
+    expect(preserved.a1?.sessionName).toBe('Bot Widget Build')
     expect(preserved.a1?.endedAt).not.toBeNull()
     expect(preserved.a1?.config?.resumed).toBe(true)
+    expect(preserved.a1?.config?.sessionName).toBe('Bot Widget Build')
     expect(preserved.a2?.id).toBe(mainAgentId)
+    expect(preserved.a2?.sessionName).toBe('Quick main checkout check')
     expect(preserved.a2?.endedAt).not.toBeNull()
     expect(preserved.allIds.sort()).toEqual([worktreeAgentId, mainAgentId].sort())
   }, 120_000)

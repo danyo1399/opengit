@@ -13,7 +13,10 @@ import {
   buildSessionCommand,
   cleanSessionTitle,
   inlineAttachmentMode,
+  normalizeSessionName,
+  sessionNameError,
   taskSlug,
+  validateSessionName,
   type SessionAttachment,
 } from '@shared/agents'
 import { generateWorkspaceName } from '@shared/agentNames'
@@ -379,6 +382,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
   const draftRef: { current: SessionDialogDraft } = {
     current: {
       prompt: options.initialPrompt ?? '',
+      sessionName: options.initialSessionName ? normalizeSessionName(options.initialSessionName) : '',
       attachments: [],
       branch: initialBranch,
       newWorktree: initialNewWorktree,
@@ -452,6 +456,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       if (values.agent === CUSTOM_AGENT && !String(values.command).trim()) {
         return 'Enter the command that starts the agent.'
       }
+      const nameError = sessionNameError(draftRef.current.sessionName)
+      if (nameError) return nameError
       const customBranch = draftRef.current.newWorktree && local.length > 0 ? draftRef.current.newBranch.trim() : ''
       if (customBranch) {
         const branchError = refNameError(customBranch) ?? refNameTaken(customBranch, localNames)
@@ -460,28 +466,32 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       return undefined
     },
     onSubmit: async (values) => {
-      const { prompt: promptText, attachments, branch, newWorktree, newBranch } = draftRef.current
+      const { prompt: promptText, sessionName: rawSessionName, attachments, branch, newWorktree, newBranch } = draftRef.current
       const agent = String(values.agent)
       const command = String(values.command)
       const trimmedPrompt = promptText.trim()
       const attachmentNames = attachments.map((item) => item.name)
       const customBranch = newWorktree ? newBranch.trim() : ''
+      const manualSessionName = validateSessionName(rawSessionName).value ?? ''
+      const needGeneratedName = !manualSessionName
       const needGeneratedBranch = newWorktree && !customBranch
-      const presetSessionName = options.initialSessionName?.trim()
-      let meta: AgentSessionMeta =
-        presetSessionName && !needGeneratedBranch
-          ? { sessionName: presetSessionName }
-          : trimmedPrompt || attachmentNames.length > 0
-            ? await api.ai
-                .agentSessionMeta({
-                  prompt: trimmedPrompt,
-                  attachmentNames,
-                  existingBranches: localNames,
-                  needBranch: needGeneratedBranch,
-                })
-                .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, needGeneratedBranch))
-            : { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
-      if (presetSessionName && !meta.sessionName) meta = { ...meta, sessionName: presetSessionName }
+      let meta: AgentSessionMeta
+      if (!needGeneratedName && !needGeneratedBranch) {
+        meta = { sessionName: manualSessionName }
+      } else if (trimmedPrompt || attachmentNames.length > 0) {
+        meta = await api.ai
+          .agentSessionMeta({
+            prompt: trimmedPrompt,
+            attachmentNames,
+            existingBranches: localNames,
+            needBranch: needGeneratedBranch,
+            ...(needGeneratedName ? {} : { needSessionName: false }),
+          })
+          .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, needGeneratedBranch))
+      } else {
+        meta = { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
+      }
+      if (manualSessionName) meta = { ...meta, sessionName: manualSessionName }
       if (customBranch) meta = { ...meta, branchName: customBranch }
       return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, meta }
     },

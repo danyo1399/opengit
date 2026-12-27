@@ -235,7 +235,8 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
         ? ['--standalone']
         : []
     : []
-  const nameArgs = options.sessionName?.trim() && agent.nameFlag ? [agent.nameFlag, shellQuote(options.sessionName.trim())] : []
+  const normalizedSessionName = options.sessionName ? normalizeSessionName(options.sessionName) : ''
+  const nameArgs = normalizedSessionName && agent.nameFlag ? [agent.nameFlag, shellQuote(normalizedSessionName)] : []
   const attachments = options.attachments ?? []
   const addDirArgs: string[] = []
   if (agent.addDirFlag && attachments.length > 0) {
@@ -329,12 +330,66 @@ export function taskSlug(task: string): string {
   return slug || 'task'
 }
 
+/** Maximum allowed length for a user- or bot-provided CLI agent session name. */
+export const MAX_SESSION_NAME_LENGTH = 100
+
+const SESSION_NAME_ANSI_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+
+/**
+ * Strip ANSI escapes and control characters and turn line breaks/tabs into spaces while
+ * keeping user-typed spacing intact for interactive text inputs.
+ */
+export function sanitizeSessionNameInput(raw: string): string {
+  return raw
+    .replace(SESSION_NAME_ANSI_RE, '')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, '')
+}
+
+/** Normalize a CLI agent session name to a trimmed, single-line string without control characters. */
+export function normalizeSessionName(raw: string): string {
+  return sanitizeSessionNameInput(raw).replace(/\s+/g, ' ').trim()
+}
+
+/** Return an inline validation error message if `raw` exceeds the session name length cap. */
+export function sessionNameError(raw: string): string | undefined {
+  const normalized = normalizeSessionName(raw)
+  if (normalized.length > MAX_SESSION_NAME_LENGTH) {
+    return `Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`
+  }
+  return undefined
+}
+
+export interface SessionNameValidationResult {
+  value: string | undefined
+  error?: string
+}
+
+/**
+ * Validate and normalize an optional creation-time session name.
+ * Blank or control-character-only input resolves to `{ value: undefined }` so callers fall back
+ * to auto-naming; over-length input returns an actionable `error`.
+ */
+export function validateSessionName(raw: string | null | undefined): SessionNameValidationResult {
+  if (typeof raw !== 'string') return { value: undefined }
+  const normalized = normalizeSessionName(raw)
+  if (!normalized) return { value: undefined }
+  if (normalized.length > MAX_SESSION_NAME_LENGTH) {
+    return {
+      value: undefined,
+      error: `Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`,
+    }
+  }
+  return { value: normalized }
+}
+
 /** Normalize raw prompt or title text into a concise single-line session display name. */
 export function cleanSessionTitle(text: string, max = 56): string {
   const line =
     text
+      .replace(SESSION_NAME_ANSI_RE, '')
       .split(/\r?\n/)
-      .map((part) => part.trim())
+      .map((part) => part.replace(/[\u0000-\u001f\u007f-\u009f]+/g, '').trim())
       .find(Boolean) ?? ''
   const collapsed = line.replace(/\s+/g, ' ').replace(/^["'`]+|["'`]+$/g, '').trim()
   if (collapsed.length <= max) return collapsed

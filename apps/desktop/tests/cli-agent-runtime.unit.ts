@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createStore } from 'zustand'
+import { MAX_SESSION_NAME_LENGTH } from '../src/shared/agents'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import type { AppSettings, RepoInfo } from '../src/shared/types'
 import { createCliAgentsService } from '../src/main/cliAgents'
@@ -1147,6 +1148,91 @@ describe('cliAgentRuntime lifecycle, worktrees, settings inheritance, and cleanu
     expect(waited.recentTurnCompletions).toHaveLength(1)
     expect(waited.recentTurnCompletions[0]).toMatchObject({ status: 'done', turnId: 'u1', error: null })
     await h.savedSessions.list()
+  })
+
+  it('normalizes/validates custom sessionName on start (including --name flag, frozen config, adoption event, and resume preservation) and falls back when omitted/blank', async () => {
+    const h = await createRuntimeHarness({ installedAgents: ['claude', 'codex', 'pi'] })
+    const launchedEvents: Array<{ cliAgentId: string; sessionName?: string }> = []
+    h.eventBus.subscribe('cliAgent.launched', (ev) => {
+      launchedEvents.push({ cliAgentId: ev.cliAgentId, sessionName: ev.sessionName })
+    })
+
+    // 1. Over-length sessionName is rejected BEFORE creating any worktree or branch.
+    const worktreesBefore = gitSync(h.repo.dir, ['worktree', 'list'])
+    await expect(
+      h.runtime.startSession({
+        repoPath: h.repo.dir,
+        agent: 'claude',
+        newBranch: 'feat/should-not-exist',
+        sessionName: 'x'.repeat(MAX_SESSION_NAME_LENGTH + 1),
+        task: 'Do work',
+        origin: 'user',
+      }),
+    ).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: `Session name must be ${MAX_SESSION_NAME_LENGTH} characters or fewer.`,
+    })
+    expect(gitSync(h.repo.dir, ['worktree', 'list'])).toBe(worktreesBefore)
+
+    // 2. Custom sessionName with line breaks / control chars / surrounding whitespace is normalized,
+    // passed via --name to harnesses supporting nameFlag (claude), persisted in record + frozen config + launch event.
+    const named = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      worktreePath: h.repo.dir,
+      sessionName: '  Auth\r\nAudit\t\x07Session  ',
+      task: 'Investigate OAuth token refresh flow',
+      origin: 'user',
+    })
+    expect(named.sessionName).toBe('Auth Audit Session')
+    expect(named.config?.sessionName).toBe('Auth Audit Session')
+    expect(named.config?.launchCommand).toContain("--name 'Auth Audit Session'")
+    const startupCmd = h.terminal.sessions.get(named.terminalId)?.startupCommands[0] ?? ''
+    expect(startupCmd).toContain("--name 'Auth Audit Session'")
+    expect(launchedEvents.find((e) => e.cliAgentId === named.cliAgentId)?.sessionName).toBe('Auth Audit Session')
+
+    // 3. Stopping and resuming preserves the chosen sessionName on the reopened record, saved session, and launch event.
+    h.cliAgents.handleHookNote(named.terminalId, {
+      status: { activity: 'ready', detail: 'Ready', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-named-1',
+      rawNote: { hook_event_name: 'SessionStart', session_id: 'claude-named-1' },
+    })
+    await h.runtime.stopSession(named.cliAgentId)
+    const saved = await h.savedSessions.list()
+    expect(saved.find((s) => s.sessionId === 'claude-named-1')?.sessionName).toBe('Auth Audit Session')
+
+    const resumed = await h.runtime.resumeSession({ cliAgentId: named.cliAgentId, origin: 'user' })
+    expect(resumed.cliAgentId).toBe(named.cliAgentId)
+    expect(resumed.sessionName).toBe('Auth Audit Session')
+    expect(resumed.config?.sessionName).toBe('Auth Audit Session')
+    expect(launchedEvents.filter((e) => e.cliAgentId === named.cliAgentId).at(-1)?.sessionName).toBe('Auth Audit Session')
+    await h.runtime.stopSession(resumed.cliAgentId)
+
+    // 4. Blank / control-only sessionName falls back to task-derived cleanSessionTitle (or null when task is empty).
+    const blankWithTask = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'codex',
+      worktreePath: h.repo.dir,
+      sessionName: '   \n\t\x07  ',
+      task: 'Fix webhook retries\nMore details here',
+      origin: 'bot',
+      launchedByBotId: 'bot-1',
+    })
+    expect(blankWithTask.sessionName).toBe('Fix webhook retries')
+    expect(blankWithTask.config?.sessionName).toBe('Fix webhook retries')
+    // Codex does not define nameFlag so --name is not passed.
+    expect(h.terminal.sessions.get(blankWithTask.terminalId)?.startupCommands[0] ?? '').not.toContain('--name')
+
+    const omittedNoTask = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'pi',
+      worktreePath: h.repo.dir,
+      origin: 'user',
+    })
+    expect(omittedNoTask.sessionName).toBeNull()
+    expect(omittedNoTask.config?.sessionName).toBeNull()
+    expect(h.terminal.sessions.get(omittedNoTask.terminalId)?.startupCommands[0] ?? '').not.toContain('--name')
   })
 })
 

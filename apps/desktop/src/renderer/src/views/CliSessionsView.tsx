@@ -300,6 +300,14 @@ export const CliSessionConfigSection = memo(function CliSessionConfigSection({
                     {cfg.agentName} <span className="mono og-faint">({cfg.harnessId})</span>
                   </span>
                 </div>
+                {cfg.sessionName && (
+                  <div className="og-cli-sessions__meta-item">
+                    <span className="og-cli-sessions__meta-label">Session name</span>
+                    <span className="og-cli-sessions__meta-value selectable" data-testid="cli-session-config-session-name">
+                      {cfg.sessionName}
+                    </span>
+                  </div>
+                )}
                 <div className="og-cli-sessions__meta-item">
                   <span className="og-cli-sessions__meta-label">Model</span>
                   <span className="og-cli-sessions__meta-value mono" data-testid="cli-session-config-model">

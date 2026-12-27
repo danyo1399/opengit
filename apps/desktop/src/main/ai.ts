@@ -337,7 +337,7 @@ function conflictPromptSnippet(parse: ConflictParse, targetIndex: number): strin
 }
 
 export const SESSION_META_SYSTEM =
-  'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
+  'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName or sessionName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
 
 export const ISSUE_SUMMARY_SYSTEM =
   'You summarize software issues into a concise task brief for a coding agent. Cover what to build or fix, acceptance criteria, and likely affected areas when discernible from the issue. Write concise plain markdown (at most 1500 characters). Reply with the task brief only: no preamble, no sign-off, and do not include the issue URL (the application adds the link separately).'
@@ -422,6 +422,7 @@ export function parseAgentSessionMeta(
   fallback: AgentSessionMeta,
   existingBranches: readonly string[],
   needBranch: boolean,
+  needSessionName = true,
 ): AgentSessionMeta {
   const unfenced = unfence(raw).trim()
   const jsonText = unfenced.startsWith('{') ? unfenced : (unfenced.match(/\{[\s\S]*\}/)?.[0] ?? '')
@@ -434,8 +435,9 @@ export function parseAgentSessionMeta(
       parsed = null
     }
   }
-  const aiSessionName = typeof parsed?.sessionName === 'string' ? cleanSessionTitle(parsed.sessionName, 60) : ''
-  const sessionName = aiSessionName || fallback.sessionName
+  const aiSessionName =
+    needSessionName && typeof parsed?.sessionName === 'string' ? cleanSessionTitle(parsed.sessionName, 60) : ''
+  const sessionName = needSessionName ? aiSessionName || fallback.sessionName : ''
   if (!needBranch) return { sessionName }
   const aiBranch = typeof parsed?.branchName === 'string' ? sanitizeBranchName(parsed.branchName) : ''
   const branchName = aiBranch ? uniqueBranchName(aiBranch, existingBranches) : fallback.branchName
@@ -720,14 +722,23 @@ export function createAiApi(context: AiContext): AiApi {
     async agentSessionMeta(input) {
       const attachments = input.attachmentNames ?? []
       const existing = input.existingBranches ?? []
-      const fallback = fallbackSessionMeta(input.prompt, attachments, existing, input.needBranch)
+      const needSessionName = input.needSessionName !== false
+      if (!needSessionName && !input.needBranch) return { sessionName: '' }
+      const rawFallback = fallbackSessionMeta(input.prompt, attachments, existing, input.needBranch)
+      const fallback = needSessionName ? rawFallback : { ...rawFallback, sessionName: '' }
       if (!input.prompt.trim() && attachments.length === 0) return fallback
       return withProvider(
         async () => fallback,
         async () => {
           try {
+            const instruction =
+              input.needBranch && needSessionName
+                ? 'Generate both sessionName and branchName.'
+                : input.needBranch
+                  ? 'Generate branchName only (omit sessionName).'
+                  : 'Generate sessionName only (omit branchName).'
             const parts = [
-              input.needBranch ? 'Generate both sessionName and branchName.' : 'Generate sessionName only (omit branchName).',
+              instruction,
               input.prompt.trim() ? `Prompt:\n${input.prompt.trim().slice(0, 2000)}` : '',
               attachments.length > 0 ? `Attached files: ${attachments.join(', ')}` : '',
             ].filter(Boolean)
@@ -737,7 +748,7 @@ export function createAiApi(context: AiContext): AiApi {
               reasoningEffort: 'off',
               timeoutMs: 15_000,
             })
-            return parseAgentSessionMeta(result.text, fallback, existing, input.needBranch)
+            return parseAgentSessionMeta(result.text, fallback, existing, input.needBranch, needSessionName)
           } catch {
             return fallback
           }

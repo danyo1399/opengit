@@ -451,6 +451,33 @@ describe('agentSessionMeta generation and sanitization', () => {
       sessionName: 'Improve contrast of dark mode buttons',
       branchName: 'improve-contrast-of-dark-mode-buttons',
     })
+
+    // When needSessionName is false, only branchName is requested/returned and sessionName stays empty.
+    fail = false
+    expect(
+      await api.agentSessionMeta({
+        prompt: 'Improve contrast of dark mode buttons',
+        existingBranches: ['main'],
+        needBranch: true,
+        needSessionName: false,
+      }),
+    ).toEqual({
+      sessionName: '',
+      branchName: 'fix/dark-mode-contrast',
+    })
+
+    // When neither branch nor sessionName is needed, returns immediately without calling the endpoint.
+    fail = true
+    expect(
+      await api.agentSessionMeta({
+        prompt: 'Improve contrast of dark mode buttons',
+        existingBranches: ['main'],
+        needBranch: false,
+        needSessionName: false,
+      }),
+    ).toEqual({
+      sessionName: '',
+    })
   })
 })
 
