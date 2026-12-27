@@ -1453,4 +1453,474 @@ describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wa
     await botsWithDeleteHook.api.delete(created.id)
     expect(deletedBotIds).toEqual([created.id])
   })
+
+  it('consumes zero bot-to-bot token budget on settled and steered cli-agent-watch wake turns', async () => {
+    const dataDir = await makeTempDir('opengit-watch-budget-')
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+
+    const modelInfo = {
+      provider: 'test',
+      id: 'model-1',
+      name: 'Test Model',
+      images: false,
+      reasoning: false,
+      contextWindow: 128_000,
+    }
+
+    const sessionToolSets = new Map<string, NonNullable<CreateChatSessionOptions['toolSet']>>()
+    let holdSteeredWatchTurn = false
+    let releaseWatchTurn: (() => void) | null = null
+    const promptLog: Array<{ sessionId: string; text: string }> = []
+
+    const fakeBackend: AiBackend = {
+      async listCatalogProviders() {
+        return []
+      },
+      async listAvailableModels() {
+        return [modelInfo]
+      },
+      async listChatModels() {
+        return [modelInfo]
+      },
+      async resolveModel() {
+        return modelInfo
+      },
+      async complete() {
+        return { text: '', model: modelInfo }
+      },
+      async runReadOnlyTask() {
+        return { text: '', model: modelInfo }
+      },
+      async syncSettings() {},
+      async createChatSession(sessionOpts: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
+        const sid = sessionOpts.sessionId ?? 'sess'
+        if (sessionOpts.toolSet) sessionToolSets.set(sid, sessionOpts.toolSet)
+        const listeners = new Set<(e: AgentChatSessionEvent) => void>()
+        const emit = (e: AgentChatSessionEvent) => {
+          for (const l of [...listeners]) l(e)
+        }
+        let streaming = false
+        return {
+          model: modelInfo,
+          reasoningEffort: 'off',
+          get isStreaming() {
+            return streaming
+          },
+          subscribe(listener) {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          async prepareAttachments() {
+            return { images: [], text: '', shown: [] }
+          },
+          async prompt(text: string) {
+            promptLog.push({ sessionId: sid, text })
+            streaming = true
+            try {
+              // Emit a large assistant reply (> 200 chars => > 50 estimated tokens, well above maxTokensPerHour: 25).
+              emit({ type: 'text', delta: `LONG_WATCH_ACK:${'X'.repeat(400)}` })
+              if (holdSteeredWatchTurn) {
+                holdSteeredWatchTurn = false
+                await new Promise<void>((resolve) => {
+                  releaseWatchTurn = resolve
+                })
+              }
+              emit({ type: 'message_end' })
+              streaming = false
+              emit({ type: 'settled', aborted: false })
+            } finally {
+              streaming = false
+            }
+          },
+          async steer() {
+            emit({ type: 'steer_delivered' })
+          },
+          async abort() {
+            streaming = false
+          },
+          async setModel() {
+            return modelInfo
+          },
+          async syncModel() {},
+          dispose() {},
+        }
+      },
+      shutdown() {},
+    }
+
+    // Tight hourly token cap (25 tokens): if a cli-agent-watch wake turn recorded its ~150+ tokens
+    // into communicationGuard, the subsequent message_bot call would be refused with token_budget.
+    const bots = createBotsApi({
+      backend: fakeBackend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+      emitEvent: () => undefined,
+      communicationGuard: { maxCallsPerHour: 10, maxTokensPerHour: 25 },
+    })
+    queues.start()
+
+    closeables.push(() => {
+      bots.shutdown()
+      queues.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const watcher = await bots.api.create({ name: 'Watcher', about: 'Watches agents' })
+    const peer = await bots.api.create({ name: 'Peer', about: 'Receives messages' })
+
+    const bigWake = (watchId: string): CliAgentWatchWakeItem => ({
+      watchId,
+      botId: watcher.id,
+      cliAgentId: 'agent-budget',
+      harnessId: 'claude',
+      agentName: 'Claude Code',
+      sessionName: 'Budget Check Session',
+      taskPreview: 'A'.repeat(180),
+      repoPath: dataDir,
+      worktreePath: null,
+      cwd: dataDir,
+      branch: 'main',
+      until: 'turn_complete',
+      outcome: 'matched',
+      timedOut: false,
+      triggerReason: 'Turn completed (done)',
+      status: 'idle',
+      lifecycle: 'idle',
+      activity: 'Finished',
+      liveActivity: 'done',
+      exitCode: null,
+      exitReason: null,
+      resumable: true,
+      recordingEnabled: true,
+      messageCount: 1,
+      durationMs: 500,
+      firedAt: Date.now(),
+      recentTurnCompletions: [],
+      recentMessages: [{ id: 1, role: 'assistant', kind: 'text', text: 'B'.repeat(300), at: Date.now() }],
+    })
+
+    // 1. Settle a large watch wake turn (`settled` path).
+    const out1 = await bots.deliverCliAgentWatchWake(watcher.id, [bigWake('w-budget-settled')])
+    expect(out1.status).toBe('delivered')
+    await waitForCondition(() => promptLog.length === 1)
+
+    // 2. Steer a user prompt into an active watch wake turn (`steer_delivered` path).
+    holdSteeredWatchTurn = true
+    const out2 = await bots.deliverCliAgentWatchWake(watcher.id, [bigWake('w-budget-steered')])
+    expect(out2.status).toBe('delivered')
+    await waitForCondition(() => promptLog.length === 2 && releaseWatchTurn !== null)
+
+    await bots.api.prompt(watcher.id, 'User steering into watch turn')
+    const detailWithQueued = await bots.api.open(watcher.id)
+    const queuedId = detailWithQueued.transcript.queued?.[0]?.id
+    expect(queuedId).toBeTruthy()
+    await bots.api.steerQueued(watcher.id, queuedId!)
+    releaseWatchTurn!()
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 3. Invoke message_bot from Watcher -> Peer: must succeed because watch wakes consumed ZERO tokens!
+    const toolSet = sessionToolSets.get(watcher.id)
+    expect(toolSet).toBeDefined()
+    const messageBotTool = toolSet!.customTools.find((t) => t.name === 'message_bot')
+    expect(messageBotTool).toBeDefined()
+    const msgRes = await messageBotTool!.execute({ botId: peer.id, text: 'hi' })
+    expect(msgRes.isError).toBeFalsy()
+    expect(msgRes.text).toContain('Peer')
+  })
+})
+
+describe('teardown grace and registration race resilience', () => {
+  it('holds during teardownGraceMs on extra events until delayed agent_exited commits, and fires promptly after grace when endedAt stays null', async () => {
+    const dataDir = await makeTempDir('opengit-watch-grace-')
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+    const cliAgents = createCliAgentsService({ dataDir: () => dataDir, sharedDb, eventBus })
+    cliAgents.open()
+
+    const listeners = new Set<(e: { agentId: string; kind: 'updated' | 'exited' }) => void>()
+    const emitChange = (agentId: string, kind: 'updated' | 'exited') => {
+      for (const l of [...listeners]) l({ agentId, kind })
+    }
+
+    const store = sharedDb.get()!
+    const makeAgent = (id: string) => {
+      store.appendEvents({
+        streamId: id,
+        kind: CLI_AGENT_STREAM_KIND,
+        events: [
+          {
+            type: 'agent_created',
+            payload: {
+              harnessId: 'claude',
+              repoPath: dataDir,
+              worktreePath: null,
+              cwd: dataDir,
+              branch: 'main',
+              task: 'Grace test',
+              sessionName: 'Grace Session',
+              harnessSessionId: null,
+              status: 'working',
+              activity: 'Working',
+            },
+            at: Date.now(),
+          },
+        ],
+      })
+    }
+
+    const delayedAgentId = generateUuidV7()
+    const persistentAgentId = generateUuidV7()
+    makeAgent(delayedAgentId)
+    makeAgent(persistentAgentId)
+
+    const liveState = new Map<string, boolean>([
+      [delayedAgentId, true],
+      [persistentAgentId, true],
+    ])
+
+    const fakeRuntime = {
+      async getSessionSnapshot(cliAgentId: string) {
+        const rec = await cliAgents.cliAgentsApi.get(cliAgentId)
+        if (!rec) return null
+        const live = liveState.get(cliAgentId) === true && rec.endedAt === null
+        return {
+          record: rec,
+          status: live ? ('working' as const) : ('idle' as const),
+          lifecycle: live ? ('working' as const) : ('ended' as const),
+          startupState: live ? ('ready' as const) : null,
+          pendingTurn: live,
+          activity: rec.activity,
+          liveActivity: live ? ('working' as const) : null,
+          liveDetail: live ? 'Working' : null,
+          live,
+          hasSeenHook: live,
+          latestTurnCompletedSeq: 0,
+          resumable: false,
+        }
+      },
+      onSessionChange(listener: (e: { agentId: string; kind: 'updated' | 'exited' }) => void) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+
+    const delivered: CliAgentWatchWakeItem[] = []
+    const watches = createCliAgentWatchService({
+      sharedDb,
+      queues,
+      cliAgents,
+      runtime: fakeRuntime,
+      getBotContext: (botId) => ({ botId, botName: 'Alpha', homeDir: dataDir }),
+      deliverWake: async (_botId, items) => {
+        delivered.push(...items)
+        return { status: 'delivered' }
+      },
+      coalesceWindowMs: 0,
+      teardownGraceMs: 80,
+      pruneIntervalMs: 0,
+    })
+    watches.register()
+    queues.start()
+    await watches.start()
+
+    closeables.push(() => {
+      watches.shutdown()
+      queues.shutdown()
+      cliAgents.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    // Case A: delayed agent_exited arriving during teardownGraceMs (with extra mid-grace event).
+    const regA = await watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: delayedAgentId,
+      until: 'ended',
+      timeoutSeconds: 60,
+    })
+    expect(regA.ok && !regA.matched).toBe(true)
+
+    liveState.set(delayedAgentId, false)
+    emitChange(delayedAgentId, 'updated')
+    // Fire a second mid-grace event: must NOT prematurely fire before grace elapses or agent_exited commits!
+    await new Promise((r) => setTimeout(r, 15))
+    emitChange(delayedAgentId, 'updated')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(delivered).toHaveLength(0)
+
+    // Now commit agent_exited with exitCode=42 and reason='crashed' during the grace window.
+    store.appendEvents({
+      streamId: delayedAgentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [{ type: 'agent_exited', payload: { exitCode: 42, reason: 'crashed' }, at: Date.now() }],
+    })
+    emitChange(delayedAgentId, 'exited')
+
+    await waitForCondition(() => delivered.length === 1)
+    expect(delivered[0].cliAgentId).toBe(delayedAgentId)
+    expect(delivered[0].exitCode).toBe(42)
+    expect(delivered[0].exitReason).toBe('crashed')
+
+    // Case B: persistent !snap.live && endedAt === null must fire once grace elapses (no infinite re-arm loop).
+    const regB = await watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: persistentAgentId,
+      until: 'ended',
+      timeoutSeconds: 60,
+    })
+    expect(regB.ok && !regB.matched).toBe(true)
+
+    liveState.set(persistentAgentId, false)
+    emitChange(persistentAgentId, 'updated')
+    await waitForCondition(() => delivered.length === 2, 1_500)
+    expect(delivered[1].cliAgentId).toBe(persistentAgentId)
+    expect(delivered[1].outcome).toBe('ended')
+    expect(delivered[1].exitCode).toBeNull()
+  })
+
+  it('catches a transition/exit that races with registerWatch async snapshot awaits instead of hanging until timeout', async () => {
+    const dataDir = await makeTempDir('opengit-watch-race-')
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+    const cliAgents = createCliAgentsService({ dataDir: () => dataDir, sharedDb, eventBus })
+    cliAgents.open()
+
+    const listeners = new Set<(e: { agentId: string; kind: 'updated' | 'exited' }) => void>()
+    const emitChange = (agentId: string, kind: 'updated' | 'exited') => {
+      for (const l of [...listeners]) l({ agentId, kind })
+    }
+
+    const store = sharedDb.get()!
+    const agentId = generateUuidV7()
+    store.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_created',
+          payload: {
+            harnessId: 'claude',
+            repoPath: dataDir,
+            worktreePath: null,
+            cwd: dataDir,
+            branch: 'main',
+            task: 'Race test',
+            sessionName: 'Race Session',
+            harnessSessionId: null,
+            status: 'working',
+            activity: 'Working',
+          },
+          at: Date.now(),
+        },
+      ],
+    })
+
+    let isLive = true
+    let snapshotCallCount = 0
+    const fakeRuntime = {
+      async getSessionSnapshot(cliAgentId: string) {
+        snapshotCallCount += 1
+        const rec = await cliAgents.cliAgentsApi.get(cliAgentId)
+        if (!rec) return null
+        // On the 2nd getSessionSnapshot call (the one inside registerWatch right before INSERT),
+        // simulate the agent exiting BEFORE registerWatch inserts the watch row, while returning
+        // the pre-exit snapshot that was read moments earlier!
+        if (snapshotCallCount === 2) {
+          const preExitSnap = {
+            record: rec,
+            status: 'working' as const,
+            lifecycle: 'working' as const,
+            startupState: 'ready' as const,
+            pendingTurn: true,
+            activity: 'Working',
+            liveActivity: 'working' as const,
+            liveDetail: 'Working',
+            live: true,
+            hasSeenHook: true,
+            latestTurnCompletedSeq: 0,
+            resumable: false,
+          }
+          // Agent exits and fires onSessionChange BEFORE registerWatch commits its INSERT!
+          isLive = false
+          store.appendEvents({
+            streamId: agentId,
+            kind: CLI_AGENT_STREAM_KIND,
+            events: [{ type: 'agent_exited', payload: { exitCode: 0, reason: 'raced_exit' }, at: Date.now() }],
+          })
+          emitChange(agentId, 'exited')
+          return preExitSnap
+        }
+        const live = isLive && rec.endedAt === null
+        return {
+          record: rec,
+          status: live ? ('working' as const) : ('idle' as const),
+          lifecycle: live ? ('working' as const) : ('ended' as const),
+          startupState: live ? ('ready' as const) : null,
+          pendingTurn: live,
+          activity: rec.activity,
+          liveActivity: live ? ('working' as const) : null,
+          liveDetail: live ? 'Working' : null,
+          live,
+          hasSeenHook: live,
+          latestTurnCompletedSeq: 0,
+          resumable: false,
+        }
+      },
+      onSessionChange(listener: (e: { agentId: string; kind: 'updated' | 'exited' }) => void) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+
+    const delivered: CliAgentWatchWakeItem[] = []
+    const watches = createCliAgentWatchService({
+      sharedDb,
+      queues,
+      cliAgents,
+      runtime: fakeRuntime,
+      getBotContext: (botId) => ({ botId, botName: 'Alpha', homeDir: dataDir }),
+      deliverWake: async (_botId, items) => {
+        delivered.push(...items)
+        return { status: 'delivered' }
+      },
+      coalesceWindowMs: 0,
+      teardownGraceMs: 0,
+      pruneIntervalMs: 0,
+    })
+    watches.register()
+    queues.start()
+    await watches.start()
+
+    closeables.push(() => {
+      watches.shutdown()
+      queues.shutdown()
+      cliAgents.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const reg = await watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: agentId,
+      until: 'turn_complete',
+      timeoutSeconds: 3600,
+    })
+    expect(reg.ok && !reg.matched).toBe(true)
+
+    // Even though agent_exited fired before the watch INSERT committed, post-insert re-evaluation
+    // catches it immediately and fires the watch!
+    await waitForCondition(() => delivered.length === 1, 1_500)
+    expect(delivered[0].cliAgentId).toBe(agentId)
+    expect(delivered[0].exitReason).toBe('raced_exit')
+    expect(delivered[0].timedOut).toBe(false)
+  })
 })

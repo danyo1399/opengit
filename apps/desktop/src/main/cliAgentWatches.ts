@@ -528,6 +528,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
   const pendingEvaluationAgents = new Set<string>()
   const evaluatingAgents = new Set<string>()
   const teardownTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const teardownGraceElapsed = new Set<string>()
 
   function getRawDb(): SqliteDatabase | null {
     if (shutDown) return null
@@ -567,6 +568,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       clearTimeout(timer)
       teardownTimers.delete(agentId)
     }
+    teardownGraceElapsed.delete(agentId)
   }
 
   function scheduleNextTimeout(): void {
@@ -845,13 +847,16 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     // Brief teardown grace if a previously live terminal vanished before `agent_exited` finished committing.
     const anyWasLive = active.some((w) => w.baseline?.live === true)
     if (anyWasLive && !snap.live && snap.record.endedAt === null && teardownGraceMs > 0) {
-      if (!teardownTimers.has(agentId)) {
-        const timer = setTimeout(() => {
-          teardownTimers.delete(agentId)
-          triggerAgentEvaluation(agentId)
-        }, teardownGraceMs)
-        timer.unref?.()
-        teardownTimers.set(agentId, timer)
+      if (!teardownGraceElapsed.has(agentId)) {
+        if (!teardownTimers.has(agentId)) {
+          const timer = setTimeout(() => {
+            teardownTimers.delete(agentId)
+            teardownGraceElapsed.add(agentId)
+            triggerAgentEvaluation(agentId)
+          }, teardownGraceMs)
+          timer.unref?.()
+          teardownTimers.set(agentId, timer)
+        }
         return
       }
     } else {
@@ -1393,6 +1398,9 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
 
     scheduleNextTimeout()
     syncNonHookPollTimer()
+    // Re-evaluate immediately after committing the active row so any transition/exit that raced
+    // with the async snapshot/transcript-sync awaits above is never missed.
+    triggerAgentEvaluation(cliAgentId)
     return {
       ok: true,
       matched: false,
@@ -1881,6 +1889,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       clearTimeout(timer)
     }
     teardownTimers.clear()
+    teardownGraceElapsed.clear()
     unsubRuntime?.()
     unsubRuntime = null
     if (wakeConsumer) {

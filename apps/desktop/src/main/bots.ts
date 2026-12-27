@@ -4438,14 +4438,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!delivered) return
       stopSteerHeartbeat(delivered)
       emit(session, { type: 'queued_removed', id: delivered.inboxId })
-      const currentExternal =
-        session.activeOrigin?.kind === 'bot' ||
-        (session.activeOrigin?.kind === 'system' && session.activeOrigin.source !== 'routine')
+      const currentIsBudgetExemptSystem =
+        session.activeOrigin?.kind === 'system' &&
+        (session.activeOrigin.source === 'routine' || session.activeOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE)
+      const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
       const deliveredExternal = delivered.item.origin?.kind === 'bot' || delivered.item.origin?.kind === 'system'
       if (currentExternal && !deliveredExternal) {
-        const turnTokens =
-          estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
-        communicationGuard.recordTurnTokens(session.botId, turnTokens)
+        if (!currentIsBudgetExemptSystem) {
+          const turnTokens =
+            estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
+          communicationGuard.recordTurnTokens(session.botId, turnTokens)
+        }
         session.activeOrigin = undefined
         session.activeChain = undefined
         session.activeTurnPromptText = delivered.item.text
@@ -4483,8 +4486,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledTurnError = session.activeTurnError
       const wasManualAbort = session.manualAbortPending
       const isRoutineOrigin = settledOrigin?.kind === 'system' && settledOrigin.source === 'routine'
+      const isWatchOrigin =
+        settledOrigin?.kind === 'system' && settledOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE
       if (
-        (settledOrigin?.kind === 'bot' || (settledOrigin?.kind === 'system' && !isRoutineOrigin)) &&
+        (settledOrigin?.kind === 'bot' || (settledOrigin?.kind === 'system' && !isRoutineOrigin && !isWatchOrigin)) &&
         !event.aborted
       ) {
         const turnTokens =

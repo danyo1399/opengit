@@ -33,6 +33,7 @@ interface AiRequestInfo {
   lastUser: string
   lastToolResult: string | null
   toolNames: string[]
+  calledToolNames: string[]
 }
 
 type AiReply =
@@ -113,18 +114,25 @@ async function startMultiTurnAi(
       void (async () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
           model?: string
-          messages?: { role?: string; content?: unknown }[]
+          messages?: {
+            role?: string
+            content?: unknown
+            tool_calls?: Array<{ function?: { name?: string } }>
+          }[]
           tools?: { function?: { name?: string } }[]
         }
         const messages: AiMessage[] = (body.messages ?? []).map((m) => ({
           role: m.role ?? '',
           text: extractContentText(m.content),
         }))
+        const calledToolNames = (body.messages ?? []).flatMap((m) =>
+          (m.tool_calls ?? []).map((tc) => tc.function?.name ?? '').filter(Boolean),
+        )
         const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.text ?? ''
         const lastMsg = messages.at(-1)
         const lastToolResult = lastMsg?.role === 'tool' ? lastMsg.text : null
         const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
-        const reply = await handler({ messages, lastUser, lastToolResult, toolNames })
+        const reply = await handler({ messages, lastUser, lastToolResult, toolNames, calledToolNames })
         sendSseReply(res, body.model ?? 'stand-in', reply)
       })().catch((error: unknown) => {
         res.writeHead(500, { 'Content-Type': 'application/json' })
@@ -286,10 +294,13 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     }
 
     const ai = await startMultiTurnAi((req) => {
-      // Ensure watch tools are advertised in the bot's tool set.
+      // Ensure watch tools are advertised in the bot's tool set and wait_cli_agent is never invoked.
       expect(req.toolNames).toContain('watch_cli_agent')
       expect(req.toolNames).toContain('list_cli_agent_watches')
       expect(req.toolNames).toContain('cancel_cli_agent_watch')
+      if (req.calledToolNames.includes('wait_cli_agent')) {
+        waitCliAgentCallCount += 1
+      }
 
       const lastTool = req.lastToolResult ?? ''
 
@@ -468,9 +479,6 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
         return `WAKE_TIMEOUT_OK:${timeoutWatchId}`
       }
 
-      if (req.messages.some((m) => m.text.includes('wait_cli_agent'))) {
-        waitCliAgentCallCount += 1
-      }
       return 'UNEXPECTED'
     })
     cleanups.push(() => ai.close())
