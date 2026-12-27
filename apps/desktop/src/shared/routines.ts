@@ -1,4 +1,5 @@
 import cronstrue from 'cronstrue'
+import type { BotQueuedLineage } from './botMetrics'
 import { DEFAULT_USER_CONTEXT_TIMEZONE, normalizeIanaTimezone } from './userContext'
 
 export const ROUTINE_NAME_MIN_CHARS = 1
@@ -57,6 +58,10 @@ export interface BotRoutineRun {
   error: string | null
   startedAt: number
   finishedAt: number | null
+  /** Optional root trace correlation ID preserved across routine retries and restarts (metrics metadata only). */
+  traceId?: string | null
+  /** Optional persisted causation lineage preserved across routine retries and restarts (metrics metadata only). */
+  lineage?: BotQueuedLineage | null
 }
 
 export interface BotRoutine extends BotRoutineRecord {

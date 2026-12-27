@@ -259,6 +259,13 @@ async function setupRemoteWebWorkflowsHarness() {
     runRoutineNow: async () => {
       throw new Error('not used')
     },
+    getMetricsDashboard: async () => {
+      throw new Error('not used')
+    },
+    listMetricsTraces: async () => {
+      throw new Error('not used')
+    },
+    getMetricsTraceDetail: async () => null,
   }
 
   const server = createRemoteWebServer({

@@ -39,6 +39,7 @@ import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   DEFAULT_BOT_RECORD_AI_EXCHANGES,
+  DEFAULT_BOT_RECORD_AI_METRICS,
   DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
   DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
 } from './bots'
@@ -174,6 +175,7 @@ export const DEFAULT_BOTS_SETTINGS: BotsSettings = {
   resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   recordAiExchanges: DEFAULT_BOT_RECORD_AI_EXCHANGES,
+  recordAiMetrics: DEFAULT_BOT_RECORD_AI_METRICS,
 }
 
 /** Default state for all experimental preview features (every toggle off by default). */
@@ -1064,11 +1066,14 @@ export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT
     typeof obj.proactiveIdleCompact === 'boolean' ? obj.proactiveIdleCompact : base.proactiveIdleCompact
   const recordAiExchanges =
     typeof obj.recordAiExchanges === 'boolean' ? obj.recordAiExchanges : base.recordAiExchanges
+  const recordAiMetrics =
+    typeof obj.recordAiMetrics === 'boolean' ? obj.recordAiMetrics : base.recordAiMetrics
   return {
     resumeCompactIdleMs,
     resumeCompactMinTokens,
     proactiveIdleCompact,
     recordAiExchanges,
+    recordAiMetrics,
   }
 }
 

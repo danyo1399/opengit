@@ -608,6 +608,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -886,6 +893,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -1312,6 +1326,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -1699,6 +1720,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -2212,6 +2240,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -2646,6 +2681,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -3230,6 +3272,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not implemented')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not implemented')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not implemented')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({
@@ -4621,6 +4670,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         runRoutineNow: async () => {
           throw new Error('not used')
         },
+        getMetricsDashboard: async () => {
+          throw new Error('not used')
+        },
+        listMetricsTraces: async () => {
+          throw new Error('not used')
+        },
+        getMetricsTraceDetail: async () => null,
       }
 
       const server = createRemoteWebServer({

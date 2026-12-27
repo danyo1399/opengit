@@ -4,6 +4,7 @@
  *
  * Must stay free of Node, Electron, and DOM APIs.
  */
+import type { BotQueuedLineage } from './botMetrics'
 import type { AgentActivity } from './agentStatus'
 import {
   redactCliConfigText,
@@ -49,6 +50,8 @@ export interface CliAgentWatchBaseline {
   lastSeq: number
   latestTurnCompletedSeq: number
   messageCount: number
+  /** Optional correlation/causation lineage captured from the registering bot turn (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 export interface CliAgentWatchRecord {
@@ -117,6 +120,8 @@ export interface CliAgentWatchWakeItem {
   firedAt: number
   recentTurnCompletions: CliAgentWatchWakeTurnSummary[]
   recentMessages: CliAgentWatchWakeMessageExcerpt[]
+  /** Optional correlation/causation lineage propagated from watch registration (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g

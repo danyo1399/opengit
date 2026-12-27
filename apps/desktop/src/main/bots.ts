@@ -32,11 +32,31 @@ import {
 import type { BotsApi } from '../shared/api'
 import { createTimedDeltaCoalescer } from '../shared/transcriptProjection'
 import {
+  computeExchangeMetrics,
   formatAiExchangeActivityDetail,
   formatAiExchangeActivityLabel,
   type BotAiExchangeDetail,
   type BotAiExchangeSummary,
 } from '../shared/botAiExchanges'
+import {
+  classifyMetricErrorCategory,
+  createChildQueuedLineage,
+  createRootLineage,
+  materializeTurnLineage,
+  normalizeExchangeUsageAndCost,
+  parseBotQueuedLineage,
+  resolveAutoTimeBucket,
+  sanitizeCauseRef,
+  type BotMetricsDashboardData,
+  type BotMetricsQuery,
+  type BotMetricsTraceDetail,
+  type BotMetricsTraceListQuery,
+  type BotMetricsTraceListResult,
+  type BotQueuedLineage,
+  type BotRootTriggerKind,
+  type BotTurnCauseKind,
+  type BotTurnLineage,
+} from '../shared/botMetrics'
 import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_PAYLOAD_VERSION,
@@ -277,6 +297,8 @@ interface LiveBotSession {
   activeOrigin?: MessageOrigin
   /** Chain metadata of the currently running bot-to-bot turn (if any). */
   activeChain?: MessageChainMeta
+  /** Correlation and causation lineage of the currently running turn (if any). */
+  activeLineage?: BotTurnLineage
   /** Plain prompt text of the currently running turn (for token budget accounting). */
   activeTurnPromptText: string
   /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
@@ -387,7 +409,7 @@ export interface CreateBotsApiOptions {
   /** Optional workflows service accessor for owned-workflow counts and bot-deletion preservation/disabling. */
   getWorkflowsService?: () => { onBotDeleted(botId: string): number; countByOwner(botId: string): number } | null
   /** Optional broadcaster override for unit tests outside Electron. */
-  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -522,6 +544,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
   /** Resolve bot metadata and home folder for workflow `runAsBotId` execution. */
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
+  /** Read the active turn's correlation/causation lineage for `botId`, or `null` when idle. */
+  getActiveTurnLineage: (botId: string) => BotTurnLineage | null
   /** Deliver one or more coalesced background-job completion wakes to `botId` using the headless bot-wake path. */
   deliverBackgroundJobWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
   /** Deliver one or more coalesced CLI agent watch wakes to `botId` using the durable inbox headless wake path. */
@@ -559,7 +583,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
-  const dispatchAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
+  const dispatchAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
@@ -574,6 +598,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.knowledge', payload as AppEvents['bots:knowledge'])
       } else if (event === 'bots:pins') {
         options.eventBus.publish('bot.pins', payload as AppEvents['bots:pins'])
+      } else if (event === 'bots:metrics') {
+        options.eventBus.publish('bot.metrics', payload as AppEvents['bots:metrics'])
       }
     }
     if (options.emitEvent) {
@@ -585,7 +611,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const botEventCoalescer = createTimedDeltaCoalescer<string>((botId, event) => {
     dispatchAppEvent('bots:event', { botId, event })
   })
-  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins'>(
+  const emitAppEvent: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(
     event: K,
     payload: AppEvents[K],
   ) => void = (event, payload) => {
@@ -1001,69 +1027,204 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     } catch (error) {
       log.warn('startup pruning of bot_ai_exchanges failed', { error })
     }
+    try {
+      db.metrics.markInterruptedTurns(now())
+      db.metrics.pruneMetrics({ now: now() })
+    } catch (error) {
+      log.warn('startup maintenance of bot metrics failed', { error })
+    }
     return db
   }
+
+  let metricsPruneTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    if (closed || !db) return
+    try {
+      db.metrics.pruneMetrics({ now: now() })
+    } catch (error) {
+      log.debug('periodic pruning of bot metrics failed', { error })
+    }
+  }, 6 * 60 * 60 * 1_000)
+  metricsPruneTimer.unref?.()
 
   function createBotTraceSink(
     botId: string,
     getBotName: () => string,
     sessionId?: string | null,
     getActiveOrigin?: () => MessageOrigin | undefined,
+    getActiveLineage?: () => BotTurnLineage | null | undefined,
   ): AiExchangeTraceSink {
     return {
-      isEnabled: () => !closed && botsSettings.recordAiExchanges,
+      isEnabled: () => !closed && (botsSettings.recordAiExchanges || botsSettings.recordAiMetrics),
       getActiveOrigin: () => getActiveOrigin?.(),
+      getActiveLineage: () => getActiveLineage?.() ?? null,
       recordExchange(capture) {
-        if (closed || !botsSettings.recordAiExchanges) return
+        if (closed || (!botsSettings.recordAiExchanges && !botsSettings.recordAiMetrics)) return
         try {
           const store = tryEnsureDb()
           if (!store) return
           const botName = getBotName().trim() || store.getBot(botId)?.name || botId
           const effectiveSessionId = capture.sessionId ?? sessionId ?? null
-          const previousChatContext =
-            capture.source === 'chat'
-              ? store.getLatestChatAiExchangeContext(botId, effectiveSessionId)
-              : null
-          const prepared = prepareBotAiExchangeInsert({
-            botId,
-            botName,
-            sessionId: effectiveSessionId,
-            source: capture.source,
-            provider: capture.provider,
-            model: capture.model,
-            api: capture.api,
-            reasoningLevel: capture.reasoningLevel,
-            status: capture.status,
-            createdAt: capture.createdAt,
-            completedAt: capture.completedAt,
-            durationMs: capture.durationMs,
-            httpStatuses: capture.httpStatuses,
-            canonicalContext: capture.canonicalContext,
-            providerPayload: capture.providerPayload,
-            response: capture.response,
-            error: capture.error,
-            imageLabels: capture.imageLabels,
-            ...(previousChatContext
-              ? {
-                  previousCanonicalContext: previousChatContext.canonicalContext,
-                  previousProviderPayload: previousChatContext.providerPayload,
-                }
-              : {}),
-            activeOrigin: capture.activeOrigin ?? getActiveOrigin?.() ?? null,
-          })
-          const summary = store.insertAiExchange(prepared, { now: now() })
-          recordActivity({
-            scope: 'bot',
-            botId,
-            aiExchangeId: summary.id,
-            repoPath: null,
-            at: summary.createdAt,
-            label: formatAiExchangeActivityLabel(summary.status),
-            detail: formatAiExchangeActivityDetail(summary),
-            durationMs: summary.durationMs,
-            ok: summary.status === 'ok',
-            error: summary.error ?? '',
-          })
+          const exchangeId = randomUUID()
+          const capturedLineage = capture.activeLineage ?? getActiveLineage?.() ?? null
+          const effectiveLineage: BotTurnLineage =
+            capturedLineage ??
+            createRootLineage({
+              botId,
+              botName,
+              causeKind: capture.source === 'chat' ? 'user_prompt' : 'system',
+              triggerKind: capture.source === 'chat' ? 'user' : 'system',
+              causeRef: `source:${capture.source}`,
+              now: capture.createdAt,
+            })
+
+          let prepared: ReturnType<typeof prepareBotAiExchangeInsert> | null = null
+          if (botsSettings.recordAiExchanges) {
+            const previousChatContext =
+              capture.source === 'chat'
+                ? store.getLatestChatAiExchangeContext(botId, effectiveSessionId)
+                : null
+            prepared = prepareBotAiExchangeInsert({
+              id: exchangeId,
+              botId,
+              botName,
+              sessionId: effectiveSessionId,
+              source: capture.source,
+              provider: capture.provider,
+              model: capture.model,
+              api: capture.api,
+              reasoningLevel: capture.reasoningLevel,
+              status: capture.status,
+              createdAt: capture.createdAt,
+              completedAt: capture.completedAt,
+              durationMs: capture.durationMs,
+              httpStatuses: capture.httpStatuses,
+              canonicalContext: capture.canonicalContext,
+              providerPayload: capture.providerPayload,
+              response: capture.response,
+              error: capture.error,
+              imageLabels: capture.imageLabels,
+              ...(previousChatContext
+                ? {
+                    previousCanonicalContext: previousChatContext.canonicalContext,
+                    previousProviderPayload: previousChatContext.providerPayload,
+                  }
+                : {}),
+              activeOrigin: capture.activeOrigin ?? getActiveOrigin?.() ?? null,
+            })
+            const summary = store.insertAiExchange(
+              {
+                ...prepared,
+                traceId: effectiveLineage.traceId,
+                turnId: effectiveLineage.turnId,
+              },
+              { now: now() },
+            )
+            recordActivity({
+              scope: 'bot',
+              botId,
+              aiExchangeId: summary.id,
+              repoPath: null,
+              at: summary.createdAt,
+              label: formatAiExchangeActivityLabel(summary.status),
+              detail: formatAiExchangeActivityDetail(summary),
+              durationMs: summary.durationMs,
+              ok: summary.status === 'ok',
+              error: summary.error ?? '',
+            })
+          }
+
+          if (botsSettings.recordAiMetrics) {
+            try {
+              const sized = prepared
+                ? {
+                    messageCount: prepared.messageCount,
+                    toolCount: prepared.toolCount,
+                    requestEstTokens: prepared.requestEstTokens,
+                    responseEstTokens: prepared.responseEstTokens,
+                  }
+                : computeExchangeMetrics({
+                    canonicalContext: capture.canonicalContext,
+                    providerPayload: capture.providerPayload,
+                    response: capture.response,
+                  })
+              const rawUsage =
+                capture.response && typeof capture.response === 'object' && !Array.isArray(capture.response)
+                  ? (capture.response as Record<string, unknown>).usage
+                  : null
+              const normalized = normalizeExchangeUsageAndCost({
+                rawUsage,
+                requestEstTokens: sized.requestEstTokens,
+                responseEstTokens: sized.responseEstTokens,
+                modelPricing: capture.modelPricing ?? null,
+              })
+              const lastHttpStatus = capture.httpStatuses.at(-1)?.status ?? null
+              const errorCategory = classifyMetricErrorCategory(capture.status, lastHttpStatus, capture.error)
+              const recResult = store.metrics.recordExchangeMetric({
+                exchangeId,
+                botId,
+                botName,
+                traceId: effectiveLineage.traceId,
+                turnId: effectiveLineage.turnId,
+                parentTurnId: effectiveLineage.parentTurnId,
+                parentBotId: effectiveLineage.parentBotId ?? null,
+                parentBotName: effectiveLineage.parentBotName ?? null,
+                causeKind: effectiveLineage.causeKind,
+                causeRef: effectiveLineage.causeRef,
+                triggerKind: effectiveLineage.triggerKind,
+                delegationDepth: effectiveLineage.delegationDepth,
+                rootBotId: effectiveLineage.rootBotId ?? botId,
+                rootBotName: effectiveLineage.rootBotName ?? botName,
+                source: capture.source || 'chat',
+                provider: capture.provider?.trim() || null,
+                model: capture.model?.trim() || null,
+                api: capture.api?.trim() || null,
+                reasoningLevel: capture.reasoningLevel?.trim() || null,
+                status: capture.status,
+                createdAt: capture.createdAt,
+                completedAt: capture.completedAt,
+                durationMs: capture.durationMs,
+                httpAttemptCount: Math.max(1, capture.httpStatuses.length),
+                messageCount: sized.messageCount,
+                toolCount: sized.toolCount,
+                errorCategory,
+                errorMessage: capture.error ?? null,
+                inputTokens: normalized.inputTokens,
+                outputTokens: normalized.outputTokens,
+                cacheReadTokens: normalized.cacheReadTokens,
+                cacheWriteTokens: normalized.cacheWriteTokens,
+                reasoningTokens: normalized.reasoningTokens,
+                totalTokens: normalized.totalTokens,
+                usageSource: normalized.usageSource,
+                inputCostUsd: normalized.inputCostUsd,
+                outputCostUsd: normalized.outputCostUsd,
+                cacheReadCostUsd: normalized.cacheReadCostUsd,
+                cacheWriteCostUsd: normalized.cacheWriteCostUsd,
+                totalCostUsd: normalized.totalCostUsd,
+                costSource: normalized.costSource,
+                currency: normalized.currency,
+              })
+              // Standalone helper exchanges (not belonging to an actively tracked turn) finish immediately.
+              if (!capturedLineage && recResult.inserted) {
+                store.metrics.finishTurn({
+                  turnId: effectiveLineage.turnId,
+                  finishedAt: capture.completedAt,
+                  status: capture.status === 'ok' ? 'succeeded' : capture.status === 'aborted' ? 'aborted' : 'failed',
+                  errorCategory,
+                  errorMessage: capture.error ?? null,
+                })
+              }
+              if (recResult.inserted) {
+                emitAppEvent('bots:metrics', {
+                  botId,
+                  traceId: effectiveLineage.traceId,
+                  turnId: effectiveLineage.turnId,
+                  at: capture.completedAt,
+                })
+              }
+            } catch (metricErr) {
+              log.debug('failed to record lightweight bot AI metric', { botId, source: capture.source, error: metricErr })
+            }
+          }
         } catch (error) {
           log.warn('failed to persist bot AI exchange trace', { botId, source: capture.source, error })
         }
@@ -1985,6 +2146,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     attachmentIds: readonly string[],
     preferredModel: AgentModelInfo | null,
     prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>,
+    turnLineage?: BotTurnLineage | null,
   ): void {
     if (closed || attachmentIds.length === 0) return
     const uniqueIds = [...new Set(attachmentIds)]
@@ -2005,6 +2167,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           botId,
           () => resolvedLive.get(botId)?.botName ?? db?.getBot(botId)?.name ?? botId,
           botId,
+          undefined,
+          () => turnLineage ?? null,
         ),
       })
         .then((result) => {
@@ -2156,6 +2320,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function clearActiveTurn(session: LiveBotSession): void {
     session.activeOrigin = undefined
     session.activeChain = undefined
+    session.activeLineage = undefined
     session.activeTurnPromptText = ''
     session.activeTurnReplyText = ''
     session.activeTurnError = null
@@ -2296,18 +2461,98 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function resolveTurnLineageForDispatch(
+    session: LiveBotSession,
+    botName: string,
+    entry: PreparedDispatchPrompt,
+    startedAt: number,
+  ): BotTurnLineage {
+    const item = entry.item
+    const origin = item.origin
+    if (item.kind === 'user' || !origin || origin.kind === 'user') {
+      return createRootLineage({
+        botId: session.botId,
+        botName,
+        causeKind: 'user_prompt',
+        triggerKind: 'user',
+        causeRef: `inbox:${entry.inboxId}`,
+        now: startedAt,
+      })
+    }
+    let fallbackCause: BotTurnCauseKind = 'system'
+    let fallbackTrigger: BotRootTriggerKind = 'system'
+    let fallbackRef: string | null = `inbox:${entry.inboxId}`
+    if (item.kind === 'bot' || origin.kind === 'bot') {
+      fallbackCause = 'bot_message'
+      fallbackRef = origin.kind === 'bot' ? `bot:${origin.botId}` : fallbackRef
+    } else if (item.kind === 'routine' || origin.source === 'routine') {
+      fallbackCause = 'routine'
+      fallbackTrigger = 'routine'
+      const rId = item.routine?.routineId ?? origin.routineId
+      const runId = item.routine?.runId ?? origin.runId
+      if (rId && runId) fallbackRef = `routine:${rId}/run:${runId}`
+    } else if (item.kind === 'background-job' || origin.source === 'background-job') {
+      fallbackCause = 'background_job'
+      fallbackTrigger = 'background_job'
+      const firstJob = item.backgroundJobCompletions?.[0]?.jobId
+      if (firstJob) fallbackRef = `job:${firstJob}`
+    } else if (item.kind === 'cli-agent-watch' || origin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE) {
+      fallbackCause = 'cli_agent_watch'
+      fallbackTrigger = 'cli_agent_watch'
+      const firstWatch = item.cliAgentWatchEvents?.[0]
+      if (firstWatch) fallbackRef = `watch:${firstWatch.watchId}/agent:${firstWatch.cliAgentId}`
+    } else if (origin.source === 'sub-bot-settle') {
+      fallbackCause = 'sub_bot_settle'
+    }
+    const parsedQueued = parseBotQueuedLineage(item.lineage)
+    return materializeTurnLineage(parsedQueued, {
+      botId: session.botId,
+      botName,
+      causeKind: fallbackCause,
+      triggerKind: fallbackTrigger,
+      causeRef: fallbackRef,
+      now: startedAt,
+    })
+  }
+
   function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: PreparedDispatchPrompt): string | undefined {
     clearAllIdleTimers(session.botId)
     applyPendingShellTool(session)
-    session.lastAccessedAt = now()
+    const startedAt = now()
+    session.lastAccessedAt = startedAt
     session.idleSinceAt = null
     session.activeOrigin = entry.item.origin
     session.activeChain = entry.item.chain
+    const turnLineage = resolveTurnLineageForDispatch(session, botName, entry, startedAt)
+    session.activeLineage = turnLineage
     session.activeTurnPromptText = entry.item.text
     session.activeTurnReplyText = ''
     session.activeTurnError = null
     session.manualAbortPending = false
     rollbackStagedAttachments(session)
+
+    if (botsSettings.recordAiMetrics) {
+      try {
+        tryEnsureDb()?.metrics.startTurn({
+          turnId: turnLineage.turnId,
+          traceId: turnLineage.traceId,
+          parentTurnId: turnLineage.parentTurnId,
+          parentBotId: turnLineage.parentBotId ?? null,
+          parentBotName: turnLineage.parentBotName ?? null,
+          botId: session.botId,
+          botName,
+          causeKind: turnLineage.causeKind,
+          causeRef: turnLineage.causeRef,
+          triggerKind: turnLineage.triggerKind,
+          delegationDepth: turnLineage.delegationDepth,
+          rootBotId: turnLineage.rootBotId ?? session.botId,
+          rootBotName: turnLineage.rootBotName ?? botName,
+          startedAt,
+        })
+      } catch (err) {
+        log.debug('failed to record turn start metric', { botId: session.botId, error: err })
+      }
+    }
 
     session.handle.setPersonaPrompt?.(
       buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain)),
@@ -2324,7 +2569,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
       const failedOrigin = session.activeOrigin
+      const failedLineage = session.activeLineage
       const errorText = error instanceof Error ? error.message : String(error)
+      if (botsSettings.recordAiMetrics && failedLineage) {
+        try {
+          const finAt = now()
+          tryEnsureDb()?.metrics.finishTurn({
+            turnId: failedLineage.turnId,
+            finishedAt: finAt,
+            status: 'failed',
+            errorCategory: classifyMetricErrorCategory('error', null, errorText),
+            errorMessage: errorText,
+          })
+          emitAppEvent('bots:metrics', {
+            botId: session.botId,
+            traceId: failedLineage.traceId,
+            turnId: failedLineage.turnId,
+            at: finAt,
+          })
+        } catch {
+          // Best-effort metric persistence.
+        }
+      }
       session.runToken++
       session.pendingImageDescriptions.length = 0
       rollbackStagedAttachments(session)
@@ -2717,6 +2983,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       promptOptions?: BotPromptOptions
       origin?: MessageOrigin
       chain?: MessageChainMeta
+      lineage?: BotQueuedLineage
       allowQueueWhenBusy?: boolean
     },
   ): Promise<{ queued: boolean; messageId?: string }> {
@@ -2805,6 +3072,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(quote ? { quote } : {}),
       ...(origin ? { origin } : {}),
       ...(chain ? { chain } : {}),
+      ...(params.lineage ? { lineage: params.lineage } : {}),
       ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
       createdAt: now(),
     }
@@ -3116,6 +3384,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    const senderLineage = resolvedLive.get(input.senderBotId)?.activeLineage ?? null
+    const messageLineage = createChildQueuedLineage({
+      parent: senderLineage,
+      parentBotId: input.senderBotId,
+      parentBotName: senderName,
+      causeKind: 'bot_message',
+      causeRef: sanitizeCauseRef(`chain:${committed.nextChain.chainId}/from:${input.senderBotId}`),
+      fallbackTriggerKind: 'system',
+      now: now(),
+    })
+
     const inboxItem: BotInboxItem = {
       version: BOT_INBOX_PAYLOAD_VERSION,
       botId: input.targetBotId,
@@ -3123,6 +3402,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       text: trimmed,
       origin,
       chain: committed.nextChain,
+      lineage: messageLineage,
       ...(inboxAttachmentRefs.length > 0 ? { attachments: inboxAttachmentRefs } : {}),
       createdAt: now(),
     }
@@ -3177,6 +3457,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     parentId: string
     summaryText: string
     activeChain: MessageChainMeta | null
+    childLineage?: BotTurnLineage | null
   }): Promise<void> {
     if (closed) return
     const store = ensureDb()
@@ -3223,10 +3504,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return
     }
 
+    const settleLineage = createChildQueuedLineage({
+      parent: input.childLineage ?? null,
+      parentBotId: input.childId,
+      parentBotName: input.childName,
+      causeKind: 'sub_bot_settle',
+      causeRef: sanitizeCauseRef(`subbot:${input.childId}`),
+      fallbackTriggerKind: 'system',
+      now: now(),
+    })
+
     await enqueueOrDispatchPrompt(input.parentId, {
       text: input.summaryText,
       origin: { kind: 'system', source: 'sub-bot-settle', label: `Sub-bot ${input.childName}` },
       chain: committed.nextChain,
+      lineage: settleLineage,
       allowQueueWhenBusy: true,
     })
   }
@@ -3271,12 +3563,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         label: merged.length === 1 ? 'Background job' : 'Background jobs',
       }
       const text = formatBackgroundJobWakeMessage(merged)
+      const mergedLineage =
+        current.payload.lineage ??
+        merged.find((item) => item.lineage)?.lineage
       return {
         payload: {
           ...current.payload,
           origin,
           text,
           backgroundJobCompletions: merged,
+          ...(mergedLineage
+            ? {
+                lineage: {
+                  ...mergedLineage,
+                  causeKind: 'background_job',
+                  causeRef: sanitizeCauseRef(
+                    merged.length === 1 ? `job:${merged[0].jobId}` : `jobs:${merged.map((m) => m.jobId).join(',')}`,
+                  ),
+                },
+              }
+            : {}),
         },
       }
     })
@@ -3335,6 +3641,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       .map((item) => `${item.jobId}:${item.finishedAt}:${item.state}`)
       .sort()
       .join('|')
+    const primaryBgLineage = items.find((item) => item.lineage)?.lineage
+    const bgWakeLineage: BotQueuedLineage | undefined = primaryBgLineage
+      ? {
+          ...primaryBgLineage,
+          causeKind: 'background_job',
+          causeRef: sanitizeCauseRef(
+            items.length === 1 ? `job:${items[0].jobId}` : `jobs:${items.map((i) => i.jobId).join(',')}`,
+          ),
+        }
+      : undefined
     const inboxItem: BotInboxItem = {
       version: BOT_INBOX_PAYLOAD_VERSION,
       botId,
@@ -3342,6 +3658,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       text,
       origin,
       backgroundJobCompletions: [...items],
+      ...(bgWakeLineage ? { lineage: bgWakeLineage } : {}),
       createdAt: now(),
     }
 
@@ -3398,12 +3715,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         label: formatCliAgentWatchOriginLabel(merged),
       }
       const text = formatCliAgentWatchWakeMessage(merged)
+      const mergedLineage =
+        current.payload.lineage ??
+        merged.find((item) => item.lineage)?.lineage
       return {
         payload: {
           ...current.payload,
           origin,
           text,
           cliAgentWatchEvents: merged,
+          ...(mergedLineage
+            ? {
+                lineage: {
+                  ...mergedLineage,
+                  causeKind: 'cli_agent_watch',
+                  causeRef: sanitizeCauseRef(
+                    merged.length === 1
+                      ? `watch:${merged[0].watchId}/agent:${merged[0].cliAgentId}`
+                      : `watches:${merged.map((m) => m.watchId).join(',')}`,
+                  ),
+                },
+              }
+            : {}),
         },
       }
     })
@@ -3463,6 +3796,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       .map((item) => item.watchId)
       .sort()
       .join('|')
+    const primaryWatchLineage = items.find((item) => item.lineage)?.lineage
+    const watchWakeLineage: BotQueuedLineage | undefined = primaryWatchLineage
+      ? {
+          ...primaryWatchLineage,
+          causeKind: 'cli_agent_watch',
+          causeRef: sanitizeCauseRef(
+            items.length === 1
+              ? `watch:${items[0].watchId}/agent:${items[0].cliAgentId}`
+              : `watches:${items.map((i) => i.watchId).join(',')}`,
+          ),
+        }
+      : undefined
     const inboxItem: BotInboxItem = {
       version: BOT_INBOX_PAYLOAD_VERSION,
       botId,
@@ -3470,6 +3815,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       text,
       origin,
       cliAgentWatchEvents: [...items],
+      ...(watchWakeLineage ? { lineage: watchWakeLineage } : {}),
       createdAt: now(),
     }
 
@@ -3607,6 +3953,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ? { scheduleRevisionAtStart: input.scheduleRevisionAtStart }
           : {}),
       },
+      ...(input.lineage ? { lineage: input.lineage } : {}),
       createdAt: now(),
     }
 
@@ -4195,6 +4542,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_start') {
       const idx = items.length - 1
       persistItemAt(session, idx, at)
+      if (botsSettings.recordAiMetrics && session.activeLineage) {
+        try {
+          tryEnsureDb()?.metrics.incrementTurnToolCalls(session.activeLineage.turnId, 1, at)
+        } catch {
+          // Best-effort metric persistence.
+        }
+      }
       emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
       return
     }
@@ -4466,6 +4820,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       emitUserPromptEntry(session, delivered)
       rememberDispatchedInboxId(delivered.inboxId)
+      if (botsSettings.recordAiMetrics && session.activeLineage) {
+        try {
+          tryEnsureDb()?.metrics.recordTurnSteer(session.activeLineage.turnId, now())
+        } catch {
+          // Best-effort metric persistence.
+        }
+      }
       try {
         inboxQueues.ack(delivered.inboxId, { claimedBy: delivered.claimedBy })
       } catch (error) {
@@ -4481,10 +4842,35 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (event.type === 'settled') {
       const settledOrigin = session.activeOrigin
       const settledChain = session.activeChain ?? null
+      const settledLineage = session.activeLineage ?? null
       const settledPromptText = session.activeTurnPromptText
       const settledReplyText = session.activeTurnReplyText
       const settledTurnError = session.activeTurnError
       const wasManualAbort = session.manualAbortPending
+      if (botsSettings.recordAiMetrics && settledLineage) {
+        try {
+          const finAt = event.at ?? now()
+          const turnStatus = event.aborted ? 'aborted' : settledTurnError ? 'failed' : 'succeeded'
+          tryEnsureDb()?.metrics.finishTurn({
+            turnId: settledLineage.turnId,
+            finishedAt: finAt,
+            status: turnStatus,
+            errorCategory:
+              turnStatus === 'succeeded'
+                ? null
+                : classifyMetricErrorCategory(turnStatus === 'aborted' ? 'aborted' : 'error', null, settledTurnError),
+            errorMessage: settledTurnError,
+          })
+          emitAppEvent('bots:metrics', {
+            botId: session.botId,
+            traceId: settledLineage.traceId,
+            turnId: settledLineage.turnId,
+            at: finAt,
+          })
+        } catch {
+          // Best-effort metric persistence.
+        }
+      }
       const isRoutineOrigin = settledOrigin?.kind === 'system' && settledOrigin.source === 'routine'
       const isWatchOrigin =
         settledOrigin?.kind === 'system' && settledOrigin.source === CLI_AGENT_WATCH_ORIGIN_SOURCE
@@ -4532,6 +4918,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           settledImageIds,
           session.handle.model,
           session.handle.prepareImageForModel ? (filePath) => session.handle.prepareImageForModel!(filePath) : undefined,
+          settledLineage,
         )
       }
       // If pending steers did not fire `steer_delivered` before the active turn settled,
@@ -4748,6 +5135,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           parentId: record.parentBotId,
           summaryText,
           activeChain: settledChain,
+          childLineage: settledLineage,
         }).catch((error: unknown) => {
           log.warn('sub-bot settle notification failed', {
             botId: record.id,
@@ -4917,6 +5305,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         () => session?.botName ?? record.name,
         record.id,
         () => session?.activeOrigin,
+        () => session?.activeLineage,
       ),
       ...(resolvedMcp
         ? {
@@ -5044,6 +5433,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       idleSinceAt: createdAtNow,
       activeOrigin: undefined,
       activeChain: undefined,
+      activeLineage: undefined,
       activeTurnPromptText: '',
       activeTurnReplyText: '',
       activeTurnError: null,
@@ -6172,7 +6562,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         await abortHandle(live.handle)
       } else if (live.transcript.busy || hadQueued) {
         const activeOrigin = live.activeOrigin
+        const activeLineage = live.activeLineage
         clearActiveTurn(live)
+        if (botsSettings.recordAiMetrics && activeLineage) {
+          try {
+            const finAt = now()
+            tryEnsureDb()?.metrics.finishTurn({
+              turnId: activeLineage.turnId,
+              finishedAt: finAt,
+              status: 'aborted',
+              errorCategory: 'aborted',
+              errorMessage: null,
+            })
+            emitAppEvent('bots:metrics', {
+              botId,
+              traceId: activeLineage.traceId,
+              turnId: activeLineage.turnId,
+              at: finAt,
+            })
+          } catch {
+            // Best-effort metric persistence.
+          }
+        }
         emit(live, { type: 'settled', aborted: true })
         if (activeOrigin?.kind === 'system' && activeOrigin.source === 'routine' && activeOrigin.runId) {
           options.getRoutineService?.()?.onRoutineTurnSettled(activeOrigin.runId, {
@@ -6732,6 +7143,115 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!service) throw new Error('Routines service is unavailable.')
       return service.runRoutineNow(botId, routineId, 'user')
     },
+
+    async getMetricsDashboard(query: BotMetricsQuery): Promise<BotMetricsDashboardData> {
+      const store = tryEnsureDb()
+      const nowMs = now()
+      const fromMs = Math.floor(Math.min(query.from, query.to))
+      const toMs = Math.floor(Math.max(query.from, query.to))
+      const resolvedBucket = resolveAutoTimeBucket(fromMs, toMs, query.bucket ?? 'auto')
+      if (!store) {
+        return {
+          degraded: true,
+          degradedMessage: degradedState ? degradedErrorMessage(degradedState) : 'Bots database is unavailable.',
+          recordingEnabled: botsSettings.recordAiMetrics,
+          resolvedBucket,
+          groupBy: query.groupBy ?? 'bot',
+          kpis: {
+            knownCostUsd: 0,
+            unknownCostCount: 0,
+            providerCostCount: 0,
+            modelPriceCostCount: 0,
+            hasUnknownCost: false,
+            estimatedUsageCount: 0,
+            hasEstimatedUsage: false,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            reasoningTokens: 0,
+            totalTokens: 0,
+            requestCount: 0,
+            turnCount: 0,
+            rootTraceCount: 0,
+            cacheHitRate: null,
+            cacheSavingsUsd: null,
+            costPerRequestUsd: null,
+            costPerTurnUsd: null,
+            costPerRootTraceUsd: null,
+            tokensPerRequest: null,
+            tokensPerTurn: null,
+            toolCallsPerTurn: null,
+            toolCallCount: 0,
+            latencyP50Ms: null,
+            latencyP95Ms: null,
+            avgDurationMs: null,
+            errorCount: 0,
+            abortCount: 0,
+            retryExchangeCount: 0,
+            errorRate: null,
+            abortRate: null,
+            retryRate: null,
+            directRootCostUsd: 0,
+            delegatedCostUsd: 0,
+            delegatedCostShare: null,
+            directRootTokens: 0,
+            delegatedTokens: 0,
+            delegatedTokenShare: null,
+            avgFanOut: null,
+            avgDelegationDepth: null,
+            maxDelegationDepth: 0,
+            usedRollups: false,
+          },
+          comparison: null,
+          timeSeries: [],
+          botLeaderboard: [],
+          modelLeaderboard: [],
+          causeBreakdown: [],
+          edges: [],
+          filterOptions: {
+            bots: [],
+            providers: [],
+            models: [],
+            apis: [],
+            reasoningLevels: [],
+            sources: [],
+            triggerKinds: [],
+            causeKinds: [],
+            maxDelegationDepth: 0,
+          },
+          generatedAt: nowMs,
+        }
+      }
+      return store.metrics.queryDashboard(query, {
+        recordingEnabled: botsSettings.recordAiMetrics,
+        now: nowMs,
+      })
+    },
+
+    async listMetricsTraces(query: BotMetricsTraceListQuery): Promise<BotMetricsTraceListResult> {
+      const store = tryEnsureDb()
+      if (!store) {
+        return {
+          degraded: true,
+          traces: [],
+          total: 0,
+          limit: query.limit ?? 50,
+          offset: query.offset ?? 0,
+          hasMore: false,
+        }
+      }
+      return store.metrics.listTraces(query)
+    },
+
+    async getMetricsTraceDetail(
+      traceId: string,
+      opts?: { includeHelpers?: boolean },
+    ): Promise<BotMetricsTraceDetail | null> {
+      const store = tryEnsureDb()
+      if (!store) return null
+      return store.metrics.getTraceDetail(traceId, opts)
+    },
   }
 
   if (options.toolCatalog) {
@@ -6862,6 +7382,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return null
       }
     },
+    getActiveTurnLineage(botId: string): BotTurnLineage | null {
+      const trimmed = botId.trim()
+      if (!trimmed) return null
+      const live = resolvedLive.get(trimmed)
+      if (!live || live.disposed || !live.activeLineage) return null
+      return { ...live.activeLineage }
+    },
     deliverBackgroundJobWake,
     deliverCliAgentWatchWake,
     deliverRoutineTrigger,
@@ -6986,6 +7513,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botEventCoalescer.flush()
       botEventCoalescer.clearAll()
       closed = true
+      if (metricsPruneTimer !== null) {
+        clearInterval(metricsPruneTimer)
+        metricsPruneTimer = null
+      }
       if (inboxConsumer) {
         const consumer = inboxConsumer
         inboxConsumer = null

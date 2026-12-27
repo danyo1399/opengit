@@ -17,6 +17,13 @@ import { accessSync, constants as fsConstants, createWriteStream, existsSync, pr
 import { constants as osConstants } from 'node:os'
 import path from 'node:path'
 import { toolSummary } from '../shared/agentChat'
+import {
+  createChildQueuedLineage,
+  parseBotQueuedLineage,
+  sanitizeCauseRef,
+  type BotQueuedLineage,
+  type BotTurnLineage,
+} from '../shared/botMetrics'
 import { isTerminalJobState, NonRetryableJobError, type JobChangeEvent, type JobRecord } from '../shared/jobs'
 import { effectivePiShellTool } from '../shared/settings'
 import type { AiWindowsShellTool } from '../shared/types'
@@ -73,6 +80,8 @@ export interface BotCommandJobPayload {
   cwd: string
   timeoutMs: number
   shellTool?: AiWindowsShellTool
+  /** Correlation/causation lineage captured from the registering bot turn (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 /** Compact redacted result stored in `jobs.result` for `bot.command`. */
@@ -108,6 +117,8 @@ export interface BotBackgroundWakeItem {
   error: string | null
   cancelReason: string | null
   finishedAt: number
+  /** Correlation/causation lineage propagated from the registering bot turn (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 export type DeliverBackgroundWakeOutcome =
@@ -139,6 +150,8 @@ export interface CreateBotBackgroundJobsServiceOptions {
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   /** Deliver one or more coalesced completion wakes to a bot session (reusing the bot-wake path). */
   deliverWake: (botId: string, items: readonly BotBackgroundWakeItem[]) => Promise<DeliverBackgroundWakeOutcome>
+  /** Optional snapshot of the active turn lineage for `botId` when registering a background job. */
+  getActiveTurnLineage?: (botId: string) => BotTurnLineage | null
   /** Resolve the active shell tool matching the in-turn `bash`/`powershell` tool. */
   getShellTool?: () => AiWindowsShellTool
   /** Optional platform override (defaults to `process.platform`). */
@@ -1157,6 +1170,15 @@ export function createBotBackgroundJobsService(
       parsedResult?.durationMs ??
       (record.startedAt !== null && record.finishedAt !== null ? Math.max(0, record.finishedAt - record.startedAt) : null)
 
+    const payloadLineage = parseBotQueuedLineage(record.payload.lineage)
+    const wakeLineage: BotQueuedLineage | undefined = payloadLineage
+      ? {
+          ...payloadLineage,
+          causeKind: 'background_job',
+          causeRef: sanitizeCauseRef(`job:${jobId}`),
+        }
+      : undefined
+
     const wakeItem: BotBackgroundWakeItem = {
       botId,
       botName,
@@ -1175,6 +1197,7 @@ export function createBotBackgroundJobsService(
       error: record.lastError ? redact(record.lastError) : null,
       cancelReason,
       finishedAt,
+      ...(wakeLineage ? { lineage: wakeLineage } : {}),
     }
 
     try {
@@ -1339,6 +1362,17 @@ export function createBotBackgroundJobsService(
     }
 
     const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
+    const activeParentLineage = options.getActiveTurnLineage?.(input.botId) ?? null
+    const jobLineage = activeParentLineage
+      ? createChildQueuedLineage({
+          parent: activeParentLineage,
+          parentBotId: input.botId,
+          parentBotName: input.botName,
+          causeKind: 'background_job',
+          causeRef: null,
+          now: now(),
+        })
+      : undefined
     const payload: BotCommandJobPayload = {
       botId: input.botId,
       botName: input.botName,
@@ -1346,6 +1380,7 @@ export function createBotBackgroundJobsService(
       cwd: resolvedCwd,
       timeoutMs,
       shellTool: getShellTool(),
+      ...(jobLineage ? { lineage: jobLineage } : {}),
     }
 
     try {

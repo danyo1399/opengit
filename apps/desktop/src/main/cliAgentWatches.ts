@@ -13,6 +13,13 @@
 import { findAgentById } from '../shared/agents'
 import { toolSummary } from '../shared/agentChat'
 import {
+  createChildQueuedLineage,
+  parseBotQueuedLineage,
+  sanitizeCauseRef,
+  type BotQueuedLineage,
+  type BotTurnLineage,
+} from '../shared/botMetrics'
+import {
   BOT_CLI_AGENT_WATCH_WAKE_QUEUE,
   DEFAULT_WATCH_TIMEOUT_SECONDS,
   MAX_WATCH_TIMEOUT_SECONDS,
@@ -83,6 +90,8 @@ export interface CreateCliAgentWatchServiceOptions {
   getBotContext: (botId: string) => { botId: string; botName: string; homeDir: string } | null
   /** Deliver one or more coalesced watch wakes to a bot via the durable inbox wake path. */
   deliverWake: (botId: string, items: readonly CliAgentWatchWakeItem[]) => Promise<DeliverCliAgentWatchWakeOutcome>
+  /** Optional snapshot of the active turn lineage for `botId` when registering a CLI agent watch. */
+  getActiveTurnLineage?: (botId: string) => BotTurnLineage | null
   /** Injectable clock (defaults to `Date.now`). */
   now?: () => number
   /** Coalescing delay window in ms before delivering wakes (default 150ms; 0 disables delay). */
@@ -236,6 +245,7 @@ function parseBaselineJson(raw: unknown): CliAgentWatchBaseline | null {
           ? parsed.latestTurnCompletedSeq
           : 0,
       messageCount: typeof parsed.messageCount === 'number' && Number.isFinite(parsed.messageCount) ? parsed.messageCount : 0,
+      ...(parseBotQueuedLineage(parsed.lineage) ? { lineage: parseBotQueuedLineage(parsed.lineage) } : {}),
     }
   } catch {
     return null
@@ -748,6 +758,13 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       const known = findAgentById(finalSnap.record.harnessId)
       const agentName = finalSnap.record.config?.agentName || known?.name || finalSnap.record.harnessId
       const recordingEnabled = options.cliAgents.isRecordingEnabled()
+      const watchLineage = watch.baseline?.lineage
+        ? {
+            ...watch.baseline.lineage,
+            causeKind: 'cli_agent_watch' as const,
+            causeRef: sanitizeCauseRef(`watch:${watch.id}/agent:${watch.cliAgentId}`),
+          }
+        : undefined
 
       const wakeItem: CliAgentWatchWakeItem = {
         watchId: watch.id,
@@ -784,6 +801,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         firedAt,
         recentTurnCompletions: recentTurnCompletions.map(buildTurnSummary),
         recentMessages: recentMessages.map(buildMessageExcerpt),
+        ...(watchLineage ? { lineage: watchLineage } : {}),
       }
 
       try {
@@ -1338,7 +1356,22 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         : normalizedTimeoutSeconds * 1000
     const timeoutAt = createdAt + durationMs
     const watchId = generateUuidV7(createdAt)
-    const baseline = baselineFromSnapshot(snap)
+    const activeParentLineage = options.getActiveTurnLineage?.(botId) ?? null
+    const botCtx = options.getBotContext(botId)
+    const watchLineage: BotQueuedLineage | undefined = activeParentLineage
+      ? createChildQueuedLineage({
+          parent: activeParentLineage,
+          parentBotId: botId,
+          parentBotName: botCtx?.botName ?? botId,
+          causeKind: 'cli_agent_watch',
+          causeRef: `watch:${watchId}/agent:${cliAgentId}`,
+          now: createdAt,
+        })
+      : undefined
+    const baseline: CliAgentWatchBaseline = {
+      ...baselineFromSnapshot(snap),
+      ...(watchLineage ? { lineage: watchLineage } : {}),
+    }
     const baselineJson = JSON.stringify(baseline)
 
     const currentDb = getRawDb()

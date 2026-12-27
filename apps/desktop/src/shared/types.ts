@@ -291,6 +291,11 @@ export interface BotsSettings {
    * in `bots.sqlite` and surfaced in the Bots activity log for diagnostics (defaults to `true`).
    */
   recordAiExchanges: boolean
+  /**
+   * Whether lightweight AI usage, cost, latency, and delegation metrics are recorded locally
+   * in `bots.sqlite` for the Bots Dashboard independently of full request/response capture (defaults to `true`).
+   */
+  recordAiMetrics: boolean
 }
 
 /** Opt-in experimental feature toggles; every toggle defaults to off. */
@@ -1056,6 +1061,7 @@ export type MenuAction =
   | 'activity'
   | 'jobs'
   | 'cli-sessions'
+  | 'bots-dashboard'
   | 'workflows'
   | 'launchpad'
   | 'repo-management'
@@ -1221,6 +1227,8 @@ export interface AppEvents {
   'bots:routines': BotRoutinesChangedPayload
   /** A bot's scheduled routine failed after retries were exhausted (or failed non-retryably). */
   'bots:routine-failed': BotRoutineFailureNotification
+  /** Lightweight notification emitted when bot AI usage/cost metrics or turn lineage change. */
+  'bots:metrics': { botId: string; traceId: string; turnId: string; at: number }
   /** The active profile's bot list or any bot's summary state changed. */
   'bots:list': {
     bots: BotSummary[]

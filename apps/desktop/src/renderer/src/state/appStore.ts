@@ -42,6 +42,7 @@ export type Tab =
   | { id: string; kind: 'activity' }
   | { id: string; kind: 'jobs' }
   | { id: string; kind: 'cli-sessions' }
+  | { id: string; kind: 'bots-dashboard' }
   | { id: string; kind: 'workflows' }
 
 const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
@@ -51,6 +52,7 @@ const PREFERENCES_TAB: Tab = { id: 'preferences', kind: 'preferences' }
 const ACTIVITY_TAB: Tab = { id: 'activity', kind: 'activity' }
 const JOBS_TAB: Tab = { id: 'jobs', kind: 'jobs' }
 const CLI_SESSIONS_TAB: Tab = { id: 'cli-sessions', kind: 'cli-sessions' }
+const BOTS_DASHBOARD_TAB: Tab = { id: 'bots-dashboard', kind: 'bots-dashboard' }
 const WORKFLOWS_TAB: Tab = { id: 'workflows', kind: 'workflows' }
 /** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
 const LEGACY_TABS_STORAGE_KEY = 'opengit.open-tabs'
@@ -145,6 +147,7 @@ export interface AppState {
   showActivity: () => void
   showJobs: () => void
   showCliSessions: (agentId?: string) => void
+  showBotsDashboard: () => void
   showWorkflows: () => void
   setActivityRepoPath: (repoPath: string | null) => void
   goHome: () => void
@@ -883,6 +886,14 @@ export const useApp = create<AppState>()((set, get) => ({
     set((state) => ({
       tabs: state.tabs.some((tab) => tab.id === JOBS_TAB.id) ? state.tabs : [...state.tabs, JOBS_TAB],
       activeTabId: JOBS_TAB.id,
+    })),
+
+  showBotsDashboard: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === BOTS_DASHBOARD_TAB.id)
+        ? state.tabs
+        : [...state.tabs, BOTS_DASHBOARD_TAB],
+      activeTabId: BOTS_DASHBOARD_TAB.id,
     })),
 
   showCliSessions: (agentId) => {

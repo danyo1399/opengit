@@ -38,6 +38,7 @@ import type {
   SessionMcpConfig,
 } from './aiBackend'
 import type { BotAiExchangeAttempt, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
+import type { BotTurnLineage, ModelPricingRates } from '../shared/botMetrics'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createMcpCliAdapter } from './mcpCli'
@@ -291,6 +292,18 @@ function builtinModelToConfig(model: RawModelLike, baseUrl?: string): NonNullabl
     maxTokens: model.maxTokens ?? 16_384,
     cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
+}
+
+function extractModelPricing(model: RawModelLike | undefined | null): ModelPricingRates | null {
+  if (!model?.cost) return null
+  const input = typeof model.cost.input === 'number' && Number.isFinite(model.cost.input) && model.cost.input >= 0 ? model.cost.input : 0
+  const output = typeof model.cost.output === 'number' && Number.isFinite(model.cost.output) && model.cost.output >= 0 ? model.cost.output : 0
+  const cacheRead = typeof model.cost.cacheRead === 'number' && Number.isFinite(model.cost.cacheRead) && model.cost.cacheRead >= 0 ? model.cost.cacheRead : 0
+  const cacheWrite = typeof model.cost.cacheWrite === 'number' && Number.isFinite(model.cost.cacheWrite) && model.cost.cacheWrite >= 0 ? model.cost.cacheWrite : 0
+  if (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0) {
+    return { input, output, cacheRead, cacheWrite }
+  }
+  return null
 }
 
 function safeTraceClone(value: unknown): unknown {
@@ -859,6 +872,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       ? [{ type: 'text' as const, text: req.prompt }, ...req.images]
       : req.prompt
     const trace = req.trace && req.trace.sink.isEnabled?.() !== false ? req.trace : undefined
+    const completeModelPricing = extractModelPricing(rawModel)
+    const completeActiveLineage = trace?.sink.getActiveLineage?.() ?? null
     const canonicalContext = trace
       ? safeTraceClone({
           systemPrompt: req.system,
@@ -927,6 +942,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           providerPayload,
           response: null,
           error: errMsg,
+          activeLineage: completeActiveLineage,
+          modelPricing: completeModelPricing,
           ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
         })
       }
@@ -954,6 +971,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           providerPayload,
           response: safeTraceClone(assistant),
           error: null,
+          activeLineage: completeActiveLineage,
+          modelPricing: completeModelPricing,
           ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
         })
       }
@@ -979,6 +998,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           providerPayload,
           response: safeTraceClone(assistant),
           error: errMsg,
+          activeLineage: completeActiveLineage,
+          modelPricing: completeModelPricing,
           ...(trace.imageLabels?.length ? { imageLabels: trace.imageLabels } : {}),
         })
       }
@@ -1217,6 +1238,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       reasoningLevel: string | null
       promptFingerprint?: string
       activeOrigin?: MessageOrigin | null
+      activeLineage?: BotTurnLineage | null
+      modelPricing?: ModelPricingRates | null
     }
     interface HeldTraceCandidate {
       exchange: PendingTraceExchange
@@ -1236,7 +1259,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       api: string | null
       reasoningLevel: string | null
       sessionId: string | null
-    } = () => ({ provider: null, model: null, api: null, reasoningLevel: null, sessionId: sessionOptions.sessionId ?? null })
+      modelPricing: ModelPricingRates | null
+    } = () => ({ provider: null, model: null, api: null, reasoningLevel: null, sessionId: sessionOptions.sessionId ?? null, modelPricing: null })
 
     const traceEnabled = (): boolean => Boolean(traceSink && traceSink.isEnabled?.() !== false)
 
@@ -1272,6 +1296,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         response,
         error,
         ...(exchange.activeOrigin !== undefined ? { activeOrigin: exchange.activeOrigin } : {}),
+        ...(exchange.activeLineage !== undefined ? { activeLineage: exchange.activeLineage } : {}),
+        modelPricing: exchange.modelPricing ?? meta.modelPricing ?? null,
       })
     }
 
@@ -1310,6 +1336,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       } catch {
         activeOrigin = null
       }
+      let activeLineage: BotTurnLineage | null = null
+      try {
+        activeLineage = traceSink?.getActiveLineage?.() ?? null
+      } catch {
+        activeLineage = null
+      }
       const created: PendingTraceExchange = {
         source: 'chat',
         startedAt: Date.now(),
@@ -1321,6 +1353,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         api: meta.api,
         reasoningLevel: meta.reasoningLevel,
         activeOrigin,
+        activeLineage,
+        modelPricing: meta.modelPricing,
       }
       pendingChatExchange = created
       return created
@@ -1526,6 +1560,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           api: m?.api ?? null,
           reasoningLevel: (agent.thinkingLevel as string | undefined) ?? null,
           sessionId: sessionManager.getSessionId() ?? sessionOptions.sessionId ?? null,
+          modelPricing: extractModelPricing(m),
         }
       }
 
@@ -1608,6 +1643,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           pendingCompactionCandidate = null
         } else {
           flushHeldCompactionCandidate()
+          let activeLineage: BotTurnLineage | null = null
+          try {
+            activeLineage = traceSink?.getActiveLineage?.() ?? null
+          } catch {
+            activeLineage = null
+          }
           exchange = {
             source: 'compaction',
             startedAt: Date.now(),
@@ -1621,6 +1662,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
               (typeof streamOptions?.reasoning === 'string' ? streamOptions.reasoning : null) ??
               ((agent.thinkingLevel as string | undefined) ?? null),
             promptFingerprint,
+            activeLineage,
+            modelPricing: extractModelPricing(modelLike),
           }
         }
 

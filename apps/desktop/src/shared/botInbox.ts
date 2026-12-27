@@ -18,6 +18,7 @@ import type {
   MessageQuote,
 } from './agentChat'
 import { CLI_AGENT_WATCH_ORIGIN_SOURCE, type CliAgentWatchWakeItem } from './cliAgentWatches'
+import type { BotQueuedLineage } from './botMetrics'
 
 /** Durable queue name in `opengit.sqlite` (`queue_messages.queue`). */
 export const BOT_INBOX_QUEUE_NAME = 'bot.inbox'
@@ -96,6 +97,8 @@ export interface BotInboxBackgroundWakeItem {
   error: string | null
   cancelReason: string | null
   finishedAt: number
+  /** Correlation/causation lineage captured from the registering bot turn (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 /**
@@ -119,6 +122,8 @@ export interface BotInboxItem {
   backgroundJobCompletions?: BotInboxBackgroundWakeItem[]
   /** Coalesced CLI agent watch wake events when `kind === 'cli-agent-watch'`. */
   cliAgentWatchEvents?: CliAgentWatchWakeItem[]
+  /** Correlation/causation lineage preserved across durable inbox queuing and restarts (metrics metadata only). */
+  lineage?: BotQueuedLineage
   /** Epoch ms when the prompt was durably enqueued. */
   createdAt: number
   /** True while actively promoted via Steer and awaiting backend `steer_delivered`. */

@@ -1,5 +1,5 @@
 import type { MouseEvent } from 'react'
-import { Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
+import { BarChart3, Database, Folder, FolderTree, Layers, Menu, Plus, Rocket, Settings, SquareTerminal, Workflow, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
 import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
@@ -17,7 +17,7 @@ import { UpdateButton } from './UpdateButton'
 import { triggerUpdateAction } from '@renderer/state/actions/updater'
 import { IconButton } from '@renderer/ui/Button'
 
-type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' } | { kind: 'jobs' } | { kind: 'cli-sessions' } | { kind: 'workflows' } | { kind: 'database' }>
+type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' } | { kind: 'jobs' } | { kind: 'cli-sessions' } | { kind: 'bots-dashboard' } | { kind: 'workflows' } | { kind: 'database' }>
 
 /** The app's mark: a stylised branch. */
 export function AppLogo({ size = 24 }: { size?: number }) {
@@ -47,11 +47,13 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
           ? 'Database'
           : tab.kind === 'jobs'
             ? 'Background jobs'
-            : tab.kind === 'cli-sessions'
-              ? 'CLI Sessions'
-              : tab.kind === 'workflows'
-                ? 'Workflows'
-                : 'Activity log'
+            : tab.kind === 'bots-dashboard'
+              ? 'Bots Dashboard'
+              : tab.kind === 'cli-sessions'
+                ? 'CLI Sessions'
+                : tab.kind === 'workflows'
+                  ? 'Workflows'
+                  : 'Activity log'
 
   const onContext = (event: MouseEvent) => {
     const closeItem: MenuItem = { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }
@@ -90,6 +92,8 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
         <Database className="og-tab__icon" aria-hidden />
       ) : tab.kind === 'jobs' ? (
         <Layers className="og-tab__icon" aria-hidden />
+      ) : tab.kind === 'bots-dashboard' ? (
+        <BarChart3 className="og-tab__icon" aria-hidden />
       ) : tab.kind === 'cli-sessions' ? (
         <SquareTerminal className="og-tab__icon" aria-hidden />
       ) : tab.kind === 'workflows' ? (
@@ -175,6 +179,7 @@ export function TabBar() {
       { type: 'separator' },
       { label: 'Repository Management', onSelect: showRepoManagement },
       { label: 'Launchpad', shortcut: shortcutLabel('Mod+Shift+L', platform()), onSelect: showLaunchpad },
+      { label: 'Bots Dashboard', onSelect: () => app.showBotsDashboard() },
       { label: 'CLI Sessions', onSelect: () => app.showCliSessions() },
       { label: 'Database', onSelect: showDatabase },
       { label: 'Preferences…', shortcut: shortcutLabel('Mod+,', platform()), onSelect: () => app.showPreferences() },
@@ -224,7 +229,7 @@ export function TabBar() {
         <span className="og-tab__label">Launchpad</span>
       </button>
       {tabs
-        .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity' || tab.kind === 'jobs' || tab.kind === 'cli-sessions' || tab.kind === 'workflows' || tab.kind === 'database')
+        .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity' || tab.kind === 'jobs' || tab.kind === 'cli-sessions' || tab.kind === 'bots-dashboard' || tab.kind === 'workflows' || tab.kind === 'database')
         .map((tab) => (
           <RepoTab key={tab.id} tab={tab} active={tab.id === activeId} busy={tab.kind === 'repo' && Boolean(busy[tab.repoPath])} />
         ))}

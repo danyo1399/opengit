@@ -591,6 +591,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       hasPendingRoutineRun: (runId) => bots.hasPendingRoutineRun(runId),
       cancelQueuedRoutinePrompts: (botId, routineId) => bots.cancelQueuedRoutinePrompts(botId, routineId),
       getBotName: (botId) => bots.getBotContext(botId)?.botName ?? null,
+      getActiveTurnLineage: (botId) => bots.getActiveTurnLineage(botId),
     },
     getTimezone: () => bots.getUserContext().timezone,
     eventBus: events,
@@ -607,6 +608,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     queues,
     getBotContext: (botId) => bots.getBotContext(botId),
     deliverWake: (botId, items) => bots.deliverBackgroundJobWake(botId, items),
+    getActiveTurnLineage: (botId) => bots.getActiveTurnLineage(botId),
     getShellTool: () => bots.getActiveShellTool(),
   })
   botBackgroundJobsRef = botBackgroundJobs
@@ -624,6 +626,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     runtime: cliAgentRuntime,
     getBotContext: (botId) => bots.getBotContext(botId),
     deliverWake: (botId, items) => bots.deliverCliAgentWatchWake(botId, items),
+    getActiveTurnLineage: (botId) => bots.getActiveTurnLineage(botId),
   })
   cliAgentWatchesRef = cliAgentWatches
   cliAgentWatches.registerTools(toolCatalog)

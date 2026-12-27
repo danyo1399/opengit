@@ -3068,6 +3068,13 @@ function BotsSection() {
             testId="bots-record-ai-exchanges"
             onChange={(recordAiExchanges) => void update({ bots: { recordAiExchanges } })}
           />
+          <SwitchRow
+            label="Record AI usage and cost metrics"
+            hint="Enabled by default: lightweight token, cost, latency, and delegation lineage metrics are recorded locally for the Bots Dashboard (90 days raw, 2 years rollups; no prompts, tool outputs, or secrets), independent of full request/response capture. Turning this off stops new metric recording without deleting existing metrics."
+            value={bots.recordAiMetrics}
+            testId="bots-record-ai-metrics"
+            onChange={(recordAiMetrics) => void update({ bots: { recordAiMetrics } })}
+          />
         </Group>
       ),
     },

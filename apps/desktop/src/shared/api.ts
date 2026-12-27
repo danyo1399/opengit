@@ -9,6 +9,13 @@ import type {
   UpdateRoutinePatch,
 } from './routines'
 import type {
+  BotMetricsDashboardData,
+  BotMetricsQuery,
+  BotMetricsTraceDetail,
+  BotMetricsTraceListQuery,
+  BotMetricsTraceListResult,
+} from './botMetrics'
+import type {
   AddWorktreeOptions,
   BlameLine,
   Branch,
@@ -1153,6 +1160,15 @@ export interface BotsApi {
   deleteRoutine(botId: string, routineId: string): Promise<boolean>
   /** Trigger an immediate manual run of a scheduled routine (does not shift schedule or auto-retry). */
   runRoutineNow(botId: string, routineId: string): Promise<{ routine: BotRoutine; run: BotRoutineRun }>
+  /** Query aggregated AI usage, cost, efficiency, delegation, and comparison metrics for the Bots Dashboard. */
+  getMetricsDashboard(query: BotMetricsQuery): Promise<BotMetricsDashboardData>
+  /** List root traces matching dashboard filters for the Causation Explorer. */
+  listMetricsTraces(query: BotMetricsTraceListQuery): Promise<BotMetricsTraceListResult>
+  /** Fetch one root trace's full turn tree (direct + inclusive totals, causation links, and retained exchange refs). */
+  getMetricsTraceDetail(
+    traceId: string,
+    options?: { includeHelpers?: boolean },
+  ): Promise<BotMetricsTraceDetail | null>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

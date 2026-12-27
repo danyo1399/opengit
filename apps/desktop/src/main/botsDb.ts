@@ -98,8 +98,10 @@ import {
   type RoutineScheduleKind,
   type RoutineTriggerKind,
 } from '../shared/routines'
+import { parseBotQueuedLineage, type BotQueuedLineage } from '../shared/botMetrics'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
+import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
 import {
   configureSqliteConnection,
@@ -281,9 +283,11 @@ export interface InsertBotAiExchangeInput {
   requestEstTokens: number
   responseEstTokens: number
   triggerJson?: string | null
+  traceId?: string | null
+  turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 21
+export const BOTS_SCHEMA_VERSION = 22
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -344,6 +348,8 @@ function rowToRoutineRun(row: Record<string, unknown>): BotRoutineRun {
     error: typeof row.error === 'string' ? row.error : null,
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at === null || row.finished_at === undefined ? null : Number(row.finished_at),
+    traceId: typeof row.trace_id === 'string' && row.trace_id.trim() ? row.trace_id.trim() : null,
+    lineage: parseBotQueuedLineage(row.lineage_json) ?? null,
   }
 }
 
@@ -905,6 +911,7 @@ export interface HydratedTranscriptPage {
 
 export interface BotsDb {
   readonly filePath: string
+  readonly metrics: BotMetricsStore
   getJournalMode(): string
   getSchemaVersion(): number
   listBots(): BotRecord[]
@@ -1108,6 +1115,8 @@ export interface BotsDb {
     error?: string | null
     startedAt: number
     finishedAt?: number | null
+    traceId?: string | null
+    lineage?: BotQueuedLineage | null
   }): BotRoutineRun
   getRoutineRun(runId: string): BotRoutineRun | null
   getRoutineRunByOccurrence(routineId: string, scheduledFor: number, attempt: number): BotRoutineRun | null
@@ -1760,6 +1769,207 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 22,
+    description:
+      'Add AI usage/cost metrics, turn/trace correlation lineage tables, rollups, and nullable trace linkage columns',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_traces (
+          trace_id              TEXT PRIMARY KEY,
+          root_turn_id          TEXT,
+          root_bot_id           TEXT NOT NULL,
+          root_bot_name         TEXT NOT NULL DEFAULT '',
+          trigger_kind          TEXT NOT NULL,
+          root_cause_kind       TEXT NOT NULL,
+          root_cause_ref        TEXT,
+          started_at            INTEGER NOT NULL,
+          finished_at           INTEGER,
+          status                TEXT NOT NULL DEFAULT 'running',
+          turn_count            INTEGER NOT NULL DEFAULT 0,
+          max_depth             INTEGER NOT NULL DEFAULT 0,
+          exchange_count        INTEGER NOT NULL DEFAULT 0,
+          tool_call_count       INTEGER NOT NULL DEFAULT 0,
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+          total_tokens          INTEGER NOT NULL DEFAULT 0,
+          known_cost_usd        REAL NOT NULL DEFAULT 0,
+          unknown_cost_count    INTEGER NOT NULL DEFAULT 0,
+          estimated_usage_count INTEGER NOT NULL DEFAULT 0,
+          created_at            INTEGER NOT NULL,
+          updated_at            INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_traces_started
+          ON bot_traces(started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_traces_root_bot_started
+          ON bot_traces(root_bot_id, started_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_turns (
+          turn_id               TEXT PRIMARY KEY,
+          trace_id              TEXT NOT NULL,
+          parent_turn_id        TEXT,
+          parent_bot_id         TEXT,
+          parent_bot_name       TEXT,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          cause_kind            TEXT NOT NULL,
+          cause_ref             TEXT,
+          trigger_kind          TEXT NOT NULL,
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          started_at            INTEGER NOT NULL,
+          finished_at           INTEGER,
+          duration_ms           INTEGER NOT NULL DEFAULT 0,
+          status                TEXT NOT NULL DEFAULT 'running',
+          steer_count           INTEGER NOT NULL DEFAULT 0,
+          tool_call_count       INTEGER NOT NULL DEFAULT 0,
+          exchange_count        INTEGER NOT NULL DEFAULT 0,
+          error_count           INTEGER NOT NULL DEFAULT 0,
+          retry_attempt_count   INTEGER NOT NULL DEFAULT 0,
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+          total_tokens          INTEGER NOT NULL DEFAULT 0,
+          input_cost_usd        REAL,
+          output_cost_usd       REAL,
+          cache_read_cost_usd   REAL,
+          cache_write_cost_usd  REAL,
+          total_cost_usd        REAL,
+          known_cost_usd        REAL NOT NULL DEFAULT 0,
+          unknown_cost_count    INTEGER NOT NULL DEFAULT 0,
+          estimated_usage_count INTEGER NOT NULL DEFAULT 0,
+          error_category        TEXT,
+          error_message         TEXT,
+          created_at            INTEGER NOT NULL,
+          updated_at            INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_turns_bot_created
+          ON bot_turns(bot_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_turns_trace
+          ON bot_turns(trace_id, started_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_bot_turns_parent
+          ON bot_turns(parent_turn_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_turns_created
+          ON bot_turns(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_ai_exchange_metrics (
+          exchange_id           TEXT PRIMARY KEY,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          trace_id              TEXT NOT NULL,
+          turn_id               TEXT NOT NULL,
+          parent_turn_id        TEXT,
+          parent_bot_id         TEXT,
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          source                TEXT NOT NULL,
+          provider              TEXT,
+          model                 TEXT,
+          api                   TEXT,
+          reasoning_level       TEXT,
+          status                TEXT NOT NULL,
+          created_at            INTEGER NOT NULL,
+          completed_at          INTEGER NOT NULL,
+          duration_ms           INTEGER NOT NULL DEFAULT 0,
+          http_attempt_count    INTEGER NOT NULL DEFAULT 1,
+          message_count         INTEGER NOT NULL DEFAULT 0,
+          tool_count            INTEGER NOT NULL DEFAULT 0,
+          error_category        TEXT,
+          error_message         TEXT,
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+          total_tokens          INTEGER NOT NULL DEFAULT 0,
+          usage_source          TEXT NOT NULL CHECK (usage_source IN ('provider', 'estimated', 'partial')),
+          input_cost_usd        REAL,
+          output_cost_usd       REAL,
+          cache_read_cost_usd   REAL,
+          cache_write_cost_usd  REAL,
+          total_cost_usd        REAL,
+          cost_source           TEXT NOT NULL CHECK (cost_source IN ('provider', 'model_price', 'unknown')),
+          currency              TEXT NOT NULL DEFAULT 'USD'
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_bot_created
+          ON bot_ai_exchange_metrics(bot_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_trace
+          ON bot_ai_exchange_metrics(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_turn
+          ON bot_ai_exchange_metrics(turn_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_model
+          ON bot_ai_exchange_metrics(model);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_created
+          ON bot_ai_exchange_metrics(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bot_metrics_rollups (
+          granularity           TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
+          bucket_start          INTEGER NOT NULL,
+          bot_id                TEXT NOT NULL,
+          bot_name              TEXT NOT NULL DEFAULT '',
+          provider              TEXT NOT NULL DEFAULT '',
+          model                 TEXT NOT NULL DEFAULT '',
+          api                   TEXT NOT NULL DEFAULT '',
+          reasoning_level       TEXT NOT NULL DEFAULT '',
+          source                TEXT NOT NULL DEFAULT 'chat',
+          trigger_kind          TEXT NOT NULL DEFAULT 'user',
+          cause_kind            TEXT NOT NULL DEFAULT 'user_prompt',
+          delegation_depth      INTEGER NOT NULL DEFAULT 0,
+          parent_bot_id         TEXT NOT NULL DEFAULT '',
+          exchange_count        INTEGER NOT NULL DEFAULT 0,
+          ok_count              INTEGER NOT NULL DEFAULT 0,
+          error_count           INTEGER NOT NULL DEFAULT 0,
+          aborted_count         INTEGER NOT NULL DEFAULT 0,
+          retry_exchange_count  INTEGER NOT NULL DEFAULT 0,
+          http_attempt_sum      INTEGER NOT NULL DEFAULT 0,
+          duration_ms_sum       INTEGER NOT NULL DEFAULT 0,
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+          total_tokens          INTEGER NOT NULL DEFAULT 0,
+          estimated_usage_count INTEGER NOT NULL DEFAULT 0,
+          known_cost_usd        REAL NOT NULL DEFAULT 0,
+          input_cost_usd        REAL NOT NULL DEFAULT 0,
+          output_cost_usd       REAL NOT NULL DEFAULT 0,
+          cache_read_cost_usd   REAL NOT NULL DEFAULT 0,
+          cache_write_cost_usd  REAL NOT NULL DEFAULT 0,
+          unknown_cost_count    INTEGER NOT NULL DEFAULT 0,
+          updated_at            INTEGER NOT NULL,
+          PRIMARY KEY (
+            granularity, bucket_start, bot_id, provider, model, api,
+            reasoning_level, source, trigger_kind, cause_kind, delegation_depth, parent_bot_id
+          )
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_rollups_gran_bucket
+          ON bot_metrics_rollups(granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_rollups_bot_bucket
+          ON bot_metrics_rollups(bot_id, granularity, bucket_start DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_metrics_rollups_model
+          ON bot_metrics_rollups(model);
+      `)
+      if (!hasColumn(db, 'bot_ai_exchanges', 'trace_id')) {
+        db.exec('ALTER TABLE bot_ai_exchanges ADD COLUMN trace_id TEXT;')
+      }
+      if (!hasColumn(db, 'bot_ai_exchanges', 'turn_id')) {
+        db.exec('ALTER TABLE bot_ai_exchanges ADD COLUMN turn_id TEXT;')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_bot_ai_exchanges_trace ON bot_ai_exchanges(trace_id);')
+      db.exec('CREATE INDEX IF NOT EXISTS idx_bot_ai_exchanges_turn ON bot_ai_exchanges(turn_id);')
+      if (!hasColumn(db, 'bot_routine_runs', 'trace_id')) {
+        db.exec('ALTER TABLE bot_routine_runs ADD COLUMN trace_id TEXT;')
+      }
+      if (!hasColumn(db, 'bot_routine_runs', 'lineage_json')) {
+        db.exec('ALTER TABLE bot_routine_runs ADD COLUMN lineage_json TEXT;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -1806,6 +2016,7 @@ export interface OpenBotsDbOptions {
 
 /** Wrap an already configured and migrated `SqliteDatabase` into a `BotsDb` handle. */
 export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb {
+  const metrics = createBotMetricsStore(db)
 
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
@@ -1902,8 +2113,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertRoutineRun = db.prepare(`
     INSERT INTO bot_routine_runs (
       id, routine_id, scheduled_for, attempt, max_attempts, status, trigger_kind,
-      retryable, summary, error, started_at, finished_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      retryable, summary, error, started_at, finished_at, trace_id, lineage_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetRoutineRun = db.prepare('SELECT * FROM bot_routine_runs WHERE id = ?')
   const stmtGetRoutineRunByOccurrence = db.prepare(
@@ -2233,8 +2444,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       status, created_at, completed_at, duration_ms, http_statuses_json,
       canonical_context_json, provider_payload_json, response_json, error,
       message_count, tool_count, request_chars, response_chars,
-      request_est_tokens, response_est_tokens, trigger_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      request_est_tokens, response_est_tokens, trigger_json, trace_id, turn_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetAiExchange = db.prepare(`
     SELECT
@@ -2393,6 +2604,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
 
   return {
     filePath,
+    metrics,
     getJournalMode() {
       const row = db.prepare('PRAGMA journal_mode').get()
       return String(row?.journal_mode ?? '').toLowerCase()
@@ -3890,6 +4102,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           Math.max(0, Math.floor(input.requestEstTokens)),
           Math.max(0, Math.floor(input.responseEstTokens)),
           input.triggerJson ?? null,
+          input.traceId?.trim() || null,
+          input.turnId?.trim() || null,
         )
         pruneAiExchangesInTx({
           botId: input.botId,
@@ -4052,6 +4266,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         input.error ?? null,
         Math.floor(input.startedAt),
         input.finishedAt === undefined || input.finishedAt === null ? null : Math.floor(input.finishedAt),
+        input.traceId?.trim() || input.lineage?.traceId?.trim() || null,
+        input.lineage ? JSON.stringify(input.lineage) : null,
       )
       const row = stmtGetRoutineRun.get(input.id)
       if (!row) throw new Error(`Failed to load created routine run ${input.id}`)

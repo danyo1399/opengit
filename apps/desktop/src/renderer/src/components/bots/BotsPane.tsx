@@ -19,6 +19,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BarChart3,
   Bell,
   BookOpen,
   BotMessageSquare,
@@ -1250,6 +1251,14 @@ export function BotListView({ onClose }: { onClose: () => void }) {
           Bots
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={BarChart3}
+            label="Bots Dashboard"
+            tip="Bots Dashboard"
+            size="sm"
+            onClick={() => useApp.getState().showBotsDashboard()}
+            data-testid="bots-open-dashboard"
+          />
           <IconButton
             icon={FolderPlus}
             label="New section"

@@ -325,7 +325,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(21)
+    expect(BOTS_SCHEMA_VERSION).toBe(22)
 
     const now = 1_750_000_000_000
     db.insertBot({
@@ -1392,7 +1392,7 @@ describe('Bot AI exchange inspector UI and activity summary rendering', () => {
     // Open with openBotsDb -> migrates v20 -> v21
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(21)
+    expect(db.getSchemaVersion()).toBe(22)
 
     // Legacy row has null persisted trigger, and inspector falls back cleanly
     const legacy = db.getAiExchange('legacy-ex-1')

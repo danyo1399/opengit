@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import type { MessageOrigin } from '../shared/agentChat'
 import {
+  createChildQueuedLineage,
+  parseBotQueuedLineage,
+  sanitizeCauseRef,
+  type BotQueuedLineage,
+  type BotTurnLineage,
+} from '../shared/botMetrics'
+import { generateUuidV7 } from '../shared/uuid'
+import {
   MAX_ROUTINES_PER_BOT,
   ROUTINE_MAX_ATTEMPTS,
   ROUTINE_RETRY_BACKOFF_MS,
@@ -58,6 +66,8 @@ export interface RoutineFireJobPayload {
   retryOfRunId?: string | null
   previousError?: string | null
   previousSummary?: string | null
+  /** Correlation/causation lineage preserved across routine retries (metrics metadata only). */
+  lineage?: BotQueuedLineage | null
 }
 
 export interface RoutineTriggerDispatchInput {
@@ -71,6 +81,8 @@ export interface RoutineTriggerDispatchInput {
   scheduledFor?: number
   triggerKind?: RoutineTriggerKind
   scheduleRevisionAtStart?: number
+  /** Correlation/causation lineage for this routine run (metrics metadata only). */
+  lineage?: BotQueuedLineage
 }
 
 export type RoutineTriggerDispatchResult =
@@ -92,6 +104,8 @@ export interface RoutineBotBridge {
   /** Cancel any still-queued durable inbox triggers for a deleted routine. */
   cancelQueuedRoutinePrompts?(botId: string, routineId: string): void
   getBotName?(botId: string): string | null
+  /** Optional snapshot of active turn lineage when a bot manually invokes `run_routine_now`. */
+  getActiveTurnLineage?(botId: string): BotTurnLineage | null
 }
 
 export interface CreateRoutineServiceOptions {
@@ -275,6 +289,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       retryOfRunId?: string | null
       previousError?: string | null
       previousSummary?: string | null
+      lineage?: BotQueuedLineage | null
     },
   ): void => {
     const payload: RoutineFireJobPayload = {
@@ -287,6 +302,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       ...(params.retryOfRunId ? { retryOfRunId: params.retryOfRunId } : {}),
       ...(params.previousError ? { previousError: params.previousError } : {}),
       ...(params.previousSummary ? { previousSummary: params.previousSummary } : {}),
+      ...(params.lineage ? { lineage: params.lineage } : {}),
     }
     const db = options.getDb()
     const resolvedBotName = options.bots.getBotName?.(routine.botId) ?? db?.getBot(routine.botId)?.name ?? undefined
@@ -370,12 +386,34 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       triggerKind: RoutineTriggerKind
       previousError?: string | null
       previousSummary?: string | null
+      lineage?: BotQueuedLineage | null
     },
   ): Promise<{ run: BotRoutineRun; dispatched: boolean }> => {
     const timezone = currentTimezone()
     const humanSchedule = formatRoutineSchedule(routine, timezone)
     const runId = `run-${randomUUID()}`
     const startedAt = now()
+    const botName = getBotName(db, routine.botId)
+    const causeRef = sanitizeCauseRef(`routine:${routine.id}/run:${runId}`)
+    const incomingLineage = parseBotQueuedLineage(params.lineage)
+    const runLineage: BotQueuedLineage = incomingLineage
+      ? {
+          ...incomingLineage,
+          causeKind: 'routine',
+          causeRef,
+        }
+      : {
+          traceId: generateUuidV7(startedAt),
+          parentTurnId: null,
+          parentBotId: null,
+          parentBotName: null,
+          causeKind: 'routine',
+          causeRef,
+          triggerKind: params.triggerKind === 'manual' ? 'user' : 'routine',
+          delegationDepth: 0,
+          rootBotId: routine.botId,
+          rootBotName: botName,
+        }
 
     const run = db.createRoutineRun({
       id: runId,
@@ -390,6 +428,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       error: null,
       startedAt,
       finishedAt: null,
+      traceId: runLineage.traceId,
+      lineage: runLineage,
     })
 
     inFlightRuns.set(run.id, {
@@ -445,6 +485,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       scheduledFor: run.scheduledFor,
       triggerKind: run.triggerKind,
       scheduleRevisionAtStart: routine.scheduleRevision,
+      lineage: runLineage,
     })
 
     if (result.status !== 'dispatched' && result.status !== 'queued') {
@@ -613,6 +654,20 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             nextRunAt: retryAt,
             updatedAt: finishedAt,
           }) ?? refreshed
+        const retryLineage: BotQueuedLineage | null =
+          run.lineage ??
+          (run.traceId
+            ? {
+                traceId: run.traceId,
+                parentTurnId: null,
+                causeKind: 'routine',
+                causeRef: sanitizeCauseRef(`routine:${refreshed.id}/retry-of:${run.id}`),
+                triggerKind: 'routine',
+                delegationDepth: 0,
+                rootBotId: refreshed.botId,
+                rootBotName: getBotName(db, refreshed.botId),
+              }
+            : null)
         upsertFireJob(updated, {
           runAt: retryAt,
           scheduledFor: retryAt,
@@ -621,6 +676,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           retryOfRunId: run.id,
           previousError: finalError,
           previousSummary: finalSummary,
+          lineage: retryLineage,
         })
       } else {
         emitFailureNotification(db, refreshed, updatedRun, finalError ?? 'Routine failed', finalSummary)
@@ -746,6 +802,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           triggerKind: effectiveTriggerKind,
           previousError: payload.previousError,
           previousSummary: payload.previousSummary,
+          lineage: payload.lineage ?? null,
         })
 
         return { runId: run.id, status: run.status }
@@ -820,6 +877,20 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             nextRunAt: retryAt,
             updatedAt: nowMs,
           }) ?? routine
+        const retryLineage: BotQueuedLineage | null =
+          run.lineage ??
+          (run.traceId
+            ? {
+                traceId: run.traceId,
+                parentTurnId: null,
+                causeKind: 'routine',
+                causeRef: sanitizeCauseRef(`routine:${routine.id}/retry-of:${run.id}`),
+                triggerKind: 'routine',
+                delegationDepth: 0,
+                rootBotId: routine.botId,
+                rootBotName: getBotName(db, routine.botId),
+              }
+            : null)
         upsertFireJob(updated, {
           runAt: retryAt,
           scheduledFor: retryAt,
@@ -828,6 +899,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           retryOfRunId: run.id,
           previousError: 'interrupted',
           previousSummary: run.summary,
+          lineage: retryLineage,
         })
         retryScheduledRoutines.add(routine.id)
       } else if (isRoutineRunnable(routine)) {
@@ -1316,10 +1388,24 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       recordUserRoutineActivity(botId, 'Routine run now', existing.name)
     }
 
+    const activeCallerLineage = actor === 'bot' ? options.bots.getActiveTurnLineage?.(botId) ?? null : null
+    const manualLineage =
+      actor === 'bot' && activeCallerLineage
+        ? createChildQueuedLineage({
+            parent: activeCallerLineage,
+            parentBotId: botId,
+            parentBotName: getBotName(db, botId),
+            causeKind: 'routine',
+            causeRef: `routine:${existing.id}`,
+            now: nowMs,
+          })
+        : null
+
     const { run } = await dispatchRoutineRun(db, existing, {
       scheduledFor,
       attempt: 1,
       triggerKind: 'manual',
+      lineage: manualLineage,
     })
     const refreshed = db.getRoutine(existing.id) ?? existing
     return {

@@ -16,6 +16,7 @@ import type {
   BotAiExchangeSource,
   BotAiExchangeStatus,
 } from '../shared/botAiExchanges'
+import type { BotTurnLineage, ModelPricingRates } from '../shared/botMetrics'
 import type { BotCompactionResult } from '../shared/bots'
 import type { McpServerConfig } from '../shared/mcp'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
@@ -40,14 +41,20 @@ export interface AiExchangeCaptureRecord {
   imageLabels?: readonly string[]
   /** Active turn origin snapshotted when the chat request started (user/bot/system). */
   activeOrigin?: MessageOrigin | null
+  /** Active turn correlation/causation lineage snapshotted when the request started. */
+  activeLineage?: BotTurnLineage | null
+  /** Known model catalog pricing rates (USD per 1M tokens), or null for unpriced/custom models. */
+  modelPricing?: ModelPricingRates | null
 }
 
 /** Optional read-only sink observing bot AI provider exchanges without altering requests or responses. */
 export interface AiExchangeTraceSink {
-  /** Return false to skip capturing new exchanges (e.g. when disabled in preferences). */
+  /** Return false to skip capturing new exchanges (e.g. when both full capture and metrics are disabled). */
   isEnabled?: () => boolean
   /** Snapshot the active turn origin when a chat request begins. */
   getActiveOrigin?: () => MessageOrigin | undefined
+  /** Snapshot the active turn lineage when a chat or helper request begins. */
+  getActiveLineage?: () => BotTurnLineage | null | undefined
   /** Persist/record one completed logical exchange. Must never throw. */
   recordExchange: (record: AiExchangeCaptureRecord) => void | Promise<void>
 }
