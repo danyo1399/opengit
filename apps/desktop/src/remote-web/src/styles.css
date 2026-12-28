@@ -1276,6 +1276,9 @@ body,
 }
 
 .rw-controls-bar {
+  position: relative;
+  z-index: 2;
+  isolation: isolate;
   flex: none;
   display: flex;
   align-items: center;
@@ -1303,6 +1306,9 @@ body,
   display: flex;
   flex-direction: column;
   position: relative;
+  z-index: 0;
+  overflow: hidden;
+  contain: paint;
 }
 
 /* Pinned bar & search */
@@ -1450,6 +1456,8 @@ body,
   position: relative;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  contain: paint;
 }
 
 .rw-transcript {
@@ -1462,7 +1470,6 @@ body,
   display: flex;
   flex-direction: column;
   gap: 10px;
-  -webkit-overflow-scrolling: touch;
 }
 
 .rw-transcript > * {

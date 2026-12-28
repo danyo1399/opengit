@@ -655,13 +655,15 @@ export interface SpacerStyleTarget {
   style: {
     setProperty: (property: string, value: string | null) => void
     removeProperty?: (property: string) => void
+    cssText?: string
   }
+  removeAttribute?: (qualifiedName: string) => void
 }
 
 /**
  * Apply top and bottom virtualizer spacer heights via CSP-safe CSSOM custom
  * properties (`style.setProperty`), keeping strict `style-src 'self'` compliance
- * with zero inline `style="..."` attributes inside transcript containers.
+ * while scoping style invalidation strictly to the virtualized list target.
  */
 export function applyVirtualSpacerHeights(
   target: SpacerStyleTarget | null | undefined,
@@ -681,5 +683,85 @@ export function applyVirtualSpacerHeights(
     target.style.removeProperty(`${cssVarPrefix}-bottom`)
   } else {
     target.style.setProperty(`${cssVarPrefix}-bottom`, `${roundedBottom}px`)
+  }
+  if (roundedTop === 0 && roundedBottom === 0 && target.removeAttribute && target.style.cssText === '') {
+    target.removeAttribute('style')
+  }
+}
+
+export interface ScopedSpacerState<TTarget extends SpacerStyleTarget = SpacerStyleTarget> {
+  target: TTarget | null
+  prefix: string
+  top: number
+  bottom: number
+}
+
+export function createScopedSpacerState<TTarget extends SpacerStyleTarget = SpacerStyleTarget>(
+  prefix = '--og-vlist',
+): ScopedSpacerState<TTarget> {
+  return { target: null, prefix, top: -1, bottom: -1 }
+}
+
+/**
+ * Apply virtual spacer heights to a scoped list target (e.g. `.og-vlist`),
+ * skipping redundant CSSOM writes when `(target, prefix, top, bottom)` are
+ * unchanged, clearing any previous target on remount, and resetting cache when
+ * the list is unmounted.
+ */
+export function syncScopedVirtualSpacers<TTarget extends SpacerStyleTarget>(
+  state: ScopedSpacerState<TTarget>,
+  target: TTarget | null | undefined,
+  topHeight: number,
+  bottomHeight: number,
+  cssVarPrefix = '--og-vlist',
+): boolean {
+  if (!target) {
+    if (state.target) {
+      applyVirtualSpacerHeights(state.target, 0, 0, state.prefix)
+    }
+    state.target = null
+    state.prefix = cssVarPrefix
+    state.top = -1
+    state.bottom = -1
+    return false
+  }
+  const roundedTop = Math.max(0, Math.round(topHeight))
+  const roundedBottom = Math.max(0, Math.round(bottomHeight))
+  if (
+    state.target === target &&
+    state.prefix === cssVarPrefix &&
+    state.top === roundedTop &&
+    state.bottom === roundedBottom
+  ) {
+    return false
+  }
+  if (state.target && (state.target !== target || state.prefix !== cssVarPrefix)) {
+    applyVirtualSpacerHeights(state.target, 0, 0, state.prefix)
+  }
+  state.target = target
+  state.prefix = cssVarPrefix
+  state.top = roundedTop
+  state.bottom = roundedBottom
+  applyVirtualSpacerHeights(target, roundedTop, roundedBottom, cssVarPrefix)
+  return true
+}
+
+/**
+ * Clear scoped virtual spacer heights for a given prefix on unmount or prefix
+ * change without touching `document.documentElement`.
+ */
+export function clearScopedVirtualSpacers<TTarget extends SpacerStyleTarget>(
+  state: ScopedSpacerState<TTarget>,
+  fallbackTarget: TTarget | null | undefined,
+  cssVarPrefix = '--og-vlist',
+): void {
+  const target = state.target ?? fallbackTarget ?? null
+  if (target) {
+    applyVirtualSpacerHeights(target, 0, 0, cssVarPrefix)
+  }
+  if (state.prefix === cssVarPrefix) {
+    state.target = null
+    state.top = -1
+    state.bottom = -1
   }
 }

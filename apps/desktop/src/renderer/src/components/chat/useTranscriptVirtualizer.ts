@@ -14,15 +14,18 @@ import {
   type RefObject,
 } from 'react'
 import {
-  applyVirtualSpacerHeights,
+  clearScopedVirtualSpacers,
   computeAnchorScrollDelta,
+  createScopedSpacerState,
   DEFAULT_VIRTUAL_ITEM_HEIGHT,
   DEFAULT_VIRTUAL_MIN_OVERSCAN_ITEMS,
   DEFAULT_VIRTUAL_OVERSCAN_PX,
   EMPTY_VIRTUAL_RANGE,
   reconcileVirtualizerRender,
   selectVisibleScrollAnchor,
+  syncScopedVirtualSpacers,
   TranscriptVirtualizerEngine,
+  type ScopedSpacerState,
   type VirtualizerReconcileState,
   type VirtualRange,
   type VisibleAnchorCandidate,
@@ -54,7 +57,7 @@ export interface UseTranscriptVirtualizerOptions {
   detachedWindow?: boolean
   /** Incremented or toggled when the scroller remounts (e.g. sub-view return). */
   mountKey?: string | number
-  /** CSS custom property prefix written on `document.documentElement` (default `'--og-vlist'`). */
+  /** CSS custom property prefix written on the virtualized list root `listRef.current` (default `'--og-vlist'`). */
   cssVarPrefix?: string
 }
 
@@ -148,7 +151,6 @@ export function useTranscriptVirtualizer(
   const engine = engineRef.current
 
   const listRef = useRef<HTMLDivElement | null>(null)
-  const getSpacerRoot = () => (typeof document !== 'undefined' ? document.documentElement : null)
 
   const viewportHeightRef = useRef(INITIAL_VIEWPORT_HEIGHT)
   const keysRef = useRef(keys)
@@ -165,7 +167,9 @@ export function useTranscriptVirtualizer(
   const committedRangeRef = useRef<VirtualRange>(EMPTY_VIRTUAL_RANGE)
   const committedScopeKeyRef = useRef(scopeKey)
   const committedMountKeyRef = useRef(mountKey)
-  const appliedSpacersRef = useRef<{ top: number; bottom: number }>({ top: -1, bottom: -1 })
+  const appliedSpacersRef = useRef<ScopedSpacerState<HTMLDivElement>>(
+    createScopedSpacerState<HTMLDivElement>(cssVarPrefix),
+  )
   const pendingAnchorRef = useRef<VisibleScrollAnchor | null>(null)
   const newlyMountedKeysRef = useRef<Set<string>>(new Set())
 
@@ -199,16 +203,13 @@ export function useTranscriptVirtualizer(
 
   const applySpacers = useCallback(
     (topHeight: number, bottomHeight: number) => {
-      const roundedTop = Math.max(0, Math.round(topHeight))
-      const roundedBottom = Math.max(0, Math.round(bottomHeight))
-      if (
-        appliedSpacersRef.current.top === roundedTop &&
-        appliedSpacersRef.current.bottom === roundedBottom
-      ) {
-        return
-      }
-      appliedSpacersRef.current = { top: roundedTop, bottom: roundedBottom }
-      applyVirtualSpacerHeights(getSpacerRoot(), roundedTop, roundedBottom, cssVarPrefix)
+      syncScopedVirtualSpacers(
+        appliedSpacersRef.current,
+        listRef.current,
+        topHeight,
+        bottomHeight,
+        cssVarPrefix,
+      )
     },
     [cssVarPrefix],
   )
@@ -236,11 +237,6 @@ export function useTranscriptVirtualizer(
       const scale = getScrollerZoomScale(scroller)
       const scrollerRect = scroller.getBoundingClientRect()
       const currentKeys = keysRef.current
-      const committedTop = Math.max(0, Math.round(committed.topSpacerHeight))
-      const preCommitTopBump =
-        appliedSpacersRef.current.top > committedTop
-          ? appliedSpacersRef.current.top - committedTop
-          : 0
       const candidates: VisibleAnchorCandidate[] = []
       for (let idx = overlapStart; idx <= overlapEnd; idx++) {
         const key = currentKeys[idx]
@@ -251,8 +247,8 @@ export function useTranscriptVirtualizer(
         candidates.push({
           key,
           index: idx,
-          viewportTop: (rect.top - scrollerRect.top) / scale - preCommitTopBump,
-          viewportBottom: (rect.bottom - scrollerRect.top) / scale - preCommitTopBump,
+          viewportTop: (rect.top - scrollerRect.top) / scale,
+          viewportBottom: (rect.bottom - scrollerRect.top) / scale,
         })
       }
       return selectVisibleScrollAnchor({
@@ -288,9 +284,10 @@ export function useTranscriptVirtualizer(
     const hasNewMounts = newlyMountedKeysRef.current.size > 0
     const isPrependCommit = stateRef.current.lastPrependedHeight > 0
 
-    // Fast path: unchanged mounted window (e.g. streaming token updates) -> zero layout reads.
-    if (!hasNewMounts && !rangeChanged && !anchor) {
-      applySpacers(currentRange.topSpacerHeight, currentRange.bottomSpacerHeight)
+    if (currentRange.endIndex < currentRange.startIndex) {
+      newlyMountedKeysRef.current.clear()
+      committedRangeRef.current = EMPTY_VIRTUAL_RANGE
+      applySpacers(0, 0)
       if (pendingScrollToBottomRef.current) {
         pendingScrollToBottomRef.current = false
         scheduleScrollRef.current?.()
@@ -298,10 +295,14 @@ export function useTranscriptVirtualizer(
       return
     }
 
-    if (currentRange.endIndex < currentRange.startIndex) {
-      newlyMountedKeysRef.current.clear()
-      committedRangeRef.current = EMPTY_VIRTUAL_RANGE
-      applySpacers(0, 0)
+    // Apply scoped spacer heights atomically BEFORE any layout reads
+    // (offsetHeight, scrollTop, getBoundingClientRect) so React's DOM commit
+    // and updated spacers settle together without temporary scrollHeight
+    // shrinkage clamping or pre-commit top-spacer double-counting.
+    applySpacers(currentRange.topSpacerHeight, currentRange.bottomSpacerHeight)
+
+    // Fast path: unchanged mounted window (e.g. streaming token updates) -> zero layout reads.
+    if (!hasNewMounts && !rangeChanged && !anchor) {
       if (pendingScrollToBottomRef.current) {
         pendingScrollToBottomRef.current = false
         scheduleScrollRef.current?.()
@@ -389,8 +390,7 @@ export function useTranscriptVirtualizer(
 
   useEffect(
     () => () => {
-      appliedSpacersRef.current = { top: -1, bottom: -1 }
-      applyVirtualSpacerHeights(getSpacerRoot(), 0, 0, cssVarPrefix)
+      clearScopedVirtualSpacers(appliedSpacersRef.current, listRef.current, cssVarPrefix)
     },
     [cssVarPrefix],
   )
@@ -423,11 +423,10 @@ export function useTranscriptVirtualizer(
         computed.startIndex !== committed.startIndex || computed.endIndex !== committed.endIndex
 
       if (forceRenderIfRangeChanged && differsFromCommitted) {
-        // Capture the visible anchor before mutating spacers, then only allow spacers
-        // to grow ahead of React's commit: growing prevents temporary scrollHeight
-        // shrinkage (which causes browser scrollTop clamping and spurious unpinning
-        // when rows unmount), while shrinking is deferred to useLayoutEffect after
-        // newly mounted rows are in the DOM and measured before paint.
+        // Capture the visible anchor while the committed DOM and spacers are still
+        // intact, and defer spacer mutations to the start of useLayoutEffect (before
+        // any layout reads) so top spacers never grow ahead of outgoing row unmounts
+        // while still preventing temporary scrollHeight shrinkage clamping on commit.
         if (!anchorBottom && stateRef.current.forceIncludeIndex === null) {
           pendingAnchorRef.current = captureVisibleAnchor(
             scroller,
@@ -437,12 +436,6 @@ export function useTranscriptVirtualizer(
         } else {
           pendingAnchorRef.current = null
         }
-        const currentAppliedTop = Math.max(0, appliedSpacersRef.current.top)
-        const currentAppliedBottom = Math.max(0, appliedSpacersRef.current.bottom)
-        applySpacers(
-          Math.max(currentAppliedTop, computed.topSpacerHeight),
-          Math.max(currentAppliedBottom, computed.bottomSpacerHeight),
-        )
         stateRef.current.range = computed
         stateRef.current.cache = null
         if (anchorBottom) {

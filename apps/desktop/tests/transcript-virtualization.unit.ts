@@ -26,11 +26,15 @@ import {
 import {
   ANCHOR_SCROLL_DELTA_EPSILON,
   applyVirtualSpacerHeights,
+  clearScopedVirtualSpacers,
   computeAnchorScrollDelta,
+  createScopedSpacerState,
   EMPTY_VIRTUAL_RANGE,
   reconcileVirtualizerRender,
   selectVisibleScrollAnchor,
+  syncScopedVirtualSpacers,
   TranscriptVirtualizerEngine,
+  type SpacerStyleTarget,
   type VirtualizerReconcileState,
 } from '@shared/transcriptVirtualizer'
 import { activeTranscriptStatus } from '@renderer/components/chat/ChatTranscriptItems'
@@ -483,6 +487,104 @@ describe('TranscriptVirtualizerEngine', () => {
     applyVirtualSpacerHeights(rootTarget, 0, 0, '--og-vlist-rw')
     expect(rootProps.has('--og-vlist-rw-top')).toBe(false)
     expect(rootProps.has('--og-vlist-rw-bottom')).toBe(false)
+  })
+
+  it('scopes spacer CSS custom properties to the virtualized list target, skips redundant writes, handles remounts, and strips empty style attributes (issue #177)', () => {
+    const makeMockElement = () => {
+      const props = new Map<string, string>()
+      let setCalls = 0
+      let removeCalls = 0
+      let removeStyleAttrCalls = 0
+      let hasStyleAttr = false
+      const target: SpacerStyleTarget = {
+        style: {
+          setProperty(k: string, v: string | null) {
+            setCalls++
+            if (v === null) {
+              props.delete(k)
+            } else {
+              props.set(k, v)
+              hasStyleAttr = true
+            }
+          },
+          removeProperty(k: string) {
+            removeCalls++
+            props.delete(k)
+          },
+          get cssText() {
+            return [...props.entries()].map(([k, v]) => `${k}: ${v};`).join(' ')
+          },
+        },
+        removeAttribute(name: string) {
+          if (name === 'style') {
+            removeStyleAttrCalls++
+            hasStyleAttr = false
+          }
+        },
+      }
+      return {
+        target,
+        props,
+        get setCalls() {
+          return setCalls
+        },
+        get removeCalls() {
+          return removeCalls
+        },
+        get removeStyleAttrCalls() {
+          return removeStyleAttrCalls
+        },
+        get hasStyleAttr() {
+          return hasStyleAttr
+        },
+      }
+    }
+
+    const docRoot = makeMockElement()
+    const listA = makeMockElement()
+    const listB = makeMockElement()
+    const state = createScopedSpacerState('--og-vlist-rw')
+
+    // Unmounted list target does nothing and does not poison cache for first mount.
+    expect(syncScopedVirtualSpacers(state, null, 1200, 400, '--og-vlist-rw')).toBe(false)
+    expect(docRoot.setCalls).toBe(0)
+
+    // First mount applies spacers strictly to listA (never docRoot).
+    expect(syncScopedVirtualSpacers(state, listA.target, 1200.4, 399.6, '--og-vlist-rw')).toBe(true)
+    expect(listA.props.get('--og-vlist-rw-top')).toBe('1200px')
+    expect(listA.props.get('--og-vlist-rw-bottom')).toBe('400px')
+    expect(listA.hasStyleAttr).toBe(true)
+    expect(docRoot.props.size).toBe(0)
+    expect(docRoot.setCalls).toBe(0)
+
+    // Identical rounded values on same target are a zero-write no-op.
+    const callsAfterFirst = listA.setCalls
+    expect(syncScopedVirtualSpacers(state, listA.target, 1200.2, 400.1, '--og-vlist-rw')).toBe(false)
+    expect(listA.setCalls).toBe(callsAfterFirst)
+
+    // Sub-view remount to a new DOM element (listB) reapplies identical spacer heights and clears listA.
+    expect(syncScopedVirtualSpacers(state, listB.target, 1200, 400, '--og-vlist-rw')).toBe(true)
+    expect(listA.props.size).toBe(0)
+    expect(listA.hasStyleAttr).toBe(false)
+    expect(listA.removeStyleAttrCalls).toBe(1)
+    expect(listB.props.get('--og-vlist-rw-top')).toBe('1200px')
+    expect(listB.props.get('--og-vlist-rw-bottom')).toBe('400px')
+
+    // Clearing to (0, 0) removes custom properties AND strips the empty style attribute.
+    expect(syncScopedVirtualSpacers(state, listB.target, 0, 0, '--og-vlist-rw')).toBe(true)
+    expect(listB.props.size).toBe(0)
+    expect(listB.hasStyleAttr).toBe(false)
+    expect(listB.removeStyleAttrCalls).toBe(1)
+
+    // Setting spacers again and running unmount cleanup clears listB without touching docRoot.
+    expect(syncScopedVirtualSpacers(state, listB.target, 640, 0, '--og-vlist-rw')).toBe(true)
+    expect(listB.props.get('--og-vlist-rw-top')).toBe('640px')
+    clearScopedVirtualSpacers(state, listB.target, '--og-vlist-rw')
+    expect(listB.props.size).toBe(0)
+    expect(listB.hasStyleAttr).toBe(false)
+    expect(state.target).toBeNull()
+    expect(docRoot.setCalls).toBe(0)
+    expect(docRoot.removeCalls).toBe(0)
   })
 
   it('is idempotent across React StrictMode double renders during prepends and scope switches', () => {

@@ -538,17 +538,27 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
       )
       .toBeLessThanOrEqual(4)
 
-    const finalChecks = await page.evaluate(() => ({
-      cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
-      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-      renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
-      mainInlineStyles: document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0,
-    }))
+    const finalChecks = await page.evaluate(() => {
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      const vlistStyleProps = vlist ? Array.from(vlist.style) : []
+      return {
+        cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
+        nonVlistInlineStyles: document.querySelector('.rw-main')?.querySelectorAll(':not(.og-vlist)[style]').length ?? 0,
+        docRootSpacerTop: document.documentElement.style.getPropertyValue('--og-vlist-rw-top'),
+        docRootSpacerBottom: document.documentElement.style.getPropertyValue('--og-vlist-rw-bottom'),
+        vlistNonSpacerStyleProps: vlistStyleProps.filter((prop) => !prop.startsWith('--og-vlist-rw-')),
+      }
+    })
     expect(finalChecks.cspViolations).toEqual([])
     expect(consoleCspErrors).toEqual([])
     expect(finalChecks.overflowX).toBe(false)
     expect(finalChecks.renderedCount).toBeLessThan(60)
-    expect(finalChecks.mainInlineStyles).toBe(0)
+    expect(finalChecks.nonVlistInlineStyles).toBe(0)
+    expect(finalChecks.docRootSpacerTop).toBe('')
+    expect(finalChecks.docRootSpacerBottom).toBe('')
+    expect(finalChecks.vlistNonSpacerStyleProps).toEqual([])
   })
 
   test('stabilizes upward and bidirectional mobile scrolling through tall multi-screen unmeasured assistant Markdown messages without viewport jumps or snapping (issue #170)', async () => {
@@ -879,16 +889,421 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
     }
     expect(await page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
 
-    const finalChecks = await page.evaluate(() => ({
-      cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
-      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-      renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
-      mainInlineStyles: document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0,
-    }))
+    const finalChecks = await page.evaluate(() => {
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      const vlistStyleProps = vlist ? Array.from(vlist.style) : []
+      return {
+        cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
+        nonVlistInlineStyles: document.querySelector('.rw-main')?.querySelectorAll(':not(.og-vlist)[style]').length ?? 0,
+        docRootSpacerTop: document.documentElement.style.getPropertyValue('--og-vlist-rw-top'),
+        docRootSpacerBottom: document.documentElement.style.getPropertyValue('--og-vlist-rw-bottom'),
+        vlistNonSpacerStyleProps: vlistStyleProps.filter((prop) => !prop.startsWith('--og-vlist-rw-')),
+      }
+    })
     expect(finalChecks.cspViolations).toEqual([])
     expect(consoleCspErrors).toEqual([])
     expect(finalChecks.overflowX).toBe(false)
     expect(finalChecks.renderedCount).toBeLessThan(60)
-    expect(finalChecks.mainInlineStyles).toBe(0)
+    expect(finalChecks.nonVlistInlineStyles).toBe(0)
+    expect(finalChecks.docRootSpacerTop).toBe('')
+    expect(finalChecks.docRootSpacerBottom).toBe('')
+    expect(finalChecks.vlistNonSpacerStyleProps).toEqual([])
+  })
+
+  test('scopes virtualizer spacers to .og-vlist, isolates .rw-controls-bar above clipped transcript layers, and prevents scroll glitching when Show tool calls activates virtualization (issue #177)', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-tool-virt-177-'))
+    cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+    const seed = openBotsDb(dbPath)
+    let latestMsgId = ''
+    try {
+      seed.insertBot({
+        id: 'bot-rw-tool-virt-177',
+        name: 'Tool Calls Virt Bot',
+        parentBotId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        about: 'Tests virtualization activation when Show tool calls pushes visible count past 32.',
+        model: { provider: MODEL.provider, id: MODEL.id },
+        reasoningEffort: null,
+        settings: { ...defaultBotSettings(), showThinkingAndTools: false },
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: 'Final summary after tool runs.',
+        lastMessageAt: 1_700_000_200_000,
+        unread: 0,
+      })
+
+      // 18 user/assistant messages (<= 32 threshold when tool calls are hidden) +
+      // 36 tool calls (54 visible items > 32 threshold once Show tool calls is enabled).
+      let ts = 1_700_000_001_000
+      for (let turn = 1; turn <= 9; turn++) {
+        seed.insertMessage(
+          'bot-rw-tool-virt-177',
+          { kind: 'user', text: `Run inspection batch #${turn} across the workspace.`, at: ts++ },
+          ts,
+        )
+        for (let t = 1; t <= 4; t++) {
+          const toolIdx = (turn - 1) * 4 + t
+          seed.insertMessage(
+            'bot-rw-tool-virt-177',
+            {
+              kind: 'tool',
+              id: `tool-177-${toolIdx}`,
+              name: t % 2 === 0 ? 'bash' : 'read',
+              summary: `step-${toolIdx}: inspect module-${turn}-${t}.ts`,
+              status: 'done',
+              output: `Checked module-${turn}-${t}.ts\nLine 1: OK\nLine 2: OK\nLine 3: verified invariants`,
+              at: ts++,
+            },
+            ts,
+          )
+        }
+        const assistantId = seed.insertMessage(
+          'bot-rw-tool-virt-177',
+          {
+            kind: 'assistant',
+            text:
+              turn === 9
+                ? 'Final summary after tool runs.'
+                : `### Batch #${turn} complete\n\nAll 4 tool checks for batch #${turn} succeeded.\n\n- Verified layout isolation\n- Verified spacer scoping\n- Verified momentum scroll stability`,
+            thinking: '',
+            streaming: false,
+            at: ts++,
+          },
+          ts,
+        )
+        latestMsgId = String(assistantId)
+      }
+    } finally {
+      seed.close()
+    }
+
+    const controlled = createControlledStreamBackend()
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+    const bots = createBotsApi({
+      backend: controlled.backend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+    })
+    queues.start()
+
+    const server = createRemoteWebServer({
+      dataDir: () => dataDir,
+      bots: bots.api,
+      getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+      eventBus,
+      webDistDir: path.join(buildDir, 'remote-web'),
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    cleanups.push(async () => {
+      await server.close()
+      queues.shutdown()
+      bots.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const status = await server.start()
+    const { apiKey } = await server.api.generateApiKey()
+
+    const webkitExecutable = process.env.REMOTE_WEB_E2E_WEBKIT_EXECUTABLE?.trim()
+    browser = webkitExecutable
+      ? await webkit.launch({ headless: true, executablePath: webkitExecutable })
+      : await chromium.launch({ headless: true })
+    const context = await browser.newContext(
+      webkitExecutable
+        ? {
+            viewport: { width: 390, height: 844 },
+            hasTouch: true,
+            isMobile: true,
+            userAgent:
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+          }
+        : { viewport: { width: 390, height: 844 } },
+    )
+    const page = await context.newPage()
+
+    const consoleCspErrors: string[] = []
+    page.on('console', (msg) => {
+      if (/content security policy/i.test(msg.text())) consoleCspErrors.push(msg.text())
+    })
+    await page.addInitScript(() => {
+      ;(window as unknown as { __cspViolations: string[] }).__cspViolations = []
+      window.addEventListener('securitypolicyviolation', (event) => {
+        ;(window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+          `${event.violatedDirective}: ${event.blockedURI}`,
+        )
+      })
+    })
+
+    await page.goto(status.url!)
+    await page.getByTestId('remote-login-key').fill(apiKey)
+    await page.getByTestId('remote-login-submit').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Tool Calls Virt Bot' }).click()
+
+    const transcript = page.getByTestId('bot-transcript')
+    await transcript.locator(`[data-message-id="${latestMsgId}"]`).waitFor({ state: 'visible' })
+
+    // 1. Verify clip & stacking isolation boundaries and absence of deprecated -webkit-overflow-scrolling: touch.
+    const cssBoundaries = await page.evaluate(() => {
+      const controlsBar = document.querySelector<HTMLElement>('.rw-controls-bar')
+      const chatBody = document.querySelector<HTMLElement>('.rw-chat__body')
+      const transcriptWrap = document.querySelector<HTMLElement>('.rw-transcript-wrap')
+      const scroller = document.querySelector<HTMLElement>('.rw-transcript')
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      if (!controlsBar || !chatBody || !transcriptWrap || !scroller || !vlist) {
+        return null
+      }
+      const controlsStyle = getComputedStyle(controlsBar)
+      const bodyStyle = getComputedStyle(chatBody)
+      const wrapStyle = getComputedStyle(transcriptWrap)
+      const scrollerStyle = getComputedStyle(scroller)
+
+      let transcriptHasLegacyTouchScroll = false
+      for (const sheet of Array.from(document.styleSheets)) {
+        let rules: CSSRuleList | null = null
+        try {
+          rules = sheet.cssRules
+        } catch {
+          continue
+        }
+        for (const rule of Array.from(rules)) {
+          if (
+            rule instanceof CSSStyleRule &&
+            rule.selectorText === '.rw-transcript' &&
+            /-webkit-overflow-scrolling\s*:\s*touch/i.test(rule.cssText)
+          ) {
+            transcriptHasLegacyTouchScroll = true
+          }
+        }
+      }
+
+      return {
+        controlsPosition: controlsStyle.position,
+        controlsZIndex: Number(controlsStyle.zIndex),
+        controlsIsolation: controlsStyle.isolation,
+        bodyPosition: bodyStyle.position,
+        bodyZIndex: Number(bodyStyle.zIndex),
+        bodyOverflowX: bodyStyle.overflowX,
+        bodyOverflowY: bodyStyle.overflowY,
+        bodyContain: bodyStyle.contain,
+        wrapPosition: wrapStyle.position,
+        wrapOverflowX: wrapStyle.overflowX,
+        wrapOverflowY: wrapStyle.overflowY,
+        wrapContain: wrapStyle.contain,
+        scrollerLegacyTouchComputed: scrollerStyle.getPropertyValue('-webkit-overflow-scrolling').trim(),
+        transcriptHasLegacyTouchScroll,
+        loadedCountBefore: scroller.getAttribute('data-loaded-count'),
+        vlistHasStyleAttrBefore: vlist.hasAttribute('style'),
+        docRootTopBefore: document.documentElement.style.getPropertyValue('--og-vlist-rw-top'),
+        docRootBottomBefore: document.documentElement.style.getPropertyValue('--og-vlist-rw-bottom'),
+      }
+    })
+    expect(cssBoundaries).not.toBeNull()
+    expect(cssBoundaries!.controlsPosition).toBe('relative')
+    expect(cssBoundaries!.controlsZIndex).toBeGreaterThan(cssBoundaries!.bodyZIndex)
+    expect(cssBoundaries!.controlsIsolation).toBe('isolate')
+    expect(cssBoundaries!.bodyPosition).toBe('relative')
+    expect(cssBoundaries!.bodyZIndex).toBe(0)
+    expect(cssBoundaries!.bodyOverflowX).toBe('hidden')
+    expect(cssBoundaries!.bodyOverflowY).toBe('hidden')
+    expect(cssBoundaries!.bodyContain).toContain('paint')
+    expect(cssBoundaries!.wrapPosition).toBe('relative')
+    expect(cssBoundaries!.wrapOverflowX).toBe('hidden')
+    expect(cssBoundaries!.wrapOverflowY).toBe('hidden')
+    expect(cssBoundaries!.wrapContain).toContain('paint')
+    expect(cssBoundaries!.scrollerLegacyTouchComputed).not.toBe('touch')
+    expect(cssBoundaries!.transcriptHasLegacyTouchScroll).toBe(false)
+    expect(cssBoundaries!.loadedCountBefore).toBe('18')
+    expect(cssBoundaries!.vlistHasStyleAttrBefore).toBe(false)
+    expect(cssBoundaries!.docRootTopBefore).toBe('')
+    expect(cssBoundaries!.docRootBottomBefore).toBe('')
+
+    // Observe documentElement style attribute mutations — virtualized scrolling must NEVER mutate <html>!
+    await page.evaluate(() => {
+      ;(window as unknown as { __docRootStyleMutations: number }).__docRootStyleMutations = 0
+      const mo = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.type === 'attributes' && rec.attributeName === 'style') {
+            ;(window as unknown as { __docRootStyleMutations: number }).__docRootStyleMutations++
+          }
+        }
+      })
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] })
+      ;(window as unknown as { __docRootObserver?: MutationObserver }).__docRootObserver = mo
+    })
+
+    // 2. Toggle Show thinking & tool calls ON -> visible items rise from 18 to 54 (> 32), activating virtualization!
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-toggle-traces').click()
+    await expect.poll(() => transcript.getAttribute('data-loaded-count')).toBe('54')
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+          return Number.parseInt(vlist?.style.getPropertyValue('--og-vlist-rw-top') || '0', 10)
+        }),
+      )
+      .toBeGreaterThan(0)
+
+    const afterToggle = await page.evaluate(() => {
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      const topSpacer = vlist?.querySelector<HTMLElement>('.og-vlist__spacer--top')
+      return {
+        renderedCount: Number.parseInt(vlist?.getAttribute('data-rendered-count') || '0', 10),
+        vlistTopVar: Number.parseInt(vlist?.style.getPropertyValue('--og-vlist-rw-top') || '0', 10),
+        topSpacerComputedHeight: topSpacer ? Math.round(topSpacer.getBoundingClientRect().height) : 0,
+        docRootTopVar: document.documentElement.style.getPropertyValue('--og-vlist-rw-top'),
+        docRootBottomVar: document.documentElement.style.getPropertyValue('--og-vlist-rw-bottom'),
+      }
+    })
+    expect(afterToggle.renderedCount).toBeLessThan(54)
+    expect(afterToggle.vlistTopVar).toBeGreaterThan(0)
+    expect(afterToggle.topSpacerComputedHeight).toBe(afterToggle.vlistTopVar)
+    expect(afterToggle.docRootTopVar).toBe('')
+    expect(afterToggle.docRootBottomVar).toBe('')
+
+    // 3. Scroll upward and downward across tool-call ranges:
+    //    - .rw-controls-bar stays continuously visible, unmoved, and hit-testable (never overpainted)
+    //    - no pre-commit top-spacer jump or post-paint snap on upward or downward range transitions
+    //    - zero document.documentElement style mutations
+    const controlsRectBefore = await page.evaluate(() => {
+      const rect = document.querySelector<HTMLElement>('.rw-controls-bar')!.getBoundingClientRect()
+      return { top: Math.round(rect.top), bottom: Math.round(rect.bottom), height: Math.round(rect.height) }
+    })
+
+    // Upward scroll steps across the full transcript, then downward scroll steps back toward the bottom
+    // (downward steps exercise outgoing top-row unmounts & atomic top-spacer growth in useLayoutEffect).
+    const scrollDirections = [-220, -220, -220, -220, -220, -220, -220, -220, 240, 240, 240, 240, 240, 240]
+    let rangeTransitionCount = 0
+    for (const deltaY of scrollDirections) {
+      const stepCheck = await transcript.evaluate(async (el, delta) => {
+        const scrollerRect = el.getBoundingClientRect()
+        const rows = Array.from(el.querySelectorAll<HTMLElement>('.og-vlist__item[data-vlist-key]'))
+        let anchorEl: HTMLElement | null = null
+        for (const row of rows) {
+          const rect = row.getBoundingClientRect()
+          if (rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4) {
+            anchorEl = row
+            break
+          }
+        }
+        const anchorKey = anchorEl?.dataset.vlistKey ?? null
+        const offsetBefore = anchorEl ? anchorEl.getBoundingClientRect().top - scrollerRect.top : null
+        const vlist = el.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+        const topVarBefore = vlist?.style.getPropertyValue('--og-vlist-rw-top') ?? ''
+        const beforeTop = el.scrollTop
+        const targetTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, beforeTop + delta))
+        const appliedDelta = targetTop - beforeTop
+        if (Math.abs(appliedDelta) < 1) {
+          return { skipped: true } as const
+        }
+
+        el.scrollTop = targetTop
+        const offsetFrame1 = await new Promise<number | null>((resolve) =>
+          requestAnimationFrame(() => {
+            const a = anchorKey
+              ? el.querySelector<HTMLElement>(`.og-vlist__item[data-vlist-key="${CSS.escape(anchorKey)}"]`)
+              : null
+            resolve(a ? a.getBoundingClientRect().top - el.getBoundingClientRect().top : null)
+          }),
+        )
+        const offsetFrame2 = await new Promise<number | null>((resolve) =>
+          requestAnimationFrame(() => {
+            const a = anchorKey
+              ? el.querySelector<HTMLElement>(`.og-vlist__item[data-vlist-key="${CSS.escape(anchorKey)}"]`)
+              : null
+            resolve(a ? a.getBoundingClientRect().top - el.getBoundingClientRect().top : null)
+          }),
+        )
+
+        const controlsBar = document.querySelector<HTMLElement>('.rw-controls-bar')!
+        const barRect = controlsBar.getBoundingClientRect()
+        const hitEl = document.elementFromPoint(barRect.left + barRect.width / 2, barRect.top + barRect.height / 2)
+        const controlsHit = hitEl !== null && controlsBar.contains(hitEl)
+        const topVarAfter = vlist?.style.getPropertyValue('--og-vlist-rw-top') ?? ''
+
+        return {
+          skipped: false,
+          controlsHit,
+          barTop: Math.round(barRect.top),
+          barHeight: Math.round(barRect.height),
+          rangeChanged: topVarAfter !== topVarBefore,
+          frame1Drift:
+            offsetBefore !== null && offsetFrame1 !== null
+              ? Math.abs(offsetFrame1 - offsetBefore + appliedDelta)
+              : Number.POSITIVE_INFINITY,
+          frame2Drift:
+            offsetBefore !== null && offsetFrame2 !== null
+              ? Math.abs(offsetFrame2 - offsetBefore + appliedDelta)
+              : Number.POSITIVE_INFINITY,
+          frameSnap:
+            offsetFrame1 !== null && offsetFrame2 !== null
+              ? Math.abs(offsetFrame2 - offsetFrame1)
+              : Number.POSITIVE_INFINITY,
+        } as const
+      }, deltaY)
+
+      if (stepCheck.skipped) continue
+      expect(stepCheck.controlsHit).toBe(true)
+      expect(stepCheck.barTop).toBe(controlsRectBefore.top)
+      expect(stepCheck.barHeight).toBe(controlsRectBefore.height)
+      expect(stepCheck.frame1Drift).toBeLessThan(20)
+      expect(stepCheck.frame2Drift).toBeLessThan(20)
+      expect(stepCheck.frameSnap).toBeLessThan(5)
+      if (stepCheck.rangeChanged) rangeTransitionCount++
+    }
+    expect(rangeTransitionCount).toBeGreaterThan(0)
+
+    // 4. Return from a sub-view (Attachments -> Back): newly mounted .og-vlist must reapply scoped spacers cleanly.
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-menu-attachments').click()
+    await page.getByTestId('bot-attachments-back').click()
+    await transcript.waitFor({ state: 'visible' })
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+          const topPx = Number.parseInt(vlist?.style.getPropertyValue('--og-vlist-rw-top') || '0', 10)
+          const bottomPx = Number.parseInt(vlist?.style.getPropertyValue('--og-vlist-rw-bottom') || '0', 10)
+          return topPx + bottomPx
+        }),
+      )
+      .toBeGreaterThan(0)
+
+    // 5. Final assertions: zero <html> style mutations, zero non-vlist inline styles, zero CSP violations.
+    const finalChecks = await page.evaluate(() => {
+      ;(window as unknown as { __docRootObserver?: MutationObserver }).__docRootObserver?.disconnect()
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      const vlistStyleProps = vlist ? Array.from(vlist.style) : []
+      return {
+        docRootStyleMutations:
+          (window as unknown as { __docRootStyleMutations?: number }).__docRootStyleMutations ?? -1,
+        docRootSpacerTop: document.documentElement.style.getPropertyValue('--og-vlist-rw-top'),
+        docRootSpacerBottom: document.documentElement.style.getPropertyValue('--og-vlist-rw-bottom'),
+        vlistNonSpacerStyleProps: vlistStyleProps.filter((prop) => !prop.startsWith('--og-vlist-rw-')),
+        nonVlistInlineStyles: document.querySelector('.rw-main')?.querySelectorAll(':not(.og-vlist)[style]').length ?? 0,
+        cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      }
+    })
+    expect(finalChecks.docRootStyleMutations).toBe(0)
+    expect(finalChecks.docRootSpacerTop).toBe('')
+    expect(finalChecks.docRootSpacerBottom).toBe('')
+    expect(finalChecks.vlistNonSpacerStyleProps).toEqual([])
+    expect(finalChecks.nonVlistInlineStyles).toBe(0)
+    expect(finalChecks.cspViolations).toEqual([])
+    expect(consoleCspErrors).toEqual([])
+    expect(finalChecks.overflowX).toBe(false)
   })
 })
