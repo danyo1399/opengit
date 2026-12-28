@@ -392,12 +392,6 @@ body,
 }
 
 @container (max-width: 264px) {
-  .rw-topbar--sidebar {
-    gap: 6px;
-    padding-left: 8px;
-    padding-right: 8px;
-  }
-
   .rw-topbar--sidebar .rw-topbar__new-btn {
     min-width: 32px;
     min-height: 32px;
@@ -981,7 +975,6 @@ body,
   display: flex;
   flex-direction: column;
   min-width: 0;
-  overflow: hidden;
   border-radius: 10px;
   border: 1px solid transparent;
   transition: background 0.12s var(--ease), border-color 0.12s var(--ease);
@@ -1174,6 +1167,10 @@ body,
 }
 
 @media (max-width: 767px), (hover: none), (pointer: coarse) {
+  .rw-bot-group__toggle {
+    min-height: 38px;
+  }
+
   .rw-bot-group__drag-handle,
   .rw-bot-group__action-btn {
     opacity: 0.72;
@@ -1394,7 +1391,7 @@ body,
 @container (max-width: 280px) {
   .rw-bot-list,
   .rw-bot-sections {
-    padding: 4px 3px;
+    padding: 6px 3px;
   }
 
   .rw-bot-group__list {

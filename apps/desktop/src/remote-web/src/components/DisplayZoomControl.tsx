@@ -1,11 +1,9 @@
 /**
  * Reusable Display / Zoom control for the Remote Web client.
- * Rendered directly inside the chat overflow sheet (`variant="menu"`) and inside
- * a mobile-friendly bottom-sheet / modal (`DisplayZoomSheet`) opened from the
- * Bots list topbar.
+ * Rendered directly inside the sidebar Workspace & App menu and the bot chat
+ * overflow sheet (`variant="menu"`).
  */
-import { useEffect } from 'react'
-import { Minus, Plus, RotateCcw, X } from 'lucide-react'
+import { Minus, Plus, RotateCcw } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
 import {
   canZoomIn,
@@ -96,48 +94,6 @@ export function DisplayZoomControl({ variant = 'sheet' }: { variant?: 'sheet' | 
           <RotateCcw className="rw-icon-xs" aria-hidden />
           <span>Reset</span>
         </button>
-      </div>
-    </div>
-  )
-}
-
-export function DisplayZoomSheet({ onClose }: { onClose: () => void }) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
-
-  return (
-    <div
-      className="rw-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Display zoom"
-      data-testid="remote-zoom-sheet"
-      onClick={onClose}
-    >
-      <div className="rw-sheet rw-sheet--sm" onClick={(e) => e.stopPropagation()}>
-        <div className="rw-sheet__head">
-          <h2>Display zoom</h2>
-          <button
-            type="button"
-            className="rw-icon-btn"
-            aria-label="Close display zoom"
-            data-testid="remote-zoom-close"
-            onClick={onClose}
-          >
-            <X className="rw-icon" aria-hidden />
-          </button>
-        </div>
-        <div className="rw-sheet__body">
-          <DisplayZoomControl variant="sheet" />
-        </div>
       </div>
     </div>
   )

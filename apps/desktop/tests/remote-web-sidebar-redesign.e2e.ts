@@ -894,6 +894,8 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         const mobileChecks = await mobilePage.evaluate(() => {
           const newBtn = document.querySelector('[data-testid="bots-new"]') as HTMLElement
           const menuBtn = document.querySelector('[data-testid="remote-workspace-menu-toggle"]') as HTMLElement
+          const grpToggle = document.querySelector('[data-testid="bot-group-collapse"]') as HTMLElement
+          const grpOverflow = getComputedStyle(document.querySelector('[data-testid="bot-group"]') as HTMLElement).overflow
           const sidebar = document.querySelector('.rw-sidebar') as HTMLElement
           const topbar = document.querySelector('.rw-topbar--sidebar') as HTMLElement
           return {
@@ -901,6 +903,8 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
             newH: newBtn.offsetHeight,
             menuW: menuBtn.offsetWidth,
             menuH: menuBtn.offsetHeight,
+            grpToggleH: grpToggle.offsetHeight,
+            grpOverflow,
             sidebarOverflow: sidebar.scrollWidth > sidebar.clientWidth + 1,
             topbarOverflow: topbar.scrollWidth > topbar.clientWidth + 1,
           }
@@ -909,6 +913,8 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         expect(mobileChecks.newH).toBeGreaterThanOrEqual(38)
         expect(mobileChecks.menuW).toBeGreaterThanOrEqual(38)
         expect(mobileChecks.menuH).toBeGreaterThanOrEqual(38)
+        expect(mobileChecks.grpToggleH).toBeGreaterThanOrEqual(38)
+        expect(mobileChecks.grpOverflow).toBe('visible')
         expect(mobileChecks.sidebarOverflow).toBe(false)
         expect(mobileChecks.topbarOverflow).toBe(false)
 
@@ -973,6 +979,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         const tabletMetrics = await tabletPage.evaluate(() => {
           const rowBtn = document.querySelector('[data-testid="bot-row-menu-btn"]') as HTMLElement
           const grpBtn = document.querySelector('[data-testid="bot-group-menu"]') as HTMLElement
+          const grpToggle = document.querySelector('[data-testid="bot-group-collapse"]') as HTMLElement
           return {
             rowBtnOpacity: parseFloat(getComputedStyle(rowBtn).opacity),
             rowBtnW: rowBtn.offsetWidth,
@@ -980,6 +987,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
             grpBtnOpacity: parseFloat(getComputedStyle(grpBtn).opacity),
             grpBtnW: grpBtn.offsetWidth,
             grpBtnH: grpBtn.offsetHeight,
+            grpToggleH: grpToggle.offsetHeight,
             docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
           }
         })
@@ -989,6 +997,7 @@ describe('Remote Web Bots sidebar redesign (#192 Option A)', () => {
         expect(tabletMetrics.grpBtnOpacity).toBeGreaterThanOrEqual(0.5)
         expect(tabletMetrics.grpBtnW).toBeGreaterThanOrEqual(38)
         expect(tabletMetrics.grpBtnH).toBeGreaterThanOrEqual(38)
+        expect(tabletMetrics.grpToggleH).toBeGreaterThanOrEqual(38)
         expect(tabletMetrics.docOverflow).toBe(false)
 
         // Tap ⋯ on Alpha -> Mark as read clears unread badge & restores focus
