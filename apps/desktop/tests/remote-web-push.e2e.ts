@@ -373,11 +373,48 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     })
     const { url, apiKey } = await enableRemoteAccessInPreferences(app.page, port)
 
-    // Verify Desktop Preferences shows Notification devices section with ready status & empty state.
-    await app.page.getByTestId('remote-web-push-devices-section').waitFor()
+    // Verify Preferences › Remote Access no longer renders notification device controls and links to Notifications.
     const desktopPage = app.page
+    expect(await desktopPage.getByTestId('remote-web-push-devices-section').count()).toBe(0)
+    expect(await desktopPage.getByTestId('remote-web-vapid-subject').count()).toBe(0)
+    await desktopPage.getByTestId('remote-web-security-warning').waitFor()
+    await desktopPage.getByTestId('remote-web-pwa-guidance').waitFor()
+    await desktopPage.getByTestId('remote-web-notifications-link').waitFor()
+
+    // Verify Preferences › General no longer duplicates the System notifications toggle.
+    await desktopPage.getByRole('button', { name: 'General', exact: true }).click()
+    await desktopPage.getByTestId('preferences-general').waitFor()
+    expect(await desktopPage.getByTestId('preferences-general').getByRole('switch', { name: 'System notifications' }).count()).toBe(0)
+    expect(await desktopPage.getByTestId('preferences-general').getByRole('heading', { name: 'Notifications' }).count()).toBe(0)
+
+    // Verify Notifications nav placement (after Bots, before Remote Access) and Remote Access cross-link navigation.
+    const navLabels = await desktopPage.locator('.og-pref__navitem').allTextContents()
+    expect(navLabels.indexOf('Notifications')).toBe(navLabels.indexOf('Bots') + 1)
+    expect(navLabels.indexOf('Remote Access')).toBe(navLabels.indexOf('Notifications') + 1)
+
+    await desktopPage.getByRole('button', { name: 'Remote Access', exact: true }).click()
+    await desktopPage.getByTestId('preferences-remote-access').waitFor()
+    await desktopPage.getByTestId('remote-web-notifications-link').click()
+    await desktopPage.getByTestId('preferences-notifications').waitFor()
+
+    // Verify Desktop Preferences › Notifications shows System notifications (default off), Web Push readiness, VAPID validation, and empty enlisted devices state.
+    expect(await desktopPage.getByTestId('preferences-system-notifications').getAttribute('aria-checked')).toBe('false')
+    await desktopPage.getByTestId('remote-web-push-devices-section').waitFor()
     await expect.poll(() => desktopPage.getByTestId('remote-web-push-configured').textContent()).toBe('Ready')
     await desktopPage.getByTestId('remote-web-push-devices-empty').waitFor()
+
+    // VAPID contact subject validation (rejects .local, accepts mailto:, resets to default on blank Enter).
+    const vapidInput = desktopPage.getByTestId('remote-web-vapid-subject')
+    await vapidInput.fill('mailto:ops@opengit.local')
+    await vapidInput.press('Enter')
+    await desktopPage.getByTestId('remote-web-vapid-subject-error').waitFor()
+    await vapidInput.fill('mailto:alerts@example.com')
+    await desktopPage.getByTestId('remote-web-vapid-subject-apply').click()
+    await expect.poll(() => desktopPage.getByTestId('remote-web-vapid-subject-error').count()).toBe(0)
+    await expect.poll(() => desktopPage.getByTestId('remote-web-vapid-subject-apply').isDisabled()).toBe(true)
+    await vapidInput.fill('')
+    await vapidInput.press('Enter')
+    await expect.poll(() => desktopPage.getByTestId('remote-web-vapid-subject-apply').isDisabled()).toBe(true)
 
     browser = await chromium.launch()
 
@@ -563,6 +600,14 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     await configureAi(app.page, ai.url, 'stand-in')
     const { url, apiKey } = await enableRemoteAccessInPreferences(app.page, port)
 
+    // Navigate via Remote Access cross-link to Preferences › Notifications and configure a runtime VAPID contact subject.
+    const desktopPage = app.page
+    await desktopPage.getByTestId('remote-web-notifications-link').click()
+    await desktopPage.getByTestId('preferences-notifications').waitFor()
+    await desktopPage.getByTestId('remote-web-vapid-subject').fill('mailto:e2e@example.org')
+    await desktopPage.getByTestId('remote-web-vapid-subject-apply').click()
+    await expect.poll(() => desktopPage.getByTestId('remote-web-vapid-subject-apply').isDisabled()).toBe(true)
+
     browser = await chromium.launch()
     const webCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
     const webPage = await webCtx.newPage()
@@ -617,6 +662,11 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     const deliveredReq = pushGateway.requests[0]
     expect(deliveredReq.contentEncoding).toBe('aes128gcm')
     expect(deliveredReq.authorization).toMatch(/^vapid t=.+, k=.+$/)
+    const jwtMatch = deliveredReq.authorization.match(/^vapid t=([^,]+), k=/)
+    const jwtPayload = JSON.parse(Buffer.from(jwtMatch![1].split('.')[1], 'base64url').toString('utf8')) as {
+      sub?: string
+    }
+    expect(jwtPayload.sub).toBe('mailto:e2e@example.org')
     const decrypted = decryptAes128GcmPayload(deliveredReq.body, keys.privateKey, keys.auth)
     expect(decrypted.botId).toBe(alertBotId)
     expect(decrypted.botName).toBe('Alert Bot')
@@ -646,7 +696,6 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
         webPage.getByTestId('bot-notification-body').filter({ hasText: 'Chat must still arrive on 500' }).isVisible(),
       )
       .toBe(true)
-    const desktopPage = app.page
     await expect.poll(() => desktopPage.getByTestId('remote-web-push-device-error').textContent()).toContain('HTTP 500')
     expect((await desktopPage.getByTestId('remote-web-push-device-error').textContent()) ?? '').not.toContain('e2e-device-1')
 

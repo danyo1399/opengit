@@ -1197,9 +1197,16 @@
   background: var(--bg-graph);
 }
 
-/* Remote Access preferences */
+/* Remote Access & Notifications preferences */
 .og-remote-access__warning {
   margin-bottom: 16px;
+}
+
+.og-remote-access__notifications-hint {
+  margin-top: 20px;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  line-height: 1.5;
 }
 
 .og-remote-access__port-input {

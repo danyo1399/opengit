@@ -2,21 +2,22 @@
 status: implemented
 tags: ["#preferences", "#notifications", "#agents", "#settings"]
 created: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-29
+related: [docs/specs/app/notifications-preferences.md]
 ---
 
 # System notifications default off
 
 ## Context
 
-OpenGit can post operating system notifications when an AI agent or agent chat completes, so users are informed without keeping the app in focus. This behavior is controlled by the `systemNotifications` preference, exposed in the Preferences view (`System notifications`) and in the notification bell popover (`OS notifications`).
+OpenGit can post operating system notifications when an AI agent or agent chat completes, so users are informed without keeping the app in focus. This behavior is controlled by the `systemNotifications` preference, exposed in **Preferences › Notifications** (`System notifications`) and in the notification bell popover (`OS notifications`).
 
 Previously this preference defaulted to on, so a fresh profile started posting OS notifications for completed agent runs even though the user had not asked for them. Since desktop notifications are intrusive and can fail outright on platforms such as macOS when the app bundle is unsigned (see the parallel-local-builds spec, C-4), the default is now off and users opt in explicitly.
 
 ## Goals
 
 - Fresh or unconfigured profiles must not receive operating system notifications unless the user enables them.
-- Preserve the ability to opt in via the Preferences view or the notification bell popover, with the choice persisted per profile.
+- Preserve the ability to opt in via **Preferences › Notifications** or the notification bell popover, with the choice persisted per profile.
 
 ## Non-goals
 
@@ -26,7 +27,7 @@ Previously this preference defaulted to on, so a fresh profile started posting O
 ## Functional requirements
 
 - **FR-1** — A profile that has never set the `systemNotifications` preference must default to off: completed agent and agent chat runs are recorded in the in-app notification list but no operating system notification is posted.
-- **FR-2** — Enabling system notifications (Preferences view or notification bell popover) must immediately post operating system notifications for subsequent completed runs, and the choice must persist across restarts per profile.
+- **FR-2** — Enabling system notifications (**Preferences › Notifications** or notification bell popover) must immediately post operating system notifications for subsequent completed runs, and the choice must persist across restarts per profile.
 - **FR-3** — Disabling system notifications must immediately stop posting operating system notifications while in-app notifications continue to work.
 
 ## Technical requirements

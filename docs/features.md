@@ -34,7 +34,7 @@ touches your own.
 | Integrations | | See [Git providers](#git-providers). |
 | Command palette | **Tested** | The fuzzy finder (`⌘P`): `workflows` "the fuzzy finder jumps to a branch", `markdown` "Edit a file…" from it. |
 | Keyboard shortcuts | **Tested** | `shell` (undo and redo in a text field), `terminal` (the terminal's keystroke, where the shell has every other key), `favorites` (favorites by number). |
-| Preferences | **Tested** | `shell` (a graph setting), `tools` (hooks, LFS and SSH sections). |
+| Preferences | **Tested** | `shell` (a graph setting), `tools` (hooks, LFS and SSH sections), `notifications` and `remote-web-push` (dedicated **Preferences › Notifications** section with default-off `System notifications` synced with the Notification Bell popover, Web Push readiness, VAPID contact subject, and live enlisted devices, plus cross-link from **Preferences › Remote Access**; unit coverage in `apps/desktop/tests/notifications-preferences.unit.ts`). |
 | Themes | **Tested** | `shell` "switches between the dark and light themes". |
 
 ## Working with files
@@ -503,8 +503,10 @@ profile VAPID keys in `0600` `remote-push-vapid.json`, session-scoped CSRF-prote
 `/api/push/device` routes with zero raw endpoints/keys exposed, Remote Web
 **Notifications on this device** sheet with explicit HTTPS/iOS Home Screen PWA
 capability guidance, enrollment, rename, unsubscribe, re-enable, and sign-out
-cleanup, Desktop **Preferences › Remote Access → Notification devices** live
-list with rename and confirmed removal, RFC 8291 `aes128gcm` + RFC 8292 VAPID
+cleanup, Desktop **Preferences › Notifications** live
+list with VAPID contact subject override, rename, and confirmed removal (linked
+from **Preferences › Remote Access**, with unit coverage in
+`apps/desktop/tests/notifications-preferences.unit.ts`), RFC 8291 `aes128gcm` + RFC 8292 VAPID
 multi-device fan-out with `404`/`410` auto-cleanup and failure isolation, and
 service worker `push`/`notificationclick`/`pushsubscriptionchange` handlers with
 focused-chat duplicate suppression, tag dedupe, and `/b/:botId` deep-link

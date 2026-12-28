@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
@@ -368,5 +369,69 @@ describe('notification bell and OS notifications', () => {
     const osNotifs = await waitFor(() => readOsNotifications(userDataDir), (list) => list.length === 1, 'OS notification after quiet window lapse')
     expect(osNotifs[0].title).toBe('Agent chat completed')
     expect(osNotifs[0].body).toContain('Third lapsed reply.')
+  })
+
+  test('manages System notifications in Preferences › Notifications (not General), syncs with the bell popover, and persists across restart', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-notif-pref-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    // Default-off in Notification Bell popover.
+    await page.getByTestId('notification-bell').click()
+    const popover = page.getByTestId('notification-popover')
+    await popover.waitFor()
+    expect(await popover.getByTestId('notifications-system-toggle').getAttribute('aria-checked')).toBe('false')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'detached' })
+
+    // Open Preferences › General: System notifications is no longer duplicated there.
+    await page.getByRole('button', { name: 'Preferences' }).click()
+    await page.getByTestId('preferences-general').waitFor()
+    expect(await page.getByTestId('preferences-general').getByRole('switch', { name: 'System notifications' }).count()).toBe(0)
+    expect(await page.getByTestId('preferences-general').getByRole('heading', { name: 'Notifications' }).count()).toBe(0)
+
+    // Open Preferences › Notifications: toggle defaults off, enabling it syncs the bell popover and persists.
+    await page.getByTestId('preferences').getByRole('button', { name: 'Notifications', exact: true }).click()
+    await page.getByTestId('preferences-notifications').waitFor()
+    const prefToggle = page.getByTestId('preferences-system-notifications')
+    expect(await prefToggle.getAttribute('aria-checked')).toBe('false')
+
+    await prefToggle.click()
+    await expect.poll(() => prefToggle.getAttribute('aria-checked')).toBe('true')
+
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    expect(await popover.getByTestId('notifications-system-toggle').getAttribute('aria-checked')).toBe('true')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'detached' })
+
+    // Persist check across restart.
+    await app.close()
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const restartedPage = app.page
+    await restartedPage.getByTestId('repo-view').waitFor()
+    await restartedPage.getByRole('button', { name: 'Preferences' }).click()
+    await restartedPage.getByTestId('preferences').getByRole('button', { name: 'Notifications', exact: true }).click()
+    await restartedPage.getByTestId('preferences-notifications').waitFor()
+    expect(await restartedPage.getByTestId('preferences-system-notifications').getAttribute('aria-checked')).toBe('true')
+
+    // Turning off in the Notification Bell popover immediately syncs Preferences › Notifications.
+    await restartedPage.getByTestId('notification-bell').click()
+    const restartedPopover = restartedPage.getByTestId('notification-popover')
+    await restartedPopover.waitFor()
+    await restartedPopover.getByTestId('notifications-system-toggle').click()
+    await expect.poll(() => restartedPopover.getByTestId('notifications-system-toggle').getAttribute('aria-checked')).toBe('false')
+    await restartedPage.keyboard.press('Escape')
+    await restartedPopover.waitFor({ state: 'detached' })
+
+    await expect.poll(() => restartedPage.getByTestId('preferences-system-notifications').getAttribute('aria-checked')).toBe('false')
   })
 })

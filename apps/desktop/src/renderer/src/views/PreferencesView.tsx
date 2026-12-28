@@ -44,16 +44,17 @@ import { checkForUpdatesNow, latestReleaseUrl, openLatestRelease, promptUpdateAc
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import { McpPreferences } from '@renderer/panels/McpPreferences'
+import { NotificationPreferences } from '@renderer/panels/NotificationPreferences'
 import { PromptsPreferences } from '@renderer/panels/PromptsPreferences'
 import { RemoteAccessPreferences } from '@renderer/panels/RemoteAccessPreferences'
 import { SecretsPreferences } from '@renderer/panels/SecretsPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'remote-access' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'notifications' | 'remote-access' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
-const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
+export const PREFERENCES_NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'general', label: 'General' },
   { id: 'profiles', label: 'Profiles' },
   { id: 'graph', label: 'Commit graph' },
@@ -73,6 +74,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
   { id: 'bots', label: 'Bots' },
+  { id: 'notifications', label: 'Notifications' },
   { id: 'remote-access', label: 'Remote Access' },
   { id: 'mcp', label: 'MCP' },
   { id: 'prompts', label: 'Prompts' },
@@ -81,6 +83,8 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'preview', label: 'Preview features' },
   { id: 'about', label: 'About' },
 ]
+
+const NAV = PREFERENCES_NAV
 
 function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -222,14 +226,6 @@ function GeneralSection() {
       <Group title="Startup">
         <SwitchRow label="Start in the Launchpad" hint="When no repository is open at launch." value={settings.startInLaunchpad} onChange={(startInLaunchpad) => void update({ startInLaunchpad })} />
         <SwitchRow label="Reopen the repositories from last time" value={settings.reopenLastTabs} onChange={(reopenLastTabs) => void update({ reopenLastTabs })} />
-      </Group>
-      <Group title="Notifications">
-        <SwitchRow
-          label="System notifications"
-          hint="Send operating system notifications when an AI agent or agent chat completes."
-          value={settings.systemNotifications}
-          onChange={(systemNotifications) => void update({ systemNotifications })}
-        />
       </Group>
       <Group title="Confirmations">
         <SwitchRow label="Ask before discarding changes" hint="Unstaged changes cannot be recovered once discarded." value={settings.confirmDiscardAll} onChange={(confirmDiscardAll) => void update({ confirmDiscardAll })} />
@@ -3175,6 +3171,9 @@ export function PreferencesView() {
         break
       case 'bots':
         content = <BotsSection />
+        break
+      case 'notifications':
+        content = <NotificationPreferences />
         break
       case 'remote-access':
         content = <RemoteAccessPreferences />
