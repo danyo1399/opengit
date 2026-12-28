@@ -362,21 +362,14 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       .waitFor({ timeout: 10_000 })
     expect((await fakeCli.readProcesses())).toHaveLength(2)
 
-    // Trigger Reset conversation from bot menu -> confirm -> notice appears while prior history remains intact!
+    // Trigger unified New conversation from bot menu -> confirm -> transcript cleared with transient empty state!
     await page.getByTestId('bot-menu').click()
-    await page.getByRole('menuitem', { name: /Reset conversation/i }).click()
+    await page.getByRole('menuitem', { name: /New conversation/i }).click()
     const confirmDialog = page.getByRole('dialog')
-    await confirmDialog.getByRole('button', { name: 'Reset conversation' }).click()
-    await page
-      .getByTestId('bot-notice')
-      .filter({ hasText: 'Started a new conversation.' })
-      .waitFor({ timeout: 10_000 })
-    expect(
-      await page
-        .getByTestId('bot-message-assistant')
-        .filter({ hasText: 'Inspected clip.mp4: banner flickers at 0:03.' })
-        .count(),
-    ).toBeGreaterThanOrEqual(1)
+    await confirmDialog.getByRole('button', { name: 'New conversation' }).click()
+    await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+    expect(await page.getByTestId('bot-message-assistant').count()).toBe(0)
+    expect(await page.getByTestId('bot-notice').count()).toBe(0)
   })
 
   test('Desktop E2E: parent Pi bot creates Antigravity CLI sub-bot, sends video attachment via message_bot, receives respond_to_message over MCP, and continues same CLI conversation on follow-up', async () => {
@@ -722,11 +715,9 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       .toBe(1)
 
     await page.getByTestId('bot-menu').click()
-    await page.getByTestId('bot-menu-reset-conversation').click()
-    await page.getByRole('button', { name: 'Reset conversation' }).click()
-    await page
-      .getByText('Started a new conversation.')
-      .first()
-      .waitFor({ timeout: 10_000 })
+    await page.getByTestId('bot-menu-new-conversation').click()
+    await page.getByTestId('confirm-ok').click()
+    await page.getByTestId('bot-new-conversation-empty-state').waitFor({ timeout: 10_000 })
+    expect(await page.getByTestId('markdown-view').count()).toBe(0)
   })
 })

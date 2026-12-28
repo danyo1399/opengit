@@ -13,6 +13,7 @@ import type {
   BotBuiltinGroupCollapseState,
   BotChannelLiveEventPayload,
   BotCliHarnessInfo,
+  BotConversationClearedEvent,
   BotGroup,
   BotKnowledgeItem,
   BotMessagePin,
@@ -1220,6 +1221,8 @@ export interface AppEvents {
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
+  /** A bot's conversation history, pins, message-owned attachments, queued inbox, and model context were permanently cleared. */
+  'bots:conversation-cleared': BotConversationClearedEvent
   /** A CLI-backed bot's hidden interactive terminal emitted output bytes (only for attached diagnostic viewers). */
   'bots:cli-terminal-data': { botId: string; data: string; seq: number }
   /** A CLI-backed bot's persistent interactive terminal state changed. */

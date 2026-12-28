@@ -77,7 +77,6 @@ import {
   BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
-  CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX,
   botAttachmentMediaUrl,
   botInboxPartitionKey,
   botMessagePreview,
@@ -152,6 +151,7 @@ import {
   type BotKnowledgeListOptions,
   type BotListInfo,
   type BotMessageSearchQuery,
+  type BotNewConversationResult,
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
@@ -511,7 +511,15 @@ export interface CreateBotsApiOptions {
   getWorkflowsService?: () => { onBotDeleted(botId: string): number; countByOwner(botId: string): number } | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <
-    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+    K extends
+      | 'bots:event'
+      | 'bots:conversation-cleared'
+      | 'bots:channel'
+      | 'bots:list'
+      | 'bots:attachments'
+      | 'bots:knowledge'
+      | 'bots:pins'
+      | 'bots:metrics',
   >(
     event: K,
     payload: AppEvents[K],
@@ -533,6 +541,8 @@ export interface CreateBotsApiOptions {
   writeAgentsMd?: (target: string, content: string) => Promise<void>
   /** Optional session file move override (used in unit tests to simulate migration failures). */
   moveSessionFile?: (from: string, to: string) => Promise<void>
+  /** Optional file removal override (used in unit tests to simulate partial cleanup failures). */
+  removeFile?: (target: string) => Promise<void>
   /** Optional database backup configuration override for `bots.sqlite`. */
   dbBackup?: OpenManagedDatabaseOptions<BotsDb>['backup']
   /** Optional hook notified when `bots.sqlite` emits a migration/recovery/degraded alert. */
@@ -706,6 +716,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const dispatchAppEvent: <
     K extends
       | 'bots:event'
+      | 'bots:conversation-cleared'
       | 'bots:cli-terminal-data'
       | 'bots:cli-terminal-state'
       | 'bots:channel'
@@ -721,6 +732,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (options.eventBus) {
       if (event === 'bots:event') {
         options.eventBus.publish('bot.event', payload as AppEvents['bots:event'])
+      } else if (event === 'bots:conversation-cleared') {
+        options.eventBus.publish('bot.conversationCleared', payload as AppEvents['bots:conversation-cleared'])
       } else if (event === 'bots:cli-terminal-data') {
         options.eventBus.publish('bot.cliTerminalData', payload as AppEvents['bots:cli-terminal-data'])
       } else if (event === 'bots:cli-terminal-state') {
@@ -759,6 +772,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const emitAppEvent: <
     K extends
       | 'bots:event'
+      | 'bots:conversation-cleared'
       | 'bots:cli-terminal-data'
       | 'bots:cli-terminal-state'
       | 'bots:channel'
@@ -780,6 +794,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
   const moveSession = options.moveSessionFile ?? ((from: string, to: string) => fs.rename(from, to))
+  const removeFile = options.removeFile ?? ((target: string) => fs.rm(target, { force: true }))
+  async function removeFileSafe(target: string | null | undefined, context: { botId: string; kind: string }): Promise<void> {
+    if (!target) return
+    try {
+      await removeFile(target)
+    } catch (error) {
+      log.warn('best-effort file cleanup failed during conversation clear', {
+        botId: context.botId,
+        kind: context.kind,
+        target,
+        error,
+      })
+    }
+  }
   const maxSubBotDepth =
     typeof options.maxSubBotDepth === 'number' && Number.isFinite(options.maxSubBotDepth) && options.maxSubBotDepth >= 0
       ? Math.floor(options.maxSubBotDepth)
@@ -851,6 +879,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const liveSessions = new Map<string, Promise<LiveBotSession>>()
   const resolvedLive = new Map<string, LiveBotSession>()
   const deletingBots = new Map<string, Promise<void>>()
+  const clearingBots = new Set<string>()
   const backgroundTasks = new Set<Promise<void>>()
   const botBackgroundTasks = new Map<string, Set<Promise<void>>>()
   const approvals = new Map<string, PendingBotApproval>()
@@ -3531,6 +3560,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
     }
+    if (clearingBots.has(botId)) {
+      releaseClaimWithoutPenalty()
+      return { dispatched: false }
+    }
     const store = tryEnsureDb()
     if (!store) {
       const reason = 'Bots database is unavailable (degraded mode).'
@@ -3788,6 +3821,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const canAttemptImmediate =
       !dispatchingBots.has(botId) &&
+      !clearingBots.has(botId) &&
       !blockedBots.has(botId) &&
       (!activeLive || !isSessionBusyOrManual(activeLive))
 
@@ -9196,59 +9230,273 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       live.handle.resizeTerminal(cols, rows)
     },
 
-    async resetCliConversation(botId: string) {
+    async newConversation(botId: string): Promise<BotNewConversationResult> {
       const store = ensureDb()
+      if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
+      if (clearingBots.has(botId)) {
+        throw new Error('A new conversation is already starting for this bot.')
+      }
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
-      if (record.backend !== 'cli-agent') {
-        throw new Error('Reset conversation is only available for CLI-backed bots.')
-      }
+
       const existingLive = resolvedLive.get(botId)
+      const pendingLiveStart = liveSessions.get(botId)
       if (
-        getDurableQueuedCount(botId) > 0 ||
+        dispatchingBots.has(botId) ||
+        (!existingLive && Boolean(pendingLiveStart)) ||
         (existingLive &&
           !existingLive.disposed &&
-          (isSessionBusyOrManual(existingLive) || existingLive.pendingSteers.length > 0))
+          (isSessionBusyOrManual(existingLive) ||
+            existingLive.pendingSteers.length > 0 ||
+            hasPendingApproval(existingLive.transcript) ||
+            hasPendingApprovalEntryForBot(botId)))
       ) {
-        throw new Error('Wait for the bot to become idle or stop it before resetting the conversation.')
+        throw new Error('Wait for the bot to become idle or stop it before starting a new conversation.')
       }
 
-      clearAllIdleTimers(botId)
-      const resetAt = now()
-      let previousConversationId = record.cliSessionId
-      if (existingLive && !existingLive.disposed && isCliSessionHandle(existingLive.handle)) {
-        const res = await existingLive.handle.resetConversation()
-        previousConversationId = res.previousConversationId ?? previousConversationId
-      } else {
-        await fs.rm(path.join(botHomeDir(botId), '.agents', 'cli-sync-state.json'), { force: true }).catch(() => undefined)
-      }
+      clearingBots.add(botId)
+      const clearedAt = now()
+      try {
+        clearAllIdleTimers(botId)
+        compactionAttemptedAnchorByBot.delete(botId)
+        botEventCoalescer.clear(botId)
 
-      store.updateBot(botId, {
-        cliSessionId: null,
-        updatedAt: resetAt,
-      })
-      compactionAttemptedAnchorByBot.delete(botId)
+        // Transactional DB clear first so a DB failure leaves live sessions, inbox, and disk files untouched.
+        const dbResult = store.clearBotConversation(botId, { clearedAt })
+        if (!dbResult) {
+          throw new Error('That bot no longer exists.')
+        }
 
-      const noticeText = `${CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX} Previous transcript history remains searchable.`
-      if (existingLive && !existingLive.disposed) {
-        existingLive.idleSinceAt = resetAt
-        emit(existingLive, { type: 'notice', tone: 'info', text: noticeText, at: resetAt })
-        armIdleDisposeTimer(botId, existingLive)
-      } else {
-        const item: AgentTranscriptItem = { kind: 'notice', tone: 'info', text: noticeText, at: resetAt }
-        const rowId = store.insertMessage(botId, item, resetAt)
-        const stampedItem: AgentTranscriptItem = { ...item, id: String(rowId), at: resetAt }
-        store.updateMessage(rowId, stampedItem, resetAt)
-        emitAppEvent('bots:event', {
+        // Dispose or reset the live model session (Pi or CLI) after DB commit succeeds.
+        let previousCliSessionId = dbResult.previousCliSessionId
+        const liveNow = resolvedLive.get(botId)
+        const keepAttachedCliLive = Boolean(
+          record.backend === 'cli-agent' &&
+            liveNow &&
+            !liveNow.disposed &&
+            isCliSessionHandle(liveNow.handle) &&
+            liveNow.handle.terminalAttached,
+        )
+
+        if (keepAttachedCliLive && liveNow && isCliSessionHandle(liveNow.handle)) {
+          liveNow.runToken++
+          liveNow.transcript = { items: [], busy: false }
+          liveNow.rowIdByKey.clear()
+          liveNow.rowIdByItem = new WeakMap()
+          liveNow.lastActivityAt = null
+          liveNow.idleCompactionAnchorAt = null
+          liveNow.idleSinceAt = clearedAt
+          liveNow.lastAccessedAt = clearedAt
+          liveNow.activeOrigin = undefined
+          liveNow.activeChain = undefined
+          liveNow.activeLineage = undefined
+          liveNow.pendingResponseObligation = null
+          liveNow.activeTurnPromptText = ''
+          liveNow.activeTurnReplyText = ''
+          liveNow.activeTurnError = null
+          liveNow.pendingAssistantReservedId = null
+          liveNow.pendingImageDescriptions.length = 0
+          liveNow.stagedAttachments.length = 0
+          liveNow.activeTurnStartRowId = null
+          liveNow.activeTurnUserMessageId = null
+          liveNow.pendingBuiltinAudit.clear()
+          liveNow.lastChatExchangeId = null
+          liveNow.pendingToolMetrics.clear()
+          liveNow.compacting = false
+          liveNow.hasPendingCompactionStart = false
+          liveNow.compactionTerminalEmitted = false
+          liveNow.compactionTerminalOutcome = 'none'
+          const resetRes = await liveNow.handle.resetConversation()
+          previousCliSessionId = resetRes.previousConversationId ?? previousCliSessionId
+          armIdleDisposeTimer(botId, liveNow)
+        } else {
+          const pendingPromise = liveSessions.get(botId)
+          liveSessions.delete(botId)
+          resolvedLive.delete(botId)
+          if (liveNow && !liveNow.disposed) {
+            liveNow.runToken++
+            liveNow.pendingResponseObligation = null
+            liveNow.pendingImageDescriptions.length = 0
+            liveNow.stagedAttachments.length = 0
+            liveNow.disposed = true
+            liveNow.unsubscribe()
+            await abortHandle(liveNow.handle)
+            liveNow.handle.dispose()
+            try {
+              options.onBotSessionEnded?.(botId)
+            } catch {
+              // Best-effort cleanup when a bot session ends.
+            }
+          } else if (pendingPromise) {
+            const started = await pendingPromise.catch(() => null)
+            if (started && !started.disposed) {
+              started.runToken++
+              started.pendingResponseObligation = null
+              started.pendingImageDescriptions.length = 0
+              started.stagedAttachments.length = 0
+              started.disposed = true
+              started.unsubscribe()
+              await abortHandle(started.handle)
+              started.handle.dispose()
+              try {
+                options.onBotSessionEnded?.(botId)
+              } catch {
+                // Best-effort cleanup when a bot session ends.
+              }
+            }
+          }
+          cliSessionStatuses.delete(botId)
+        }
+
+        // Purge durable per-bot inbox partition and reconcile pending routine runs.
+        blockedBots.delete(botId)
+        let purgedMessages: QueueMessage<BotInboxItem>[] = []
+        try {
+          purgedMessages = inboxQueues.purgePartition<BotInboxItem>(
+            BOT_INBOX_QUEUE_NAME,
+            botInboxPartitionKey(botId),
+          )
+        } catch (error) {
+          log.warn('failed to purge durable bot.inbox partition during conversation clear', { botId, error })
+          purgedMessages = []
+        }
+
+        let purgedQueued = 0
+        const removedAttachments: BotAttachmentRecord[] = [...dbResult.removedAttachments]
+        const reconciledRoutineRunIds = new Set<string>()
+        for (const msg of purgedMessages) {
+          if (msg.state !== 'queued' && msg.state !== 'claimed') continue
+          purgedQueued++
+          if (!isBotInboxItem(msg.payload)) continue
+          const item = msg.payload
+          for (const attId of newlyCreatedAttachmentIdsOfItem(item)) {
+            abortExtraction(attId)
+            const existingAtt = store.getAttachment(botId, attId)
+            if (
+              existingAtt &&
+              existingAtt.messageId === null &&
+              (existingAtt.knowledgeId ?? null) === null &&
+              store.countAttachmentMessageRefs(botId, attId) === 0
+            ) {
+              const deletedAtt = store.deleteAttachment(botId, attId)
+              if (deletedAtt) {
+                removedAttachments.push(deletedAtt)
+              }
+            }
+          }
+          if (item.kind === 'routine' && item.routine?.runId) {
+            reconciledRoutineRunIds.add(item.routine.runId)
+            const routineService = options.getRoutineService?.()
+            if (routineService) {
+              routineService.onRoutineTurnSettled(item.routine.runId, {
+                aborted: true,
+                manualAbort: true,
+                turnError: null,
+              })
+            } else {
+              store.updateRoutineRun(item.routine.runId, {
+                status: 'cancelled',
+                retryable: false,
+                error: 'Cancelled: conversation cleared',
+                finishedAt: clearedAt,
+              })
+            }
+          }
+        }
+
+        // Reconcile any remaining stale 'running' routine runs for this idle bot so none remain stuck.
+        for (const run of store.listRunningRoutineRuns()) {
+          if (reconciledRoutineRunIds.has(run.id)) continue
+          const routine = store.getRoutine(run.routineId)
+          if (!routine || routine.botId !== botId) continue
+          reconciledRoutineRunIds.add(run.id)
+          const routineService = options.getRoutineService?.()
+          if (routineService) {
+            routineService.onRoutineTurnSettled(run.id, {
+              aborted: true,
+              manualAbort: true,
+              turnError: null,
+            })
+          } else {
+            store.updateRoutineRun(run.id, {
+              status: 'cancelled',
+              retryable: false,
+              error: 'Cancelled: conversation cleared',
+              finishedAt: clearedAt,
+            })
+          }
+        }
+
+        // Post-DB filesystem cleanup (safe per-file best-effort; DB rows are already consistently cleared).
+        mediaRegistry.clearBot(botId)
+        for (const att of removedAttachments) {
+          abortExtraction(att.id)
+          await removeFileSafe(att.storedPath, { botId, kind: 'attachment' })
+          await removeFileSafe(att.thumbnailPath, { botId, kind: 'attachment-thumbnail' })
+        }
+
+        const homeDir = botHomeDir(botId)
+        if (record.backend === 'cli-agent') {
+          if (!keepAttachedCliLive) {
+            await removeFileSafe(path.join(homeDir, '.agents', 'cli-sync-state.json'), {
+              botId,
+              kind: 'cli-sync-state',
+            })
+          }
+        } else {
+          const canonicalHistory = botChatHistoryPath(botId)
+          await removeFileSafe(canonicalHistory, { botId, kind: 'pi-session' })
+          if (dbResult.previousPiSessionFile && dbResult.previousPiSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
+            const legacyPath = resolveInside(homeDir, dbResult.previousPiSessionFile)
+            if (legacyPath && legacyPath !== canonicalHistory) {
+              await removeFileSafe(legacyPath, { botId, kind: 'pi-session-legacy' })
+            }
+          }
+        }
+
+        recordActivity({
+          scope: 'bot',
           botId,
-          event: { type: 'notice', tone: 'info', text: noticeText, messageId: String(rowId), at: resetAt },
+          repoPath: null,
+          at: clearedAt,
+          label: 'User: New conversation',
+          detail: `Cleared conversation for ${record.name} (${dbResult.deletedMessages} messages, ${dbResult.deletedPins} pins, ${removedAttachments.length} attachments, ${purgedQueued} queued)`,
+          durationMs: Math.max(0, now() - clearedAt),
+          ok: true,
+          error: '',
         })
-      }
-      broadcastList()
-      return {
-        botId,
-        previousConversationId,
-        resetAt,
+
+        // Broadcast cleared state to all Desktop and Remote Web clients (no persisted notice row).
+        broadcastAttachments(botId)
+        broadcastPins(botId)
+        if (dbResult.knowledgeSourceIdsCleared > 0) {
+          broadcastKnowledge(botId)
+        }
+        emitAppEvent('bots:conversation-cleared', {
+          botId,
+          clearedAt,
+          deletedMessages: dbResult.deletedMessages,
+          deletedPins: dbResult.deletedPins,
+          deletedAttachments: removedAttachments.length,
+          purgedQueued,
+        })
+        broadcastList()
+
+        return {
+          botId,
+          clearedAt,
+          deletedMessages: dbResult.deletedMessages,
+          deletedPins: dbResult.deletedPins,
+          deletedAttachments: removedAttachments.length,
+          purgedQueued,
+          previousPiSessionFile: dbResult.previousPiSessionFile,
+          previousCliSessionId,
+        }
+      } finally {
+        clearingBots.delete(botId)
+        if (!closed && getDurableQueuedCount(botId) > 0) {
+          inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        }
       }
     },
 

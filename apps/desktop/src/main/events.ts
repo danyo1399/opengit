@@ -1529,6 +1529,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'chat.sessions': 'chat:sessions',
   'chat.defaultModel': 'chat:defaultModel',
   'bot.event': 'bots:event',
+  'bot.conversationCleared': 'bots:conversation-cleared',
   'bot.cliTerminalData': 'bots:cli-terminal-data',
   'bot.cliTerminalState': 'bots:cli-terminal-state',
   'bot.channel': 'bots:channel',

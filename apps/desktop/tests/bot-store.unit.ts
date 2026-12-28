@@ -31,6 +31,7 @@ const botsApiMock = {
   removeQueued: vi.fn(),
   abort: vi.fn(),
   compact: vi.fn(),
+  newConversation: vi.fn(),
   setModel: vi.fn(),
   setReasoningEffort: vi.fn(),
   answer: vi.fn(),
@@ -677,5 +678,92 @@ describe('botStore', () => {
     // Re-opening Channel view explicitly marks it viewed up to seq 2.
     useBots.getState().markChannelViewed(owner.id, 2)
     expect(useBots.getState().channelLastViewedSeqById[owner.id]).toBe(2)
+  })
+
+  it('clears transcript, pagination, pins, pending quote, queued dock, and bot summary on newConversation and bots:conversation-cleared broadcasts', async () => {
+    const bot = makeBot({
+      id: 'bot-clear-1',
+      name: 'Clearable',
+      lastMessage: 'Old reply',
+      lastMessageAt: 5000,
+      unread: 3,
+      queuedCount: 2,
+      piSessionFile: 'chat-history.jsonl',
+    })
+    const pin: BotMessagePin = {
+      botId: bot.id,
+      messageId: 10,
+      role: 'assistant',
+      kind: 'text',
+      at: 5000,
+      pinnedAt: 5100,
+      pinnedBy: { kind: 'user' },
+      excerpt: 'Pinned text',
+    }
+    botsApiMock.list.mockResolvedValue({
+      bots: [bot],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+    })
+    botsApiMock.open.mockResolvedValue({
+      bot,
+      models: [MODEL],
+      model: MODEL,
+      reasoningEffort: 'medium',
+      transcript: {
+        items: [
+          { kind: 'user', id: '9', text: 'Hello', at: 4900 },
+          { kind: 'assistant', id: '10', text: 'Old reply', thinking: '', streaming: false, at: 5000 },
+        ],
+        busy: false,
+        queued: [{ id: 'q-1', text: 'Queued item' }],
+      },
+      pins: [pin],
+      counts: { attachments: 2, knowledge: 1, pins: 1, routines: 0, workflows: 0 },
+    })
+    botsApiMock.newConversation.mockResolvedValue({
+      botId: bot.id,
+      clearedAt: 9000,
+      deletedMessages: 2,
+      deletedPins: 1,
+      deletedAttachments: 1,
+      purgedQueued: 1,
+      previousPiSessionFile: 'chat-history.jsonl',
+      previousCliSessionId: null,
+    })
+
+    await useBots.getState().hydrate()
+    await useBots.getState().openBot(bot.id)
+    useBots.getState().setPendingQuote(bot.id, {
+      messageId: '10',
+      author: 'bot',
+      excerpt: 'Old reply',
+    })
+
+    const ok = await useBots.getState().newConversation(bot.id)
+    expect(ok).toBe(true)
+    expect(botsApiMock.newConversation).toHaveBeenCalledWith(bot.id)
+
+    const state = useBots.getState()
+    expect(state.transcripts[bot.id]?.items).toEqual([])
+    expect(state.transcripts[bot.id]?.queued).toBeUndefined()
+    expect(state.pinsByBot[bot.id]).toEqual([])
+    expect(state.latestPinByBot[bot.id]).toBeNull()
+    expect(state.countsByBot[bot.id]?.pins).toBe(0)
+    expect(state.pendingQuotes[bot.id]).toBeNull()
+    expect(state.conversationClearedAtByBot[bot.id]).toBe(9000)
+    expect(state.bots[0]?.lastMessage).toBeNull()
+    expect(state.bots[0]?.lastMessageAt).toBeNull()
+    expect(state.bots[0]?.unread).toBe(0)
+    expect(state.bots[0]?.queuedCount).toBe(0)
+    expect(state.bots[0]?.piSessionFile).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith('info', 'New conversation started')
+
+    // Subsequent incoming user event clears the transient empty-state marker.
+    useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Fresh start', messageId: '11', at: 9100 })
+    expect(useBots.getState().conversationClearedAtByBot[bot.id]).toBeUndefined()
   })
 })

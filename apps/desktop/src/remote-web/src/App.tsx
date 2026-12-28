@@ -18,6 +18,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type RefObject,
 } from 'react'
 import {
@@ -56,6 +57,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Square,
@@ -82,6 +84,7 @@ import {
   BOT_GROUP_NAME_MAX_CHARS,
   botGroupNameError,
   buildBotListViewModel,
+  buildNewConversationConfirmationCopy,
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
   cliBotHarnessDisplayName,
@@ -175,7 +178,9 @@ interface PendingUpload {
 interface ConfirmState {
   title: string
   description: string
+  body?: ReactNode
   confirmLabel: string
+  danger?: boolean
   onConfirm: () => Promise<void> | void
 }
 
@@ -686,6 +691,7 @@ function BotListPanel({
   onOpenZoom,
   onOpenPush,
   onNewBot,
+  onNewConversation,
   onEditBot,
   onDeleteBot,
   onMoveBotToSection,
@@ -699,6 +705,7 @@ function BotListPanel({
   onOpenZoom: () => void
   onOpenPush: () => void
   onNewBot: () => void
+  onNewConversation: (bot: RemoteWebBotSummary) => void
   onEditBot: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
   onMoveBotToSection: (bot: RemoteWebBotSummary) => void
@@ -734,6 +741,7 @@ function BotListPanel({
   const renameInputRef = useRef<HTMLInputElement>(null)
   const renameCommitGuardRef = useRef(false)
   const [groupMenuTargetId, setGroupMenuTargetId] = useState<string | null>(null)
+  const [botMenuTargetId, setBotMenuTargetId] = useState<string | null>(null)
 
   const activeDragRef = useRef<RemoteActiveDrag | null>(null)
   const [dropTargetSectionId, setDropTargetSectionId] = useState<string | null>(null)
@@ -1008,6 +1016,10 @@ function BotListPanel({
         draggable={!degraded && !isSubBot}
         onDragStart={!isSubBot ? (event) => handleBotDragStart(event, bot) : undefined}
         onDragEnd={!isSubBot ? clearDragState : undefined}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          setBotMenuTargetId(bot.id)
+        }}
       >
         <button
           type="button"
@@ -1128,6 +1140,17 @@ function BotListPanel({
             <button
               type="button"
               className="rw-icon-btn"
+              aria-label={`New conversation for ${bot.name}`}
+              title="New conversation"
+              disabled={Boolean(degraded) || bot.busy || bot.compacting || Boolean(bot.cliManualControl)}
+              data-testid="bot-row-new-conversation-btn"
+              onClick={() => onNewConversation(bot)}
+            >
+              <RotateCcw className="rw-icon" aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="rw-icon-btn"
               aria-label={`Edit ${bot.name}`}
               title="Edit bot"
               disabled={Boolean(degraded)}
@@ -1159,6 +1182,7 @@ function BotListPanel({
   const groupMenuIndex = groupMenuSection
     ? customSections.findIndex((section) => section.id === groupMenuSection.id)
     : -1
+  const botMenuTarget = botMenuTargetId ? (bots.find((candidate) => candidate.id === botMenuTargetId) ?? null) : null
 
   return (
     <aside ref={sidebarRef} className="rw-sidebar" data-testid="remote-bot-list-view">
@@ -1465,6 +1489,126 @@ function BotListPanel({
         )}
       </div>
 
+      {botMenuTarget && (
+        <div
+          className="rw-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Actions for ${botMenuTarget.name}`}
+          data-testid="bot-row-context-menu"
+          onClick={() => setBotMenuTargetId(null)}
+        >
+          <div className="rw-sheet rw-sheet--sm" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <h2>{botMenuTarget.name}</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close bot actions"
+                onClick={() => setBotMenuTargetId(null)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body rw-menu-list">
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-context-open"
+                onClick={() => {
+                  const targetId = botMenuTarget.id
+                  setBotMenuTargetId(null)
+                  void openBot(targetId)
+                }}
+              >
+                <BotMessageSquare className="rw-icon" aria-hidden />
+                <span>Open chat</span>
+              </button>
+              {botMenuTarget.parentBotId === null && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={Boolean(degraded)}
+                  data-testid="bot-context-pin"
+                  onClick={() => {
+                    const target = botMenuTarget
+                    setBotMenuTargetId(null)
+                    void setBotPinned(target.id, !target.pinned)
+                  }}
+                >
+                  {botMenuTarget.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+                  <span>{botMenuTarget.pinned ? 'Unpin from top' : 'Pin to top'}</span>
+                </button>
+              )}
+              {botMenuTarget.parentBotId === null && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={Boolean(degraded)}
+                  data-testid="bot-context-move-section"
+                  onClick={() => {
+                    const target = botMenuTarget
+                    setBotMenuTargetId(null)
+                    onMoveBotToSection(target)
+                  }}
+                >
+                  <FolderInput className="rw-icon" aria-hidden />
+                  <span>Move to section…</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="rw-menu-item rw-menu-item--danger"
+                disabled={
+                  Boolean(degraded) ||
+                  botMenuTarget.busy ||
+                  botMenuTarget.compacting ||
+                  Boolean(botMenuTarget.cliManualControl)
+                }
+                data-testid="bot-context-new-conversation"
+                onClick={() => {
+                  const target = botMenuTarget
+                  setBotMenuTargetId(null)
+                  onNewConversation(target)
+                }}
+              >
+                <RotateCcw className="rw-icon" aria-hidden />
+                <span>New conversation…</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={Boolean(degraded)}
+                data-testid="bot-context-edit"
+                onClick={() => {
+                  const target = botMenuTarget
+                  setBotMenuTargetId(null)
+                  onEditBot(target)
+                }}
+              >
+                <Pencil className="rw-icon" aria-hidden />
+                <span>Edit bot…</span>
+              </button>
+              <hr className="rw-menu-sep" />
+              <button
+                type="button"
+                className="rw-menu-item rw-menu-item--danger"
+                disabled={Boolean(degraded)}
+                data-testid="bot-context-delete"
+                onClick={() => {
+                  const target = botMenuTarget
+                  setBotMenuTargetId(null)
+                  onDeleteBot(target)
+                }}
+              >
+                <Trash2 className="rw-icon" aria-hidden />
+                <span>Delete bot…</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {groupMenuSection && groupMenuSection.group && (
         <div
           className="rw-backdrop"
@@ -1552,7 +1696,7 @@ function BotChatPanel({
   onEditBot,
   onMoveBotToSection,
   onCompactBot,
-  onResetCliConversation,
+  onNewConversation,
   onDeleteBot,
   onRequestDeleteAttachment,
   onRequestDeleteKnowledge,
@@ -1563,7 +1707,7 @@ function BotChatPanel({
   onEditBot: (bot: RemoteWebBotSummary) => void
   onMoveBotToSection: (bot: RemoteWebBotSummary) => void
   onCompactBot: (bot: RemoteWebBotSummary) => void
-  onResetCliConversation: (bot: RemoteWebBotSummary) => void
+  onNewConversation: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
   onRequestDeleteAttachment: (botId: string, record: RemoteWebAttachmentRecord) => void
   onRequestDeleteKnowledge: (botId: string, item: BotKnowledgeItem) => void
@@ -1597,6 +1741,7 @@ function BotChatPanel({
   const referencedAttachments = useRemoteBots((state) => state.referencedAttachmentsByBot[bot.id])
   const referencedPins = useRemoteBots((state) => state.referencedPinsByBot[bot.id])
   const toolOutputs = useRemoteBots((state) => state.toolOutputsByBot[bot.id])
+  const conversationClearedAt = useRemoteBots((state) => state.conversationClearedAtByBot[bot.id] ?? null)
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const { canInstall, triggerInstall } = usePwaInstall()
 
@@ -1708,6 +1853,25 @@ function BotChatPanel({
       setPendingUploads([])
     }
   }, [bot.id])
+
+  useEffect(() => {
+    if (conversationClearedAt === null) return
+    savedScrollRef.current = null
+    pendingPrependAnchorRef.current = null
+    jumpSeqRef.current++
+    setHighlightedId(null)
+    setPendingJumpId(null)
+    setMenuOpen(false)
+    setPinsOpen(false)
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchCommitted('')
+    setSearchResults([])
+    setSearchLoading(false)
+    setSearchError(null)
+    setSearchActiveIndex(0)
+    setImagePreview(null)
+  }, [conversationClearedAt])
 
   useEffect(
     () => () => {
@@ -2200,8 +2364,8 @@ function BotChatPanel({
           Boolean(bot.cliHasCompactableHistory ?? bot.hasSession),
       )
     : Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
-  const canResetCliConversation = Boolean(
-    isCliBot && !busy && !bot.cliManualControl && (bot.queuedCount ?? 0) === 0,
+  const canStartNewConversation = Boolean(
+    !busy && !bot.cliManualControl,
   )
 
   const recall = useMessageHistoryRecall({
@@ -2697,6 +2861,11 @@ function BotChatPanel({
                   <BotAvatar bot={bot} size="lg" />
                   <div className="rw-intro__name">{bot.name}</div>
                   {bot.about.trim() && <p className="rw-intro__about">{bot.about.trim()}</p>}
+                  {conversationClearedAt !== null && (
+                    <p className="rw-new-conv-banner" role="status" data-testid="bot-new-conversation-empty-state">
+                      New conversation started. Prior chat history and model context were cleared.
+                    </p>
+                  )}
                   <p className="rw-intro__hint">Send a message to start this conversation.</p>
                 </div>
               ) : null}
@@ -3349,21 +3518,19 @@ function BotChatPanel({
                 <Minimize2 className="rw-icon" aria-hidden />
                 <span>{isCliBot ? 'Compact conversation' : 'Compact conversation…'}</span>
               </button>
-              {isCliBot && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={!canResetCliConversation || Boolean(degraded)}
-                  data-testid="bot-menu-reset-conversation"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onResetCliConversation(bot)
-                  }}
-                >
-                  <RefreshCw className="rw-icon" aria-hidden />
-                  <span>Reset conversation…</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="rw-menu-item rw-menu-item--danger"
+                disabled={!canStartNewConversation || Boolean(degraded)}
+                data-testid="bot-menu-new-conversation"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onNewConversation(bot)
+                }}
+              >
+                <RotateCcw className="rw-icon" aria-hidden />
+                <span>New conversation…</span>
+              </button>
               <button
                 type="button"
                 className="rw-menu-item"
@@ -3529,7 +3696,7 @@ export function App() {
     deleteBot,
     deleteGroup,
     compactBot,
-    resetCliConversation,
+    newConversation,
     deleteBotAttachment,
     deleteBotKnowledge,
     pushToast,
@@ -3785,6 +3952,35 @@ export function App() {
     })
   }
 
+  const requestNewConversation = (bot: RemoteWebBotSummary) => {
+    const copy = buildNewConversationConfirmationCopy(bot)
+    setConfirmState({
+      title: copy.title,
+      description: copy.lead,
+      body: (
+        <div className="rw-new-conv-dialog" data-testid="new-conversation-confirm-body">
+          {copy.queuedWarning && (
+            <div className="rw-new-conv-warning" role="alert" data-testid="new-conversation-queued-warning">
+              {copy.queuedWarning}
+            </div>
+          )}
+          <div className="rw-new-conv-heading">Permanently deleted:</div>
+          <ul className="rw-new-conv-list">
+            {copy.deletedItems.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
+          <p className="rw-new-conv-preserved">{copy.preservedSummary}</p>
+        </div>
+      ),
+      confirmLabel: copy.confirmLabel,
+      danger: true,
+      onConfirm: async () => {
+        await newConversation(bot.id)
+      },
+    })
+  }
+
   return (
     <div ref={rootRef} className="rw-root">
       {authStatus === 'checking' ? (
@@ -3814,6 +4010,7 @@ export function App() {
             onOpenZoom={() => setZoomSheetOpen(true)}
             onOpenPush={() => setPushSheetOpen(true)}
             onNewBot={() => setBotDialog({ mode: 'create' })}
+            onNewConversation={requestNewConversation}
             onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
             onDeleteBot={requestDeleteBot}
             onMoveBotToSection={(bot) => setMoveBotTargetId(bot.id)}
@@ -3854,17 +4051,7 @@ export function App() {
                     setCompactTarget(bot)
                   }
                 }}
-                onResetCliConversation={(bot) =>
-                  setConfirmState({
-                    title: `Reset conversation for "${bot.name}"?`,
-                    description:
-                      'Starts a fresh Antigravity conversation on the next turn. Your mirrored chat history, attachments, rules, skills, and AGENTS.md will be kept intact.',
-                    confirmLabel: 'Reset conversation',
-                    onConfirm: async () => {
-                      await resetCliConversation(bot.id)
-                    },
-                  })
-                }
+                onNewConversation={requestNewConversation}
                 onDeleteBot={requestDeleteBot}
                 onRequestDeleteAttachment={requestDeleteAttachment}
                 onRequestDeleteKnowledge={requestDeleteKnowledge}
@@ -3917,7 +4104,9 @@ export function App() {
         <ConfirmDialog
           title={confirmState.title}
           description={confirmState.description}
+          body={confirmState.body}
           confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger}
           onClose={() => setConfirmState(null)}
           onConfirm={confirmState.onConfirm}
         />

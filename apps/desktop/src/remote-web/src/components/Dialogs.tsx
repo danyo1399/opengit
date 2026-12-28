@@ -5,7 +5,7 @@
  * - Confirm destructive action (delete bot, attachment, knowledge)
  * - Full-screen Image Preview lightbox with download link
  */
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Download, Image as ImageIcon, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
@@ -739,6 +739,7 @@ export function CompactDialog({
 export function ConfirmDialog({
   title,
   description,
+  body,
   confirmLabel,
   danger = true,
   onClose,
@@ -746,6 +747,7 @@ export function ConfirmDialog({
 }: {
   title: string
   description: string
+  body?: ReactNode
   confirmLabel: string
   danger?: boolean
   onClose: () => void
@@ -775,6 +777,7 @@ export function ConfirmDialog({
         </div>
         <div className="rw-sheet__body">
           <p className="rw-sheet__desc">{description}</p>
+          {body}
         </div>
         <div className="rw-sheet__foot">
           <button type="button" className="rw-btn" disabled={busy} data-testid="confirm-cancel" onClick={onClose}>

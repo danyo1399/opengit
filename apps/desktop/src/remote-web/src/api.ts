@@ -10,12 +10,12 @@ import type {
   BotKnowledgeListOptions,
   BotMessagePin,
   BotMessageSearchHit,
+  BotNewConversationResult,
   BotSettingsPatch,
   BotToolOutputDetail,
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
-  CliBotResetConversationResult,
   CreateBotInput,
   UpdateBotInput,
 } from '@shared/bots'
@@ -348,9 +348,9 @@ export const remoteApi = {
     })
   },
 
-  resetCliConversation(botId: string): Promise<CliBotResetConversationResult> {
-    return requestJson<CliBotResetConversationResult>(
-      `/api/bots/${encodeURIComponent(botId)}/reset-conversation`,
+  newConversation(botId: string): Promise<BotNewConversationResult> {
+    return requestJson<BotNewConversationResult>(
+      `/api/bots/${encodeURIComponent(botId)}/new-conversation`,
       { method: 'POST', body: {} },
     )
   },
@@ -620,6 +620,7 @@ export interface EventStreamHandlers {
 const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:list',
   'bots:event',
+  'bots:conversation-cleared',
   'bots:attachments',
   'bots:knowledge',
   'bots:pins',

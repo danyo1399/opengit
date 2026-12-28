@@ -137,7 +137,7 @@ import { BotWorkflowsView } from './BotWorkflowsView'
 import {
   confirmDeleteBot,
   confirmDeleteBotGroup,
-  confirmResetCliConversation,
+  confirmNewConversation,
   openCompactBotDialog,
   openCreateBotDialog,
   openEditBotDialog,
@@ -1158,17 +1158,6 @@ export function BotListView({ onClose }: { onClose: () => void }) {
                 !bot.cliHasCompactableHistory,
               onSelect: () => void openCompactBotDialog(bot),
             },
-            {
-              label: 'Reset conversation…',
-              icon: <RotateCcw />,
-              disabled:
-                Boolean(degraded) ||
-                bot.busy ||
-                bot.compacting ||
-                Boolean(bot.cliManualControl) ||
-                (bot.queuedCount ?? 0) > 0,
-              onSelect: () => void confirmResetCliConversation(bot),
-            },
           ]
         : [
             {
@@ -1178,6 +1167,17 @@ export function BotListView({ onClose }: { onClose: () => void }) {
               onSelect: () => void openCompactBotDialog(bot),
             },
           ]),
+      {
+        label: 'New conversation…',
+        icon: <RotateCcw />,
+        danger: true,
+        disabled:
+          Boolean(degraded) ||
+          bot.busy ||
+          bot.compacting ||
+          Boolean(bot.cliManualControl),
+        onSelect: () => void confirmNewConversation(bot),
+      },
       { label: 'Edit bot…', icon: <Pencil />, disabled: Boolean(degraded), onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -1710,6 +1710,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
 
 function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void }) {
   const allBots = useBots((state) => state.bots)
+  const degraded = useBots((state) => state.degraded)
   const models = useBots((state) => state.models)
   const defaultModel = useBots((state) => state.defaultModel)
   const defaultReasoningEffort = useBots((state) => state.defaultReasoningEffort)
@@ -1737,6 +1738,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const referencedAttachments = useBots((state) => state.referencedAttachmentsByBot[bot.id])
   const referencedPins = useBots((state) => state.referencedPinsByBot[bot.id])
   const toolOutputs = useBots((state) => state.toolOutputsByBot[bot.id])
+  const conversationClearedAt = useBots((state) => state.conversationClearedAtByBot[bot.id] ?? null)
   const {
     showList,
     loadOlderMessages,
@@ -1930,6 +1932,24 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setSearchError(null)
     setSearchActiveIndex(0)
   }, [bot.id, bot.parentBotId, consumePendingSubView])
+
+  useEffect(() => {
+    if (conversationClearedAt === null) return
+    savedScrollRef.current = null
+    pendingPrependAnchorRef.current = null
+    jumpSeqRef.current++
+    setImagePreview(null)
+    setHighlightedId(null)
+    setPendingJumpMessageId(null)
+    setPinsPopoverOpen(false)
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchCommittedQuery('')
+    setSearchResults([])
+    setSearchLoading(false)
+    setSearchError(null)
+    setSearchActiveIndex(0)
+  }, [conversationClearedAt])
 
   useEffect(() => {
     if (!pendingSubView) return
@@ -2538,8 +2558,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           bot.cliHasCompactableHistory,
       )
     : Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
-  const canResetCliConversation = Boolean(
-    isCliBot && !busy && !bot.cliManualControl && (bot.queuedCount ?? 0) === 0,
+  const canStartNewConversation = Boolean(
+    !degraded && !busy && !bot.cliManualControl,
   )
   const paste = fileAttachments.createPasteHandler(inputRef)
   const activePendingPreviewIndex =
@@ -2619,12 +2639,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               disabled: !canCompact,
               onSelect: () => void openCompactBotDialog(bot),
             },
-            {
-              label: 'Reset conversation…',
-              icon: <RotateCcw />,
-              disabled: !canResetCliConversation,
-              onSelect: () => void confirmResetCliConversation(bot),
-            },
           ]
         : [
             {
@@ -2634,6 +2648,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               onSelect: () => void openCompactBotDialog(bot),
             },
           ]),
+      {
+        label: 'New conversation…',
+        icon: <RotateCcw />,
+        danger: true,
+        disabled: !canStartNewConversation,
+        onSelect: () => void confirmNewConversation(bot),
+      },
       { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -2968,7 +2989,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           bot={bot}
           onBack={() => switchSubView('chat')}
           onCompact={() => void openCompactBotDialog(bot)}
-          onResetConversation={() => void confirmResetCliConversation(bot)}
+          onNewConversation={() => void confirmNewConversation(bot)}
         />
       ) : activeSubView === 'channel' && isRootBot ? (
         <BotChannelView bot={bot} onBack={() => switchSubView('chat')} />
@@ -3281,6 +3302,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 )}
                 {bot.about.trim() && (
                   <p className="og-bots__intro-about">{bot.about.trim()}</p>
+                )}
+                {conversationClearedAt !== null && (
+                  <p className="og-bots__new-conv-banner" role="status" data-testid="bot-new-conversation-empty-state">
+                    New conversation started. Prior chat history and model context were cleared.
+                  </p>
                 )}
                 <p className="og-bots__intro-hint">
                   Send a message to start this conversation. Home folder: <code>{bot.homeDir}</code>

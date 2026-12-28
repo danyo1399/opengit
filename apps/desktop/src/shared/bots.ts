@@ -155,14 +155,72 @@ export interface CliBotTerminalStateEvent {
   exitCode?: number | null
 }
 
-/** Result returned when resetting a CLI-backed bot's Antigravity conversation. */
-export interface CliBotResetConversationResult {
+/** Result returned when clearing a bot's conversation and model context via **New conversation**. */
+export interface BotNewConversationResult {
   botId: string
-  previousConversationId: string | null
-  resetAt: number
+  clearedAt: number
+  deletedMessages: number
+  deletedPins: number
+  deletedAttachments: number
+  purgedQueued: number
+  previousPiSessionFile: string | null
+  previousCliSessionId: string | null
 }
 
-/** Notice text recorded when a CLI-backed bot starts a fresh conversation via Reset conversation. */
+/** Live broadcast event emitted when a bot's conversation has been permanently cleared via **New conversation**. */
+export interface BotConversationClearedEvent {
+  botId: string
+  clearedAt: number
+  deletedMessages: number
+  deletedPins: number
+  deletedAttachments: number
+  purgedQueued: number
+}
+
+/** Structured confirmation copy for the destructive **New conversation** dialog (Desktop + Remote Web parity). */
+export interface BotNewConversationConfirmationCopy {
+  title: string
+  lead: string
+  deletedItems: string[]
+  preservedSummary: string
+  queuedWarning: string | null
+  confirmLabel: string
+}
+
+/** Build consistent confirmation dialog copy for **New conversation** across Desktop and Remote Web (FR-1, FR-2). */
+export function buildNewConversationConfirmationCopy(bot: {
+  name: string
+  backend?: BotBackendKind
+  cliHarnessId?: BotCliHarnessId | null
+  queuedCount?: number
+}): BotNewConversationConfirmationCopy {
+  const isCli = bot.backend === 'cli-agent'
+  const queuedCount = Math.max(0, Math.floor(bot.queuedCount ?? 0))
+  const modelContextItem = isCli
+    ? `Model conversation context (${cliBotHarnessDisplayName(bot.cliHarnessId)} conversation ID — the next turn starts a fresh conversation)`
+    : 'Model conversation context (Pi session file chat-history.jsonl)'
+
+  return {
+    title: `Start a new conversation with "${bot.name}"?`,
+    lead: 'This permanently clears this bot’s chat history and model context. This action cannot be undone.',
+    deletedItems: [
+      'All chat messages, transcript history, and search history for this bot',
+      'All pinned messages',
+      'Message-owned attachments and their stored files and thumbnails',
+      'Pending queued inbox prompts',
+      modelContextItem,
+    ],
+    preservedSummary:
+      'Preserved: bot identity and configuration, AGENTS.md, rules and skills, skill-owned and unattached attachments, routines, workflows, settings, channels and channel events, and analytics/metrics.',
+    queuedWarning:
+      queuedCount > 0
+        ? `This bot currently has ${queuedCount} pending queued ${queuedCount === 1 ? 'prompt' : 'prompts'} that will be permanently discarded.`
+        : null,
+    confirmLabel: 'New conversation',
+  }
+}
+
+/** Legacy notice prefix retained for backward-compatible history checks over pre-existing CLI reset notices. */
 export const CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX = 'Started a new conversation.'
 
 /** Metadata about an available CLI harness for CLI-backed bots. */

@@ -1018,6 +1018,16 @@ export interface HydratedTranscriptPage {
   page: BotTranscriptPageMeta
 }
 
+export interface ClearBotConversationDbResult {
+  bot: BotRecord
+  deletedMessages: number
+  deletedPins: number
+  removedAttachments: BotAttachmentRecord[]
+  knowledgeSourceIdsCleared: number
+  previousPiSessionFile: string | null
+  previousCliSessionId: string | null
+}
+
 export interface BotsDb {
   readonly filePath: string
   readonly metrics: BotMetricsStore
@@ -1102,6 +1112,7 @@ export interface BotsDb {
   setBotGroup(botId: string, groupId: string | null, options?: { unpin?: boolean; now?: number }): BotRecord
   incrementUnread(id: string, updatedAt: number): void
   clearUnread(id: string): boolean
+  clearBotConversation(botId: string, options?: { clearedAt?: number }): ClearBotConversationDbResult | null
   deleteBot(id: string): boolean
   reserveMessageId(): number
   insertMessage(botId: string, item: AgentTranscriptItem, at: number, reservedId?: number): number
@@ -2964,6 +2975,39 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "SELECT id FROM bot_messages WHERE bot_id = ? AND json_extract(payload, '$.inboxMessageId') = ? LIMIT 1",
   )
   const stmtListMessagesForDelete = db.prepare('SELECT id, search_text FROM bot_messages WHERE bot_id = ?')
+  const stmtDeleteMessagesForBot = db.prepare('DELETE FROM bot_messages WHERE bot_id = ?')
+  const stmtDeletePinsForBot = db.prepare('DELETE FROM bot_message_pins WHERE bot_id = ?')
+  const stmtDeleteMessageAttachmentsForBot = db.prepare('DELETE FROM bot_message_attachments WHERE bot_id = ?')
+  const stmtClearKnowledgeSourceMessagesForBot = db.prepare(
+    'UPDATE bot_knowledge SET source_message_id = NULL WHERE bot_id = ? AND source_message_id IS NOT NULL',
+  )
+  const stmtListMessageOwnedAttachmentsForClear = db.prepare(`
+    SELECT *
+    FROM bot_attachments a
+    WHERE a.bot_id = ?
+      AND a.knowledge_id IS NULL
+      AND (
+        a.message_id IS NOT NULL
+        OR EXISTS (
+          SELECT 1
+          FROM bot_message_attachments ma
+          WHERE ma.bot_id = a.bot_id AND ma.attachment_id = a.id
+        )
+      )
+  `)
+  const stmtResetBotConversationState = db.prepare(`
+    UPDATE bots SET
+      last_message = NULL,
+      last_message_at = NULL,
+      unread = 0,
+      idle_compaction_anchor_at = NULL,
+      pi_session_file = NULL,
+      cli_session_id = NULL,
+      cli_launch_config = NULL,
+      greeted = 0,
+      updated_at = ?
+    WHERE id = ?
+  `)
   const stmtGetMessageForBot = db.prepare(
     'SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
   )
@@ -3730,6 +3774,66 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     clearUnread(id) {
       const res = stmtClearUnread.run(id)
       return Number(res.changes) > 0
+    },
+    clearBotConversation(botId, clearOptions) {
+      const clearedAt = clearOptions?.clearedAt ?? Date.now()
+      return withTransaction(
+        db,
+        () => {
+          const existingRow = stmtGetBot.get(botId)
+          if (!existingRow) return null
+          const existing = rowToBotRecord(existingRow)
+
+          // Identify message-owned attachments BEFORE deleting `bot_messages` so
+          // `ON DELETE SET NULL` / `ON DELETE CASCADE` do not erase ownership links.
+          // Preserves skill-owned (`knowledge_id IS NOT NULL`) and unattached
+          // (`knowledge_id IS NULL AND message_id IS NULL AND no bot_message_attachments`) rows.
+          const msgOwnedAttRows = stmtListMessageOwnedAttachmentsForClear.all(botId)
+          const removedAttachments: BotAttachmentRecord[] = []
+          for (const row of msgOwnedAttRows) {
+            const attId = String(row.id)
+            const msgIds = stmtListMessageIdsForAttachment
+              .all(botId, attId)
+              .map((r) => Number(r.message_id))
+            removedAttachments.push(rowToAttachmentRecord(row, msgIds))
+            stmtFtsDeleteAttachment.run(
+              Number(row.seq),
+              String(row.original_name ?? ''),
+              String(row.extracted_text ?? ''),
+              String(row.image_description ?? ''),
+            )
+            stmtDeleteAttachment.run(botId, attId)
+          }
+
+          const deletedPins = Number(stmtDeletePinsForBot.run(botId).changes ?? 0)
+          stmtDeleteMessageAttachmentsForBot.run(botId)
+
+          const msgRows = stmtListMessagesForDelete.all(botId)
+          for (const row of msgRows) {
+            stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
+          }
+          const deletedMessages = Number(stmtDeleteMessagesForBot.run(botId).changes ?? 0)
+
+          const knowledgeSourceIdsCleared = Number(
+            stmtClearKnowledgeSourceMessagesForBot.run(botId).changes ?? 0,
+          )
+
+          stmtResetBotConversationState.run(clearedAt, botId)
+
+          const updatedRow = stmtGetBot.get(botId)
+          if (!updatedRow) return null
+          return {
+            bot: rowToBotRecord(updatedRow),
+            deletedMessages,
+            deletedPins,
+            removedAttachments,
+            knowledgeSourceIdsCleared,
+            previousPiSessionFile: existing.piSessionFile,
+            previousCliSessionId: existing.cliSessionId,
+          }
+        },
+        'IMMEDIATE',
+      )
     },
     deleteBot(id) {
       return withTransaction(

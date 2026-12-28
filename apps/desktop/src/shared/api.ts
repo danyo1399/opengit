@@ -204,7 +204,7 @@ import type {
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
-  CliBotResetConversationResult,
+  BotNewConversationResult,
   CliBotTerminalSnapshot,
   CreateBotInput,
   SaveBotAttachmentThumbnailInput,
@@ -1123,8 +1123,8 @@ export interface BotsApi {
   writeCliTerminal(botId: string, data: string): Promise<void>
   /** Resize a CLI-backed bot's persistent interactive PTY. */
   resizeCliTerminal(botId: string, cols: number, rows: number): Promise<void>
-  /** Start a fresh CLI harness conversation on the next turn without deleting `bot_messages`, rules, skills, attachments, or `AGENTS.md`. */
-  resetCliConversation(botId: string): Promise<CliBotResetConversationResult>
+  /** Permanently clear a bot's chat history, pins, message-owned attachments, queued inbox prompts, and model context (Pi or CLI). */
+  newConversation(botId: string): Promise<BotNewConversationResult>
   /** Set or clear a bot's model override (rewrites `AGENTS.md` first). */
   setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
   /** Set or clear a bot's reasoning effort override. */

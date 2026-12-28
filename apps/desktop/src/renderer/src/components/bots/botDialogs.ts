@@ -6,6 +6,7 @@ import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
   botNameError,
+  buildNewConversationConfirmationCopy,
   pickNextBotAvatarDefaults,
   validateCliBotModel,
   validateCliBotReasoningEffort,
@@ -371,16 +372,42 @@ export async function openCompactBotDialog(bot: BotSummary): Promise<boolean> {
   return true
 }
 
-/** Ask for confirmation and reset a CLI-backed bot's underlying harness conversation without deleting history or files. */
-export async function confirmResetCliConversation(bot: Pick<BotSummary, 'id' | 'name'>): Promise<boolean> {
+/** Ask for explicit confirmation and permanently clear a bot's chat history, pins, message-owned attachments, queued prompts, and model context. */
+export async function confirmNewConversation(
+  bot: Pick<BotSummary, 'id' | 'name'> &
+    Partial<Pick<BotSummary, 'backend' | 'cliHarnessId' | 'queuedCount'>>,
+): Promise<boolean> {
+  const copy = buildNewConversationConfirmationCopy(bot)
   const confirmed = await confirm({
-    title: `Reset conversation for "${bot.name}"?`,
-    description:
-      'Starts a fresh Antigravity conversation on the next turn. Your mirrored chat history, attachments, rules, skills, and AGENTS.md will be kept intact.',
-    confirmLabel: 'Reset conversation',
+    title: copy.title,
+    description: copy.lead,
+    body: createElement(
+      'div',
+      { className: 'og-bots__new-conv-dialog', 'data-testid': 'new-conversation-confirm-body' },
+      copy.queuedWarning
+        ? createElement(
+            'div',
+            {
+              className: 'og-bots__new-conv-warning',
+              role: 'alert',
+              'data-testid': 'new-conversation-queued-warning',
+            },
+            copy.queuedWarning,
+          )
+        : null,
+      createElement('div', { className: 'og-bots__new-conv-heading' }, 'Permanently deleted:'),
+      createElement(
+        'ul',
+        { className: 'og-bots__new-conv-list' },
+        ...copy.deletedItems.map((item, idx) => createElement('li', { key: idx }, item)),
+      ),
+      createElement('p', { className: 'og-bots__new-conv-preserved' }, copy.preservedSummary),
+    ),
+    confirmLabel: copy.confirmLabel,
+    danger: true,
   })
   if (!confirmed) return false
-  return useBots.getState().resetCliConversation(bot.id)
+  return useBots.getState().newConversation(bot.id)
 }
 
 /** Ask for confirmation and permanently delete a stored bot attachment. */

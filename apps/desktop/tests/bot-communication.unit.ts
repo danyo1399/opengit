@@ -632,7 +632,7 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      emitEvent: <K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
+      emitEvent: <K extends 'bots:event' | 'bots:conversation-cleared' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics'>(event: K, payload: AppEvents[K]) => {
         events.push({ event, payload })
       },
     })

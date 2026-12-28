@@ -26,6 +26,7 @@ import {
   transcriptHasMessageId,
   type BotBuiltinGroupCollapseState,
   type BotCliHarnessInfo,
+  type BotConversationClearedEvent,
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
@@ -183,6 +184,7 @@ export interface RemoteBotsStore {
   workflowRunDetailErrorByKey: Record<string, string | null>
   countsByBot: Record<string, BotDetailCounts>
   toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
+  conversationClearedAtByBot: Record<string, number>
   profileTimezone: string | null
 
   toasts: RemoteToast[]
@@ -231,7 +233,7 @@ export interface RemoteBotsStore {
   removeQueuedMessage: (botId: string, queueId: string) => Promise<void>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
-  resetCliConversation: (botId: string) => Promise<boolean>
+  newConversation: (botId: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
   setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
@@ -327,6 +329,7 @@ const INITIAL_DATA_STATE = {
   workflowRunDetailErrorByKey: {} as Record<string, string | null>,
   countsByBot: {} as Record<string, BotDetailCounts>,
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
+  conversationClearedAtByBot: {} as Record<string, number>,
   profileTimezone: null as string | null,
 }
 
@@ -564,6 +567,56 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     })
   }
 
+  const applyConversationCleared = (payload: BotConversationClearedEvent): void => {
+    const { botId, clearedAt } = payload
+    bumpGen(botId)
+    eventBatcher.clear(botId)
+    set((state) => {
+      const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+      const toolOutputsByBot = { ...state.toolOutputsByBot }
+      delete toolOutputsByBot[botId]
+      const bots = state.bots.map((bot) =>
+        bot.id === botId
+          ? {
+              ...bot,
+              lastMessage: null,
+              lastMessageAt: null,
+              unread: 0,
+              queuedCount: 0,
+              queueBlockedReason: null,
+              hasSession: false,
+              cliHasCompactableHistory: false,
+            }
+          : bot,
+      )
+      return {
+        bots,
+        transcripts: { ...state.transcripts, [botId]: EMPTY_TRANSCRIPT },
+        transcriptPagination: {
+          ...state.transcriptPagination,
+          [botId]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
+        },
+        pendingQuotes: { ...state.pendingQuotes, [botId]: null },
+        pinsByBot: { ...state.pinsByBot, [botId]: [] },
+        pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+        pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+        pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
+        latestPinByBot: { ...state.latestPinByBot, [botId]: null },
+        referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: {} },
+        referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: {} },
+        countsByBot: {
+          ...state.countsByBot,
+          [botId]: { ...prevCounts, pins: 0 },
+        },
+        toolOutputsByBot,
+        conversationClearedAtByBot: {
+          ...state.conversationClearedAtByBot,
+          [botId]: clearedAt,
+        },
+      }
+    })
+  }
+
   const connectSse = () => {
     disconnectSse()
     set({ connectionStatus: 'connecting' })
@@ -693,6 +746,20 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         if (name === 'bots:event') {
           const data = payload as { botId: string; event: AgentChatEvent }
           const state = get()
+          if (
+            state.conversationClearedAtByBot[data.botId] !== undefined &&
+            (data.event.type === 'user' ||
+              data.event.type === 'text' ||
+              data.event.type === 'message_end' ||
+              data.event.type === 'notification')
+          ) {
+            set((current) => {
+              if (current.conversationClearedAtByBot[data.botId] === undefined) return current
+              const nextCleared = { ...current.conversationClearedAtByBot }
+              delete nextCleared[data.botId]
+              return { conversationClearedAtByBot: nextCleared }
+            })
+          }
           if (state.transcripts[data.botId]) {
             eventBatcher.push(data.botId, data.event)
           }
@@ -702,6 +769,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           ) {
             void remoteApi.markRead(data.botId).catch(() => undefined)
           }
+          return
+        }
+        if (name === 'bots:conversation-cleared') {
+          const data = payload as BotConversationClearedEvent
+          applyConversationCleared(data)
           return
         }
         if (name === 'bots:attachments') {
@@ -1584,6 +1656,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const workflowsErrorByBot = { ...state.workflowsErrorByBot }
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
+        const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
         delete transcripts[botId]
         delete transcriptPagination[botId]
         delete botModels[botId]
@@ -1615,6 +1688,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         delete workflowsErrorByBot[botId]
         delete countsByBot[botId]
         delete toolOutputsByBot[botId]
+        delete conversationClearedAtByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -1648,6 +1722,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           workflowsErrorByBot,
           countsByBot,
           toolOutputsByBot,
+          conversationClearedAtByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -1733,13 +1808,21 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       }
     },
 
-    resetCliConversation: async (botId) => {
+    newConversation: async (botId) => {
       try {
-        await remoteApi.resetCliConversation(botId)
-        get().pushToast('info', 'Started new conversation')
+        const result = await remoteApi.newConversation(botId)
+        applyConversationCleared({
+          botId: result.botId,
+          clearedAt: result.clearedAt,
+          deletedMessages: result.deletedMessages,
+          deletedPins: result.deletedPins,
+          deletedAttachments: result.deletedAttachments,
+          purgedQueued: result.purgedQueued,
+        })
+        get().pushToast('info', 'New conversation started')
         return true
       } catch (cause) {
-        get().pushToast('error', 'Could not reset conversation', remoteErrorMessage(cause))
+        get().pushToast('error', 'Could not start a new conversation', remoteErrorMessage(cause))
         return false
       }
     },

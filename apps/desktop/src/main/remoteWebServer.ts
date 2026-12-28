@@ -216,9 +216,9 @@ export interface CreateRemoteWebServerOptions {
   dataDir: () => string
   bots: Omit<
     BotsApi,
-    'attachCliTerminal' | 'detachCliTerminal' | 'writeCliTerminal' | 'resizeCliTerminal' | 'resetCliConversation'
+    'attachCliTerminal' | 'detachCliTerminal' | 'writeCliTerminal' | 'resizeCliTerminal' | 'newConversation'
   > &
-    Partial<Pick<BotsApi, 'resetCliConversation'>>
+    Partial<Pick<BotsApi, 'newConversation'>>
   getBotHomeDir?: (botId: string) => string | null
   getTimezone?: () => string
   mcp?: Pick<McpApi, 'list'>
@@ -727,6 +727,16 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         broadcastSse('bots:event', {
           botId: payload.botId,
           event: sanitizeChatEventForWeb(payload.event, payload.botId),
+        })
+      }),
+      options.eventBus.subscribe('bot.conversationCleared', (payload) => {
+        broadcastSse('bots:conversation-cleared', {
+          botId: payload.botId,
+          clearedAt: payload.clearedAt,
+          deletedMessages: payload.deletedMessages,
+          deletedPins: payload.deletedPins,
+          deletedAttachments: payload.deletedAttachments,
+          purgedQueued: payload.purgedQueued,
         })
       }),
       options.eventBus.subscribe('bot.channel', (payload) => {
@@ -1885,17 +1895,31 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         return
       }
 
-      // POST /api/bots/:botId/reset-conversation
-      if (segments.length === 4 && sub === 'reset-conversation') {
+      // POST /api/bots/:botId/new-conversation
+      if (segments.length === 4 && sub === 'new-conversation') {
         if (method !== 'POST') {
           sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
           return
         }
-        if (!options.bots.resetCliConversation) {
-          throw new HttpError(501, 'Conversation reset is not available.')
+        if (!options.bots.newConversation) {
+          throw new HttpError(501, 'New conversation is not available.')
         }
-        const result = await options.bots.resetCliConversation(botId)
-        sendJson(res, 200, result, responseHeaders)
+        const result = await options.bots.newConversation(botId)
+        sendJson(
+          res,
+          200,
+          {
+            botId: result.botId,
+            clearedAt: result.clearedAt,
+            deletedMessages: result.deletedMessages,
+            deletedPins: result.deletedPins,
+            deletedAttachments: result.deletedAttachments,
+            purgedQueued: result.purgedQueued,
+            previousPiSessionFile: result.previousPiSessionFile ? path.basename(result.previousPiSessionFile) : null,
+            previousCliSessionId: result.previousCliSessionId,
+          },
+          responseHeaders,
+        )
         return
       }
 

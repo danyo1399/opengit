@@ -23,6 +23,7 @@ import {
   Pencil,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Square,
   Trash2,
@@ -52,7 +53,7 @@ import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
-import { confirmDeleteBot } from './botDialogs'
+import { confirmDeleteBot, confirmNewConversation } from './botDialogs'
 
 const SEARCH_DEBOUNCE_MS = 200
 
@@ -133,9 +134,18 @@ function ParticipantTranscriptDrawer({
     }
   }, [participant.botId])
 
+  const conversationClearedAt = useBots((state) => state.conversationClearedAtByBot[participant.botId] ?? null)
+
   useEffect(() => {
     void loadLatest()
   }, [loadLatest])
+
+  useEffect(() => {
+    if (conversationClearedAt === null) return
+    setItems([])
+    setHasMore(false)
+    setOldestId(null)
+  }, [conversationClearedAt])
 
   const loadOlder = useCallback(async () => {
     if (!hasMore || oldestId === null || loadingOlder) return
@@ -457,6 +467,20 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     [abortBot, bot.id, filter, debouncedSearch, loadChannel],
   )
 
+  const handleNewSubBotConversation = useCallback(
+    async (participant: BotChannelParticipant) => {
+      if (degraded || participant.role !== 'sub-bot' || participant.status === 'left' || participant.busy) return
+      const summary = botsById.get(participant.botId)
+      await confirmNewConversation(
+        summary ?? {
+          id: participant.botId,
+          name: participant.name,
+        },
+      )
+    },
+    [botsById, degraded],
+  )
+
   const renderEvent = (ev: BotChannelEvent) => {
     const timeText = formatBotMessageTime(ev.at)
     switch (ev.type) {
@@ -762,6 +786,15 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       disabled={!p.busy}
                       onClick={() => void handleStopSubBot(p)}
                       data-testid="channel-subbot-stop"
+                    />
+                    <IconButton
+                      icon={RotateCcw}
+                      label={`New conversation for ${p.name}`}
+                      tip="New conversation…"
+                      size="sm"
+                      disabled={Boolean(degraded) || p.busy || Boolean(botsById.get(p.botId)?.compacting) || Boolean(botsById.get(p.botId)?.cliManualControl)}
+                      onClick={() => void handleNewSubBotConversation(p)}
+                      data-testid="channel-subbot-new-conversation"
                     />
                     <IconButton
                       icon={Trash2}

@@ -11,7 +11,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
 import { buildAntigravityBotInteractiveArgs, redactCliBotLaunchCommand } from '../src/shared/agents'
-import { CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX, type CliBotTerminalStateEvent } from '../src/shared/bots'
+import type { CliBotTerminalStateEvent } from '../src/shared/bots'
 import { sanitizeBotSummaryForWeb } from '../src/shared/remoteWeb'
 import { DEFAULT_BOTS_SETTINGS } from '../src/shared/settings'
 import type { AiBackend, AgentChatSessionHandle } from '../src/main/aiBackend'
@@ -683,7 +683,7 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     expect((await fakeCli.readTurns()).filter((t) => t.kind === 'compact')).toHaveLength(1)
   })
 
-  it('resets CLI conversation cleanly while preserving bot_messages, rules, skills, attachments, and AGENTS.md (FR-11)', async () => {
+  it('clears CLI conversation via newConversation while preserving rules, skills, and AGENTS.md (TR-4)', async () => {
     const dir = await makeTempDir()
     const binDir = await makeTempDir('opengit-fake-agy-reset-')
     const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
@@ -734,28 +734,28 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
       )
     })
 
-    const resetRes = await svc.api.resetCliConversation(bot.id)
-    expect(resetRes.previousConversationId).toBe('agy-old-conv-1')
+    const clearRes = await svc.api.newConversation(bot.id)
+    expect(clearRes.previousCliSessionId).toBe('agy-old-conv-1')
+    expect(clearRes.deletedMessages).toBeGreaterThanOrEqual(2)
+    expect(clearRes.deletedAttachments).toBe(1)
 
-    // Verify DB cliSessionId cleared, notice recorded, and ALL history/rules/skills/attachments/AGENTS.md preserved!
+    // Verify DB cliSessionId/cliLaunchConfig/messages/message-owned attachments cleared,
+    // no persisted notice appended, and rules/skills/AGENTS.md preserved!
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))
     closeables.push(() => db.close())
     expect(db.getBot(bot.id)?.cliSessionId).toBeNull()
+    expect(db.getBot(bot.id)?.cliLaunchConfig).toBeNull()
     expect(existsSync(path.join(bot.homeDir, 'AGENTS.md'))).toBe(true)
-    expect((await svc.api.listAttachments(bot.id)).attachments).toHaveLength(1)
+    expect((await svc.api.listAttachments(bot.id)).attachments).toHaveLength(0)
     const knowledge = await svc.api.listKnowledge(bot.id)
     expect(knowledge.some((k) => k.kind === 'rule' && k.content.includes('concise'))).toBe(true)
     expect(knowledge.some((k) => k.kind === 'skill' && k.name === 'triage-helper')).toBe(true)
 
     const detailAfterReset = await svc.api.open(bot.id)
-    expect(
-      detailAfterReset.transcript.items.some(
-        (i) => i.kind === 'notice' && i.text.startsWith(CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX),
-      ),
-    ).toBe(true)
-    expect(
-      detailAfterReset.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Old conversation reply')),
-    ).toBe(true)
+    expect(detailAfterReset.transcript.items).toHaveLength(0)
+    expect(detailAfterReset.bot.lastMessage).toBeNull()
+    expect(detailAfterReset.bot.lastMessageAt).toBeNull()
+    expect(detailAfterReset.bot.unread).toBe(0)
 
     // Next turn starts a fresh process WITHOUT `--conversation`!
     await svc.api.prompt(bot.id, 'First prompt in fresh conversation.')
@@ -1293,7 +1293,7 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))
     try {
       expect(db.hasCliCompactableHistory(bot.id)).toBe(true)
-      await svc.api.resetCliConversation(bot.id)
+      await svc.api.newConversation(bot.id)
       expect(db.hasCliCompactableHistory(bot.id)).toBe(false)
     } finally {
       db.close()
@@ -1357,9 +1357,9 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     expect(maxSeqBeforeReset).toBeGreaterThan(0)
     const countBeforeReset = receivedSeqs.length
 
-    // Reset conversation while terminal remains attached -> spawns a new PTY process;
+    // New conversation while terminal remains attached -> spawns a new PTY process;
     // all new terminal output chunks MUST have strictly increasing seq > maxSeqBeforeReset!
-    await svc.api.resetCliConversation(bot.id)
+    await svc.api.newConversation(bot.id)
     await vi.waitFor(
       () => {
         expect(receivedSeqs.length).toBeGreaterThan(countBeforeReset)

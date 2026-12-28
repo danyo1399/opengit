@@ -31,6 +31,7 @@ import {
   type BotChannelLiveEventPayload,
   type BotChannelQueryOptions,
   type BotCliHarnessInfo,
+  type BotConversationClearedEvent,
   type BotDetail,
   type BotDetailCounts,
   type BotGroup,
@@ -125,6 +126,8 @@ export interface BotStoreState {
   channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
   /** Highest channel `seq` seen by the user in Desktop UI (for activity indicator dots). */
   channelLastViewedSeqById: Record<string, number>
+  /** Timestamp of the most recent destructive New conversation clear per bot (for transient UI reset/empty state). */
+  conversationClearedAtByBot: Record<string, number>
   /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button or CLI terminal). */
   pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null
 
@@ -156,6 +159,7 @@ export interface BotStoreState {
     degraded?: BotsDatabaseDegradedInfo | null
   }) => void
   observeEvent: (botId: string, event: AgentChatEvent) => void
+  observeConversationCleared: (payload: BotConversationClearedEvent) => void
   createBot: (input: CreateBotInput) => Promise<BotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
   setBotAvatarImage: (botId: string, input: SetBotAvatarImageInput) => Promise<BotSummary>
@@ -189,7 +193,7 @@ export interface BotStoreState {
   loadToolOutput: (botId: string, messageId: number) => Promise<BotToolOutputDetail | null>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
-  resetCliConversation: (botId: string) => Promise<boolean>
+  newConversation: (botId: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
   setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
@@ -246,6 +250,7 @@ const INITIAL_STATE = {
   channelErrorById: {} as Record<string, string | null>,
   channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
   channelLastViewedSeqById: {} as Record<string, number>,
+  conversationClearedAtByBot: {} as Record<string, number>,
   pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null,
 }
 
@@ -993,6 +998,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     observeEvent: (botId, event) => {
       const state = get()
+      if (
+        state.conversationClearedAtByBot[botId] !== undefined &&
+        (event.type === 'user' || event.type === 'text' || event.type === 'message_end' || event.type === 'notification')
+      ) {
+        set((current) => {
+          if (current.conversationClearedAtByBot[botId] === undefined) return current
+          const nextCleared = { ...current.conversationClearedAtByBot }
+          delete nextCleared[botId]
+          return { conversationClearedAtByBot: nextCleared }
+        })
+      }
       if (state.transcripts[botId]) {
         eventBatcher.push(botId, event)
       }
@@ -1003,6 +1019,58 @@ export const useBots = create<BotStoreState>()((set, get) => {
       ) {
         void api.bots.markRead(botId).catch(() => undefined)
       }
+    },
+
+    observeConversationCleared: (payload) => {
+      const { botId, clearedAt } = payload
+      bumpGen(botId)
+      eventBatcher.clear(botId)
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const toolOutputsByBot = { ...state.toolOutputsByBot }
+        delete toolOutputsByBot[botId]
+        const bots = state.bots.map((bot) =>
+          bot.id === botId
+            ? {
+                ...bot,
+                lastMessage: null,
+                lastMessageAt: null,
+                unread: 0,
+                queuedCount: 0,
+                queueBlockedReason: null,
+                piSessionFile: null,
+                cliSessionId: null,
+                cliLaunchConfig: null,
+                cliHasCompactableHistory: false,
+              }
+            : bot,
+        )
+        return {
+          bots,
+          transcripts: { ...state.transcripts, [botId]: EMPTY_TRANSCRIPT },
+          transcriptPagination: {
+            ...state.transcriptPagination,
+            [botId]: initialBotTranscriptPaginationState(null, EMPTY_TRANSCRIPT),
+          },
+          pendingQuotes: { ...state.pendingQuotes, [botId]: null },
+          pinsByBot: { ...state.pinsByBot, [botId]: [] },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+          pinsLoadingByBot: { ...state.pinsLoadingByBot, [botId]: false },
+          pinsErrorByBot: { ...state.pinsErrorByBot, [botId]: null },
+          latestPinByBot: { ...state.latestPinByBot, [botId]: null },
+          referencedPinsByBot: { ...state.referencedPinsByBot, [botId]: {} },
+          referencedAttachmentsByBot: { ...state.referencedAttachmentsByBot, [botId]: {} },
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, pins: 0 },
+          },
+          toolOutputsByBot,
+          conversationClearedAtByBot: {
+            ...state.conversationClearedAtByBot,
+            [botId]: clearedAt,
+          },
+        }
+      })
     },
 
     createBot: async (input) => {
@@ -1224,11 +1292,13 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const channelErrorById = { ...state.channelErrorById }
         const channelQueryById = { ...state.channelQueryById }
         const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
+        const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
         delete channelsById[botId]
         delete channelLoadingById[botId]
         delete channelErrorById[botId]
         delete channelQueryById[botId]
         delete channelLastViewedSeqById[botId]
+        delete conversationClearedAtByBot[botId]
         delete transcripts[botId]
         delete transcriptPagination[botId]
         delete botModels[botId]
@@ -1290,6 +1360,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           channelErrorById,
           channelQueryById,
           channelLastViewedSeqById,
+          conversationClearedAtByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -1816,13 +1887,21 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    resetCliConversation: async (botId) => {
+    newConversation: async (botId) => {
       try {
-        await api.bots.resetCliConversation(botId)
-        toast('info', 'Started new conversation', 'Previous transcript history, attachments, rules, and skills were kept.')
+        const result = await api.bots.newConversation(botId)
+        get().observeConversationCleared({
+          botId: result.botId,
+          clearedAt: result.clearedAt,
+          deletedMessages: result.deletedMessages,
+          deletedPins: result.deletedPins,
+          deletedAttachments: result.deletedAttachments,
+          purgedQueued: result.purgedQueued,
+        })
+        toast('info', 'New conversation started')
         return true
       } catch (cause) {
-        toast('error', 'Could not reset conversation', errorMessage(cause))
+        toast('error', 'Could not start a new conversation', errorMessage(cause))
         return false
       }
     },

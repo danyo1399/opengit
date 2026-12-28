@@ -39,6 +39,7 @@ import {
   type BotChannelEvent,
   type BotChannelLiveEventPayload,
   type BotCliHarnessInfo,
+  type BotConversationClearedEvent,
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
@@ -395,6 +396,7 @@ export interface RemoteWebSseEventMap {
     degraded?: RemoteWebDegradedInfo | null
   }
   'bots:event': { botId: string; event: AgentChatEvent }
+  'bots:conversation-cleared': BotConversationClearedEvent
   'bots:channel': BotChannelLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }

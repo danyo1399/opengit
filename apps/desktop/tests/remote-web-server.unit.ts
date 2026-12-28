@@ -315,7 +315,7 @@ function makeMockBots(homeDir: string) {
     detachCliTerminal: vi.fn(async () => undefined),
     writeCliTerminal: vi.fn(async () => undefined),
     resizeCliTerminal: vi.fn(async () => undefined),
-    resetCliConversation: vi.fn(async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() })),
+    newConversation: vi.fn(async (botId: string) => ({ botId, clearedAt: Date.now(), deletedMessages: 0, deletedPins: 0, deletedAttachments: 0, purgedQueued: 0, previousPiSessionFile: null, previousCliSessionId: null })),
     setModel: vi.fn(async () => detail),
     setReasoningEffort: vi.fn(async () => detail),
     answer: vi.fn(async () => undefined),
@@ -1740,5 +1740,100 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
     expect(buffer).toContain('"botId":"helper"')
     expect(buffer).toContain('"workflowId":"wf-helper-1"')
     expect(buffer).not.toContain('system.assign-issue-to-agent')
+  })
+
+  test('exposes POST /api/bots/:botId/new-conversation with sanitized response and broadcasts bots:conversation-cleared over SSE', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-new-conv-unit-'))
+    const webDist = path.join(dir, 'web')
+    await fs.mkdir(webDist, { recursive: true })
+    await fs.writeFile(path.join(webDist, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+    const eventBus = createEventBus({ validatePayloads: false })
+    const { bots, mcp } = makeMockBots(path.join(dir, 'bots', 'helper'))
+    bots.newConversation = vi.fn(async (botId: string) => ({
+      botId,
+      clearedAt: 1_700_000_099_000,
+      deletedMessages: 4,
+      deletedPins: 1,
+      deletedAttachments: 2,
+      purgedQueued: 1,
+      previousPiSessionFile: '/Users/alice/secret/chat-history.jsonl',
+      previousCliSessionId: null,
+    }))
+
+    const srv = createRemoteWebServer({
+      dataDir: () => dir,
+      bots,
+      mcp,
+      eventBus,
+      webDistDir: webDist,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+
+    try {
+      const status = await srv.start()
+      const { apiKey: key } = await srv.api.generateApiKey()
+      const loginRes = await fetch(`${status.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: key }),
+      })
+      const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+
+      const getRes = await fetch(`${status.url}/api/bots/helper/new-conversation`, {
+        method: 'GET',
+        headers: { Cookie: cookie },
+      })
+      expect(getRes.status).toBe(405)
+
+      const postRes = await fetch(`${status.url}/api/bots/helper/new-conversation`, {
+        method: 'POST',
+        headers: { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      expect(postRes.status).toBe(200)
+      const body = (await postRes.json()) as Record<string, unknown>
+      expect(body.botId).toBe('helper')
+      expect(body.deletedMessages).toBe(4)
+      expect(body.deletedPins).toBe(1)
+      expect(body.deletedAttachments).toBe(2)
+      expect(body.purgedQueued).toBe(1)
+      expect(body.previousPiSessionFile).toBe('chat-history.jsonl')
+      expect(JSON.stringify(body)).not.toContain('/Users/alice')
+
+      // SSE broadcast for bot.conversationCleared -> bots:conversation-cleared
+      const controller = new AbortController()
+      const sseRes = await fetch(`${status.url}/api/events`, {
+        headers: { Cookie: cookie },
+        signal: controller.signal,
+      })
+      const reader = sseRes.body!.getReader()
+      const decoder = new TextDecoder()
+      await reader.read()
+
+      eventBus.publish('bot.conversationCleared', {
+        botId: 'helper',
+        clearedAt: 1_700_000_099_000,
+        deletedMessages: 4,
+        deletedPins: 1,
+        deletedAttachments: 2,
+        purgedQueued: 1,
+      })
+
+      let buffer = ''
+      while (!buffer.includes('event: bots:conversation-cleared')) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+      }
+      controller.abort()
+      expect(buffer).toContain('"botId":"helper"')
+      expect(buffer).toContain('"deletedMessages":4')
+      expect(buffer).toContain('"purgedQueued":1')
+    } finally {
+      await srv.close()
+      eventBus.dispose()
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 })

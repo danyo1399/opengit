@@ -97,10 +97,10 @@ export interface BotCliTerminalViewProps {
   bot: BotSummary
   onBack: () => void
   onCompact?: () => void
-  onResetConversation?: () => void
+  onNewConversation?: () => void
 }
 
-export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation }: BotCliTerminalViewProps) {
+export function BotCliTerminalView({ bot, onBack, onCompact, onNewConversation }: BotCliTerminalViewProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -298,6 +298,8 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
 
   const canRunIdleActions =
     !bot.busy && !bot.compacting && !manualControlActive && status !== 'working' && status !== 'compacting' && (bot.queuedCount ?? 0) === 0
+  const canStartNewConversation =
+    !bot.busy && !bot.compacting && !manualControlActive && status !== 'working' && status !== 'compacting'
 
   return (
     <section className="og-bots__cli-terminal" data-testid="bot-cli-terminal-view">
@@ -432,16 +434,16 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
                 <span>Compact</span>
               </button>
             )}
-            {onResetConversation && (
+            {onNewConversation && (
               <button
                 type="button"
                 className="og-bots__cli-quick-btn"
-                data-testid="bot-cli-diag-reset"
-                disabled={!canRunIdleActions}
-                onClick={onResetConversation}
+                data-testid="bot-cli-diag-new-conversation"
+                disabled={!canStartNewConversation}
+                onClick={onNewConversation}
               >
                 <RotateCcw aria-hidden />
-                <span>Reset conversation</span>
+                <span>New conversation</span>
               </button>
             )}
           </div>
