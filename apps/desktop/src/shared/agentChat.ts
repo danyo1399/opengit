@@ -1272,7 +1272,7 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'watch_cli_agent': {
       const id = text('cliAgentId').trim()
-      const until = text('until').trim() || 'turn_complete'
+      const until = text('until').trim() || 'attention'
       const timeout = typeof input.timeoutSeconds === 'number' ? `${input.timeoutSeconds}s` : ''
       return [id, until, timeout].filter(Boolean).join(' · ')
     }

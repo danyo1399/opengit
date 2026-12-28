@@ -8,9 +8,6 @@ import type { BotQueuedLineage } from './botMetrics'
 import type { AgentActivity } from './agentStatus'
 import {
   redactCliConfigText,
-  type CliAgentMessageKind,
-  type CliAgentMessageRole,
-  type CliAgentMessageStatus,
   type CliAgentStatus,
   type CliAgentTurnStatus,
 } from './cliAgents'
@@ -26,6 +23,7 @@ export const MIN_WATCH_TIMEOUT_SECONDS = 1
 export const MAX_WATCH_TIMEOUT_SECONDS = 86400
 
 export const VALID_CLI_AGENT_WATCH_UNTIL = [
+  'attention',
   'turn_complete',
   'waiting',
   'ended',
@@ -34,9 +32,14 @@ export const VALID_CLI_AGENT_WATCH_UNTIL = [
 
 export type CliAgentWatchUntil = (typeof VALID_CLI_AGENT_WATCH_UNTIL)[number]
 
+/** Default watch condition: wakes on completion/failure/exit OR interactive `waiting`. */
+export const DEFAULT_CLI_AGENT_WATCH_UNTIL: CliAgentWatchUntil = 'attention'
+
 export type CliAgentWatchStatus = 'active' | 'fired' | 'cancelled' | 'timed-out'
 
 export type CliAgentWatchLifecycle = 'starting' | 'working' | 'idle' | 'ended'
+
+export type CliAgentWatchOutcome = 'completed' | 'waiting' | 'ended' | 'failed' | 'timed-out'
 
 export interface CliAgentWatchBaseline {
   status: CliAgentStatus
@@ -72,16 +75,6 @@ export interface CliAgentWatchRecord {
   fireReason: string | null
 }
 
-export interface CliAgentWatchWakeMessageExcerpt {
-  id: number
-  role: CliAgentMessageRole
-  kind: CliAgentMessageKind
-  text: string
-  toolName?: string | null
-  status?: CliAgentMessageStatus | null
-  at: number
-}
-
 export interface CliAgentWatchWakeTurnSummary {
   eventSeq: number
   turnId: string | null
@@ -90,7 +83,18 @@ export interface CliAgentWatchWakeTurnSummary {
   at: number
 }
 
-/** Bounded, sanitized wake payload persisted in `bot.cli-agent-watch.wake` and `bot.inbox`. */
+export interface CliAgentWatchWakeFinalAssistantText {
+  messageId: number
+  text: string
+  truncated: boolean
+  at: number
+}
+
+/**
+ * Bounded, sanitized, text-only wake payload persisted in `bot.cli-agent-watch.wake` and `bot.inbox`.
+ * Excludes all internal actions (`tool_call`, `tool_result`, tool names, command lines, diffs,
+ * internal activity/tool statuses, and mixed recent-message excerpts).
+ */
 export interface CliAgentWatchWakeItem {
   watchId: string
   botId: string
@@ -104,12 +108,12 @@ export interface CliAgentWatchWakeItem {
   cwd: string
   branch: string | null
   until: CliAgentWatchUntil
-  outcome: 'matched' | 'ended' | 'timed-out'
+  outcome: CliAgentWatchOutcome
   timedOut: boolean
+  timeoutSeconds?: number
   triggerReason: string
   status: CliAgentStatus
   lifecycle: CliAgentWatchLifecycle
-  activity: string | null
   liveActivity: AgentActivity | null
   exitCode: number | null
   exitReason: string | null
@@ -118,8 +122,8 @@ export interface CliAgentWatchWakeItem {
   messageCount: number
   durationMs: number
   firedAt: number
-  recentTurnCompletions: CliAgentWatchWakeTurnSummary[]
-  recentMessages: CliAgentWatchWakeMessageExcerpt[]
+  latestTurnCompletion: CliAgentWatchWakeTurnSummary | null
+  finalAssistantMessage: CliAgentWatchWakeFinalAssistantText | null
   /** Optional correlation/causation lineage propagated from watch registration (metrics metadata only). */
   lineage?: BotQueuedLineage
 }
@@ -128,11 +132,15 @@ const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
 
+/** Maximum UTF-8 characters for the bounded final assistant response in a watch wake. */
+export const MAX_CLI_AGENT_WATCH_FINAL_ASSISTANT_CHARS = 4_000
+
 /** Maximum total UTF-8 characters for one formatted CLI agent watch wake message. */
 export const MAX_CLI_AGENT_WATCH_WAKE_CHARS = 12_000
 
 export function isCliAgentWatchUntil(value: unknown): value is CliAgentWatchUntil {
   return (
+    value === 'attention' ||
     value === 'turn_complete' ||
     value === 'waiting' ||
     value === 'ended' ||
@@ -149,14 +157,40 @@ export function isCliAgentWatchStatus(value: unknown): value is CliAgentWatchSta
   )
 }
 
+export function isCliAgentWatchOutcome(value: unknown): value is CliAgentWatchOutcome {
+  return (
+    value === 'completed' ||
+    value === 'waiting' ||
+    value === 'ended' ||
+    value === 'failed' ||
+    value === 'timed-out'
+  )
+}
+
 export function sanitizeWatchText(text: string): string {
-  return redactCliConfigText(text.replace(ANSI_ESCAPE_RE, '').replace(CONTROL_CHARS_RE, ''))
+  return redactCliConfigText(
+    text.replace(/\r\n?/g, '\n').replace(ANSI_ESCAPE_RE, '').replace(CONTROL_CHARS_RE, ''),
+  )
 }
 
 export function truncateWatchText(text: string, maxChars: number): string {
   const cleaned = sanitizeWatchText(text).trim()
   if (cleaned.length <= maxChars) return cleaned
   return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+export function boundWatchAssistantText(
+  text: string,
+  maxChars = MAX_CLI_AGENT_WATCH_FINAL_ASSISTANT_CHARS,
+): { text: string; truncated: boolean } {
+  const cleaned = sanitizeWatchText(text).trim()
+  if (cleaned.length <= maxChars) {
+    return { text: cleaned, truncated: false }
+  }
+  return {
+    text: `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`,
+    truncated: true,
+  }
 }
 
 export function formatWatchDurationBrief(ms: number): string {
@@ -185,18 +219,82 @@ export function formatCliAgentWatchOriginLabel(items: readonly CliAgentWatchWake
   return `CLI agents (${items.length} watches)`
 }
 
-function formatWakeHeadline(item: CliAgentWatchWakeItem): string {
-  const display = formatWatchOriginDisplayName(item)
-  if (item.timedOut || item.outcome === 'timed-out') {
-    return `CLI agent watch timed out for ${display} (\`${item.cliAgentId}\`) while waiting for \`${item.until}\`.`
-  }
-  if (item.outcome === 'ended' && item.until !== 'ended' && item.until !== 'turn_complete') {
-    return `CLI agent ${display} (\`${item.cliAgentId}\`) ended before matching \`${item.until}\`.`
-  }
-  return `CLI agent watch matched \`${item.until}\` for ${display} (\`${item.cliAgentId}\`).`
+/** Normalize an outcome (including graceful fallback for any legacy queued wake payload). */
+export function normalizeCliAgentWatchOutcome(
+  item: Pick<CliAgentWatchWakeItem, 'outcome' | 'timedOut' | 'lifecycle' | 'liveActivity'>,
+): CliAgentWatchOutcome {
+  if (item.timedOut || item.outcome === 'timed-out') return 'timed-out'
+  if (isCliAgentWatchOutcome(item.outcome)) return item.outcome
+  if (item.liveActivity === 'waiting' && item.lifecycle !== 'ended') return 'waiting'
+  if (item.lifecycle === 'ended') return 'ended'
+  if (item.liveActivity === 'failed') return 'failed'
+  return 'completed'
 }
 
-function formatSingleWatchWakeBlock(item: CliAgentWatchWakeItem): string {
+/** Outcome-specific next-step guidance for the awakened bot. */
+export function formatCliAgentWatchGuidance(
+  outcome: CliAgentWatchOutcome,
+  options: { resumable?: boolean; truncated?: boolean } = {},
+): string {
+  switch (outcome) {
+    case 'waiting':
+      return (
+        'Next steps: The CLI agent needs user approval or interactive input. ' +
+        '`send_cli_agent_message` cannot answer interactive approval prompts. ' +
+        'Inform the user so they can approve or respond in the terminal, or call `stop_cli_agent` if the session should be stopped.'
+      )
+    case 'completed':
+      return (
+        `Next steps: Act on the final assistant text above${
+          options.truncated ? ' (truncated; call `read_cli_agent_messages` only if you need the omitted tail)' : ''
+        }. Follow up with \`send_cli_agent_message\` only if a next step is actually needed.`
+      )
+    case 'failed':
+      return (
+        `Next steps: Surface the turn error and resumability (${
+          options.resumable ? 'resumable via `resume_cli_agent`' : 'not resumable'
+        }) to the user. Do not silently retry.`
+      )
+    case 'ended':
+      return (
+        `Next steps: The CLI agent session ended. Inspect with \`get_cli_agent\` / \`read_cli_agent_messages\` or call \`resume_cli_agent\` to continue if appropriate${
+          options.resumable === false ? ' (session is currently marked not resumable)' : ''
+        }.`
+      )
+    case 'timed-out':
+      return (
+        'Next steps: The CLI agent task is still running. Inspect progress with `get_cli_agent` / `read_cli_agent_messages` ' +
+        'or re-register another `watch_cli_agent` instead of switching to repeated `wait_cli_agent` polling.'
+      )
+  }
+}
+
+function formatWakeHeadline(item: CliAgentWatchWakeItem, outcome: CliAgentWatchOutcome): string {
+  const display = formatWatchOriginDisplayName(item)
+  switch (outcome) {
+    case 'timed-out':
+      return `CLI agent watch timed out for ${display} (\`${item.cliAgentId}\`) while waiting for \`${item.until}\`.`
+    case 'waiting':
+      return `CLI agent ${display} (\`${item.cliAgentId}\`) is waiting for user approval/input (watch \`${item.until}\`).`
+    case 'failed':
+      return `CLI agent ${display} (\`${item.cliAgentId}\`) failed its turn (watch \`${item.until}\`).`
+    case 'ended':
+      if (item.until === 'waiting') {
+        return `CLI agent ${display} (\`${item.cliAgentId}\`) ended before entering \`waiting\`.`
+      }
+      return `CLI agent ${display} (\`${item.cliAgentId}\`) ended (watch \`${item.until}\`).`
+    case 'completed':
+      if (item.until === 'status_change') {
+        return `CLI agent watch matched \`status_change\` for ${display} (\`${item.cliAgentId}\`).`
+      }
+      return `CLI agent ${display} (\`${item.cliAgentId}\`) completed its turn (watch \`${item.until}\`).`
+  }
+}
+
+function formatSingleWatchWakeBlock(item: CliAgentWatchWakeItem, outcome: CliAgentWatchOutcome): {
+  block: string
+  truncatedAssistant: boolean
+} {
   const lines: string[] = [
     `- Watch ID: \`${item.watchId}\``,
     `- CLI Agent ID: \`${item.cliAgentId}\``,
@@ -211,50 +309,51 @@ function formatSingleWatchWakeBlock(item: CliAgentWatchWakeItem): string {
   if (item.branch) {
     lines.push(`- Branch: \`${truncateWatchText(item.branch, 120)}\``)
   }
+  if (item.worktreePath && item.worktreePath !== item.cwd) {
+    lines.push(`- Worktree: \`${item.worktreePath}\``)
+  }
   lines.push(`- Working directory: \`${item.cwd}\``)
-  const liveSuffix = item.liveActivity ? ` (${item.liveActivity})` : ''
   lines.push(
-    `- Condition: \`${item.until}\` | Outcome: ${item.timedOut ? 'timed-out (timedOut: true)' : item.outcome} (${truncateWatchText(item.triggerReason, 120)})`,
+    `- Condition: \`${item.until}\` | Outcome: \`${outcome}\`${item.timedOut || outcome === 'timed-out' ? ' (timedOut: true)' : ''} (${truncateWatchText(item.triggerReason, 120)})`,
   )
-  lines.push(
-    `- State: lifecycle=${item.lifecycle}, status=${item.status}${liveSuffix}${item.activity ? ` | activity: ${truncateWatchText(item.activity, 200)}` : ''}`,
-  )
+  lines.push(`- Lifecycle: ${item.lifecycle} | Resumable: ${item.resumable ? 'yes' : 'no'}`)
   if (item.exitCode !== null || item.exitReason) {
     lines.push(
       `- Exit: code=${item.exitCode ?? 'unknown'}${item.exitReason ? `, reason=${truncateWatchText(item.exitReason, 120)}` : ''}`,
     )
   }
-  lines.push(
-    `- Duration watched: ${formatWatchDurationBrief(item.durationMs)} | Messages recorded: ${item.messageCount} | Resumable: ${item.resumable ? 'yes' : 'no'}`,
-  )
+  lines.push(`- Duration watched: ${formatWatchDurationBrief(item.durationMs)}`)
 
-  if (item.recentTurnCompletions.length > 0) {
-    lines.push('- Recent turn completions:')
-    for (const tc of item.recentTurnCompletions.slice(-3)) {
-      const errPart = tc.error ? ` — ${truncateWatchText(tc.error, 200)}` : ''
-      lines.push(`  - status=${tc.status}${tc.turnId ? ` turnId=${tc.turnId}` : ''}${errPart}`)
-    }
+  if (outcome === 'timed-out' || item.timedOut) {
+    const budgetHint =
+      typeof item.timeoutSeconds === 'number' && Number.isFinite(item.timeoutSeconds) && item.timeoutSeconds > 0
+        ? ` after ${formatWatchDurationBrief(item.timeoutSeconds * 1000)} (${item.timeoutSeconds}s)`
+        : ''
+    lines.push(`- Timeout hint: Watch deadline elapsed${budgetHint} while the task is still running.`)
   }
 
-  if (!item.recordingEnabled && item.messageCount === 0) {
-    lines.push('- Messages: conversation recording is disabled in Preferences.')
-  } else if (item.recentMessages.length > 0) {
-    lines.push('- Recent messages:')
-    for (const msg of item.recentMessages.slice(-4)) {
-      const prefix =
-        msg.kind === 'tool_call'
-          ? `tool_call ${msg.toolName || 'tool'}`
-          : msg.kind === 'tool_result'
-            ? `tool_result ${msg.toolName || 'tool'}${msg.status ? ` (${msg.status})` : ''}`
-            : msg.kind === 'thinking'
-              ? 'thinking'
-              : msg.role
-      const snippet = truncateWatchText(msg.text.replace(/\s+/g, ' '), 400)
-      lines.push(`  - [#${msg.id}] ${prefix}: ${snippet || '(empty)'}`)
-    }
+  if (item.latestTurnCompletion) {
+    const tc = item.latestTurnCompletion
+    const errPart = tc.error ? ` — ${truncateWatchText(tc.error, 300)}` : ''
+    lines.push(
+      `- Latest turn completion: status=${tc.status}${tc.turnId ? ` turnId=${tc.turnId}` : ''}${errPart}`,
+    )
   }
 
-  return lines.join('\n')
+  let truncatedAssistant = false
+  if (item.finalAssistantMessage) {
+    const bounded = boundWatchAssistantText(item.finalAssistantMessage.text)
+    truncatedAssistant = item.finalAssistantMessage.truncated || bounded.truncated
+    const truncNote = truncatedAssistant ? ', truncated: true' : ', truncated: false'
+    lines.push(`- Final assistant response (message #${item.finalAssistantMessage.messageId}${truncNote}):`)
+    if (bounded.text) {
+      lines.push('', bounded.text)
+    }
+  } else if (!item.recordingEnabled && item.messageCount === 0) {
+    lines.push('- Final assistant response: unavailable (conversation recording is disabled in Preferences).')
+  }
+
+  return { block: lines.join('\n'), truncatedAssistant }
 }
 
 /** Format one or more coalesced CLI agent watch wake events for delivery to a bot session. */
@@ -263,16 +362,24 @@ export function formatCliAgentWatchWakeMessage(items: readonly CliAgentWatchWake
   let raw: string
   if (items.length === 1) {
     const item = items[0]
-    raw =
-      `${formatWakeHeadline(item)}\n\n${formatSingleWatchWakeBlock(item)}\n\n` +
-      'Use `get_cli_agent`, `read_cli_agent_messages`, or `list_cli_agent_watches` to inspect full state, or `send_cli_agent_message` / `watch_cli_agent` / `stop_cli_agent` to follow up.'
+    const outcome = normalizeCliAgentWatchOutcome(item)
+    const { block, truncatedAssistant } = formatSingleWatchWakeBlock(item, outcome)
+    const guidance = formatCliAgentWatchGuidance(outcome, {
+      resumable: item.resumable,
+      truncated: truncatedAssistant,
+    })
+    raw = `${formatWakeHeadline(item, outcome)}\n\n${block}\n\n${guidance}`
   } else {
-    const sections = items.map(
-      (item, index) => `### ${index + 1}. ${formatWakeHeadline(item)}\n${formatSingleWatchWakeBlock(item)}`,
-    )
-    raw =
-      `${items.length} CLI agent watches fired:\n\n${sections.join('\n\n')}\n\n` +
-      'Use `get_cli_agent`, `read_cli_agent_messages`, or `list_cli_agent_watches` to inspect full state.'
+    const sections = items.map((item, index) => {
+      const outcome = normalizeCliAgentWatchOutcome(item)
+      const { block, truncatedAssistant } = formatSingleWatchWakeBlock(item, outcome)
+      const guidance = formatCliAgentWatchGuidance(outcome, {
+        resumable: item.resumable,
+        truncated: truncatedAssistant,
+      })
+      return `### ${index + 1}. ${formatWakeHeadline(item, outcome)}\n${block}\n\n${guidance}`
+    })
+    raw = `${items.length} CLI agent watches fired:\n\n${sections.join('\n\n')}`
   }
   const sanitized = sanitizeWatchText(raw)
   if (sanitized.length <= MAX_CLI_AGENT_WATCH_WAKE_CHARS) return sanitized

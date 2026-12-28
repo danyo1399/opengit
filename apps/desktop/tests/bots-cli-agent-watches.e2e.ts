@@ -231,6 +231,37 @@ setTimeout(() => {
 
   if (prompt.includes('FINISH_DELAYED')) {
     setTimeout(() => {
+      appendLine({
+        uuid: 'tc-' + (++msgSeq),
+        type: 'assistant',
+        timestamp: new Date().toISOString(),
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'call-1',
+              name: 'Bash',
+              input: { command: 'git diff HEAD~1 -- SECRET_CMD_MARKER' },
+            },
+          ],
+        },
+      })
+      appendLine({
+        uuid: 'tr-' + (++msgSeq),
+        type: 'user',
+        timestamp: new Date().toISOString(),
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call-1',
+              content: 'diff --git a/widget.ts b/widget.ts\\n-old\\n+DIFF_MARKER_LINE',
+            },
+          ],
+        },
+      })
       const reply = 'E2E_WATCH_DONE: ' + prompt
       appendLine({
         uuid: 'a-' + (++msgSeq),
@@ -242,9 +273,9 @@ setTimeout(() => {
     }, 900)
   } else if (prompt.includes('WAIT_PERMISSION')) {
     setTimeout(() => {
-      fireHook('Notification', {
-        notification_type: 'permission_prompt',
-        message: 'Permission required to edit file',
+      fireHook('PermissionRequest', {
+        tool_name: 'Bash',
+        tool_input: { command: 'rm -rf /tmp/SHOULD_NOT_LEAK_CMD' },
       })
     }, 700)
   } else if (prompt.includes('FAIL_TURN')) {
@@ -305,11 +336,15 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
       const lastTool = req.lastToolResult ?? ''
 
       // Track any wake turns delivered by watch_cli_agent.
-      if (req.lastUser.includes('CLI agent watch') && req.lastToolResult === null) {
+      if (
+        req.lastUser.includes('CLI agent') &&
+        req.lastUser.includes('Watch ID:') &&
+        req.lastToolResult === null
+      ) {
         wakePrompts.push(req.lastUser)
       }
 
-      // --- Scenario 1: FINISH_DELAYED (turn_complete) ---
+      // --- Scenario 1: FINISH_DELAYED (default attention watch -> completed) ---
       if (req.lastUser.includes('SCENARIO_FINISH')) {
         const s = nextStep('finish_reg')
         if (s === 0) {
@@ -332,7 +367,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             type: 'tool_call',
             id: 'f-2',
             name: 'watch_cli_agent',
-            args: { cliAgentId: finishAgentId, until: 'turn_complete', timeoutSeconds: 300 },
+            args: { cliAgentId: finishAgentId, timeoutSeconds: 300 },
           }
         }
         if (s === 2) {
@@ -365,7 +400,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
         return `WAKE_FINISH_OK:${finishWatchId}`
       }
 
-      // --- Scenario 2: WAIT_PERMISSION (until: 'waiting') ---
+      // --- Scenario 2: WAIT_PERMISSION (default attention watch -> waiting) ---
       if (req.lastUser.includes('SCENARIO_WAITING')) {
         const s = nextStep('waiting_reg')
         if (s === 0) {
@@ -388,7 +423,7 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
             type: 'tool_call',
             id: 'w-2',
             name: 'watch_cli_agent',
-            args: { cliAgentId: waitingAgentId, until: 'waiting', timeoutSeconds: 300 },
+            args: { cliAgentId: waitingAgentId, timeoutSeconds: 300 },
           }
         }
         waitingWatchId = /watchId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
@@ -493,36 +528,54 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     await configureAi(page, ai.url)
     await createBot(page, 'Watch Coordinator', 'Watches CLI agents without polling.')
 
-    // 1. Start + watch turn_complete -> bot finishes turn immediately, then wakes automatically when done.
+    // 1. Start + default attention watch -> bot finishes turn immediately, then wakes automatically when done with text-only output.
     await sendBotMessage(page, 'SCENARIO_FINISH', 'SCENARIO_FINISH_WATCHING:')
     expect(finishWatchId).toBeTruthy()
+    expect(toolResults.get('finish_watch')).toContain('Condition: attention')
     expect(toolResults.get('finish_list_active')).toContain(finishWatchId)
 
     await page.getByTestId('bot-transcript').getByText(`WAKE_FINISH_OK:${finishWatchId}`).waitFor({ timeout: 30_000 })
     expect(toolResults.get('finish_wake_get')).toContain('Lifecycle: idle')
     expect(toolResults.get('finish_wake_msgs')).toContain('E2E_WATCH_DONE: FINISH_DELAYED build widget')
+    expect(toolResults.get('finish_wake_msgs')).toContain('SECRET_CMD_MARKER')
     expect(toolResults.get('finish_wake_list')).toContain('No active CLI agent watches.')
     expect(wakePrompts[0]).toContain(finishWatchId)
     expect(wakePrompts[0]).toContain(finishAgentId)
+    expect(wakePrompts[0]).toContain('Outcome: `completed`')
     expect(wakePrompts[0]).toContain('E2E_WATCH_DONE')
+    expect(wakePrompts[0]).toContain('Final assistant response')
+    expect(wakePrompts[0]).toContain('truncated: false')
+    expect(wakePrompts[0]).not.toContain('SECRET_CMD_MARKER')
+    expect(wakePrompts[0]).not.toContain('DIFF_MARKER_LINE')
+    expect(wakePrompts[0]).not.toContain('tool_call')
+    expect(wakePrompts[0]).not.toContain('tool_result')
+    expect(wakePrompts[0]).not.toContain('Recent messages:')
 
-    // 2. Waiting condition wake.
+    // 2. Default attention watch wakes on interactive waiting with waiting-specific guidance and no leaked tool/command.
     await sendBotMessage(page, 'SCENARIO_WAITING', 'SCENARIO_WAITING_WATCHING:')
     await page.getByTestId('bot-transcript').getByText(`WAKE_WAITING_OK:${waitingWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[1]).toContain(waitingWatchId)
-    expect(wakePrompts[1]).toContain('waiting')
+    expect(wakePrompts[1]).toContain('Condition: `attention`')
+    expect(wakePrompts[1]).toContain('Outcome: `waiting`')
+    expect(wakePrompts[1]).toContain('send_cli_agent_message')
+    expect(wakePrompts[1]).not.toContain('SHOULD_NOT_LEAK_CMD')
 
-    // 3. Failed turn wake.
+    // 3. Failed turn wake with failure guidance.
     await sendBotMessage(page, 'SCENARIO_FAILED', 'SCENARIO_FAILED_WATCHING:')
     await page.getByTestId('bot-transcript').getByText(`WAKE_FAILED_OK:${failedWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[2]).toContain(failedWatchId)
-    expect(wakePrompts[2]).toMatch(/failed/i)
+    expect(wakePrompts[2]).toContain('Outcome: `failed`')
+    expect(wakePrompts[2]).toContain('Simulated turn failure')
+    expect(wakePrompts[2]).toMatch(/silently retry/i)
 
-    // 4. Timeout wake.
+    // 4. Timeout wake with timeout hint & non-polling guidance.
     await sendBotMessage(page, 'SCENARIO_TIMEOUT', 'SCENARIO_TIMEOUT_WATCHING:')
     await page.getByTestId('bot-transcript').getByText(`WAKE_TIMEOUT_OK:${timeoutWatchId}`).waitFor({ timeout: 30_000 })
     expect(wakePrompts[3]).toContain(timeoutWatchId)
+    expect(wakePrompts[3]).toContain('Outcome: `timed-out`')
     expect(wakePrompts[3]).toContain('timedOut: true')
+    expect(wakePrompts[3]).toContain('Timeout hint:')
+    expect(wakePrompts[3]).toContain('wait_cli_agent')
 
     // Strictly 4 wakes (no duplicates) and zero wait_cli_agent polling!
     await new Promise((r) => setTimeout(r, 400))
@@ -550,7 +603,11 @@ describe('Bots CLI agent watch_cli_agent E2E', () => {
     const ai = await startMultiTurnAi((req) => {
       const lastTool = req.lastToolResult ?? ''
 
-      if (req.lastUser.includes('CLI agent watch') && req.lastToolResult === null) {
+      if (
+        req.lastUser.includes('CLI agent') &&
+        req.lastUser.includes('Watch ID:') &&
+        req.lastToolResult === null
+      ) {
         wakePrompts.push(req.lastUser)
       }
 

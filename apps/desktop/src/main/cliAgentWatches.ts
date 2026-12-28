@@ -21,23 +21,27 @@ import {
 } from '../shared/botMetrics'
 import {
   BOT_CLI_AGENT_WATCH_WAKE_QUEUE,
+  DEFAULT_CLI_AGENT_WATCH_UNTIL,
   DEFAULT_WATCH_TIMEOUT_SECONDS,
   MAX_WATCH_TIMEOUT_SECONDS,
   MIN_WATCH_TIMEOUT_SECONDS,
   VALID_CLI_AGENT_WATCH_UNTIL,
+  boundWatchAssistantText,
+  formatCliAgentWatchGuidance,
   isCliAgentWatchStatus,
   isCliAgentWatchUntil,
   sanitizeWatchText,
   truncateWatchText,
   type CliAgentWatchBaseline,
+  type CliAgentWatchOutcome,
   type CliAgentWatchRecord,
   type CliAgentWatchStatus,
   type CliAgentWatchUntil,
+  type CliAgentWatchWakeFinalAssistantText,
   type CliAgentWatchWakeItem,
-  type CliAgentWatchWakeMessageExcerpt,
   type CliAgentWatchWakeTurnSummary,
 } from '../shared/cliAgentWatches'
-import type { CliAgentMessageRecord, CliAgentTurnCompletionRecord } from '../shared/cliAgents'
+import type { CliAgentTurnCompletionRecord, CliAgentTurnStatus } from '../shared/cliAgents'
 import { generateUuidV7 } from '../shared/uuid'
 import type { DeliverBackgroundWakeOutcome } from './botBackgroundJobs'
 import type { BotTool, BotToolContext, BotToolRegistry, BotToolResult } from './botToolRegistry'
@@ -79,6 +83,12 @@ const DEFAULT_NON_HOOK_POLL_MS = 1_000
 /** Periodic terminal watch pruning interval (1 hour). */
 const DEFAULT_PRUNE_INTERVAL_MS = 60 * 60 * 1000
 
+/** Initial backoff delay (ms) before retrying a failed wake enqueue. */
+const DEFAULT_ENQUEUE_RETRY_BASE_MS = 250
+
+/** Maximum backoff delay (ms) between retries of a failed wake enqueue. */
+const DEFAULT_ENQUEUE_RETRY_MAX_MS = 30_000
+
 export type DeliverCliAgentWatchWakeOutcome = DeliverBackgroundWakeOutcome
 
 export interface CreateCliAgentWatchServiceOptions {
@@ -106,6 +116,10 @@ export interface CreateCliAgentWatchServiceOptions {
   nonHookPollMs?: number
   /** Optional retention pruning interval (ms); 0 disables periodic pruning timer. */
   pruneIntervalMs?: number
+  /** Initial backoff delay (ms) before retrying a failed wake enqueue (default 250ms). */
+  enqueueRetryBaseMs?: number
+  /** Maximum backoff delay (ms) between retries of a failed wake enqueue (default 30s). */
+  enqueueRetryMaxMs?: number
 }
 
 export interface WatchRegistrationInput {
@@ -124,13 +138,14 @@ export type WatchRegistrationResult =
       watchId: null
       cliAgentId: string
       until: CliAgentWatchUntil
+      outcome: Exclude<CliAgentWatchOutcome, 'timed-out'>
       timeoutSeconds: number
       timeoutAt: null
       expiresAt: null
       replacedWatchId: string | null
       snapshot: CliAgentRuntimeSnapshot
-      recentMessages: CliAgentMessageRecord[]
-      recentTurnCompletions: CliAgentTurnCompletionRecord[]
+      latestTurnCompletion: CliAgentWatchWakeTurnSummary | null
+      finalAssistantMessage: CliAgentWatchWakeFinalAssistantText | null
       recordingEnabled: boolean
     }
   | {
@@ -253,7 +268,9 @@ function parseBaselineJson(raw: unknown): CliAgentWatchBaseline | null {
 }
 
 function rowToWatchRecord(row: Record<string, unknown>): CliAgentWatchRecord {
-  const until: CliAgentWatchUntil = isCliAgentWatchUntil(row.until_condition) ? row.until_condition : 'turn_complete'
+  const until: CliAgentWatchUntil = isCliAgentWatchUntil(row.until_condition)
+    ? row.until_condition
+    : DEFAULT_CLI_AGENT_WATCH_UNTIL
   const status: CliAgentWatchStatus = isCliAgentWatchStatus(row.status) ? row.status : 'cancelled'
   return {
     id: String(row.id),
@@ -306,6 +323,8 @@ export function isSnapshotTurnComplete(snap: CliAgentRuntimeSnapshot): boolean {
 
 export function isWatchAlreadySatisfied(until: CliAgentWatchUntil, snap: CliAgentRuntimeSnapshot): boolean {
   switch (until) {
+    case 'attention':
+      return (snap.live && snap.liveActivity === 'waiting') || isSnapshotTurnComplete(snap)
     case 'turn_complete':
       return isSnapshotTurnComplete(snap)
     case 'waiting':
@@ -319,7 +338,7 @@ export function isWatchAlreadySatisfied(until: CliAgentWatchUntil, snap: CliAgen
 
 export interface WatchConditionEvaluation {
   shouldFire: boolean
-  outcome: 'matched' | 'ended'
+  outcome: Exclude<CliAgentWatchOutcome, 'timed-out'>
   reason: string
 }
 
@@ -329,6 +348,31 @@ export function evaluateWatchCondition(
 ): WatchConditionEvaluation {
   const isEnded = snap.record.endedAt !== null || !snap.live
   switch (watch.until) {
+    case 'attention': {
+      if (snap.live && snap.liveActivity === 'waiting') {
+        return {
+          shouldFire: true,
+          outcome: 'waiting',
+          reason: 'Waiting for user approval/input',
+        }
+      }
+      if (isEnded) {
+        return {
+          shouldFire: true,
+          outcome: 'ended',
+          reason: snap.record.exitReason ? `Session ended (${snap.record.exitReason})` : 'Session ended',
+        }
+      }
+      if (isSnapshotTurnComplete(snap)) {
+        const failed = snap.liveActivity === 'failed'
+        return {
+          shouldFire: true,
+          outcome: failed ? 'failed' : 'completed',
+          reason: failed ? 'Turn failed' : 'Turn completed',
+        }
+      }
+      return { shouldFire: false, outcome: 'completed', reason: '' }
+    }
     case 'turn_complete': {
       if (isEnded) {
         return {
@@ -341,18 +385,18 @@ export function evaluateWatchCondition(
         const failed = snap.liveActivity === 'failed'
         return {
           shouldFire: true,
-          outcome: 'matched',
-          reason: failed ? 'Turn failed' : snap.liveActivity ? `Turn completed (${snap.liveActivity})` : 'Turn completed',
+          outcome: failed ? 'failed' : 'completed',
+          reason: failed ? 'Turn failed' : 'Turn completed',
         }
       }
-      return { shouldFire: false, outcome: 'matched', reason: '' }
+      return { shouldFire: false, outcome: 'completed', reason: '' }
     }
     case 'waiting': {
       if (snap.live && snap.liveActivity === 'waiting') {
         return {
           shouldFire: true,
-          outcome: 'matched',
-          reason: snap.activity ? `Waiting for input/approval (${snap.activity})` : 'Waiting for input/approval',
+          outcome: 'waiting',
+          reason: 'Waiting for user approval/input',
         }
       }
       if (isEnded) {
@@ -364,7 +408,7 @@ export function evaluateWatchCondition(
             : 'Session ended before entering waiting state',
         }
       }
-      return { shouldFire: false, outcome: 'matched', reason: '' }
+      return { shouldFire: false, outcome: 'waiting', reason: '' }
     }
     case 'ended': {
       if (isEnded) {
@@ -374,7 +418,7 @@ export function evaluateWatchCondition(
           reason: snap.record.exitReason ? `Session ended (${snap.record.exitReason})` : 'Session ended',
         }
       }
-      return { shouldFire: false, outcome: 'matched', reason: '' }
+      return { shouldFire: false, outcome: 'ended', reason: '' }
     }
     case 'status_change': {
       const base = watch.baseline
@@ -382,7 +426,7 @@ export function evaluateWatchCondition(
         if (isEnded) {
           return { shouldFire: true, outcome: 'ended', reason: 'Session ended' }
         }
-        return { shouldFire: false, outcome: 'matched', reason: '' }
+        return { shouldFire: false, outcome: 'completed', reason: '' }
       }
       const changes: string[] = []
       if (snap.lifecycle !== base.lifecycle) changes.push(`lifecycle ${base.lifecycle} -> ${snap.lifecycle}`)
@@ -397,7 +441,7 @@ export function evaluateWatchCondition(
         changes.push(`pendingTurn ${base.pendingTurn} -> ${snap.pendingTurn}`)
       }
       if ((snap.activity ?? null) !== (base.activity ?? null) && changes.length === 0) {
-        changes.push(`detail changed to "${snap.activity ?? 'none'}"`)
+        changes.push('activity updated')
       }
       if (snap.live !== base.live && changes.length === 0) {
         changes.push(`live ${base.live} -> ${snap.live}`)
@@ -409,39 +453,50 @@ export function evaluateWatchCondition(
         changes.push('turn completed')
       }
       if (changes.length > 0) {
+        const outcome: Exclude<CliAgentWatchOutcome, 'timed-out'> =
+          isEnded && !base.endedAt
+            ? 'ended'
+            : snap.live && snap.liveActivity === 'waiting'
+              ? 'waiting'
+              : snap.liveActivity === 'failed'
+                ? 'failed'
+                : 'completed'
         return {
           shouldFire: true,
-          outcome: isEnded && !base.endedAt ? 'ended' : 'matched',
+          outcome,
           reason: changes.join(', '),
         }
       }
-      return { shouldFire: false, outcome: 'matched', reason: '' }
+      return { shouldFire: false, outcome: 'completed', reason: '' }
     }
   }
 }
 
-function buildMessageExcerpt(msg: CliAgentMessageRecord): CliAgentWatchWakeMessageExcerpt {
-  let rawText = ''
-  switch (msg.kind) {
-    case 'text':
-    case 'thinking':
-      rawText = msg.text
-      break
-    case 'tool_call':
-      rawText = msg.toolInput ?? msg.text
-      break
-    case 'tool_result':
-      rawText = msg.toolOutput ?? msg.error ?? msg.text
-      break
-  }
+function resolvePostSyncOutcome(
+  snap: CliAgentRuntimeSnapshot,
+  latestTurnCompletion: CliAgentWatchWakeTurnSummary | null,
+  fallback: Exclude<CliAgentWatchOutcome, 'timed-out'>,
+): Exclude<CliAgentWatchOutcome, 'timed-out'> {
+  if (snap.live && snap.liveActivity === 'waiting') return 'waiting'
+  if (snap.record.endedAt !== null || !snap.live) return 'ended'
+  if (snap.liveActivity === 'failed') return 'failed'
+  if (snap.liveActivity !== 'done' && latestTurnCompletion?.status === 'failed') return 'failed'
+  return fallback === 'ended' ? 'completed' : fallback
+}
+
+function buildFinalAssistantText(
+  messageId: number,
+  rawText: string,
+  at: number,
+): CliAgentWatchWakeFinalAssistantText | null {
+  const redacted = sanitizeAndRedact(rawText)
+  const bounded = boundWatchAssistantText(redacted)
+  if (!bounded.text) return null
   return {
-    id: msg.id,
-    role: msg.role,
-    kind: msg.kind,
-    text: truncateWatchText(sanitizeAndRedact(rawText), 500),
-    ...(msg.toolName ? { toolName: msg.toolName } : {}),
-    ...(msg.status ? { status: msg.status } : {}),
-    at: msg.at,
+    messageId,
+    text: bounded.text,
+    truncated: bounded.truncated,
+    at,
   }
 }
 
@@ -453,6 +508,11 @@ function buildTurnSummary(tc: CliAgentTurnCompletionRecord): CliAgentWatchWakeTu
     error: tc.error ? truncateWatchText(sanitizeAndRedact(tc.error), 300) : null,
     at: tc.at,
   }
+}
+
+function parseTurnStatus(value: unknown): CliAgentTurnStatus {
+  if (value === 'failed' || value === 'aborted') return value
+  return 'done'
 }
 
 function formatWatchListLine(watch: CliAgentWatchRecord): string {
@@ -524,6 +584,18 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     options.pruneIntervalMs !== undefined && Number.isFinite(options.pruneIntervalMs) && options.pruneIntervalMs >= 0
       ? Math.floor(options.pruneIntervalMs)
       : DEFAULT_PRUNE_INTERVAL_MS
+  const enqueueRetryBaseMs =
+    options.enqueueRetryBaseMs !== undefined &&
+    Number.isFinite(options.enqueueRetryBaseMs) &&
+    options.enqueueRetryBaseMs > 0
+      ? Math.floor(options.enqueueRetryBaseMs)
+      : DEFAULT_ENQUEUE_RETRY_BASE_MS
+  const enqueueRetryMaxMs =
+    options.enqueueRetryMaxMs !== undefined &&
+    Number.isFinite(options.enqueueRetryMaxMs) &&
+    options.enqueueRetryMaxMs >= enqueueRetryBaseMs
+      ? Math.floor(options.enqueueRetryMaxMs)
+      : Math.max(enqueueRetryBaseMs, DEFAULT_ENQUEUE_RETRY_MAX_MS)
 
   let registered = false
   let started = false
@@ -531,6 +603,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
   let wakeConsumer: QueueConsumerHandle | null = null
   let unsubRuntime: (() => void) | null = null
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
   let nonHookPollTimer: ReturnType<typeof setInterval> | null = null
   let pruneTimer: ReturnType<typeof setInterval> | null = null
 
@@ -539,6 +612,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
   const evaluatingAgents = new Set<string>()
   const teardownTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const teardownGraceElapsed = new Set<string>()
+  const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number; cliAgentId: string }>()
 
   function getRawDb(): SqliteDatabase | null {
     if (shutDown) return null
@@ -565,6 +639,71 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     }
   }
 
+  function clearRetryTimer(): void {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  function scheduleEnqueueRetry(): void {
+    clearRetryTimer()
+    if (shutDown || !started || enqueueRetryState.size === 0) return
+    const db = getRawDb()
+    if (!db) return
+
+    let earliestRetryAt: number | null = null
+    for (const [watchId, state] of [...enqueueRetryState.entries()]) {
+      const row = db.prepare('SELECT status FROM cli_agent_watches WHERE id = ?').get(watchId)
+      if (!row || row.status !== 'active') {
+        enqueueRetryState.delete(watchId)
+        continue
+      }
+      if (earliestRetryAt === null || state.nextRetryAt < earliestRetryAt) {
+        earliestRetryAt = state.nextRetryAt
+      }
+    }
+    if (earliestRetryAt === null) return
+
+    const delayMs = Math.max(0, Math.min(MAX_TIMER_DELAY_MS, earliestRetryAt - now()))
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      void retryPendingWatchFires()
+    }, delayMs)
+    retryTimer.unref?.()
+  }
+
+  async function retryPendingWatchFires(): Promise<void> {
+    if (shutDown || !started) return
+    const currentTs = now()
+    const db = getRawDb()
+    if (!db) return
+
+    let hasDueTimeout = false
+    const agentsToEvaluate = new Set<string>()
+    for (const [watchId, state] of [...enqueueRetryState.entries()]) {
+      const row = db.prepare('SELECT status, timeout_at, cli_agent_id FROM cli_agent_watches WHERE id = ?').get(watchId)
+      if (!row || row.status !== 'active') {
+        enqueueRetryState.delete(watchId)
+        continue
+      }
+      if (state.nextRetryAt > currentTs) continue
+      if (Number(row.timeout_at ?? 0) <= currentTs) {
+        hasDueTimeout = true
+      } else {
+        agentsToEvaluate.add(String(row.cli_agent_id))
+      }
+    }
+
+    if (hasDueTimeout) {
+      await checkTimeouts()
+    }
+    for (const agentId of agentsToEvaluate) {
+      triggerAgentEvaluation(agentId)
+    }
+    scheduleEnqueueRetry()
+  }
+
   function clearNonHookPollTimer(): void {
     if (nonHookPollTimer !== null) {
       clearInterval(nonHookPollTimer)
@@ -586,11 +725,15 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     if (shutDown || !started) return
     const db = getRawDb()
     if (!db) return
-    const row = db
-      .prepare("SELECT MIN(timeout_at) AS next_timeout FROM cli_agent_watches WHERE status = 'active'")
-      .get()
-    const nextTimeout =
-      row?.next_timeout === null || row?.next_timeout === undefined ? null : Number(row.next_timeout)
+    const active = listActiveWatchesFromDb(db)
+    let nextTimeout: number | null = null
+    for (const watch of active) {
+      const retryAt = enqueueRetryState.get(watch.id)?.nextRetryAt ?? 0
+      const effectiveAt = Math.max(watch.timeoutAt, retryAt)
+      if (nextTimeout === null || effectiveAt < nextTimeout) {
+        nextTimeout = effectiveAt
+      }
+    }
     if (nextTimeout === null || !Number.isFinite(nextTimeout)) return
     const delayMs = Math.max(0, Math.min(MAX_TIMER_DELAY_MS, nextTimeout - now()))
     timeoutTimer = setTimeout(() => {
@@ -653,26 +796,97 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     nonHookPollTimer.unref?.()
   }
 
-  async function readRecentExcerpts(
+  async function readFinalWakeContext(
     cliAgentId: string,
     isEnded: boolean,
   ): Promise<{
-    recentMessages: CliAgentMessageRecord[]
-    recentTurnCompletions: CliAgentTurnCompletionRecord[]
+    finalAssistantMessage: CliAgentWatchWakeFinalAssistantText | null
+    latestTurnCompletion: CliAgentWatchWakeTurnSummary | null
   }> {
     await options.cliAgents.syncAgentTranscript(cliAgentId, { isFinal: isEnded }).catch(() => undefined)
-    const page = await options.cliAgents.cliAgentsApi
-      .messages(cliAgentId, { order: 'desc', limit: 4 })
-      .catch(() => ({
-        messages: [] as CliAgentMessageRecord[],
-        hasMore: false,
-        nextAfterId: null,
-        turnCompletions: [] as CliAgentTurnCompletionRecord[],
-      }))
-    return {
-      recentMessages: [...page.messages].reverse(),
-      recentTurnCompletions: (page.turnCompletions ?? []).slice(-3),
+
+    let finalAssistantMessage: CliAgentWatchWakeFinalAssistantText | null = null
+    let latestTurnCompletion: CliAgentWatchWakeTurnSummary | null = null
+
+    const db = getRawDb()
+    if (db) {
+      try {
+        const assistantRows = db
+          .prepare(
+            `SELECT id, text, at
+             FROM cli_agent_messages
+             WHERE agent_id = ? AND role = 'assistant' AND kind = 'text'
+             ORDER BY id DESC
+             LIMIT 10`,
+          )
+          .all(cliAgentId)
+        for (const row of assistantRows) {
+          const built = buildFinalAssistantText(Number(row.id), String(row.text ?? ''), Number(row.at ?? 0))
+          if (built) {
+            finalAssistantMessage = built
+            break
+          }
+        }
+
+        const tcRow = db
+          .prepare(
+            `SELECT seq, payload, at
+             FROM events
+             WHERE stream_id = ? AND type = 'agent_turn_completed'
+             ORDER BY seq DESC
+             LIMIT 1`,
+          )
+          .get(cliAgentId)
+        if (tcRow) {
+          let payload: Record<string, unknown> = {}
+          if (typeof tcRow.payload === 'string' && tcRow.payload.trim()) {
+            try {
+              const parsed = JSON.parse(tcRow.payload) as unknown
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                payload = parsed as Record<string, unknown>
+              }
+            } catch {
+              payload = {}
+            }
+          }
+          const rawErr = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : null
+          latestTurnCompletion = buildTurnSummary({
+            eventSeq: Number(tcRow.seq),
+            turnId: typeof payload.turnId === 'string' && payload.turnId.trim() ? payload.turnId.trim() : null,
+            status: parseTurnStatus(payload.status),
+            error: rawErr,
+            at: Number(tcRow.at),
+          })
+        }
+      } catch {
+        // Fall through to cliAgentsApi fallback if direct query fails.
+      }
     }
+
+    if (!finalAssistantMessage && !latestTurnCompletion) {
+      const page = await options.cliAgents.cliAgentsApi
+        .messages(cliAgentId, { order: 'desc', limit: 20 })
+        .catch(() => ({
+          messages: [],
+          hasMore: false,
+          nextAfterId: null,
+          turnCompletions: [] as CliAgentTurnCompletionRecord[],
+        }))
+      for (const msg of page.messages) {
+        if (msg.role !== 'assistant' || msg.kind !== 'text') continue
+        const built = buildFinalAssistantText(msg.id, msg.text, msg.at)
+        if (built) {
+          finalAssistantMessage = built
+          break
+        }
+      }
+      const lastTc = (page.turnCompletions ?? []).at(-1)
+      if (lastTc) {
+        latestTurnCompletion = buildTurnSummary(lastTc)
+      }
+    }
+
+    return { finalAssistantMessage, latestTurnCompletion }
   }
 
   function transitionWatchTerminal(
@@ -717,7 +931,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     watch: CliAgentWatchRecord,
     params: {
       nextStatus: 'fired' | 'timed-out'
-      outcome: 'matched' | 'ended' | 'timed-out'
+      outcome: CliAgentWatchOutcome
       timedOut: boolean
       triggerReason: string
       initialSnapshot: CliAgentRuntimeSnapshot
@@ -728,32 +942,42 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     firingWatchIds.add(watch.id)
     try {
       const isEnded = params.initialSnapshot.record.endedAt !== null || !params.initialSnapshot.live
-      const { recentMessages, recentTurnCompletions } = await readRecentExcerpts(watch.cliAgentId, isEnded)
+      const { finalAssistantMessage, latestTurnCompletion } = await readFinalWakeContext(watch.cliAgentId, isEnded)
       if (shutDown) return false
 
-      // Re-fetch post-sync snapshot so exit details, message counts, and activity are fully coherent.
+      // Re-fetch post-sync snapshot so exit details, message counts, and lifecycle are fully coherent.
       const finalSnap = (await options.runtime.getSessionSnapshot(watch.cliAgentId)) ?? params.initialSnapshot
       const firedAt = now()
 
       const db = getRawDb()
       if (!db) return false
 
-      const transitioned = withTransaction(
-        db,
-        () =>
-          transitionWatchTerminal(db, watch.id, params.nextStatus, {
-            firedAt,
-            lastObservedSeq: finalSnap.record.lastSeq,
-            lastObservedStatus: finalSnap.status,
-            lastObservedActivity: sanitizeNullable(finalSnap.activity),
-            fireReason: truncateWatchText(sanitizeAndRedact(params.triggerReason), 240),
-          }),
-        'IMMEDIATE',
-      )
-
-      if (!transitioned) {
+      // Re-check active status synchronously before enqueueing so concurrently cancelled/replaced watches never wake.
+      const currentRow = db.prepare('SELECT status FROM cli_agent_watches WHERE id = ?').get(watch.id)
+      if (!currentRow || currentRow.status !== 'active') {
+        enqueueRetryState.delete(watch.id)
         return false
       }
+
+      const resolvedOutcome: CliAgentWatchOutcome = params.timedOut
+        ? 'timed-out'
+        : resolvePostSyncOutcome(
+            finalSnap,
+            latestTurnCompletion,
+            params.outcome === 'timed-out' ? 'completed' : params.outcome,
+          )
+      const resolvedReason =
+        params.timedOut
+          ? params.triggerReason
+          : resolvedOutcome === 'waiting'
+            ? 'Waiting for user approval/input'
+            : resolvedOutcome === 'failed'
+              ? 'Turn failed'
+              : resolvedOutcome === 'ended' && !params.triggerReason.toLowerCase().includes('ended')
+                ? finalSnap.record.exitReason
+                  ? `Session ended (${finalSnap.record.exitReason})`
+                  : 'Session ended'
+                : params.triggerReason
 
       const known = findAgentById(finalSnap.record.harnessId)
       const agentName = finalSnap.record.config?.agentName || known?.name || finalSnap.record.harnessId
@@ -783,12 +1007,12 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         cwd: finalSnap.record.cwd,
         branch: finalSnap.record.branch ? truncateWatchText(sanitizeAndRedact(finalSnap.record.branch), 120) : null,
         until: watch.until,
-        outcome: params.outcome,
+        outcome: resolvedOutcome,
         timedOut: params.timedOut,
-        triggerReason: truncateWatchText(sanitizeAndRedact(params.triggerReason), 200),
+        timeoutSeconds: watch.timeoutSeconds,
+        triggerReason: truncateWatchText(sanitizeAndRedact(resolvedReason), 200),
         status: finalSnap.status,
         lifecycle: finalSnap.lifecycle,
-        activity: finalSnap.activity ? truncateWatchText(sanitizeAndRedact(finalSnap.activity), 200) : null,
         liveActivity: finalSnap.liveActivity,
         exitCode: finalSnap.record.exitCode,
         exitReason: finalSnap.record.exitReason
@@ -799,27 +1023,111 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         messageCount: finalSnap.record.messageCount,
         durationMs: Math.max(0, firedAt - watch.createdAt),
         firedAt,
-        recentTurnCompletions: recentTurnCompletions.map(buildTurnSummary),
-        recentMessages: recentMessages.map(buildMessageExcerpt),
+        latestTurnCompletion,
+        finalAssistantMessage,
         ...(watchLineage ? { lineage: watchLineage } : {}),
       }
 
+      // Enqueue BEFORE transitioning the watch terminal so a failed enqueue never leaves a terminal watch
+      // with a lost wake. Also check `queue_messages` by dedupe_key so crash recovery after push never double-wakes.
+      const wakeDedupeKey = `cli-agent-watch-wake:${watch.id}`
+      const existingWakeRow = db
+        .prepare('SELECT id FROM queue_messages WHERE queue = ? AND dedupe_key = ? LIMIT 1')
+        .get(BOT_CLI_AGENT_WATCH_WAKE_QUEUE, wakeDedupeKey)
+
+      let pushedMessageId: string | null = null
+      if (!existingWakeRow) {
+        try {
+          pushedMessageId = options.queues.push(BOT_CLI_AGENT_WATCH_WAKE_QUEUE, wakeItem, {
+            partitionKey: `bot:${watch.botId}`,
+            dedupeKey: wakeDedupeKey,
+            ...(coalesceWindowMs > 0 ? { delayMs: coalesceWindowMs } : {}),
+            maxAttempts: 3,
+          })
+        } catch (error) {
+          const prev = enqueueRetryState.get(watch.id)
+          const attempts = (prev?.attempts ?? 0) + 1
+          const delayMs = Math.min(enqueueRetryMaxMs, enqueueRetryBaseMs * 2 ** Math.min(attempts - 1, 10))
+          enqueueRetryState.set(watch.id, {
+            attempts,
+            nextRetryAt: now() + delayMs,
+            cliAgentId: watch.cliAgentId,
+          })
+          log.warn('failed to enqueue CLI agent watch wake; keeping watch active for retry', {
+            watchId: watch.id,
+            botId: watch.botId,
+            cliAgentId: watch.cliAgentId,
+            attempts,
+            retryInMs: delayMs,
+            error,
+          })
+          scheduleEnqueueRetry()
+          scheduleNextTimeout()
+          return false
+        }
+      }
+
+      // Transition terminal synchronously in the same tick (before microtask queue consumers can claim).
+      let transitioned = false
       try {
-        options.queues.push(BOT_CLI_AGENT_WATCH_WAKE_QUEUE, wakeItem, {
-          partitionKey: `bot:${watch.botId}`,
-          dedupeKey: `cli-agent-watch-wake:${watch.id}`,
-          ...(coalesceWindowMs > 0 ? { delayMs: coalesceWindowMs } : {}),
-          maxAttempts: 3,
-        })
+        transitioned = withTransaction(
+          db,
+          () =>
+            transitionWatchTerminal(db, watch.id, params.nextStatus, {
+              firedAt,
+              lastObservedSeq: finalSnap.record.lastSeq,
+              lastObservedStatus: finalSnap.status,
+              lastObservedActivity: sanitizeNullable(finalSnap.activity),
+              fireReason: truncateWatchText(sanitizeAndRedact(resolvedReason), 240),
+            }),
+          'IMMEDIATE',
+        )
       } catch (error) {
-        log.warn('failed to enqueue CLI agent watch wake', {
+        if (pushedMessageId) {
+          try {
+            options.queues.cancel(BOT_CLI_AGENT_WATCH_WAKE_QUEUE, pushedMessageId)
+          } catch {
+            // Best-effort cancel; crash-recovery dedupe check prevents duplicate wakes if cancel fails.
+          }
+        }
+        const prev = enqueueRetryState.get(watch.id)
+        const attempts = (prev?.attempts ?? 0) + 1
+        const delayMs = Math.min(enqueueRetryMaxMs, enqueueRetryBaseMs * 2 ** Math.min(attempts - 1, 10))
+        enqueueRetryState.set(watch.id, {
+          attempts,
+          nextRetryAt: now() + delayMs,
+          cliAgentId: watch.cliAgentId,
+        })
+        log.warn('failed to transition CLI agent watch terminal after enqueue; rolled back for retry', {
           watchId: watch.id,
           botId: watch.botId,
           cliAgentId: watch.cliAgentId,
+          attempts,
+          retryInMs: delayMs,
           error,
         })
+        scheduleEnqueueRetry()
+        scheduleNextTimeout()
+        return false
       }
 
+      if (!transitioned) {
+        if (pushedMessageId) {
+          try {
+            options.queues.cancel(BOT_CLI_AGENT_WATCH_WAKE_QUEUE, pushedMessageId)
+          } catch {
+            // Ignore best-effort cancel error.
+          }
+        }
+        enqueueRetryState.delete(watch.id)
+        scheduleEnqueueRetry()
+        scheduleNextTimeout()
+        syncNonHookPollTimer()
+        return false
+      }
+
+      enqueueRetryState.delete(watch.id)
+      scheduleEnqueueRetry()
       scheduleNextTimeout()
       syncNonHookPollTimer()
       return true
@@ -883,6 +1191,8 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
 
     for (const watch of active) {
       if (shutDown) return
+      const retryState = enqueueRetryState.get(watch.id)
+      if (retryState && retryState.nextRetryAt > now()) continue
       if (!options.getBotContext(watch.botId)) {
         const currentDb = getRawDb()
         if (currentDb) {
@@ -955,6 +1265,8 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     let firedCount = 0
     for (const watch of dueRows) {
       if (shutDown) break
+      const retryState = enqueueRetryState.get(watch.id)
+      if (retryState && retryState.nextRetryAt > currentTs) continue
       if (!options.getBotContext(watch.botId)) {
         const currentDb = getRawDb()
         if (currentDb) {
@@ -1230,7 +1542,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     if (!cliAgentId) {
       return { ok: false, code: 'invalid_input', message: 'cliAgentId is required.' }
     }
-    const until: CliAgentWatchUntil = input.until ?? 'turn_complete'
+    const until: CliAgentWatchUntil = input.until ?? DEFAULT_CLI_AGENT_WATCH_UNTIL
     if (!isCliAgentWatchUntil(until)) {
       return {
         ok: false,
@@ -1327,8 +1639,21 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         )
       }
       const isEnded = snap.record.endedAt !== null || !snap.live
-      const { recentMessages, recentTurnCompletions } = await readRecentExcerpts(cliAgentId, isEnded)
+      const { finalAssistantMessage, latestTurnCompletion } = await readFinalWakeContext(cliAgentId, isEnded)
       const finalSnap = (await options.runtime.getSessionSnapshot(cliAgentId)) ?? snap
+      const immediateOutcome = resolvePostSyncOutcome(
+        finalSnap,
+        latestTurnCompletion,
+        finalSnap.live && finalSnap.liveActivity === 'waiting'
+          ? 'waiting'
+          : finalSnap.record.endedAt !== null || !finalSnap.live
+            ? 'ended'
+            : finalSnap.liveActivity === 'failed'
+              ? 'failed'
+              : 'completed',
+      )
+      if (replacedWatchId) enqueueRetryState.delete(replacedWatchId)
+      scheduleEnqueueRetry()
       scheduleNextTimeout()
       syncNonHookPollTimer()
       return {
@@ -1337,13 +1662,14 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
         watchId: null,
         cliAgentId,
         until,
+        outcome: immediateOutcome,
         timeoutSeconds: normalizedTimeoutSeconds,
         timeoutAt: null,
         expiresAt: null,
         replacedWatchId,
         snapshot: finalSnap,
-        recentMessages,
-        recentTurnCompletions,
+        latestTurnCompletion,
+        finalAssistantMessage,
         recordingEnabled: options.cliAgents.isRecordingEnabled(),
       }
     }
@@ -1429,6 +1755,8 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       'IMMEDIATE',
     )
 
+    if (replacedWatchId) enqueueRetryState.delete(replacedWatchId)
+    scheduleEnqueueRetry()
     scheduleNextTimeout()
     syncNonHookPollTimer()
     // Re-evaluate immediately after committing the active row so any transition/exit that raced
@@ -1544,6 +1872,10 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       'IMMEDIATE',
     )
 
+    if (result.ok && result.cancelled) {
+      enqueueRetryState.delete(result.watch.id)
+    }
+    scheduleEnqueueRetry()
     scheduleNextTimeout()
     syncNonHookPollTimer()
     return result
@@ -1578,6 +1910,13 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     } catch {
       // Best-effort wake cleanup.
     }
+    for (const [watchId] of [...enqueueRetryState.entries()]) {
+      const row = db?.prepare('SELECT bot_id FROM cli_agent_watches WHERE id = ?').get(watchId)
+      if (!row || String(row.bot_id) === trimmed) {
+        enqueueRetryState.delete(watchId)
+      }
+    }
+    scheduleEnqueueRetry()
     scheduleNextTimeout()
     syncNonHookPollTimer()
     return cancelled
@@ -1595,13 +1934,13 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       botEligible: true,
       workflowEligible: false,
       promptSnippet:
-        'Register a non-blocking durable one-shot watch on a CLI agent to be woken automatically on completion/transition (default 1h, max 24h; prefer over polling wait_cli_agent)',
+        'Register a non-blocking durable one-shot watch on a CLI agent to be woken automatically when it needs attention (completion/failure/exit or waiting for approval; default 1h, max 24h; prefer over polling wait_cli_agent)',
       description:
         `Register a durable, non-blocking one-shot watch on a managed CLI agent and return immediately so you can end your turn or continue other work instead of polling wait_cli_agent repeatedly. ` +
-        `Automatically wakes you once with a bounded summary when the condition matches or times out. ` +
-        `Conditions (until): "turn_complete" (default — waits for the current task turn to finish/fail/end, ignoring boot-time ready), "waiting" (agent requests permission/input), "ended" (session exits/stops), or "status_change" (first meaningful status/activity/turn transition after registration). ` +
+        `Automatically wakes you once with a self-sufficient text-only summary (final assistant response, turn status/error, and outcome-specific guidance, without tool-call noise) when the condition matches or times out. ` +
+        `Conditions (until): "attention" (default — wakes when the agent completes/fails/ends OR enters waiting for user approval/input, ignoring boot-time ready), "turn_complete" (strict — waits for the current task turn to finish/fail/end and does NOT fire on waiting), "waiting" (agent requests permission/input), "ended" (session exits/stops), or "status_change" (first meaningful status/activity/turn transition after registration). ` +
         `Timeout: default ${DEFAULT_WATCH_TIMEOUT_SECONDS}s (1h), min ${MIN_WATCH_TIMEOUT_SECONDS}s, max ${MAX_WATCH_TIMEOUT_SECONDS}s (24h). ` +
-        `If the condition is already satisfied at registration, returns the current snapshot with matched: true without creating a lingering watch. ` +
+        `If the condition is already satisfied at registration (including already waiting for "attention"), returns the current snapshot with matched: true and outcome details without creating a lingering watch. ` +
         `At most one active watch is kept per (bot, cliAgentId); registering again replaces your previous active watch for that agent. Watches survive app restarts.`,
       parameters: {
         type: 'object',
@@ -1611,7 +1950,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
             type: 'string',
             enum: [...VALID_CLI_AGENT_WATCH_UNTIL],
             description:
-              'Transition condition to watch for: "turn_complete" (default), "waiting", "ended", or "status_change".',
+              'Transition condition to watch for: "attention" (default — completion/failure/exit or waiting for approval/input), "turn_complete" (strict, ignores waiting), "waiting", "ended", or "status_change".',
           },
           timeoutSeconds: {
             type: 'integer',
@@ -1633,7 +1972,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
           return errorResult('watch_cli_agent is only available inside a bot session.', { code: 'invalid_input' })
         }
 
-        let until: CliAgentWatchUntil = 'turn_complete'
+        let until: CliAgentWatchUntil = DEFAULT_CLI_AGENT_WATCH_UNTIL
         if (params.until !== undefined) {
           if (typeof params.until !== 'string' || !isCliAgentWatchUntil(params.until.trim())) {
             return errorResult(
@@ -1682,10 +2021,18 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
             : ''
 
         if (outcome.matched) {
+          const matchedHeadline =
+            outcome.outcome === 'waiting'
+              ? `CLI agent ${cliAgentId} (${agentName}) is waiting for user approval/input (already satisfies "${until}") — no watch created.`
+              : outcome.outcome === 'failed'
+                ? `CLI agent ${cliAgentId} (${agentName}) failed its latest turn (already satisfies "${until}") — no watch created.`
+                : outcome.outcome === 'ended'
+                  ? `CLI agent ${cliAgentId} (${agentName}) has already ended (satisfies "${until}") — no watch created.`
+                  : `CLI agent ${cliAgentId} (${agentName}) already satisfies "${until}" (outcome: ${outcome.outcome}) — no watch created.`
           const lines: string[] = [
-            `CLI agent ${cliAgentId} (${agentName}) already satisfies "${until}" — no watch created.`,
+            matchedHeadline,
+            `Outcome: ${outcome.outcome} | Condition: ${until}`,
             `State: lifecycle=${snap.lifecycle}${liveQualifier}, status=${snap.status}`,
-            ...(snap.activity ? [`Activity: ${sanitizeAndRedact(snap.activity)}`] : []),
             ...(snap.record.exitCode !== null || snap.record.exitReason
               ? [
                   `Exit: code=${snap.record.exitCode ?? 'unknown'}${snap.record.exitReason ? ` reason=${sanitizeAndRedact(snap.record.exitReason)}` : ''}`,
@@ -1694,32 +2041,39 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
             `Messages recorded: ${snap.record.messageCount} | Resumable: ${snap.resumable ? 'yes' : 'no'}`,
             ...(outcome.replacedWatchId ? [`Cancelled previous active watch: ${outcome.replacedWatchId}`] : []),
           ]
-          if (!outcome.recordingEnabled && snap.record.messageCount === 0) {
+          if (outcome.latestTurnCompletion) {
+            const tc = outcome.latestTurnCompletion
+            const errPart = tc.error ? ` — ${truncateWatchText(sanitizeAndRedact(tc.error), 300)}` : ''
+            lines.push(
+              `Latest turn completion: status=${tc.status}${tc.turnId ? ` turnId=${tc.turnId}` : ''}${errPart}`,
+            )
+          }
+          if (outcome.finalAssistantMessage) {
+            lines.push(
+              '',
+              `Final assistant response (message #${outcome.finalAssistantMessage.messageId}, truncated: ${outcome.finalAssistantMessage.truncated ? 'true' : 'false'}):`,
+              outcome.finalAssistantMessage.text,
+            )
+          } else if (!outcome.recordingEnabled && snap.record.messageCount === 0) {
             lines.push('Note: conversation recording is currently disabled in Preferences.')
           }
-          if (outcome.recentTurnCompletions.length > 0) {
-            lines.push('', 'Recent turn completions:')
-            for (const tc of outcome.recentTurnCompletions) {
-              const errPart = tc.error ? ` — ${truncateWatchText(sanitizeAndRedact(tc.error), 200)}` : ''
-              lines.push(`- status=${tc.status}${tc.turnId ? ` turnId=${tc.turnId}` : ''}${errPart}`)
-            }
-          }
-          if (outcome.recentMessages.length > 0) {
-            lines.push('', 'Recent messages:')
-            for (const msg of outcome.recentMessages) {
-              const excerpt = buildMessageExcerpt(msg)
-              lines.push(`- [#${excerpt.id}] ${excerpt.role}: ${excerpt.text || '(empty)'}`)
-            }
-          }
+          lines.push(
+            '',
+            formatCliAgentWatchGuidance(outcome.outcome, {
+              resumable: snap.resumable,
+              truncated: outcome.finalAssistantMessage?.truncated ?? false,
+            }),
+          )
           return {
             text: lines.join('\n'),
             repoPath: snap.record.repoPath,
-            activityDetail: `${cliAgentId} (${until}, already matched)`,
+            activityDetail: `${cliAgentId} (${until}, already matched: ${outcome.outcome})`,
             details: {
               matched: true,
               watchId: null,
               cliAgentId,
               until,
+              outcome: outcome.outcome,
               timeoutSeconds: outcome.timeoutSeconds,
               timeoutAt: null,
               expiresAt: null,
@@ -1727,15 +2081,14 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
               status: snap.status,
               lifecycle: snap.lifecycle,
               startupState: snap.startupState,
-              activity: sanitizeNullable(snap.activity),
               liveActivity: snap.liveActivity,
               live: snap.live,
               resumable: snap.resumable,
               exitCode: snap.record.exitCode,
               exitReason: sanitizeNullable(snap.record.exitReason),
               messageCount: snap.record.messageCount,
-              recentMessages: outcome.recentMessages.map(buildMessageExcerpt),
-              recentTurnCompletions: outcome.recentTurnCompletions.map(buildTurnSummary),
+              latestTurnCompletion: outcome.latestTurnCompletion,
+              finalAssistantMessage: outcome.finalAssistantMessage,
               recordingEnabled: outcome.recordingEnabled,
               ...(outcome.replacedWatchId ? { replacedWatchId: outcome.replacedWatchId } : {}),
             },
@@ -1913,7 +2266,9 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     shutDown = true
     started = false
     clearTimeoutTimer()
+    clearRetryTimer()
     clearNonHookPollTimer()
+    enqueueRetryState.clear()
     if (pruneTimer !== null) {
       clearInterval(pruneTimer)
       pruneTimer = null
@@ -1946,7 +2301,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     onBotDeleted,
     checkTimeouts,
     pruneTerminalWatches,
-    hasArmedTimeoutTimer: () => timeoutTimer !== null,
+    hasArmedTimeoutTimer: () => timeoutTimer !== null || retryTimer !== null,
     shutdown,
   }
 }

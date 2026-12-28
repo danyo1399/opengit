@@ -10,9 +10,12 @@ import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
 import {
   BOT_CLI_AGENT_WATCH_WAKE_QUEUE,
   CLI_AGENT_WATCH_ORIGIN_SOURCE,
+  DEFAULT_CLI_AGENT_WATCH_UNTIL,
   DEFAULT_WATCH_TIMEOUT_SECONDS,
+  MAX_CLI_AGENT_WATCH_FINAL_ASSISTANT_CHARS,
   MAX_CLI_AGENT_WATCH_WAKE_CHARS,
   MAX_WATCH_TIMEOUT_SECONDS,
+  formatCliAgentWatchGuidance,
   formatCliAgentWatchOriginLabel,
   formatCliAgentWatchWakeMessage,
   type CliAgentWatchWakeItem,
@@ -117,6 +120,7 @@ interface WatchHarnessOptions {
   maxTerminalPerBot?: number
   teardownGraceMs?: number
   nonHookPollMs?: number
+  enqueueRetryBaseMs?: number
   recordConversations?: boolean
   deliverWake?: (botId: string, items: readonly CliAgentWatchWakeItem[]) => Promise<DeliverCliAgentWatchWakeOutcome>
 }
@@ -349,6 +353,7 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
     maxTerminalPerBot: opts.maxTerminalPerBot,
     teardownGraceMs: opts.teardownGraceMs ?? 0,
     nonHookPollMs: opts.nonHookPollMs ?? 40,
+    enqueueRetryBaseMs: opts.enqueueRetryBaseMs ?? 25,
     pruneIntervalMs: 0,
   })
 
@@ -402,9 +407,9 @@ async function setupWatchHarness(opts: WatchHarnessOptions = {}) {
   }
 }
 
-describe('opengit.sqlite v11 -> v12 migration for cli_agent_watches', () => {
-  it('migrates a real v11 database to v12 preserving existing data and enforcing active-pair uniqueness and CHECK constraints', async () => {
-    const dir = await makeTempDir('opengit-mig-v12-')
+describe('opengit.sqlite v11 -> v12 -> v13 migration for cli_agent_watches', () => {
+  it('migrates a real v11 database to v13 preserving existing data and enforcing active-pair uniqueness and CHECK constraints including attention', async () => {
+    const dir = await makeTempDir('opengit-mig-v13-')
     const dbPath = path.join(dir, 'opengit.sqlite')
 
     // Build a v11 database using migrations 1..11.
@@ -421,11 +426,11 @@ describe('opengit.sqlite v11 -> v12 migration for cli_agent_watches', () => {
       .run('existing-stream', CLI_AGENT_STREAM_KIND, 1000)
     raw.close()
 
-    // Upgrade to current schema (v12).
+    // Upgrade to current schema (v13).
     const upgraded = openOpengitDb(dbPath)
     closeables.push(() => upgraded.close())
-    expect(OPENGIT_SCHEMA_VERSION).toBe(12)
-    expect(upgraded.getSchemaVersion()).toBe(12)
+    expect(OPENGIT_SCHEMA_VERSION).toBe(13)
+    expect(upgraded.getSchemaVersion()).toBe(13)
 
     // Pre-existing v11 row survived intact.
     const stream = upgraded.rawDb
@@ -457,13 +462,13 @@ describe('opengit.sqlite v11 -> v12 migration for cli_agent_watches', () => {
     ).toThrow(/CHECK constraint failed/i)
 
     // Partial unique index enforces at most one active watch per (bot_id, cli_agent_id),
-    // while allowing another bot on the same agent and multiple terminal rows.
+    // while allowing 'attention', another bot on the same agent, and multiple terminal rows.
     upgraded.rawDb
       .prepare(
         `INSERT INTO cli_agent_watches (
            id, bot_id, cli_agent_id, until_condition, status,
            timeout_seconds, timeout_at, created_at, updated_at
-         ) VALUES ('w1', 'bot-1', 'a1', 'turn_complete', 'active', 3600, 4000, 1000, 1000)`,
+         ) VALUES ('w1', 'bot-1', 'a1', 'attention', 'active', 3600, 4000, 1000, 1000)`,
       )
       .run()
     expect(() =>
@@ -488,6 +493,63 @@ describe('opengit.sqlite v11 -> v12 migration for cli_agent_watches', () => {
            ('w4', 'bot-1', 'a1', 'turn_complete', 'fired', 3600, 4000, 900, 950)`,
       )
       .run()
+  })
+
+  it('migrates a real v12 database with existing cli_agent_watches rows to v13 preserving rows and enabling attention', async () => {
+    const dir = await makeTempDir('opengit-mig-v12-to-v13-')
+    const dbPath = path.join(dir, 'opengit.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, {
+      name: 'opengit',
+      filePath: dbPath,
+      migrations: OPENGIT_MIGRATIONS.filter((m) => m.version <= 12),
+      maxKnownVersion: 12,
+    })
+    raw
+      .prepare(
+        `INSERT INTO cli_agent_watches (
+           id, bot_id, cli_agent_id, until_condition, status,
+           timeout_seconds, timeout_at, created_at, updated_at, fire_reason
+         ) VALUES
+           ('w-v12-active', 'bot-1', 'a1', 'turn_complete', 'active', 3600, 5000, 1000, 1000, NULL),
+           ('w-v12-fired', 'bot-1', 'a1', 'waiting', 'fired', 3600, 4000, 900, 950, 'Waiting')`,
+      )
+      .run()
+    raw.close()
+
+    const upgraded = openOpengitDb(dbPath)
+    closeables.push(() => upgraded.close())
+    expect(upgraded.getSchemaVersion()).toBe(13)
+
+    const existing = upgraded.rawDb
+      .prepare('SELECT id, until_condition, status FROM cli_agent_watches ORDER BY id ASC')
+      .all()
+    expect(existing).toEqual([
+      { id: 'w-v12-active', until_condition: 'turn_complete', status: 'active' },
+      { id: 'w-v12-fired', until_condition: 'waiting', status: 'fired' },
+    ])
+
+    // Inserting 'attention' now succeeds and active-pair uniqueness still holds.
+    upgraded.rawDb
+      .prepare(
+        `INSERT INTO cli_agent_watches (
+           id, bot_id, cli_agent_id, until_condition, status,
+           timeout_seconds, timeout_at, created_at, updated_at
+         ) VALUES ('w-v13-attention', 'bot-2', 'a1', 'attention', 'active', 3600, 6000, 1100, 1100)`,
+      )
+      .run()
+    expect(() =>
+      upgraded.rawDb
+        .prepare(
+          `INSERT INTO cli_agent_watches (
+             id, bot_id, cli_agent_id, until_condition, status,
+             timeout_seconds, timeout_at, created_at, updated_at
+           ) VALUES ('w-v13-dup', 'bot-1', 'a1', 'attention', 'active', 3600, 6000, 1100, 1100)`,
+        )
+        .run(),
+    ).toThrow(/UNIQUE constraint failed/i)
   })
 })
 
@@ -555,6 +617,7 @@ describe('watch_cli_agent tool registration, validation, policy, audit, and guid
     }
 
     // Tool summaries & inputs.
+    expect(toolSummary('watch_cli_agent', { cliAgentId: 'a1' })).toBe('a1 · attention')
     expect(toolSummary('watch_cli_agent', { cliAgentId: 'a1', until: 'waiting', timeoutSeconds: 600 })).toBe(
       'a1 · waiting · 600s',
     )
@@ -627,7 +690,7 @@ describe('watch_cli_agent tool registration, validation, policy, audit, and guid
 })
 
 describe('watch_cli_agent state evaluation across all until modes', () => {
-  it('turn_complete ignores boot-time SessionStart/ready while initial task is pending and fires once on Stop (done/failed)', async () => {
+  it('default watch (attention) ignores boot-time SessionStart/ready, fires on waiting as well as completion/failure/exit, while turn_complete stays strict on waiting', async () => {
     const h = await setupWatchHarness()
     const launched = await h.runtime.startSession({
       repoPath: h.repoDir,
@@ -638,18 +701,28 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
       launchedByBotId: 'bot-alpha',
     })
 
-    // Register watch immediately after startSession returns (booting, pendingInitialTask=true).
+    // Register watch without `until` -> defaults to 'attention'.
     const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
     expect(reg.isError).toBeFalsy()
     const regDetails = reg.details as { matched: boolean; watchId: string; until: string; timeoutSeconds: number; expiresAt: string }
     expect(regDetails.matched).toBe(false)
     expect(regDetails.watchId).toBeTruthy()
-    expect(regDetails.until).toBe('turn_complete')
+    expect(regDetails.until).toBe(DEFAULT_CLI_AGENT_WATCH_UNTIL)
+    expect(regDetails.until).toBe('attention')
     expect(regDetails.timeoutSeconds).toBe(DEFAULT_WATCH_TIMEOUT_SECONDS)
     expect(regDetails.expiresAt).toBeTruthy()
     expect(h.watches.hasArmedTimeoutTimer()).toBe(true)
 
-    // Boot-time SessionStart(ready) MUST NOT fire turn_complete!
+    // Register a strict turn_complete watch from a second bot on the SAME agent!
+    const strictReg = await h.exec(
+      'watch_cli_agent',
+      { cliAgentId: launched.cliAgentId, until: 'turn_complete' },
+      'bot-beta',
+      'Beta',
+    )
+    const strictWatchId = (strictReg.details as { watchId: string }).watchId
+
+    // Boot-time SessionStart(ready) MUST NOT fire either attention or turn_complete!
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'ready', detail: 'Session started', at: h.now() },
       sessionId: 'sess-1',
@@ -658,6 +731,7 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     await new Promise((r) => setTimeout(r, 40))
     expect(h.deliveredWakes).toHaveLength(0)
     expect(h.watches.getWatch(regDetails.watchId)?.status).toBe('active')
+    expect(h.watches.getWatch(strictWatchId)?.status).toBe('active')
 
     // UserPromptSubmit -> working: still must NOT fire.
     h.cliAgents.handleHookNote(launched.terminalId, {
@@ -667,21 +741,63 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     await new Promise((r) => setTimeout(r, 40))
     expect(h.deliveredWakes).toHaveLength(0)
 
-    // Stop -> done: fires EXACTLY ONCE!
+    // Agent enters `waiting` for approval:
+    // - Alpha's default `attention` watch MUST fire with outcome: 'waiting'!
+    // - Beta's strict `turn_complete` watch MUST stay active (does NOT fire on waiting)!
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs your permission: Running bash rm -rf /tmp/x', at: h.now() },
+      rawNote: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/x' } },
+    })
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    expect(h.deliveredWakes[0].botId).toBe('bot-alpha')
+    expect(h.watches.getWatch(regDetails.watchId)?.status).toBe('fired')
+    expect(h.watches.getWatch(strictWatchId)?.status).toBe('active')
+
+    const waitingWake = h.deliveredWakes[0].items[0]
+    expect(waitingWake.watchId).toBe(regDetails.watchId)
+    expect(waitingWake.until).toBe('attention')
+    expect(waitingWake.outcome).toBe('waiting')
+    expect(waitingWake.timedOut).toBe(false)
+    expect(waitingWake.liveActivity).toBe('waiting')
+    // Must NEVER leak the tool name or command line from PermissionRequest!
+    const waitingFormatted = formatCliAgentWatchWakeMessage([waitingWake])
+    expect(waitingFormatted).toContain('waiting')
+    expect(waitingFormatted).toContain('send_cli_agent_message')
+    expect(waitingFormatted).not.toContain('rm -rf /tmp/x')
+    expect(waitingFormatted).not.toContain('Bash')
+
+    // Re-registering default `attention` while STILL in `waiting` returns matched: true immediately with outcome: 'waiting'!
+    const immWaiting = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId }, 'bot-alpha')
+    expect(immWaiting.isError).toBeFalsy()
+    const immDetails = immWaiting.details as { matched: boolean; watchId: string | null; until: string; outcome: string }
+    expect(immDetails.matched).toBe(true)
+    expect(immDetails.watchId).toBeNull()
+    expect(immDetails.until).toBe('attention')
+    expect(immDetails.outcome).toBe('waiting')
+    expect(immWaiting.text).toMatch(/waiting for user approval\/input/i)
+    expect(immWaiting.text).toContain('send_cli_agent_message')
+    expect(immWaiting.text).not.toContain('rm -rf /tmp/x')
+    expect(h.watches.listWatches({ botId: 'bot-alpha' })).toHaveLength(0)
+
+    // Now agent finishes the turn -> Beta's strict `turn_complete` watch fires with outcome: 'completed'!
     h.cliAgents.handleHookNote(launched.terminalId, {
       status: { activity: 'done', detail: 'Finished feature X', at: h.now() },
       rawNote: { hook_event_name: 'Stop', last_assistant_message: 'Done implementing feature X' },
     })
-    await waitForCondition(() => h.deliveredWakes.length === 1)
-    expect(h.watches.getWatch(regDetails.watchId)?.status).toBe('fired')
+    await waitForCondition(() => h.deliveredWakes.length === 2)
+    expect(h.deliveredWakes[1].botId).toBe('bot-beta')
+    expect(h.watches.getWatch(strictWatchId)?.status).toBe('fired')
     expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
 
-    const wake = h.deliveredWakes[0].items[0]
-    expect(wake.watchId).toBe(regDetails.watchId)
-    expect(wake.cliAgentId).toBe(launched.cliAgentId)
-    expect(wake.timedOut).toBe(false)
-    expect(wake.outcome).toBe('matched')
-    expect(wake.lifecycle).toBe('idle')
+    const doneWake = h.deliveredWakes[1].items[0]
+    expect(doneWake.watchId).toBe(strictWatchId)
+    expect(doneWake.cliAgentId).toBe(launched.cliAgentId)
+    expect(doneWake.timedOut).toBe(false)
+    expect(doneWake.outcome).toBe('completed')
+    expect(doneWake.lifecycle).toBe('idle')
+    expect(doneWake.finalAssistantMessage?.text).toBe('Done implementing feature X')
+    expect(doneWake.finalAssistantMessage?.truncated).toBe(false)
+    expect(doneWake.latestTurnCompletion?.status).toBe('done')
 
     // Replaying Stop / exiting later MUST NOT fire a second wake.
     h.cliAgents.handleHookNote(launched.terminalId, {
@@ -690,7 +806,7 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     })
     h.simulateTermExit(launched.terminalId, 0, 'exited')
     await new Promise((r) => setTimeout(r, 50))
-    expect(h.deliveredWakes).toHaveLength(1)
+    expect(h.deliveredWakes).toHaveLength(2)
   })
 
   it('returns matched: true immediately without creating a lingering watch or self-waking when already satisfied', async () => {
@@ -843,9 +959,10 @@ describe('watch_cli_agent state evaluation across all until modes', () => {
     h.eventBus.publish('cliAgent.events', batch)
 
     await waitForCondition(() => h.deliveredWakes.length === 1)
-    expect(h.deliveredWakes[0].items[0].outcome).toBe('matched')
-    expect(h.deliveredWakes[0].items[0].recentTurnCompletions[0]?.status).toBe('done')
-    expect(h.deliveredWakes[0].items[0].recentMessages.some((m) => m.text.includes('Analysis complete'))).toBe(true)
+    expect(h.deliveredWakes[0].items[0].outcome).toBe('completed')
+    expect(h.deliveredWakes[0].items[0].latestTurnCompletion?.status).toBe('done')
+    expect(h.deliveredWakes[0].items[0].finalAssistantMessage?.text).toContain('Analysis complete')
+    expect(h.deliveredWakes[0].items[0].finalAssistantMessage?.truncated).toBe(false)
   })
 })
 
@@ -1025,7 +1142,10 @@ describe('watch replacement, multi-bot isolation, cancellation, timeout, retenti
     })
     await waitForCondition(() => h.deliveredWakes.length === 2)
     expect(h.deliveredWakes[1].items[0].timedOut).toBe(false)
+    expect(h.deliveredWakes[1].items[0].outcome).toBe('failed')
     expect(h.deliveredWakes[1].items[0].liveActivity).toBe('failed')
+    expect(h.deliveredWakes[1].items[0].latestTurnCompletion?.status).toBe('failed')
+    expect(h.deliveredWakes[1].items[0].latestTurnCompletion?.error).toContain('Auth error')
     expect(h.deliveredWakes[1].items[0].triggerReason).toMatch(/failed/i)
 
     // Re-watching an already-failed/idle agent returns matched: true and cancels any prior active watch (e.g. an ended watch).
@@ -1408,13 +1528,13 @@ describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wa
       worktreePath: null,
       cwd: realRepoDir,
       branch: 'main',
-      until: 'turn_complete',
-      outcome: 'matched',
+      until: 'attention',
+      outcome: 'completed',
       timedOut: false,
-      triggerReason: 'Turn completed (done)',
+      timeoutSeconds: 3600,
+      triggerReason: 'Turn completed',
       status: 'idle',
       lifecycle: 'idle',
-      activity: 'Finished',
       liveActivity: 'done',
       exitCode: null,
       exitReason: null,
@@ -1423,8 +1543,8 @@ describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wa
       messageCount: 2,
       durationMs: 1200,
       firedAt: Date.now(),
-      recentTurnCompletions: [{ eventSeq: 5, turnId: 't1', status: 'done', error: null, at: Date.now() }],
-      recentMessages: [{ id: 1, role: 'assistant', kind: 'text', text: `Finished ${sessionName}`, at: Date.now() }],
+      latestTurnCompletion: { eventSeq: 5, turnId: 't1', status: 'done', error: null, at: Date.now() },
+      finalAssistantMessage: { messageId: 1, text: `Finished ${sessionName}`, truncated: false, at: Date.now() },
     })
 
     const out1 = await bots.deliverCliAgentWatchWake(created.id, [makeWake('w-1', 'agent-1', 'Alpha Task')])
@@ -1596,13 +1716,13 @@ describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wa
       worktreePath: null,
       cwd: dataDir,
       branch: 'main',
-      until: 'turn_complete',
-      outcome: 'matched',
+      until: 'attention',
+      outcome: 'completed',
       timedOut: false,
-      triggerReason: 'Turn completed (done)',
+      timeoutSeconds: 3600,
+      triggerReason: 'Turn completed',
       status: 'idle',
       lifecycle: 'idle',
-      activity: 'Finished',
       liveActivity: 'done',
       exitCode: null,
       exitReason: null,
@@ -1611,8 +1731,8 @@ describe('end-to-end Bots + durable bot.inbox integration for CLI agent watch wa
       messageCount: 1,
       durationMs: 500,
       firedAt: Date.now(),
-      recentTurnCompletions: [],
-      recentMessages: [{ id: 1, role: 'assistant', kind: 'text', text: 'B'.repeat(300), at: Date.now() }],
+      latestTurnCompletion: null,
+      finalAssistantMessage: { messageId: 1, text: 'B'.repeat(300), truncated: false, at: Date.now() },
     })
 
     // 1. Settle a large watch wake turn (`settled` path).
@@ -1933,5 +2053,518 @@ describe('teardown grace and registration race resilience', () => {
     expect(delivered[0].cliAgentId).toBe(agentId)
     expect(delivered[0].exitReason).toBe('raced_exit')
     expect(delivered[0].timedOut).toBe(false)
+  })
+})
+
+
+describe('text-only wake payload filtering, truncation/redaction, and outcome-specific guidance', () => {
+  it('excludes tool_call, tool_result, tool names, command lines, diffs, and mixed recent excerpts from wakes while keeping read_cli_agent_messages unchanged', async () => {
+    const h = await setupWatchHarness({ useRealClock: true })
+    const launched = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Inspect and fix bug',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+
+    const reg = await h.exec('watch_cli_agent', { cliAgentId: launched.cliAgentId })
+    expect((reg.details as { matched: boolean; until: string }).matched).toBe(false)
+    expect((reg.details as { until: string }).until).toBe('attention')
+
+    const store = h.sharedDb.get()!
+    store.appendEvents({
+      streamId: launched.cliAgentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_user_message',
+          payload: { text: 'USER_PROMPT_ONLY_TEXT', turnId: 't1', sourceKey: 'u1' },
+          at: h.now(),
+        },
+        {
+          type: 'agent_thinking',
+          payload: { text: 'INTERNAL_THINKING_TRACE', turnId: 't1', sourceKey: 'th1' },
+          at: h.now(),
+        },
+        {
+          type: 'agent_assistant_message',
+          payload: { text: 'Earlier intermediate assistant note.', turnId: 't1', sourceKey: 'a1' },
+          at: h.now(),
+        },
+        {
+          type: 'agent_tool_call',
+          payload: {
+            toolName: 'Bash',
+            toolCallId: 'tc-1',
+            input: '{"command":"git diff HEAD~1 -- SECRET_CMD_LINE"}',
+            turnId: 't1',
+            sourceKey: 'tc1',
+          },
+          at: h.now(),
+        },
+        {
+          type: 'agent_tool_result',
+          payload: {
+            toolCallId: 'tc-1',
+            toolName: 'Bash',
+            output: 'diff --git a/app.ts b/app.ts\n-oldLine()\n+newLine()\nINTERNAL_DIFF_OUTPUT',
+            isError: false,
+            status: 'done',
+            turnId: 't1',
+            sourceKey: 'tr1',
+          },
+          at: h.now(),
+        },
+        {
+          type: 'agent_assistant_message',
+          payload: {
+            text: 'Final summary: fixed the null dereference in app.ts and all unit tests pass.',
+            turnId: 't1',
+            sourceKey: 'a2',
+          },
+          at: h.now(),
+        },
+        // Trailing tool calls after final assistant text must NOT push final assistant text out of the wake!
+        {
+          type: 'agent_tool_call',
+          payload: {
+            toolName: 'Read',
+            toolCallId: 'tc-2',
+            input: '{"path":"src/ignored.ts"}',
+            turnId: 't1',
+            sourceKey: 'tc2',
+          },
+          at: h.now(),
+        },
+        {
+          type: 'agent_tool_result',
+          payload: {
+            toolCallId: 'tc-2',
+            toolName: 'Read',
+            output: 'FILE_BODY_SHOULD_NOT_APPEAR',
+            isError: false,
+            status: 'done',
+            turnId: 't1',
+            sourceKey: 'tr2',
+          },
+          at: h.now(),
+        },
+        {
+          type: 'agent_turn_completed',
+          payload: { turnId: 't1', status: 'done', error: null, sourceKey: 'done1' },
+          at: h.now(),
+        },
+      ],
+    })
+
+    // Fire Stop hook (no duplicate assistant text so a2 stays the final assistant message).
+    h.cliAgents.handleHookNote(launched.terminalId, {
+      status: { activity: 'done', detail: 'Running Bash git status', at: h.now() },
+      rawNote: { hook_event_name: 'Stop', assistant_already_emitted: true },
+    })
+
+    await waitForCondition(() => h.deliveredWakes.length === 1)
+    const wake = h.deliveredWakes[0].items[0]
+    expect(wake.outcome).toBe('completed')
+    expect(wake.finalAssistantMessage).not.toBeNull()
+    expect(wake.finalAssistantMessage?.text).toBe(
+      'Final summary: fixed the null dereference in app.ts and all unit tests pass.',
+    )
+    expect(wake.finalAssistantMessage?.messageId).toBeGreaterThan(0)
+    expect(wake.finalAssistantMessage?.truncated).toBe(false)
+    expect(wake.latestTurnCompletion).toMatchObject({ status: 'done', error: null })
+
+    // Verify zero internal action leakage in BOTH JSON payload and formatted wake message.
+    const serialized = JSON.stringify(wake)
+    const formatted = formatCliAgentWatchWakeMessage([wake])
+    for (const surface of [serialized, formatted]) {
+      expect(surface).not.toContain('tool_call')
+      expect(surface).not.toContain('tool_result')
+      expect(surface).not.toContain('SECRET_CMD_LINE')
+      expect(surface).not.toContain('INTERNAL_DIFF_OUTPUT')
+      expect(surface).not.toContain('diff --git')
+      expect(surface).not.toContain('FILE_BODY_SHOULD_NOT_APPEAR')
+      expect(surface).not.toContain('INTERNAL_THINKING_TRACE')
+      expect(surface).not.toContain('USER_PROMPT_ONLY_TEXT')
+      expect(surface).not.toContain('Earlier intermediate assistant note')
+      expect(surface).not.toContain('Running Bash git status')
+      expect(surface).not.toContain('recentMessages')
+      expect(surface).not.toContain('Recent messages:')
+    }
+    expect(formatted).toContain(`message #${wake.finalAssistantMessage!.messageId}`)
+    expect(formatted).toContain('truncated: false')
+    expect(formatted).toContain('Final summary: fixed the null dereference in app.ts')
+
+    // Verify read_cli_agent_messages STILL returns tool_call and tool_result unchanged!
+    const readRes = await h.exec('read_cli_agent_messages', { cliAgentId: launched.cliAgentId })
+    expect(readRes.isError).toBeFalsy()
+    expect(readRes.text).toContain('SECRET_CMD_LINE')
+    expect(readRes.text).toContain('INTERNAL_DIFF_OUTPUT')
+  })
+
+  it('bounds final assistant text to 4,000 chars with truncated flag, redacts secrets/ANSI, and renders tailored guidance for all 5 outcomes', () => {
+    const longBody = `\x1b[31mBearer supersecrettoken987654321\x1b[0m\n${'X'.repeat(4_500)}`
+    const baseWake = (overrides: Partial<CliAgentWatchWakeItem>): CliAgentWatchWakeItem => ({
+      watchId: 'w-fmt',
+      botId: 'bot-alpha',
+      cliAgentId: 'agent-fmt',
+      harnessId: 'claude',
+      agentName: 'Claude Code',
+      sessionName: 'Formatter Test',
+      taskPreview: 'Check formatting',
+      repoPath: '/repo',
+      worktreePath: '/repo.worktrees/feat',
+      cwd: '/repo.worktrees/feat',
+      branch: 'feat/watch',
+      until: 'attention',
+      outcome: 'completed',
+      timedOut: false,
+      timeoutSeconds: 3600,
+      triggerReason: 'Turn completed',
+      status: 'idle',
+      lifecycle: 'idle',
+      liveActivity: 'done',
+      exitCode: null,
+      exitReason: null,
+      resumable: true,
+      recordingEnabled: true,
+      messageCount: 3,
+      durationMs: 2500,
+      firedAt: 1_766_400_000_000,
+      latestTurnCompletion: { eventSeq: 10, turnId: 't1', status: 'done', error: null, at: 1_766_400_000_000 },
+      finalAssistantMessage: { messageId: 42, text: longBody, truncated: false, at: 1_766_400_000_000 },
+      ...overrides,
+    })
+
+    // 1. completed with > 4,000-char assistant text -> truncated + redacted + completed guidance
+    const completedText = formatCliAgentWatchWakeMessage([baseWake({ outcome: 'completed' })])
+    expect(completedText).toContain('Outcome: `completed`')
+    expect(completedText).toContain('message #42, truncated: true')
+    expect(completedText).not.toContain('supersecrettoken987654321')
+    expect(completedText).not.toContain('\x1b[')
+    expect(completedText).toContain('[redacted]')
+    expect(completedText).toMatch(/Act on the final assistant text/i)
+    expect(completedText.length).toBeLessThanOrEqual(MAX_CLI_AGENT_WATCH_WAKE_CHARS)
+    // Extract the assistant body length is bounded at MAX_CLI_AGENT_WATCH_FINAL_ASSISTANT_CHARS (4,000).
+    const xMatches = completedText.match(/X+/g) ?? []
+    expect(xMatches[0]?.length ?? 0).toBeLessThan(MAX_CLI_AGENT_WATCH_FINAL_ASSISTANT_CHARS)
+
+    // 2. waiting -> approval/input guidance noting send_cli_agent_message cannot answer interactive approval
+    const waitingText = formatCliAgentWatchWakeMessage([
+      baseWake({
+        outcome: 'waiting',
+        liveActivity: 'waiting',
+        triggerReason: 'Waiting for user approval/input',
+        finalAssistantMessage: null,
+      }),
+    ])
+    expect(waitingText).toContain('Outcome: `waiting`')
+    expect(waitingText).toMatch(/approval|input/i)
+    expect(waitingText).toContain('send_cli_agent_message')
+    expect(waitingText).toMatch(/cannot answer interactive approval/i)
+    expect(waitingText).toMatch(/stop_cli_agent/i)
+
+    // 3. failed -> surfaces error + resumability + do not silently retry
+    const failedText = formatCliAgentWatchWakeMessage([
+      baseWake({
+        outcome: 'failed',
+        liveActivity: 'failed',
+        resumable: true,
+        latestTurnCompletion: {
+          eventSeq: 11,
+          turnId: 't2',
+          status: 'failed',
+          error: 'API rate limit with token=ghp_1234567890abcdefghijklmnop',
+          at: 1_766_400_000_000,
+        },
+        finalAssistantMessage: null,
+      }),
+    ])
+    expect(failedText).toContain('Outcome: `failed`')
+    expect(failedText).toContain('status=failed')
+    expect(failedText).not.toContain('ghp_1234567890abcdefghijklmnop')
+    expect(failedText).toContain('[redacted]')
+    expect(failedText).toMatch(/resumable/i)
+    expect(failedText).toMatch(/Do not silently retry/i)
+
+    // 4. ended -> inspect/resume if appropriate
+    const endedText = formatCliAgentWatchWakeMessage([
+      baseWake({
+        outcome: 'ended',
+        lifecycle: 'ended',
+        liveActivity: null,
+        exitCode: 0,
+        exitReason: 'stopped',
+        finalAssistantMessage: null,
+      }),
+    ])
+    expect(endedText).toContain('Outcome: `ended`')
+    expect(endedText).toMatch(/inspect/i)
+    expect(endedText).toMatch(/resume_cli_agent/i)
+
+    // 5. timed-out -> timeout hint + still running + re-register watch instead of wait_cli_agent polling
+    const timedOutText = formatCliAgentWatchWakeMessage([
+      baseWake({
+        outcome: 'timed-out',
+        timedOut: true,
+        timeoutSeconds: 1800,
+        lifecycle: 'working',
+        status: 'working',
+        liveActivity: 'working',
+        finalAssistantMessage: null,
+      }),
+    ])
+    expect(timedOutText).toContain('Outcome: `timed-out` (timedOut: true)')
+    expect(timedOutText).toContain('Timeout hint:')
+    expect(timedOutText).toMatch(/still running/i)
+    expect(timedOutText).toContain('watch_cli_agent')
+    expect(timedOutText).toContain('wait_cli_agent')
+
+    // All 5 guidance strings are distinct.
+    const guidances = new Set([
+      formatCliAgentWatchGuidance('waiting'),
+      formatCliAgentWatchGuidance('completed'),
+      formatCliAgentWatchGuidance('failed'),
+      formatCliAgentWatchGuidance('ended'),
+      formatCliAgentWatchGuidance('timed-out'),
+    ])
+    expect(guidances.size).toBe(5)
+  })
+})
+
+describe('reliable wake delivery under enqueue failure injection', () => {
+  it('keeps watch active and retries until wake is durably enqueued when queues.push fails transiently on match and on timeout', async () => {
+    const h = await setupWatchHarness({ useRealClock: true, coalesceWindowMs: 0, enqueueRetryBaseMs: 25 })
+
+    // Inject transient failures on queues.push: fail first 2 calls, then succeed.
+    const originalPush = h.queues.push.bind(h.queues)
+    let remainingFailures = 2
+    let pushAttempts = 0
+    h.queues.push = ((...args: Parameters<typeof originalPush>) => {
+      pushAttempts += 1
+      if (remainingFailures > 0) {
+        remainingFailures -= 1
+        throw new Error('Injected transient queue push failure (SQLITE_BUSY)')
+      }
+      return originalPush(...args)
+    }) as typeof h.queues.push
+
+    // Case 1: Condition match (`attention` -> `waiting`) fails twice, watch stays active, then succeeds on retry!
+    const a1 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Needs permission',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    const reg1 = await h.exec('watch_cli_agent', { cliAgentId: a1.cliAgentId })
+    const watchId1 = (reg1.details as { watchId: string }).watchId
+
+    h.cliAgents.handleHookNote(a1.terminalId, {
+      status: { activity: 'waiting', detail: 'Needs approval', at: h.now() },
+      rawNote: { hook_event_name: 'Notification', notification_type: 'permission_prompt' },
+    })
+
+    // Wait briefly after the first attempt: watch must NOT be marked terminal while enqueue is failing!
+    await waitForCondition(() => pushAttempts >= 1)
+    if (h.deliveredWakes.length === 0) {
+      expect(h.watches.getWatch(watchId1)?.status).toBe('active')
+    }
+
+    // Automatic retry recovers and delivers the wake exactly once!
+    await waitForCondition(() => h.deliveredWakes.length === 1, 3_000)
+    expect(pushAttempts).toBe(3)
+    expect(h.watches.getWatch(watchId1)?.status).toBe('fired')
+    expect(h.deliveredWakes[0].items[0].watchId).toBe(watchId1)
+    expect(h.deliveredWakes[0].items[0].outcome).toBe('waiting')
+
+    // Case 2: Timeout enqueue failure leaves watch active, then retry delivers timeout wake!
+    remainingFailures = 1
+    const a2 = await h.runtime.startSession({
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Slow task',
+      origin: 'bot',
+      launchedByBotId: 'bot-alpha',
+    })
+    const reg2 = await h.watches.registerWatch({
+      botId: 'bot-alpha',
+      cliAgentId: a2.cliAgentId,
+      until: 'attention',
+      timeoutSeconds: 1,
+      timeoutMs: 30,
+    })
+    expect(reg2.ok && !reg2.matched).toBe(true)
+    const watchId2 = reg2.ok && !reg2.matched ? reg2.watch.id : ''
+
+    await waitForCondition(() => h.deliveredWakes.length === 2, 3_000)
+    expect(h.watches.getWatch(watchId2)?.status).toBe('timed-out')
+    expect(h.deliveredWakes[1].items[0].watchId).toBe(watchId2)
+    expect(h.deliveredWakes[1].items[0].outcome).toBe('timed-out')
+    expect(h.deliveredWakes[1].items[0].timedOut).toBe(true)
+    expect(h.watches.hasArmedTimeoutTimer()).toBe(false)
+  })
+
+  it('preserves active watch across restart if enqueue fails before shutdown and delivers once on recovery', async () => {
+    const dataDir = await makeTempDir('opengit-watch-enqueue-fail-restart-')
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const bus1 = createEventBus({ sharedDb: sharedDb1 })
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, eventBus: bus1, recordDeadLetterErrors: false })
+    const cliAgents1 = createCliAgentsService({ dataDir: () => dataDir, sharedDb: sharedDb1, eventBus: bus1 })
+    cliAgents1.open()
+
+    const store1 = sharedDb1.get()!
+    const agentId = generateUuidV7()
+    store1.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [
+        {
+          type: 'agent_created',
+          payload: {
+            harnessId: 'claude',
+            repoPath: dataDir,
+            worktreePath: null,
+            cwd: dataDir,
+            branch: 'main',
+            task: 'Restart after enqueue failure',
+            sessionName: 'Enqueue Fail Session',
+            harnessSessionId: null,
+            status: 'working',
+            activity: 'Working',
+          },
+          at: Date.now(),
+        },
+      ],
+    })
+
+    // Always fail queues1.push in Boot 1.
+    queues1.push = (() => {
+      throw new Error('Persistent queue write failure in Boot 1')
+    }) as typeof queues1.push
+
+    let ended = false
+    const listeners1 = new Set<(e: { agentId: string; kind: 'updated' | 'exited' }) => void>()
+    const watches1 = createCliAgentWatchService({
+      sharedDb: sharedDb1,
+      queues: queues1,
+      cliAgents: cliAgents1,
+      runtime: {
+        async getSessionSnapshot(id) {
+          const rec = await cliAgents1.cliAgentsApi.get(id)
+          if (!rec) return null
+          return {
+            record: rec,
+            status: ended ? 'idle' : 'working',
+            lifecycle: ended ? 'ended' : 'working',
+            startupState: ended ? null : 'ready',
+            pendingTurn: !ended,
+            activity: null,
+            liveActivity: ended ? null : 'working',
+            liveDetail: null,
+            live: !ended,
+            hasSeenHook: true,
+            latestTurnCompletedSeq: 0,
+            resumable: false,
+          }
+        },
+        onSessionChange(l) {
+          listeners1.add(l)
+          return () => listeners1.delete(l)
+        },
+      },
+      getBotContext: (botId) => ({ botId, botName: 'Alpha', homeDir: dataDir }),
+      deliverWake: async () => ({ status: 'delivered' }),
+      coalesceWindowMs: 0,
+      enqueueRetryBaseMs: 5_000,
+      pruneIntervalMs: 0,
+    })
+    watches1.register()
+    queues1.start()
+    await watches1.start()
+
+    const reg = await watches1.registerWatch({ botId: 'bot-alpha', cliAgentId: agentId, until: 'attention' })
+    expect(reg.ok && !reg.matched).toBe(true)
+    const watchId = reg.ok && !reg.matched ? reg.watch.id : ''
+
+    // Agent exits while queues1.push fails -> watch MUST remain 'active' in SQLite!
+    ended = true
+    store1.appendEvents({
+      streamId: agentId,
+      kind: CLI_AGENT_STREAM_KIND,
+      events: [{ type: 'agent_exited', payload: { exitCode: 0, reason: 'done' }, at: Date.now() }],
+    })
+    for (const l of [...listeners1]) l({ agentId, kind: 'exited' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(watches1.getWatch(watchId)?.status).toBe('active')
+
+    // Shut down Boot 1 cleanly.
+    watches1.shutdown()
+    queues1.shutdown()
+    cliAgents1.shutdown()
+    bus1.dispose()
+    sharedDb1.close()
+
+    // Boot 2 with healthy queues -> startup reconciliation delivers the wake once and marks watch 'fired'!
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const bus2 = createEventBus({ sharedDb: sharedDb2 })
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, eventBus: bus2, recordDeadLetterErrors: false })
+    const cliAgents2 = createCliAgentsService({ dataDir: () => dataDir, sharedDb: sharedDb2, eventBus: bus2 })
+    cliAgents2.open()
+    const delivered2: CliAgentWatchWakeItem[] = []
+    const watches2 = createCliAgentWatchService({
+      sharedDb: sharedDb2,
+      queues: queues2,
+      cliAgents: cliAgents2,
+      runtime: {
+        async getSessionSnapshot(id) {
+          const rec = await cliAgents2.cliAgentsApi.get(id)
+          if (!rec) return null
+          return {
+            record: rec,
+            status: 'idle',
+            lifecycle: 'ended',
+            startupState: null,
+            pendingTurn: false,
+            activity: null,
+            liveActivity: null,
+            liveDetail: null,
+            live: false,
+            hasSeenHook: false,
+            latestTurnCompletedSeq: 0,
+            resumable: false,
+          }
+        },
+        onSessionChange: () => () => undefined,
+      },
+      getBotContext: (botId) => ({ botId, botName: 'Alpha', homeDir: dataDir }),
+      deliverWake: async (_botId, items) => {
+        delivered2.push(...items)
+        return { status: 'delivered' }
+      },
+      coalesceWindowMs: 0,
+      pruneIntervalMs: 0,
+    })
+    closeables.push(() => {
+      watches2.shutdown()
+      queues2.shutdown()
+      cliAgents2.shutdown()
+      bus2.dispose()
+      sharedDb2.close()
+    })
+    watches2.register()
+    queues2.start()
+    await watches2.start()
+
+    await waitForCondition(() => delivered2.length === 1, 2_000)
+    expect(delivered2[0].watchId).toBe(watchId)
+    expect(delivered2[0].outcome).toBe('ended')
+    expect(watches2.getWatch(watchId)?.status).toBe('fired')
   })
 })

@@ -2727,7 +2727,7 @@ export function renderBotPersonaPrompt(
         [
           '## Active turn: CLI agent watch notification',
           `This message is a system notification (${label}).`,
-          'Inspect the CLI agent state or transcript with `get_cli_agent` / `read_cli_agent_messages` if needed, update the user, or register another `watch_cli_agent` if the session needs more time. Do not loop `wait_cli_agent` repeatedly for long-running sessions.',
+          'Follow the outcome-specific next steps in the wake message: act directly on the final assistant response when completed, inform the user (or stop) when waiting on interactive approval (do not use `send_cli_agent_message` to answer approval prompts), surface failures without silently retrying, inspect/resume ended sessions if appropriate, or inspect / re-register `watch_cli_agent` on timeout instead of polling `wait_cli_agent`. Only call `read_cli_agent_messages` when you need full transcript or debugging details.',
         ].join('\n'),
       )
     } else if (bot.activeSystemOrigin.source === 'routine') {
