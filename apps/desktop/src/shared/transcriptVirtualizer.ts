@@ -15,6 +15,7 @@ export const DEFAULT_VIRTUAL_MIN_OVERSCAN_ITEMS = 3
 export const DEFAULT_VIRTUALIZE_THRESHOLD = 32
 const MAX_HEIGHT_CACHE_SIZE = 5_000
 const HEIGHT_CHANGE_EPSILON = 0.5
+export const ANCHOR_SCROLL_DELTA_EPSILON = 0.75
 
 export interface VirtualRange {
   /** Inclusive start index (`0` when empty). */
@@ -49,6 +50,36 @@ export interface MeasureItemResult {
   readonly index: number
   readonly itemTopBefore: number
   readonly itemBottomBefore: number
+}
+
+export interface MeasureBatchEntry {
+  readonly key: string
+  readonly height: number
+}
+
+export interface MeasureBatchResult {
+  readonly anyChanged: boolean
+  readonly aboveViewportDelta: number
+  readonly changedCount: number
+}
+
+export interface VisibleAnchorCandidate {
+  readonly key: string
+  readonly index: number
+  /** Row top relative to scroller viewport top, in scroller layout coordinates (unzoomed CSS px). */
+  readonly viewportTop: number
+  /** Row bottom relative to scroller viewport top, in scroller layout coordinates (unzoomed CSS px). */
+  readonly viewportBottom: number
+}
+
+export interface VisibleScrollAnchor {
+  readonly key: string
+  readonly index: number
+  /**
+   * Row top in scroller content coordinates (`viewportTop + scrollTop`),
+   * invariant to user scrolling occurring between capture and commit.
+   */
+  readonly contentTopBefore: number
 }
 
 export interface ComputeRangeOptions {
@@ -244,6 +275,66 @@ export class TranscriptVirtualizerEngine {
     }
 
     return { changed: true, delta, index, itemTopBefore, itemBottomBefore }
+  }
+
+  /**
+   * Record a batch of newly measured DOM heights in a single prefix-sum pass.
+   * Evaluates `aboveViewportThreshold` against pre-batch offsets so earlier items
+   * growing in the same batch never mask subsequent items that were also above
+   * the viewport before the batch.
+   */
+  measureItemsBatch(
+    entries: readonly MeasureBatchEntry[],
+    aboveViewportThreshold?: number,
+  ): MeasureBatchResult {
+    if (entries.length === 0) {
+      return { anyChanged: false, aboveViewportDelta: 0, changedCount: 0 }
+    }
+    const deduped = new Map<string, number>()
+    for (const entry of entries) {
+      if (!Number.isFinite(entry.height) || entry.height <= 0) continue
+      deduped.set(entry.key, entry.height)
+    }
+    if (deduped.size === 0) {
+      return { anyChanged: false, aboveViewportDelta: 0, changedCount: 0 }
+    }
+
+    const checkAbove =
+      aboveViewportThreshold !== undefined && Number.isFinite(aboveViewportThreshold)
+    let anyChanged = false
+    let changedCount = 0
+    let aboveViewportDelta = 0
+    let minChangedIndex = Number.POSITIVE_INFINITY
+
+    for (const [key, rawHeight] of deduped) {
+      const height = Math.round(rawHeight * 2) / 2
+      const prevHeight = this.heights.get(key) ?? this.estimatedItemHeight
+      const delta = height - prevHeight
+      if (Math.abs(delta) <= HEIGHT_CHANGE_EPSILON) {
+        if (!this.heights.has(key)) {
+          this.heights.set(key, height)
+        }
+        continue
+      }
+      const index = this.indexByKey.get(key) ?? -1
+      const wasAbove =
+        checkAbove && index >= 0 && this.offsets[index] + prevHeight <= aboveViewportThreshold
+      this.heights.set(key, height)
+      anyChanged = true
+      changedCount++
+      if (wasAbove) {
+        aboveViewportDelta += delta
+      }
+      if (index >= 0 && index < minChangedIndex) {
+        minChangedIndex = index
+      }
+    }
+
+    if (minChangedIndex < this.keys.length) {
+      this.rebuildOffsetsFrom(minChangedIndex)
+    }
+
+    return { anyChanged, aboveViewportDelta, changedCount }
   }
 
   getItemMetrics(index: number): { top: number; height: number; bottom: number } {
@@ -505,6 +596,59 @@ export function reconcileVirtualizerRender(
     prependedHeight: state.lastPrependedHeight,
   }
   return nextRange
+}
+
+/**
+ * Choose a currently visible mounted row that will remain mounted across a
+ * range transition (`[nextStartIndex, nextEndIndex]`) so its content-space top
+ * coordinate can be preserved before paint.
+ */
+export function selectVisibleScrollAnchor(options: {
+  candidates: readonly VisibleAnchorCandidate[]
+  nextStartIndex: number
+  nextEndIndex: number
+  viewportHeight: number
+  scrollTop: number
+}): VisibleScrollAnchor | null {
+  const { candidates, nextStartIndex, nextEndIndex, viewportHeight, scrollTop } = options
+  if (
+    !Number.isFinite(scrollTop) ||
+    scrollTop <= 1 ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0 ||
+    nextEndIndex < nextStartIndex
+  ) {
+    return null
+  }
+  for (const candidate of candidates) {
+    if (candidate.index < nextStartIndex || candidate.index > nextEndIndex) continue
+    if (!Number.isFinite(candidate.viewportTop) || !Number.isFinite(candidate.viewportBottom)) {
+      continue
+    }
+    if (candidate.viewportBottom > 1 && candidate.viewportTop < viewportHeight - 1) {
+      return {
+        key: candidate.key,
+        index: candidate.index,
+        contentTopBefore: candidate.viewportTop + scrollTop,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Compute the scrollTop compensation needed to keep an anchored row stationary
+ * in the viewport, ignoring subpixel/spacer-rounding noise so touch momentum
+ * scrolling is not perturbed unnecessarily.
+ */
+export function computeAnchorScrollDelta(
+  contentTopBefore: number,
+  contentTopAfter: number,
+  epsilon = ANCHOR_SCROLL_DELTA_EPSILON,
+): number {
+  if (!Number.isFinite(contentTopBefore) || !Number.isFinite(contentTopAfter)) return 0
+  const delta = contentTopAfter - contentTopBefore
+  return Math.abs(delta) <= epsilon ? 0 : delta
 }
 
 export interface SpacerStyleTarget {

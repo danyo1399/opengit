@@ -24,9 +24,12 @@ import {
   type TimedCoalescerScheduler,
 } from '@shared/transcriptProjection'
 import {
+  ANCHOR_SCROLL_DELTA_EPSILON,
   applyVirtualSpacerHeights,
+  computeAnchorScrollDelta,
   EMPTY_VIRTUAL_RANGE,
   reconcileVirtualizerRender,
+  selectVisibleScrollAnchor,
   TranscriptVirtualizerEngine,
   type VirtualizerReconcileState,
 } from '@shared/transcriptVirtualizer'
@@ -555,6 +558,120 @@ describe('TranscriptVirtualizerEngine', () => {
     expect(switchPass1.bottomSpacerHeight).toBe(0)
     const switchPass2 = reconcileVirtualizerRender(engine, state, switchInputs)
     expect(switchPass2).toEqual(switchPass1)
+  })
+
+  it('measures batches against pre-batch offsets so multiple tall rows above viewport all contribute to compensation', () => {
+    const engine = new TranscriptVirtualizerEngine({ gap: 10, estimatedItemHeight: 84 })
+    const keys = Array.from({ length: 100 }, (_, i) => `msg:${i}`)
+    engine.syncKeys(keys)
+
+    // Suppose viewport is at scrollTop = 8000 (around index 85, where offsets[85] = 85 * 94 = 7990).
+    // Rows 80 and 81 are both above relScrollTop = 8000 before measurement:
+    // offsets[80] + 84 = 7604 <= 8002, offsets[81] + 84 = 7698 <= 8002.
+    // Row 88 is below relScrollTop (offsets[88] + 84 = 8356 > 8002).
+    // If row 80 grows by +2000 first, mutating offsets mid-loop would push row 81 past 8002
+    // and wrongly drop row 81's +1500 delta! Batch measurement must preserve both.
+    const batch = engine.measureItemsBatch(
+      [
+        { key: 'msg:80', height: 2084 }, // +2000 above viewport
+        { key: 'msg:81', height: 1584 }, // +1500 above viewport
+        { key: 'msg:82', height: 84.2 }, // within epsilon -> cached, not changed
+        { key: 'msg:88', height: 1284 }, // +1200 below viewport
+        { key: 'msg:80', height: 2084 }, // duplicate key deduplicated
+        { key: 'msg:83', height: Number.NaN }, // invalid ignored
+        { key: 'msg:84', height: 0 }, // non-positive ignored
+      ],
+      8002,
+    )
+
+    expect(batch.anyChanged).toBe(true)
+    expect(batch.changedCount).toBe(3)
+    expect(batch.aboveViewportDelta).toBe(3500)
+    expect(engine.hasMeasuredHeight('msg:82')).toBe(true)
+    expect(engine.getHeightForKey('msg:80')).toBe(2084)
+    expect(engine.getHeightForKey('msg:81')).toBe(1584)
+    expect(engine.getHeightForKey('msg:88')).toBe(1284)
+
+    // Re-measuring identical heights (as initial ResizeObserver callback does after pre-paint measurement)
+    // must be a complete no-op with zero delta.
+    const repeat = engine.measureItemsBatch(
+      [
+        { key: 'msg:80', height: 2084 },
+        { key: 'msg:81', height: 1584 },
+        { key: 'msg:88', height: 1284 },
+      ],
+      11502,
+    )
+    expect(repeat).toEqual({ anyChanged: false, aboveViewportDelta: 0, changedCount: 0 })
+  })
+
+  it('selects an overlapping visible scroll anchor and computes momentum-safe layout deltas while suppressing subpixel noise', () => {
+    // 1. Multi-screen tall message straddling both top and bottom viewport edges.
+    const tallAnchor = selectVisibleScrollAnchor({
+      candidates: [
+        { key: 'msg:74', index: 74, viewportTop: -2200, viewportBottom: -1510 },
+        { key: 'msg:75', index: 75, viewportTop: -1500, viewportBottom: 2000 },
+        { key: 'msg:76', index: 76, viewportTop: 2010, viewportBottom: 2100 },
+      ],
+      nextStartIndex: 70,
+      nextEndIndex: 82,
+      viewportHeight: 700,
+      scrollTop: 8400,
+    })
+    expect(tallAnchor).toEqual({
+      key: 'msg:75',
+      index: 75,
+      contentTopBefore: 6900, // -1500 + 8400
+    })
+
+    // Suppose before commit, touch momentum scrolled up by 120px (scrollTop 8400 -> 8280),
+    // AND an unmeasured tall row above msg:75 expanded by +2916px.
+    // At commit time: viewportTopAfter = -1500 + 120 + 2916 = +1536, scrollTopAfter = 8280.
+    // contentTopAfter = 1536 + 8280 = 9816 -> delta = 9816 - 6900 = +2916 (pure layout shift, preserving the 120px user scroll!).
+    expect(computeAnchorScrollDelta(tallAnchor!.contentTopBefore, 1536 + 8280)).toBe(2916)
+
+    // 2. Subpixel/spacer rounding noise (<= ANCHOR_SCROLL_DELTA_EPSILON) returns 0 so momentum scrolling is not disturbed.
+    expect(computeAnchorScrollDelta(6900, 6900 + ANCHOR_SCROLL_DELTA_EPSILON)).toBe(0)
+    expect(computeAnchorScrollDelta(6900, 6900 - 0.5)).toBe(0)
+    expect(computeAnchorScrollDelta(6900, 6901)).toBe(1)
+    expect(computeAnchorScrollDelta(Number.NaN, 6900)).toBe(0)
+
+    // 3. Candidates outside the next range or outside the viewport are ignored; teleport to scrollTop <= 1 returns null.
+    expect(
+      selectVisibleScrollAnchor({
+        candidates: [
+          { key: 'msg:85', index: 85, viewportTop: 100, viewportBottom: 200 },
+        ],
+        nextStartIndex: 0,
+        nextEndIndex: 20,
+        viewportHeight: 700,
+        scrollTop: 5000,
+      }),
+    ).toBeNull()
+
+    expect(
+      selectVisibleScrollAnchor({
+        candidates: [
+          { key: 'msg:10', index: 10, viewportTop: 940, viewportBottom: 1024 },
+        ],
+        nextStartIndex: 0,
+        nextEndIndex: 14,
+        viewportHeight: 700,
+        scrollTop: 10,
+      }),
+    ).toBeNull()
+
+    expect(
+      selectVisibleScrollAnchor({
+        candidates: [
+          { key: 'msg:5', index: 5, viewportTop: 200, viewportBottom: 284 },
+        ],
+        nextStartIndex: 0,
+        nextEndIndex: 14,
+        viewportHeight: 700,
+        scrollTop: 0,
+      }),
+    ).toBeNull()
   })
 })
 

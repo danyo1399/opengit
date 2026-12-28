@@ -15,14 +15,18 @@ import {
 } from 'react'
 import {
   applyVirtualSpacerHeights,
+  computeAnchorScrollDelta,
   DEFAULT_VIRTUAL_ITEM_HEIGHT,
   DEFAULT_VIRTUAL_MIN_OVERSCAN_ITEMS,
   DEFAULT_VIRTUAL_OVERSCAN_PX,
   EMPTY_VIRTUAL_RANGE,
   reconcileVirtualizerRender,
+  selectVisibleScrollAnchor,
   TranscriptVirtualizerEngine,
   type VirtualizerReconcileState,
   type VirtualRange,
+  type VisibleAnchorCandidate,
+  type VisibleScrollAnchor,
 } from '@shared/transcriptVirtualizer'
 
 export interface UseTranscriptVirtualizerOptions {
@@ -92,6 +96,31 @@ export const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
 })
 
 const INITIAL_VIEWPORT_HEIGHT = 640
+const FALLBACK_DELTA_EPSILON = 0.75
+
+function getScrollerZoomScale(scroller: HTMLElement): number {
+  const layoutHeight = scroller.offsetHeight
+  if (layoutHeight <= 0) return 1
+  const rectHeight = scroller.getBoundingClientRect().height
+  if (!Number.isFinite(rectHeight) || rectHeight <= 0) return 1
+  const scale = rectHeight / layoutHeight
+  return scale > 0.25 && scale < 4 ? scale : 1
+}
+
+function measureRowHeight(el: HTMLElement, scale: number): number {
+  const rectHeight = el.getBoundingClientRect().height
+  if (Number.isFinite(rectHeight) && rectHeight > 0) {
+    return rectHeight / scale
+  }
+  return el.offsetHeight
+}
+
+function getElementContentTop(el: HTMLElement, scroller: HTMLElement, scale: number): number | null {
+  const elRect = el.getBoundingClientRect()
+  const scrollerRect = scroller.getBoundingClientRect()
+  if (!Number.isFinite(elRect.top) || !Number.isFinite(scrollerRect.top)) return null
+  return (elRect.top - scrollerRect.top) / scale + scroller.scrollTop
+}
 
 export function useTranscriptVirtualizer(
   options: UseTranscriptVirtualizerOptions,
@@ -122,6 +151,8 @@ export function useTranscriptVirtualizer(
   const getSpacerRoot = () => (typeof document !== 'undefined' ? document.documentElement : null)
 
   const viewportHeightRef = useRef(INITIAL_VIEWPORT_HEIGHT)
+  const keysRef = useRef(keys)
+  keysRef.current = keys
   const isPinnedRef = useRef(isPinned)
   isPinnedRef.current = isPinned
   const scheduleScrollRef = useRef(scheduleScroll)
@@ -131,6 +162,18 @@ export function useTranscriptVirtualizer(
   const detachedWindowRef = useRef(detachedWindow)
   detachedWindowRef.current = detachedWindow
   const pendingScrollToBottomRef = useRef(false)
+  const committedRangeRef = useRef<VirtualRange>(EMPTY_VIRTUAL_RANGE)
+  const committedScopeKeyRef = useRef(scopeKey)
+  const committedMountKeyRef = useRef(mountKey)
+  const appliedSpacersRef = useRef<{ top: number; bottom: number }>({ top: -1, bottom: -1 })
+  const pendingAnchorRef = useRef<VisibleScrollAnchor | null>(null)
+  const newlyMountedKeysRef = useRef<Set<string>>(new Set())
+
+  // Single shared ResizeObserver state for all currently mounted item wrappers.
+  const elementToKeyRef = useRef<WeakMap<Element, string>>(new WeakMap())
+  const mountedElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const itemObserverRef = useRef<ResizeObserver | null>(null)
+  const resizeFrameRef = useRef<number | null>(null)
 
   const [version, setVersion] = useState(0)
   const stateRef = useRef<VirtualizerReconcileState>({
@@ -154,24 +197,18 @@ export function useTranscriptVirtualizer(
     isPinned: isPinnedRef.current(),
   })
 
-  // Apply CSP-safe spacer heights synchronously on documentElement before paint
-  // (zero `[style]` attributes inside transcript containers).
-  useLayoutEffect(() => {
-    applyVirtualSpacerHeights(
-      getSpacerRoot(),
-      stateRef.current.range.topSpacerHeight,
-      stateRef.current.range.bottomSpacerHeight,
-      cssVarPrefix,
-    )
-    if (pendingScrollToBottomRef.current) {
-      pendingScrollToBottomRef.current = false
-      scheduleScrollRef.current?.()
-    }
-  })
-
-  useEffect(
-    () => () => {
-      applyVirtualSpacerHeights(getSpacerRoot(), 0, 0, cssVarPrefix)
+  const applySpacers = useCallback(
+    (topHeight: number, bottomHeight: number) => {
+      const roundedTop = Math.max(0, Math.round(topHeight))
+      const roundedBottom = Math.max(0, Math.round(bottomHeight))
+      if (
+        appliedSpacersRef.current.top === roundedTop &&
+        appliedSpacersRef.current.bottom === roundedBottom
+      ) {
+        return
+      }
+      appliedSpacersRef.current = { top: roundedTop, bottom: roundedBottom }
+      applyVirtualSpacerHeights(getSpacerRoot(), roundedTop, roundedBottom, cssVarPrefix)
     },
     [cssVarPrefix],
   )
@@ -180,6 +217,183 @@ export function useTranscriptVirtualizer(
     const listOffsetTop = listRef.current?.offsetTop ?? 0
     return Math.max(0, scroller.scrollTop - listOffsetTop)
   }, [])
+
+  const captureVisibleAnchor = useCallback(
+    (
+      scroller: HTMLElement,
+      nextStartIndex: number,
+      nextEndIndex: number,
+    ): VisibleScrollAnchor | null => {
+      const committed = committedRangeRef.current
+      if (committed.endIndex < committed.startIndex) return null
+      const overlapStart = Math.max(committed.startIndex, nextStartIndex)
+      const overlapEnd = Math.min(committed.endIndex, nextEndIndex)
+      if (overlapEnd < overlapStart) return null
+      const scrollTop = scroller.scrollTop
+      const viewportHeight = scroller.clientHeight || viewportHeightRef.current
+      if (scrollTop <= 1 || viewportHeight <= 0) return null
+
+      const scale = getScrollerZoomScale(scroller)
+      const scrollerRect = scroller.getBoundingClientRect()
+      const currentKeys = keysRef.current
+      const committedTop = Math.max(0, Math.round(committed.topSpacerHeight))
+      const preCommitTopBump =
+        appliedSpacersRef.current.top > committedTop
+          ? appliedSpacersRef.current.top - committedTop
+          : 0
+      const candidates: VisibleAnchorCandidate[] = []
+      for (let idx = overlapStart; idx <= overlapEnd; idx++) {
+        const key = currentKeys[idx]
+        if (!key) continue
+        const el = mountedElementsRef.current.get(key)
+        if (!el || !el.isConnected) continue
+        const rect = el.getBoundingClientRect()
+        candidates.push({
+          key,
+          index: idx,
+          viewportTop: (rect.top - scrollerRect.top) / scale - preCommitTopBump,
+          viewportBottom: (rect.bottom - scrollerRect.top) / scale - preCommitTopBump,
+        })
+      }
+      return selectVisibleScrollAnchor({
+        candidates,
+        nextStartIndex,
+        nextEndIndex,
+        viewportHeight,
+        scrollTop,
+      })
+    },
+    [],
+  )
+
+  // Synchronously measure newly mounted rows, apply CSP-safe CSSOM spacer heights,
+  // and restore the visible anchor row before paint so unmeasured tall rows entering
+  // top overscan never shift visible content or fight mobile touch momentum scrolling.
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current
+    const currentRange = stateRef.current.range
+    const scopeOrMountChanged =
+      committedScopeKeyRef.current !== scopeKey || committedMountKeyRef.current !== mountKey
+    committedScopeKeyRef.current = scopeKey
+    committedMountKeyRef.current = mountKey
+
+    const anchor = scopeOrMountChanged ? null : pendingAnchorRef.current
+    pendingAnchorRef.current = null
+
+    const prevCommitted = committedRangeRef.current
+    const rangeChanged =
+      scopeOrMountChanged ||
+      currentRange.startIndex !== prevCommitted.startIndex ||
+      currentRange.endIndex !== prevCommitted.endIndex
+    const hasNewMounts = newlyMountedKeysRef.current.size > 0
+    const isPrependCommit = stateRef.current.lastPrependedHeight > 0
+
+    // Fast path: unchanged mounted window (e.g. streaming token updates) -> zero layout reads.
+    if (!hasNewMounts && !rangeChanged && !anchor) {
+      applySpacers(currentRange.topSpacerHeight, currentRange.bottomSpacerHeight)
+      if (pendingScrollToBottomRef.current) {
+        pendingScrollToBottomRef.current = false
+        scheduleScrollRef.current?.()
+      }
+      return
+    }
+
+    if (currentRange.endIndex < currentRange.startIndex) {
+      newlyMountedKeysRef.current.clear()
+      committedRangeRef.current = EMPTY_VIRTUAL_RANGE
+      applySpacers(0, 0)
+      if (pendingScrollToBottomRef.current) {
+        pendingScrollToBottomRef.current = false
+        scheduleScrollRef.current?.()
+      }
+      return
+    }
+
+    const pinned = isPinnedRef.current()
+    const scale = scroller ? getScrollerZoomScale(scroller) : 1
+    const relScrollTopBefore = scroller ? getRelativeScrollTop(scroller) : stateRef.current.scrollTop
+
+    let anyHeightChanged = false
+    let unanchoredAboveDelta = 0
+
+    if (hasNewMounts) {
+      const batchEntries: Array<{ key: string; height: number }> = []
+      for (const key of newlyMountedKeysRef.current) {
+        const el = mountedElementsRef.current.get(key)
+        if (!el || !el.isConnected) continue
+        const measured = measureRowHeight(el, scale)
+        if (measured > 0) {
+          batchEntries.push({ key, height: measured })
+        }
+      }
+      newlyMountedKeysRef.current.clear()
+
+      if (batchEntries.length > 0) {
+        const fallbackThreshold =
+          !anchor && !pinned && !isPrependCommit && scroller && scroller.scrollTop > 1
+            ? relScrollTopBefore + 2
+            : undefined
+        const batchResult = engine.measureItemsBatch(batchEntries, fallbackThreshold)
+        anyHeightChanged = batchResult.anyChanged
+        unanchoredAboveDelta = batchResult.aboveViewportDelta
+      }
+    }
+
+    const effectiveRange = anyHeightChanged
+      ? engine.buildRange(currentRange.startIndex, currentRange.endIndex)
+      : currentRange
+    stateRef.current.range = effectiveRange
+    if (stateRef.current.cache) {
+      stateRef.current.cache.range = effectiveRange
+    }
+    committedRangeRef.current = effectiveRange
+    applySpacers(effectiveRange.topSpacerHeight, effectiveRange.bottomSpacerHeight)
+
+    const shouldRestoreAnchor =
+      !pinned &&
+      !isPrependCommit &&
+      !scopeOrMountChanged &&
+      stateRef.current.forceIncludeIndex === null &&
+      scroller !== null
+
+    if (shouldRestoreAnchor) {
+      let compensated = false
+      if (anchor) {
+        const anchorEl = mountedElementsRef.current.get(anchor.key)
+        if (anchorEl && anchorEl.isConnected) {
+          const contentTopAfter = getElementContentTop(anchorEl, scroller, scale)
+          if (contentTopAfter !== null) {
+            const layoutDelta = computeAnchorScrollDelta(anchor.contentTopBefore, contentTopAfter)
+            if (layoutDelta !== 0) {
+              adjustScrollByDeltaRef.current(layoutDelta)
+              stateRef.current.scrollTop = getRelativeScrollTop(scroller)
+            }
+            compensated = true
+          }
+        }
+      }
+      if (!compensated && Math.abs(unanchoredAboveDelta) > FALLBACK_DELTA_EPSILON) {
+        adjustScrollByDeltaRef.current(unanchoredAboveDelta)
+        stateRef.current.scrollTop = getRelativeScrollTop(scroller)
+      }
+    }
+
+    if (
+      pendingScrollToBottomRef.current ||
+      (pinned && !detachedWindowRef.current && anyHeightChanged)
+    ) {
+      pendingScrollToBottomRef.current = false
+      scheduleScrollRef.current?.()
+    }
+  })
+
+  useEffect(
+    () => () => {
+      appliedSpacersRef.current = { top: -1, bottom: -1 }
+      applyVirtualSpacerHeights(getSpacerRoot(), 0, 0, cssVarPrefix)
+    },
+    [cssVarPrefix],
+  )
 
   const recomputeFromDom = useCallback(
     (forceRenderIfRangeChanged = true) => {
@@ -202,29 +416,64 @@ export function useTranscriptVirtualizer(
       })
 
       const prev = stateRef.current.range
+      const committed = committedRangeRef.current
+      const rangeChanged =
+        computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex
+      const differsFromCommitted =
+        computed.startIndex !== committed.startIndex || computed.endIndex !== committed.endIndex
+
+      if (forceRenderIfRangeChanged && differsFromCommitted) {
+        // Capture the visible anchor before mutating spacers, then only allow spacers
+        // to grow ahead of React's commit: growing prevents temporary scrollHeight
+        // shrinkage (which causes browser scrollTop clamping and spurious unpinning
+        // when rows unmount), while shrinking is deferred to useLayoutEffect after
+        // newly mounted rows are in the DOM and measured before paint.
+        if (!anchorBottom && stateRef.current.forceIncludeIndex === null) {
+          pendingAnchorRef.current = captureVisibleAnchor(
+            scroller,
+            computed.startIndex,
+            computed.endIndex,
+          )
+        } else {
+          pendingAnchorRef.current = null
+        }
+        const currentAppliedTop = Math.max(0, appliedSpacersRef.current.top)
+        const currentAppliedBottom = Math.max(0, appliedSpacersRef.current.bottom)
+        applySpacers(
+          Math.max(currentAppliedTop, computed.topSpacerHeight),
+          Math.max(currentAppliedBottom, computed.bottomSpacerHeight),
+        )
+        stateRef.current.range = computed
+        stateRef.current.cache = null
+        if (anchorBottom) {
+          pendingScrollToBottomRef.current = true
+        }
+        if (rangeChanged) {
+          setVersion((v) => v + 1)
+        }
+        return
+      }
+
+      pendingAnchorRef.current = null
       stateRef.current.range = computed
       if (stateRef.current.cache) {
         stateRef.current.cache.range = computed
       }
-      applyVirtualSpacerHeights(
-        getSpacerRoot(),
-        computed.topSpacerHeight,
-        computed.bottomSpacerHeight,
-        cssVarPrefix,
-      )
+      applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
 
-      const rangeChanged =
-        computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex
       if (anchorBottom && (rangeChanged || computed.topSpacerHeight !== prev.topSpacerHeight)) {
         scheduleScrollRef.current?.()
       }
-
-      if (forceRenderIfRangeChanged && rangeChanged) {
-        stateRef.current.cache = null
-        setVersion((v) => v + 1)
-      }
     },
-    [cssVarPrefix, engine, getRelativeScrollTop, minOverscanItems, overscanPx, scrollerRef],
+    [
+      applySpacers,
+      captureVisibleAnchor,
+      engine,
+      getRelativeScrollTop,
+      minOverscanItems,
+      overscanPx,
+      scrollerRef,
+    ],
   )
 
   // Track scroller viewport size changes and measure initial viewport height on mount/remount.
@@ -250,51 +499,36 @@ export function useTranscriptVirtualizer(
     return () => ro.disconnect()
   }, [mountKey, scopeKey, recomputeFromDom, scrollerRef])
 
-  // Single shared ResizeObserver for all currently mounted item wrappers.
-  const elementToKeyRef = useRef<WeakMap<Element, string>>(new WeakMap())
-  const mountedElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
-  const itemObserverRef = useRef<ResizeObserver | null>(null)
-  const resizeFrameRef = useRef<number | null>(null)
-
   const handleMeasuredChanges = useCallback(
     (entries: Array<{ key: string; height: number }>) => {
       const scroller = scrollerRef.current
       const pinned = isPinnedRef.current()
       const relScrollTop = scroller ? getRelativeScrollTop(scroller) : stateRef.current.scrollTop
-      let anyChanged = false
-      let aboveViewportDelta = 0
+      const threshold = !pinned && scroller && scroller.scrollTop > 1 ? relScrollTop + 2 : undefined
+      const batch = engine.measureItemsBatch(entries, threshold)
 
-      for (const { key, height } of entries) {
-        const res = engine.measureItem(key, height)
-        if (!res.changed) continue
-        anyChanged = true
-        // When unpinned and scrolled down, compensate scrollTop if an item strictly above
-        // the viewport changed height so visible content does not jump while scrolling upward.
-        if (!pinned && scroller && scroller.scrollTop > 0 && res.index >= 0 && res.itemBottomBefore <= relScrollTop + 2) {
-          aboveViewportDelta += res.delta
-        }
-      }
+      if (!batch.anyChanged) return
 
-      if (!anyChanged) return
-
-      if (aboveViewportDelta !== 0 && scroller) {
-        adjustScrollByDeltaRef.current(aboveViewportDelta)
+      if (Math.abs(batch.aboveViewportDelta) > FALLBACK_DELTA_EPSILON && scroller) {
+        adjustScrollByDeltaRef.current(batch.aboveViewportDelta)
         stateRef.current.scrollTop = getRelativeScrollTop(scroller)
       }
 
-      // Refresh spacers immediately without waiting for React, then check if window indices changed.
+      // Refresh spacers immediately when the committed DOM matches the current range,
+      // then check if window indices changed on the next frame.
       const prev = stateRef.current.range
       const updatedRange = engine.buildRange(prev.startIndex, prev.endIndex)
       stateRef.current.range = updatedRange
       if (stateRef.current.cache) {
         stateRef.current.cache.range = updatedRange
       }
-      applyVirtualSpacerHeights(
-        getSpacerRoot(),
-        updatedRange.topSpacerHeight,
-        updatedRange.bottomSpacerHeight,
-        cssVarPrefix,
-      )
+      if (
+        committedRangeRef.current.startIndex === updatedRange.startIndex &&
+        committedRangeRef.current.endIndex === updatedRange.endIndex
+      ) {
+        committedRangeRef.current = updatedRange
+        applySpacers(updatedRange.topSpacerHeight, updatedRange.bottomSpacerHeight)
+      }
 
       // When pinned to bottom and mounted bottom items measure taller/shorter than estimated,
       // re-scroll to the true bottom so the viewport never strands above newly grown items.
@@ -316,7 +550,7 @@ export function useTranscriptVirtualizer(
         })
       }
     },
-    [cssVarPrefix, engine, getRelativeScrollTop, recomputeFromDom, scrollerRef],
+    [applySpacers, engine, getRelativeScrollTop, recomputeFromDom, scrollerRef],
   )
 
   const handleMeasuredChangesRef = useRef(handleMeasuredChanges)
@@ -354,20 +588,21 @@ export function useTranscriptVirtualizer(
     }
   }, [mountKey])
 
-  const observeItem = useCallback(
-    (key: string, el: HTMLDivElement | null) => {
-      const prevEl = mountedElementsRef.current.get(key)
-      if (prevEl && prevEl !== el) {
-        itemObserverRef.current?.unobserve(prevEl)
-        mountedElementsRef.current.delete(key)
-      }
-      if (!el) return
-      elementToKeyRef.current.set(el, key)
-      mountedElementsRef.current.set(key, el)
-      itemObserverRef.current?.observe(el)
-    },
-    [],
-  )
+  const observeItem = useCallback((key: string, el: HTMLDivElement | null) => {
+    const prevEl = mountedElementsRef.current.get(key)
+    if (prevEl && prevEl !== el) {
+      itemObserverRef.current?.unobserve(prevEl)
+      mountedElementsRef.current.delete(key)
+      newlyMountedKeysRef.current.delete(key)
+    }
+    if (!el) return
+    elementToKeyRef.current.set(el, key)
+    mountedElementsRef.current.set(key, el)
+    if (prevEl !== el) {
+      newlyMountedKeysRef.current.add(key)
+    }
+    itemObserverRef.current?.observe(el)
+  }, [])
 
   const handleVirtualScroll = useCallback(() => {
     stateRef.current.forceIncludeIndex = null
@@ -376,6 +611,7 @@ export function useTranscriptVirtualizer(
 
   const scrollToIndex = useCallback(
     (index: number, opts?: { align?: 'start' | 'center' | 'end' }): number => {
+      pendingAnchorRef.current = null
       const scroller = scrollerRef.current
       const viewportHeight = scroller?.clientHeight || viewportHeightRef.current
       if (viewportHeight > 0) viewportHeightRef.current = viewportHeight
@@ -398,12 +634,7 @@ export function useTranscriptVirtualizer(
       if (stateRef.current.cache) {
         stateRef.current.cache.range = computed
       }
-      applyVirtualSpacerHeights(
-        getSpacerRoot(),
-        computed.topSpacerHeight,
-        computed.bottomSpacerHeight,
-        cssVarPrefix,
-      )
+      applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
       if (scroller) {
         scroller.scrollTop = targetScrollTop
       }
@@ -413,10 +644,11 @@ export function useTranscriptVirtualizer(
       }
       return targetScrollTop
     },
-    [cssVarPrefix, engine, minOverscanItems, overscanPx, scrollerRef],
+    [applySpacers, engine, minOverscanItems, overscanPx, scrollerRef],
   )
 
   const syncToBottom = useCallback(() => {
+    pendingAnchorRef.current = null
     stateRef.current.forceIncludeIndex = null
     const scroller = scrollerRef.current
     const viewportHeight = scroller?.clientHeight || viewportHeightRef.current
@@ -434,12 +666,7 @@ export function useTranscriptVirtualizer(
       stateRef.current.cache.range = computed
     }
     stateRef.current.scrollTop = Math.max(0, engine.totalHeight - viewportHeight)
-    applyVirtualSpacerHeights(
-      getSpacerRoot(),
-      computed.topSpacerHeight,
-      computed.bottomSpacerHeight,
-      cssVarPrefix,
-    )
+    applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
     if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
       pendingScrollToBottomRef.current = true
       stateRef.current.cache = null
@@ -447,10 +674,11 @@ export function useTranscriptVirtualizer(
     } else {
       scheduleScrollRef.current?.()
     }
-  }, [cssVarPrefix, engine, minOverscanItems, overscanPx, scrollerRef])
+  }, [applySpacers, engine, minOverscanItems, overscanPx, scrollerRef])
 
   const syncToScrollTop = useCallback(
     (scrollTop: number) => {
+      pendingAnchorRef.current = null
       stateRef.current.forceIncludeIndex = null
       const scroller = scrollerRef.current
       const viewportHeight = scroller?.clientHeight || viewportHeightRef.current
@@ -470,18 +698,13 @@ export function useTranscriptVirtualizer(
       if (stateRef.current.cache) {
         stateRef.current.cache.range = computed
       }
-      applyVirtualSpacerHeights(
-        getSpacerRoot(),
-        computed.topSpacerHeight,
-        computed.bottomSpacerHeight,
-        cssVarPrefix,
-      )
+      applySpacers(computed.topSpacerHeight, computed.bottomSpacerHeight)
       if (computed.startIndex !== prev.startIndex || computed.endIndex !== prev.endIndex) {
         stateRef.current.cache = null
         setVersion((v) => v + 1)
       }
     },
-    [cssVarPrefix, engine, minOverscanItems, overscanPx, scrollerRef],
+    [applySpacers, engine, minOverscanItems, overscanPx, scrollerRef],
   )
 
   const getPrependedHeight = useCallback(() => stateRef.current.lastPrependedHeight, [])

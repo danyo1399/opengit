@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium, type Browser } from 'playwright-core'
+import { chromium, webkit, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import type {
   AgentChatSessionEvent,
@@ -325,8 +325,21 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
     const status = await server.start()
     const { apiKey } = await server.api.generateApiKey()
 
-    browser = await chromium.launch({ headless: true })
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
+    const webkitExecutable = process.env.REMOTE_WEB_E2E_WEBKIT_EXECUTABLE?.trim()
+    browser = webkitExecutable
+      ? await webkit.launch({ headless: true, executablePath: webkitExecutable })
+      : await chromium.launch({ headless: true })
+    const context = await browser.newContext(
+      webkitExecutable
+        ? {
+            viewport: { width: 390, height: 844 },
+            hasTouch: true,
+            isMobile: true,
+            userAgent:
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+          }
+        : { viewport: { width: 390, height: 844 } },
+    )
     const page = await context.newPage()
 
     const consoleCspErrors: string[] = []
@@ -524,6 +537,347 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
         transcript.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
       )
       .toBeLessThanOrEqual(4)
+
+    const finalChecks = await page.evaluate(() => ({
+      cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      renderedCount: document.querySelectorAll('[data-testid="bot-transcript"] [data-message-id]').length,
+      mainInlineStyles: document.querySelector('.rw-main')?.querySelectorAll('[style]').length ?? 0,
+    }))
+    expect(finalChecks.cspViolations).toEqual([])
+    expect(consoleCspErrors).toEqual([])
+    expect(finalChecks.overflowX).toBe(false)
+    expect(finalChecks.renderedCount).toBeLessThan(60)
+    expect(finalChecks.mainInlineStyles).toBe(0)
+  })
+
+  test('stabilizes upward and bidirectional mobile scrolling through tall multi-screen unmeasured assistant Markdown messages without viewport jumps or snapping (issue #170)', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-tall-scroll-'))
+    cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+
+    const makeTallMarkdown = (label: string, sections: number) => {
+      const parts: string[] = [`## ${label} Detailed Technical Report`]
+      for (let s = 1; s <= sections; s++) {
+        parts.push(
+          `### ${label}_SECTION_${String(s).padStart(2, '0')}\n\n` +
+            `This is section ${s} of ${label} explaining multi-screen virtualized scroll anchoring behavior on narrow mobile viewports with rich Markdown paragraphs, bulleted checklists, and fenced code blocks.\n\n` +
+            `- Verification point ${s}.1 for ${label} keeping visible viewport content anchored before paint\n` +
+            `- Verification point ${s}.2 for ${label} measuring newly mounted rows synchronously\n\n` +
+            '```ts\n' +
+            `export const ${label.toLowerCase()}_sec_${s} = { index: ${s}, stable: true }\n` +
+            '```',
+        )
+      }
+      return parts.join('\n\n')
+    }
+
+    const TOTAL_MESSAGES = 100
+    const TALL_OLDER_IDX = 70
+    const TALL_PRIMARY_IDX = 76
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+    const seed = openBotsDb(dbPath)
+    const ids: number[] = []
+    try {
+      seed.insertBot({
+        id: 'bot-rw-tall-scroll',
+        name: 'Tall Scroll Bot',
+        parentBotId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        about: 'Tests upward and bidirectional scrolling through tall unmeasured Markdown messages.',
+        model: { provider: MODEL.provider, id: MODEL.id },
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: `Assistant turn #${TOTAL_MESSAGES}`,
+        lastMessageAt: 1_700_000_000_000 + TOTAL_MESSAGES * 1000,
+        unread: 0,
+      })
+
+      for (let i = 1; i <= TOTAL_MESSAGES; i++) {
+        const at = 1_700_000_000_000 + i * 1000
+        if (i === TALL_OLDER_IDX) {
+          ids.push(
+            seed.insertMessage(
+              'bot-rw-tall-scroll',
+              { kind: 'assistant', text: makeTallMarkdown('OLDER_TALL', 10), thinking: '', streaming: false, at },
+              at,
+            ),
+          )
+        } else if (i === TALL_PRIMARY_IDX) {
+          ids.push(
+            seed.insertMessage(
+              'bot-rw-tall-scroll',
+              { kind: 'assistant', text: makeTallMarkdown('PRIMARY_TALL', 14), thinking: '', streaming: false, at },
+              at,
+            ),
+          )
+        } else if (i % 2 === 1) {
+          ids.push(seed.insertMessage('bot-rw-tall-scroll', { kind: 'user', text: `User turn #${i}`, at }, at))
+        } else {
+          ids.push(
+            seed.insertMessage(
+              'bot-rw-tall-scroll',
+              { kind: 'assistant', text: `Short assistant reply #${i}`, thinking: '', streaming: false, at },
+              at,
+            ),
+          )
+        }
+      }
+    } finally {
+      seed.close()
+    }
+
+    const tallPrimaryId = String(ids[TALL_PRIMARY_IDX - 1])
+    const tallOlderId = String(ids[TALL_OLDER_IDX - 1])
+    const latestId = String(ids[TOTAL_MESSAGES - 1])
+
+    const controlled = createControlledStreamBackend()
+    const sharedDb = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb.open()
+    const eventBus = createEventBus({ sharedDb })
+    const queues = createQueuesService({ sharedDb, eventBus, recordDeadLetterErrors: false })
+    const bots = createBotsApi({
+      backend: controlled.backend,
+      dataDir: () => dataDir,
+      queues,
+      eventBus,
+    })
+    queues.start()
+
+    const server = createRemoteWebServer({
+      dataDir: () => dataDir,
+      bots: bots.api,
+      getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+      eventBus,
+      webDistDir: path.join(buildDir, 'remote-web'),
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+    cleanups.push(async () => {
+      await server.close()
+      queues.shutdown()
+      bots.shutdown()
+      eventBus.dispose()
+      sharedDb.close()
+    })
+
+    const status = await server.start()
+    const { apiKey } = await server.api.generateApiKey()
+
+    const webkitExecutable = process.env.REMOTE_WEB_E2E_WEBKIT_EXECUTABLE?.trim()
+    browser = webkitExecutable
+      ? await webkit.launch({ headless: true, executablePath: webkitExecutable })
+      : await chromium.launch({ headless: true })
+    const context = await browser.newContext(
+      webkitExecutable
+        ? {
+            viewport: { width: 390, height: 844 },
+            hasTouch: true,
+            isMobile: true,
+            userAgent:
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+          }
+        : { viewport: { width: 390, height: 844 } },
+    )
+    const page = await context.newPage()
+
+    const consoleCspErrors: string[] = []
+    page.on('console', (msg) => {
+      if (/content security policy/i.test(msg.text())) consoleCspErrors.push(msg.text())
+    })
+    await page.addInitScript(() => {
+      ;(window as unknown as { __cspViolations: string[] }).__cspViolations = []
+      window.addEventListener('securitypolicyviolation', (event) => {
+        ;(window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+          `${event.violatedDirective}: ${event.blockedURI}`,
+        )
+      })
+    })
+
+    await page.goto(status.url!)
+    await page.getByTestId('remote-login-key').fill(apiKey)
+    await page.getByTestId('remote-login-submit').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Tall Scroll Bot' }).click()
+
+    const transcript = page.getByTestId('bot-transcript')
+    await transcript.locator(`[data-message-id="${latestId}"]`).waitFor({ state: 'visible' })
+
+    // Confirm native scroll anchoring is disabled and the tall target rows start unmounted (unmeasured).
+    const initialState = await transcript.evaluate(
+      (el, [primaryId, olderId]) => ({
+        overflowAnchor: getComputedStyle(el).overflowAnchor,
+        primaryMounted: el.querySelector(`[data-message-id="${primaryId}"]`) !== null,
+        olderMounted: el.querySelector(`[data-message-id="${olderId}"]`) !== null,
+        viewportHeight: el.clientHeight,
+      }),
+      [tallPrimaryId, tallOlderId] as const,
+    )
+    if (!webkitExecutable) {
+      expect(initialState.overflowAnchor).toBe('none')
+    }
+    expect(initialState.primaryMounted).toBe(false)
+    expect(initialState.olderMounted).toBe(false)
+
+    // Scroll upward step-by-step from bottom until BOTH tall multi-screen messages have mounted
+    // and we have scrolled all the way through PRIMARY_TALL into OLDER_TALL.
+    // On every single step, assert that the visible anchor row moves smoothly by the exact
+    // requested scroll delta — zero multi-thousand-px jump when unmeasured tall rows mount in top overscan!
+    const STEP_PX = 180
+    let primaryFirstMounted = false
+    let olderFirstMounted = false
+    let tallPrimaryHeight = 0
+    let maxFrame1Drift = 0
+    let maxFrame2Drift = 0
+    let maxFrameSnap = 0
+
+    for (let step = 0; step < 60; step++) {
+      const result = await transcript.evaluate(
+        async (el, { stepPx, primaryId, olderId }) => {
+          const scrollerRect = el.getBoundingClientRect()
+          const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]'))
+          let anchorRow: HTMLElement | null = null
+          for (const row of rows) {
+            const rect = row.getBoundingClientRect()
+            if (rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4) {
+              anchorRow = row
+              break
+            }
+          }
+          const anchorId = anchorRow?.dataset.messageId ?? null
+          const offsetBefore = anchorRow ? anchorRow.getBoundingClientRect().top - scrollerRect.top : null
+          const scrollTopBefore = el.scrollTop
+          const targetScrollTop = Math.max(0, scrollTopBefore - stepPx)
+          const actualDelta = scrollTopBefore - targetScrollTop
+          if (actualDelta <= 0) {
+            return {
+              done: true,
+              anchorId,
+              anchorStillMounted: true,
+              frame1Drift: 0,
+              frame2Drift: 0,
+              frameSnap: 0,
+              primaryMounted: false,
+              olderMounted: false,
+              primaryHeight: 0,
+              primaryTop: 0,
+            }
+          }
+
+          el.scrollTop = targetScrollTop
+          // Sample on Frame 1 (immediately after pre-paint layout effects) AND Frame 2
+          // (after any async ResizeObserver pass) to verify zero 1-frame jump and zero post-paint snap.
+          const offsetFrame1 = await new Promise<number | null>((resolve) =>
+            requestAnimationFrame(() => {
+              const a = anchorId ? el.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`) : null
+              resolve(a ? a.getBoundingClientRect().top - el.getBoundingClientRect().top : null)
+            }),
+          )
+          const offsetFrame2 = await new Promise<number | null>((resolve) =>
+            requestAnimationFrame(() => {
+              const a = anchorId ? el.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`) : null
+              resolve(a ? a.getBoundingClientRect().top - el.getBoundingClientRect().top : null)
+            }),
+          )
+
+          const scrollerRectAfter = el.getBoundingClientRect()
+          const anchorAfter = anchorId
+            ? el.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
+            : null
+          // Scrolling UP by `actualDelta` moves visible content DOWN by `+actualDelta`.
+          const frame1Drift =
+            offsetBefore !== null && offsetFrame1 !== null
+              ? Math.abs(offsetFrame1 - offsetBefore - actualDelta)
+              : Number.POSITIVE_INFINITY
+          const frame2Drift =
+            offsetBefore !== null && offsetFrame2 !== null
+              ? Math.abs(offsetFrame2 - offsetBefore - actualDelta)
+              : Number.POSITIVE_INFINITY
+          const frameSnap =
+            offsetFrame1 !== null && offsetFrame2 !== null
+              ? Math.abs(offsetFrame2 - offsetFrame1)
+              : Number.POSITIVE_INFINITY
+
+          const primaryEl = el.querySelector<HTMLElement>(`[data-message-id="${primaryId}"]`)
+          const olderEl = el.querySelector<HTMLElement>(`[data-message-id="${olderId}"]`)
+          return {
+            done: false,
+            anchorId,
+            anchorStillMounted: anchorAfter !== null,
+            frame1Drift,
+            frame2Drift,
+            frameSnap,
+            primaryMounted: primaryEl !== null,
+            olderMounted: olderEl !== null,
+            primaryHeight: primaryEl?.offsetHeight ?? 0,
+            primaryTop: primaryEl ? primaryEl.getBoundingClientRect().top - scrollerRectAfter.top : Number.POSITIVE_INFINITY,
+          }
+        },
+        { stepPx: STEP_PX, primaryId: tallPrimaryId, olderId: tallOlderId },
+      )
+
+      if (result.done) break
+      expect(result.anchorStillMounted).toBe(true)
+      maxFrame1Drift = Math.max(maxFrame1Drift, result.frame1Drift)
+      maxFrame2Drift = Math.max(maxFrame2Drift, result.frame2Drift)
+      maxFrameSnap = Math.max(maxFrameSnap, result.frameSnap)
+      expect(result.frame1Drift).toBeLessThan(20)
+      expect(result.frame2Drift).toBeLessThan(20)
+      expect(result.frameSnap).toBeLessThan(5)
+
+      if (result.primaryMounted) {
+        primaryFirstMounted = true
+        tallPrimaryHeight = Math.max(tallPrimaryHeight, result.primaryHeight)
+      }
+      if (result.olderMounted) {
+        olderFirstMounted = true
+      }
+      // Stop once we have scrolled past the top of PRIMARY_TALL and OLDER_TALL is mounted too.
+      if (primaryFirstMounted && olderFirstMounted && result.primaryTop > initialState.viewportHeight * 0.25) {
+        break
+      }
+    }
+
+    expect(primaryFirstMounted).toBe(true)
+    expect(olderFirstMounted).toBe(true)
+    // Verify PRIMARY_TALL truly spanned multiple mobile viewports (> 3x viewport height).
+    expect(tallPrimaryHeight).toBeGreaterThan(initialState.viewportHeight * 3)
+    expect(maxFrame1Drift).toBeLessThan(20)
+    expect(maxFrame2Drift).toBeLessThan(20)
+    expect(maxFrameSnap).toBeLessThan(5)
+
+    // Scroll back and forth inside PRIMARY_TALL: verify smooth bidirectional motion with zero snapping/jitter
+    // and that the "Scroll to bottom" button stays visible (unpinned).
+    await page.getByTestId('bot-scroll-bottom').waitFor({ state: 'visible' })
+    const backAndForthSteps = [220, 220, -180, -180, 260, -140, 200]
+    for (const deltaY of backAndForthSteps) {
+      const check = await transcript.evaluate(
+        async (el, { delta, primaryId }) => {
+          const primaryEl = el.querySelector<HTMLElement>(`[data-message-id="${primaryId}"]`)
+          if (!primaryEl) return { mounted: false, drift: Number.POSITIVE_INFINITY }
+          const scrollerRect = el.getBoundingClientRect()
+          const offsetBefore = primaryEl.getBoundingClientRect().top - scrollerRect.top
+          const beforeTop = el.scrollTop
+          const nextTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, beforeTop + delta))
+          const appliedDelta = nextTop - beforeTop
+          el.scrollTop = nextTop
+          await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+          const primaryAfter = el.querySelector<HTMLElement>(`[data-message-id="${primaryId}"]`)
+          if (!primaryAfter) return { mounted: false, drift: Number.POSITIVE_INFINITY }
+          const offsetAfter = primaryAfter.getBoundingClientRect().top - el.getBoundingClientRect().top
+          // Scrolling scrollTop by `+appliedDelta` moves content top by `-appliedDelta`.
+          return {
+            mounted: true,
+            drift: Math.abs(offsetAfter - offsetBefore + appliedDelta),
+          }
+        },
+        { delta: deltaY, primaryId: tallPrimaryId },
+      )
+      expect(check.mounted).toBe(true)
+      expect(check.drift).toBeLessThan(10)
+    }
+    expect(await page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
 
     const finalChecks = await page.evaluate(() => ({
       cspViolations: (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
