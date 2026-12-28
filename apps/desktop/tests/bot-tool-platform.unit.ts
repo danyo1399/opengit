@@ -26,6 +26,7 @@ import {
   type BotTool,
   type BotToolContext,
 } from '../src/main/botToolRegistry'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { registerRetrievalBotTools } from '../src/main/botTools'
 import { createPiBackend } from '../src/main/piBackend'
 
@@ -368,6 +369,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'unpin_message',
       'add_rule',
       'list_rules',
+      'update_rule',
       'remove_rule',
       'list_skills',
       'get_skill',
@@ -385,6 +387,12 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       approval: 'none',
       mutating: false,
       readOnlySafe: true,
+    })
+    expect(registry.get('update_rule')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
     })
     expect(registry.get('remove_rule')).toMatchObject({
       category: 'retrieval',
@@ -463,6 +471,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'bot_read_message',
         'add_rule',
         'list_rules',
+        'update_rule',
         'remove_rule',
         'list_skills',
         'get_skill',
@@ -493,6 +502,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'bot_status',
       ]),
     )
+    expect(toolSet.readOnlyTools).not.toContain('update_rule')
     expect(toolSet.readOnlyTools).not.toContain('remove_rule')
     expect(toolSet.readOnlyTools).not.toContain('add_skill')
     expect(toolSet.readOnlyTools).not.toContain('remove_skill')
@@ -1784,5 +1794,346 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const auditCalls = activityLog('bot')
     expect(auditCalls.some((e) => e.label.includes('Add skill') && e.ok)).toBe(true)
     expect(auditCalls.some((e) => e.label.includes('Remove skill') && e.ok)).toBe(true)
+  })
+
+  it('handles update_rule in-place updates, same-content no-ops, validation/duplicate/cross-bot errors, abort, read-only blocking, auditing, and MCP bridge exposure', async () => {
+    const dir = await makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    for (const id of ['bot-a', 'bot-b']) {
+      db.insertBot({
+        id,
+        name: id === 'bot-a' ? 'Bot Alpha' : 'Bot Beta',
+        parentBotId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+        about: '',
+        model: null,
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: null,
+        greeted: false,
+        lastMessage: null,
+        lastMessageAt: null,
+        unread: 0,
+      })
+    }
+
+    const knowledgeChanges: Array<{ botId: string; kind: string }> = []
+    const rulesChanges: string[] = []
+    const registry = new BotToolRegistry()
+    registerRetrievalBotTools(registry, {
+      getDb: () => db,
+      onKnowledgeChanged: async (botId, kind) => {
+        knowledgeChanges.push({ botId, kind })
+      },
+      onRulesChanged: async (botId) => {
+        rulesChanges.push(botId)
+      },
+    })
+
+    // Metadata, schema, and policy classification match FR-1 / FR-7 / TR-2.
+    const entry = registry.get('update_rule')
+    expect(entry).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.evaluatePolicy('update_rule', { id: 1, content: 'Prefer pnpm' }, { botId: 'bot-a' })).toMatchObject({
+      decision: 'allow',
+      category: 'retrieval',
+      mutating: true,
+    })
+    const meta = (entry as { tool: BotTool }).tool
+    expect(meta.parameters).not.toHaveProperty('properties.kind')
+    expect(meta.parameters).toMatchObject({
+      type: 'object',
+      required: ['id', 'content'],
+      additionalProperties: false,
+      properties: {
+        id: { type: 'integer', minimum: 1 },
+        content: { type: 'string', minLength: 1 },
+      },
+    })
+    expect(meta.description).toContain('list_rules')
+    expect(meta.description).toContain('in place')
+    expect(meta.description).toContain('stable cross-session rule-worthiness policy')
+    expect(meta.promptSnippet).not.toContain('\n')
+
+    const toolSetA = registry.buildSessionToolSet({ botId: 'bot-a', botName: 'Bot Alpha', homeDir: dir })
+    const toolSetB = registry.buildSessionToolSet({ botId: 'bot-b', botName: 'Bot Beta', homeDir: dir })
+    expect(toolSetA.activeTools).toContain('update_rule')
+    expect(toolSetA.readOnlyTools).not.toContain('update_rule')
+    expect(toolSetA.summarizeTool?.('update_rule', { id: 9, content: '  Prefer pnpm  ' })).toBe('#9: Prefer pnpm')
+
+    const listA = toolSetA.customTools.find((t) => t.name === 'list_rules')!
+    const updateA = toolSetA.customTools.find((t) => t.name === 'update_rule')!
+    const updateB = toolSetB.customTools.find((t) => t.name === 'update_rule')!
+
+    const ruleA1 = db.addRule('bot-a', { content: 'Use npm for scripts', sourceMessageId: 42, now: 1_000 }).rule
+    const ruleA2 = db.addRule('bot-a', { content: 'Keep commits focused', sourceMessageId: 55, now: 2_000 }).rule
+    const skillA = db.upsertKnowledge('bot-a', {
+      kind: 'skill',
+      name: 'lint-check',
+      description: 'Run linters',
+      content: 'Run eslint',
+      now: 2_500,
+    }).item
+    const ruleB1 = db.addRule('bot-b', { content: 'Bot Beta rule', sourceMessageId: 99, now: 3_000 }).rule
+
+    // 1. Validation rejections: missing/invalid/cross-bot/skill IDs and empty content.
+    for (const badId of [undefined, 0, -3, 1.5, 'abc', 999999, ruleB1.id, skillA.id]) {
+      const res = await updateA.execute({ id: badId, content: 'Valid replacement' })
+      expect(res.isError, `bad id ${String(badId)}`).toBe(true)
+      expect(res.details).toMatchObject({ updated: false })
+    }
+    for (const badContent of ['', '   \n\t  ', undefined, 123]) {
+      const res = await updateA.execute({ id: ruleA1.id, content: badContent })
+      expect(res.isError, `bad content ${String(badContent)}`).toBe(true)
+      expect(res.details).toMatchObject({ updated: false })
+    }
+    expect(knowledgeChanges).toEqual([])
+    expect(rulesChanges).toEqual([])
+    expect(db.listRules('bot-b')[0].content).toBe('Bot Beta rule')
+    expect(db.getKnowledge('bot-a', { id: skillA.id, kind: 'skill' })?.content).toBe('Run eslint')
+
+    // 2. Duplicate collision with another rule on the same bot (normalized match) names conflicting #id and leaves both rows unchanged.
+    const dupRes = await updateA.execute({ id: ruleA1.id, content: '  keep   commits focused!!!  ' })
+    expect(dupRes.isError).toBe(true)
+    expect(dupRes.text).toContain(`#${ruleA2.id}`)
+    expect(dupRes.details).toMatchObject({ updated: false, id: ruleA1.id, conflictRuleId: ruleA2.id })
+    expect(db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })?.content).toBe('Use npm for scripts')
+    expect(db.getKnowledge('bot-a', { id: ruleA2.id, kind: 'rule' })?.content).toBe('Keep commits focused')
+    expect(knowledgeChanges).toEqual([])
+    expect(rulesChanges).toEqual([])
+
+    // 3. Same normalized content is an idempotent no-op (no timestamp/content/FTS change, no callbacks).
+    const beforeNoop = db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })!
+    const noopRes = await updateA.execute({ id: ruleA1.id, content: '  use   npm for scripts.  ' })
+    expect(noopRes.isError).toBeUndefined()
+    expect(noopRes.text).toContain(`#${ruleA1.id}`)
+    expect(noopRes.text.toLowerCase()).toContain('unchanged')
+    expect(noopRes.details).toMatchObject({ updated: false, unchanged: true, pruned: 0, rule: { id: ruleA1.id } })
+    const afterNoop = db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })!
+    expect(afterNoop).toEqual(beforeNoop)
+    expect(knowledgeChanges).toEqual([])
+    expect(rulesChanges).toEqual([])
+
+    // 4. Aborted signal returns Aborted without mutating SQLite.
+    const aborted = new AbortController()
+    aborted.abort()
+    const abortRes = await updateA.execute({ id: ruleA1.id, content: 'Should not apply' }, aborted.signal)
+    expect(abortRes.details).toMatchObject({ aborted: true })
+    expect(db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })?.content).toBe('Use npm for scripts')
+    expect(knowledgeChanges).toEqual([])
+
+    // 5. Real update: trims content, preserves id/createdAt/sourceMessageId, updates updatedAt/lastUsedAt, updates FTS, triggers callbacks & audit.
+    const updatedRes = await updateA.execute({ id: ruleA1.id, content: '   Use pnpm for all workspace scripts   ' })
+    expect(updatedRes.isError).toBeUndefined()
+    expect(updatedRes.text).toBe(`Updated rule #${ruleA1.id}: Use pnpm for all workspace scripts`)
+    expect(updatedRes.details).toMatchObject({
+      updated: true,
+      pruned: 0,
+      rule: {
+        id: ruleA1.id,
+        content: 'Use pnpm for all workspace scripts',
+        sourceMessageId: 42,
+        createdAt: 1_000,
+      },
+    })
+    const updatedRule = (updatedRes.details as { rule: { updatedAt: number; lastUsedAt: number } }).rule
+    expect(updatedRule.updatedAt).toBeGreaterThan(1_000)
+    expect(updatedRule.lastUsedAt).toBeGreaterThan(1_000)
+    expect(knowledgeChanges).toEqual([{ botId: 'bot-a', kind: 'rule' }])
+    expect(rulesChanges).toEqual(['bot-a'])
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    // FTS matches new content and no longer matches removed content; list_rules remains read-only (no callbacks).
+    const listedNew = await listA.execute({ query: 'pnpm workspace' })
+    expect(listedNew.text).toContain(`#${ruleA1.id} Use pnpm for all workspace scripts`)
+    const listedOld = await listA.execute({ query: 'npm' })
+    expect(listedOld.text).toContain('No saved rules matched')
+    expect(knowledgeChanges).toHaveLength(1)
+    expect(rulesChanges).toHaveLength(1)
+
+    // Cross-bot isolation: Bot Beta can update its own rule to the exact same text as Bot Alpha's rule.
+    const betaRes = await updateB.execute({ id: ruleB1.id, content: 'Use pnpm for all workspace scripts' })
+    expect(betaRes.isError).toBeUndefined()
+    expect(betaRes.text).toBe(`Updated rule #${ruleB1.id}: Use pnpm for all workspace scripts`)
+
+    // Activity log audited update_rule under scope: 'bot' with bot attribution.
+    const botAudits = activityLog('bot')
+    expect(
+      botAudits.some(
+        (entry) =>
+          entry.botId === 'bot-a' &&
+          entry.label.includes('Bot Alpha') &&
+          entry.label.includes('Update rule') &&
+          entry.ok,
+      ),
+    ).toBe(true)
+
+    // 6. Real piBackend read-only mode blocks update_rule even if model emits a tool call, leaving SQLite untouched.
+    let readOnlyToolNames: string[] = []
+    let readOnlyToolResultText = ''
+    let readOnlyStep = 0
+    const fakeAi = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += String(c)
+      })
+      req.on('end', () => {
+        const body = JSON.parse(raw) as {
+          tools?: Array<{ function?: { name?: string } }>
+          messages?: Array<{ role?: string; content?: unknown }>
+        }
+        if (readOnlyStep === 0) {
+          readOnlyStep = 1
+          readOnlyToolNames = (body.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: 'assistant',
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call-ro-update',
+                          type: 'function',
+                          function: {
+                            name: 'update_rule',
+                            arguments: JSON.stringify({ id: ruleA1.id, content: 'MUTATED IN READONLY' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+        const toolMsg = (body.messages ?? []).filter((m) => m.role === 'tool').at(-1)
+        readOnlyToolResultText = typeof toolMsg?.content === 'string' ? toolMsg.content : JSON.stringify(toolMsg?.content ?? '')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Blocked.' }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => fakeAi.listen(0, '127.0.0.1', resolve))
+    closeables.push(() => new Promise<void>((resolve) => fakeAi.close(() => resolve())))
+    const aiPort = (fakeAi.address() as { port: number }).port
+
+    const piBackend = createPiBackend({
+      agentDir: () => path.join(dir, 'agent-runtime'),
+      initialSettings: {
+        providers: [
+          {
+            id: 'standin-ro',
+            kind: 'custom',
+            name: 'Stand-in RO',
+            api: 'openai-completions',
+            baseUrl: `http://127.0.0.1:${aiPort}/v1`,
+            apiKey: 'test-key',
+            enabled: true,
+            models: [{ id: 'ro-model', name: 'RO Model', images: false, reasoning: false }],
+          },
+        ],
+        defaultModel: { provider: 'standin-ro', id: 'ro-model' },
+        chatModel: { provider: 'standin-ro', id: 'ro-model' },
+        chatDisabledModels: [],
+      },
+    })
+    closeables.push(() => piBackend.shutdown())
+    const roSession = await piBackend.createChatSession({
+      cwd: dir,
+      preferredModel: { provider: 'standin-ro', id: 'ro-model' },
+      includeGitTool: false,
+      toolSet: toolSetA,
+      customTools: toolSetA.customTools,
+      readOnly: true,
+      beforeToolCall: async () => undefined,
+    })
+    closeables.push(() => roSession.dispose())
+    await new Promise<void>((resolve, reject) => {
+      const unsub = roSession.subscribe((ev) => {
+        if (ev.type === 'settled') {
+          unsub()
+          resolve()
+        }
+      })
+      roSession.prompt('Try to update rule').catch(reject)
+    })
+    expect(readOnlyToolNames).not.toContain('update_rule')
+    expect(readOnlyToolNames).toContain('list_rules')
+    expect(readOnlyToolResultText).toMatch(/not available in read-only mode|not found|error/i)
+    expect(db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })?.content).toBe('Use pnpm for all workspace scripts')
+
+    // 7. CLI MCP bridge exposes update_rule via tools/list and executes it through shared BotToolRegistry.
+    const bridge = createBotMcpBridgeServer()
+    closeables.push(() => bridge.close())
+    const binding = await bridge.registerSession({
+      botId: 'bot-a',
+      getBotName: () => 'Bot Alpha',
+      homeDir: dir,
+      registry,
+      getProfileIdentity: () => ({
+        profileId: 'default',
+        profileName: 'Default',
+        authorName: 'Test User',
+        email: 'test@example.com',
+      }),
+      emit: () => undefined,
+    })
+    const listResp = await fetch(binding.endpointUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${binding.token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const listJson = (await listResp.json()) as { result: { tools: Array<{ name: string; inputSchema: unknown }> } }
+    const mcpUpdateRule = listJson.result.tools.find((t) => t.name === 'update_rule')
+    expect(mcpUpdateRule).toBeDefined()
+    expect(mcpUpdateRule?.inputSchema).toMatchObject({
+      type: 'object',
+      required: ['id', 'content'],
+    })
+
+    const callResp = await fetch(binding.endpointUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${binding.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'update_rule',
+          arguments: { id: ruleA1.id, content: 'Updated through MCP bridge' },
+        },
+      }),
+    })
+    const callJson = (await callResp.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } }
+    expect(callJson.result.isError).toBeFalsy()
+    expect(callJson.result.content[0]?.text).toBe(`Updated rule #${ruleA1.id}: Updated through MCP bridge`)
+    expect(db.getKnowledge('bot-a', { id: ruleA1.id, kind: 'rule' })?.content).toBe('Updated through MCP bridge')
   })
 })

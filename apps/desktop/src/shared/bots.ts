@@ -2829,7 +2829,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '## Conversation history and rules',
       '',
       '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
-      '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; clean with `list_rules`/`remove_rule`.',
+      '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; revise in place (`list_rules`/`update_rule`) or delete (`remove_rule`).',
       '- Skills are reusable procedures listed under `## Skills`; load with `get_skill`, search with `list_skills`, run scripts with `run_skill_script` (never via shell), and manage local skills with `add_skill`/`remove_skill`.',
     ].join('\n'),
   )

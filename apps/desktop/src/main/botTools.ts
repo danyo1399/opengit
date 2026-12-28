@@ -5,6 +5,7 @@
  * - `bot_read_message`: read one full message by ID (tool output included; thinking excluded).
  * - `add_rule`: upsert a deduplicated rule entry into `bot_knowledge` (`kind='rule'`) with 500-item LRU pruning.
  * - `list_rules`: FTS5 search (or recent listing) over the bot's saved rules.
+ * - `update_rule`: update one saved rule in place by `#id` scoped to the calling bot (mutating, audited).
  * - `remove_rule`: delete one saved rule by `#id` scoped to the calling bot.
  * - `list_skills`: FTS5 search (or recent listing) over the bot's saved skills (`kind='skill'`).
  * - `get_skill`: load a skill's full Markdown instructions and attachment manifest by name or id.
@@ -48,6 +49,7 @@ export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'unpin_message',
   'add_rule',
   'list_rules',
+  'update_rule',
   'remove_rule',
   'list_skills',
   'get_skill',
@@ -68,6 +70,20 @@ function optionalInt(value: unknown): number | undefined {
     if (Number.isFinite(parsed)) return Math.floor(parsed)
   }
   return undefined
+}
+
+function parsePositiveIntId(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1 ? value : null
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+    }
+  }
+  return null
 }
 
 const VALID_SEARCH_ROLES: ReadonlySet<BotMessageRole> = new Set(['user', 'assistant', 'system'])
@@ -754,7 +770,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     promptSnippet:
       'Save or update a concise, standalone rule for stable cross-session context only (user preference, standing instruction, enduring constraint/convention, recurring entity, or reference fact — not specs, plans, or task details)',
     description:
-      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules and remove_rule to clean up outdated or obsolete rules.',
+      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules with update_rule to revise existing rules in place, or remove_rule to clean up outdated or obsolete rules.',
     parameters: {
       type: 'object',
       properties: {
@@ -805,7 +821,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Search or list saved rules for this bot',
     description:
-      'Search this bot’s saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with remove_rule.',
+      'Search this bot’s saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with update_rule and remove_rule.',
     parameters: {
       type: 'object',
       properties: {
@@ -847,6 +863,94 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       return {
         text: `Found ${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}:\n${lines.join('\n')}`,
         details: { count: rules.length, rules },
+      }
+    },
+  }
+
+  const updateRuleTool: BotTool = {
+    name: 'update_rule',
+    label: 'Update rule',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Update one saved rule in place by its numeric #id while preserving its #id and source message',
+    description:
+      'Update a single saved rule belonging to this bot in place by its numeric #id (discover rule IDs via list_rules), preserving its #id and source message. Follow the same stable cross-session rule-worthiness policy as add_rule: store only concise, standalone statements (one or two sentences) for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts that will still matter in future sessions unrelated to the current task and are not already recorded in a GitHub issue, doc, or attachment — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details. Rejects missing or cross-bot IDs, empty content, and duplicate collisions with another existing rule; updating with the same normalized content is an idempotent no-op.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'integer',
+          minimum: 1,
+          description: 'The numeric #id of the rule to update (as shown in list_rules output).',
+        },
+        content: {
+          type: 'string',
+          minLength: 1,
+          description:
+            'Trimmed replacement content: a concise, standalone statement (one or two sentences) of stable cross-session context only — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or duplicates of issues/docs/attachments.',
+        },
+      },
+      required: ['id', 'content'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('update_rule', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const id = parsePositiveIntId(params.id)
+      if (id === null) {
+        return {
+          text: 'Provide a valid positive integer rule id.',
+          details: { updated: false },
+          isError: true,
+        }
+      }
+      const content = typeof params.content === 'string' ? params.content.trim() : ''
+      if (!content) {
+        return {
+          text: 'Provide non-empty rule content to save.',
+          details: { updated: false, id },
+          isError: true,
+        }
+      }
+
+      let result
+      try {
+        result = getDb().updateRule(ctx.botId, { id, content })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const conflictRuleId =
+          error && typeof error === 'object' && typeof (error as { conflictRuleId?: unknown }).conflictRuleId === 'number'
+            ? (error as { conflictRuleId: number }).conflictRuleId
+            : undefined
+        return {
+          text: message,
+          details: {
+            updated: false,
+            id,
+            ...(conflictRuleId !== undefined ? { conflictRuleId } : {}),
+          },
+          isError: true,
+        }
+      }
+
+      if (!result.updated) {
+        return {
+          text: `Rule #${result.rule.id} is unchanged: ${result.rule.content}`,
+          activityDetail: `Rule #${result.rule.id} unchanged`,
+          details: { ...result, unchanged: true },
+        }
+      }
+
+      await onKnowledgeChanged?.(ctx.botId, 'rule')
+      await onRulesChanged?.(ctx.botId)
+      return {
+        text: `Updated rule #${result.rule.id}: ${result.rule.content}`,
+        details: result,
       }
     },
   }
@@ -1626,6 +1730,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     unpinMessageTool,
     addRuleTool,
     listRulesTool,
+    updateRuleTool,
     removeRuleTool,
     listSkillsTool,
     getSkillTool,

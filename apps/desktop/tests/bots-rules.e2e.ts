@@ -4,6 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { openSqliteConnection } from '../src/main/db/sqlite'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { openBotsDb } from '../src/main/botsDb'
+import { registerRetrievalBotTools } from '../src/main/botTools'
+import { createPiBackend } from '../src/main/piBackend'
 import { AI_KEY, launchApp, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
@@ -18,6 +22,7 @@ afterEach(async () => {
 interface RecordedReq {
   messages: Array<{ role: string; text: string }>
   lastUser: string
+  toolNames: string[]
 }
 
 type MockReply =
@@ -51,13 +56,15 @@ async function startKnowledgeAiServer(onRequest: (req: RecordedReq) => MockReply
         const parsed = JSON.parse(raw) as {
           stream?: boolean
           messages?: Array<{ role?: string; content?: unknown }>
+          tools?: Array<{ function?: { name?: string } }>
         }
         const messages = (parsed.messages ?? []).map((m) => ({
           role: m.role ?? '',
           text: extractText(m.content),
         }))
+        const toolNames = (parsed.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
         const lastUser = messages.filter((m) => m.role === 'user').at(-1)?.text ?? ''
-        const rawReply = await onRequest({ messages, lastUser })
+        const rawReply = await onRequest({ messages, lastUser, toolNames })
         const answer: Exclude<MockReply, string> =
           typeof rawReply === 'string' ? { type: 'text', text: rawReply } : rawReply
         if (parsed.stream) {
@@ -1131,5 +1138,355 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('bot-skill-detail').waitFor()
     expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe('Shortened legacy skill summary')
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('- legacy-long-skill: Shortened legacy skill summary')
+  })
+
+  test('updates saved rules in place via list_rules -> update_rule preserving #id/source_message_id, refreshes AGENTS.md and persists across restart, handles no-op/duplicate collisions, and excludes update_rule in read-only mode', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-update-rule-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let addedCount = 0
+    let updateStage = 0
+    let targetRuleId = 0
+    let noopDone = false
+    let collisionDone = false
+    let capturedUpdateToolResult = ''
+    let capturedNoopToolResult = ''
+    let capturedCollisionToolResult = ''
+    let botToolNames: string[] = []
+    let readOnlyToolNames: string[] = []
+    let readOnlyStep = 0
+
+    const ai = await startKnowledgeAiServer((req) => {
+      if (req.lastUser.includes('Read-only update_rule check')) {
+        if (readOnlyStep === 0) {
+          readOnlyStep = 1
+          readOnlyToolNames = req.toolNames
+          return {
+            type: 'tool_call',
+            id: 'call-ro-update-e2e',
+            name: 'update_rule',
+            args: { id: targetRuleId, content: 'MUST NOT MUTATE IN READ-ONLY' },
+          }
+        }
+        return 'Blocked in read-only mode.'
+      }
+      if (botToolNames.length === 0 && req.toolNames.length > 0) {
+        botToolNames = req.toolNames
+      }
+      if (req.lastUser.includes('Save two baseline rules')) {
+        if (addedCount === 0) {
+          addedCount = 1
+          return {
+            type: 'tool_call',
+            id: 'call-add-base-1',
+            name: 'add_rule',
+            args: { content: 'Use npm for workspace scripts' },
+          }
+        }
+        if (addedCount === 1) {
+          addedCount = 2
+          return {
+            type: 'tool_call',
+            id: 'call-add-base-2',
+            name: 'add_rule',
+            args: { content: 'Keep commits small and focused' },
+          }
+        }
+        return 'Saved two baseline rules.'
+      }
+
+      if (req.lastUser.includes('Revise the npm rule in place')) {
+        const lastMsg = req.messages.at(-1)
+        if (updateStage === 0) {
+          updateStage = 1
+          return {
+            type: 'tool_call',
+            id: 'call-list-for-update',
+            name: 'list_rules',
+            args: { query: 'npm' },
+          }
+        }
+        if (updateStage === 1 && lastMsg?.role === 'tool') {
+          const match = /#(\d+)/.exec(lastMsg.text)
+          targetRuleId = match ? Number(match[1]) : 0
+          updateStage = 2
+          return {
+            type: 'tool_call',
+            id: 'call-update-rule-1',
+            name: 'update_rule',
+            args: { id: targetRuleId, content: '  Use pnpm for all workspace scripts  ' },
+          }
+        }
+        if (updateStage === 2 && lastMsg?.role === 'tool') {
+          capturedUpdateToolResult = lastMsg.text
+          updateStage = 3
+          return `Revised rule #${targetRuleId} in place.`
+        }
+        return 'Updated.'
+      }
+
+      if (req.lastUser.includes('Re-apply the same normalized rule')) {
+        const lastMsg = req.messages.at(-1)
+        if (!noopDone) {
+          noopDone = true
+          return {
+            type: 'tool_call',
+            id: 'call-update-rule-noop',
+            name: 'update_rule',
+            args: { id: targetRuleId, content: 'use pnpm for all workspace scripts.' },
+          }
+        }
+        if (lastMsg?.role === 'tool') {
+          capturedNoopToolResult = lastMsg.text
+        }
+        return 'Confirmed rule was unchanged.'
+      }
+
+      if (req.lastUser.includes('Try colliding with the commits rule')) {
+        const lastMsg = req.messages.at(-1)
+        if (!collisionDone) {
+          collisionDone = true
+          return {
+            type: 'tool_call',
+            id: 'call-update-rule-collision',
+            name: 'update_rule',
+            args: { id: targetRuleId, content: 'KEEP COMMITS SMALL AND FOCUSED!' },
+          }
+        }
+        if (lastMsg?.role === 'tool') {
+          capturedCollisionToolResult = lastMsg.text
+        }
+        return 'Duplicate collision rejected.'
+      }
+
+      return 'OK'
+    })
+    cleanups.push(() => ai.close())
+
+    await fs.writeFile(
+      path.join(userDataDir, 'settings.json'),
+      JSON.stringify({
+        ai: {
+          providers: [
+            {
+              id: 'custom-standin',
+              kind: 'custom',
+              name: 'Stand-in',
+              api: 'openai-completions',
+              baseUrl: ai.url,
+              apiKey: AI_KEY,
+              enabled: true,
+              models: [{ id: 'knowledge-standin', name: 'Knowledge Stand-in', images: false, reasoning: false }],
+            },
+          ],
+          defaultModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatDisabledModels: [],
+        },
+      }),
+      'utf8',
+    )
+
+    app = await launchApp({ userDataDir })
+    let { page } = app
+
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-pane').waitFor()
+
+    await page.getByTestId('bots-new').click()
+    await page.getByLabel('Name').fill('Rule Updater Bot')
+    await page.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
+
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botId] = await fs.readdir(botsDir)
+    const agentsMdPath = path.join(botsDir, botId, 'AGENTS.md')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('`update_rule`')
+
+    // 1. Add two baseline rules.
+    await page.getByTestId('bot-input').fill('Save two baseline rules')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved two baseline rules.' }).waitFor()
+    expect(botToolNames).toContain('update_rule')
+
+    const readDbRules = () => {
+      const db = openSqliteConnection(path.join(userDataDir, 'bots.sqlite'))
+      try {
+        return db
+          .prepare(
+            "SELECT id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = 'rule' ORDER BY id ASC",
+          )
+          .all(botId) as Array<{
+          id: number
+          content: string
+          source_message_id: number | null
+          created_at: number
+          updated_at: number
+          last_used_at: number
+        }>
+      } finally {
+        db.close()
+      }
+    }
+
+    const beforeRows = readDbRules()
+    expect(beforeRows).toHaveLength(2)
+    const originalNpmRow = beforeRows.find((r) => r.content === 'Use npm for workspace scripts')!
+    const commitsRow = beforeRows.find((r) => r.content === 'Keep commits small and focused')!
+    expect(originalNpmRow).toBeDefined()
+    expect(commitsRow).toBeDefined()
+
+    // 2. Bot calls list_rules -> update_rule to revise the npm rule in place.
+    await page.getByTestId('bot-input').fill('Revise the npm rule in place')
+    await page.getByTestId('bot-input').press('Enter')
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: `Revised rule #${originalNpmRow.id} in place.` })
+      .waitFor()
+
+    expect(targetRuleId).toBe(originalNpmRow.id)
+    expect(capturedUpdateToolResult).toBe(`Updated rule #${originalNpmRow.id}: Use pnpm for all workspace scripts`)
+
+    const afterUpdateRows = readDbRules()
+    expect(afterUpdateRows).toHaveLength(2)
+    const updatedRow = afterUpdateRows.find((r) => r.id === originalNpmRow.id)!
+    expect(updatedRow.content).toBe('Use pnpm for all workspace scripts')
+    expect(updatedRow.source_message_id).toBe(originalNpmRow.source_message_id)
+    expect(updatedRow.created_at).toBe(originalNpmRow.created_at)
+    expect(updatedRow.updated_at).toBeGreaterThanOrEqual(originalNpmRow.updated_at)
+
+    const agentsAfterUpdate = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterUpdate).toContain('- Use pnpm for all workspace scripts')
+    expect(agentsAfterUpdate).not.toContain('- Use npm for workspace scripts')
+
+    // Knowledge view shows the updated rule live (still 2 items, no duplicate).
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
+    const knowledgeTexts = await page.getByTestId('bot-knowledge-content').allTextContents()
+    expect(knowledgeTexts).toContain('Use pnpm for all workspace scripts')
+    expect(knowledgeTexts).not.toContain('Use npm for workspace scripts')
+    await page.getByTestId('bot-knowledge-back').click()
+    await page.getByTestId('bot-knowledge-view').waitFor({ state: 'detached' })
+
+    // 3. Same-content normalized update is an idempotent no-op (timestamps and AGENTS.md unchanged).
+    const mtimeBeforeNoop = (await fs.stat(agentsMdPath)).mtimeMs
+    await page.getByTestId('bot-input').fill('Re-apply the same normalized rule')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed rule was unchanged.' }).waitFor()
+    expect(capturedNoopToolResult.toLowerCase()).toContain('unchanged')
+    const afterNoopRow = readDbRules().find((r) => r.id === originalNpmRow.id)!
+    expect(afterNoopRow).toEqual(updatedRow)
+    expect((await fs.stat(agentsMdPath)).mtimeMs).toBe(mtimeBeforeNoop)
+
+    // 4. Duplicate collision names the conflicting #id and leaves both rows unchanged.
+    await page.getByTestId('bot-input').fill('Try colliding with the commits rule')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Duplicate collision rejected.' }).waitFor()
+    expect(capturedCollisionToolResult).toContain(`#${commitsRow.id}`)
+    const afterCollisionRows = readDbRules()
+    expect(afterCollisionRows.find((r) => r.id === originalNpmRow.id)?.content).toBe('Use pnpm for all workspace scripts')
+    expect(afterCollisionRows.find((r) => r.id === commitsRow.id)?.content).toBe('Keep commits small and focused')
+
+    // 5. Restart Electron and verify updated rule (#id preserved) and refreshed AGENTS.md persist across restart.
+    await app.close()
+    app = null
+
+    app = await launchApp({ userDataDir })
+    page = app.page
+
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-pane').waitFor()
+    await page.getByTestId('bot-row').filter({ hasText: 'Rule Updater Bot' }).click()
+    await page.getByTestId('bot-chat-title').filter({ hasText: 'Rule Updater Bot' }).waitFor()
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    await expect.poll(async () => await page.getByTestId('bot-knowledge-count').textContent()).toBe('2 items')
+    const afterRestartTexts = await page.getByTestId('bot-knowledge-content').allTextContents()
+    expect(afterRestartTexts).toContain('Use pnpm for all workspace scripts')
+    expect(afterRestartTexts).not.toContain('Use npm for workspace scripts')
+
+    const agentsAfterRestart = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterRestart).toContain('- Use pnpm for all workspace scripts')
+    expect(agentsAfterRestart).not.toContain('- Use npm for workspace scripts')
+
+    const persistedRows = readDbRules()
+    expect(persistedRows.find((r) => r.id === originalNpmRow.id)?.source_message_id).toBe(
+      originalNpmRow.source_message_id,
+    )
+
+    // 6. Read-only mode excludes and blocks update_rule against the persisted DB with zero mutation.
+    await app.close()
+    app = null
+
+    const roDb = openBotsDb(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const roRegistry = new BotToolRegistry()
+      roRegistry.registerBuiltinSandboxTools()
+      registerRetrievalBotTools(roRegistry, { getDb: () => roDb })
+      const roToolSet = roRegistry.buildSessionToolSet({
+        botId,
+        botName: 'Rule Updater Bot',
+        homeDir: path.join(botsDir, botId),
+      })
+      expect(roToolSet.readOnlyTools).not.toContain('update_rule')
+      expect(roToolSet.readOnlyTools).toContain('list_rules')
+
+      const roBackend = createPiBackend({
+        agentDir: () => path.join(userDataDir, 'agent-runtime'),
+        initialSettings: {
+          providers: [
+            {
+              id: 'custom-standin',
+              kind: 'custom',
+              name: 'Stand-in',
+              api: 'openai-completions',
+              baseUrl: ai.url,
+              apiKey: AI_KEY,
+              enabled: true,
+              models: [{ id: 'knowledge-standin', name: 'Knowledge Stand-in', images: false, reasoning: false }],
+            },
+          ],
+          defaultModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          chatDisabledModels: [],
+        },
+      })
+      try {
+        const roSession = await roBackend.createChatSession({
+          cwd: path.join(botsDir, botId),
+          preferredModel: { provider: 'custom-standin', id: 'knowledge-standin' },
+          includeGitTool: false,
+          toolSet: roToolSet,
+          customTools: roToolSet.customTools,
+          readOnly: true,
+          beforeToolCall: async () => undefined,
+        })
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const unsub = roSession.subscribe((ev) => {
+              if (ev.type === 'settled') {
+                unsub()
+                resolve()
+              }
+            })
+            roSession.prompt('Read-only update_rule check').catch(reject)
+          })
+        } finally {
+          roSession.dispose()
+        }
+      } finally {
+        roBackend.shutdown()
+      }
+      expect(readOnlyToolNames).not.toContain('update_rule')
+      expect(readOnlyToolNames).toContain('list_rules')
+      expect(roDb.listRules(botId).find((r) => r.id === originalNpmRow.id)?.content).toBe(
+        'Use pnpm for all workspace scripts',
+      )
+    } finally {
+      roDb.close()
+    }
   })
 })

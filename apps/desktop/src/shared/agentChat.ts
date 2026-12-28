@@ -1207,6 +1207,15 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'list_rules':
       return text('query') || 'recent'
+    case 'update_rule': {
+      const id =
+        input.id !== undefined && input.id !== null && String(input.id).trim() !== ''
+          ? `#${String(input.id).trim()}`
+          : ''
+      const content = text('content').replace(/\s+/g, ' ').trim()
+      const combined = id && content ? `${id}: ${content}` : id || content
+      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+    }
     case 'remove_rule':
       return input.id !== undefined ? `#${String(input.id)}` : ''
     case 'list_skills':
@@ -1553,6 +1562,16 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'add_rule': {
       const content = text('content').trim()
       return content && content !== summary ? capToolText(content, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'update_rule': {
+      const id =
+        input.id !== undefined && input.id !== null && String(input.id).trim() !== ''
+          ? `#${String(input.id).trim()}`
+          : ''
+      const content = text('content').trim()
+      if (!content) return undefined
+      const full = id ? (content.includes('\n') ? `${id}:\n${content}` : `${id}: ${content}`) : content
+      return full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'add_skill': {
       const name = text('name').trim()

@@ -202,11 +202,18 @@ SQLite history intact; SQLite FTS5 BM25 and structured-filter retrieval tools
 (`bot_search_history` with optional `role`, `kind` excluding `thinking`, exact case-insensitive `toolName` backed by schema v13 `bot_messages.tool_name`, inclusive ISO 8601 `from`/`to` local-date or timestamp bounds, optional `query` newest-first filter mode, attachment `created_at` date filtering, and message-level attachment suppression; plus `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven rule tools (`add_rule` with upsert deduplication and
-500-entry LRU pruning scoped to rules, `list_rules` with `#id` output, and bot-scoped
-`remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
+500-entry LRU pruning scoped to rules, `list_rules` with `#id` output, bot-scoped
+in-place `update_rule(id, content)` preserving `#id`, `created_at`, and
+`source_message_id` while updating `updated_at`/`last_used_at` and FTS5,
+rejecting missing/invalid/cross-bot IDs, empty content, and duplicate-content
+collisions naming the conflicting `#id` without partial mutation, treating same
+normalized content as an idempotent no-op without rewriting `AGENTS.md`, and
+running under `retrieval` as `mutating: true`, `readOnlySafe: false`,
+`approval: 'none'` with `scope: 'bot'` auditing and shared MCP bridge exposure,
+and bot-scoped `remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
 (capped at 50 items and 4,000 tokens with a truncation note) into each bot's
 `AGENTS.md` `## Rules` section and refresh the file best-effort on rule
-changes, while skill tools (`list_skills`, `get_skill` with first-class `scripts` list and attachment
+changes (`apps/desktop/tests/bots-rules.e2e.ts`, `apps/desktop/tests/remote-web-rules.e2e.ts`), while skill tools (`list_skills`, `get_skill` with first-class `scripts` list and attachment
 manifest pointing to `run_skill_script` / `bot_read_attachment`, `add_skill` with shared Agent Skills slug, single-line ≤200-char
 description normalization/validation, content validation, upsert-by-name, and atomic bot-managed `attachmentIds`/`removeAttachmentIds` linking/removal, `remove_skill` with cascade file cleanup, and sandbox tool `run_skill_script` for executing `.sh`/`.bash`, `.ps1`, `.py`, and `.js`/`.mjs`/`.cjs` skill scripts via literal argv inside a staged temporary workspace with controlled environment, 30s default / 120s max timeout, 64 KiB per-stream output cap, read-only blocking, workflow ineligibility, and bot-scoped activity auditing) store reusable
 skills whose concise descriptions render verbatim into each bot's `AGENTS.md`

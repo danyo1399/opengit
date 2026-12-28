@@ -438,6 +438,25 @@ describe('tool calls of agent chat', () => {
     expect(toolInput('add_rule', { content: 'Short rule' }, 'Short rule')).toBeUndefined()
     expect(toolSummary('list_rules', { query: 'pnpm' })).toBe('pnpm')
     expect(toolSummary('list_rules', {})).toBe('recent')
+    expect(toolSummary('update_rule', { id: 7, content: 'Short rule' })).toBe('#7: Short rule')
+    expect(toolSummary('update_rule', { id: 7, content: 'Line 1\n  Line 2' })).toBe('#7: Line 1 Line 2')
+    expect(toolSummary('update_rule', { id: 7 })).toBe('#7')
+    const longUpdateSummary = toolSummary('update_rule', { id: 7, content: longRule })
+    expect(longUpdateSummary.startsWith('#7: Always')).toBe(true)
+    expect(longUpdateSummary.endsWith('…')).toBe(true)
+    expect(longUpdateSummary.length).toBeLessThanOrEqual(120)
+    expect(toolInput('update_rule', { id: 7, content: 'Short rule' }, '#7: Short rule')).toBeUndefined()
+    expect(toolInput('update_rule', { id: 7, content: longRule }, longUpdateSummary)).toBe(`#7: ${longRule}`)
+    expect(toolInput('update_rule', { id: 7, content: 'Line 1\nLine 2' }, '#7: Line 1 Line 2')).toBe(
+      '#7:\nLine 1\nLine 2',
+    )
+    const hugeRule = 'y'.repeat(5000)
+    const hugeUpdateInput = toolInput(
+      'update_rule',
+      { id: 7, content: hugeRule },
+      toolSummary('update_rule', { id: 7, content: hugeRule }),
+    )
+    expect(hugeUpdateInput).toMatch(/^#7: y{3996}\n… \(1004 more characters\)$/)
     expect(toolSummary('remove_rule', { id: 3 })).toBe('#3')
     expect(toolInput('list_rules', { query: 'pnpm' }, 'pnpm')).toBeUndefined()
     expect(toolInput('remove_rule', { id: 3 }, '#3')).toBeUndefined()

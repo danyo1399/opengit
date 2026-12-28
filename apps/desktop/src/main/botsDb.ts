@@ -317,6 +317,18 @@ export interface AddRuleResult {
   pruned: number
 }
 
+export interface UpdateRuleInput {
+  id: number
+  content: string
+  now?: number
+}
+
+export interface UpdateRuleResult {
+  rule: BotRuleItem
+  updated: boolean
+  pruned: number
+}
+
 export interface BotToolApprovalRecord {
   botId: string
   toolName: string
@@ -1242,6 +1254,7 @@ export interface BotsDb {
   deleteKnowledge(botId: string, id: number, kind?: BotKnowledgeKind): BotKnowledgeItem | null
   pruneKnowledge(botId: string, kind: BotKnowledgeKind, maxItems?: number): number
   addRule(botId: string, input: AddRuleInput): AddRuleResult
+  updateRule(botId: string, input: UpdateRuleInput): UpdateRuleResult
   searchRules(
     botId: string,
     options?: { query?: string; limit?: number; now?: number },
@@ -5274,6 +5287,63 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         updated: result.updated,
         pruned: result.pruned,
       }
+    },
+    updateRule(botId, input) {
+      if (typeof input.id !== 'number' || !Number.isInteger(input.id) || input.id < 1) {
+        throw new Error('Provide a valid positive integer rule id.')
+      }
+      const id = input.id
+      const content = typeof input.content === 'string' ? input.content.trim() : ''
+      if (!content) {
+        throw new Error('Rule content must not be empty.')
+      }
+      const now = input.now ?? Date.now()
+      const normalizedKey = normalizeRuleKey(content)
+
+      return withTransaction(db, () => {
+        const existingRow = stmtGetKnowledgeForBotAndKind.get(id, botId, 'rule')
+        if (!existingRow) {
+          throw new Error(`Rule #${id} was not found for this bot.`)
+        }
+        const existing = rowToKnowledgeItem(existingRow)
+
+        if (normalizeRuleKey(existing.content) === normalizedKey) {
+          return {
+            rule: knowledgeToRuleItem(existing),
+            updated: false,
+            pruned: 0,
+          }
+        }
+
+        const existingRows = stmtListKnowledgeByKind.all(botId, 'rule').map(rowToKnowledgeItem)
+        const conflict = existingRows.find(
+          (row) => row.id !== existing.id && normalizeRuleKey(row.content) === normalizedKey,
+        )
+        if (conflict) {
+          const conflictErr = new Error(
+            `Cannot update rule #${id}: another rule with matching content already exists as #${conflict.id}.`,
+          ) as Error & { conflictRuleId?: number }
+          conflictErr.conflictRuleId = conflict.id
+          throw conflictErr
+        }
+
+        stmtFtsDeleteKnowledge.run(existing.id, existing.content, existing.name, existing.description)
+        stmtUpdateKnowledge.run(null, null, content, existing.sourceMessageId, now, now, existing.id)
+        stmtFtsInsertKnowledge.run(existing.id, content, null, null)
+
+        return {
+          rule: knowledgeToRuleItem({
+            ...existing,
+            name: null,
+            description: null,
+            content,
+            updatedAt: now,
+            lastUsedAt: now,
+          }),
+          updated: true,
+          pruned: 0,
+        }
+      })
     },
     searchRules(botId, options = {}) {
       return this.searchKnowledge(botId, {

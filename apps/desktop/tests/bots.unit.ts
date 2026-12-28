@@ -369,6 +369,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('bot_read_message')
     expect(rendered).toContain('add_rule')
     expect(rendered).toContain('list_rules')
+    expect(rendered).toContain('update_rule')
     expect(rendered).toContain('remove_rule')
     expect(rendered).toContain('stable cross-session context only')
     expect(rendered).toContain('preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts')
@@ -376,7 +377,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('future unrelated sessions')
     expect(rendered).toContain('issues/docs/attachments')
     expect(rendered).toContain('never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure)')
-    expect(rendered).toContain('Listed under `## Rules`; clean with `list_rules`/`remove_rule`.')
+    expect(rendered).toContain('Listed under `## Rules`; revise in place (`list_rules`/`update_rule`) or delete (`remove_rule`).')
     expect(rendered).toContain('listed under `## Skills`')
     expect(rendered).toContain('`get_skill`')
     expect(rendered).toContain('`list_skills`')
@@ -796,6 +797,10 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(searchHistory.description).toMatch(/extracted document text/i)
     expect(searchHistory.description).toMatch(/image descriptions/i)
     expect(searchHistory.description).toMatch(/compacted/i)
+
+    const updateRule = toolOf('update_rule')
+    expect(updateRule.description).toMatch(/in place/i)
+    expect(updateRule.description).toMatch(/list_rules/i)
 
     const removeRule = toolOf('remove_rule')
     expect(removeRule.description).toMatch(/forget/i)
@@ -1503,6 +1508,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'unpin_message',
       'add_rule',
       'list_rules',
+      'update_rule',
       'remove_rule',
       'list_skills',
       'get_skill',
@@ -2013,7 +2019,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
 
     const fake = createFakeBackend({
       onPrompt: async (_prompt, emit, sessionOptions) => {
-        for (const toolName of ['bot_search_history', 'bot_read_message', 'add_rule', 'list_rules', 'remove_rule', 'bash']) {
+        for (const toolName of ['bot_search_history', 'bot_read_message', 'add_rule', 'list_rules', 'update_rule', 'remove_rule', 'bash']) {
           const decision = await sessionOptions.beforeToolCall({
             toolCallId: `tc-${toolName}`,
             toolName,
@@ -2050,6 +2056,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     expect(decisions.find((d) => d.tool === 'bot_read_message')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'add_rule')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'list_rules')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'update_rule')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'remove_rule')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'bash')?.decision).toBeUndefined()
 
@@ -2057,6 +2064,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     expect(toolSummary('bot_read_message', { messageId: 42 })).toBe('#42')
     expect(toolSummary('add_rule', { content: 'Prefer pnpm' })).toBe('Prefer pnpm')
     expect(toolSummary('list_rules', {})).toBe('recent')
+    expect(toolSummary('update_rule', { id: 7, content: 'Prefer pnpm' })).toBe('#7: Prefer pnpm')
     expect(toolSummary('remove_rule', { id: 7 })).toBe('#7')
   })
 })
@@ -2120,10 +2128,62 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     const otherBotRule = db.addRule('rule-222222', { content: 'Other bot only rule', now: 4000 })
     db.verifyFtsIntegrity()
 
+    // In-place updateRule preserves id, createdAt, sourceMessageId, updates content/updatedAt/lastUsedAt + FTS,
+    // treats same normalized content as a no-op, and rejects collisions/cross-bot/invalid inputs.
+    const sameContentNoop = db.updateRule('rule-111111', {
+      id: first.rule.id,
+      content: '  USER PREFERS PNPM OVER NPM!!! ',
+      now: 3500,
+    })
+    expect(sameContentNoop).toEqual({
+      rule: deduped.rule,
+      updated: false,
+      pruned: 0,
+    })
+
+    expect(() =>
+      db.updateRule('rule-111111', {
+        id: first.rule.id,
+        content: 'architecture decision: use sqlite wal mode.',
+        now: 3600,
+      }),
+    ).toThrow(new RegExp(`#${decision.rule.id}`))
+    expect(() => db.updateRule('rule-111111', { id: otherBotRule.rule.id, content: 'Cross-bot', now: 3600 })).toThrow(
+      /not found/i,
+    )
+    expect(() => db.updateRule('rule-111111', { id: first.rule.id, content: '   ', now: 3600 })).toThrow(/empty/i)
+
+    const revised = db.updateRule('rule-111111', {
+      id: first.rule.id,
+      content: '  User prefers pnpm workspaces over npm  ',
+      now: 3800,
+    })
+    expect(revised.updated).toBe(true)
+    expect(revised.pruned).toBe(0)
+    expect(revised.rule).toMatchObject({
+      id: first.rule.id,
+      content: 'User prefers pnpm workspaces over npm',
+      sourceMessageId: 15,
+      createdAt: 1000,
+      updatedAt: 3800,
+      lastUsedAt: 3800,
+    })
+    expect(db.searchRules('rule-111111', { query: 'workspaces', now: 3850 })).toHaveLength(1)
+    expect(db.listRulesForAgentsMd('rule-111111')[0].id).toBe(first.rule.id)
+    db.verifyFtsIntegrity()
+
+    // Restore timestamp for tie-order check below by re-updating decision.
+    const decisionAfter = db.updateRule('rule-111111', {
+      id: decision.rule.id,
+      content: 'Architecture decision: use SQLite WAL mode with foreign keys',
+      now: 3900,
+    })
+    expect(decisionAfter.updated).toBe(true)
+
     // FTS search over rules + last_used_at refresh (for Rules panel recency & LRU pruning),
     // while listRulesForAgentsMd keeps stable updated_at DESC, id DESC order.
-    const tiedRuleA = db.addRule('rule-111111', { content: 'Tie timestamp rule A', now: 3000 })
-    const tiedRuleB = db.addRule('rule-111111', { content: 'Tie timestamp rule B', now: 3000 })
+    const tiedRuleA = db.addRule('rule-111111', { content: 'Tie timestamp rule A', now: 4000 })
+    const tiedRuleB = db.addRule('rule-111111', { content: 'Tie timestamp rule B', now: 4000 })
     const orderBeforeSearch = db.listRulesForAgentsMd('rule-111111').map((r) => r.id)
     expect(orderBeforeSearch).toEqual([tiedRuleB.rule.id, tiedRuleA.rule.id, decision.rule.id, first.rule.id])
 
@@ -2245,15 +2305,18 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       await fs.writeFile(target, content, 'utf8')
     }
     let turn = 0
+    let firstRuleId = 0
     let secondRuleId = 0
     const fake1 = createFakeBackend({
       onPrompt: async (_msg, emit, sessionOptions) => {
         turn++
         const addRule = sessionOptions.customTools?.find((t) => t.name === 'add_rule')
         const listRules = sessionOptions.customTools?.find((t) => t.name === 'list_rules')
+        const updateRule = sessionOptions.customTools?.find((t) => t.name === 'update_rule')
         const removeRule = sessionOptions.customTools?.find((t) => t.name === 'remove_rule')
         if (turn === 1) {
-          await addRule?.execute({ content: 'User timezone is Pacific/Auckland' })
+          const added1 = await addRule?.execute({ content: 'User timezone is Pacific/Auckland' })
+          firstRuleId = (added1?.details as { rule: { id: number } }).rule.id
           const added2 = await addRule?.execute({ content: 'Temporary formatting note' })
           secondRuleId = (added2?.details as { rule: { id: number } }).rule.id
           emit({ type: 'text', delta: 'Rules saved!' })
@@ -2261,10 +2324,22 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
           await listRules?.execute({ query: 'timezone' })
           emit({ type: 'text', delta: 'Listed rules.' })
         } else if (turn === 3) {
+          // Same-content update_rule is a no-op: no AGENTS.md rewrite or reorder.
+          await updateRule?.execute({ id: firstRuleId, content: '  user timezone is pacific/auckland. ' })
+          emit({ type: 'text', delta: 'Rule unchanged.' })
+        } else if (turn === 4) {
+          // Real update_rule revises in place and refreshes AGENTS.md.
+          await updateRule?.execute({ id: firstRuleId, content: 'User timezone is Pacific/Auckland (NZDT)' })
+          emit({ type: 'text', delta: 'Updated timezone rule.' })
+        } else if (turn === 5) {
           await removeRule?.execute({ id: secondRuleId })
           emit({ type: 'text', delta: 'Removed temporary rule.' })
-        } else if (turn === 4) {
+        } else if (turn === 6) {
           await addRule?.execute({ content: 'Saved during disk failure' })
+          await updateRule?.execute({
+            id: firstRuleId,
+            content: 'User timezone is Pacific/Auckland (updated during disk failure)',
+          })
           emit({ type: 'text', delta: 'Saved despite disk error.' })
         }
         emit({ type: 'message_end' })
@@ -2305,21 +2380,49 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     expect(writeCount).toBe(writesBeforeList)
     expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterAdd)
 
-    // Turn 3: remove_rule refreshes AGENTS.md without the deleted rule.
+    // Turn 3: same-content update_rule no-op MUST NOT rewrite AGENTS.md, broadcast, or reorder rules.
+    const writesBeforeNoop = writeCount
+    const broadcastsBeforeNoop = ruleBroadcasts.length
     const p3 = new Promise<void>((r) => settled1Waiters.push(r))
-    await mgr1.api.prompt(bot.id, 'Remove the temporary note')
+    await mgr1.api.prompt(bot.id, 'Re-save same timezone rule')
     await p3
+    expect(writeCount).toBe(writesBeforeNoop)
+    expect(ruleBroadcasts.length).toBe(broadcastsBeforeNoop)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterAdd)
+
+    // Turn 4: real update_rule revises in place, broadcasts knowledge, and refreshes AGENTS.md.
+    const p4 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Update timezone rule with NZDT')
+    await p4
+    expect(ruleBroadcasts.length).toBe(broadcastsBeforeNoop + 1)
+    const afterUpdate = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterUpdate).toContain('## Rules\n\n- User timezone is Pacific/Auckland (NZDT)\n- Temporary formatting note')
+    expect(afterUpdate).not.toContain('- User timezone is Pacific/Auckland\n')
+    expect((await mgr1.api.listRules(bot.id)).find((r) => r.id === firstRuleId)?.content).toBe(
+      'User timezone is Pacific/Auckland (NZDT)',
+    )
+
+    // Turn 5: remove_rule refreshes AGENTS.md without the deleted rule.
+    const p5 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Remove the temporary note')
+    await p5
     const afterRemove = await fs.readFile(agentsMdPath, 'utf8')
-    expect(afterRemove).toContain('## Rules\n\n- User timezone is Pacific/Auckland')
+    expect(afterRemove).toContain('## Rules\n\n- User timezone is Pacific/Auckland (NZDT)')
     expect(afterRemove).not.toContain('Temporary formatting note')
 
-    // Turn 4: best-effort write failure keeps new rule in SQLite and leaves old AGENTS.md intact.
+    // Turn 6: best-effort write failure on add_rule and update_rule keeps SQLite updates and leaves old AGENTS.md intact.
     failWrites = true
-    const p4 = new Promise<void>((r) => settled1Waiters.push(r))
-    await mgr1.api.prompt(bot.id, 'Save rule while disk fails')
-    await p4
+    const p6 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Save and update rule while disk fails')
+    await p6
     expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterRemove)
-    expect((await mgr1.api.listRules(bot.id)).some((r) => r.content === 'Saved during disk failure')).toBe(true)
+    const rulesAfterFailure = await mgr1.api.listRules(bot.id)
+    expect(rulesAfterFailure.some((r) => r.content === 'Saved during disk failure')).toBe(true)
+    expect(
+      rulesAfterFailure.some(
+        (r) => r.id === firstRuleId && r.content === 'User timezone is Pacific/Auckland (updated during disk failure)',
+      ),
+    ).toBe(true)
     failWrites = false
     mgr1.shutdown()
 
@@ -2344,11 +2447,11 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
 
     const afterRestartAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
     expect(afterRestartAgentsMd).toContain('- Saved during disk failure')
-    expect(afterRestartAgentsMd).toContain('- User timezone is Pacific/Auckland')
+    expect(afterRestartAgentsMd).toContain('- User timezone is Pacific/Auckland (updated during disk failure)')
 
-    const p5 = new Promise<void>((r) => settled2Waiters.push(r))
+    const p7 = new Promise<void>((r) => settled2Waiters.push(r))
     await mgr2.api.prompt(bot.id, 'What timezone am I in?')
-    await p5
+    await p7
 
     expect(fake2.createdSessions[0].personaPrompt).toBe('')
     expect(fake2.createdSessions[0].personaPrompt).not.toContain('## Rules')
