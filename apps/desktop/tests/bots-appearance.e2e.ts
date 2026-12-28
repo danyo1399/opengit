@@ -1,10 +1,11 @@
 import { promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, test } from 'vitest'
 import { BOT_AVATAR_COLORS, BOT_AVATAR_EMOJIS } from '../src/shared/bots'
-import { launchApp, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -214,5 +215,172 @@ describe('Bots customizable appearance E2E (desktop)', () => {
     const photoAfter = page.locator('[data-testid="bot-row"]').filter({ hasText: 'Photo Bot' }).getByTestId('bot-avatar')
     expect(await photoAfter.getAttribute('data-avatar-kind')).toBe('emoji')
     expect(await photoAfter.getAttribute('data-avatar-color')).toBe('amber')
+  }, 120_000)
+
+  test('assigns distinct avatar color+emoji combinations when a parent bot creates multiple sub-bots in one turn and displays them in the Channel roster', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-concurrent-avatars-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let emittedBatch = false
+    const server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'stand-in', object: 'model' }] }))
+          return
+        }
+        const parsed = JSON.parse(raw) as {
+          messages?: Array<{ role?: string; content?: unknown }>
+          stream?: boolean
+        }
+        const msgs = parsed.messages ?? []
+        const hasToolResult = msgs.some((m) => m.role === 'tool')
+        if (parsed.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!hasToolResult && !emittedBatch) {
+            emittedBatch = true
+            const workers = [
+              { id: 'call-sub-1', name: 'Worker Alpha', about: 'Handles alpha tasks.' },
+              { id: 'call-sub-2', name: 'Worker Beta', about: 'Handles beta tasks.' },
+              { id: 'call-sub-3', name: 'Worker Gamma', about: 'Handles gamma tasks.' },
+              { id: 'call-sub-4', name: 'Worker Delta', about: 'Handles delta tasks.' },
+            ]
+            const chunks = workers.map(
+              (worker, index) =>
+                `data: ${JSON.stringify({
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        ...(index === 0 ? { role: 'assistant' } : {}),
+                        tool_calls: [
+                          {
+                            index,
+                            id: worker.id,
+                            type: 'function',
+                            function: {
+                              name: 'create_bot',
+                              arguments: JSON.stringify({ name: worker.name, about: worker.about }),
+                            },
+                          },
+                        ],
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                })}\n\n`,
+            )
+            chunks.push(
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            )
+            res.end(chunks.join(''))
+            return
+          }
+          res.end(
+            [
+              `data: ${JSON.stringify({
+                choices: [{ index: 0, delta: { role: 'assistant', content: 'All four sub-bots are ready.' }, finish_reason: null }],
+              })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'stand-in',
+            choices: [{ message: { role: 'assistant', content: 'All four sub-bots are ready.' }, finish_reason: 'stop' }],
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const { port } = server.address() as { port: number }
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.()
+          server.close(() => resolve())
+        }),
+    )
+
+    app = await launchApp({ userDataDir })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    await configureAi(page, `http://127.0.0.1:${port}/v1`, 'stand-in', 'openai', AI_KEY)
+
+    // Create top-level parent bot and open it in the Bots pane.
+    const leadRes = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [{ name: 'Squad Lead', about: 'Coordinates sub-bots.' }]),
+    )) as { ok: boolean; value: { id: string; avatarColor: string; avatarEmoji: string } }
+    expect(leadRes.ok).toBe(true)
+
+    await page.getByTestId('welcome-bots').click()
+    await page.getByTestId('bots-pane').waitFor()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadRes.value.id}"]`).click()
+    await page.getByTestId('bot-chat-title').getByText('Squad Lead').waitFor()
+
+    // Trigger a single parent turn that creates 4 sub-bots via create_bot tool calls.
+    await page.getByTestId('bot-input').fill('Create four specialist sub-bots right now.')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All four sub-bots are ready.' }).waitFor({
+      timeout: 20_000,
+    })
+
+    // Also fire 4 concurrent IPC bots.create calls in parallel to verify UI/API lock serialization end-to-end.
+    const concurrentIpc = (await page.evaluate(() =>
+      Promise.all([
+        window.opengit.invoke('bots.create', [{ name: 'Peer One', about: 'Concurrent IPC 1' }]),
+        window.opengit.invoke('bots.create', [{ name: 'Peer Two', about: 'Concurrent IPC 2' }]),
+        window.opengit.invoke('bots.create', [{ name: 'Peer Three', about: 'Concurrent IPC 3' }]),
+        window.opengit.invoke('bots.create', [{ name: 'Peer Four', about: 'Concurrent IPC 4' }]),
+      ]),
+    )) as Array<{ ok: boolean; value: { id: string; avatarColor: string; avatarEmoji: string } }>
+    expect(concurrentIpc.every((r) => r.ok)).toBe(true)
+
+    // Verify persisted avatar fields across all 9 bots (lead + 4 sub-bots + 4 concurrent peers) are distinct.
+    const listRes = (await page.evaluate(() => window.opengit.invoke('bots.list', []))) as {
+      ok: boolean
+      value: { bots: Array<{ id: string; name: string; parentBotId: string | null; avatarColor: string; avatarEmoji: string }> }
+    }
+    expect(listRes.ok).toBe(true)
+    const allBots = listRes.value.bots
+    expect(allBots).toHaveLength(9)
+    const persistedCombos = allBots.map((b) => `${b.avatarColor}:${b.avatarEmoji}`)
+    expect(new Set(persistedCombos).size).toBe(9)
+    expect(new Set(allBots.map((b) => b.avatarColor)).size).toBe(9)
+    expect(new Set(allBots.map((b) => b.avatarEmoji)).size).toBe(9)
+
+    // Open Squad Lead's Channel sub-view and verify the participant roster renders 5 visually distinct avatars.
+    await page.getByTestId('bot-channel-toggle').click()
+    await page.getByTestId('bot-channel-view').waitFor()
+    const roster = page.getByTestId('bot-channel-participants')
+    await expect.poll(() => roster.getByTestId('bot-channel-participant').count()).toBe(5)
+
+    const participantCount = await roster.getByTestId('bot-channel-participant').count()
+    const uiCombos: string[] = []
+    const uiColors: string[] = []
+    const uiEmojis: string[] = []
+    for (let i = 0; i < participantCount; i++) {
+      const row = roster.getByTestId('bot-channel-participant').nth(i)
+      const avatar = row.getByTestId('bot-avatar')
+      const color = (await avatar.getAttribute('data-avatar-color')) ?? ''
+      const emoji = (await avatar.textContent())?.trim() ?? ''
+      expect(color.length).toBeGreaterThan(0)
+      expect(emoji.length).toBeGreaterThan(0)
+      uiColors.push(color)
+      uiEmojis.push(emoji)
+      uiCombos.push(`${color}:${emoji}`)
+    }
+    expect(new Set(uiCombos).size).toBe(5)
+    expect(new Set(uiColors).size).toBe(5)
+    expect(new Set(uiEmojis).size).toBe(5)
   }, 120_000)
 })

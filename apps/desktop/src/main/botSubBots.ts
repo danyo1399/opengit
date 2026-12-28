@@ -726,7 +726,7 @@ export type CreateSubBotResult =
     }
   | {
       ok: false
-      code: 'invalid_args' | 'not_found' | 'depth_cap' | 'error'
+      code: 'invalid_args' | 'not_found' | 'depth_cap' | 'aborted' | 'error'
       reason: string
     }
 
@@ -807,6 +807,7 @@ export interface CreateSubBotToolsOptions {
     cliReasoningEffort?: string | null
     model?: AiModelRef | null
     reasoningEffort?: AiReasoningEffort | null
+    signal?: AbortSignal
   }) => Promise<CreateSubBotResult>
   updateBot?: (input: UpdateBotFromToolInput) => Promise<UpdateBotFromToolResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
@@ -981,11 +982,17 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         cliReasoningEffort: backendCheck.cliReasoningEffort,
         model: piModel,
         reasoningEffort: piReasoningEffort,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
       if (!result.ok) {
         return {
           text: result.reason,
-          details: { created: false, code: result.code, reason: result.reason },
+          details: {
+            created: false,
+            ...(result.code === 'aborted' ? { aborted: true } : {}),
+            code: result.code,
+            reason: result.reason,
+          },
           isError: true,
         }
       }

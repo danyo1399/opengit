@@ -4,10 +4,11 @@ import path from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it } from 'vitest'
-import type { AgentModelInfo } from '../src/shared/agentChat'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   BOT_AVATAR_COLORS,
+  BOT_AVATAR_COLOR_IDS,
   BOT_AVATAR_EMOJIS,
   BOT_AVATAR_MAX_BYTES,
   botAvatarMediaUrl,
@@ -16,6 +17,7 @@ import {
   fallbackBotAvatarEmoji,
   legacyBotAvatarColorId,
   normalizeBotAvatarFields,
+  parseBotAgentsMd,
   pickNextBotAvatarDefaults,
   segmentGraphemes,
   validateBotAvatarEmoji,
@@ -23,11 +25,17 @@ import {
   type BotSummary,
 } from '../src/shared/bots'
 import { sanitizeBotSummaryForWeb } from '../src/shared/remoteWeb'
-import type { AiBackend } from '../src/main/aiBackend'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  CreateChatSessionOptions,
+} from '../src/main/aiBackend'
 import { botAvatarDir, processBotAvatarImage, resolveBotAvatarImageFile } from '../src/main/botAvatar'
 import { BotMediaRegistry, handleBotMediaRequest, probeImageDimensions } from '../src/main/botMedia'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
+import { createLockService, lockKey, type LockServiceEvent } from '../src/main/lockService'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
 import { BotAvatar } from '../src/renderer/src/components/bots/BotAvatar'
@@ -265,6 +273,88 @@ describe('shared bot appearance helpers', () => {
     const eleventh = pickNextBotAvatarDefaults(existing)
     expect(eleventh.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
     expect(assignedEmojis).not.toContain(eleventh.avatarEmoji)
+  })
+
+  it('produces all 400 unique color×emoji combinations until exhausted, then wraps deterministically by least-used combination', () => {
+    const totalCombos = BOT_AVATAR_COLORS.length * BOT_AVATAR_EMOJIS.length
+    expect(totalCombos).toBe(400)
+
+    const existing: Array<{ avatarColor: string; avatarEmoji: string }> = []
+    const seen = new Set<string>()
+    for (let i = 0; i < totalCombos; i++) {
+      const next = pickNextBotAvatarDefaults(existing)
+      const comboKey = `${next.avatarColor}:${next.avatarEmoji}`
+      expect(seen.has(comboKey), `combo #${i + 1} (${comboKey}) should not repeat before exhaustion`).toBe(false)
+      seen.add(comboKey)
+      existing.push(next)
+    }
+    expect(seen.size).toBe(totalCombos)
+
+    // 401st bot repeats deterministically starting from the first palette color and curated emoji.
+    const next401 = pickNextBotAvatarDefaults(existing)
+    expect(next401).toEqual({
+      avatarColor: BOT_AVATAR_COLORS[0].id,
+      avatarEmoji: BOT_AVATAR_EMOJIS[0],
+    })
+    existing.push(next401)
+
+    // 402nd bot spreads to the next least-used color+emoji combination rather than repeating color/emoji.
+    const next402 = pickNextBotAvatarDefaults(existing)
+    expect(next402).toEqual({
+      avatarColor: BOT_AVATAR_COLORS[1].id,
+      avatarEmoji: BOT_AVATAR_EMOJIS[1],
+    })
+
+    // Deterministic output for identical input multisets regardless of ordering.
+    const reversed = [...existing].reverse()
+    expect(pickNextBotAvatarDefaults(reversed)).toEqual(next402)
+  })
+
+  it('avoids duplicate exact combinations under imbalanced marginals when an unused combination still exists', () => {
+    // Construct an imbalanced profile where green and 🤖 each appear once (together as green:🤖),
+    // while every other color and every other curated emoji appears at least twice — so independent
+    // marginal counting would pick (green, 🤖) again even though unused combos like (green, 🧠) exist.
+    const existing: Array<{ avatarColor: string; avatarEmoji: string }> = [
+      { avatarColor: BOT_AVATAR_COLOR_IDS[0], avatarEmoji: BOT_AVATAR_EMOJIS[0] },
+    ]
+    for (let e = 1; e < BOT_AVATAR_EMOJIS.length; e++) {
+      const c1 = BOT_AVATAR_COLOR_IDS[1 + ((e - 1) % (BOT_AVATAR_COLOR_IDS.length - 1))]
+      const c2 = BOT_AVATAR_COLOR_IDS[1 + (e % (BOT_AVATAR_COLOR_IDS.length - 1))]
+      existing.push({ avatarColor: c1, avatarEmoji: BOT_AVATAR_EMOJIS[e] })
+      existing.push({ avatarColor: c2, avatarEmoji: BOT_AVATAR_EMOJIS[e] })
+    }
+
+    const picked = pickNextBotAvatarDefaults(existing)
+    const usedSet = new Set(existing.map((b) => `${b.avatarColor}:${b.avatarEmoji}`))
+    expect(`${picked.avatarColor}:${picked.avatarEmoji}`).not.toBe(
+      `${BOT_AVATAR_COLOR_IDS[0]}:${BOT_AVATAR_EMOJIS[0]}`,
+    )
+    expect(usedSet.has(`${picked.avatarColor}:${picked.avatarEmoji}`)).toBe(false)
+    // Should still prefer the least-used color (green) paired with an unused combination.
+    expect(picked.avatarColor).toBe(BOT_AVATAR_COLOR_IDS[0])
+  })
+
+  it('counts retained color and emoji of custom-image bots and handles custom non-curated emojis', () => {
+    const existing = [
+      {
+        avatarKind: 'image' as const,
+        avatarColor: BOT_AVATAR_COLORS[0].id,
+        avatarEmoji: BOT_AVATAR_EMOJIS[0],
+        avatarImageVersion: 'abcdef0123456789abcdef01',
+      },
+      {
+        avatarKind: 'emoji' as const,
+        avatarColor: BOT_AVATAR_COLORS[1].id,
+        avatarEmoji: '🦖', // custom non-curated emoji
+        avatarImageVersion: null,
+      },
+    ]
+
+    const picked = pickNextBotAvatarDefaults(existing)
+    // Color skips green (custom-image bot) and amber (custom-emoji bot) -> purple.
+    expect(picked.avatarColor).toBe(BOT_AVATAR_COLORS[2].id)
+    // Emoji skips 🤖 (retained by custom-image bot) -> 🧠.
+    expect(picked.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[1])
   })
 
   it('validates client image files before upload', () => {
@@ -744,5 +834,476 @@ describe('desktop BotAvatar and BotAppearancePicker rendering', () => {
     expect(imagePickerHtml).toContain('data-testid="bot-avatar-remove-btn"')
     expect(imagePickerHtml).toContain('data-avatar-kind="image"')
     expect(imagePickerHtml).toContain('data-avatar-color="amber"')
+  })
+})
+
+function createConcurrentToolBackend(options: {
+  onPrompt: (ctx: {
+    sessionId: string
+    message: string
+    callTool: (
+      toolName: string,
+      args: Record<string, unknown>,
+      opts?: { toolCallId?: string; signal?: AbortSignal },
+    ) => Promise<{ text: string; details?: unknown; isError?: boolean }>
+    emit: (event: AgentChatSessionEvent) => void
+  }) => Promise<void>
+  onListModels?: () => Promise<AgentModelInfo[]>
+}): AiBackend {
+  let seq = 0
+  return {
+    async listCatalogProviders() {
+      return []
+    },
+    async listAvailableModels() {
+      return options.onListModels ? options.onListModels() : [TEST_MODEL]
+    },
+    async listChatModels() {
+      return options.onListModels ? options.onListModels() : [TEST_MODEL]
+    },
+    async resolveModel() {
+      return TEST_MODEL
+    },
+    async complete() {
+      throw new Error('not implemented')
+    },
+    async runReadOnlyTask() {
+      throw new Error('not implemented')
+    },
+    async syncSettings() {},
+    async createChatSession(sessionOptions: CreateChatSessionOptions) {
+      const sessionId = sessionOptions.sessionId ?? 'session'
+      let streaming = false
+      const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+      const emit = (event: AgentChatSessionEvent) => {
+        for (const l of listeners) l(event)
+      }
+      const sessionFile = sessionOptions.sessionFile
+      if (sessionFile && !existsSync(sessionFile)) {
+        await fs.mkdir(path.dirname(sessionFile), { recursive: true })
+        await fs.writeFile(sessionFile, '', 'utf8')
+      }
+      const callTool = async (
+        toolName: string,
+        args: Record<string, unknown>,
+        opts?: { toolCallId?: string; signal?: AbortSignal },
+      ) => {
+        const toolCallId = opts?.toolCallId ?? `tc-${++seq}`
+        const decision = await sessionOptions.beforeToolCall({ toolCallId, toolName, input: args })
+        if (decision?.block) {
+          return { text: decision.reason, isError: true }
+        }
+        const tool = (sessionOptions.toolSet?.customTools ?? sessionOptions.customTools ?? []).find(
+          (item) => item.name === toolName,
+        )
+        if (!tool) throw new Error(`Tool ${toolName} not registered`)
+        emit({ type: 'tool_start', id: toolCallId, name: toolName, summary: toolSummary(toolName, args) })
+        const res = await tool.execute(args, opts?.signal)
+        emit({ type: 'tool_end', id: toolCallId, isError: Boolean(res.isError), output: res.text })
+        return { text: res.text, details: res.details, isError: Boolean(res.isError) }
+      }
+      const handle: AgentChatSessionHandle = {
+        get model() {
+          return TEST_MODEL
+        },
+        get isStreaming() {
+          return streaming
+        },
+        get sessionFile() {
+          return sessionFile
+        },
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        async prepareAttachments() {
+          return { text: '', images: [], shown: [] }
+        },
+        async prompt(message) {
+          streaming = true
+          try {
+            await options.onPrompt({ sessionId, message, callTool, emit })
+          } finally {
+            streaming = false
+          }
+        },
+        async steer() {},
+        async abort() {},
+        async setModel() {
+          return TEST_MODEL
+        },
+        async syncModel() {},
+        setPersonaPrompt() {},
+        dispose() {},
+      }
+      return handle
+    },
+    shutdown() {},
+  }
+}
+
+describe('concurrent bot creation serialization via shared LockService (#189)', () => {
+  it('serializes Promise.all Bots API creates via lockKey("bots.create") with distinct combinations and zero leftover locks', async () => {
+    const dir = await makeTempDir('opengit-avatar-concurrent-api-')
+    const events: LockServiceEvent[] = []
+    const locks = createLockService({ onEvent: (ev) => events.push(ev) })
+    cleanups.push(() => locks.dispose())
+
+    const service = createBotsApi({
+      backend: makeStubBackend(),
+      dataDir: () => dir,
+      locks,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => service.shutdown())
+    await service.ready
+
+    const count = 12
+    const created = await Promise.all(
+      Array.from({ length: count }, (_, i) =>
+        service.api.create({ name: `Worker ${i + 1}`, about: `Concurrent bot ${i + 1}` }),
+      ),
+    )
+
+    expect(created).toHaveLength(count)
+    const combos = created.map((b) => `${b.avatarColor}:${b.avatarEmoji}`)
+    expect(new Set(combos).size).toBe(count)
+    // First 10 created bots must cover all 10 distinct colors and 10 distinct emojis (no duplicate pairs).
+    expect(new Set(created.map((b) => b.avatarColor)).size).toBe(BOT_AVATAR_COLORS.length)
+    expect(new Set(created.map((b) => b.avatarEmoji)).size).toBe(count)
+
+    // Verify AGENTS.md and home directory exist for every concurrently created bot.
+    for (const bot of created) {
+      const agentsMdPath = path.join(bot.homeDir, 'AGENTS.md')
+      expect(existsSync(agentsMdPath)).toBe(true)
+      const parsed = parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))
+      expect(parsed.name).toBe(bot.name)
+    }
+
+    // Shared LockService serialized creation under canonical lockKey('bots.create') and released cleanly.
+    const createKey = lockKey('bots.create')
+    expect(events.filter((e) => e.type === 'acquire' && e.key === createKey)).toHaveLength(count)
+    expect(events.some((e) => e.type === 'wait' && e.key === createKey)).toBe(true)
+    const diag = locks.getDiagnostics({ namespace: 'bots.create' })
+    expect(diag.activeKeyCount).toBe(0)
+    expect(diag.totalWaiting).toBe(0)
+  })
+
+  it('serializes parallel create_bot tool calls in one turn (with async model yields outside lock) and yields distinct sub-bot avatars', async () => {
+    const dir = await makeTempDir('opengit-avatar-concurrent-tool-')
+    const locks = createLockService()
+    cleanups.push(() => locks.dispose())
+
+    let modelResolveCountWhileLocked = 0
+    let toolResults: Array<{ text: string; isError?: boolean }> = []
+    let turnDoneResolve!: () => void
+    const turnDone = new Promise<void>((resolve) => {
+      turnDoneResolve = resolve
+    })
+
+    const backend = createConcurrentToolBackend({
+      onListModels: async () => {
+        if (locks.getDiagnostics({ namespace: 'bots.create' }).keys.some((k) => k.label === 'external-hold')) {
+          modelResolveCountWhileLocked++
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        return [TEST_MODEL]
+      },
+      onPrompt: async ({ callTool, emit }) => {
+        // Hold bots.create briefly to prove model resolution runs outside the lock
+        // while all 4 concurrent create_bot calls enter creation and serialize cleanly.
+        const externalHold = await locks.acquire(lockKey('bots.create'), { label: 'external-hold' })
+        const pending = Promise.all([
+          callTool('create_bot', { name: 'Sub Alpha', about: 'First sub-bot', model: 'standin/stand-in' }),
+          callTool('create_bot', { name: 'Sub Beta', about: 'Second sub-bot', model: 'standin/stand-in' }),
+          callTool('create_bot', { name: 'Sub Gamma', about: 'Third sub-bot', model: 'standin/stand-in' }),
+          callTool('create_bot', { name: 'Sub Delta', about: 'Fourth sub-bot', model: 'standin/stand-in' }),
+        ])
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        externalHold.release()
+        toolResults = await pending
+        emit({ type: 'text', delta: 'Created all four sub-bots.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+        turnDoneResolve()
+      },
+    })
+
+    const service = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      locks,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => service.shutdown())
+    await service.ready
+
+    const parent = await service.api.create({ name: 'Parent Lead', about: 'Coordinates workers' })
+    await service.api.prompt(parent.id, 'Create four sub-bots in parallel')
+    await turnDone
+
+    expect(toolResults).toHaveLength(4)
+    expect(toolResults.every((r) => !r.isError)).toBe(true)
+    // All 4 model resolutions ran concurrently BEFORE waiting on the held bots.create lock.
+    expect(modelResolveCountWhileLocked).toBeGreaterThanOrEqual(4)
+
+    const { bots } = await service.api.list()
+    expect(bots).toHaveLength(5)
+    const subBots = bots.filter((b) => b.parentBotId === parent.id)
+    expect(subBots).toHaveLength(4)
+
+    // Parent + all 4 parallel sub-bots must have 5 distinct colors, 5 distinct emojis, and 5 distinct combinations.
+    expect(new Set(bots.map((b) => `${b.avatarColor}:${b.avatarEmoji}`)).size).toBe(5)
+    expect(new Set(bots.map((b) => b.avatarColor)).size).toBe(5)
+    expect(new Set(bots.map((b) => b.avatarEmoji)).size).toBe(5)
+
+    // Channel must contain all 4 bot.joined events for the 4 sub-bots.
+    const channel = await service.api.getChannel(parent.id)
+    const joinedIds = new Set(
+      channel.events.filter((ev) => ev.type === 'bot.joined').map((ev) => ev.payload.botId),
+    )
+    for (const sub of subBots) {
+      expect(joinedIds.has(sub.id)).toBe(true)
+    }
+
+    expect(locks.getDiagnostics().activeKeyCount).toBe(0)
+  })
+
+  it('serializes mixed concurrent UI/API top-level, API sub-bot, and create_bot tool creations through one lock', async () => {
+    const dir = await makeTempDir('opengit-avatar-mixed-concurrent-')
+    const locks = createLockService()
+    cleanups.push(() => locks.dispose())
+
+    let releaseToolCalls!: () => void
+    const toolGate = new Promise<void>((resolve) => {
+      releaseToolCalls = resolve
+    })
+    let toolStartedResolve!: () => void
+    const toolStarted = new Promise<void>((resolve) => {
+      toolStartedResolve = resolve
+    })
+    let toolDoneResolve!: () => void
+    const toolDone = new Promise<void>((resolve) => {
+      toolDoneResolve = resolve
+    })
+
+    const backend = createConcurrentToolBackend({
+      onPrompt: async ({ callTool, emit }) => {
+        toolStartedResolve()
+        await toolGate
+        const results = await Promise.all([
+          callTool('create_bot', { name: 'Tool Sub 1', about: 'Tool child 1' }),
+          callTool('create_bot', { name: 'Tool Sub 2', about: 'Tool child 2' }),
+        ])
+        expect(results.every((r) => !r.isError)).toBe(true)
+        emit({ type: 'text', delta: 'Done.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+        toolDoneResolve()
+      },
+    })
+
+    const service = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      locks,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => service.shutdown())
+    await service.ready
+
+    const parent = await service.api.create({ name: 'Root', about: 'Root bot' })
+    const sendPromise = service.api.prompt(parent.id, 'Spawn two tool sub-bots')
+    await toolStarted
+
+    // Release tool sub-bot creates concurrently with top-level API creates and API sub-bot creates.
+    releaseToolCalls()
+    const [apiTop1, apiTop2, apiSub1, apiSub2] = await Promise.all([
+      service.api.create({ name: 'Top API 1', about: 'Top 1' }),
+      service.api.create({ name: 'Top API 2', about: 'Top 2' }),
+      service.api.create({ name: 'API Sub 1', about: 'Sub 1', parentBotId: parent.id }),
+      service.api.create({ name: 'API Sub 2', about: 'Sub 2', parentBotId: parent.id }),
+      toolDone,
+      sendPromise,
+    ])
+
+    expect([apiTop1, apiTop2, apiSub1, apiSub2]).toHaveLength(4)
+    const { bots } = await service.api.list()
+    expect(bots).toHaveLength(7) // Root + 2 API top + 2 API sub + 2 tool sub
+    expect(new Set(bots.map((b) => `${b.avatarColor}:${b.avatarEmoji}`)).size).toBe(7)
+    expect(new Set(bots.map((b) => b.avatarColor)).size).toBe(7)
+    expect(new Set(bots.map((b) => b.avatarEmoji)).size).toBe(7)
+    expect(locks.getDiagnostics().activeKeyCount).toBe(0)
+  })
+
+  it('isolates creation locks across independent profiles so profile A never blocks profile B', async () => {
+    const dirA = await makeTempDir('opengit-avatar-iso-a-')
+    const dirB = await makeTempDir('opengit-avatar-iso-b-')
+    const locksA = createLockService()
+    const locksB = createLockService()
+    cleanups.push(() => locksA.dispose())
+    cleanups.push(() => locksB.dispose())
+
+    const serviceA = createBotsApi({
+      backend: makeStubBackend(),
+      dataDir: () => dirA,
+      locks: locksA,
+      emitEvent: () => {},
+    })
+    const serviceB = createBotsApi({
+      backend: makeStubBackend(),
+      dataDir: () => dirB,
+      locks: locksB,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => serviceA.shutdown())
+    cleanups.push(() => serviceB.shutdown())
+    await Promise.all([serviceA.ready, serviceB.ready])
+
+    // Hold Profile A's bots.create lock.
+    const handleA = await locksA.acquire(lockKey('bots.create'), { label: 'test-hold-A' })
+    let resolvedA = false
+    const createAPromise = serviceA.api.create({ name: 'Profile A Bot', about: 'Blocked on A' }).then((b) => {
+      resolvedA = true
+      return b
+    })
+
+    // Profile B must create bots freely while Profile A's creation lock is held.
+    const [b1, b2] = await Promise.all([
+      serviceB.api.create({ name: 'Profile B Bot 1', about: 'Independent' }),
+      serviceB.api.create({ name: 'Profile B Bot 2', about: 'Independent' }),
+    ])
+    expect(resolvedA).toBe(false)
+    expect(`${b1.avatarColor}:${b1.avatarEmoji}`).not.toBe(`${b2.avatarColor}:${b2.avatarEmoji}`)
+
+    // Releasing Profile A's lock lets Profile A's queued create finish cleanly.
+    handleA.release()
+    const a1 = await createAPromise
+    expect(a1.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
+    expect(a1.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[0])
+    expect(locksA.getDiagnostics().activeKeyCount).toBe(0)
+    expect(locksB.getDiagnostics().activeKeyCount).toBe(0)
+  })
+
+  it('releases locks and cleans partial state on validation, DB, FS, and aborted failures without skipping or duplicating combinations', async () => {
+    const dir = await makeTempDir('opengit-avatar-failures-')
+    const locks = createLockService()
+    cleanups.push(() => locks.dispose())
+
+    let abortedToolResult: { text: string; details?: unknown; isError?: boolean } | null = null
+    let abortTurnDone!: () => void
+    const abortTurnPromise = new Promise<void>((resolve) => {
+      abortTurnDone = resolve
+    })
+
+    const backend = createConcurrentToolBackend({
+      onPrompt: async ({ callTool, emit }) => {
+        const controller = new AbortController()
+        // Hold bots.create lock so create_bot queues, then abort while queued.
+        const hold = await locks.acquire(lockKey('bots.create'), { label: 'hold-for-abort' })
+        const pending = callTool(
+          'create_bot',
+          { name: 'Aborted Sub', about: 'Should abort before insert' },
+          { signal: controller.signal },
+        )
+        // Wait a microtask so create_bot reaches the lock wait queue.
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        controller.abort(new Error('user cancelled'))
+        abortedToolResult = await pending
+        hold.release()
+        emit({ type: 'text', delta: 'Aborted create_bot.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+        abortTurnDone()
+      },
+    })
+
+    const service = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      locks,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => service.shutdown())
+    await service.ready
+
+    // Bot #1 succeeds -> (color[0], emoji[0]).
+    const first = await service.api.create({ name: 'First Bot', about: 'Baseline' })
+    expect(first.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
+    expect(first.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[0])
+
+    // 1. Validation failures leave no held lock and do not advance defaults.
+    await expect(service.api.create({ name: '   ', about: '' })).rejects.toThrow()
+    await expect(
+      service.api.create({ name: 'Bad Color', about: '', avatarColor: 'invalid' as never }),
+    ).rejects.toThrow(/Invalid avatar color/i)
+    await expect(service.api.create({ name: 'Bad Emoji', about: '', avatarEmoji: 'not-one' })).rejects.toThrow(/emoji/i)
+    await expect(
+      service.api.create({ name: 'Missing Parent', about: '', parentBotId: 'bot-does-not-exist' }),
+    ).rejects.toThrow()
+    expect(locks.getDiagnostics().activeKeyCount).toBe(0)
+
+    // 2. DB insert failure cleans up partial homeDir/AGENTS.md and releases lock.
+    const botsRoot = path.join(dir, 'bots')
+    const dirsBeforeDbFail = (await fs.readdir(botsRoot)).sort()
+    const db = service.getDb()!
+    vi.spyOn(db, 'insertBot').mockImplementationOnce(() => {
+      throw new Error('Simulated SQLite insert failure')
+    })
+    await expect(service.api.create({ name: 'DB Fail Bot', about: '' })).rejects.toThrow(
+      'Simulated SQLite insert failure',
+    )
+    expect((await fs.readdir(botsRoot)).sort()).toEqual(dirsBeforeDbFail)
+    expect(locks.getDiagnostics().activeKeyCount).toBe(0)
+
+    // 3. FS failure during homeDir/AGENTS.md creation cleans up and releases lock.
+    const fsDir = await makeTempDir('opengit-avatar-fs-fail-')
+    const fsLocks = createLockService()
+    cleanups.push(() => fsLocks.dispose())
+    const fsService = createBotsApi({
+      backend: makeStubBackend(),
+      dataDir: () => fsDir,
+      locks: fsLocks,
+      emitEvent: () => {},
+    })
+    cleanups.push(() => fsService.shutdown())
+    await fsService.ready
+    // Block <fsDir>/bots with a regular file so fs.mkdir(homeDir, { recursive: true }) fails.
+    await fs.rm(path.join(fsDir, 'bots'), { recursive: true, force: true })
+    await fs.writeFile(path.join(fsDir, 'bots'), 'blocker', 'utf8')
+    await expect(fsService.api.create({ name: 'FS Fail Bot', about: '' })).rejects.toThrow()
+    expect(fsLocks.getDiagnostics().activeKeyCount).toBe(0)
+    // Remove blocker -> subsequent creation gets first default cleanly without skipping.
+    await fs.rm(path.join(fsDir, 'bots'), { force: true })
+    const fsRecovered = await fsService.api.create({ name: 'FS Recovered', about: '' })
+    expect(fsRecovered.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
+    expect(fsRecovered.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[0])
+
+    // 4. Aborted create_bot request cancels cleanly, inserts nothing, and leaves no held lock.
+    await service.api.prompt(first.id, 'Try aborted sub-bot')
+    await abortTurnPromise
+    expect(abortedToolResult).not.toBeNull()
+    expect(abortedToolResult!.isError).toBe(true)
+    expect(abortedToolResult!.text).toMatch(/aborted/i)
+    expect(locks.getDiagnostics().activeKeyCount).toBe(0)
+
+    // Verify tryAcquire succeeds immediately (no stuck lock).
+    const probe = locks.tryAcquire(lockKey('bots.create'))
+    expect(probe).not.toBeNull()
+    probe!.release()
+
+    // 5. Next successful creation receives the exact #2 default (color[1], emoji[1]) — no skip, no duplicate.
+    const second = await service.api.create({ name: 'Second Bot', about: 'After failures' })
+    expect(second.avatarColor).toBe(BOT_AVATAR_COLORS[1].id)
+    expect(second.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[1])
+
+    // 6. Partial explicit override keeps explicit field and auto-assigns the omitted field deterministically.
+    const partialOverride = await service.api.create({
+      name: 'Explicit Color Only',
+      about: 'Keeps explicit color',
+      avatarColor: BOT_AVATAR_COLORS[0].id,
+    })
+    expect(partialOverride.avatarColor).toBe(BOT_AVATAR_COLORS[0].id)
+    expect(partialOverride.avatarEmoji).toBe(BOT_AVATAR_EMOJIS[2])
   })
 })

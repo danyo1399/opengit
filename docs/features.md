@@ -275,8 +275,12 @@ unread/busy header indicators across top-level bots, degraded-database write gua
 bot also has persisted customizable **Bot appearance** (`avatar_kind`,
 `avatar_color`, `avatar_emoji`, and `avatar_image_version` in `bots.sqlite`
 schema v18): a shared accessible 10-color palette, a curated 40-emoji grid plus
-grapheme-validated custom single-emoji input, least-used color/emoji
-auto-assignment on creation (including `create_bot` sub-bots), deterministic v18
+grapheme-validated custom single-emoji input, deterministic least-used exact
+color+emoji combination auto-assignment on creation (balancing color/emoji
+marginals, exhausting all 400 combinations before wrapping, counting retained
+color/emoji on custom-image bots, and serializing concurrent UI/API and
+`create_bot` sub-bot creations through the shared profile-scoped main-process
+keyed lock service so parallel creations never duplicate defaults), deterministic v18
 backfill for existing bots, and normalized static PNG/JPEG/WebP custom avatar
 images up to 5 MB (validated, resized to ≤256px, metadata-stripped, stored
 versioned under `<botHome>/avatar/` outside SQLite and attachments with cleanup
@@ -355,7 +359,7 @@ view with row-click/keyboard/`View` navigation, Back list-state preservation,
 Edit-to-detail save flow, Remove confirmation, and full-height skill editor
 layout/overflow/scroll checks), `apps/desktop/tests/bots-skill-scripts.e2e.ts` (2 tests: bot-authored script + helper via `bot_attachment_add` → `add_skill(attachmentIds)` → `get_skill` → `run_skill_script` with literal argv and untouched originals, skill detail Script/runtime badges, Bots activity audit, user edit/detach and delete file cleanup; plus user UI create/edit/attach/detach skill script regression and read-only chat script blocking), `apps/desktop/tests/bots-pin.e2e.ts` (1 test),
 `apps/desktop/tests/bots-sections.e2e.ts` (desktop bot sections CRUD, reorder, collapse, drag/drop, context menu, sub-bot parenting, Pinned/Ungrouped behavior, and restart persistence),
-`apps/desktop/tests/bots-appearance.e2e.ts` (desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence),
+`apps/desktop/tests/bots-appearance.e2e.ts` (2 tests: desktop bot appearance auto-suggested defaults, curated/custom emoji validation, PNG upload/replace/remove, create-with-image failure fallback, cancel semantics, `opengit-media://avatar/...` serving, and restart persistence; plus concurrent multi-sub-bot creation in one turn and parallel IPC creates yielding visually distinct auto-assigned color+emoji combinations in the Channel roster),
 `apps/desktop/tests/bots-message-pins-search.e2e.ts` (1 test),
 `apps/desktop/tests/bots-ai-inspector.e2e.ts` (1 test, multi-step stand-in AI
 turn with request 1 triggered by user message and request 2 triggered by tool

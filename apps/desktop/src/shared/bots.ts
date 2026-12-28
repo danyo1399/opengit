@@ -972,51 +972,88 @@ export function normalizeBotAvatarFields(
   }
 }
 
+const BOT_AVATAR_COLOR_INDEX: ReadonlyMap<string, number> = new Map(
+  BOT_AVATAR_COLOR_IDS.map((id, idx) => [id, idx]),
+)
+
+const BOT_AVATAR_EMOJI_INDEX: ReadonlyMap<string, number> = new Map(
+  BOT_AVATAR_EMOJIS.map((emoji, idx) => [emoji, idx]),
+)
+
 /**
- * Pick the least-used palette color and least-used curated emoji across all existing bots
- * in the active profile (including sub-bots), preferring unused values with deterministic
- * palette/curated list order tie-breaking.
+ * Pick the least-used exact color+emoji combination from the shared palette × curated emoji set
+ * across all existing bots in the active profile (including sub-bots and custom-image bots'
+ * retained color/emoji).
+ *
+ * Selection minimizes:
+ * 1. Exact `(avatarColor, avatarEmoji)` combination usage (always preferring unused combinations),
+ * 2. Combined marginal usage (`colorCount + emojiCount`) so sequential creation spreads across
+ *    both colors and emojis rather than repeating one dimension,
+ * 3. Color marginal usage, then emoji marginal usage,
+ * 4. Deterministic palette order, then curated emoji order.
  */
 export function pickNextBotAvatarDefaults(
   existingBots: readonly { avatarColor?: string | null; avatarEmoji?: string | null }[],
 ): { avatarColor: BotAvatarColorId; avatarEmoji: string } {
-  const colorCounts = new Map<BotAvatarColorId, number>()
-  for (const id of BOT_AVATAR_COLOR_IDS) colorCounts.set(id, 0)
+  const colorLen = BOT_AVATAR_COLOR_IDS.length
+  const emojiLen = BOT_AVATAR_EMOJIS.length
+  const colorCounts = new Array<number>(colorLen).fill(0)
+  const emojiCounts = new Array<number>(emojiLen).fill(0)
+  const comboCounts = new Array<number>(colorLen * emojiLen).fill(0)
+
   for (const bot of existingBots) {
-    if (isValidBotAvatarColor(bot.avatarColor)) {
-      colorCounts.set(bot.avatarColor, (colorCounts.get(bot.avatarColor) ?? 0) + 1)
+    const colorIdx = typeof bot.avatarColor === 'string' ? BOT_AVATAR_COLOR_INDEX.get(bot.avatarColor) : undefined
+    const emojiIdx = typeof bot.avatarEmoji === 'string' ? BOT_AVATAR_EMOJI_INDEX.get(bot.avatarEmoji) : undefined
+    if (colorIdx !== undefined) {
+      colorCounts[colorIdx] += 1
+    }
+    if (emojiIdx !== undefined) {
+      emojiCounts[emojiIdx] += 1
+    }
+    if (colorIdx !== undefined && emojiIdx !== undefined) {
+      comboCounts[colorIdx * emojiLen + emojiIdx] += 1
     }
   }
-  let bestColor: BotAvatarColorId = BOT_AVATAR_COLOR_IDS[0]
+
+  let bestColorIdx = 0
+  let bestEmojiIdx = 0
+  let bestComboCount = Infinity
+  let bestMarginalSum = Infinity
   let bestColorCount = Infinity
-  for (const id of BOT_AVATAR_COLOR_IDS) {
-    const count = colorCounts.get(id) ?? 0
-    if (count < bestColorCount) {
-      bestColorCount = count
-      bestColor = id
-      if (count === 0) break
-    }
-  }
-
-  const emojiCounts = new Map<string, number>()
-  for (const emoji of BOT_AVATAR_EMOJIS) emojiCounts.set(emoji, 0)
-  for (const bot of existingBots) {
-    if (typeof bot.avatarEmoji === 'string' && emojiCounts.has(bot.avatarEmoji)) {
-      emojiCounts.set(bot.avatarEmoji, (emojiCounts.get(bot.avatarEmoji) ?? 0) + 1)
-    }
-  }
-  let bestEmoji: string = BOT_AVATAR_EMOJIS[0]
   let bestEmojiCount = Infinity
-  for (const emoji of BOT_AVATAR_EMOJIS) {
-    const count = emojiCounts.get(emoji) ?? 0
-    if (count < bestEmojiCount) {
-      bestEmojiCount = count
-      bestEmoji = emoji
-      if (count === 0) break
+
+  outer: for (let c = 0; c < colorLen; c++) {
+    const colorCount = colorCounts[c]
+    const rowOffset = c * emojiLen
+    for (let e = 0; e < emojiLen; e++) {
+      const comboCount = comboCounts[rowOffset + e]
+      if (comboCount > bestComboCount) continue
+
+      const emojiCount = emojiCounts[e]
+      const marginalSum = colorCount + emojiCount
+      if (
+        comboCount < bestComboCount ||
+        marginalSum < bestMarginalSum ||
+        (marginalSum === bestMarginalSum &&
+          (colorCount < bestColorCount || (colorCount === bestColorCount && emojiCount < bestEmojiCount)))
+      ) {
+        bestComboCount = comboCount
+        bestMarginalSum = marginalSum
+        bestColorCount = colorCount
+        bestEmojiCount = emojiCount
+        bestColorIdx = c
+        bestEmojiIdx = e
+        if (comboCount === 0 && marginalSum === 0) {
+          break outer
+        }
+      }
     }
   }
 
-  return { avatarColor: bestColor, avatarEmoji: bestEmoji }
+  return {
+    avatarColor: BOT_AVATAR_COLOR_IDS[bestColorIdx],
+    avatarEmoji: BOT_AVATAR_EMOJIS[bestEmojiIdx],
+  }
 }
 
 const AVATAR_ALLOWED_EXTS: ReadonlySet<string> = new Set(['.png', '.jpg', '.jpeg', '.webp'])

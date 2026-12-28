@@ -321,7 +321,7 @@ import { logger } from './log'
 import { redact } from './logFile'
 import type { McpService } from './mcp'
 import type { EventPublisher } from './events'
-import { createLockService, type LockService } from './lockService'
+import { createLockService, LockAbortedError, lockKey, type LockService } from './lockService'
 import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
 import { createQueuesService, type QueueConsumeContext, type QueueConsumerHandle, type QueuesService } from './queues'
 import { broadcast } from './rpc'
@@ -6424,8 +6424,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { ok: true, model: { provider: foundById.provider, id: foundById.id } }
   }
 
-  async function createBotRecord(input: CreateBotInput): Promise<BotSummary> {
-    const store = ensureDb()
+  const BOTS_CREATE_LOCK_KEY = lockKey('bots.create')
+
+  async function createBotRecord(
+    input: CreateBotInput,
+    internalOptions?: { signal?: AbortSignal; lockLabel?: string },
+  ): Promise<BotSummary> {
+    ensureDb()
+    const signal = internalOptions?.signal
+    if (signal?.aborted) {
+      throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+    }
+
     const nameError = botNameError(input.name)
     if (nameError) throw new Error(nameError)
 
@@ -6445,97 +6455,139 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       throw new Error('Pi reasoningEffort is not valid for CLI-backed bots; use cliReasoningEffort instead.')
     }
 
-    const existingBots = store.listBots()
-    const parentBotId =
-      typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
-    let parentRecord: BotRecord | null = null
-    if (parentBotId) {
-      const check = canCreateSubBot(parentBotId, existingBots, maxSubBotDepth)
-      if (!check.allowed) {
-        throw new Error(check.reason)
-      }
-      parentRecord = store.getBot(parentBotId)
-    }
-
-    const autoAvatar = pickNextBotAvatarDefaults(existingBots)
-    let avatarColor: BotAvatarColorId = autoAvatar.avatarColor
+    let explicitAvatarColor: BotAvatarColorId | undefined
     if (input.avatarColor !== undefined) {
       if (!isValidBotAvatarColor(input.avatarColor)) {
         throw new Error('Invalid avatar color.')
       }
-      avatarColor = input.avatarColor
+      explicitAvatarColor = input.avatarColor
     }
-    let avatarEmoji: string = autoAvatar.avatarEmoji
+    let explicitAvatarEmoji: string | undefined
     if (input.avatarEmoji !== undefined) {
       const emojiCheck = validateBotAvatarEmoji(input.avatarEmoji)
       if (!emojiCheck.ok) {
         throw new Error(emojiCheck.error)
       }
-      avatarEmoji = emojiCheck.emoji
+      explicitAvatarEmoji = emojiCheck.emoji
     }
 
-    const mcpServers =
-      backendCheck.backend === 'cli-agent'
-        ? []
-        : input.mcpServers !== undefined
-          ? normalizeBotMcpServerNames(input.mcpServers)
-          : parentRecord
-            ? [...parentRecord.mcpServers]
-            : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
+    const parentBotId =
+      typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
 
-    const timestamp = now()
-    const id = mintBotId()
-    const homeDir = botHomeDir(id)
-    const record: BotRecord = {
-      id,
-      name: input.name.trim(),
-      parentBotId,
-      groupId: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      about: input.about ?? '',
-      backend: backendCheck.backend,
-      cliHarnessId: backendCheck.cliHarnessId,
-      cliModel: backendCheck.cliModel,
-      cliReasoningEffort: backendCheck.cliReasoningEffort,
-      cliSessionId: null,
-      cliLaunchConfig: null,
-      model: backendCheck.backend === 'cli-agent' ? null : normalizeModelRef(input.model),
-      reasoningEffort: backendCheck.backend === 'cli-agent' ? null : (validReasoningEffort(input.reasoningEffort) ?? null),
-      settings: normalizeBotSettings(input.settings),
-      mcpServers,
-      piSessionFile: null,
-      greeted: false,
-      lastMessage: null,
-      lastMessageAt: null,
-      idleCompactionAnchorAt: null,
-      unread: 0,
-      pinned: false,
-      avatarKind: 'emoji',
-      avatarColor,
-      avatarEmoji,
-      avatarImageVersion: null,
-    }
+    // Resolve optional global MCP defaults before acquiring the creation lock so
+    // the critical section stays bounded to local DB/file operations.
+    const defaultMcpServers =
+      backendCheck.backend === 'cli-agent' || input.mcpServers !== undefined || parentBotId !== null
+        ? null
+        : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
 
-    const agentsMd = renderAgentsMdForRecord(record, store)
+    const { record, joinedEvent } = await locks.withLock(
+      BOTS_CREATE_LOCK_KEY,
+      async () => {
+        const lockedStore = ensureDb()
+        if (signal?.aborted) {
+          throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+        }
 
-    await withAgentsMdLock(record.id, async () => {
-      await fs.mkdir(homeDir, { recursive: true })
-      try {
-        await writeCanonicalAgentsMd(record.id, agentsMd)
-        store.insertBot(record)
-      } catch (error) {
-        await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
-        throw error
-      }
-    })
+        const existingBots = lockedStore.listBots()
+        let parentRecord: BotRecord | null = null
+        if (parentBotId) {
+          const check = canCreateSubBot(parentBotId, existingBots, maxSubBotDepth)
+          if (!check.allowed) {
+            throw new Error(check.reason)
+          }
+          parentRecord = lockedStore.getBot(parentBotId)
+        }
 
-    if (parentBotId) {
-      const latestPage = store.listChannelEventsPage(parentBotId, { limit: 1 })
-      const joinedEvent = latestPage.events[latestPage.events.length - 1]
-      if (joinedEvent && joinedEvent.type === 'bot.joined' && joinedEvent.payload.botId === record.id) {
-        emitChannelEvent(joinedEvent)
-      }
+        const autoAvatar =
+          explicitAvatarColor !== undefined && explicitAvatarEmoji !== undefined
+            ? null
+            : pickNextBotAvatarDefaults(existingBots)
+        const avatarColor: BotAvatarColorId = explicitAvatarColor ?? autoAvatar!.avatarColor
+        const avatarEmoji: string = explicitAvatarEmoji ?? autoAvatar!.avatarEmoji
+
+        const mcpServers =
+          backendCheck.backend === 'cli-agent'
+            ? []
+            : input.mcpServers !== undefined
+              ? normalizeBotMcpServerNames(input.mcpServers)
+              : parentRecord
+                ? [...parentRecord.mcpServers]
+                : (defaultMcpServers ?? [])
+
+        const timestamp = now()
+        const id = mintBotId()
+        const homeDir = botHomeDir(id)
+        const nextRecord: BotRecord = {
+          id,
+          name: input.name.trim(),
+          parentBotId,
+          groupId: null,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          about: input.about ?? '',
+          backend: backendCheck.backend,
+          cliHarnessId: backendCheck.cliHarnessId,
+          cliModel: backendCheck.cliModel,
+          cliReasoningEffort: backendCheck.cliReasoningEffort,
+          cliSessionId: null,
+          cliLaunchConfig: null,
+          model: backendCheck.backend === 'cli-agent' ? null : normalizeModelRef(input.model),
+          reasoningEffort:
+            backendCheck.backend === 'cli-agent' ? null : (validReasoningEffort(input.reasoningEffort) ?? null),
+          settings: normalizeBotSettings(input.settings),
+          mcpServers,
+          piSessionFile: null,
+          greeted: false,
+          lastMessage: null,
+          lastMessageAt: null,
+          idleCompactionAnchorAt: null,
+          unread: 0,
+          pinned: false,
+          avatarKind: 'emoji',
+          avatarColor,
+          avatarEmoji,
+          avatarImageVersion: null,
+        }
+
+        const agentsMd = renderAgentsMdForRecord(nextRecord, lockedStore)
+
+        await withAgentsMdLock(nextRecord.id, async () => {
+          try {
+            if (signal?.aborted) {
+              throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+            }
+            await fs.mkdir(homeDir, { recursive: true })
+            await writeCanonicalAgentsMd(nextRecord.id, agentsMd)
+            if (signal?.aborted) {
+              throw new LockAbortedError(BOTS_CREATE_LOCK_KEY, signal.reason)
+            }
+            lockedStore.insertBot(nextRecord)
+          } catch (error) {
+            await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
+            throw error
+          }
+        })
+
+        let nextJoinedEvent: ReturnType<BotsDb['listChannelEventsPage']>['events'][number] | null = null
+        if (parentBotId) {
+          const latestPage = lockedStore.listChannelEventsPage(parentBotId, { limit: 1 })
+          const candidate = latestPage.events[latestPage.events.length - 1]
+          if (candidate && candidate.type === 'bot.joined' && candidate.payload.botId === nextRecord.id) {
+            nextJoinedEvent = candidate
+          }
+        }
+
+        return { record: nextRecord, joinedEvent: nextJoinedEvent }
+      },
+      {
+        label: internalOptions?.lockLabel ?? 'bots.create',
+        ...(signal ? { signal } : {}),
+      },
+    )
+
+    if (joinedEvent) {
+      emitChannelEvent(joinedEvent)
     }
 
     const { models, defaultModel, cliHarnesses } = await currentModels()
@@ -6555,7 +6607,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     cliReasoningEffort?: string | null
     model?: AiModelRef | null
     reasoningEffort?: AiReasoningEffort | null
+    signal?: AbortSignal
   }): Promise<CreateSubBotResult> {
+    if (input.signal?.aborted) {
+      return { ok: false, code: 'aborted', reason: 'Aborted.' }
+    }
     const store = ensureDb()
     const check = canCreateSubBot(input.callerBotId, store.listBots(), maxSubBotDepth)
     if (!check.allowed) {
@@ -6570,26 +6626,32 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       resolvedPiModel = modelCheck.model
     }
+    if (input.signal?.aborted) {
+      return { ok: false, code: 'aborted', reason: 'Aborted.' }
+    }
     try {
-      const parentRecord = store.getBot(input.callerBotId)
-      const created = await createBotRecord({
-        name: input.name,
-        about: input.about,
-        parentBotId: input.callerBotId,
-        backend: isCli ? 'cli-agent' : 'pi',
-        ...(isCli
-          ? {
-              harnessId: input.harnessId ?? null,
-              cliModel: input.cliModel ?? null,
-              cliReasoningEffort: input.cliReasoningEffort ?? null,
-            }
-          : {
-              model: resolvedPiModel,
-              ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
-              // Sub-bots inherit their parent's MCP server selection rather than global defaults.
-              mcpServers: parentRecord ? [...parentRecord.mcpServers] : [],
-            }),
-      })
+      const created = await createBotRecord(
+        {
+          name: input.name,
+          about: input.about,
+          parentBotId: input.callerBotId,
+          backend: isCli ? 'cli-agent' : 'pi',
+          ...(isCli
+            ? {
+                harnessId: input.harnessId ?? null,
+                cliModel: input.cliModel ?? null,
+                cliReasoningEffort: input.cliReasoningEffort ?? null,
+              }
+            : {
+                model: resolvedPiModel,
+                ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+              }),
+        },
+        {
+          lockLabel: 'tool.create_bot',
+          ...(input.signal ? { signal: input.signal } : {}),
+        },
+      )
       return {
         ok: true,
         bot: {
@@ -6606,6 +6668,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         },
       }
     } catch (error) {
+      if (error instanceof LockAbortedError || input.signal?.aborted) {
+        return { ok: false, code: 'aborted', reason: 'Aborted.' }
+      }
       return {
         ok: false,
         code: 'error',
@@ -9649,7 +9714,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async create(input: CreateBotInput) {
-      return createBotRecord(input)
+      return createBotRecord(input, { lockLabel: 'api.create' })
     },
 
     async update(botId: string, patch: UpdateBotInput) {
