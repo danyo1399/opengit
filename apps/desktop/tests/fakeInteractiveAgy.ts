@@ -41,6 +41,10 @@ export interface FakeAgyTurnRecord {
 export interface FakeInteractiveAgyScript {
   conversationId?: string
   omitConversationId?: boolean
+  /** Omit transcriptPath on hooks and skip writing transcript lines (exercises hook-only fallback). */
+  omitTranscript?: boolean
+  /** Execute the generated `.agents/plugins/opengit-bot/hook-relay.sh` (or `.cmd`) for every hook and assert valid JSON output. */
+  useHookRelay?: boolean
   emitServerRestartBanner?: boolean
   startupExitCode?: number
   defaultTurn?: FakeInteractiveAgyTurnScript
@@ -49,20 +53,56 @@ export interface FakeInteractiveAgyScript {
   defaultCompaction?: FakeInteractiveAgyCompactScript
 }
 
+export interface FakeInteractiveAgyNativeCall {
+  name: string
+  args?: Record<string, unknown>
+  /** Optional provider call ID emitted in PreToolUse/PostToolUse hooks (defaults to `call_<turn>_<step>_<i>`). */
+  hookCallId?: string
+  output?: string
+  isError?: boolean
+  exitCode?: number
+  delayMs?: number
+  /** Omit GENERIC result and PostToolUse to simulate a genuinely unresolved call. */
+  leaveUnresolved?: boolean
+}
+
+export interface FakeInteractiveAgyToolStep {
+  thinking?: string
+  content?: string
+  nativeCalls?: FakeInteractiveAgyNativeCall[]
+  mcpCalls?: Array<{ name: string; args?: Record<string, unknown>; hookCallId?: string }>
+  parallelCalls?: boolean
+  hookBeforeTranscript?: boolean
+  reverseHookOrder?: boolean
+  deferToolResults?: boolean
+  omitTranscriptToolIds?: boolean
+}
+
 export interface FakeInteractiveAgyTurnScript {
   conversationId?: string
   omitConversationId?: boolean
+  omitTranscript?: boolean
+  useHookRelay?: boolean
   delayMs?: number
   ignoreEsc?: boolean
   thinking?: string
   response?: string
   error?: string
   exitCode?: number
-  mcpCalls?: Array<{ name: string; args?: Record<string, unknown> }>
-  /** Emit all PreToolUse hooks upfront before invoking MCP calls (exercises parallel tool call tracking). */
+  nativeCalls?: FakeInteractiveAgyNativeCall[]
+  mcpCalls?: Array<{ name: string; args?: Record<string, unknown>; hookCallId?: string }>
+  /** Multi-step tool execution sequence within one turn (e.g. parallel step followed by sequential step). */
+  toolSteps?: FakeInteractiveAgyToolStep[]
+  /** Emit all PreToolUse hooks upfront before invoking calls (exercises parallel tool call tracking). */
   parallelMcpCalls?: boolean
+  /** Emit PreToolUse hooks before writing PLANNER_RESPONSE to transcript_full.jsonl. */
+  hookBeforeTranscript?: boolean
+  /** Emit PreToolUse hooks in reverse order relative to PLANNER_RESPONSE.tool_calls. */
+  reverseHookOrder?: boolean
   /** Defer writing GENERIC tool_result rows until after all PostToolUse hooks fire. */
   deferToolResults?: boolean
+  /** Omit `id` in PLANNER_RESPONSE.tool_calls and `tool_call_id`/`tool_name` in GENERIC (realistic Antigravity format). */
+  omitTranscriptToolIds?: boolean
 }
 
 export interface FakeInteractiveAgyCompactScript {
@@ -96,6 +136,7 @@ export async function createFakeInteractiveAntigravityBin(
   const stateCounterPath = path.join(dir, `${name}.counters.json`)
 
   const code = `#!${process.execPath}
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -166,7 +207,40 @@ function writeLogFile(line) {
   } catch {}
 }
 
-function emitHook(obj) {
+function emitHook(obj, useRelay = false) {
+  if (useRelay && hasHooks && process.platform !== 'win32') {
+    try {
+      const hooksCfg = JSON.parse(fs.readFileSync(pluginHooksPath, 'utf8'))
+      const group = hooksCfg?.['opengit-bot'] ?? {}
+      const eventName = obj.hookEventName
+      let cmd = null
+      if (eventName === 'PreToolUse' || eventName === 'PostToolUse') {
+        cmd = group?.[eventName]?.[0]?.hooks?.[0]?.command ?? null
+      } else {
+        cmd = group?.[eventName]?.[0]?.command ?? null
+      }
+      if (cmd) {
+        const res = spawnSync('/bin/sh', ['-c', cmd], {
+          cwd: pluginDir,
+          input: JSON.stringify(obj),
+          env: process.env,
+          encoding: 'utf8',
+        })
+        if (res.status !== 0) {
+          throw new Error('Hook relay exited with status ' + res.status + ': ' + res.stderr)
+        }
+        const parsedReply = JSON.parse(res.stdout.trim())
+        if (eventName === 'PreToolUse' && parsedReply?.decision !== 'allow') {
+          throw new Error('PreToolUse hook relay did not return allow decision: ' + res.stdout)
+        }
+        writeLogFile('[fake-agy] hook-relay ' + eventName + ' reply=' + res.stdout.trim())
+        return
+      }
+    } catch (err) {
+      writeLogFile('[fake-agy] hook-relay error: ' + String(err))
+      throw err
+    }
+  }
   if (!spoolPath) return
   try {
     fs.appendFileSync(spoolPath, JSON.stringify(obj) + '\\n', 'utf8')
@@ -177,6 +251,8 @@ const initialScript = readScript()
 const omitConvGlobal =
   initialScript.omitConversationId === true ||
   (Array.isArray(initialScript.turns) && initialScript.turns[0]?.omitConversationId === true)
+const omitTranscriptGlobal = initialScript.omitTranscript === true
+const useHookRelayGlobal = initialScript.useHookRelay === true
 
 let activeConvId = omitConvGlobal
   ? null
@@ -184,18 +260,23 @@ let activeConvId = omitConvGlobal
 
 const transcriptDir = path.join(cwd, '.fake-agy-transcripts', activeConvId || ('ephemeral-' + process.pid))
 const transcriptPath = path.join(transcriptDir, 'transcript_full.jsonl')
-fs.mkdirSync(transcriptDir, { recursive: true })
-if (!fs.existsSync(transcriptPath)) {
-  fs.writeFileSync(transcriptPath, '', 'utf8')
+if (!omitTranscriptGlobal) {
+  fs.mkdirSync(transcriptDir, { recursive: true })
+  if (!fs.existsSync(transcriptPath)) {
+    fs.writeFileSync(transcriptPath, '', 'utf8')
+  }
 }
 
 let stepSeq = 0
 try {
-  const existingLines = fs.readFileSync(transcriptPath, 'utf8').split('\\n').filter(Boolean)
-  stepSeq = existingLines.length
+  if (!omitTranscriptGlobal && fs.existsSync(transcriptPath)) {
+    const existingLines = fs.readFileSync(transcriptPath, 'utf8').split('\\n').filter(Boolean)
+    stepSeq = existingLines.length
+  }
 } catch {}
 
 function appendTranscript(entry) {
+  fs.mkdirSync(transcriptDir, { recursive: true })
   const line = JSON.stringify({ step_index: stepSeq++, created_at: new Date().toISOString(), ...entry })
   fs.appendFileSync(transcriptPath, line + '\\n', 'utf8')
 }
@@ -231,12 +312,15 @@ if (initialScript.emitServerRestartBanner && conversationArg) {
 }
 
 // Announce interactive TUI readiness and SessionStart hook.
-emitHook({
-  hookEventName: 'SessionStart',
-  ...(activeConvId ? { conversationId: activeConvId } : {}),
-  transcriptPath,
-  cwd,
-})
+emitHook(
+  {
+    hookEventName: 'SessionStart',
+    ...(activeConvId ? { conversationId: activeConvId } : {}),
+    ...(!omitTranscriptGlobal ? { transcriptPath } : {}),
+    cwd,
+  },
+  useHookRelayGlobal,
+)
 process.stdout.write('Antigravity CLI ready (pid ' + process.pid + ')\\r\\n❯ ')
 
 async function callMcp(toolName, args) {
@@ -389,36 +473,48 @@ async function handlePromptTurn(promptText) {
   )
   writeLogFile('[fake-agy] turn #' + idx + ' prompt=' + promptText.slice(0, 80))
 
+  const turnOmitTranscript = turn.omitTranscript === true || omitTranscriptGlobal
+  const turnUseHookRelay = turn.useHookRelay === true || useHookRelayGlobal
+  const hookTranscriptField = !turnOmitTranscript ? { transcriptPath } : {}
+
   busy = true
   currentIgnoreEsc = Boolean(turn.ignoreEsc)
   process.stdout.write('\\r\\nWorking on: ' + promptText.split('\\n')[0].slice(0, 60) + '\\r\\n')
 
-  appendTranscript({
-    type: 'USER_INPUT',
-    source: 'USER_EXPLICIT',
-    content: '<USER_REQUEST>\\n' + promptText + '\\n</USER_REQUEST>',
-  })
-  emitHook({
-    hookEventName: 'PreInvocation',
-    invocationNum: 0,
-    lastUserInput: promptText,
-    ...(activeConvId ? { conversationId: activeConvId } : {}),
-    transcriptPath,
-    cwd,
-  })
+  if (!turnOmitTranscript) {
+    appendTranscript({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      content: '<USER_REQUEST>\\n' + promptText + '\\n</USER_REQUEST>',
+    })
+  }
+  emitHook(
+    {
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      lastUserInput: promptText,
+      ...(activeConvId ? { conversationId: activeConvId } : {}),
+      ...hookTranscriptField,
+      cwd,
+    },
+    turnUseHookRelay,
+  )
 
   if (typeof turn.delayMs === 'number' && turn.delayMs > 0) {
     const cancelled = await sleepCancellable(turn.delayMs)
     if (cancelled) {
       process.stdout.write('Cancelled by user\\r\\n❯ ')
-      emitHook({
-        hookEventName: 'Stop',
-        terminationReason: 'USER_CANCELED',
-        fullyIdle: true,
-        ...(activeConvId ? { conversationId: activeConvId } : {}),
-        transcriptPath,
-        cwd,
-      })
+      emitHook(
+        {
+          hookEventName: 'Stop',
+          terminationReason: 'USER_CANCELED',
+          fullyIdle: true,
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          ...hookTranscriptField,
+          cwd,
+        },
+        turnUseHookRelay,
+      )
       currentIgnoreEsc = false
       busy = false
       return
@@ -431,108 +527,218 @@ async function handlePromptTurn(promptText) {
 
   if (turn.error) {
     process.stdout.write('Error: ' + turn.error + '\\r\\n❯ ')
-    emitHook({
-      hookEventName: 'Stop',
-      terminationReason: 'ERROR',
-      error: turn.error,
-      fullyIdle: true,
-      ...(activeConvId ? { conversationId: activeConvId } : {}),
-      transcriptPath,
-      cwd,
-    })
+    emitHook(
+      {
+        hookEventName: 'Stop',
+        terminationReason: 'ERROR',
+        error: turn.error,
+        fullyIdle: true,
+        ...(activeConvId ? { conversationId: activeConvId } : {}),
+        ...hookTranscriptField,
+        cwd,
+      },
+      turnUseHookRelay,
+    )
     currentIgnoreEsc = false
     busy = false
     return
   }
 
-  if (Array.isArray(turn.mcpCalls) && turn.mcpCalls.length > 0) {
-    const toolCalls = []
-    for (let i = 0; i < turn.mcpCalls.length; i++) {
-      const call = turn.mcpCalls[i]
-      const callId = 'tc_' + idx + '_' + i
-      const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
-      toolCalls.push({ id: callId, name: 'call_mcp_tool', args: mcpParams })
+  const normalizedSteps = []
+  if (Array.isArray(turn.toolSteps) && turn.toolSteps.length > 0) {
+    for (const st of turn.toolSteps) {
+      normalizedSteps.push(st)
     }
-    appendTranscript({
-      type: 'PLANNER_RESPONSE',
+  } else if (
+    (Array.isArray(turn.mcpCalls) && turn.mcpCalls.length > 0) ||
+    (Array.isArray(turn.nativeCalls) && turn.nativeCalls.length > 0)
+  ) {
+    normalizedSteps.push({
       ...(turn.thinking ? { thinking: turn.thinking } : {}),
       content: '',
-      tool_calls: toolCalls,
+      nativeCalls: turn.nativeCalls ?? [],
+      mcpCalls: turn.mcpCalls ?? [],
+      parallelCalls: Boolean(turn.parallelMcpCalls),
+      hookBeforeTranscript: Boolean(turn.hookBeforeTranscript),
+      reverseHookOrder: Boolean(turn.reverseHookOrder),
+      deferToolResults: Boolean(turn.deferToolResults),
+      omitTranscriptToolIds: Boolean(turn.omitTranscriptToolIds),
     })
-    const deferredResults = []
-    if (turn.parallelMcpCalls) {
-      for (let i = 0; i < turn.mcpCalls.length; i++) {
-        const call = turn.mcpCalls[i]
-        const callId = 'tc_' + idx + '_' + i
-        const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
-        emitHook({
-          hookEventName: 'PreToolUse',
-          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-          ...(activeConvId ? { conversationId: activeConvId } : {}),
-          transcriptPath,
-        })
+  }
+
+  for (let sIdx = 0; sIdx < normalizedSteps.length; sIdx++) {
+    const st = normalizedSteps[sIdx]
+    const omitIds = Boolean(st.omitTranscriptToolIds ?? turn.omitTranscriptToolIds)
+    const parallel = Boolean(st.parallelCalls ?? turn.parallelMcpCalls)
+    const hookBeforeTranscript = Boolean(st.hookBeforeTranscript ?? turn.hookBeforeTranscript)
+    const reverseHookOrder = Boolean(st.reverseHookOrder ?? turn.reverseHookOrder)
+    const deferResults = Boolean(st.deferToolResults ?? turn.deferToolResults)
+
+    const combinedCalls = []
+    for (const nc of st.nativeCalls ?? []) {
+      const i = combinedCalls.length
+      const hookCallId = nc.hookCallId || (omitIds ? ('call_' + idx + '_' + sIdx + '_' + i) : ('tc_' + idx + '_' + sIdx + '_' + i))
+      combinedCalls.push({
+        kind: 'native',
+        callId: hookCallId,
+        rawName: nc.name,
+        rawArgs: nc.args ?? {},
+        nativeCfg: nc,
+      })
+    }
+    for (const mc of st.mcpCalls ?? []) {
+      const i = combinedCalls.length
+      const hookCallId =
+        mc.hookCallId ||
+        (omitIds
+          ? ('call_' + idx + '_' + sIdx + '_' + i)
+          : (sIdx === 0 && !(st.nativeCalls?.length) ? ('tc_' + idx + '_' + i) : ('tc_' + idx + '_' + sIdx + '_' + i)))
+      const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: mc.name, Arguments: mc.args ?? {} }
+      combinedCalls.push({
+        kind: 'mcp',
+        callId: hookCallId,
+        rawName: 'call_mcp_tool',
+        rawArgs: mcpParams,
+        mcpName: mc.name,
+        mcpArgs: mc.args ?? {},
+      })
+    }
+    if (combinedCalls.length === 0) continue
+
+    const writePlannerStep = () => {
+      if (turnOmitTranscript) return
+      const toolCalls = combinedCalls.map((c) =>
+        omitIds
+          ? { name: c.rawName, args: c.rawArgs }
+          : { id: c.callId, name: c.rawName, args: c.rawArgs },
+      )
+      appendTranscript({
+        type: 'PLANNER_RESPONSE',
+        ...(st.thinking ? { thinking: st.thinking } : {}),
+        content: st.content ?? '',
+        tool_calls: toolCalls,
+      })
+    }
+
+    const hookOrderCalls = reverseHookOrder ? [...combinedCalls].reverse() : combinedCalls
+
+    if (hookBeforeTranscript) {
+      for (const c of hookOrderCalls) {
+        emitHook(
+          {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: c.callId, name: c.rawName, args: c.rawArgs },
+            ...(activeConvId ? { conversationId: activeConvId } : {}),
+            ...hookTranscriptField,
+          },
+          turnUseHookRelay,
+        )
       }
       await sleepCancellable(60)
+      writePlannerStep()
+      await sleepCancellable(40)
+    } else {
+      writePlannerStep()
+      if (parallel) {
+        for (const c of hookOrderCalls) {
+          emitHook(
+            {
+              hookEventName: 'PreToolUse',
+              toolCall: { id: c.callId, name: c.rawName, args: c.rawArgs },
+              ...(activeConvId ? { conversationId: activeConvId } : {}),
+              ...hookTranscriptField,
+            },
+            turnUseHookRelay,
+          )
+        }
+        await sleepCancellable(60)
+      }
     }
-    for (let i = 0; i < turn.mcpCalls.length; i++) {
-      const call = turn.mcpCalls[i]
-      const callId = 'tc_' + idx + '_' + i
-      const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
-      if (!turn.parallelMcpCalls) {
-        emitHook({
-          hookEventName: 'PreToolUse',
-          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-          ...(activeConvId ? { conversationId: activeConvId } : {}),
-          transcriptPath,
-        })
-        if (turn.deferToolResults) {
+
+    const deferredResults = []
+    for (let i = 0; i < combinedCalls.length; i++) {
+      const c = combinedCalls[i]
+      if (!parallel && !hookBeforeTranscript) {
+        emitHook(
+          {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: c.callId, name: c.rawName, args: c.rawArgs },
+            ...(activeConvId ? { conversationId: activeConvId } : {}),
+            ...hookTranscriptField,
+          },
+          turnUseHookRelay,
+        )
+        if (deferResults) {
           await sleepCancellable(40)
         }
       }
-      const resp = await callMcp(call.name, call.args ?? {})
-      const outText = resp?.result?.content?.[0]?.text ?? JSON.stringify(resp)
-      const isErr = Boolean(resp?.result?.isError || resp?.error)
-      const resultEntry = {
-        type: 'GENERIC',
-        tool_call_id: callId,
-        tool_name: 'call_mcp_tool',
-        content: outText,
-        is_error: isErr,
-        status: isErr ? 'ERROR' : 'DONE',
+
+      if (c.kind === 'native' && c.nativeCfg?.leaveUnresolved) {
+        continue
       }
-      if (turn.deferToolResults || turn.parallelMcpCalls) {
-        deferredResults.push({ callId, mcpParams, isErr, outText, resultEntry })
-        if (!turn.parallelMcpCalls) {
-          emitHook({
-            hookEventName: 'PostToolUse',
-            toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-            ...(isErr ? { error: outText } : {}),
-            ...(activeConvId ? { conversationId: activeConvId } : {}),
-            transcriptPath,
-          })
+
+      let outText = ''
+      let isErr = false
+      let exitCode = undefined
+      if (c.kind === 'mcp') {
+        const resp = await callMcp(c.mcpName, c.mcpArgs)
+        outText = resp?.result?.content?.[0]?.text ?? JSON.stringify(resp)
+        isErr = Boolean(resp?.result?.isError || resp?.error)
+      } else {
+        if (typeof c.nativeCfg?.delayMs === 'number' && c.nativeCfg.delayMs > 0) {
+          await sleepCancellable(c.nativeCfg.delayMs)
+        }
+        outText = c.nativeCfg?.output ?? ('Output for ' + c.rawName)
+        exitCode = c.nativeCfg?.exitCode
+        isErr = Boolean(c.nativeCfg?.isError || (typeof exitCode === 'number' && exitCode !== 0))
+      }
+
+      const resultEntry = omitIds
+        ? {
+            type: 'GENERIC',
+            content: outText,
+            ...(typeof exitCode === 'number' ? { exit_code: exitCode } : {}),
+            ...(isErr ? { is_error: true, status: 'ERROR' } : { status: 'DONE' }),
+          }
+        : {
+            type: 'GENERIC',
+            tool_call_id: c.callId,
+            tool_name: c.rawName,
+            content: outText,
+            ...(typeof exitCode === 'number' ? { exit_code: exitCode } : {}),
+            is_error: isErr,
+            status: isErr ? 'ERROR' : 'DONE',
+          }
+
+      const postHookPayload = {
+        hookEventName: 'PostToolUse',
+        toolCall: { id: c.callId, name: c.rawName, args: c.rawArgs },
+        ...(turnOmitTranscript ? { output: outText } : {}),
+        ...(isErr ? { error: outText } : {}),
+        ...(activeConvId ? { conversationId: activeConvId } : {}),
+        ...hookTranscriptField,
+      }
+
+      if (deferResults || parallel) {
+        deferredResults.push({ resultEntry, postHookPayload })
+        if (!parallel) {
+          emitHook(postHookPayload, turnUseHookRelay)
           await sleepCancellable(40)
         }
       } else {
-        appendTranscript(resultEntry)
-        emitHook({
-          hookEventName: 'PostToolUse',
-          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-          ...(isErr ? { error: outText } : {}),
-          ...(activeConvId ? { conversationId: activeConvId } : {}),
-          transcriptPath,
-        })
+        if (!turnOmitTranscript) {
+          appendTranscript(resultEntry)
+        }
+        emitHook(postHookPayload, turnUseHookRelay)
       }
     }
+
     for (const item of deferredResults) {
-      appendTranscript(item.resultEntry)
-      if (turn.parallelMcpCalls) {
-        emitHook({
-          hookEventName: 'PostToolUse',
-          toolCall: { id: item.callId, name: 'call_mcp_tool', args: item.mcpParams },
-          ...(item.isErr ? { error: item.outText } : {}),
-          ...(activeConvId ? { conversationId: activeConvId } : {}),
-          transcriptPath,
-        })
+      if (!turnOmitTranscript) {
+        appendTranscript(item.resultEntry)
+      }
+      if (parallel) {
+        emitHook(item.postHookPayload, turnUseHookRelay)
       }
     }
   }
@@ -542,20 +748,26 @@ async function handlePromptTurn(promptText) {
       ? turn.response
       : 'Interactive CLI reply: ' + promptText.split('\\n').at(-1)?.slice(0, 60)
 
-  appendTranscript({
-    type: 'PLANNER_RESPONSE',
-    ...(!turn.mcpCalls?.length && turn.thinking ? { thinking: turn.thinking } : {}),
-    content: responseText,
-  })
+  if (!turnOmitTranscript) {
+    appendTranscript({
+      type: 'PLANNER_RESPONSE',
+      ...(!normalizedSteps.length && turn.thinking ? { thinking: turn.thinking } : {}),
+      content: responseText,
+    })
+  }
   process.stdout.write(responseText + '\\r\\n❯ ')
-  emitHook({
-    hookEventName: 'Stop',
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    ...(activeConvId ? { conversationId: activeConvId } : {}),
-    transcriptPath,
-    cwd,
-  })
+  emitHook(
+    {
+      hookEventName: 'Stop',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      ...(turnOmitTranscript ? { lastAssistantMessage: responseText } : {}),
+      ...(activeConvId ? { conversationId: activeConvId } : {}),
+      ...hookTranscriptField,
+      cwd,
+    },
+    turnUseHookRelay,
+  )
   currentIgnoreEsc = false
   busy = false
 }

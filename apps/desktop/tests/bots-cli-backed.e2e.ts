@@ -372,6 +372,129 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(await page.getByTestId('bot-notice').count()).toBe(0)
   })
 
+  test('Desktop E2E (Issue #191): parallel Antigravity-style tool calls with omitted transcript IDs and POSIX hook relay render one row per call, clear all spinners, and record one metric per call', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# issue 191 desktop e2e\n')
+      f.commit('Initial', '2026-12-29T10:00:00Z')
+    })
+    const binDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-191-desktop-e2e-'))
+    cleanups.push(() => fs.rm(binDir, { recursive: true, force: true }))
+    const fakeCli = await createFakeAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-191-desktop-conv',
+      useHookRelay: true,
+      turns: [
+        {
+          omitTranscriptToolIds: true,
+          toolSteps: [
+            {
+              thinking: 'Running parallel reads, a failing command, and an MCP rule save.',
+              hookBeforeTranscript: true,
+              reverseHookOrder: true,
+              deferToolResults: true,
+              parallelCalls: true,
+              nativeCalls: [
+                {
+                  name: 'read_file',
+                  args: { Path: '/repo/alpha.ts' },
+                  hookCallId: 'call_e2e_alpha',
+                  output: 'ALPHA_CONTENT_191',
+                },
+                {
+                  name: 'read_file',
+                  args: { Path: '/repo/beta.ts' },
+                  hookCallId: 'call_e2e_beta',
+                  output: 'BETA_CONTENT_191',
+                },
+                {
+                  name: 'run_command',
+                  args: { CommandLine: 'false' },
+                  hookCallId: 'call_e2e_cmd',
+                  output: 'EXIT_1_ERROR_191',
+                  exitCode: 1,
+                },
+              ],
+              mcpCalls: [
+                {
+                  name: 'add_rule',
+                  args: { content: 'Issue 191 E2E rule.' },
+                  hookCallId: 'call_e2e_rule',
+                },
+              ],
+            },
+          ],
+          response: 'Parallel Antigravity calls finished with zero duplicates.',
+        },
+      ],
+    })
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      env: { OPENGIT_ANTIGRAVITY_CLI_BIN: fakeCli.binPath },
+    })
+    const { page } = app
+
+    const botId = await page.evaluate(async () => {
+      const created = (await window.opengit.invoke('bots.create', [
+        {
+          name: 'Parallel Antigravity Bot',
+          about: 'Verifies one-row-per-call rendering.',
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        },
+      ])) as { ok: boolean; value: { id: string } }
+      return created.value.id
+    })
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${botId}"]`).click()
+    await page.getByTestId('bot-cli-header-badge').waitFor()
+
+    // Reveal thinking & tool calls so every tool row is rendered in the transcript.
+    await page.getByTestId('bot-toggle-traces').click()
+    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
+
+    await page.getByTestId('bot-input').fill('Inspect alpha.ts, beta.ts, run check, and save rule.')
+    await page.getByTestId('bot-send').click()
+
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Parallel Antigravity calls finished with zero duplicates.' })
+      .waitFor({ timeout: 15_000 })
+
+    // Assert EXACTLY 4 tool rows rendered, ZERO running/spinning rows, 3 done + 1 error!
+    await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(4)
+    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--running').count()).toBe(0)
+    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--done').count()).toBe(3)
+    expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--error').count()).toBe(1)
+
+    // Expand every tool row and confirm expected outputs attached to the exact right rows.
+    const toolCount = await page.getByTestId('bot-tool').count()
+    for (let i = 0; i < toolCount; i++) {
+      await page.getByTestId('bot-tool').nth(i).locator('.og-chat__tool-head').click()
+    }
+    const renderedOutputs = await page.getByTestId('bot-tool-output').allTextContents()
+    expect(renderedOutputs.some((text) => text.includes('ALPHA_CONTENT_191'))).toBe(true)
+    expect(renderedOutputs.some((text) => text.includes('BETA_CONTENT_191'))).toBe(true)
+    expect(renderedOutputs.some((text) => text.includes('EXIT_1_ERROR_191'))).toBe(true)
+
+    // Verify tool metrics dashboard reports exactly 4 tool calls (no duplicate/bogus entries).
+    const toolsMetrics = await page.evaluate(async (id: string) => {
+      const nowMs = Date.now()
+      const res = (await window.opengit.invoke('bots.getToolsMetricsDashboard', [
+        { from: nowMs - 86_400_000, to: nowMs + 60_000, botIds: [id] },
+      ])) as {
+        ok: boolean
+        value: { kpis: { totalCalls: number }; tools: Array<{ toolName: string; calls: number; okCount: number; errorCount: number }> }
+      }
+      return res.value
+    }, botId)
+    expect(toolsMetrics.kpis.totalCalls).toBe(4)
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'read_file')).toMatchObject({ calls: 2, okCount: 2, errorCount: 0 })
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'run_command')).toMatchObject({ calls: 1, okCount: 0, errorCount: 1 })
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'add_rule')).toMatchObject({ calls: 1, okCount: 1, errorCount: 0 })
+  })
+
   test('Desktop E2E: parent Pi bot creates Antigravity CLI sub-bot, sends video attachment via message_bot, receives respond_to_message over MCP, and continues same CLI conversation on follow-up', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# cli sub-bot delegation e2e\n')
@@ -546,8 +669,20 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     const fakeCli = await createFakeAntigravityBin(binDir)
     await fakeCli.setScript({
       conversationId: 'agy-rw-conv-1',
+      useHookRelay: true,
       turns: [
-        { response: 'Remote Web CLI turn mirrored live via SSE.' },
+        {
+          omitTranscriptToolIds: true,
+          hookBeforeTranscript: true,
+          deferToolResults: true,
+          parallelMcpCalls: true,
+          nativeCalls: [
+            { name: 'read_file', args: { Path: '/repo/rw-1.ts' }, hookCallId: 'call_rw_1', output: 'RW_FILE_1' },
+            { name: 'read_file', args: { Path: '/repo/rw-2.ts' }, hookCallId: 'call_rw_2', output: 'RW_FILE_2' },
+          ],
+          mcpCalls: [{ name: 'add_rule', args: { content: 'Remote Web CLI rule.' }, hookCallId: 'call_rw_mcp' }],
+          response: 'Remote Web CLI turn mirrored live via SSE.',
+        },
         { response: 'Remote Web follow-up resumed cleanly.' },
       ],
     })
@@ -674,7 +809,9 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(await page.getByTestId('bot-model').count()).toBe(0)
     expect(await page.getByTestId('bot-reasoning').count()).toBe(0)
 
-    // Send a prompt and verify live SSE mirrored output.
+    // Send a prompt and verify live SSE mirrored output + Issue #191 one-row-per-call tool rendering with zero spinners!
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-toggle-traces').click()
     await page.getByTestId('bot-input').fill('Hello from Remote Web')
     await page.getByTestId('bot-send').click()
     await page
@@ -682,6 +819,10 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       .filter({ hasText: 'Remote Web CLI turn mirrored live via SSE.' })
       .first()
       .waitFor({ timeout: 10_000 })
+    await expect.poll(() => page.getByTestId('bot-tool').count()).toBe(3)
+    expect(await page.locator('[data-testid="bot-tool"].rw-tool--running').count()).toBe(0)
+    expect(await page.locator('[data-testid="bot-tool"] .rw-spin').count()).toBe(0)
+    expect(await page.locator('[data-testid="bot-tool"].rw-tool--done').count()).toBe(3)
 
     // Open Edit Bot dialog: backend fixed, update CLI model/effort, send follow-up -> resumes same conversation!
     await page.getByTestId('bot-cli-configure').click()

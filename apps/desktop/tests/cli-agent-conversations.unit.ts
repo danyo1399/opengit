@@ -15,6 +15,7 @@ import { activityLog, clearActivity } from '../src/main/activity'
 import {
   getTranscriptAdapter,
   getTranscriptParserVersion,
+  isSyntheticTranscriptToolCallId,
   listRegisteredTranscriptAdapters,
   readTranscriptIncremental,
   TRANSCRIPT_PARSER_VERSIONS,
@@ -564,6 +565,46 @@ describe('cliAgentTranscript per-harness adapters', () => {
       output: 'Notification sent',
       isError: false,
     })
+
+    // 1c. Synthetic ID detection & out-of-order GENERIC tool_name pairing (Issue #191).
+    expect(isSyntheticTranscriptToolCallId('step:13:tc:0')).toBe(true)
+    expect(isSyntheticTranscriptToolCallId('line:4:tc:2')).toBe(true)
+    expect(isSyntheticTranscriptToolCallId('step:3')).toBe(true)
+    expect(isSyntheticTranscriptToolCallId('call_provider_123')).toBe(false)
+    expect(isSyntheticTranscriptToolCallId(null)).toBe(false)
+
+    const outOfOrderLines = [
+      JSON.stringify({
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: 'pnpm test' } },
+          { name: 'read_file', args: { Path: '/repo/a.ts' } },
+          {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'opengit-bot_tools', ToolName: 'add_rule', Arguments: { content: 'Rule' } },
+          },
+        ],
+      }),
+      JSON.stringify({ step_index: 11, type: 'GENERIC', tool_name: 'read_file', content: 'file A' }),
+      JSON.stringify({ step_index: 12, type: 'GENERIC', tool_name: 'call_mcp_tool', content: 'rule added' }),
+      JSON.stringify({ step_index: 13, type: 'GENERIC', tool_name: 'run_command', content: 'tests ok', exit_code: 0 }),
+    ]
+    const parsedOutOfOrder = getTranscriptAdapter('antigravity').parseLines(outOfOrderLines, {
+      startLineIndex: 0,
+      initialTurnId: null,
+      fallbackTimestamp: 3_000,
+    })
+    const ooResults = parsedOutOfOrder.items.filter((i) => i.kind === 'tool_result')
+    expect(ooResults).toHaveLength(3)
+    expect(ooResults[0]).toMatchObject({ toolCallId: 'step:10:tc:1', toolName: 'read_file', output: 'file A' })
+    expect(ooResults[1]).toMatchObject({
+      toolCallId: 'step:10:tc:2',
+      toolName: 'mcp:opengit-bot_tools/add_rule',
+      output: 'rule added',
+    })
+    expect(ooResults[2]).toMatchObject({ toolCallId: 'step:10:tc:0', toolName: 'run_command', output: 'tests ok' })
 
     // 2. Incremental byte-offset reads carrying watermark + pendingToolCalls across chunks.
     await fs.writeFile(fullPath, `${step0}\n${step1}\n`)

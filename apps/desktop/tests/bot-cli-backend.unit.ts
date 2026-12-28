@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync, promises as fs, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -24,7 +25,14 @@ import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
-import { createAntigravityCliBotAdapter, normalizeAntigravityToolCall } from '../src/main/cliBotBackend'
+import {
+  POSIX_BOT_HOOK_RELAY_SCRIPT,
+  WIN_BOT_HOOK_RELAY_SCRIPT,
+  canonicalizeToolInputForCorrelation,
+  createAntigravityCliBotAdapter,
+  normalizeAntigravityToolCall,
+  writeAntigravityBotMcpPlugin,
+} from '../src/main/cliBotBackend'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { ToolCatalog } from '../src/main/toolCatalog'
@@ -1425,6 +1433,572 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       } finally {
         errDb.close()
       }
+    })
+  })
+
+  describe('Antigravity bot hook relay and hook/transcript tool correlation (Issue #191)', () => {
+    it('emits exact valid JSON from generated POSIX hook relay and keeps Windows relay valid (FR-1, FR-5, TR-1)', async () => {
+      // Use a bot home directory containing spaces to verify quoting survives spaces & special chars.
+      const baseDir = await makeTempDir('opengit-hook-relay test-')
+      const homeDir = path.join(baseDir, 'bot home (with spaces)')
+      const spoolPath = path.join(homeDir, 'spool dir', 'hooks spool.jsonl')
+      await fs.mkdir(path.dirname(spoolPath), { recursive: true })
+
+      const posixPlugin = await writeAntigravityBotMcpPlugin(
+        homeDir,
+        { endpointUrl: 'http://127.0.0.1:43210/mcp/sess-1', token: 'tok-secret-1' },
+        { spoolPath, platform: 'darwin' },
+      )
+      const relayPath = path.join(posixPlugin.pluginDir, 'hook-relay.sh')
+      expect(existsSync(relayPath)).toBe(true)
+      expect(POSIX_BOT_HOOK_RELAY_SCRIPT).not.toContain('${1:-{}}')
+
+      if (process.platform !== 'win32') {
+        const runRelay = (args: string[], stdinPayload: string, env: Record<string, string>) =>
+          spawnSync(relayPath, args, {
+            input: stdinPayload,
+            env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env },
+            encoding: 'utf8',
+          })
+
+        // 1. PreToolUse allow reply -> exact `{"decision":"allow"}\n` (no trailing extra `}`) and payload spooled.
+        const prePayload = '{\n  "hookEventName": "PreToolUse",\n  "toolCall": { "id": "call_1", "name": "read_file" }\n}'
+        const allowRes = runRelay(['{"decision":"allow"}'], prePayload, { OPENGIT_CLI_BOT_SPOOL: spoolPath })
+        expect(allowRes.status).toBe(0)
+        expect(allowRes.stderr).toBe('')
+        expect(allowRes.stdout).toBe('{"decision":"allow"}\n')
+        expect(JSON.parse(allowRes.stdout)).toEqual({ decision: 'allow' })
+
+        // 2. Explicit `{}` reply -> exact `{}\n`.
+        const emptyObjRes = runRelay(['{}'], '{"hookEventName":"PostToolUse"}', { OPENGIT_CLI_BOT_SPOOL: spoolPath })
+        expect(emptyObjRes.status).toBe(0)
+        expect(emptyObjRes.stderr).toBe('')
+        expect(emptyObjRes.stdout).toBe('{}\n')
+        expect(JSON.parse(emptyObjRes.stdout)).toEqual({})
+
+        // 3. Empty string and omitted reply arg -> exact `{}\n`.
+        const emptyArgRes = runRelay([''], '{"hookEventName":"Stop"}', { OPENGIT_CLI_BOT_SPOOL: spoolPath })
+        expect(emptyArgRes.status).toBe(0)
+        expect(emptyArgRes.stdout).toBe('{}\n')
+        const noArgRes = runRelay([], '{"hookEventName":"SessionStart"}', {})
+        expect(noArgRes.status).toBe(0)
+        expect(noArgRes.stdout).toBe('{}\n')
+
+        // Verify multiline payload was collapsed to single line and appended to spool path with spaces.
+        const spooledLines = (await fs.readFile(spoolPath, 'utf8')).trim().split('\n')
+        expect(spooledLines).toHaveLength(3)
+        expect(JSON.parse(spooledLines[0])).toMatchObject({ hookEventName: 'PreToolUse' })
+        expect(JSON.parse(spooledLines[1])).toMatchObject({ hookEventName: 'PostToolUse' })
+        expect(JSON.parse(spooledLines[2])).toMatchObject({ hookEventName: 'Stop' })
+
+        // 4. Execute every command directly from generated `hooks.json` via `/bin/sh -c` in pluginDir.
+        const hooksJson = JSON.parse(await fs.readFile(posixPlugin.hooksPath, 'utf8')) as {
+          'opengit-bot': {
+            SessionStart: Array<{ command: string }>
+            PreInvocation: Array<{ command: string }>
+            PreToolUse: Array<{ hooks: Array<{ command: string }> }>
+            PostToolUse: Array<{ hooks: Array<{ command: string }> }>
+            Stop: Array<{ command: string }>
+          }
+        }
+        const commands: Array<[string, string, Record<string, unknown>]> = [
+          ['SessionStart', hooksJson['opengit-bot'].SessionStart[0].command, {}],
+          ['PreInvocation', hooksJson['opengit-bot'].PreInvocation[0].command, {}],
+          ['PreToolUse', hooksJson['opengit-bot'].PreToolUse[0].hooks[0].command, { decision: 'allow' }],
+          ['PostToolUse', hooksJson['opengit-bot'].PostToolUse[0].hooks[0].command, {}],
+          ['Stop', hooksJson['opengit-bot'].Stop[0].command, {}],
+        ]
+        for (const [eventName, cmd, expectedJson] of commands) {
+          const res = spawnSync('/bin/sh', ['-c', cmd], {
+            cwd: posixPlugin.pluginDir,
+            input: JSON.stringify({ hookEventName: eventName }),
+            env: { PATH: process.env.PATH ?? '/usr/bin:/bin', OPENGIT_CLI_BOT_SPOOL: spoolPath },
+            encoding: 'utf8',
+          })
+          expect(res.status, `${eventName} exit code`).toBe(0)
+          expect(res.stderr, `${eventName} stderr`).toBe('')
+          expect(res.stdout, `${eventName} exact JSON stdout`).toBe(`${JSON.stringify(expectedJson)}\n`)
+        }
+      }
+
+      // 5. Validate Windows relay script & hooks.json generation (no broken `\"` or unguarded `"%reply%"==""`).
+      const winHome = path.join(baseDir, 'win-bot-home')
+      const winPlugin = await writeAntigravityBotMcpPlugin(
+        winHome,
+        { endpointUrl: 'http://127.0.0.1:43210/mcp/sess-win', token: 'tok-win-1' },
+        { platform: 'win32' },
+      )
+      const winRelay = await fs.readFile(path.join(winPlugin.pluginDir, 'hook-relay.cmd'), 'utf8')
+      expect(winRelay).toBe(WIN_BOT_HOOK_RELAY_SCRIPT)
+      expect(winRelay).toContain('EnableDelayedExpansion')
+      expect(winRelay).toContain('if not defined reply set "reply={}"')
+      expect(winRelay).toContain('set reply={"decision":"allow"}')
+      expect(winRelay).toContain('echo !reply!')
+      expect(winRelay).not.toContain('if "%reply%"==""')
+      const winHooks = JSON.parse(await fs.readFile(winPlugin.hooksPath, 'utf8')) as {
+        'opengit-bot': {
+          PreToolUse: Array<{ hooks: Array<{ command: string }> }>
+          PostToolUse: Array<{ hooks: Array<{ command: string }> }>
+          Stop: Array<{ command: string }>
+        }
+      }
+      expect(winHooks['opengit-bot'].PreToolUse[0].hooks[0].command).toBe('.\\hook-relay.cmd allow')
+      expect(winHooks['opengit-bot'].PostToolUse[0].hooks[0].command).toBe('.\\hook-relay.cmd "{}"')
+      expect(winHooks['opengit-bot'].Stop[0].command).toBe('.\\hook-relay.cmd "{}"')
+
+      // 6. Canonical argument helper normalizes key ordering and JSON-stringified objects deterministically.
+      expect(canonicalizeToolInputForCorrelation({ b: 2, a: { y: 1, x: 2 } })).toBe(
+        canonicalizeToolInputForCorrelation('{"a":{"x":2,"y":1},"b":2}'),
+      )
+    })
+
+    it(
+      'correlates provider hook IDs with synthetic transcript step IDs across parallel, deferred, sequential, identical, native, and MCP calls without duplicate rows, lingering spinners, or bogus metrics (FR-2, FR-3, FR-4, TR-2, TR-3)',
+      async () => {
+        const dir = await makeTempDir('opengit-191-correlate-')
+        const binDir = await makeTempDir('opengit-191-bin-')
+        const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+        const emittedEvents: AgentChatEvent[] = []
+
+        const makeService = () =>
+          createBotsApi({
+            backend: createFakePiBackend().backend,
+            dataDir: () => dir,
+            toolCatalog: new BotToolRegistry(),
+            antigravityCliBin: fakeCli.binPath,
+            cliBotTimings: {
+              readyFallbackMs: 800,
+              readyAfterOutputMs: 120,
+              activeSyncPollMs: 40,
+              submitDelayMs: 25,
+            },
+            initialBotsSettings: {
+              resumeCompactIdleMs: 60 * 60 * 1_000,
+              resumeCompactMinTokens: 100_000,
+              proactiveIdleCompact: false,
+              recordAiExchanges: false,
+              recordAiMetrics: true,
+            },
+            emitEvent: (channel, payload) => {
+              if (channel === 'bots:event') {
+                emittedEvents.push((payload as AppEvents['bots:event']).event)
+              }
+            },
+          })
+
+        const svc = makeService()
+        closeables.push(() => svc.shutdown())
+
+        const bot = await svc.api.create({
+          name: 'Antigravity Multi-Tool Bot',
+          about: 'Runs realistic parallel and sequential Antigravity tool steps.',
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        })
+        await svc.api.saveSkill(bot.id, {
+          name: 'audit-repo',
+          description: 'Audit files cleanly.',
+          content: 'Read files and verify commands.',
+        })
+
+        await fakeCli.setScript({
+          conversationId: 'agy-191-conv-1',
+          useHookRelay: true,
+          turns: [
+            {
+              // Realistic Antigravity turn: transcript omits tool_calls[].id and GENERIC tool_call_id/tool_name,
+              // while PreToolUse/PostToolUse hooks emit provider IDs (`call_...`) through the real POSIX relay script.
+              omitTranscriptToolIds: true,
+              toolSteps: [
+                {
+                  // Step 1: Hook-before-transcript + reversed hook order + deferred GENERIC results + mixed native & MCP calls!
+                  thinking: 'Reading both files, running a check command, and loading the skill in parallel.',
+                  content: 'Inspecting files and running checks.',
+                  hookBeforeTranscript: true,
+                  reverseHookOrder: true,
+                  deferToolResults: true,
+                  parallelCalls: true,
+                  nativeCalls: [
+                    {
+                      name: 'read_file',
+                      args: { Path: '/repo/a.ts', StartLine: 1 },
+                      hookCallId: 'call_provider_read_a',
+                      output: 'CONTENTS_OF_A_TS',
+                    },
+                    {
+                      name: 'read_file',
+                      args: { Path: '/repo/b.ts', StartLine: 1 },
+                      hookCallId: 'call_provider_read_b',
+                      output: 'CONTENTS_OF_B_TS',
+                    },
+                    {
+                      name: 'run_command',
+                      args: { CommandLine: 'pnpm test' },
+                      hookCallId: 'call_provider_cmd_fail',
+                      output: 'Test failed: assertion mismatch',
+                      exitCode: 1,
+                    },
+                  ],
+                  mcpCalls: [
+                    { name: 'get_skill', args: { name: 'audit-repo' }, hookCallId: 'call_provider_mcp_skill' },
+                    { name: 'add_rule', args: { content: 'Always verify parallel tool outputs.' }, hookCallId: 'call_provider_mcp_rule' },
+                  ],
+                },
+                {
+                  // Step 2: Transcript-before-hook + TWO identical parallel calls (`run_command` with identical args) + sequential check!
+                  content: 'Running follow-up verification commands.',
+                  hookBeforeTranscript: false,
+                  parallelCalls: true,
+                  deferToolResults: false,
+                  nativeCalls: [
+                    {
+                      name: 'run_command',
+                      args: { CommandLine: 'pwd' },
+                      hookCallId: 'call_provider_pwd_1',
+                      output: '/repo/first-pwd',
+                    },
+                    {
+                      name: 'run_command',
+                      args: { CommandLine: 'pwd' },
+                      hookCallId: 'call_provider_pwd_2',
+                      output: '/repo/second-pwd',
+                    },
+                  ],
+                },
+              ],
+              response: 'All 7 tool calls completed cleanly without duplicates.',
+            },
+          ],
+        })
+
+        await svc.api.prompt(bot.id, 'Run parallel native + MCP checks and follow-up commands.')
+
+        await vi.waitFor(
+          async () => {
+            const d = await svc.api.open(bot.id)
+            expect(d.bot.busy).toBe(false)
+            expect(
+              d.transcript.items.some(
+                (i) => i.kind === 'assistant' && i.text.includes('All 7 tool calls completed cleanly'),
+              ),
+            ).toBe(true)
+          },
+          { timeout: 10_000 },
+        )
+
+        // 1. Live transcript: EXACTLY 7 tool items, ZERO duplicates, ZERO still-running spinners, exact outputs & error statuses!
+        const detail = await svc.api.open(bot.id)
+        const toolItems = detail.transcript.items.filter(
+          (i): i is Extract<(typeof detail.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
+        )
+        expect(toolItems).toHaveLength(7)
+        expect(toolItems.filter((t) => t.status === 'running')).toHaveLength(0)
+
+        // Check live emitted events had exactly 7 tool_start and 7 tool_end with matching IDs.
+        const starts = emittedEvents.filter((e) => e.type === 'tool_start')
+        const ends = emittedEvents.filter((e) => e.type === 'tool_end')
+        expect(starts).toHaveLength(7)
+        expect(ends).toHaveLength(7)
+        expect(new Set(starts.map((s) => s.id)).size).toBe(7)
+        expect(new Set(ends.map((e) => e.id))).toEqual(new Set(starts.map((s) => s.id)))
+
+        // Check exact pairing for read_file /a.ts vs /b.ts despite reversed hook order!
+        const readA = toolItems.find((t) => t.name === 'read_file' && t.input?.includes('/repo/a.ts'))
+        const readB = toolItems.find((t) => t.name === 'read_file' && t.input?.includes('/repo/b.ts'))
+        expect(readA).toMatchObject({ status: 'done', output: 'CONTENTS_OF_A_TS' })
+        expect(readB).toMatchObject({ status: 'done', output: 'CONTENTS_OF_B_TS' })
+        expect(readA?.durationMs).toBeGreaterThanOrEqual(0)
+        expect(readB?.durationMs).toBeGreaterThanOrEqual(0)
+
+        // Check failing run_command has error status & output.
+        const cmdFail = toolItems.find((t) => t.name === 'run_command' && t.input?.includes('pnpm test'))
+        expect(cmdFail).toMatchObject({ status: 'error' })
+        expect(cmdFail?.output).toContain('Test failed: assertion mismatch')
+
+        // Check MCP tools closed cleanly as done.
+        const getSkillTool = toolItems.find((t) => t.name === 'get_skill')
+        const addRuleTool = toolItems.find((t) => t.name === 'add_rule')
+        expect(getSkillTool?.status).toBe('done')
+        expect(addRuleTool?.status).toBe('done')
+
+        // Check both identical `pwd` calls kept separate rows and paired in order.
+        const pwdTools = toolItems.filter((t) => t.name === 'run_command' && t.input?.includes('pwd'))
+        expect(pwdTools).toHaveLength(2)
+        expect(pwdTools.map((t) => t.output)).toEqual(['/repo/first-pwd', '/repo/second-pwd'])
+        expect(pwdTools.every((t) => t.status === 'done')).toBe(true)
+
+        // 2. Metrics integrity: exact 7 tool metrics (no duplicates, no bogus "Tool did not complete"/"Interrupted"),
+        //    1 resolved skill metric, and turn tool_calls = 7!
+        const rawDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+        try {
+          const metricRows = rawDb
+            .prepare(
+              'SELECT tool_name, status, error_category FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC',
+            )
+            .all(bot.id) as Array<{ tool_name: string; status: string; error_category: string | null }>
+          expect(metricRows).toHaveLength(7)
+          expect(metricRows.filter((r) => r.tool_name === 'read_file')).toHaveLength(2)
+          expect(metricRows.filter((r) => r.tool_name === 'read_file').every((r) => r.status === 'ok')).toBe(true)
+          expect(metricRows.filter((r) => r.tool_name === 'get_skill')).toEqual([
+            { tool_name: 'get_skill', status: 'ok', error_category: null },
+          ])
+          expect(metricRows.filter((r) => r.tool_name === 'add_rule')).toEqual([
+            { tool_name: 'add_rule', status: 'ok', error_category: null },
+          ])
+          const cmdMetrics = metricRows.filter((r) => r.tool_name === 'run_command')
+          expect(cmdMetrics).toHaveLength(3)
+          expect(cmdMetrics.filter((r) => r.status === 'ok')).toHaveLength(2)
+          expect(cmdMetrics.filter((r) => r.status === 'error')).toHaveLength(1)
+
+          const turnRows = rawDb
+            .prepare('SELECT status, tool_call_count FROM bot_turns WHERE bot_id = ?')
+            .all(bot.id) as Array<{ status: string; tool_call_count: number }>
+          expect(turnRows).toEqual([{ status: 'succeeded', tool_call_count: 7 }])
+        } finally {
+          rawDb.close()
+        }
+
+        // 3. Persistence across restart + pagination + search!
+        svc.shutdown()
+        const svc2 = makeService()
+        closeables.push(() => svc2.shutdown())
+        const reloaded = await svc2.api.open(bot.id)
+        const reloadedTools = reloaded.transcript.items.filter((i) => i.kind === 'tool')
+        expect(reloadedTools).toHaveLength(7)
+        expect(reloadedTools.every((t) => t.status !== 'running')).toBe(true)
+
+        // Verify pagination returns consistent slices without duplicates.
+        const db2 = openBotsDb(path.join(dir, 'bots.sqlite'))
+        try {
+          const page1 = db2.hydrateTranscriptPage(bot.id, { limit: 4 })
+          expect(page1.page.hasMore).toBe(true)
+          const page2 = db2.hydrateTranscriptPage(bot.id, {
+            beforeMessageId: page1.page.oldestMessageId!,
+            limit: 20,
+          })
+          const combinedTools = [...page2.transcript.items, ...page1.transcript.items].filter((i) => i.kind === 'tool')
+          expect(combinedTools).toHaveLength(7)
+        } finally {
+          db2.close()
+        }
+      },
+      15_000,
+    )
+
+    it('supports hook-only fallback when transcript is unavailable, closes only genuinely unresolved tools on error, preserves #180 outgoing-message chip suppression with omitted transcript IDs, and correlates manual terminal turns (FR-2, FR-3, FR-4)', async () => {
+      // 1. Hook-only fallback (no transcriptPath emitted at all).
+      const dir1 = await makeTempDir('opengit-191-hook-only-')
+      const binDir1 = await makeTempDir('opengit-191-hook-only-bin-')
+      const fakeCli1 = await createFakeInteractiveAntigravityBin(binDir1)
+      const svc1 = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => dir1,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli1.binPath,
+        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svc1.shutdown())
+
+      await fakeCli1.setScript({
+        conversationId: 'agy-191-hook-only',
+        omitTranscript: true,
+        useHookRelay: true,
+        turns: [
+          {
+            nativeCalls: [
+              { name: 'read_file', args: { Path: '/repo/only-hook.ts' }, hookCallId: 'call_hook_ok', output: 'hook ok output' },
+              {
+                name: 'run_command',
+                args: { CommandLine: 'exit 2' },
+                hookCallId: 'call_hook_err',
+                output: 'hook command failed',
+                exitCode: 2,
+              },
+            ],
+            mcpCalls: [{ name: 'add_rule', args: { content: 'Hook-only rule.' }, hookCallId: 'call_hook_mcp' }],
+            response: 'Completed via hook-only fallback.',
+          },
+        ],
+      })
+
+      const hookBot = await svc1.api.create({
+        name: 'Hook Fallback Bot',
+        about: '',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+      await svc1.api.prompt(hookBot.id, 'Run without transcript file.')
+      await vi.waitFor(
+        async () => {
+          const d = await svc1.api.open(hookBot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(
+            d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Completed via hook-only fallback.')),
+          ).toBe(true)
+        },
+        { timeout: 8_000 },
+      )
+
+      const hookDetail = await svc1.api.open(hookBot.id)
+      const hookTools = hookDetail.transcript.items.filter(
+        (i): i is Extract<(typeof hookDetail.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(hookTools).toHaveLength(3)
+      expect(hookTools.find((t) => t.name === 'read_file')).toMatchObject({ status: 'done', output: 'hook ok output' })
+      expect(hookTools.find((t) => t.name === 'run_command')).toMatchObject({ status: 'error', output: 'hook command failed' })
+      expect(hookTools.find((t) => t.name === 'add_rule')).toMatchObject({ status: 'done' })
+
+      const db1 = openSqliteConnection(path.join(dir1, 'bots.sqlite'))
+      try {
+        const rows = db1
+          .prepare('SELECT tool_name, status FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC')
+          .all(hookBot.id) as Array<{ tool_name: string; status: string }>
+        expect(rows).toEqual([
+          { tool_name: 'read_file', status: 'ok' },
+          { tool_name: 'run_command', status: 'error' },
+          { tool_name: 'add_rule', status: 'ok' },
+        ])
+      } finally {
+        db1.close()
+      }
+
+      // 2. Genuinely unresolved call + manual terminal turn + #180 outgoing-message suppression with omitted transcript IDs.
+      const dir2 = await makeTempDir('opengit-191-unresolved-')
+      const binDir2 = await makeTempDir('opengit-191-unresolved-bin-')
+      const fakeCli2 = await createFakeInteractiveAntigravityBin(binDir2)
+      const svc2 = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => dir2,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli2.binPath,
+        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 40, submitDelayMs: 25 },
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svc2.shutdown())
+
+      const peerBot = await svc2.api.create({ name: 'Peer Receiver', about: '' })
+      const senderBot = await svc2.api.create({
+        name: 'Sender CLI Bot',
+        about: '',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      await fakeCli2.setScript({
+        conversationId: 'agy-191-unresolved-conv',
+        turns: [
+          {
+            // Turn 0: completed native + `message_bot` MCP calls in step 1, then a genuinely unresolved call in step 2 (all with omitted transcript IDs!)
+            omitTranscriptToolIds: true,
+            toolSteps: [
+              {
+                hookBeforeTranscript: true,
+                nativeCalls: [
+                  { name: 'read_file', args: { Path: '/repo/ok.ts' }, hookCallId: 'call_ok_1', output: 'ok file content' },
+                ],
+                mcpCalls: [
+                  {
+                    name: 'message_bot',
+                    args: { botId: peerBot.id, text: 'Hello peer from omitted-id CLI turn.' },
+                    hookCallId: 'call_msg_peer',
+                  },
+                ],
+              },
+              {
+                hookBeforeTranscript: true,
+                nativeCalls: [
+                  {
+                    name: 'run_command',
+                    args: { CommandLine: 'sleep 999' },
+                    hookCallId: 'call_dangling_1',
+                    leaveUnresolved: true,
+                  },
+                ],
+              },
+            ],
+            response: 'Turn finished with one unresolved tool and one direct message.',
+          },
+          {
+            // Turn 1: Manual terminal turn with omitted transcript IDs and parallel native calls.
+            omitTranscriptToolIds: true,
+            hookBeforeTranscript: true,
+            parallelMcpCalls: true,
+            nativeCalls: [
+              { name: 'read_file', args: { Path: '/repo/m1.ts' }, hookCallId: 'call_manual_1', output: 'MANUAL_1' },
+              { name: 'read_file', args: { Path: '/repo/m2.ts' }, hookCallId: 'call_manual_2', output: 'MANUAL_2' },
+            ],
+            response: 'Manual terminal turn done.',
+          },
+        ],
+      })
+
+      await svc2.api.prompt(senderBot.id, 'Run mixed completed/unresolved/message_bot turn.')
+      await vi.waitFor(
+        async () => {
+          const d = await svc2.api.open(senderBot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(
+            d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn finished with one unresolved')),
+          ).toBe(true)
+        },
+        { timeout: 8_000 },
+      )
+
+      const dTurn0 = await svc2.api.open(senderBot.id)
+      const turn0Tools = dTurn0.transcript.items.filter(
+        (i): i is Extract<(typeof dTurn0.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(turn0Tools).toHaveLength(3)
+      expect(turn0Tools.find((t) => t.name === 'read_file')).toMatchObject({ status: 'done', output: 'ok file content' })
+      expect(turn0Tools.find((t) => t.name === 'run_command')).toMatchObject({ status: 'error', output: 'Interrupted.' })
+      expect(turn0Tools.find((t) => t.name === 'message_bot')).toMatchObject({ status: 'done' })
+
+      // Verify #180 outgoing-message row persisted and linked tool chip is suppressed!
+      const outgoing = dTurn0.transcript.items.filter((i) => i.kind === 'outgoing_bot_message')
+      expect(outgoing).toHaveLength(1)
+      const { visibleBotTranscriptItems } = await import('../src/shared/agentChat')
+      const visible = visibleBotTranscriptItems(dTurn0.transcript.items, true)
+      expect(visible.entries.some((e) => e.item.kind === 'outgoing_bot_message')).toBe(true)
+      expect(visible.entries.some((e) => e.item.kind === 'tool' && e.item.name === 'message_bot')).toBe(false)
+
+      // Manual terminal turn with parallel calls -> exact 2 additional tool rows, zero duplicates or spinners!
+      await svc2.api.attachCliTerminal(senderBot.id)
+      await svc2.api.writeCliTerminal(senderBot.id, 'Manual parallel check\r')
+      await vi.waitFor(
+        async () => {
+          const d = await svc2.api.open(senderBot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(d.bot.cliManualControl).toBe(false)
+          expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Manual terminal turn done.'))).toBe(
+            true,
+          )
+        },
+        { timeout: 8_000 },
+      )
+      const dTurn1 = await svc2.api.open(senderBot.id)
+      const allToolsAfterManual = dTurn1.transcript.items.filter(
+        (i): i is Extract<(typeof dTurn1.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(allToolsAfterManual).toHaveLength(5)
+      expect(allToolsAfterManual.filter((t) => t.status === 'running')).toHaveLength(0)
+      expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m1.ts'))?.output).toBe('MANUAL_1')
+      expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m2.ts'))?.output).toBe('MANUAL_2')
+      await svc2.api.detachCliTerminal(senderBot.id)
     })
   })
 })

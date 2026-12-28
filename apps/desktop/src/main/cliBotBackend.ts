@@ -57,6 +57,7 @@ import type { BotProfileIdentity, BotToolRegistry } from './botToolRegistry'
 import {
   extractTranscriptPathFromHook,
   getTranscriptAdapter,
+  isSyntheticTranscriptToolCallId,
   readTranscriptIncremental,
   type CanonicalTimelineItem,
   type PendingTranscriptToolCall,
@@ -204,6 +205,7 @@ export interface CliBotHookEvent {
   toolName?: string
   toolInput?: unknown
   isOpengitMcpTool?: boolean
+  toolOutput?: string
   toolError?: string
   terminationReason?: string
   error?: string
@@ -285,6 +287,87 @@ function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
 
+function parseMaybeJsonValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return value
+  }
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || value === undefined) return value
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const prop = (value as Record<string, unknown>)[key]
+      if (prop !== undefined) {
+        out[key] = canonicalizeValue(prop)
+      }
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * Deterministic canonical representation of tool arguments used to correlate
+ * Antigravity hook payloads (with provider call IDs) and transcript tool_calls
+ * (which may omit IDs and use synthetic `step:N:tc:M` IDs).
+ */
+export function canonicalizeToolInputForCorrelation(input: unknown): string {
+  const parsed = parseMaybeJsonValue(input)
+  if (parsed === undefined || parsed === null || parsed === '') return ''
+  try {
+    return JSON.stringify(canonicalizeValue(parsed)) ?? ''
+  } catch {
+    return String(parsed)
+  }
+}
+
+function isEmptyToolInput(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return true
+  const rec = asRecord(value)
+  if (rec) {
+    return Object.keys(rec).filter((key) => rec[key] !== undefined).length === 0
+  }
+  return false
+}
+
+/**
+ * Check whether two tool inputs are compatible for fallback correlation:
+ * exact canonical match, either side empty, or one plain object's defined keys
+ * are a subset of the other's with identical canonical values for all shared keys.
+ */
+function areToolInputsCompatible(rawA: unknown, rawB: unknown): boolean {
+  const a = parseMaybeJsonValue(rawA)
+  const b = parseMaybeJsonValue(rawB)
+  if (isEmptyToolInput(a) || isEmptyToolInput(b)) return true
+  const canonicalA = canonicalizeToolInputForCorrelation(a)
+  const canonicalB = canonicalizeToolInputForCorrelation(b)
+  if (canonicalA === canonicalB) return true
+  const recA = asRecord(a)
+  const recB = asRecord(b)
+  if (!recA || !recB) return false
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined)
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined)
+  const [smaller, larger] = keysA.length <= keysB.length ? [recA, recB] : [recB, recA]
+  const smallerKeys = keysA.length <= keysB.length ? keysA : keysB
+  for (const key of smallerKeys) {
+    if (!(key in larger) || larger[key] === undefined) return false
+    if (canonicalizeToolInputForCorrelation(smaller[key]) !== canonicalizeToolInputForCorrelation(larger[key])) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Normalize an Antigravity `call_mcp_tool` step or `mcp:<server>/<tool>` transcript tool name
  * so opengit bot tools surface under their canonical tool name (e.g. `respond_to_message`)
@@ -294,7 +377,8 @@ export function normalizeAntigravityToolCall(
   rawToolName: string,
   rawParameters: unknown,
 ): { toolName: string; input: unknown; isOpengitMcpTool: boolean } {
-  const params = asRecord(rawParameters)
+  const parsedParameters = parseMaybeJsonValue(rawParameters)
+  const params = asRecord(parsedParameters)
   if (rawToolName === 'call_mcp_tool' && params) {
     const serverName =
       asNonEmptyString(params.ServerName) ??
@@ -306,7 +390,7 @@ export function normalizeAntigravityToolCall(
       asNonEmptyString(params.toolName) ??
       asNonEmptyString(params.tool_name) ??
       ''
-    const mcpArgs =
+    const rawMcpArgs =
       params.Arguments !== undefined
         ? params.Arguments
         : params.arguments !== undefined
@@ -314,6 +398,7 @@ export function normalizeAntigravityToolCall(
           : params.args !== undefined
             ? params.args
             : {}
+    const mcpArgs = parseMaybeJsonValue(rawMcpArgs)
     if (mcpToolName) {
       const isOpengitMcpTool = !serverName || OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES.has(serverName)
       const normalizedName = isOpengitMcpTool ? mcpToolName : `${serverName}/${mcpToolName}`
@@ -329,13 +414,13 @@ export function normalizeAntigravityToolCall(
       const isOpengitMcpTool = OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES.has(serverName)
       return {
         toolName: isOpengitMcpTool ? toolName : `${serverName}/${toolName}`,
-        input: rawParameters ?? {},
+        input: parsedParameters ?? {},
         isOpengitMcpTool,
       }
     }
-    return { toolName: rest || 'tool', input: rawParameters ?? {}, isOpengitMcpTool: true }
+    return { toolName: rest || 'tool', input: parsedParameters ?? {}, isOpengitMcpTool: true }
   }
-  return { toolName: rawToolName || 'tool', input: rawParameters ?? {}, isOpengitMcpTool: false }
+  return { toolName: rawToolName || 'tool', input: parsedParameters ?? {}, isOpengitMcpTool: false }
 }
 
 /**
@@ -358,10 +443,14 @@ export function cleanAntigravityToolOutput(raw: unknown): string {
   return text.replace(/^Created At: [^\n]+\nCompleted At: [^\n]+\n/, '')
 }
 
-const POSIX_BOT_HOOK_RELAY_SCRIPT = `#!/bin/sh
+export const POSIX_BOT_HOOK_RELAY_SCRIPT = `#!/bin/sh
 # opengit CLI bot isolated hook relay (writes only to OPENGIT_CLI_BOT_SPOOL, never managed CLI agent hooks)
 spool="\${OPENGIT_CLI_BOT_SPOOL:-}"
-reply="\${1:-{}}"
+if [ "$#" -gt 0 ] && [ -n "$1" ]; then
+  reply="$1"
+else
+  reply='{}'
+fi
 if [ -n "$spool" ]; then
   payload=$(cat)
   if [ -n "$payload" ]; then
@@ -373,16 +462,23 @@ printf '%s\\n' "$reply"
 exit 0
 `
 
-const WIN_BOT_HOOK_RELAY_SCRIPT = `@echo off
-setlocal
+export const WIN_BOT_HOOK_RELAY_SCRIPT = `@echo off
+setlocal EnableDelayedExpansion
 set "reply=%~1"
-if "%reply%"=="" set "reply={}"
+if not defined reply set "reply={}"
+if /i "!reply!"=="allow" (
+  set reply={"decision":"allow"}
+)
 if defined OPENGIT_CLI_BOT_SPOOL (
   node -e "const fs=require('fs');const d=fs.readFileSync(0,'utf8').replace(/[\\r\\n]+/g,' ').trim();if(d)fs.appendFileSync(process.env.OPENGIT_CLI_BOT_SPOOL,d+'\\n');" 2>nul
 )
-echo %reply%
+echo !reply!
 exit /b 0
 `
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
 
 /**
  * Write the isolated per-bot Antigravity workspace plugin into
@@ -438,8 +534,14 @@ export async function writeAntigravityBotMcpPlugin(
     await fs.chmod(relayPath, 0o700).catch(() => undefined)
   }
 
-  const hookCmd = (reply: string): string =>
-    isWin ? `.\\${relayFileName} "${reply.replaceAll('"', '\\"')}"` : `./${relayFileName} '${reply}'`
+  const hookCmd = (reply: string): string => {
+    if (isWin) {
+      if (reply === '{"decision":"allow"}') return `.\\${relayFileName} allow`
+      if (reply === '{}') return `.\\${relayFileName} "{}"`
+      return `.\\${relayFileName} "${reply.replaceAll('"', '""')}"`
+    }
+    return `./${relayFileName} ${shellSingleQuote(reply)}`
+  }
 
   const hooksConfig = {
     'opengit-bot': {
@@ -539,7 +641,14 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
   let isOpengitMcpTool: boolean | undefined
   const toolCall = asRecord(obj.toolCall)
   if (toolCall) {
-    toolCallId = asNonEmptyString(toolCall.id) ?? asNonEmptyString(obj.toolCallId) ?? undefined
+    toolCallId =
+      asNonEmptyString(toolCall.id) ??
+      asNonEmptyString(toolCall.call_id) ??
+      asNonEmptyString(toolCall.tool_call_id) ??
+      asNonEmptyString(toolCall.toolCallId) ??
+      asNonEmptyString(obj.toolCallId) ??
+      asNonEmptyString(obj.tool_call_id) ??
+      undefined
     const rawName = asNonEmptyString(toolCall.name) ?? asNonEmptyString(toolCall.toolName) ?? 'tool'
     const rawArgs = toolCall.args ?? toolCall.arguments ?? toolCall.input ?? {}
     const normalized = normalizeAntigravityToolCall(rawName, rawArgs)
@@ -547,6 +656,21 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
     toolInput = normalized.input
     isOpengitMcpTool = normalized.isOpengitMcpTool
   }
+
+  const rawToolOutput =
+    obj.tool_output !== undefined
+      ? obj.tool_output
+      : obj.tool_response !== undefined
+        ? obj.tool_response
+        : obj.output !== undefined
+          ? obj.output
+          : obj.result !== undefined
+            ? obj.result
+            : obj.response
+  const toolOutput =
+    eventName === 'PostToolUse' && rawToolOutput !== undefined
+      ? cleanAntigravityToolOutput(rawToolOutput)
+      : undefined
 
   let compactionPhase: CliBotHookEvent['compactionPhase']
   let compactionSummary: string | undefined
@@ -580,6 +704,7 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
     ...(toolName ? { toolName } : {}),
     ...(toolInput !== undefined ? { toolInput } : {}),
     ...(isOpengitMcpTool !== undefined ? { isOpengitMcpTool } : {}),
+    ...(toolOutput !== undefined ? { toolOutput } : {}),
     ...(eventName === 'PostToolUse' && error ? { toolError: error } : {}),
     ...(terminationReason ? { terminationReason } : {}),
     ...(error ? { error } : {}),
@@ -1189,16 +1314,39 @@ export async function createCliBotSessionHandle(
   let transcriptWatcher: FSWatcher | null = null
   let transcriptSyncInFlight: Promise<void> | null = null
   let transcriptResyncQueued = false
+  let transcriptResyncFinal = false
+  let transcriptUsable = false
   let activeSyncPollTimer: NodeJS.Timeout | null = null
   let loadedSyncStateConversationId: string | null = null
   let ptySignalWindow = ''
   const reconciledKeys = new Set<string>()
 
-  // Active turn & tool deduplication state
-  const activeTools = new Map<string, { id: string; name: string; startedAt: number; isOpengitMcpTool: boolean }>()
+  // Active turn & tool correlation/deduplication state
+  interface TrackedToolCall {
+    rowId: string
+    name: string
+    input: unknown
+    canonicalArgs: string
+    hookCallId: string | null
+    hookCallIdSynthetic: boolean
+    transcriptCallId: string | null
+    transcriptCallIdSynthetic: boolean
+    startedAt: number
+    transcriptStartedAt: number | null
+    isOpengitMcpTool: boolean
+    completed: boolean
+    postToolUseReceived: boolean
+    postToolUseAt: number | null
+    hookOutput: string | null
+    hookError: string | null
+  }
+  const turnTools: TrackedToolCall[] = []
+  const trackedByRowId = new Map<string, TrackedToolCall>()
+  const idToRowId = new Map<string, string>()
   const claimedMcpToolCallIds = new Set<string>()
   const completedToolCallIds = new Set<string>()
   const mcpBridgeManagedStepIds = new Set<string>()
+  let nextSyntheticHookToolSeq = 0
   let suppressNextUserInputCount = 0
   let currentTurnEmittedAssistant = false
   let currentTurnEmittedThinking = false
@@ -1454,6 +1602,7 @@ export async function createCliBotSessionHandle(
     transcriptLineCount = 0
     transcriptLastTurnId = null
     transcriptPendingToolCalls = []
+    transcriptUsable = false
     reconciledKeys.clear()
     stopTranscriptWatcher()
     await fs.rm(cliSyncStatePath(options.homeDir), { force: true }).catch(() => undefined)
@@ -1509,24 +1658,175 @@ export async function createCliBotSessionHandle(
     }
   }
 
+  function resolveTrackedToolById(id: string | null | undefined): TrackedToolCall | undefined {
+    if (!id) return undefined
+    const rowId = idToRowId.get(id)
+    return rowId ? trackedByRowId.get(rowId) : undefined
+  }
+
+  function findCorrelatedTrackedTool(params: {
+    source: 'hook' | 'transcript'
+    incomingId: string | null
+    incomingIdSynthetic: boolean
+    name: string
+    input: unknown
+    canonicalArgs: string
+    exclude?: ReadonlySet<TrackedToolCall>
+    exactOnly?: boolean
+  }): TrackedToolCall | undefined {
+    if (params.incomingId) {
+      const exact = resolveTrackedToolById(params.incomingId)
+      if (exact && !params.exclude?.has(exact)) {
+        return exact
+      }
+    }
+
+    const candidates = turnTools.filter((entry) => {
+      if (params.exclude?.has(entry)) return false
+      if (entry.name !== params.name) return false
+      if (params.source === 'transcript') {
+        if (entry.transcriptCallId !== null) return false
+        // Never merge two genuinely distinct explicit provider IDs.
+        if (!params.incomingIdSynthetic && entry.hookCallId && !entry.hookCallIdSynthetic && entry.hookCallId !== params.incomingId) {
+          return false
+        }
+        return true
+      }
+      if (entry.hookCallId !== null) return false
+      if (
+        !params.incomingIdSynthetic &&
+        entry.transcriptCallId &&
+        !entry.transcriptCallIdSynthetic &&
+        entry.transcriptCallId !== params.incomingId
+      ) {
+        return false
+      }
+      return true
+    })
+
+    if (candidates.length === 0) return undefined
+
+    // Prefer exact (name, canonicalArgs) match on still-active calls first, then already-completed calls.
+    const activeExact = candidates.find((c) => !c.completed && c.canonicalArgs === params.canonicalArgs)
+    if (activeExact) return activeExact
+    const completedExact = candidates.find((c) => c.completed && c.canonicalArgs === params.canonicalArgs)
+    if (completedExact) return completedExact
+    if (params.exactOnly) return undefined
+
+    // Fallback: compatible or empty args (e.g. one side omitted args or added defaults), never merging contradicting args.
+    const activeCompat = candidates.find((c) => !c.completed && areToolInputsCompatible(c.input, params.input))
+    if (activeCompat) return activeCompat
+    return candidates.find((c) => c.completed && areToolInputsCompatible(c.input, params.input))
+  }
+
+  function startTrackedTool(params: {
+    rowId: string
+    name: string
+    input: unknown
+    canonicalArgs: string
+    hookCallId: string | null
+    hookCallIdSynthetic: boolean
+    transcriptCallId: string | null
+    transcriptCallIdSynthetic: boolean
+    startedAt: number
+    transcriptStartedAt: number | null
+    isOpengitMcpTool: boolean
+    at: number
+  }): TrackedToolCall {
+    const tracked: TrackedToolCall = {
+      rowId: params.rowId,
+      name: params.name,
+      input: params.input,
+      canonicalArgs: params.canonicalArgs,
+      hookCallId: params.hookCallId,
+      hookCallIdSynthetic: params.hookCallIdSynthetic,
+      transcriptCallId: params.transcriptCallId,
+      transcriptCallIdSynthetic: params.transcriptCallIdSynthetic,
+      startedAt: params.startedAt,
+      transcriptStartedAt: params.transcriptStartedAt,
+      isOpengitMcpTool: params.isOpengitMcpTool,
+      completed: false,
+      postToolUseReceived: false,
+      postToolUseAt: null,
+      hookOutput: null,
+      hookError: null,
+    }
+    turnTools.push(tracked)
+    trackedByRowId.set(tracked.rowId, tracked)
+    idToRowId.set(tracked.rowId, tracked.rowId)
+    if (tracked.hookCallId) idToRowId.set(tracked.hookCallId, tracked.rowId)
+    if (tracked.transcriptCallId) idToRowId.set(tracked.transcriptCallId, tracked.rowId)
+    if (tracked.isOpengitMcpTool) {
+      mcpBridgeManagedStepIds.add(tracked.rowId)
+    }
+    currentTurnToolCount++
+    currentTurnLastEventKind = 'tool'
+    const summary =
+      options.registry.summarizeTool(tracked.name, tracked.input) ||
+      toolSummary(tracked.name, tracked.input)
+    const formattedInput = formatToolInputJson(tracked.name, tracked.input)
+    emitEvent({
+      type: 'tool_start',
+      id: tracked.rowId,
+      name: tracked.name,
+      summary,
+      ...(formattedInput ? { input: formattedInput } : {}),
+      at: params.at,
+    })
+    return tracked
+  }
+
+  function completeTrackedTool(
+    tracked: TrackedToolCall,
+    params: { output: string; isError: boolean; at: number; fromTranscript: boolean },
+  ): void {
+    if (tracked.completed || completedToolCallIds.has(tracked.rowId)) return
+    tracked.completed = true
+    completedToolCallIds.add(tracked.rowId)
+    claimedMcpToolCallIds.delete(tracked.rowId)
+    const startTs =
+      params.fromTranscript && tracked.transcriptStartedAt !== null ? tracked.transcriptStartedAt : tracked.startedAt
+    emitEvent({
+      type: 'tool_end',
+      id: tracked.rowId,
+      output: params.output,
+      isError: params.isError,
+      durationMs: Math.max(0, params.at - startTs),
+      at: params.at,
+    })
+    mcpBridgeManagedStepIds.delete(tracked.rowId)
+  }
+
+  function finalizePostToolUsePendingTools(): void {
+    for (const tracked of turnTools) {
+      if (tracked.completed || !tracked.postToolUseReceived) continue
+      completeTrackedTool(tracked, {
+        output: tracked.hookError ?? tracked.hookOutput ?? '',
+        isError: Boolean(tracked.hookError),
+        at: tracked.postToolUseAt ?? now(),
+        fromTranscript: false,
+      })
+    }
+  }
+
   function closeDanglingTools(reasonText: string): void {
-    for (const active of activeTools.values()) {
-      completedToolCallIds.add(active.id)
-      emitEvent({
-        type: 'tool_end',
-        id: active.id,
+    const at = now()
+    for (const tracked of turnTools) {
+      if (tracked.completed) continue
+      completeTrackedTool(tracked, {
         output: reasonText,
         isError: true,
-        durationMs: Math.max(0, now() - active.startedAt),
-        at: now(),
+        at,
+        fromTranscript: false,
       })
-      mcpBridgeManagedStepIds.delete(active.id)
     }
-    activeTools.clear()
     claimedMcpToolCallIds.clear()
   }
 
-  function applyCanonicalTranscriptItem(item: CanonicalTimelineItem): void {
+  function applyCanonicalTranscriptItem(
+    item: CanonicalTimelineItem,
+    preBoundTranscriptMatches?: ReadonlyMap<string, TrackedToolCall>,
+  ): void {
     if (disposed) return
     if (reconciledKeys.has(item.sourceKey)) return
     recordReconciledKey(item.sourceKey)
@@ -1565,68 +1865,77 @@ export async function createCliBotSessionHandle(
     }
 
     if (item.kind === 'tool_call') {
-      const normalized = normalizeAntigravityToolCall(item.toolName, (() => {
-        try {
-          return JSON.parse(item.input)
-        } catch {
-          return item.input
+      const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
+      const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
+      const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
+      const canonicalArgs = canonicalizeToolInputForCorrelation(normalized.input)
+
+      const matched =
+        preBoundTranscriptMatches?.get(item.sourceKey) ??
+        findCorrelatedTrackedTool({
+          source: 'transcript',
+          incomingId: transcriptCallId,
+          incomingIdSynthetic: transcriptCallIdSynthetic,
+          name: normalized.toolName,
+          input: normalized.input,
+          canonicalArgs,
+        })
+      if (matched) {
+        if (!matched.transcriptCallId) {
+          matched.transcriptCallId = transcriptCallId
+          matched.transcriptCallIdSynthetic = transcriptCallIdSynthetic
         }
-      })())
-      const toolCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
-      if (activeTools.has(toolCallId) || completedToolCallIds.has(toolCallId)) {
+        if (matched.transcriptStartedAt === null) {
+          matched.transcriptStartedAt = item.at
+        }
+        if (normalized.isOpengitMcpTool && !matched.isOpengitMcpTool) {
+          matched.isOpengitMcpTool = true
+          if (!matched.completed) {
+            mcpBridgeManagedStepIds.add(matched.rowId)
+          }
+        }
+        idToRowId.set(transcriptCallId, matched.rowId)
         return
       }
-      activeTools.set(toolCallId, {
-        id: toolCallId,
+
+      startTrackedTool({
+        rowId: transcriptCallId,
         name: normalized.toolName,
-        startedAt: item.at,
+        input: normalized.input,
+        canonicalArgs,
+        hookCallId: null,
+        hookCallIdSynthetic: false,
+        transcriptCallId,
+        transcriptCallIdSynthetic,
+        startedAt: now(),
+        transcriptStartedAt: item.at,
         isOpengitMcpTool: normalized.isOpengitMcpTool,
-      })
-      if (normalized.isOpengitMcpTool) {
-        mcpBridgeManagedStepIds.add(toolCallId)
-      }
-      currentTurnToolCount++
-      currentTurnLastEventKind = 'tool'
-      const summary =
-        options.registry.summarizeTool(normalized.toolName, normalized.input) ||
-        toolSummary(normalized.toolName, normalized.input)
-      const formattedInput = formatToolInputJson(normalized.toolName, normalized.input)
-      emitEvent({
-        type: 'tool_start',
-        id: toolCallId,
-        name: normalized.toolName,
-        summary,
-        ...(formattedInput ? { input: formattedInput } : {}),
         at: item.at,
       })
       return
     }
 
     if (item.kind === 'tool_result') {
-      let toolCallId = item.toolCallId || null
-      if (!toolCallId || (!activeTools.has(toolCallId) && !completedToolCallIds.has(toolCallId))) {
-        // Pair with the oldest still-open tool call if explicit ID wasn't echoed.
-        const firstActive = activeTools.keys().next().value
-        if (firstActive && (!toolCallId || !activeTools.has(toolCallId))) {
-          toolCallId = firstActive
-        }
+      let tracked = item.toolCallId ? resolveTrackedToolById(item.toolCallId) : undefined
+      if (!tracked && item.toolName) {
+        const normalizedName = normalizeAntigravityToolCall(item.toolName, {}).toolName
+        tracked = turnTools.find((entry) => !entry.completed && entry.name === normalizedName)
       }
-      if (!toolCallId) return
-      if (completedToolCallIds.has(toolCallId)) return
-      completedToolCallIds.add(toolCallId)
-      const active = activeTools.get(toolCallId)
-      if (active) activeTools.delete(toolCallId)
-      claimedMcpToolCallIds.delete(toolCallId)
+      if (!tracked) {
+        // Pair with the oldest still-open tool call if explicit ID wasn't echoed.
+        tracked = turnTools.find((entry) => !entry.completed)
+      }
+      if (!tracked) return
+      if (item.toolCallId) {
+        idToRowId.set(item.toolCallId, tracked.rowId)
+      }
       const rawOutput = item.output || item.error || ''
-      emitEvent({
-        type: 'tool_end',
-        id: toolCallId,
+      completeTrackedTool(tracked, {
         output: cleanAntigravityToolOutput(rawOutput),
         isError: Boolean(item.isError),
-        ...(active ? { durationMs: Math.max(0, item.at - active.startedAt) } : {}),
         at: item.at,
+        fromTranscript: true,
       })
-      mcpBridgeManagedStepIds.delete(toolCallId)
       return
     }
 
@@ -1644,6 +1953,40 @@ export async function createCliBotSessionHandle(
           error: item.status === 'failed' ? (item.error || 'Antigravity turn failed.') : null,
         })
       }
+    }
+  }
+
+  /**
+   * Apply a batch of canonical transcript items, pre-binding exact `(toolName, canonicalArgs)`
+   * matches for parallel tool calls before fallback matching so out-of-order hook arrival
+   * never swaps two parallel calls of the same tool.
+   */
+  function applyCanonicalTranscriptBatch(items: readonly CanonicalTimelineItem[]): void {
+    const preBound = new Map<string, TrackedToolCall>()
+    const reserved = new Set<TrackedToolCall>()
+    for (const item of items) {
+      if (item.kind !== 'tool_call' || reconciledKeys.has(item.sourceKey)) continue
+      const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
+      const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
+      const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
+      const canonicalArgs = canonicalizeToolInputForCorrelation(normalized.input)
+      const match = findCorrelatedTrackedTool({
+        source: 'transcript',
+        incomingId: transcriptCallId,
+        incomingIdSynthetic: transcriptCallIdSynthetic,
+        name: normalized.toolName,
+        input: normalized.input,
+        canonicalArgs,
+        exclude: reserved,
+        exactOnly: true,
+      })
+      if (match) {
+        preBound.set(item.sourceKey, match)
+        reserved.add(match)
+      }
+    }
+    for (const item of items) {
+      applyCanonicalTranscriptItem(item, preBound)
     }
   }
 
@@ -1702,13 +2045,25 @@ export async function createCliBotSessionHandle(
     if (disposed || !transcriptPath) return
     if (transcriptSyncInFlight) {
       transcriptResyncQueued = true
+      if (isFinal) transcriptResyncFinal = true
       await transcriptSyncInFlight
       return
     }
     const run = async () => {
+      let currentFinal = isFinal
       do {
         transcriptResyncQueued = false
+        if (transcriptResyncFinal) {
+          currentFinal = true
+          transcriptResyncFinal = false
+        }
         if (disposed || !transcriptPath) break
+        const adapter = getTranscriptAdapter(options.harnessId)
+        const upgraded = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(transcriptPath) : transcriptPath
+        if (upgraded !== transcriptPath) {
+          await attachTranscriptPath(upgraded)
+          if (!transcriptPath) break
+        }
         const prevOffset = transcriptByteOffset
         const chunk = await readTranscriptIncremental(
           options.harnessId,
@@ -1719,9 +2074,10 @@ export async function createCliBotSessionHandle(
             lastTurnId: transcriptLastTurnId,
             pendingToolCalls: transcriptPendingToolCalls,
           },
-          { isFinal, now },
+          { isFinal: currentFinal, now },
         )
         if (chunk.status === 'ok') {
+          transcriptUsable = true
           const nextOffset = chunk.nextByteOffset
           const resolvedPath = chunk.resolvedPath
           transcriptByteOffset = nextOffset
@@ -1730,11 +2086,11 @@ export async function createCliBotSessionHandle(
           if (chunk.nextPendingToolCalls !== undefined) {
             transcriptPendingToolCalls = chunk.nextPendingToolCalls
           }
-          for (const item of chunk.items) {
-            applyCanonicalTranscriptItem(item)
-          }
+          applyCanonicalTranscriptBatch(chunk.items)
           await scanRawTranscriptForCompaction(resolvedPath, prevOffset, nextOffset)
           await savePersistedSyncState()
+        } else if (chunk.status === 'missing' || chunk.status === 'error') {
+          transcriptUsable = false
         }
       } while (transcriptResyncQueued && !disposed)
     }
@@ -1799,6 +2155,7 @@ export async function createCliBotSessionHandle(
       currentTurnEmittedAssistant = true
       emitEvent({ type: 'text', delta: res.fallbackText.trim(), at: now() })
     }
+    finalizePostToolUsePendingTools()
     closeDanglingTools(res.aborted ? 'Stopped.' : res.error ?? 'Interrupted.')
     if (currentTurnEmittedAssistant || currentTurnEmittedThinking || res.error) {
       emitEvent({
@@ -1834,8 +2191,10 @@ export async function createCliBotSessionHandle(
     currentTurnEmittedUserManual = false
     currentTurnToolCount = 0
     currentTurnLastEventKind = 'none'
+    turnTools.length = 0
+    trackedByRowId.clear()
+    idToRowId.clear()
     completedToolCallIds.clear()
-    activeTools.clear()
     claimedMcpToolCallIds.clear()
     mcpBridgeManagedStepIds.clear()
   }
@@ -1922,54 +2281,84 @@ export async function createCliBotSessionHandle(
     }
 
     if (ev.eventName === 'PreToolUse' && ev.toolName) {
-      const toolCallId = ev.toolCallId || `agy_hook_tc_${now()}_${ev.toolName}`
-      if (!activeTools.has(toolCallId) && !completedToolCallIds.has(toolCallId)) {
-        activeTools.set(toolCallId, {
-          id: toolCallId,
-          name: ev.toolName,
-          startedAt: now(),
-          isOpengitMcpTool: Boolean(ev.isOpengitMcpTool),
-        })
-        if (ev.isOpengitMcpTool) {
-          mcpBridgeManagedStepIds.add(toolCallId)
-        }
-        currentTurnToolCount++
-        currentTurnLastEventKind = 'tool'
-        const summary =
-          options.registry.summarizeTool(ev.toolName, ev.toolInput) ||
-          toolSummary(ev.toolName, ev.toolInput)
-        const formattedInput = formatToolInputJson(ev.toolName, ev.toolInput)
-        emitEvent({
-          type: 'tool_start',
-          id: toolCallId,
-          name: ev.toolName,
-          summary,
-          ...(formattedInput ? { input: formattedInput } : {}),
-          at: now(),
-        })
+      // Sync transcript first so canonical transcript entries take priority (preserving
+      // thinking -> intermediate text -> tool_call order and authoritative transcript IDs).
+      if (transcriptPath) {
+        await syncTranscript(false)
       }
+      const hookCallIdSynthetic = !ev.toolCallId
+      const hookCallId = ev.toolCallId ?? `agy_hook_tc_${now()}_${++nextSyntheticHookToolSeq}_${ev.toolName}`
+      const canonicalArgs = canonicalizeToolInputForCorrelation(ev.toolInput)
+      const existing = findCorrelatedTrackedTool({
+        source: 'hook',
+        incomingId: hookCallId,
+        incomingIdSynthetic: hookCallIdSynthetic,
+        name: ev.toolName,
+        input: ev.toolInput,
+        canonicalArgs,
+      })
+      if (existing) {
+        if (!existing.hookCallId) {
+          existing.hookCallId = hookCallId
+          existing.hookCallIdSynthetic = hookCallIdSynthetic
+        }
+        idToRowId.set(hookCallId, existing.rowId)
+        return
+      }
+      startTrackedTool({
+        rowId: hookCallId,
+        name: ev.toolName,
+        input: ev.toolInput,
+        canonicalArgs,
+        hookCallId,
+        hookCallIdSynthetic,
+        transcriptCallId: null,
+        transcriptCallIdSynthetic: false,
+        startedAt: now(),
+        transcriptStartedAt: null,
+        isOpengitMcpTool: Boolean(ev.isOpengitMcpTool),
+        at: now(),
+      })
       return
     }
 
     if (ev.eventName === 'PostToolUse') {
-      await syncTranscript(false)
-      if (ev.toolCallId && activeTools.has(ev.toolCallId) && !completedToolCallIds.has(ev.toolCallId)) {
-        // If transcript didn't yet record the result, wait until next sync or Stop (unless error was reported directly).
-        if (ev.toolError) {
-          const active = activeTools.get(ev.toolCallId)!
-          activeTools.delete(ev.toolCallId)
-          claimedMcpToolCallIds.delete(ev.toolCallId)
-          completedToolCallIds.add(ev.toolCallId)
-          emitEvent({
-            type: 'tool_end',
-            id: ev.toolCallId,
-            output: ev.toolError,
-            isError: true,
-            durationMs: Math.max(0, now() - active.startedAt),
-            at: now(),
-          })
-          mcpBridgeManagedStepIds.delete(ev.toolCallId)
+      if (transcriptPath) {
+        await syncTranscript(false)
+      }
+      let tracked = ev.toolCallId ? resolveTrackedToolById(ev.toolCallId) : undefined
+      if (!tracked && ev.toolName) {
+        const canonicalArgs = canonicalizeToolInputForCorrelation(ev.toolInput)
+        tracked =
+          turnTools.find((entry) => !entry.completed && entry.name === ev.toolName && entry.canonicalArgs === canonicalArgs) ??
+          turnTools.find(
+            (entry) => !entry.completed && entry.name === ev.toolName && areToolInputsCompatible(entry.input, ev.toolInput),
+          ) ??
+          turnTools.find((entry) => !entry.completed && entry.name === ev.toolName)
+      }
+      if (!tracked || tracked.completed || completedToolCallIds.has(tracked.rowId)) {
+        return
+      }
+      if (ev.toolCallId) {
+        if (!tracked.hookCallId) {
+          tracked.hookCallId = ev.toolCallId
+          tracked.hookCallIdSynthetic = false
         }
+        idToRowId.set(ev.toolCallId, tracked.rowId)
+      }
+      tracked.postToolUseReceived = true
+      tracked.postToolUseAt = now()
+      if (ev.toolOutput !== undefined) tracked.hookOutput = ev.toolOutput
+      if (ev.toolError) tracked.hookError = ev.toolError
+
+      const hasActiveTranscript = Boolean(transcriptPath && transcriptUsable && transcriptByteOffset > 0)
+      if (!hasActiveTranscript || ev.toolError) {
+        completeTrackedTool(tracked, {
+          output: ev.toolError ?? ev.toolOutput ?? '',
+          isError: Boolean(ev.toolError),
+          at: now(),
+          fromTranscript: false,
+        })
       }
       return
     }
@@ -2245,14 +2634,26 @@ export async function createCliBotSessionHandle(
         },
         beforeToolCall: options.beforeToolCall,
         onToolExecuted: options.onToolExecuted,
-        resolveActiveToolCallId: (toolName) => {
-          for (const active of activeTools.values()) {
-            if (active.isOpengitMcpTool && active.name === toolName && !claimedMcpToolCallIds.has(active.id)) {
-              claimedMcpToolCallIds.add(active.id)
-              return active.id
+        resolveActiveToolCallId: (toolName, args) => {
+          const candidates = turnTools.filter(
+            (entry) =>
+              !entry.completed &&
+              entry.isOpengitMcpTool &&
+              entry.name === toolName &&
+              !claimedMcpToolCallIds.has(entry.rowId),
+          )
+          if (candidates.length === 0) return undefined
+          if (args !== undefined) {
+            const canonicalArgs = canonicalizeToolInputForCorrelation(args)
+            const exact = candidates.find((entry) => entry.canonicalArgs === canonicalArgs)
+            if (exact) {
+              claimedMcpToolCallIds.add(exact.rowId)
+              return exact.rowId
             }
           }
-          return undefined
+          const first = candidates[0]
+          claimedMcpToolCallIds.add(first.rowId)
+          return first.rowId
         },
         getTurnSignal: () => activeTurnAbortController?.signal,
       })
@@ -2555,6 +2956,7 @@ export async function createCliBotSessionHandle(
       emitEvent({ type: 'text', delta: result.fallbackText.trim(), at: now() })
     }
 
+    finalizePostToolUsePendingTools()
     closeDanglingTools(result.aborted ? 'Stopped.' : result.error ?? 'Interrupted.')
 
     if (!result.aborted && (currentTurnEmittedAssistant || currentTurnEmittedThinking || result.error)) {
@@ -3284,7 +3686,9 @@ export async function createCliBotSessionHandle(
         void options.adapter.cleanupWorkspaceMcp(options.homeDir)
       }
       mcpBridgeManagedStepIds.clear()
-      activeTools.clear()
+      turnTools.length = 0
+      trackedByRowId.clear()
+      idToRowId.clear()
       claimedMcpToolCallIds.clear()
       completedToolCallIds.clear()
       setStatus('ended')

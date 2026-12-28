@@ -55,8 +55,8 @@ export interface RegisterBotMcpSessionOptions {
   excludeTools?: ReadonlySet<string>
   recordAudit?: BotToolAuditSink
   onToolExecuted?: (event: BotMcpBridgeToolCallEvent) => void
-  /** Optional resolver returning the currently active harness toolCallId for `toolName` (when `PreToolUse` fired first). */
-  resolveActiveToolCallId?: (toolName: string) => string | undefined
+  /** Optional resolver returning the currently active harness toolCallId for `toolName` (when `PreToolUse` or transcript fired first). */
+  resolveActiveToolCallId?: (toolName: string, args?: unknown) => string | undefined
   /** Optional explicit abort signal getter for the currently running CLI turn. */
   getTurnSignal?: () => AbortSignal | undefined
 }
@@ -298,7 +298,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
         }
       }
 
-      const resolvedActiveToolCallId = session.resolveActiveToolCallId?.(toolName)
+      const resolvedActiveToolCallId = session.resolveActiveToolCallId?.(toolName, args)
       const toolCallId =
         typeof resolvedActiveToolCallId === 'string' && resolvedActiveToolCallId.trim()
           ? resolvedActiveToolCallId.trim()

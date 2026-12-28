@@ -86,6 +86,16 @@ export interface PendingTranscriptToolCall {
   toolName: string
 }
 
+const SYNTHETIC_TRANSCRIPT_TOOL_CALL_ID_RE = /^(?:step|line):\d+(?::tc:\d+)?$/
+
+/**
+ * Return true when `toolCallId` was synthesized from transcript line/step indices
+ * because the harness omitted a provider call ID in the transcript entry.
+ */
+export function isSyntheticTranscriptToolCallId(toolCallId: string | null | undefined): boolean {
+  return typeof toolCallId === 'string' && SYNTHETIC_TRANSCRIPT_TOOL_CALL_ID_RE.test(toolCallId)
+}
+
 export interface TranscriptParseContext {
   /** 0-based line index of the first line in `lines`. */
   startLineIndex: number
@@ -1208,6 +1218,7 @@ const antigravityAdapter: TranscriptAdapter = {
       // Current Antigravity CLI step format: GENERIC tool outputs (never misclassified as assistant prose).
       if (normalizedType === 'GENERIC') {
         const explicitCallId = asString(entry.tool_call_id) ?? asString(entry.toolCallId) ?? asString(entry.call_id)
+        const rawEntryToolName = asString(entry.tool_name) ?? asString(entry.toolName) ?? asString(entry.name)
         let pairedCall: PendingTranscriptToolCall | undefined
         if (explicitCallId) {
           const matchIdx = pendingToolCalls.findIndex((c) => c.toolCallId === explicitCallId)
@@ -1215,11 +1226,25 @@ const antigravityAdapter: TranscriptAdapter = {
             pairedCall = pendingToolCalls.splice(matchIdx, 1)[0]
           }
         } else if (pendingToolCalls.length > 0) {
-          pairedCall = pendingToolCalls.shift()
+          if (rawEntryToolName) {
+            const matchIdx = pendingToolCalls.findIndex(
+              (c) =>
+                c.toolName === rawEntryToolName ||
+                (rawEntryToolName === 'call_mcp_tool' && c.toolName.startsWith('mcp:')),
+            )
+            if (matchIdx >= 0) {
+              pairedCall = pendingToolCalls.splice(matchIdx, 1)[0]
+            }
+          }
+          if (!pairedCall) {
+            pairedCall = pendingToolCalls.shift()
+          }
         }
         const toolCallId = explicitCallId ?? pairedCall?.toolCallId ?? entryId
         const toolName =
-          asString(entry.tool_name) ?? asString(entry.toolName) ?? asString(entry.name) ?? pairedCall?.toolName ?? null
+          pairedCall?.toolName && (!rawEntryToolName || rawEntryToolName === 'call_mcp_tool')
+            ? pairedCall.toolName
+            : rawEntryToolName ?? pairedCall?.toolName ?? null
         const exitCode =
           typeof entry.exit_code === 'number' && Number.isFinite(entry.exit_code)
             ? entry.exit_code
