@@ -1088,13 +1088,21 @@ function buildSyntheticCliModelInfo(
   }
 }
 
-function formatToolInputJson(input: unknown): string | undefined {
+function formatToolInputJson(toolName: string, input: unknown): string | undefined {
   if (input === undefined) return undefined
   if (typeof input === 'string') return input
+  let sanitized = input
+  if (toolName === 'update_bot' && input && typeof input === 'object' && !Array.isArray(input)) {
+    const rec = { ...(input as Record<string, unknown>) }
+    if ('avatarImagePath' in rec) {
+      rec.avatarImagePath = '(uploaded image)'
+    }
+    sanitized = rec
+  }
   try {
-    return JSON.stringify(input, null, 2)
+    return JSON.stringify(sanitized, null, 2)
   } catch {
-    return String(input)
+    return String(sanitized)
   }
 }
 
@@ -1582,7 +1590,7 @@ export async function createCliBotSessionHandle(
       const summary =
         options.registry.summarizeTool(normalized.toolName, normalized.input) ||
         toolSummary(normalized.toolName, normalized.input)
-      const formattedInput = formatToolInputJson(normalized.input)
+      const formattedInput = formatToolInputJson(normalized.toolName, normalized.input)
       emitEvent({
         type: 'tool_start',
         id: toolCallId,
@@ -1930,7 +1938,7 @@ export async function createCliBotSessionHandle(
         const summary =
           options.registry.summarizeTool(ev.toolName, ev.toolInput) ||
           toolSummary(ev.toolName, ev.toolInput)
-        const formattedInput = formatToolInputJson(ev.toolInput)
+        const formattedInput = formatToolInputJson(ev.toolName, ev.toolInput)
         emitEvent({
           type: 'tool_start',
           id: toolCallId,

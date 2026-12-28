@@ -33,13 +33,15 @@ import {
 import type { AgentCustomTool } from './aiBackend'
 import { hardDeleteBotKnowledge, removeAttachmentFilesFromDisk } from './botAttachmentStore'
 import type { BotMessageRole, BotMessageSearchKind, BotsDb } from './botsDb'
-import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
+import { resolveOwnedTargetBot } from './botSubBots'
+import { BotToolRegistry, recordBotToolActivity, type BotTool, type BotToolContext } from './botToolRegistry'
 import {
   checkBotLocalSkillNameCollision,
   resolveSingleEffectiveSkill,
   searchEffectiveSkillsForBot,
 } from './effectiveSkills'
 import { scanExternalSkillBundle } from './externalSkillSources'
+import { redact } from './logFile'
 
 export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'bot_search_history',
@@ -215,6 +217,43 @@ function formatPinAttributionForTool(pinnedBy: BotMessagePinAttribution): string
   if (pinnedBy.kind === 'user') return 'user'
   return `bot "${pinnedBy.name}" (${pinnedBy.botId})`
 }
+
+function formatTargetSuffix(targetBotId: string, targetName: string | undefined, isSelf: boolean): string {
+  if (isSelf) return ''
+  return targetName ? ` for "${targetName}" (${targetBotId})` : ` for ${targetBotId}`
+}
+
+function resolveOptionalSourceMessageId(
+  db: BotsDb,
+  targetBotId: string,
+  targetName: string | undefined,
+  rawSourceMessageId: unknown,
+  getLatestMessageId?: (botId?: string) => number | null,
+): { ok: true; sourceMessageId: number | null } | { ok: false; error: string } {
+  if (rawSourceMessageId === undefined || rawSourceMessageId === null) {
+    const latest = getLatestMessageId ? getLatestMessageId(targetBotId) : db.getLatestMessageId(targetBotId)
+    return { ok: true, sourceMessageId: latest ?? null }
+  }
+  const explicit = parsePositiveIntId(rawSourceMessageId)
+  if (explicit === null) {
+    return { ok: false, error: 'Invalid sourceMessageId: provide a positive integer message ID.' }
+  }
+  const persisted = db.getPersistedMessageItem(targetBotId, explicit)
+  if (!persisted) {
+    const label = targetName ? `"${targetName}" (${targetBotId})` : targetBotId
+    return {
+      ok: false,
+      error: `Source message #${explicit} was not found in target bot ${label}’s transcript.`,
+    }
+  }
+  return { ok: true, sourceMessageId: explicit }
+}
+
+const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
+  type: 'string',
+  description:
+    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+} as const
 
 /** Build the SQLite-backed retrieval, pin, rule, and skill `BotTool` definitions. */
 export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions): BotTool[] {
@@ -770,10 +809,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     promptSnippet:
       'Save or update a concise, standalone rule for stable cross-session context only (user preference, standing instruction, enduring constraint/convention, recurring entity, or reference fact — not specs, plans, or task details)',
     description:
-      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules with update_rule to revise existing rules in place, or remove_rule to clean up outdated or obsolete rules.',
+      'Save a rule for stable cross-session context only as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use only for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts (repo paths, project keys, procedures). Before saving, verify all three hold: (1) it will still matter in future sessions unrelated to the current task, (2) it is not already recorded in a GitHub issue, doc, or attachment, and (3) it is a single concise, standalone preference, instruction, constraint, or fact — not a feature spec, design, or narrative. Do not save feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, one-off task details, or information already recorded in issues, docs, or attachments; when unsure, skip adding a rule. Use list_rules with update_rule to revise existing rules in place, or remove_rule to clean up outdated or obsolete rules. Channel owners may pass optional botId to manage an owned direct sub-bot’s rules.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         content: {
           type: 'string',
           description:
@@ -781,33 +821,64 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         },
         sourceMessageId: {
           type: 'integer',
-          description: 'Optional numeric message ID where this rule came from.',
+          description: 'Optional numeric message ID in the target bot’s transcript where this rule came from.',
         },
       },
       required: ['content'],
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      const content = typeof params.content === 'string' ? params.content.replace(/\s+/g, ' ').trim() : ''
-      return content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
+      return toolSummary('add_rule', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { saved: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const content = typeof params.content === 'string' ? params.content.trim() : ''
       if (!content) {
         return { text: 'Provide non-empty rule content to save.', details: { saved: false }, isError: true }
       }
-      const explicitSource = optionalInt(params.sourceMessageId)
-      const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
-      const result = getDb().addRule(ctx.botId, { content, sourceMessageId })
-      await onKnowledgeChanged?.(ctx.botId, 'rule')
-      await onRulesChanged?.(ctx.botId)
+      const sourceCheck = resolveOptionalSourceMessageId(
+        db,
+        targetBotId,
+        target.name,
+        params.sourceMessageId,
+        getLatestMessageId,
+      )
+      if (!sourceCheck.ok) {
+        return { text: sourceCheck.error, details: { saved: false }, isError: true }
+      }
+      const startedAt = Date.now()
+      const result = db.addRule(targetBotId, { content, sourceMessageId: sourceCheck.sourceMessageId })
+      await onKnowledgeChanged?.(targetBotId, 'rule')
+      await onRulesChanged?.(targetBotId)
       const verb = result.updated ? 'Updated' : 'Saved'
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+      if (!isSelf) {
+        recordBotToolActivity({
+          botId: ctx.botId,
+          botName: ctx.botName,
+          toolName: 'add_rule',
+          toolLabel: 'Add rule',
+          category: 'retrieval',
+          detail: redact(`${verb} rule #${result.rule.id}${targetSuffix}`),
+          at: startedAt,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          ok: true,
+        })
+      }
       return {
-        text: `${verb} rule #${result.rule.id}: ${result.rule.content}`,
-        details: result,
+        text: `${verb} rule #${result.rule.id}${targetSuffix}: ${result.rule.content}`,
+        details: { ...result, ...(isSelf ? {} : { targetBotId }) },
       }
     },
   }
@@ -819,12 +890,13 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search or list saved rules for this bot',
+    promptSnippet: 'Search or list saved rules for this bot (or an owned direct sub-bot via botId)',
     description:
-      'Search this bot’s saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with update_rule and remove_rule.',
+      'Search saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with update_rule and remove_rule. Channel owners may pass optional botId to inspect an owned direct sub-bot’s rules.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         query: {
           type: 'string',
           description: 'Optional search query over saved rules. Omit to list the most recently used rules.',
@@ -839,20 +911,30 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.query === 'string' && params.query ? params.query : 'recent'
+      return toolSummary('list_rules', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { count: 0, rules: [], code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const query = typeof params.query === 'string' ? params.query.trim() : undefined
       const limit = optionalInt(params.limit)
-      const rules = getDb().searchRules(ctx.botId, { query: query || undefined, limit })
+      const rules = db.searchRules(targetBotId, { query: query || undefined, limit })
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
 
       if (rules.length === 0) {
         return {
-          text: query ? `No saved rules matched "${query}".` : 'No rules saved yet.',
-          details: { count: 0, rules: [] },
+          text: query ? `No saved rules matched "${query}"${targetSuffix}.` : `No rules saved yet${targetSuffix}.`,
+          details: { count: 0, rules: [], ...(isSelf ? {} : { targetBotId }) },
         }
       }
 
@@ -861,8 +943,8 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return `- #${rule.id} ${rule.content} (updated ${updated})`
       })
       return {
-        text: `Found ${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}:\n${lines.join('\n')}`,
-        details: { count: rules.length, rules },
+        text: `Found ${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}${targetSuffix}:\n${lines.join('\n')}`,
+        details: { count: rules.length, rules, ...(isSelf ? {} : { targetBotId }) },
       }
     },
   }
@@ -876,10 +958,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Update one saved rule in place by its numeric #id while preserving its #id and source message',
     description:
-      'Update a single saved rule belonging to this bot in place by its numeric #id (discover rule IDs via list_rules), preserving its #id and source message. Follow the same stable cross-session rule-worthiness policy as add_rule: store only concise, standalone statements (one or two sentences) for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts that will still matter in future sessions unrelated to the current task and are not already recorded in a GitHub issue, doc, or attachment — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details. Rejects missing or cross-bot IDs, empty content, and duplicate collisions with another existing rule; updating with the same normalized content is an idempotent no-op.',
+      'Update a single saved rule belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) in place by its numeric #id (discover rule IDs via list_rules), preserving its #id and source message. Follow the same stable cross-session rule-worthiness policy as add_rule: store only concise, standalone statements (one or two sentences) for user preferences, standing instructions, enduring project constraints or conventions, recurring entities, and reference facts that will still matter in future sessions unrelated to the current task and are not already recorded in a GitHub issue, doc, or attachment — never feature or issue specifications, acceptance criteria, implementation plans, open questions, deliberation notes, or one-off task details. Rejects missing or cross-bot IDs, empty content, and duplicate collisions with another existing rule; updating with the same normalized content is an idempotent no-op.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: {
           type: 'integer',
           minimum: 1,
@@ -901,6 +984,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { updated: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const id = parsePositiveIntId(params.id)
       if (id === null) {
         return {
@@ -920,7 +1013,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       let result
       try {
-        result = getDb().updateRule(ctx.botId, { id, content })
+        result = db.updateRule(targetBotId, { id, content })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         const conflictRuleId =
@@ -938,19 +1031,21 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       if (!result.updated) {
         return {
-          text: `Rule #${result.rule.id} is unchanged: ${result.rule.content}`,
-          activityDetail: `Rule #${result.rule.id} unchanged`,
-          details: { ...result, unchanged: true },
+          text: `Rule #${result.rule.id}${targetSuffix} is unchanged: ${result.rule.content}`,
+          activityDetail: `Rule #${result.rule.id}${targetSuffix} unchanged`,
+          details: { ...result, unchanged: true, ...(isSelf ? {} : { targetBotId }) },
         }
       }
 
-      await onKnowledgeChanged?.(ctx.botId, 'rule')
-      await onRulesChanged?.(ctx.botId)
+      await onKnowledgeChanged?.(targetBotId, 'rule')
+      await onRulesChanged?.(targetBotId)
       return {
-        text: `Updated rule #${result.rule.id}: ${result.rule.content}`,
-        details: result,
+        text: `Updated rule #${result.rule.id}${targetSuffix}: ${result.rule.content}`,
+        ...(isSelf ? {} : { activityDetail: redact(`Updated rule #${result.rule.id}${targetSuffix}`) }),
+        details: { ...result, ...(isSelf ? {} : { targetBotId }) },
       }
     },
   }
@@ -964,10 +1059,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved rule by its numeric #id',
     description:
-      'Delete a single saved rule belonging to this bot by its numeric #id (as shown in list_rules output). Use to remove outdated or obsolete rules, or anything the user asks you to forget.',
+      'Delete a single saved rule belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by its numeric #id (as shown in list_rules output). Use to remove outdated or obsolete rules, or anything the user asks you to forget.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: {
           type: 'integer',
           description: 'The numeric #id of the rule to remove (e.g. from list_rules output).',
@@ -977,29 +1073,40 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return params.id !== undefined ? `#${String(params.id)}` : ''
+      return toolSummary('remove_rule', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { removed: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const id = optionalInt(params.id)
       if (id === undefined || id <= 0) {
         return { text: 'Provide a valid positive numeric rule id.', details: { removed: false }, isError: true }
       }
-      const deleted = getDb().deleteRule(ctx.botId, id)
+      const deleted = db.deleteRule(targetBotId, id)
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       if (!deleted) {
         return {
-          text: `Rule #${id} was not found for this bot.`,
+          text: `Rule #${id} was not found${targetSuffix || ' for this bot'}.`,
           details: { removed: false, id },
           isError: true,
         }
       }
-      await onKnowledgeChanged?.(ctx.botId, 'rule')
-      await onRulesChanged?.(ctx.botId)
+      await onKnowledgeChanged?.(targetBotId, 'rule')
+      await onRulesChanged?.(targetBotId)
       return {
-        text: `Removed rule #${deleted.id}: ${deleted.content}`,
-        details: { removed: true, rule: deleted },
+        text: `Removed rule #${deleted.id}${targetSuffix}: ${deleted.content}`,
+        ...(isSelf ? {} : { activityDetail: redact(`Removed rule #${deleted.id}${targetSuffix}`) }),
+        details: { removed: true, rule: deleted, ...(isSelf ? {} : { targetBotId }) },
       }
     },
   }
@@ -1011,12 +1118,13 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search or list effective skills (bot-local and included Skill Library/external) for this bot',
+    promptSnippet: 'Search or list effective skills (bot-local and included Skill Library/external) for this bot or an owned direct sub-bot',
     description:
-      'Search this bot’s effective skills (bot-local skills plus included profile Skill Library and external folder skills) by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries with unambiguous skill handles; call get_skill to load full instructions, scripts, and attached files.',
+      'Search effective skills (bot-local skills plus included profile Skill Library and external folder skills) by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries with unambiguous skill handles; call get_skill to load full instructions, scripts, and attached files. Channel owners may pass optional botId to inspect an owned direct sub-bot’s effective skills.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         query: {
           type: 'string',
           description: 'Optional search query over skill names, descriptions, and instructions. Omit to list recent skills.',
@@ -1031,24 +1139,34 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.query === 'string' && params.query ? params.query : 'recent'
+      return toolSummary('list_skills', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { count: 0, skills: [], code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const query = typeof params.query === 'string' ? params.query.trim() : undefined
       const limit = optionalInt(params.limit)
-      const skills = searchEffectiveSkillsForBot(getDb(), ctx.botId, {
+      const skills = searchEffectiveSkillsForBot(db, targetBotId, {
         query: query || undefined,
         limit,
         touch: true,
       })
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
 
       if (skills.length === 0) {
         return {
-          text: query ? `No saved skills matched "${query}".` : 'No skills saved yet.',
-          details: { count: 0, skills: [] },
+          text: query ? `No saved skills matched "${query}"${targetSuffix}.` : `No skills saved yet${targetSuffix}.`,
+          details: { count: 0, skills: [], ...(isSelf ? {} : { targetBotId }) },
         }
       }
 
@@ -1063,9 +1181,10 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: external, origin: ${skill.sourceLabel}/${skill.relativePath})`
       })
       return {
-        text: `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}:\n${lines.join('\n')}`,
+        text: `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}${targetSuffix}:\n${lines.join('\n')}`,
         details: {
           count: skills.length,
+          ...(isSelf ? {} : { targetBotId }),
           skills: skills.map((skill) => ({
             id: skill.source === 'local' ? skill.localId : skill.handle,
             handle: skill.handle,
@@ -1094,10 +1213,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Load an effective skill’s full Markdown instructions, scripts, and file/attachment manifest by name, handle, or id',
     description:
-      'Load one effective skill available to this bot (bot-local, included Skill Library, or included external skill) by its slug name, unambiguous handle (local:<id>, library:<id>, external:<id>), or numeric local id. Returns the full Markdown instructions, source metadata, any runnable scripts/executables (execute with run_skill_script — never construct shell commands manually), and the full attachment/file manifest (use bot_read_attachment(attachmentId) for text/reference files).',
+      'Load one effective skill available to this bot (or an owned direct sub-bot via optional botId) — bot-local, included Skill Library, or included external skill — by its slug name, unambiguous handle (local:<id>, library:<id>, external:<id>), or numeric local id. Returns the full Markdown instructions, source metadata, any runnable scripts/executables (execute with run_skill_script — never construct shell commands manually), and the full attachment/file manifest (use bot_read_attachment(attachmentId) for text/reference files).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         name: {
           type: 'string',
           description: 'Slug name or handle (e.g. "release-checklist", "library:4", "external:ext-...") of the skill to load.',
@@ -1110,13 +1230,21 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      if (typeof params.name === 'string' && params.name.trim()) return params.name.trim()
-      return params.id !== undefined ? `#${String(params.id)}` : ''
+      return toolSummary('get_skill', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { found: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf } = targetCheck
       const rawName = typeof params.name === 'string' ? params.name.trim() : ''
       const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
       let idArg: number | string | undefined
@@ -1145,8 +1273,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return { text: 'Provide either a skill name, handle, or numeric id.', details: { found: false }, isError: true }
       }
 
-      const db = getDb()
-      const resolved = resolveSingleEffectiveSkill(db, ctx.botId, {
+      const resolved = resolveSingleEffectiveSkill(db, targetBotId, {
         ...(idArg !== undefined ? { id: idArg } : {}),
         ...(rawName ? { name: rawName } : {}),
         touch: true,
@@ -1157,6 +1284,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           text: resolved.error,
           details: {
             found: false,
+            ...(isSelf ? {} : { targetBotId }),
             ...(resolved.ambiguous ? { ambiguous: true } : {}),
             ...(resolved.skillSource ? { skillSource: resolved.skillSource } : {}),
             ...(resolved.skillRefId ? { skillRefId: resolved.skillRefId } : {}),
@@ -1169,7 +1297,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       if (effective.source === 'local') {
         const skill = effective.knowledgeItem
-        const attachments = db.listAttachmentsByKnowledge(ctx.botId, skill.id)
+        const attachments = db.listAttachmentsByKnowledge(targetBotId, skill.id)
         const sections: string[] = [
           `Skill "${skill.name}" (id: ${skill.id})`,
           ...(skill.description ? [`Description: ${skill.description}`] : []),
@@ -1207,6 +1335,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           text: sections.join('\n\n'),
           details: {
             found: true,
+            ...(isSelf ? {} : { targetBotId }),
             source: 'local',
             skillSource: 'local',
             handle: effective.handle,
@@ -1269,6 +1398,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           text: sections.join('\n\n'),
           details: {
             found: true,
+            ...(isSelf ? {} : { targetBotId }),
             source: 'library',
             skillSource: 'library',
             skillRefId: String(lib.id),
@@ -1305,6 +1435,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           text: `External skill "${effective.name}" (${effective.handle}) is currently invalid or unavailable on disk: ${freshBundle.validationError ?? 'unreadable SKILL.md'}.`,
           details: {
             found: false,
+            ...(isSelf ? {} : { targetBotId }),
             source: 'external',
             skillSource: 'external',
             skillRefId: effective.externalId,
@@ -1357,6 +1488,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         text: sections.join('\n\n'),
         details: {
           found: true,
+          ...(isSelf ? {} : { targetBotId }),
           source: 'external',
           skillSource: 'external',
           skillRefId: effective.externalId,
@@ -1414,10 +1546,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Save or update a reusable skill (name, ≤200-char description, instructions, and optional linked/removed attachments)',
     description:
-      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached bot-owned attachment IDs — e.g. files created on disk and stored via bot_attachment_add — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.',
+      'Save a reusable skill for this bot (or an owned direct sub-bot when botId is passed by its channel owner), or update an existing skill with the same normalized name. Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached target-bot-owned attachment IDs — e.g. files stored via bot_attachment_add for that bot — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         name: {
           type: 'string',
           description: 'Unique skill slug: lowercase letters, digits, and single internal hyphens (≤64 chars), e.g. "release-checklist".',
@@ -1432,13 +1565,13 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         },
         sourceMessageId: {
           type: 'integer',
-          description: 'Optional numeric message ID where this skill came from.',
+          description: 'Optional numeric message ID in the target bot’s transcript where this skill came from.',
         },
         attachmentIds: {
           type: 'array',
           items: { type: 'string' },
           description:
-            'Optional array of existing unattached bot-owned attachment IDs (e.g. from bot_attachment_add) or IDs already linked to this skill to link additively.',
+            'Optional array of existing unattached target-bot-owned attachment IDs (e.g. from bot_attachment_add) or IDs already linked to this skill to link additively.',
         },
         removeAttachmentIds: {
           type: 'array',
@@ -1456,6 +1589,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { saved: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const name = typeof params.name === 'string' ? params.name.trim() : ''
       const rawDescription = typeof params.description === 'string' ? params.description : ''
       const content = typeof params.content === 'string' ? params.content.trim() : ''
@@ -1487,12 +1630,19 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         }
       }
 
-      const explicitSource = optionalInt(params.sourceMessageId)
-      const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
-      const db = getDb()
+      const sourceCheck = resolveOptionalSourceMessageId(
+        db,
+        targetBotId,
+        target.name,
+        params.sourceMessageId,
+        getLatestMessageId,
+      )
+      if (!sourceCheck.ok) {
+        return { text: sourceCheck.error, details: { saved: false }, isError: true }
+      }
 
-      // FR-8: block bot-local skill creation/update when name collides with an included library or external skill.
-      const collision = checkBotLocalSkillNameCollision(db, ctx.botId, name)
+      // FR-8: block bot-local skill creation/update when name collides with an included library or external skill for target bot.
+      const collision = checkBotLocalSkillNameCollision(db, targetBotId, name)
       if (!collision.ok) {
         return {
           text: collision.error,
@@ -1503,11 +1653,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       let result
       try {
-        result = db.upsertSkillWithAttachments(ctx.botId, {
+        result = db.upsertSkillWithAttachments(targetBotId, {
           name,
           description: descResult.description,
           content,
-          sourceMessageId,
+          sourceMessageId: sourceCheck.sourceMessageId,
           attachmentIds: parsedLinkIds.ids,
           removeAttachmentIds: parsedRemoveIds.ids,
         })
@@ -1518,16 +1668,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       if (result.removedAttachments.length > 0) {
         await removeAttachmentFilesFromDisk(result.removedAttachments)
-        onAttachmentsRemoved?.(ctx.botId, result.removedAttachments)
+        onAttachmentsRemoved?.(targetBotId, result.removedAttachments)
       }
       if (result.linkedAttachments.length > 0) {
-        onAttachmentsLinked?.(ctx.botId, result.linkedAttachments)
+        onAttachmentsLinked?.(targetBotId, result.linkedAttachments)
       }
-      await onKnowledgeChanged?.(ctx.botId, 'skill', { metadataChanged: result.metadataChanged })
+      await onKnowledgeChanged?.(targetBotId, 'skill', { metadataChanged: result.metadataChanged })
 
       const verb = result.updated ? 'Updated' : 'Saved'
-      const textLines = [`${verb} skill "${result.item.name}" (id: ${result.item.id}): ${result.item.description}`]
-      const auditParts = [`${verb} skill "${result.item.name}" (#${result.item.id})`]
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+      const textLines = [`${verb} skill "${result.item.name}" (id: ${result.item.id})${targetSuffix}: ${result.item.description}`]
+      const auditParts = [`${verb} skill "${result.item.name}" (#${result.item.id})${targetSuffix}`]
 
       if (result.linkedAttachments.length > 0) {
         const summary = formatAttachmentAuditList(result.linkedAttachments)
@@ -1555,15 +1706,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           ...(runtime ? { runtime } : {}),
         }
       }
-      const currentAttachments = db.listAttachmentsByKnowledge(ctx.botId, result.item.id)
+      const currentAttachments = db.listAttachmentsByKnowledge(targetBotId, result.item.id)
 
       return {
         text: textLines.join('\n'),
-        activityDetail: auditParts.join('; '),
+        activityDetail: redact(auditParts.join('; ')),
         details: {
           saved: true,
           updated: result.updated,
           metadataChanged: result.metadataChanged,
+          ...(isSelf ? {} : { targetBotId }),
           skill: result.item,
           linkedAttachments: result.linkedAttachments.map(toBrief),
           alreadyLinkedAttachments: result.alreadyLinkedAttachments.map(toBrief),
@@ -1584,10 +1736,11 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved skill by its numeric id or slug name',
     description:
-      'Permanently delete a saved skill belonging to this bot by its numeric id or slug name (and any attachments linked to that skill).',
+      'Permanently delete a saved bot-local skill belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by its numeric id or slug name (and any attachments linked to that skill).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: {
           type: 'integer',
           description: 'Numeric id of the skill to remove (e.g. from list_skills).',
@@ -1600,13 +1753,22 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      if (typeof params.name === 'string' && params.name.trim()) return params.name.trim()
-      return params.id !== undefined ? `#${String(params.id)}` : ''
+      return toolSummary('remove_skill', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { removed: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       const rawName = typeof params.name === 'string' ? params.name.trim() : ''
       const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
 
@@ -1641,13 +1803,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return { text: 'Provide a valid positive numeric skill id.', details: { removed: false }, isError: true }
       }
 
-      const db = getDb()
-      let target = null
+      let targetSkill = null
       if (id !== undefined && rawName) {
-        const byId = db.getKnowledge(ctx.botId, { id, kind: 'skill', touch: false })
-        const byName = db.getKnowledge(ctx.botId, { name: rawName, kind: 'skill', touch: false })
+        const byId = db.getKnowledge(targetBotId, { id, kind: 'skill', touch: false })
+        const byName = db.getKnowledge(targetBotId, { name: rawName, kind: 'skill', touch: false })
         if (!byId && !byName) {
-          const eff = resolveSingleEffectiveSkill(db, ctx.botId, { name: rawName, touch: false })
+          const eff = resolveSingleEffectiveSkill(db, targetBotId, { name: rawName, touch: false })
           if (eff.ok && eff.skill.source !== 'local') {
             return {
               text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
@@ -1661,7 +1822,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
             }
           }
           return {
-            text: `Skill "${rawName}" (#${id}) was not found for this bot.`,
+            text: `Skill "${rawName}" (#${id}) was not found${targetSuffix || ' for this bot'}.`,
             details: { removed: false },
             isError: true,
           }
@@ -1673,18 +1834,18 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
             isError: true,
           }
         }
-        target = byId
+        targetSkill = byId
       } else {
-        target = db.getKnowledge(ctx.botId, {
+        targetSkill = db.getKnowledge(targetBotId, {
           ...(id !== undefined ? { id } : { name: rawName }),
           kind: 'skill',
           touch: false,
         })
       }
 
-      if (!target) {
+      if (!targetSkill) {
         if (rawName) {
-          const eff = resolveSingleEffectiveSkill(db, ctx.botId, { name: rawName, touch: false })
+          const eff = resolveSingleEffectiveSkill(db, targetBotId, { name: rawName, touch: false })
           if (eff.ok && eff.skill.source !== 'local') {
             return {
               text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
@@ -1699,25 +1860,30 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           }
         }
         const label = rawName ? `"${rawName}"` : `#${id}`
-        return { text: `Skill ${label} was not found for this bot.`, details: { removed: false }, isError: true }
+        return { text: `Skill ${label} was not found${targetSuffix || ' for this bot'}.`, details: { removed: false }, isError: true }
       }
 
-      const deleted = await hardDeleteBotKnowledge(db, ctx.botId, target.id, 'skill')
+      const deleted = await hardDeleteBotKnowledge(db, targetBotId, targetSkill.id, 'skill')
       if (!deleted) {
-        return { text: `Skill #${target.id} was not found for this bot.`, details: { removed: false }, isError: true }
+        return { text: `Skill #${targetSkill.id} was not found${targetSuffix || ' for this bot'}.`, details: { removed: false }, isError: true }
       }
       if (deleted.removedAttachments.length > 0) {
-        onAttachmentsRemoved?.(ctx.botId, deleted.removedAttachments)
+        onAttachmentsRemoved?.(targetBotId, deleted.removedAttachments)
       }
-      await onKnowledgeChanged?.(ctx.botId, 'skill', { metadataChanged: true })
+      await onKnowledgeChanged?.(targetBotId, 'skill', { metadataChanged: true })
       const deletedAttSummary =
         deleted.removedAttachments.length > 0
           ? `; deleted attachments: ${formatAttachmentAuditList(deleted.removedAttachments)}`
           : ''
       return {
-        text: `Removed skill "${deleted.item.name}" (id: ${deleted.item.id}).`,
-        activityDetail: `Removed skill "${deleted.item.name}" (#${deleted.item.id})${deletedAttSummary}`,
-        details: { removed: true, skill: deleted.item, removedAttachments: deleted.removedAttachments.length },
+        text: `Removed skill "${deleted.item.name}" (id: ${deleted.item.id})${targetSuffix}.`,
+        activityDetail: redact(`Removed skill "${deleted.item.name}" (#${deleted.item.id})${targetSuffix}${deletedAttSummary}`),
+        details: {
+          removed: true,
+          ...(isSelf ? {} : { targetBotId }),
+          skill: deleted.item,
+          removedAttachments: deleted.removedAttachments.length,
+        },
       }
     },
   }

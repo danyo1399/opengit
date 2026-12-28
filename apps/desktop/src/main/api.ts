@@ -661,7 +661,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onChanged: (payload) => events.publish('workflows.changed', payload),
   })
   workflowsServiceRef = workflows
-  registerWorkflowBotTools(toolCatalog, { getService: () => workflows })
+  registerWorkflowBotTools(toolCatalog, {
+    getService: () => workflows,
+    listBots: () => bots.getDb()?.listBots() ?? [],
+  })
   workflows.register()
 
   updaterRef = createDefaultUpdater({

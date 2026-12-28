@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { MessageOrigin } from '../shared/agentChat'
+import { toolSummary, type MessageOrigin } from '../shared/agentChat'
 import {
   createChildQueuedLineage,
   parseBotQueuedLineage,
@@ -33,6 +33,7 @@ import {
 } from '../shared/routines'
 import { recordActivity } from './activity'
 import type { BotsDb } from './botsDb'
+import { resolveOwnedTargetBot } from './botSubBots'
 import type { EventBus } from './events'
 import type { JobSkipResult } from '../shared/jobs'
 import type { JobsService } from './jobs'
@@ -1371,6 +1372,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     botId: string,
     routineId: string,
     actor: 'user' | 'bot' = 'user',
+    meta?: { callerBotId?: string },
   ): Promise<{ routine: BotRoutine; run: BotRoutineRun }> => {
     const db = requireDb()
     const existing = db.getRoutineForBot(botId, routineId)
@@ -1388,13 +1390,14 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       recordUserRoutineActivity(botId, 'Routine run now', existing.name)
     }
 
-    const activeCallerLineage = actor === 'bot' ? options.bots.getActiveTurnLineage?.(botId) ?? null : null
+    const lineageCallerId = meta?.callerBotId?.trim() || botId
+    const activeCallerLineage = actor === 'bot' ? options.bots.getActiveTurnLineage?.(lineageCallerId) ?? null : null
     const manualLineage =
       actor === 'bot' && activeCallerLineage
         ? createChildQueuedLineage({
             parent: activeCallerLineage,
-            parentBotId: botId,
-            parentBotName: getBotName(db, botId),
+            parentBotId: lineageCallerId,
+            parentBotName: getBotName(db, lineageCallerId),
             causeKind: 'routine',
             causeRef: `routine:${existing.id}`,
             now: nowMs,
@@ -1509,6 +1512,35 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
     return botId
   }
 
+  const resolveRoutineTarget = (
+    ctx: ToolContext,
+    rawBotId: unknown,
+  ): { callerBotId: string; targetBotId: string; targetName: string | undefined; isSelf: boolean } => {
+    const callerBotId = requireBotId(ctx)
+    const db = requireDb()
+    const access = resolveOwnedTargetBot(callerBotId, rawBotId, db.listBots())
+    if (!access.allowed) {
+      throw new Error(access.reason)
+    }
+    return {
+      callerBotId,
+      targetBotId: access.targetBotId,
+      targetName: access.target.name,
+      isSelf: access.isSelf,
+    }
+  }
+
+  const formatTargetSuffix = (targetBotId: string, targetName: string | undefined, isSelf: boolean): string => {
+    if (isSelf) return ''
+    return targetName ? ` for "${targetName}" (${targetBotId})` : ` for ${targetBotId}`
+  }
+
+  const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
+    type: 'string',
+    description:
+      'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+  } as const
+
   const toolError = (message: string): ToolResult => ({
     text: `Error: ${message}`,
     isError: true,
@@ -1547,10 +1579,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Create a scheduled routine owned by this bot. Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }) or recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone.',
+        'Create a scheduled routine owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner). Supports one-off schedules ({ kind: "once", at: "YYYY-MM-DDTHH:mm[:ss]" or ISO timestamp with offset }) or recurring 5-field cron expressions ({ kind: "cron", expression: "0 9 * * *" }) evaluated in the user profile timezone.',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           name: {
             type: 'string',
             description: 'Short routine name (1–80 characters).',
@@ -1572,13 +1605,16 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           },
         },
         required: ['name', 'instructions', 'schedule'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('create_routine', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const { routine, previewRuns } = createRoutine(
-            botId,
+            targetBotId,
             {
               name: args.name as string,
               instructions: args.instructions as string,
@@ -1587,8 +1623,9 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
             'bot',
           )
           const tz = routine.timezone
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           const lines = [
-            `Created routine "${routine.name}" (id: ${routine.id}).`,
+            `Created routine "${routine.name}" (id: ${routine.id})${targetSuffix}.`,
             `Schedule: ${routine.humanSchedule}`,
             `Timezone: ${tz}`,
             `Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}`,
@@ -1600,8 +1637,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           }
           return {
             text: lines.join('\n'),
-            activityDetail: `${routine.name} (${routine.humanSchedule})`,
-            details: { routine, previewRuns },
+            activityDetail: redact(`${routine.name} (${routine.humanSchedule})${targetSuffix}`),
+            details: { routine, previewRuns, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1619,28 +1656,35 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'List all scheduled routines belonging to this bot, along with the current local date/time and profile timezone for relative schedule calculations.',
+        'List all scheduled routines belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner), along with the current local date/time and profile timezone for relative schedule calculations.',
       parameters: {
         type: 'object',
-        properties: {},
+        properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        },
+        additionalProperties: false,
       },
-      handler: async (ctx) => {
+      summarize: (args) => toolSummary('list_routines', args),
+      handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
+          const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const tz = currentTimezone()
           const nowMs = now()
-          const routines = listRoutines(botId)
+          const routines = listRoutines(targetBotId)
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           const header = `Now: ${formatLocalIsoDateTime(nowMs, tz)} (${formatLocalDateTimeWithZone(nowMs, tz)})`
           if (routines.length === 0) {
             return {
-              text: `${header}\n\nNo routines scheduled for this bot.`,
-              details: { now: nowMs, timezone: tz, routines: [] },
+              text: `${header}\n\nNo routines scheduled${targetSuffix || ' for this bot'}.`,
+              details: { now: nowMs, timezone: tz, routines: [], ...(isSelf ? {} : { targetBotId }) },
             }
           }
           const body = routines.map((r) => formatRoutineSummaryBlock(r, tz)).join('\n\n')
           return {
-            text: `${header}\n\nRoutines (${routines.length}):\n${body}`,
-            details: { now: nowMs, timezone: tz, routines },
+            text: `${header}\n\nRoutines${targetSuffix} (${routines.length}):\n${body}`,
+            details: { now: nowMs, timezone: tz, routines, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1657,26 +1701,32 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       readOnlySafe: true,
       workflowEligible: false,
       botEligible: true,
-      description: 'Inspect full details, instructions, schedule, and recent run metadata for one of this bot’s routines.',
+      description:
+        'Inspect full details, instructions, schedule, and recent run metadata for one routine belonging to this bot (or an owned direct sub-bot via optional botId).',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           routineId: { type: 'string', description: 'Routine ID to inspect.' },
         },
         required: ['routineId'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('get_routine', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const routineId = typeof args.routineId === 'string' ? args.routineId.trim() : ''
           if (!routineId) return toolError('routineId is required.')
-          const routine = getRoutine(botId, routineId)
-          if (!routine) return toolError(`Routine "${routineId}" was not found for this bot.`)
+          const routine = getRoutine(targetBotId, routineId)
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
+          if (!routine) return toolError(`Routine "${routineId}" was not found${targetSuffix || ' for this bot'}.`)
           const tz = routine.timezone
-          const runs = listRoutineRuns(botId, routineId, 5)
+          const runs = listRoutineRuns(targetBotId, routineId, 5)
           const lines = [
-            `Routine: ${routine.name} (id: ${routine.id})`,
+            `Routine: ${routine.name} (id: ${routine.id})${targetSuffix}`,
             `Status: ${routine.status} (enabled: ${routine.enabled})`,
             `Schedule: ${routine.humanSchedule}`,
             `Timezone: ${tz}`,
@@ -1701,7 +1751,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           }
           return {
             text: lines.join('\n'),
-            details: { routine, recentRuns: runs },
+            details: { routine, recentRuns: runs, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1719,10 +1769,11 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Update a routine’s name, instructions, and/or schedule. Updating a completed or failed one-off routine with a future schedule re-arms it unless explicitly paused by the user.',
+        'Update a routine’s name, instructions, and/or schedule for this bot (or an owned direct sub-bot via optional botId). Updating a completed or failed one-off routine with a future schedule re-arms it unless explicitly paused by the user.',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           routineId: { type: 'string', description: 'Routine ID to update.' },
           name: { type: 'string', description: 'Updated routine name (1–80 chars).' },
           instructions: { type: 'string', description: 'Updated routine instructions (1–20,000 chars).' },
@@ -1738,21 +1789,25 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           },
         },
         required: ['routineId'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('update_routine', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const routineId = typeof args.routineId === 'string' ? args.routineId.trim() : ''
           if (!routineId) return toolError('routineId is required.')
           const patch: UpdateRoutinePatch = {}
           if (args.name !== undefined) patch.name = args.name as string
           if (args.instructions !== undefined) patch.instructions = args.instructions as string
           if (args.schedule !== undefined) patch.schedule = args.schedule as UpdateRoutinePatch['schedule']
-          const { routine, previewRuns } = updateRoutine(botId, routineId, patch, 'bot')
+          const { routine, previewRuns } = updateRoutine(targetBotId, routineId, patch, 'bot')
           const tz = routine.timezone
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           const lines = [
-            `Updated routine "${routine.name}" (id: ${routine.id}).`,
+            `Updated routine "${routine.name}" (id: ${routine.id})${targetSuffix}.`,
             `Status: ${routine.status}`,
             `Schedule: ${routine.humanSchedule}`,
             `Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}`,
@@ -1764,8 +1819,8 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           }
           return {
             text: lines.join('\n'),
-            activityDetail: `${routine.name} (${routine.humanSchedule})`,
-            details: { routine, previewRuns },
+            activityDetail: redact(`${routine.name} (${routine.humanSchedule})${targetSuffix}`),
+            details: { routine, previewRuns, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1782,30 +1837,36 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       readOnlySafe: false,
       workflowEligible: false,
       botEligible: true,
-      description: 'Pause or resume one of this bot’s routines. Disabling cancels pending future fires and retries without aborting an active turn.',
+      description:
+        'Pause or resume one routine belonging to this bot (or an owned direct sub-bot via optional botId). Disabling cancels pending future fires and retries without aborting an active turn.',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           routineId: { type: 'string', description: 'Routine ID to enable or disable.' },
           enabled: { type: 'boolean', description: 'True to enable/resume, false to pause.' },
         },
         required: ['routineId', 'enabled'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('set_routine_enabled', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const routineId = typeof args.routineId === 'string' ? args.routineId.trim() : ''
           if (!routineId) return toolError('routineId is required.')
           if (typeof args.enabled !== 'boolean') return toolError('"enabled" must be a boolean.')
-          const routine = setRoutineEnabled(botId, routineId, args.enabled, 'bot')
+          const routine = setRoutineEnabled(targetBotId, routineId, args.enabled, 'bot')
           const tz = routine.timezone
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           return {
             text: routine.enabled
-              ? `Enabled routine "${routine.name}" (id: ${routine.id}). Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}.`
-              : `Paused routine "${routine.name}" (id: ${routine.id}). Pending fires and retries cancelled.`,
-            activityDetail: `${routine.name} -> ${routine.enabled ? 'enabled' : 'paused'}`,
-            details: { routine },
+              ? `Enabled routine "${routine.name}" (id: ${routine.id})${targetSuffix}. Next run: ${routine.nextRunAt !== null ? formatLocalDateTimeWithZone(routine.nextRunAt, tz) : 'none'}.`
+              : `Paused routine "${routine.name}" (id: ${routine.id})${targetSuffix}. Pending fires and retries cancelled.`,
+            activityDetail: redact(`${routine.name} -> ${routine.enabled ? 'enabled' : 'paused'}${targetSuffix}`),
+            details: { routine, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1822,26 +1883,32 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       readOnlySafe: false,
       workflowEligible: false,
       botEligible: true,
-      description: 'Delete one of this bot’s routines and cancel any pending fires. Does not abort an already-running turn.',
+      description:
+        'Delete one routine belonging to this bot (or an owned direct sub-bot via optional botId) and cancel any pending fires. Does not abort an already-running turn.',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           routineId: { type: 'string', description: 'Routine ID to delete.' },
         },
         required: ['routineId'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('delete_routine', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const routineId = typeof args.routineId === 'string' ? args.routineId.trim() : ''
           if (!routineId) return toolError('routineId is required.')
-          const existing = getRoutine(botId, routineId)
-          deleteRoutine(botId, routineId, 'bot')
+          const existing = getRoutine(targetBotId, routineId)
+          deleteRoutine(targetBotId, routineId, 'bot')
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           return {
-            text: `Deleted routine "${existing?.name ?? routineId}" (id: ${routineId}).`,
-            activityDetail: existing?.name ?? routineId,
-            details: { routineId, deleted: true },
+            text: `Deleted routine "${existing?.name ?? routineId}" (id: ${routineId})${targetSuffix}.`,
+            activityDetail: redact(`${existing?.name ?? routineId}${targetSuffix}`),
+            details: { routineId, deleted: true, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1859,25 +1926,30 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Manually trigger one of this bot’s routines immediately (trigger_kind="manual"). Records a run without shifting its next scheduled occurrence or scheduling automatic retries.',
+        'Manually trigger one routine belonging to this bot (or an owned direct sub-bot via optional botId) immediately (trigger_kind="manual"). Records a run without shifting its next scheduled occurrence or scheduling automatic retries.',
       parameters: {
         type: 'object',
         properties: {
+          botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
           routineId: { type: 'string', description: 'Routine ID to run now.' },
         },
         required: ['routineId'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('run_routine_now', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
-          const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          const { callerBotId, targetBotId, targetName, isSelf } = resolveRoutineTarget(ctx, args.botId)
           const routineId = typeof args.routineId === 'string' ? args.routineId.trim() : ''
           if (!routineId) return toolError('routineId is required.')
-          const { routine, run } = await runRoutineNow(botId, routineId, 'bot')
+          const { routine, run } = await runRoutineNow(targetBotId, routineId, 'bot', { callerBotId })
+          const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
           return {
-            text: `Triggered manual run ${run.id} for routine "${routine.name}" (id: ${routine.id}).`,
-            activityDetail: `${routine.name} (${run.id})`,
-            details: { routine, run },
+            text: `Triggered manual run ${run.id} for routine "${routine.name}" (id: ${routine.id})${targetSuffix}.`,
+            activityDetail: redact(`${routine.name} (${run.id})${targetSuffix}`),
+            details: { routine, run, ...(isSelf ? {} : { targetBotId }) },
           }
         } catch (error) {
           return toolError(error instanceof Error ? error.message : String(error))
@@ -1895,7 +1967,7 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
       workflowEligible: false,
       botEligible: true,
       description:
-        'Report the completion outcome ("success" or "failed") for the currently executing routine run. Call this after completing the routine work and after any schedule updates.',
+        'Report the completion outcome ("success" or "failed") for this bot’s own currently executing routine run. Strictly self-only (cannot complete another bot’s routine run). Call this after completing the routine work and after any schedule updates.',
       parameters: {
         type: 'object',
         properties: {
@@ -1910,11 +1982,19 @@ export function createRoutineService(options: CreateRoutineServiceOptions): Rout
           },
         },
         required: ['routineId', 'runId', 'outcome'],
+        additionalProperties: false,
       },
+      summarize: (args) => toolSummary('complete_routine', args),
       handler: async (ctx, rawArgs) => {
+        if (ctx.signal?.aborted) return toolError('Aborted.')
         try {
           const botId = requireBotId(ctx)
           const args = (rawArgs ?? {}) as Record<string, unknown>
+          if (args.botId !== undefined) {
+            return toolError(
+              'complete_routine is strictly self-scoped for the executing bot’s active routine run and does not accept botId.',
+            )
+          }
           const res = completeRoutine(botId, {
             routineId: args.routineId as string,
             runId: args.runId as string,

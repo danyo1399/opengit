@@ -723,7 +723,8 @@ export const BOT_AVATAR_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp'
 export const BOT_AVATAR_ACCEPT_ATTR = 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
 export const BOT_AVATAR_VERSION_PATTERN = /^[a-f0-9]{12,64}$/
 
-export type BotAvatarKind = 'emoji' | 'image'
+export const BOT_AVATAR_KINDS = ['emoji', 'image'] as const
+export type BotAvatarKind = (typeof BOT_AVATAR_KINDS)[number]
 
 export interface BotAvatarColorOption {
   readonly id: BotAvatarColorId
@@ -2853,20 +2854,22 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- Direct messages (`message_bot`) target your direct parent only (no channel events); on any direct bot message, call `respond_to_message` (reply or `{ noResponse: true }`).',
+          '- Direct messages (`message_bot`) target your direct parent only (no channel events); reply via `respond_to_message` (or `{ noResponse: true }`).',
           '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Direct messages (`message_bot`) target direct sub-bots or top-level peers (no channel events); on any direct bot message, call `respond_to_message` (reply or `{ noResponse: true }`).',
+          '- Direct messages (`message_bot`) target direct sub-bots or top-level peers (no channel events); reply via `respond_to_message` (or `{ noResponse: true }`).',
           '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n'),
   )
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
-    '- Channels are flat (sub-bots cannot create sub-bots). Direct turns and routines never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to call `read_channel`.',
+    parentId
+      ? '- Flat channels (sub-bots cannot create sub-bots); use `update_bot` for self-updates only. Direct/routine turns never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to `read_channel`.'
+      : '- Flat channels (sub-bots cannot create sub-bots); manage self or direct sub-bots via `update_bot` and optional `botId`. Direct/routine turns never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to `read_channel`.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -2882,7 +2885,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repos, PRs, issues, actions, workflows (`list_repositories`; `list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), and CLI agents (use `watch_cli_agent` for long waits, not repeated `wait_cli_agent` polling).',
+      '- OpenGit tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), and CLI agents (prefer `watch_cli_agent` over polling `wait_cli_agent`).',
     ].join('\n'),
   )
   sections.push(

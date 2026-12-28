@@ -1525,6 +1525,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'read_channel',
       'notify_user',
       'create_bot',
+      'update_bot',
       'bot_status',
       'list_bots',
       'stop_bot',

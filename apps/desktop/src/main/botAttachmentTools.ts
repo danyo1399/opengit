@@ -38,9 +38,11 @@ import {
   validateAndResolveBotAttachmentInputs,
 } from './botAttachmentStore'
 import { ensureImageThumbnail, type ImageThumbnailGenerator } from './botMedia'
+import { resolveOwnedTargetBot } from './botSubBots'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
 import { resolveEffectiveSkillsForBot } from './effectiveSkills'
 import { resolveContainedExternalFile } from './externalSkillSources'
+import { redact } from './logFile'
 
 export const BOT_ATTACHMENT_TOOL_NAMES: readonly string[] = [
   'bot_read_attachment',
@@ -92,7 +94,7 @@ export interface CreateAttachmentBotToolsOptions {
   /** Returns how many attachments are already staged for the bot's active run (for cumulative 20-file cap). */
   getStagedAttachmentCount?: (botId: string) => number
   /** Appends validated & prepared attachments to the bot's active run staging queue. */
-  stageAttachments?: (botId: string, staged: StagedBotAttachment[]) => void
+  stageAttachments?: (botId: string, staged: StagedBotAttachment[], meta?: { isSelf: boolean }) => void
   /** Registers a path-only (`store: false`) media file in the scoped local media registry. */
   registerPathMedia?: (botId: string, filePath: string, mimeType: string) => string
   /** Optional image thumbnail generator override (used in unit tests). */
@@ -101,6 +103,17 @@ export interface CreateAttachmentBotToolsOptions {
   onAttachmentAdded?: (record: BotAttachmentRecord) => void
   onAttachmentDeleted?: (record: BotAttachmentRecord) => void
   now?: () => number
+}
+
+const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
+  type: 'string',
+  description:
+    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+} as const
+
+function formatTargetSuffix(targetBotId: string, targetName: string | undefined, isSelf: boolean): string {
+  if (isSelf) return ''
+  return targetName ? ` for "${targetName}" (${targetBotId})` : ` for ${targetBotId}`
 }
 
 export function createAttachmentBotTools(options: CreateAttachmentBotToolsOptions): BotTool[] {
@@ -128,10 +141,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: false,
     promptSnippet: 'Read metadata, extracted Markdown text, image description, or image bytes for a stored attachment',
     description:
-      'Retrieve a stored attachment by its attachmentId (from the prompt manifest, bot_search_history, or get_skill). Also resolves included Skill Library attachment handles (libatt:<id>) and included external skill bundle file handles (extfile:<skillId>:<relativePath>). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand.',
+      'Retrieve a stored attachment by its attachmentId (from the prompt manifest, bot_search_history, or get_skill). Also resolves included Skill Library attachment handles (libatt:<id>) and included external skill bundle file handles (extfile:<skillId>:<relativePath>). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand. Channel owners may pass optional botId to inspect an owned direct sub-bot’s stored or included skill attachments.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         attachmentId: {
           type: 'string',
           description:
@@ -152,12 +166,21 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.attachmentId === 'string' ? params.attachmentId : ''
+      return toolSummary('bot_read_attachment', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const store = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, store.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { found: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const attachmentId = typeof params.attachmentId === 'string' ? params.attachmentId.trim() : ''
       if (!attachmentId) {
         return { text: 'Provide a non-empty attachmentId.', details: { found: false }, isError: true }
@@ -165,7 +188,6 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       const rawMaxChars = optionalPositiveInt(params.maxChars) ?? BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS
       const maxChars = Math.max(100, Math.min(200_000, rawMaxChars))
       const includeImage = params.includeImage !== false
-      const store = getDb()
 
       // 1. External skill bundle file handle: extfile:<externalSkillId>:<relativePath> (FR-20)
       if (attachmentId.startsWith('extfile:')) {
@@ -177,13 +199,14 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
             isError: true,
           }
         }
-        const { effective } = resolveEffectiveSkillsForBot(store, ctx.botId)
+        const { effective } = resolveEffectiveSkillsForBot(store, targetBotId)
         const extSkill = effective.find(
           (entry) => entry.source === 'external' && entry.externalId === parsedExt.externalSkillId,
         )
         if (!extSkill || extSkill.source !== 'external') {
+          const targetDesc = isSelf ? 'this bot' : `"${target.name || targetBotId}" (${targetBotId})`
           return {
-            text: `External skill "${parsedExt.externalSkillId}" is not included for this bot; cannot read "${parsedExt.relativePath}".`,
+            text: `External skill "${parsedExt.externalSkillId}" is not included for ${targetDesc}; cannot read "${parsedExt.relativePath}".`,
             details: { found: false, source: 'external', error: 'not-included' },
             isError: true,
           }
@@ -292,19 +315,20 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
 
       // 2. Profile Skill Library attachment handle: libatt:<id> (or bare UUID if not found locally)
       const explicitLibAttId = parseLibraryAttachmentHandle(attachmentId)
-      const localRecord = explicitLibAttId ? null : store.getAttachment(ctx.botId, attachmentId)
+      const localRecord = explicitLibAttId ? null : store.getAttachment(targetBotId, attachmentId)
 
       if (!localRecord) {
         const candidateLibId = explicitLibAttId ?? attachmentId
         const libAtt = store.skillLibrary.getProfileAttachment(candidateLibId)
         if (libAtt) {
-          const { effective } = resolveEffectiveSkillsForBot(store, ctx.botId)
+          const { effective } = resolveEffectiveSkillsForBot(store, targetBotId)
           const includedLib = effective.find(
             (entry) => entry.source === 'library' && entry.libraryId === libAtt.skillId,
           )
           if (!includedLib || includedLib.source !== 'library') {
+            const targetDesc = isSelf ? 'this bot' : `"${target.name || targetBotId}" (${targetBotId})`
             return {
-              text: `Library attachment "${attachmentId}" belongs to a Skill Library skill that is not included for this bot.`,
+              text: `Library attachment "${attachmentId}" belongs to a Skill Library skill that is not included for ${targetDesc}.`,
               details: { found: false, source: 'library', error: 'not-included' },
               isError: true,
             }
@@ -404,8 +428,8 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         }
 
         return {
-          text: `Attachment "${attachmentId}" was not found in this bot’s attachment store (it may have been deleted or not included).`,
-          details: { found: false },
+          text: `Attachment "${attachmentId}" was not found in ${isSelf ? 'this bot’s' : `"${target.name || targetBotId}" (${targetBotId})’s`} attachment store (it may have been deleted or not included).`,
+          details: { found: false, ...(isSelf ? {} : { targetBotId }) },
           isError: true,
         }
       }
@@ -522,10 +546,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     workflowEligible: false,
     promptSnippet: 'Attach 1–20 stored or local files to your final assistant reply message',
     description:
-      'Stage 1–20 attachments to be attached to your final assistant reply for the current run (multiple calls accumulate up to 20 per message; attachment-only replies are allowed). Each item must specify exactly one of attachmentId (reference an existing stored attachment without copying or duplicating — preferred when you already know the stored file) or path (absolute or relative to your home folder), plus optional name override and store boolean (default true copies into your durable Attachments store with SHA-256 dedupe; false attaches a path-only reference without adding to the Attachments list). All items validate atomically; if the run aborts before finalizing, newly imported staging files/records are rolled back while existing attachments remain untouched.',
+      'Stage 1–20 attachments to be attached to your final assistant reply for the current run (multiple calls accumulate up to 20 per message; attachment-only replies are allowed). Each item must specify exactly one of attachmentId (reference an existing stored attachment without copying or duplicating — preferred when you already know the stored file) or path (absolute or relative to the target bot’s home folder), plus optional name override and store boolean (default true copies into the target bot’s durable Attachments store with SHA-256 dedupe; false attaches a path-only reference without adding to the Attachments list). All items validate atomically; if the run aborts before finalizing, newly imported staging files/records are rolled back while existing attachments remain untouched. Channel owners may pass optional botId to target an owned direct sub-bot’s attachment store.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         attachments: {
           type: 'array',
           minItems: 1,
@@ -565,13 +590,22 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { staged: false, aborted: true }, isError: true }
       const params = asRecord(args)
-      const rawItems = Array.isArray(params.attachments) ? params.attachments : []
       const store = getDb()
-      const homeDir = ctx.homeDir ?? getHomeDir(ctx.botId)
-      const existingStagedCount = getStagedAttachmentCount?.(ctx.botId) ?? 0
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, store.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { staged: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const rawItems = Array.isArray(params.attachments) ? params.attachments : []
+      const homeDir = isSelf ? (ctx.homeDir ?? getHomeDir(targetBotId)) : getHomeDir(targetBotId)
+      const existingStagedCount = getStagedAttachmentCount?.(targetBotId) ?? 0
 
       const validation = await validateAndResolveBotAttachmentInputs({
-        callerBotId: ctx.botId,
+        callerBotId: targetBotId,
         callerHomeDir: homeDir,
         store,
         items: rawItems,
@@ -598,7 +632,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
               record =
                 (await ensureImageThumbnail({
                   store,
-                  botId: ctx.botId,
+                  botId: targetBotId,
                   homeDir,
                   attachmentId: record.id,
                   generator: thumbnailGenerator,
@@ -606,7 +640,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
             }
             const info = buildAttachmentInfoForRecord(record, {
               displayName: item.displayName,
-              botId: ctx.botId,
+              botId: targetBotId,
             })
             staged.push({
               info,
@@ -620,7 +654,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
 
           if (item.store) {
             const imported = await importFileToBotAttachmentStore({
-              botId: ctx.botId,
+              botId: targetBotId,
               homeDir,
               sourcePath: item.sourcePath,
               displayName: item.displayName,
@@ -636,7 +670,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
             }
             const info = buildAttachmentInfoForRecord(imported.record, {
               displayName: item.displayName,
-              botId: ctx.botId,
+              botId: targetBotId,
             })
             staged.push({
               info,
@@ -651,7 +685,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
           // store: false -> path-only reference (never written to bot_attachments).
           const mediaUrl =
             item.kind === 'image' || item.kind === 'video' || item.kind === 'audio'
-              ? registerPathMedia?.(ctx.botId, item.sourcePath, item.mimeType)
+              ? registerPathMedia?.(targetBotId, item.sourcePath, item.mimeType)
               : undefined
           const info = buildPathOnlyAttachmentInfo(
             {
@@ -672,7 +706,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         // Atomic rollback of any rows/files written during this failed call.
         for (const id of createdIds) {
           try {
-            store.deleteAttachment(ctx.botId, id)
+            store.deleteAttachment(targetBotId, id)
           } catch {
             // Best-effort cleanup.
           }
@@ -688,9 +722,10 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         }
       }
 
-      stageAttachments?.(ctx.botId, staged)
+      stageAttachments?.(targetBotId, staged, { isSelf })
       const totalStaged = existingStagedCount + staged.length
       const names = staged.map((entry) => entry.info.name)
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       const summaryLines = staged.map((entry) => {
         if (!entry.attachmentId) {
           return `- ${entry.info.name} (${entry.info.attachmentKind ?? 'file'}, path-only)`
@@ -700,10 +735,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       })
 
       return {
-        text: `Staged ${staged.length} ${staged.length === 1 ? 'attachment' : 'attachments'} for your final reply (${totalStaged} total staged):\n${summaryLines.join('\n')}`,
-        activityDetail: `Staged ${staged.length} ${staged.length === 1 ? 'file' : 'files'}: ${names.join(', ')}`,
+        text: `Staged ${staged.length} ${staged.length === 1 ? 'attachment' : 'attachments'}${targetSuffix} (${totalStaged} total staged):\n${summaryLines.join('\n')}`,
+        activityDetail: redact(`Staged ${staged.length} ${staged.length === 1 ? 'file' : 'files'}${targetSuffix}: ${names.join(', ')}`),
         details: {
           staged: true,
+          ...(isSelf ? {} : { targetBotId }),
           count: staged.length,
           totalStaged,
           attachments: staged.map((entry) => ({
@@ -728,12 +764,13 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Copy a file from disk into this bot’s durable, searchable attachment store',
+    promptSnippet: 'Copy a file from disk into this bot’s (or an owned direct sub-bot’s) durable, searchable attachment store',
     description:
-      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store (deduplicated by SHA-256 content hash by default) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]); when copying an existing message-owned attachment into an unattached entry for a skill, pass dedupe: false so a distinct unattached copy is created instead of reusing the message-owned record. Starts best-effort content extraction/indexing asynchronously.',
+      'Copy a file (e.g. reports, exports, screenshots, helper scripts, or other files you create) from an absolute path or a path relative to the target bot’s home folder into the target bot’s durable attachment store (deduplicated by SHA-256 content hash by default) so the user can inspect and search it. Unattached files created here can also be linked to a skill via add_skill(attachmentIds: [...]); when copying an existing message-owned attachment into an unattached entry for a skill, pass dedupe: false so a distinct unattached copy is created instead of reusing the message-owned record. Starts best-effort content extraction/indexing asynchronously. Channel owners may pass optional botId to add files to an owned direct sub-bot’s attachment store.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         path: {
           type: 'string',
           description: 'Path to the file to copy into the attachment store.',
@@ -752,14 +789,21 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      const name = typeof params.name === 'string' ? params.name.trim() : ''
-      const filePath = typeof params.path === 'string' ? params.path.trim() : ''
-      return name || filePath
+      return toolSummary('bot_attachment_add', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const store = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, store.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { added: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const sourcePath = typeof params.path === 'string' ? params.path.trim() : ''
       if (!sourcePath) {
         return { text: 'Provide a non-empty file path.', details: { added: false }, isError: true }
@@ -769,13 +813,14 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       }
       const dedupe = params.dedupe !== false
       const displayName = typeof params.name === 'string' && params.name.trim() ? params.name.trim() : undefined
+      const targetHomeDir = isSelf ? (ctx.homeDir ?? getHomeDir(targetBotId)) : getHomeDir(targetBotId)
       const imported = await importFileToBotAttachmentStore({
-        botId: ctx.botId,
-        homeDir: ctx.homeDir ?? getHomeDir(ctx.botId),
+        botId: targetBotId,
+        homeDir: targetHomeDir,
         sourcePath,
         displayName,
         messageId: null,
-        store: getDb(),
+        store,
         dedupe,
         thumbnailGenerator,
         now,
@@ -785,12 +830,14 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         onAttachmentAdded?.(record)
       }
       const reusedNote = imported.reused ? ' (reused existing duplicate)' : ''
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       return {
-        text: `Added attachment "${record.originalName}"${reusedNote} (attachmentId: ${record.id}, storedPath: ${record.storedPath}, kind: ${record.kind}, size: ${formatAttachmentBytes(record.sizeBytes)}).`,
-        activityDetail: `${record.originalName} (${formatAttachmentBytes(record.sizeBytes)})${reusedNote}`,
+        text: `Added attachment "${record.originalName}"${targetSuffix}${reusedNote} (attachmentId: ${record.id}, storedPath: ${record.storedPath}, kind: ${record.kind}, size: ${formatAttachmentBytes(record.sizeBytes)}).`,
+        activityDetail: redact(`${record.originalName} (${formatAttachmentBytes(record.sizeBytes)})${targetSuffix}${reusedNote}`),
         details: {
           added: true,
           reused: imported.reused,
+          ...(isSelf ? {} : { targetBotId }),
           attachmentId: record.id,
           storedName: record.storedName,
           storedPath: record.storedPath,
@@ -814,10 +861,11 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Permanently delete a stored attachment (DB row, search index, and stored file)',
     description:
-      'Permanently hard-delete an attachment from this bot’s durable attachment store (removes the DB row, search index entry, stored file, and thumbnail on disk). Use only when an attachment should be permanently removed; message history stays intact with deleted chips across all referencing messages and deletions are audit-logged.',
+      'Permanently hard-delete an attachment from this bot’s (or an owned direct sub-bot’s via optional botId) durable attachment store (removes the DB row, search index entry, stored file, and thumbnail on disk). Use only when an attachment should be permanently removed; message history stays intact with deleted chips across all referencing messages and deletions are audit-logged.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         attachmentId: {
           type: 'string',
           description: 'The UUID attachmentId to permanently delete.',
@@ -827,30 +875,41 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      return typeof params.attachmentId === 'string' ? params.attachmentId : ''
+      return toolSummary('bot_attachment_delete', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
+      const store = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, store.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { deleted: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
       const attachmentId = typeof params.attachmentId === 'string' ? params.attachmentId.trim() : ''
       if (!attachmentId) {
         return { text: 'Provide a non-empty attachmentId.', details: { deleted: false }, isError: true }
       }
-      const deleted = await hardDeleteBotAttachment(getDb(), ctx.botId, attachmentId)
+      const deleted = await hardDeleteBotAttachment(store, targetBotId, attachmentId)
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
       if (!deleted) {
         return {
-          text: `Attachment "${attachmentId}" was not found in this bot’s attachment store.`,
-          details: { deleted: false },
+          text: `Attachment "${attachmentId}" was not found in ${isSelf ? 'this bot’s' : `"${target.name || targetBotId}" (${targetBotId})’s`} attachment store.`,
+          details: { deleted: false, ...(isSelf ? {} : { targetBotId }) },
           isError: true,
         }
       }
       onAttachmentDeleted?.(deleted)
       return {
-        text: `Permanently deleted attachment "${deleted.originalName}" (attachmentId: ${deleted.id}). Originating message history remains intact.`,
-        activityDetail: `Deleted ${deleted.originalName} (${deleted.id})`,
+        text: `Permanently deleted attachment "${deleted.originalName}"${targetSuffix} (attachmentId: ${deleted.id}). Originating message history remains intact.`,
+        activityDetail: redact(`Deleted ${deleted.originalName} (${deleted.id})${targetSuffix}`),
         details: {
           deleted: true,
+          ...(isSelf ? {} : { targetBotId }),
           attachmentId: deleted.id,
           originalName: deleted.originalName,
           storedName: deleted.storedName,

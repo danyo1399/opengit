@@ -71,6 +71,7 @@ import {
   type ParsedSkillToolCallInput,
 } from '../shared/botMetrics'
 import {
+  BOT_AVATAR_MAX_BYTES,
   BOT_CHAT_HISTORY_FILENAME,
   BOT_INBOX_PAYLOAD_VERSION,
   BOT_INBOX_QUEUE_NAME,
@@ -241,12 +242,15 @@ import {
   getBotDepth,
   listBotsByScope,
   registerSubBotTools,
+  resolveOwnedTargetBot,
   type CreateSubBotResult,
   type GetSubBotStatusResult,
   type ListBotsScope,
   type ListSubBotsResult,
   type StopSubBotResult,
   type SubBotStatusSnapshot,
+  type UpdateBotFromToolInput,
+  type UpdateBotFromToolResult,
 } from './botSubBots'
 import {
   BotToolRegistry,
@@ -446,6 +450,10 @@ interface LiveBotSession {
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
   pendingMcpReload: boolean
+  /** Deferred Pi model sync queued while a turn or compaction is active. */
+  pendingModelSync: boolean
+  /** Deferred Pi reasoning effort sync queued while a turn or compaction is active. */
+  pendingReasoningSync: boolean
   /** Currently enabled MCP server names assigned to this live session. */
   assignedEnabledMcpServers: Set<string>
   unsubscribe: () => void
@@ -3274,6 +3282,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     trackBackgroundTask(reloadLiveBotMcp(session), session.botId)
   }
 
+  async function syncLiveBotModelAndReasoning(session: LiveBotSession): Promise<void> {
+    if (closed || session.disposed || isCliSessionHandle(session.handle)) return
+    if (session.transcript.busy || session.compacting || session.handle.isStreaming) return
+    const needModel = session.pendingModelSync
+    const needReasoning = session.pendingReasoningSync
+    if (!needModel && !needReasoning) return
+    session.pendingModelSync = false
+    session.pendingReasoningSync = false
+    const record = tryEnsureDb()?.getBot(session.botId)
+    if (!record || closed || session.disposed) return
+    if (needModel) {
+      if (record.model) {
+        await session.handle.setModel(record.model.provider, record.model.id).catch(() => undefined)
+      } else {
+        await session.handle.syncModel(aiSettings?.defaultModel ?? null).catch(() => undefined)
+      }
+    }
+    if (needReasoning) {
+      session.handle.setReasoningEffort?.(record.reasoningEffort ?? defaultReasoningEffort())
+    }
+  }
+
+  function applyPendingModelAndReasoningSync(session: LiveBotSession): void {
+    if (closed || session.disposed || deletingBots.has(session.botId)) return
+    if (!session.pendingModelSync && !session.pendingReasoningSync) return
+    trackBackgroundTask(syncLiveBotModelAndReasoning(session), session.botId)
+  }
+
   async function reloadMcpForBots(filter?: {
     serverNames?: readonly string[]
     botIds?: readonly string[]
@@ -3594,6 +3630,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
       } else {
         applyPendingMcpReload(session)
+        applyPendingModelAndReasoningSync(session)
         const current = tryEnsureDb()?.getBot(session.botId)
         if (current) armIdleTimer(session.botId, current, session)
         armIdleDisposeTimer(session.botId, session)
@@ -6003,6 +6040,253 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  async function updateBotFromTool(input: UpdateBotFromToolInput): Promise<UpdateBotFromToolResult> {
+    if (input.signal?.aborted) {
+      return { ok: false, code: 'aborted', reason: 'Aborted.' }
+    }
+    let store: BotsDb
+    try {
+      store = ensureDb()
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'error',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+    const allBots = store.listBots()
+    const access = resolveOwnedTargetBot(input.callerBotId, input.targetBotId, allBots)
+    if (!access.allowed) {
+      return { ok: false, code: access.code, reason: access.reason }
+    }
+    const target = store.getBot(access.targetBotId)
+    if (!target) {
+      return { ok: false, code: 'not_found', reason: `Target bot "${access.targetBotId}" does not exist.` }
+    }
+
+    const patch = input.patch
+    if (target.backend === 'cli-agent') {
+      if (patch.model !== undefined) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Pi model override is not valid for CLI-backed bots; update cliModel instead.',
+        }
+      }
+      if (patch.reasoningEffort !== undefined) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Pi reasoningEffort is not valid for CLI-backed bots; update cliReasoningEffort instead.',
+        }
+      }
+      if (patch.mcpServers !== undefined) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'MCP server assignments are not supported on CLI-backed bots.',
+        }
+      }
+      if (patch.cliReasoningEffort !== undefined) {
+        const check = validateCliBotReasoningEffort(
+          patch.cliReasoningEffort,
+          target.cliHarnessId ?? 'antigravity',
+        )
+        if (!check.ok) {
+          return { ok: false, code: 'invalid_args', reason: check.error }
+        }
+      }
+    } else {
+      if (patch.cliModel !== undefined) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'cliModel is only supported on CLI-backed bots.',
+        }
+      }
+      if (patch.cliReasoningEffort !== undefined) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'cliReasoningEffort is only supported on CLI-backed bots.',
+        }
+      }
+    }
+
+    let resolvedPiModel: AiModelRef | null | undefined = undefined
+    if (target.backend === 'pi' && patch.model !== undefined) {
+      if (patch.model === null) {
+        resolvedPiModel = null
+      } else {
+        const modelCheck = await resolveOptionalSubBotModel(patch.model)
+        if (!modelCheck.ok) {
+          return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
+        }
+        resolvedPiModel = modelCheck.model
+      }
+    }
+
+    if (target.backend === 'pi' && patch.mcpServers !== undefined && options.mcp) {
+      const mcpList = await options.mcp.list({ probe: false })
+      const knownNames = new Set(mcpList.servers.map((s) => s.name))
+      const unknown = patch.mcpServers.filter((name) => !knownNames.has(name))
+      if (unknown.length > 0) {
+        const available = [...knownNames]
+        const availableHint =
+          available.length > 0
+            ? ` Available MCP servers: ${available.join(', ')}.`
+            : ' No MCP servers are configured in this profile.'
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: `Unknown MCP server(s): ${unknown.join(', ')}.${availableHint}`,
+        }
+      }
+    }
+
+    if (input.signal?.aborted) {
+      return { ok: false, code: 'aborted', reason: 'Aborted.' }
+    }
+
+    const targetHomeDir = botHomeDir(target.id)
+    let savedAvatarFile: { version: string; filePath: string } | undefined
+    if (patch.avatarImagePath !== undefined) {
+      const callerHome = input.callerHomeDir ?? botHomeDir(input.callerBotId)
+      let resolvedPath = path.isAbsolute(patch.avatarImagePath)
+        ? path.resolve(patch.avatarImagePath)
+        : path.resolve(callerHome, patch.avatarImagePath)
+      let stat = await fs.stat(resolvedPath).catch(() => null)
+      if (!stat && !path.isAbsolute(patch.avatarImagePath) && target.id !== input.callerBotId) {
+        const fallbackPath = path.resolve(targetHomeDir, patch.avatarImagePath)
+        const fallbackStat = await fs.stat(fallbackPath).catch(() => null)
+        if (fallbackStat) {
+          resolvedPath = fallbackPath
+          stat = fallbackStat
+        }
+      }
+      if (!stat) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Avatar image file could not be found or read.',
+        }
+      }
+      if (!stat.isFile()) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Avatar image path must point to a regular image file.',
+        }
+      }
+      if (stat.size <= 0) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Avatar image file is empty.',
+        }
+      }
+      if (stat.size > BOT_AVATAR_MAX_BYTES) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Avatar image exceeds the 5 MB size limit.',
+        }
+      }
+      let rawBytes: Buffer
+      try {
+        rawBytes = await fs.readFile(resolvedPath)
+      } catch {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: 'Avatar image file could not be read.',
+        }
+      }
+      if (input.signal?.aborted) {
+        return { ok: false, code: 'aborted', reason: 'Aborted.' }
+      }
+      const processor = options.avatarImageProcessor ?? processBotAvatarImage
+      let normalized: Awaited<ReturnType<typeof processBotAvatarImage>>
+      try {
+        normalized = await processor(rawBytes)
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'invalid_args',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+      if (input.signal?.aborted) {
+        return { ok: false, code: 'aborted', reason: 'Aborted.' }
+      }
+      try {
+        const saved = await saveBotAvatarImageFile(targetHomeDir, normalized)
+        savedAvatarFile = { version: saved.version, filePath: saved.filePath }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'error',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
+
+    const updateInput: UpdateBotInput = {
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.about !== undefined ? { about: patch.about } : {}),
+      ...(patch.avatarEmoji !== undefined ? { avatarEmoji: patch.avatarEmoji } : {}),
+      ...(patch.avatarColor !== undefined ? { avatarColor: patch.avatarColor } : {}),
+      ...(patch.avatarKind !== undefined ? { avatarKind: patch.avatarKind } : {}),
+      ...(resolvedPiModel !== undefined ? { model: resolvedPiModel } : {}),
+      ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
+      ...(patch.cliModel !== undefined ? { cliModel: patch.cliModel } : {}),
+      ...(patch.cliReasoningEffort !== undefined ? { cliReasoningEffort: patch.cliReasoningEffort } : {}),
+      ...(patch.mcpServers !== undefined ? { mcpServers: patch.mcpServers } : {}),
+    }
+
+    try {
+      const { updated, previous, changedFields } = await updateBotInternal(target.id, updateInput, {
+        savedAvatarFile,
+        removeAvatarImage: patch.removeAvatarImage === true,
+        signal: input.signal,
+        rejectMcpOnCli: true,
+      })
+      return {
+        ok: true,
+        isSelf: access.isSelf,
+        changedFields,
+        ...(updated.name !== previous.name ? { renamedFrom: previous.name } : {}),
+        bot: {
+          id: updated.id,
+          name: updated.name,
+          about: updated.about,
+          parentBotId: updated.parentBotId,
+          backend: updated.backend,
+          cliHarnessId: updated.cliHarnessId,
+          cliModel: updated.cliModel,
+          cliReasoningEffort: updated.cliReasoningEffort,
+          model: updated.model,
+          reasoningEffort: updated.reasoningEffort,
+          mcpServers: [...updated.mcpServers],
+          avatarKind: updated.avatarKind,
+          avatarColor: updated.avatarColor,
+          avatarEmoji: updated.avatarEmoji,
+          avatarImageVersion: updated.avatarImageVersion,
+        },
+      }
+    } catch (error) {
+      if (savedAvatarFile) {
+        await fs.rm(savedAvatarFile.filePath, { force: true }).catch(() => undefined)
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      return {
+        ok: false,
+        code: input.signal?.aborted ? 'aborted' : 'error',
+        reason: message,
+      }
+    }
+  }
+
   async function stopSubBotFromTool(input: {
     callerBotId: string
     targetBotId: string
@@ -6186,6 +6470,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!closed) broadcastList()
       if (!drainQueuedPrompt(session, startToken)) {
         applyPendingMcpReload(session)
+        applyPendingModelAndReasoningSync(session)
         if (!closed && !session.disposed && getDurableQueuedCount(session.botId) > 0) {
           inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
         } else if (!closed && !session.disposed) {
@@ -7038,6 +7323,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         emit(session, event, { settledOrigin })
         notifyRoutineSettled()
         applyPendingMcpReload(session)
+        applyPendingModelAndReasoningSync(session)
         const record = ensureDb().getBot(session.botId)
         if (record) armIdleTimer(session.botId, record, session)
         armIdleDisposeTimer(session.botId, session)
@@ -7274,6 +7560,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       emit(session, event, { settledOrigin })
       notifyRoutineSettled()
       applyPendingMcpReload(session)
+      applyPendingModelAndReasoningSync(session)
       const record =
         !closed && !session.disposed && !deletingBots.has(session.botId)
           ? (tryEnsureDb()?.getBot(session.botId) ?? null)
@@ -7397,12 +7684,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     let session: LiveBotSession | null = null
 
     const latestMessageIdFor = (targetBotId?: string): number | null => {
-      const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
+      const id = targetBotId ?? record.id
+      const target = resolvedLive.get(id) ?? (id === record.id ? session : null)
       if (target) {
         const fromLive = latestPersistedRowIdInSession(target)
         if (fromLive !== null) return fromLive
       }
-      const id = targetBotId ?? record.id
       return tryEnsureDb()?.getLatestMessageId(id) ?? null
     }
 
@@ -7440,7 +7727,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         now,
       })
       const liveHandlePrepareImage = (targetBotId?: string) => {
-        const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
+        const id = targetBotId ?? record.id
+        const target = resolvedLive.get(id) ?? (id === record.id ? session : null)
         return target?.handle.prepareImageForModel
           ? (filePath: string) => target.handle.prepareImageForModel!(filePath)
           : undefined
@@ -7449,7 +7737,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         getDb: ensureDb,
         getHomeDir: (targetBotId) => (targetBotId ? botHomeDir(targetBotId) : homeDir),
         activeModelSupportsImages: (targetBotId) => {
-          const target = targetBotId ? (resolvedLive.get(targetBotId) ?? session) : session
+          const id = targetBotId ?? record.id
+          const target = resolvedLive.get(id) ?? (id === record.id ? session : null)
           return Boolean(target?.handle.model?.images)
         },
         getPrepareImageForModel: liveHandlePrepareImage,
@@ -7459,8 +7748,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         },
         stageAttachments: (targetBotId, staged) => {
           const target = resolvedLive.get(targetBotId) ?? (targetBotId === record.id ? session : null)
-          if (target && !target.disposed) {
+          if (target && !target.disposed && (targetBotId === record.id || target.transcript.busy)) {
             target.stagedAttachments.push(...staged)
+            return
+          }
+          for (const entry of staged) {
+            if (entry.newlyCreated && entry.record) {
+              broadcastAttachments(entry.record.botId)
+              if (entry.record.kind === 'image') {
+                runBackgroundImageDescriptions(
+                  entry.record.botId,
+                  [entry.record.id],
+                  target?.handle.model ?? null,
+                  liveHandlePrepareImage(entry.record.botId),
+                )
+              } else {
+                runBackgroundExtraction(entry.record.botId, entry.record)
+              }
+            }
           }
         },
         registerPathMedia: (targetBotId, filePath, mimeType) =>
@@ -7500,6 +7805,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       registerSubBotTools(registry, {
         maxDepth: maxSubBotDepth,
         createSubBot: createSubBotFromTool,
+        updateBot: updateBotFromTool,
         getBotStatus: getSubBotStatusFromTool,
         listBots: listBotsFromTool,
         stopSubBot: stopSubBotFromTool,
@@ -7690,10 +7996,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           return options.checkCommunicationPolicy?.(commCall) ?? null
         },
         checkAgentManagementPolicy: (mgmtCall) => {
-          const allBots = ensureDb().listBots()
+          let allBots: BotRecord[]
+          try {
+            allBots = ensureDb().listBots()
+          } catch (error) {
+            return { reason: error instanceof Error ? error.message : String(error) }
+          }
           if (mgmtCall.toolName === 'create_bot') {
             const check = canCreateSubBot(session!.botId, allBots, maxSubBotDepth)
             if (!check.allowed) return { reason: check.reason }
+          } else if (mgmtCall.toolName === 'update_bot') {
+            const args =
+              mgmtCall.input && typeof mgmtCall.input === 'object'
+                ? (mgmtCall.input as Record<string, unknown>)
+                : {}
+            const access = resolveOwnedTargetBot(session!.botId, args.botId, allBots)
+            if (!access.allowed) return { reason: access.reason }
           } else if (mgmtCall.toolName === 'stop_bot' || mgmtCall.toolName === 'bot_status') {
             const args = mgmtCall.input && typeof mgmtCall.input === 'object' ? (mgmtCall.input as Record<string, unknown>) : {}
             const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
@@ -7973,6 +8291,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       compactionTerminalOutcome: 'none',
       pendingShellTool: null,
       pendingMcpReload: false,
+      pendingModelSync: false,
+      pendingReasoningSync: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
       unsubscribe: () => undefined,
       disposed: false,
@@ -8271,6 +8591,330 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  async function updateBotInternal(
+    botId: string,
+    patch: UpdateBotInput,
+    internalOptions?: {
+      savedAvatarFile?: { version: string; filePath: string }
+      removeAvatarImage?: boolean
+      signal?: AbortSignal
+      rejectMcpOnCli?: boolean
+    },
+  ): Promise<{
+    updated: BotRecord
+    summary: BotSummary
+    previous: BotRecord
+    changedFields: string[]
+  }> {
+    if (internalOptions?.signal?.aborted) {
+      throw new Error('Aborted.')
+    }
+    const store = ensureDb()
+    const initial = store.getBot(botId)
+    if (!initial) throw new Error('That bot no longer exists.')
+
+    if (patch.name !== undefined) {
+      const nameError = botNameError(patch.name.trim())
+      if (nameError) throw new Error(nameError)
+    }
+
+    if (patch.backend !== undefined && patch.backend !== initial.backend) {
+      throw new Error('Changing a bot’s implementation backend after creation is not supported.')
+    }
+    if (
+      patch.harnessId !== undefined &&
+      (patch.harnessId?.trim() || null) !== (initial.cliHarnessId ?? null)
+    ) {
+      throw new Error('Changing a bot’s CLI harness after creation is not supported.')
+    }
+
+    let nextCliModelPatch: string | null | undefined
+    let nextCliEffortPatch: string | null | undefined
+    if (initial.backend === 'cli-agent') {
+      if (patch.model !== undefined && patch.model !== null) {
+        throw new Error('Pi model override is not valid for CLI-backed bots; update cliModel instead.')
+      }
+      if (patch.reasoningEffort !== undefined && patch.reasoningEffort !== null) {
+        throw new Error(
+          'Pi reasoningEffort is not valid for CLI-backed bots; update cliReasoningEffort instead.',
+        )
+      }
+      if (internalOptions?.rejectMcpOnCli && patch.mcpServers !== undefined) {
+        throw new Error('MCP server assignments are not supported on CLI-backed bots.')
+      }
+      if (patch.cliModel !== undefined) {
+        const check = validateCliBotModel(patch.cliModel)
+        if (!check.ok) throw new Error(check.error)
+        nextCliModelPatch = check.value
+      }
+      if (patch.cliReasoningEffort !== undefined) {
+        const check = validateCliBotReasoningEffort(
+          patch.cliReasoningEffort,
+          initial.cliHarnessId ?? 'antigravity',
+        )
+        if (!check.ok) throw new Error(check.error)
+        nextCliEffortPatch = check.value
+      }
+    } else {
+      if (patch.cliModel !== undefined && patch.cliModel !== null && patch.cliModel !== '') {
+        throw new Error('cliModel is only supported on CLI-backed bots.')
+      }
+      if (
+        patch.cliReasoningEffort !== undefined &&
+        patch.cliReasoningEffort !== null &&
+        patch.cliReasoningEffort !== ''
+      ) {
+        throw new Error('cliReasoningEffort is only supported on CLI-backed bots.')
+      }
+    }
+
+    let nextAvatarColor: BotAvatarColorId | undefined
+    if (patch.avatarColor !== undefined) {
+      if (!isValidBotAvatarColor(patch.avatarColor)) {
+        throw new Error('Invalid avatar color.')
+      }
+      nextAvatarColor = patch.avatarColor
+    }
+
+    let nextAvatarEmoji: string | undefined
+    if (patch.avatarEmoji !== undefined) {
+      const emojiCheck = validateBotAvatarEmoji(patch.avatarEmoji)
+      if (!emojiCheck.ok) {
+        throw new Error(emojiCheck.error)
+      }
+      nextAvatarEmoji = emojiCheck.emoji
+    }
+
+    let nextAvatarKind: BotAvatarKind | undefined
+    let nextAvatarImageVersion: string | null | undefined
+    let shouldClearAvatarFiles = false
+    if (internalOptions?.savedAvatarFile) {
+      nextAvatarKind = 'image'
+      nextAvatarImageVersion = internalOptions.savedAvatarFile.version
+    } else if (internalOptions?.removeAvatarImage) {
+      nextAvatarKind = 'emoji'
+      nextAvatarImageVersion = null
+      shouldClearAvatarFiles = true
+    } else if (patch.avatarKind !== undefined) {
+      if (!isValidBotAvatarKind(patch.avatarKind)) {
+        throw new Error('Invalid avatar kind.')
+      }
+      if (patch.avatarKind === 'image') {
+        const hasImage =
+          initial.avatarImageVersion !== null &&
+          resolveBotAvatarImageFile(botHomeDir(botId), initial.avatarImageVersion) !== null
+        if (!hasImage) {
+          throw new Error('Upload an avatar image before switching to image mode.')
+        }
+        nextAvatarKind = 'image'
+      } else {
+        nextAvatarKind = 'emoji'
+        if (initial.avatarImageVersion !== null) {
+          nextAvatarImageVersion = null
+          shouldClearAvatarFiles = true
+        }
+      }
+    }
+
+    const needsAgentsMdRewrite =
+      patch.name !== undefined ||
+      patch.about !== undefined ||
+      patch.model !== undefined ||
+      nextCliModelPatch !== undefined ||
+      nextCliEffortPatch !== undefined
+    const nextMcpServersPatch =
+      initial.backend === 'cli-agent'
+        ? undefined
+        : patch.mcpServers !== undefined
+          ? normalizeBotMcpServerNames(patch.mcpServers)
+          : undefined
+    const { updated, previous } = needsAgentsMdRewrite
+      ? await withAgentsMdLock(botId, async () => {
+          if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
+          if (closed || !db) throw new Error('Bots service has shut down.')
+          if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
+          const fresh = store.getBot(botId)
+          if (!fresh) throw new Error('That bot no longer exists.')
+
+          const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
+          const nameError = botNameError(nextName)
+          if (nameError) throw new Error(nameError)
+
+          const nextAbout = patch.about !== undefined ? patch.about : fresh.about
+          const nextModel =
+            fresh.backend === 'cli-agent'
+              ? null
+              : patch.model !== undefined
+                ? normalizeModelRef(patch.model)
+                : fresh.model
+          const nextCliModel = nextCliModelPatch !== undefined ? nextCliModelPatch : fresh.cliModel
+          const nextCliEffort = nextCliEffortPatch !== undefined ? nextCliEffortPatch : fresh.cliReasoningEffort
+          const nextReasoning =
+            fresh.backend === 'cli-agent'
+              ? null
+              : patch.reasoningEffort !== undefined
+                ? patch.reasoningEffort === null
+                  ? null
+                  : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
+                : fresh.reasoningEffort
+          const nextSettings =
+            patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
+
+          // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
+          const agentsMd = renderAgentsMdForRecord(fresh, store, {
+            name: nextName,
+            about: nextAbout,
+            model: nextModel,
+            cliModel: nextCliModel,
+            cliReasoningEffort: nextCliEffort,
+          })
+          await writeCanonicalAgentsMd(fresh.id, agentsMd)
+          if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
+          if (closed || !db) throw new Error('Bots service has shut down.')
+          const saved = store.updateBot(botId, {
+            name: nextName,
+            about: nextAbout,
+            ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
+            ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
+            model: nextModel,
+            reasoningEffort: nextReasoning,
+            settings: nextSettings,
+            ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
+            ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
+            ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
+            ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
+            ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
+            updatedAt: now(),
+          })
+          return { updated: saved, previous: fresh }
+        })
+      : (() => {
+          if (internalOptions?.signal?.aborted) throw new Error('Aborted.')
+          const nextReasoning =
+            initial.backend === 'cli-agent'
+              ? null
+              : patch.reasoningEffort !== undefined
+                ? patch.reasoningEffort === null
+                  ? null
+                  : (validReasoningEffort(patch.reasoningEffort) ?? initial.reasoningEffort)
+                : initial.reasoningEffort
+          const nextSettings =
+            patch.settings !== undefined ? normalizeBotSettings(patch.settings, initial.settings) : initial.settings
+          const saved = store.updateBot(botId, {
+            reasoningEffort: nextReasoning,
+            settings: nextSettings,
+            ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
+            ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
+            ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
+            ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
+            ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
+            updatedAt: now(),
+          })
+          return { updated: saved, previous: initial }
+        })()
+    if (!updated) throw new Error('That bot no longer exists.')
+
+    if (internalOptions?.savedAvatarFile) {
+      await cleanupBotAvatarFiles(botHomeDir(botId), internalOptions.savedAvatarFile.version)
+    } else if (shouldClearAvatarFiles) {
+      await cleanupBotAvatarFiles(botHomeDir(botId), null)
+    }
+
+    const previousName = previous.name
+    const previousMcpServers = previous.mcpServers
+    const mcpServersChanged =
+      nextMcpServersPatch !== undefined &&
+      (updated.mcpServers.length !== previousMcpServers.length ||
+        updated.mcpServers.some((name, idx) => name !== previousMcpServers[idx]))
+
+    const changedFields: string[] = []
+    if (updated.name !== previous.name) changedFields.push('name')
+    if (updated.about !== previous.about) changedFields.push('about')
+    if (updated.avatarEmoji !== previous.avatarEmoji) changedFields.push('avatarEmoji')
+    if (updated.avatarColor !== previous.avatarColor) changedFields.push('avatarColor')
+    if (updated.avatarKind !== previous.avatarKind) changedFields.push('avatarKind')
+    if (updated.avatarImageVersion !== previous.avatarImageVersion) {
+      changedFields.push(updated.avatarImageVersion ? 'avatarImage' : 'removeAvatarImage')
+    }
+    const prevModelKey = previous.model ? `${previous.model.provider}/${previous.model.id}` : ''
+    const nextModelKey = updated.model ? `${updated.model.provider}/${updated.model.id}` : ''
+    if (prevModelKey !== nextModelKey) changedFields.push('model')
+    if (updated.reasoningEffort !== previous.reasoningEffort) changedFields.push('reasoningEffort')
+    if (updated.cliModel !== previous.cliModel) changedFields.push('cliModel')
+    if (updated.cliReasoningEffort !== previous.cliReasoningEffort) changedFields.push('cliReasoningEffort')
+    if (mcpServersChanged) changedFields.push('mcpServers')
+
+    if (updated.name !== previousName && !closed && db) {
+      const channelId = updated.parentBotId ?? updated.id
+      try {
+        const renamedEvent = store.appendChannelEvent({
+          channelId,
+          type: 'bot.renamed',
+          actorBotId: updated.id,
+          payload: {
+            botId: updated.id,
+            previousName,
+            newName: updated.name,
+          },
+          at: now(),
+        })
+        emitChannelEvent(renamedEvent)
+      } catch (error) {
+        log.warn('failed to append bot.renamed channel event', { botId: updated.id, channelId, error })
+      }
+      for (const child of store.listChildBots(updated.id)) {
+        if (closed || !db) break
+        await syncBotAgentsMd(child, store)
+      }
+      broadcastPins(updated.id)
+    }
+
+    const live = resolvedLive.get(botId)
+    if (live && !live.disposed) {
+      live.botName = updated.name
+      if (needsAgentsMdRewrite) {
+        live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
+      }
+      if (isCliSessionHandle(live.handle)) {
+        if (nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
+          live.handle.updateCliConfig({
+            ...(nextCliModelPatch !== undefined ? { model: updated.cliModel } : {}),
+            ...(nextCliEffortPatch !== undefined ? { reasoningEffort: updated.cliReasoningEffort } : {}),
+          })
+        }
+      } else if (!live.transcript.busy && !live.compacting) {
+        if (patch.model !== undefined) {
+          if (updated.model) {
+            await live.handle.setModel(updated.model.provider, updated.model.id).catch(() => undefined)
+          } else {
+            await live.handle.syncModel(aiSettings?.defaultModel ?? null).catch(() => undefined)
+          }
+        }
+        if (patch.reasoningEffort !== undefined) {
+          live.handle.setReasoningEffort?.(updated.reasoningEffort ?? defaultReasoningEffort())
+        }
+      } else {
+        if (patch.model !== undefined) live.pendingModelSync = true
+        if (patch.reasoningEffort !== undefined) live.pendingReasoningSync = true
+      }
+    }
+
+    if (mcpServersChanged) {
+      await reloadMcpForBots({ botIds: [botId] })
+    }
+    if (patch.model !== undefined || nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
+      trackBackgroundTask(unblockAndDrainInbox([botId]), botId)
+    }
+
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
+    broadcastList()
+    if (patch.name !== undefined) {
+      broadcastSkillLibrary({ reason: 'bot-updated', at: now(), affectedBotIds: [botId] })
+    }
+    return { updated, summary, previous, changedFields }
+  }
+
   const api: BotsApi = {
     async list() {
       return buildListInfo()
@@ -8281,272 +8925,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async update(botId: string, patch: UpdateBotInput) {
-      const store = ensureDb()
-      const initial = store.getBot(botId)
-      if (!initial) throw new Error('That bot no longer exists.')
-
-      if (patch.name !== undefined) {
-        const nameError = botNameError(patch.name.trim())
-        if (nameError) throw new Error(nameError)
-      }
-
-      if (patch.backend !== undefined && patch.backend !== initial.backend) {
-        throw new Error('Changing a bot’s implementation backend after creation is not supported.')
-      }
-      if (
-        patch.harnessId !== undefined &&
-        (patch.harnessId?.trim() || null) !== (initial.cliHarnessId ?? null)
-      ) {
-        throw new Error('Changing a bot’s CLI harness after creation is not supported.')
-      }
-
-      let nextCliModelPatch: string | null | undefined
-      let nextCliEffortPatch: string | null | undefined
-      if (initial.backend === 'cli-agent') {
-        if (patch.model !== undefined && patch.model !== null) {
-          throw new Error('Pi model override is not valid for CLI-backed bots; update cliModel instead.')
-        }
-        if (patch.reasoningEffort !== undefined && patch.reasoningEffort !== null) {
-          throw new Error(
-            'Pi reasoningEffort is not valid for CLI-backed bots; update cliReasoningEffort instead.',
-          )
-        }
-        if (patch.cliModel !== undefined) {
-          const check = validateCliBotModel(patch.cliModel)
-          if (!check.ok) throw new Error(check.error)
-          nextCliModelPatch = check.value
-        }
-        if (patch.cliReasoningEffort !== undefined) {
-          const check = validateCliBotReasoningEffort(
-            patch.cliReasoningEffort,
-            initial.cliHarnessId ?? 'antigravity',
-          )
-          if (!check.ok) throw new Error(check.error)
-          nextCliEffortPatch = check.value
-        }
-      } else {
-        if (patch.cliModel !== undefined && patch.cliModel !== null && patch.cliModel !== '') {
-          throw new Error('cliModel is only supported on CLI-backed bots.')
-        }
-        if (
-          patch.cliReasoningEffort !== undefined &&
-          patch.cliReasoningEffort !== null &&
-          patch.cliReasoningEffort !== ''
-        ) {
-          throw new Error('cliReasoningEffort is only supported on CLI-backed bots.')
-        }
-      }
-
-      let nextAvatarColor: BotAvatarColorId | undefined
-      if (patch.avatarColor !== undefined) {
-        if (!isValidBotAvatarColor(patch.avatarColor)) {
-          throw new Error('Invalid avatar color.')
-        }
-        nextAvatarColor = patch.avatarColor
-      }
-
-      let nextAvatarEmoji: string | undefined
-      if (patch.avatarEmoji !== undefined) {
-        const emojiCheck = validateBotAvatarEmoji(patch.avatarEmoji)
-        if (!emojiCheck.ok) {
-          throw new Error(emojiCheck.error)
-        }
-        nextAvatarEmoji = emojiCheck.emoji
-      }
-
-      let nextAvatarKind: BotAvatarKind | undefined
-      let nextAvatarImageVersion: string | null | undefined
-      let shouldClearAvatarFiles = false
-      if (patch.avatarKind !== undefined) {
-        if (!isValidBotAvatarKind(patch.avatarKind)) {
-          throw new Error('Invalid avatar kind.')
-        }
-        if (patch.avatarKind === 'image') {
-          const hasImage =
-            initial.avatarImageVersion !== null &&
-            resolveBotAvatarImageFile(botHomeDir(botId), initial.avatarImageVersion) !== null
-          if (!hasImage) {
-            throw new Error('Upload an avatar image before switching to image mode.')
-          }
-          nextAvatarKind = 'image'
-        } else {
-          nextAvatarKind = 'emoji'
-          if (initial.avatarImageVersion !== null) {
-            nextAvatarImageVersion = null
-            shouldClearAvatarFiles = true
-          }
-        }
-      }
-
-      const needsAgentsMdRewrite =
-        patch.name !== undefined ||
-        patch.about !== undefined ||
-        patch.model !== undefined ||
-        nextCliModelPatch !== undefined ||
-        nextCliEffortPatch !== undefined
-      const nextMcpServersPatch =
-        initial.backend === 'cli-agent'
-          ? undefined
-          : patch.mcpServers !== undefined
-            ? normalizeBotMcpServerNames(patch.mcpServers)
-            : undefined
-      const { updated, previousName, previousMcpServers } = needsAgentsMdRewrite
-        ? await withAgentsMdLock(botId, async () => {
-            if (closed || !db) throw new Error('Bots service has shut down.')
-            if (deletingBots.has(botId)) throw new Error('That bot no longer exists.')
-            const fresh = store.getBot(botId)
-            if (!fresh) throw new Error('That bot no longer exists.')
-
-            const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
-            const nameError = botNameError(nextName)
-            if (nameError) throw new Error(nameError)
-
-            const nextAbout = patch.about !== undefined ? patch.about : fresh.about
-            const nextModel =
-              fresh.backend === 'cli-agent'
-                ? null
-                : patch.model !== undefined
-                  ? normalizeModelRef(patch.model)
-                  : fresh.model
-            const nextCliModel = nextCliModelPatch !== undefined ? nextCliModelPatch : fresh.cliModel
-            const nextCliEffort = nextCliEffortPatch !== undefined ? nextCliEffortPatch : fresh.cliReasoningEffort
-            const nextReasoning =
-              fresh.backend === 'cli-agent'
-                ? null
-                : patch.reasoningEffort !== undefined
-                  ? patch.reasoningEffort === null
-                    ? null
-                    : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
-                  : fresh.reasoningEffort
-            const nextSettings =
-              patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
-
-            // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
-            const agentsMd = renderAgentsMdForRecord(fresh, store, {
-              name: nextName,
-              about: nextAbout,
-              model: nextModel,
-              cliModel: nextCliModel,
-              cliReasoningEffort: nextCliEffort,
-            })
-            await writeCanonicalAgentsMd(fresh.id, agentsMd)
-            if (closed || !db) throw new Error('Bots service has shut down.')
-            const saved = store.updateBot(botId, {
-              name: nextName,
-              about: nextAbout,
-              ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
-              ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
-              model: nextModel,
-              reasoningEffort: nextReasoning,
-              settings: nextSettings,
-              ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
-              ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
-              ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
-              ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
-              ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
-              updatedAt: now(),
-            })
-            return { updated: saved, previousName: fresh.name, previousMcpServers: fresh.mcpServers }
-          })
-        : (() => {
-            const nextReasoning =
-              initial.backend === 'cli-agent'
-                ? null
-                : patch.reasoningEffort !== undefined
-                  ? patch.reasoningEffort === null
-                    ? null
-                    : (validReasoningEffort(patch.reasoningEffort) ?? initial.reasoningEffort)
-                  : initial.reasoningEffort
-            const nextSettings =
-              patch.settings !== undefined ? normalizeBotSettings(patch.settings, initial.settings) : initial.settings
-            const saved = store.updateBot(botId, {
-              reasoningEffort: nextReasoning,
-              settings: nextSettings,
-              ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
-              ...(nextAvatarKind !== undefined ? { avatarKind: nextAvatarKind } : {}),
-              ...(nextAvatarColor !== undefined ? { avatarColor: nextAvatarColor } : {}),
-              ...(nextAvatarEmoji !== undefined ? { avatarEmoji: nextAvatarEmoji } : {}),
-              ...(nextAvatarImageVersion !== undefined ? { avatarImageVersion: nextAvatarImageVersion } : {}),
-              updatedAt: now(),
-            })
-            return { updated: saved, previousName: initial.name, previousMcpServers: initial.mcpServers }
-          })()
-      if (!updated) throw new Error('That bot no longer exists.')
-
-      if (shouldClearAvatarFiles) {
-        await cleanupBotAvatarFiles(botHomeDir(botId), null)
-      }
-
-      const mcpServersChanged =
-        nextMcpServersPatch !== undefined &&
-        (updated.mcpServers.length !== previousMcpServers.length ||
-          updated.mcpServers.some((name, idx) => name !== previousMcpServers[idx]))
-
-      if (updated.name !== previousName && !closed && db) {
-        const channelId = updated.parentBotId ?? updated.id
-        try {
-          const renamedEvent = store.appendChannelEvent({
-            channelId,
-            type: 'bot.renamed',
-            actorBotId: updated.id,
-            payload: {
-              botId: updated.id,
-              previousName,
-              newName: updated.name,
-            },
-            at: now(),
-          })
-          emitChannelEvent(renamedEvent)
-        } catch (error) {
-          log.warn('failed to append bot.renamed channel event', { botId: updated.id, channelId, error })
-        }
-        for (const child of store.listChildBots(updated.id)) {
-          if (closed || !db) break
-          await syncBotAgentsMd(child, store)
-        }
-        broadcastPins(updated.id)
-      }
-
-      const live = resolvedLive.get(botId)
-      if (live && !live.disposed) {
-        live.botName = updated.name
-        if (needsAgentsMdRewrite) {
-          live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
-        }
-        if (isCliSessionHandle(live.handle)) {
-          if (nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
-            live.handle.updateCliConfig({
-              ...(nextCliModelPatch !== undefined ? { model: updated.cliModel } : {}),
-              ...(nextCliEffortPatch !== undefined ? { reasoningEffort: updated.cliReasoningEffort } : {}),
-            })
-          }
-        } else if (!live.transcript.busy && !live.compacting) {
-          if (patch.model !== undefined) {
-            if (updated.model) {
-              await live.handle.setModel(updated.model.provider, updated.model.id).catch(() => undefined)
-            } else {
-              await live.handle.syncModel(aiSettings?.defaultModel ?? null).catch(() => undefined)
-            }
-          }
-          if (patch.reasoningEffort !== undefined) {
-            live.handle.setReasoningEffort?.(updated.reasoningEffort ?? defaultReasoningEffort())
-          }
-        }
-      }
-
-      if (mcpServersChanged) {
-        await reloadMcpForBots({ botIds: [botId] })
-      }
-      if (patch.model !== undefined || nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
-        trackBackgroundTask(unblockAndDrainInbox([botId]), botId)
-      }
-
-      const { models, defaultModel, cliHarnesses } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
-      broadcastList()
-      if (patch.name !== undefined) {
-        broadcastSkillLibrary({ reason: 'bot-updated', at: now(), affectedBotIds: [botId] })
-      }
+      const { summary } = await updateBotInternal(botId, patch)
       return summary
     },
 
@@ -9430,6 +9809,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (!closed) broadcastList()
         if (!drainQueuedPrompt(live, startToken)) {
           applyPendingMcpReload(live)
+          applyPendingModelAndReasoningSync(live)
           if (!closed && !live.disposed) {
             live.idleSinceAt = now()
             const current = tryEnsureDb()?.getBot(botId)
@@ -10786,10 +11166,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
       getPrepareImageForModel: prepareImageForBot,
       getStagedAttachmentCount: (botId) => resolvedLive.get(botId)?.stagedAttachments.length ?? 0,
-      stageAttachments: (botId, staged) => {
+      stageAttachments: (botId, staged, meta) => {
         const target = resolvedLive.get(botId)
-        if (target && !target.disposed) {
+        if (target && !target.disposed && (meta?.isSelf !== false || target.transcript.busy)) {
           target.stagedAttachments.push(...staged)
+          return
+        }
+        for (const entry of staged) {
+          if (entry.newlyCreated && entry.record) {
+            broadcastAttachments(entry.record.botId)
+            if (entry.record.kind === 'image') {
+              runBackgroundImageDescriptions(
+                entry.record.botId,
+                [entry.record.id],
+                target?.handle.model ?? null,
+                prepareImageForBot(entry.record.botId),
+              )
+            } else {
+              runBackgroundExtraction(entry.record.botId, entry.record)
+            }
+          }
         }
       },
       registerPathMedia: (botId, filePath, mimeType) =>
@@ -10829,6 +11225,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerSubBotTools(sharedCatalog, {
       maxDepth: maxSubBotDepth,
       createSubBot: createSubBotFromTool,
+      updateBot: updateBotFromTool,
       getBotStatus: getSubBotStatusFromTool,
       listBots: listBotsFromTool,
       stopSubBot: stopSubBotFromTool,

@@ -1129,6 +1129,11 @@ export function formatBotSearchHistorySummary(args: unknown): string {
 export function toolSummary(tool: string, args: unknown): string {
   const input = (args ?? {}) as Record<string, unknown>
   const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : '')
+  const targetBotId = text('botId').trim()
+  const withTargetBot = (base: string): string => {
+    if (!targetBotId) return base
+    return base ? `[${targetBotId}] ${base}` : `[${targetBotId}]`
+  }
   switch (tool) {
     case 'bash':
     case 'powershell':
@@ -1176,12 +1181,12 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'bot_read_message':
       return input.messageId !== undefined ? `#${String(input.messageId)}` : ''
     case 'bot_read_attachment':
-      return text('attachmentId')
+      return withTargetBot(text('attachmentId'))
     case 'bot_attachment_add':
-      return text('name') || text('path')
+      return withTargetBot(text('name') || text('path'))
     case 'bot_attach_files': {
       const list = Array.isArray(input.attachments) ? input.attachments : []
-      if (list.length === 0) return ''
+      if (list.length === 0) return withTargetBot('')
       const names = list
         .map((entry) => {
           if (!entry || typeof entry !== 'object') return ''
@@ -1194,19 +1199,20 @@ export function toolSummary(tool: string, args: unknown): string {
           return id ? id.slice(0, 8) : ''
         })
         .filter(Boolean)
-      if (list.length === 1) return names[0] ?? '1 file'
+      if (list.length === 1) return withTargetBot(names[0] ?? '1 file')
       const preview = names.slice(0, 3).join(', ')
       const suffix = names.length > 3 ? `, +${names.length - 3} more` : ''
-      return preview ? `${list.length} files (${preview}${suffix})` : `${list.length} files`
+      return withTargetBot(preview ? `${list.length} files (${preview}${suffix})` : `${list.length} files`)
     }
     case 'bot_attachment_delete':
-      return text('attachmentId')
+      return withTargetBot(text('attachmentId'))
     case 'add_rule': {
       const content = text('content').replace(/\s+/g, ' ').trim()
-      return content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
+      const base = content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
+      return withTargetBot(base)
     }
     case 'list_rules':
-      return text('query') || 'recent'
+      return withTargetBot(text('query') || 'recent')
     case 'update_rule': {
       const id =
         input.id !== undefined && input.id !== null && String(input.id).trim() !== ''
@@ -1214,14 +1220,15 @@ export function toolSummary(tool: string, args: unknown): string {
           : ''
       const content = text('content').replace(/\s+/g, ' ').trim()
       const combined = id && content ? `${id}: ${content}` : id || content
-      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      const base = combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      return withTargetBot(base)
     }
     case 'remove_rule':
-      return input.id !== undefined ? `#${String(input.id)}` : ''
+      return withTargetBot(input.id !== undefined ? `#${String(input.id)}` : '')
     case 'list_skills':
-      return text('query') || 'recent'
+      return withTargetBot(text('query') || 'recent')
     case 'get_skill':
-      return text('name') || (input.id !== undefined ? `#${String(input.id)}` : '')
+      return withTargetBot(text('name') || (input.id !== undefined ? `#${String(input.id)}` : ''))
     case 'add_skill': {
       const name = text('name')
       const description = text('description').replace(/\s+/g, ' ').trim()
@@ -1232,10 +1239,11 @@ export function toolSummary(tool: string, args: unknown): string {
       if (removeCount > 0) attNotes.push(`-${removeCount} ${removeCount === 1 ? 'attachment' : 'attachments'}`)
       const attSuffix = attNotes.length > 0 ? ` (${attNotes.join(', ')})` : ''
       const combined = (name && description ? `${name}: ${description}` : name || description) + attSuffix
-      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      const base = combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      return withTargetBot(base)
     }
     case 'remove_skill':
-      return text('name') || (input.id !== undefined ? `#${String(input.id)}` : '')
+      return withTargetBot(text('name') || (input.id !== undefined ? `#${String(input.id)}` : ''))
     case 'run_skill_script': {
       const skill =
         typeof input.skill === 'number' && Number.isFinite(input.skill)
@@ -1299,6 +1307,59 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'create_bot':
       return text('name')
+    case 'update_bot': {
+      // Never include avatarImagePath, raw bytes, or base64 in summaries (FR-4).
+      const fields: string[] = []
+      if (input.name !== undefined) {
+        const nameVal = text('name').trim()
+        fields.push(nameVal ? `name="${nameVal}"` : 'name')
+      }
+      if (input.about !== undefined) fields.push('about')
+      if (input.avatarEmoji !== undefined) {
+        const emojiVal = text('avatarEmoji').trim()
+        fields.push(emojiVal ? `avatarEmoji=${emojiVal}` : 'avatarEmoji')
+      }
+      if (input.avatarColor !== undefined) {
+        const colorVal = text('avatarColor').trim()
+        fields.push(colorVal ? `avatarColor=${colorVal}` : 'avatarColor')
+      }
+      if (input.avatarKind !== undefined) {
+        const kindVal = text('avatarKind').trim()
+        fields.push(kindVal ? `avatarKind=${kindVal}` : 'avatarKind')
+      }
+      if (input.avatarImagePath !== undefined) fields.push('avatarImage')
+      if (input.removeAvatarImage === true) fields.push('removeAvatarImage')
+      if (input.model !== undefined) {
+        if (input.model === null || input.model === '') {
+          fields.push('model=default')
+        } else if (typeof input.model === 'string') {
+          fields.push(`model=${input.model.trim()}`)
+        } else if (typeof input.model === 'object') {
+          const m = input.model as { provider?: unknown; id?: unknown }
+          const label = [typeof m.provider === 'string' ? m.provider.trim() : '', typeof m.id === 'string' ? m.id.trim() : '']
+            .filter(Boolean)
+            .join('/')
+          fields.push(label ? `model=${label}` : 'model')
+        }
+      }
+      if (input.reasoningEffort !== undefined) {
+        const eff = typeof input.reasoningEffort === 'string' ? input.reasoningEffort.trim() : ''
+        fields.push(`reasoningEffort=${eff || 'default'}`)
+      }
+      if (input.cliModel !== undefined) {
+        const cm = typeof input.cliModel === 'string' ? input.cliModel.trim() : ''
+        fields.push(`cliModel=${cm || 'default'}`)
+      }
+      if (input.cliReasoningEffort !== undefined) {
+        const ce = typeof input.cliReasoningEffort === 'string' ? input.cliReasoningEffort.trim() : ''
+        fields.push(`cliReasoningEffort=${ce || 'default'}`)
+      }
+      if (input.mcpServers !== undefined) {
+        fields.push(Array.isArray(input.mcpServers) ? `mcpServers(${input.mcpServers.length})` : 'mcpServers')
+      }
+      const fieldSummary = fields.join(', ')
+      return withTargetBot(fieldSummary)
+    }
     case 'bot_status':
     case 'stop_bot':
       return text('botId')
@@ -1442,14 +1503,14 @@ export function toolSummary(tool: string, args: unknown): string {
           : sched?.kind === 'cron' && typeof sched.expression === 'string'
             ? `cron ${sched.expression.trim()}`
             : ''
-      return [name, schedDesc].filter(Boolean).join(' · ')
+      return withTargetBot([name, schedDesc].filter(Boolean).join(' · '))
     }
     case 'list_routines':
-      return ''
+      return withTargetBot('')
     case 'get_routine':
     case 'delete_routine':
     case 'run_routine_now':
-      return text('routineId').trim()
+      return withTargetBot(text('routineId').trim())
     case 'update_routine': {
       const id = text('routineId').trim()
       const parts: string[] = []
@@ -1459,12 +1520,12 @@ export function toolSummary(tool: string, args: unknown): string {
       const sched = input.schedule && typeof input.schedule === 'object' ? (input.schedule as Record<string, unknown>) : null
       if (sched?.kind === 'once' && typeof sched.at === 'string') parts.push(`once @ ${sched.at.trim()}`)
       else if (sched?.kind === 'cron' && typeof sched.expression === 'string') parts.push(`cron ${sched.expression.trim()}`)
-      return parts.join(' · ')
+      return withTargetBot(parts.join(' · '))
     }
     case 'set_routine_enabled': {
       const id = text('routineId').trim()
       const state = typeof input.enabled === 'boolean' ? (input.enabled ? 'enable' : 'disable') : ''
-      return [id, state].filter(Boolean).join(' · ')
+      return withTargetBot([id, state].filter(Boolean).join(' · '))
     }
     case 'complete_routine': {
       const id = text('routineId').trim()
@@ -1473,6 +1534,33 @@ export function toolSummary(tool: string, args: unknown): string {
       const snippet = detail.length > 80 ? `${detail.slice(0, 79).trimEnd()}…` : detail
       return [id, outcome, snippet].filter(Boolean).join(' · ')
     }
+    case 'list_workflows': {
+      const parts: string[] = []
+      const q = text('query').trim()
+      if (q) parts.push(`"${q}"`)
+      if (input.mineOnly === true) parts.push('mine')
+      if (typeof input.enabled === 'boolean') parts.push(input.enabled ? 'enabled' : 'draft')
+      return withTargetBot(parts.join(' '))
+    }
+    case 'get_workflow':
+    case 'delete_workflow':
+      return withTargetBot(text('id').trim())
+    case 'create_workflow':
+      return withTargetBot(text('name').trim())
+    case 'update_workflow':
+      return withTargetBot(text('name').trim() || text('id').trim())
+    case 'run_workflow':
+      return withTargetBot(text('workflowId').trim())
+    case 'list_durable_workflow_runs':
+      return withTargetBot([text('workflowId').trim(), text('status').trim()].filter(Boolean).join(' '))
+    case 'get_workflow_run':
+    case 'wait_for_workflow_run':
+    case 'cancel_workflow_run':
+      return withTargetBot(text('runId').trim())
+    case 'list_workflow_actions':
+      return withTargetBot([text('placement').trim(), text('workflowId').trim()].filter(Boolean).join(' '))
+    case 'create_workflow_action':
+      return withTargetBot(text('name').trim())
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)
@@ -1700,6 +1788,54 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const about = (text('about') || text('profile') || text('instructions')).trim()
       if (!about) return undefined
       return capToolText(name ? `${name}\n\n${about}` : about, MAX_TOOL_INPUT_CHARS)
+    }
+    case 'update_bot': {
+      // Never include avatarImagePath, raw image bytes, or base64 in persisted tool inputs (FR-4).
+      const lines: string[] = []
+      const target = text('botId').trim()
+      if (target) lines.push(`Target: ${target}`)
+      if (input.name !== undefined) lines.push(`Name: ${text('name').trim()}`)
+      if (input.avatarEmoji !== undefined) lines.push(`Avatar emoji: ${text('avatarEmoji').trim()}`)
+      if (input.avatarColor !== undefined) lines.push(`Avatar color: ${text('avatarColor').trim()}`)
+      if (input.avatarKind !== undefined) lines.push(`Avatar kind: ${text('avatarKind').trim()}`)
+      if (input.avatarImagePath !== undefined) lines.push('Avatar image: (uploaded image)')
+      if (input.removeAvatarImage === true) lines.push('Remove avatar image: true')
+      if (input.model !== undefined) {
+        if (input.model === null || input.model === '') {
+          lines.push('Model: app default')
+        } else if (typeof input.model === 'string') {
+          lines.push(`Model: ${input.model.trim()}`)
+        } else if (typeof input.model === 'object') {
+          const m = input.model as { provider?: unknown; id?: unknown }
+          const label = [typeof m.provider === 'string' ? m.provider.trim() : '', typeof m.id === 'string' ? m.id.trim() : '']
+            .filter(Boolean)
+            .join('/')
+          lines.push(`Model: ${label}`)
+        }
+      }
+      if (input.reasoningEffort !== undefined) {
+        const eff = typeof input.reasoningEffort === 'string' ? input.reasoningEffort.trim() : ''
+        lines.push(`Reasoning effort: ${eff || 'default'}`)
+      }
+      if (input.cliModel !== undefined) {
+        const cm = typeof input.cliModel === 'string' ? input.cliModel.trim() : ''
+        lines.push(`CLI model: ${cm || 'default'}`)
+      }
+      if (input.cliReasoningEffort !== undefined) {
+        const ce = typeof input.cliReasoningEffort === 'string' ? input.cliReasoningEffort.trim() : ''
+        lines.push(`CLI reasoning effort: ${ce || 'default'}`)
+      }
+      if (Array.isArray(input.mcpServers)) {
+        const servers = input.mcpServers.filter((s): s is string => typeof s === 'string').map((s) => s.trim()).filter(Boolean)
+        lines.push(`MCP servers: ${servers.length > 0 ? servers.join(', ') : '(none)'}`)
+      }
+      const about = text('about').trim()
+      if (about) {
+        if (lines.length > 0) lines.push('')
+        lines.push(about)
+      }
+      const full = lines.join('\n').trim()
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'create_routine':
     case 'update_routine': {

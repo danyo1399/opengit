@@ -15,6 +15,7 @@
  * - `list_workflow_actions` (ownership-scoped)
  * - `create_workflow_action` (ownership-scoped; starts disabled draft)
  */
+import { toolSummary } from '../shared/agentChat'
 import {
   isTerminalWorkflowRunStatus,
   isWorkflowPlacement,
@@ -28,6 +29,7 @@ import {
   type WorkflowRunStatus,
   type WorkflowStepRecord,
 } from '../shared/workflows'
+import { resolveOwnedTargetBot, type BotParentageNode } from './botSubBots'
 import { redact } from './logFile'
 import type { CatalogTool, ToolCatalog, ToolContext } from './toolCatalog'
 import type { WorkflowsService } from './workflows'
@@ -299,10 +301,129 @@ async function waitForWorkflowRunToSettle(
 
 export interface CreateWorkflowBotToolsOptions {
   getService: () => WorkflowsService
+  /** Optional bot parentage provider for owner-scoped direct sub-bot targeting via `botId`. */
+  listBots?: () => ReadonlyArray<BotParentageNode>
+}
+
+const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
+  type: 'string',
+  description:
+    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+} as const
+
+type WorkflowTargetResolution =
+  | {
+      ok: true
+      isBot: boolean
+      callerBotId: string | null
+      targetBotId: string | null
+      targetName: string | undefined
+      isSelf: boolean
+    }
+  | {
+      ok: false
+      code: 'invalid_args' | 'not_found' | 'access_denied'
+      reason: string
+    }
+
+function formatTargetSuffix(targetBotId: string | null, targetName: string | undefined, isSelf: boolean): string {
+  if (isSelf || !targetBotId) return ''
+  return targetName ? ` for "${targetName}" (${targetBotId})` : ` for ${targetBotId}`
 }
 
 export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): CatalogTool[] {
-  const { getService } = options
+  const { getService, listBots } = options
+
+  function resolveTarget(ctx: ToolContext, rawBotId: unknown): WorkflowTargetResolution {
+    const { isBot, callerBotId } = resolveCaller(ctx)
+    if (!isBot) {
+      if (rawBotId !== undefined && rawBotId !== null) {
+        if (typeof rawBotId !== 'string' || !rawBotId.trim()) {
+          return {
+            ok: false,
+            code: 'invalid_args',
+            reason: 'Invalid "botId": provide a non-empty bot ID string.',
+          }
+        }
+        return {
+          ok: true,
+          isBot: false,
+          callerBotId: null,
+          targetBotId: rawBotId.trim(),
+          targetName: undefined,
+          isSelf: true,
+        }
+      }
+      return {
+        ok: true,
+        isBot: false,
+        callerBotId: null,
+        targetBotId: null,
+        targetName: undefined,
+        isSelf: true,
+      }
+    }
+
+    if (!callerBotId) {
+      return {
+        ok: false,
+        code: 'access_denied',
+        reason: 'Bot context is required to access workflows.',
+      }
+    }
+
+    if (rawBotId === undefined || rawBotId === null) {
+      return {
+        ok: true,
+        isBot: true,
+        callerBotId,
+        targetBotId: callerBotId,
+        targetName: ctx.botName,
+        isSelf: true,
+      }
+    }
+
+    if (typeof rawBotId !== 'string' || !rawBotId.trim()) {
+      return {
+        ok: false,
+        code: 'invalid_args',
+        reason: 'Invalid "botId": provide a non-empty bot ID string, or omit "botId" to target yourself.',
+      }
+    }
+
+    const requested = rawBotId.trim()
+    if (listBots) {
+      const access = resolveOwnedTargetBot(callerBotId, requested, listBots())
+      if (!access.allowed) {
+        return { ok: false, code: access.code, reason: access.reason }
+      }
+      return {
+        ok: true,
+        isBot: true,
+        callerBotId,
+        targetBotId: access.targetBotId,
+        targetName: access.target.name,
+        isSelf: access.isSelf,
+      }
+    }
+
+    if (requested === callerBotId) {
+      return {
+        ok: true,
+        isBot: true,
+        callerBotId,
+        targetBotId: callerBotId,
+        targetName: ctx.botName,
+        isSelf: true,
+      }
+    }
+
+    return {
+      ok: false,
+      code: 'access_denied',
+      reason: `Access denied: cannot manage workflows for "${requested}" because it is not a direct sub-bot owned by this bot.`,
+    }
+  }
 
   const listWorkflowsTool: CatalogTool = {
     name: 'list_workflows',
@@ -312,15 +433,16 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Discover your owned durable workflows (name, description, owner, draft/enabled state, revision, permissions) with optional search/filter',
+    promptSnippet: 'Discover owned durable workflows (name, description, owner, draft/enabled state, revision, permissions) with optional search/filter',
     description:
-      'Discover durable code-mode workflows owned by this bot (plus any legacy workspace workflows configured to run as this bot). Returns each workflow’s id, name, description, ownerBotId/ownerBotName, enabled/draft state, authorKind, currentRevision, and declared permissions. Supports optional filters: mineOnly, query (matches name/description), enabled, and ownerBotId.',
+      'Discover durable code-mode workflows owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), plus any legacy workspace workflows configured to run as that bot. Returns each workflow’s id, name, description, ownerBotId/ownerBotName, enabled/draft state, authorKind, currentRevision, and declared permissions. Supports optional filters: mineOnly, query (matches name/description), enabled, and ownerBotId.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         mineOnly: {
           type: 'boolean',
-          description: 'When true, return only workflows explicitly owned by this bot (excluding legacy unowned run-as workflows).',
+          description: 'When true, return only workflows explicitly owned by the target bot (excluding legacy unowned run-as workflows).',
         },
         query: {
           type: 'string',
@@ -332,39 +454,36 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         },
         ownerBotId: {
           type: 'string',
-          description: 'Optional owner bot ID filter (bot callers may only filter to their own bot ID).',
+          description: 'Optional owner bot ID filter (bot callers may only filter to the resolved target bot ID).',
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
-      const p = asRecord(args)
-      const parts: string[] = []
-      const q = stringParam(p.query)
-      if (q) parts.push(`"${q}"`)
-      if (p.mineOnly === true) parts.push('mine')
-      if (typeof p.enabled === 'boolean') parts.push(p.enabled ? 'enabled' : 'draft')
-      return parts.join(' ')
+      return toolSummary('list_workflows', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
-      const { isBot, callerBotId } = resolveCaller(ctx)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { denied: resolved.code === 'access_denied', code: resolved.code, count: 0, workflows: [] },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
       const requestedOwner = stringParam(p.ownerBotId)
       const mineOnly = p.mineOnly === true
       const query = stringParam(p.query)
       const enabled = typeof p.enabled === 'boolean' ? p.enabled : undefined
 
-      if (isBot) {
-        if (!callerBotId) {
-          return { text: 'Bot context is required to list workflows.', details: { count: 0, workflows: [] }, isError: true }
-        }
-        if (requestedOwner && requestedOwner !== callerBotId) {
-          return {
-            text: `Access denied: bots can only inspect workflows they own (${callerBotId}), not workflows owned by "${requestedOwner}".`,
-            details: { denied: true, count: 0, workflows: [] },
-            isError: true,
-          }
+      if (isBot && targetBotId && requestedOwner && requestedOwner !== targetBotId) {
+        return {
+          text: `Access denied: bots can only inspect workflows owned by ${targetBotId}, not workflows owned by "${requestedOwner}".`,
+          details: { denied: true, count: 0, workflows: [] },
+          isError: true,
         }
       }
 
@@ -375,14 +494,17 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         ...(!isBot && requestedOwner ? { ownerBotId: requestedOwner } : {}),
       })
 
-      const workflows = isBot && callerBotId
+      const workflows = isBot && targetBotId
         ? all.filter((wf) =>
-            mineOnly || requestedOwner ? wf.ownerBotId === callerBotId : canBotAccessWorkflow(wf, callerBotId),
+            mineOnly || requestedOwner ? wf.ownerBotId === targetBotId : canBotAccessWorkflow(wf, targetBotId),
           )
         : all
 
       if (workflows.length === 0) {
-        return { text: 'No matching workflows found.', details: { count: 0, workflows: [] } }
+        return {
+          text: 'No matching workflows found.',
+          details: { count: 0, workflows: [], ...(isSelf || !targetBotId ? {} : { targetBotId }) },
+        }
       }
       const lines = workflows.map((wf) => {
         const descPart = wf.description ? ` — ${wf.description}` : ''
@@ -390,7 +512,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       })
       return {
         text: `Found ${workflows.length} workflow(s):\n${lines.join('\n')}`,
-        details: { count: workflows.length, workflows },
+        details: { count: workflows.length, workflows, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
       }
     },
   }
@@ -405,35 +527,43 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: false,
     promptSnippet: 'Read a workflow’s full description, owner, code, permissions, and recent runs by id',
     description:
-      'Inspect a single durable workflow by its id, including its full description, owner info, JavaScript source code, declared permissions, enabled/draft state, current revision, and recent runs. Bots can inspect workflows they own or legacy workflows configured to run as them.',
+      'Inspect a single durable workflow by its id, including its full description, owner info, JavaScript source code, declared permissions, enabled/draft state, current revision, and recent runs. Bots can inspect workflows owned by or runnable by themselves (or an owned direct sub-bot via optional botId).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: { type: 'string', description: 'Workflow ID (from list_workflows).' },
       },
       required: ['id'],
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).id) ?? ''
+      return toolSummary('get_workflow', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
-      const id = stringParam(asRecord(args).id)
+      const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { found: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
+      const id = stringParam(p.id)
       if (!id) return { text: 'Provide a non-empty workflow id.', details: { found: false }, isError: true }
       const svc = getService()
       const workflow = await svc.api.get(id)
       if (!workflow) {
         return { text: `Workflow "${id}" was not found.`, details: { found: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || !canBotAccessWorkflow(workflow, callerBotId)) {
-          return {
-            text: `Access denied: workflow "${workflow.name}" (${id}) is not owned by or runnable by this bot.`,
-            details: { found: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || !canBotAccessWorkflow(workflow, targetBotId))) {
+        return {
+          text: `Access denied: workflow "${workflow.name}" (${id}) is not owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
+          details: { found: false, denied: true },
+          isError: true,
         }
       }
 
@@ -447,7 +577,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       ].join('\n')
       return {
         text,
-        details: { found: true, workflow, recentRuns },
+        details: { found: true, workflow, recentRuns, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
       }
     },
   }
@@ -462,10 +592,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: true,
     promptSnippet: 'Create a bot-owned durable JavaScript workflow (requires name + description; starts disabled draft)',
     description:
-      'Create a new durable JavaScript workflow owned by this bot (`ownerBotId` and `runAsBotId` are set to this bot). Requires non-empty `name`, non-empty `description`, and valid JavaScript `code` running in QuickJS-WASI with `ctx` and `input`. Bot-authored workflows start as disabled drafts until enabled by the user, and can be tested directly with `run_workflow`.',
+      'Create a new durable JavaScript workflow owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), locking `ownerBotId` and `runAsBotId` to the target bot. Requires non-empty `name`, non-empty `description`, and valid JavaScript `code` running in QuickJS-WASI with `ctx` and `input`. Bot-authored workflows start as disabled drafts until enabled by the user, and can be tested directly with `run_workflow`.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         name: { type: 'string', description: 'Required non-empty human-readable workflow name.' },
         description: { type: 'string', description: 'Required non-empty description of what the workflow does.' },
         code: { type: 'string', description: 'JavaScript workflow program (async/await and top-level await supported).' },
@@ -476,18 +607,27 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         },
         runAsBotId: {
           type: 'string',
-          description: 'Optional bot ID for non-bot callers. For bot-owned workflows, runAsBotId is locked to the owner bot.',
+          description: 'Optional bot ID for non-bot callers. For bot-owned workflows, runAsBotId is locked to the target owner bot.',
         },
       },
       required: ['name', 'description', 'code'],
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).name) ?? ''
+      return toolSummary('create_workflow', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { created: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, callerBotId, targetBotId, targetName, isSelf } = resolved
       const name = stringParam(p.name)
       const description = stringParam(p.description)
       const code = typeof p.code === 'string' ? p.code : ''
@@ -501,19 +641,16 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       }
       if (!code.trim()) return { text: 'Provide non-empty JavaScript code.', details: { created: false }, isError: true }
 
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot && !callerBotId) {
-        return { text: 'Bot context is required to create a bot-owned workflow.', details: { created: false }, isError: true }
-      }
       const requestedRunAs = stringParam(p.runAsBotId)
-      if (isBot && requestedRunAs && requestedRunAs !== callerBotId) {
+      if (isBot && requestedRunAs && requestedRunAs !== targetBotId) {
         return {
-          text: `Bot-owned workflows always run as their owning bot (${callerBotId}); cannot set runAsBotId to "${requestedRunAs}".`,
+          text: `Bot-owned workflows always run as their owning bot (${targetBotId}); cannot set runAsBotId to "${requestedRunAs}".`,
           details: { created: false, denied: true },
           isError: true,
         }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       try {
         const workflow = await getService().api.create({
           name,
@@ -522,14 +659,14 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
           permissions: stringArrayParam(p.permissions),
           authorKind: isBot ? 'bot' : 'user',
           authorBotId: isBot ? callerBotId : null,
-          ownerBotId: isBot ? callerBotId : null,
-          runAsBotId: isBot ? callerBotId : (requestedRunAs ?? null),
+          ownerBotId: isBot ? targetBotId : null,
+          runAsBotId: isBot ? targetBotId : (requestedRunAs ?? null),
           enabled: !isBot,
         })
         return {
           text: `Created workflow "${workflow.name}" (id: ${workflow.id}, owner: ${formatOwnerTag(workflow)}, rev ${workflow.currentRevision}, ${workflow.enabled ? 'enabled' : 'disabled draft'}).`,
-          activityDetail: `Created workflow "${workflow.name}" (${workflow.id})`,
-          details: { created: true, workflow },
+          activityDetail: redact(`Created workflow "${workflow.name}" (${workflow.id})${targetSuffix}`),
+          details: { created: true, workflow, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -550,12 +687,13 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Update one of your workflows (owner locked; creates revision; bot edits reset to disabled draft)',
+    promptSnippet: 'Update a workflow (owner locked; creates revision; bot edits reset to disabled draft)',
     description:
-      'Update an owned workflow’s name, description, JavaScript code, or declared permissions. Editing code or permissions creates a new revision without affecting in-flight runs. Owner and runAsBotId stay locked for bots, name/description cannot be blank when provided, and bot edits reset the workflow to disabled/draft until the user enables it.',
+      'Update an owned workflow’s name, description, JavaScript code, or declared permissions (for this bot, or for an owned direct sub-bot via optional botId). Editing code or permissions creates a new revision without affecting in-flight runs. Owner and runAsBotId stay locked for bots, name/description cannot be blank when provided, and bot edits reset the workflow to disabled/draft until the user enables it.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: { type: 'string', description: 'Workflow ID to update.' },
         name: { type: 'string', description: 'Optional updated non-empty workflow name.' },
         description: { type: 'string', description: 'Optional updated non-empty workflow description.' },
@@ -567,12 +705,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      const p = asRecord(args)
-      return stringParam(p.name) ?? stringParam(p.id) ?? ''
+      return toolSummary('update_workflow', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { updated: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, targetName, isSelf } = resolved
       const id = stringParam(p.id)
       if (!id) return { text: 'Provide a non-empty workflow id.', details: { updated: false }, isError: true }
 
@@ -589,20 +735,19 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         }
       }
 
-      const { isBot, callerBotId } = resolveCaller(ctx)
       if (isBot) {
-        if (!callerBotId || !canBotAccessWorkflow(existing, callerBotId)) {
+        if (!targetBotId || !canBotAccessWorkflow(existing, targetBotId)) {
           return {
-            text: `Access denied: you can only update workflows owned by or runnable by your bot (workflow "${existing.name}" is owned by ${formatOwnerTag(existing)}).`,
+            text: `Access denied: you can only update workflows owned by or runnable by ${isSelf ? 'your bot' : `target bot "${targetBotId}"`} (workflow "${existing.name}" is owned by ${formatOwnerTag(existing)}).`,
             details: { updated: false, denied: true },
             isError: true,
           }
         }
         if (p.runAsBotId !== undefined) {
           const requestedRunAs = stringParam(p.runAsBotId)
-          if (requestedRunAs && requestedRunAs !== callerBotId) {
+          if (requestedRunAs && requestedRunAs !== targetBotId) {
             return {
-              text: `Cannot change runAsBotId to "${requestedRunAs}"; bot-owned workflows always run as their owner bot (${callerBotId}).`,
+              text: `Cannot change runAsBotId to "${requestedRunAs}"; bot-owned workflows always run as their owner bot (${targetBotId}).`,
               details: { updated: false, denied: true },
               isError: true,
             }
@@ -617,6 +762,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         return { text: 'Workflow description cannot be empty.', details: { updated: false }, isError: true }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       try {
         const workflow = await svc.api.update(id, {
           ...(p.name !== undefined ? { name: stringParam(p.name) } : {}),
@@ -628,8 +774,8 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         })
         return {
           text: `Updated workflow "${workflow.name}" (id: ${workflow.id}, owner: ${formatOwnerTag(workflow)}, rev ${workflow.currentRevision}, ${workflow.enabled ? 'enabled' : 'disabled draft'}).`,
-          activityDetail: `Updated workflow "${workflow.name}" rev ${workflow.currentRevision}`,
-          details: { updated: true, workflow },
+          activityDetail: redact(`Updated workflow "${workflow.name}" rev ${workflow.currentRevision}${targetSuffix}`),
+          details: { updated: true, workflow, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -650,23 +796,34 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Delete a durable workflow owned by this bot (system and other-owner workflows are protected)',
+    promptSnippet: 'Delete a durable workflow owned by this bot (or an owned direct sub-bot via botId)',
     description:
-      'Permanently delete a durable workflow owned by this bot, cancelling any active runs and removing its revisions, bound actions, and run history. System workflows, workspace workflows, and workflows owned by other bots cannot be deleted by a bot.',
+      'Permanently delete a durable workflow owned by this bot (or an owned direct sub-bot when botId is passed by its channel owner), cancelling any active runs and removing its revisions, bound actions, and run history. System workflows, workspace workflows, and workflows owned by other bots cannot be deleted.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         id: { type: 'string', description: 'Workflow ID to delete.' },
       },
       required: ['id'],
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).id) ?? ''
+      return toolSummary('delete_workflow', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
-      const id = stringParam(asRecord(args).id)
+      const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { deleted: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, targetName, isSelf } = resolved
+      const id = stringParam(p.id)
       if (!id) return { text: 'Provide a non-empty workflow id.', details: { deleted: false }, isError: true }
 
       const svc = getService()
@@ -682,28 +839,31 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         }
       }
 
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || existing.ownerBotId !== callerBotId) {
-          const reason = existing.ownerBotId
-            ? `it is owned by ${formatOwnerTag(existing)}`
-            : 'it is a workspace workflow not owned by this bot'
-          return {
-            text: `Access denied: cannot delete workflow "${existing.name}" (${id}) because ${reason}.`,
-            details: { deleted: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || existing.ownerBotId !== targetBotId)) {
+        const reason = existing.ownerBotId
+          ? `it is owned by ${formatOwnerTag(existing)}`
+          : `it is a workspace workflow not owned by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}`
+        return {
+          text: `Access denied: cannot delete workflow "${existing.name}" (${id}) because ${reason}.`,
+          details: { deleted: false, denied: true },
+          isError: true,
         }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       try {
         const deleted = await svc.api.delete(id)
         return {
           text: deleted
-            ? `Deleted workflow "${existing.name}" (id: ${id}).`
+            ? `Deleted workflow "${existing.name}" (id: ${id})${targetSuffix}.`
             : `Workflow "${id}" was not found.`,
-          activityDetail: `Deleted workflow "${existing.name}" (${id})`,
-          details: { deleted, workflowId: id, workflowName: existing.name },
+          activityDetail: redact(`Deleted workflow "${existing.name}" (${id})${targetSuffix}`),
+          details: {
+            deleted,
+            workflowId: id,
+            workflowName: existing.name,
+            ...(isSelf || !targetBotId ? {} : { targetBotId }),
+          },
           ...(!deleted ? { isError: true } : {}),
         }
       } catch (error) {
@@ -725,12 +885,13 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Test or execute a durable workflow (including own drafts) with optional JSON input and bounded wait',
+    promptSnippet: 'Test or execute a durable workflow (including drafts) with optional JSON input and bounded wait',
     description:
-      'Start a new durable run of an owned (or assigned) workflow with optional JSON input, including disabled drafts for testing within declared permissions. Pass `wait: true` (and optional `timeoutMs`, default 15000, max 60000) to wait boundedly until the run finishes, suspends on sleep/askUser/waitFor, or reaches timeout without hanging the turn.',
+      'Start a new durable run of an owned (or assigned) workflow for this bot (or an owned direct sub-bot via optional botId, executing as the target sub-bot) with optional JSON input, including disabled drafts for testing within declared permissions. Pass `wait: true` (and optional `timeoutMs`, default 15000, max 60000) to wait boundedly until the run finishes, suspends on sleep/askUser/waitFor, or reaches timeout without hanging the turn.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         workflowId: { type: 'string', description: 'Workflow ID to run.' },
         input: { type: 'object', description: 'Optional JSON input object passed as `input` to the workflow.' },
         wait: {
@@ -746,11 +907,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).workflowId) ?? ''
+      return toolSummary('run_workflow', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { started: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, callerBotId, targetBotId, targetName, isSelf } = resolved
       const workflowId = stringParam(p.workflowId)
       if (!workflowId) return { text: 'Provide a non-empty workflowId.', details: { started: false }, isError: true }
 
@@ -759,17 +929,15 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!workflow) {
         return { text: `Workflow "${workflowId}" was not found.`, details: { started: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || !canBotAccessWorkflow(workflow, callerBotId)) {
-          return {
-            text: `Access denied: cannot run workflow "${workflow.name}" (${workflowId}) because it is not owned by or runnable by this bot.`,
-            details: { started: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || !canBotAccessWorkflow(workflow, targetBotId))) {
+        return {
+          text: `Access denied: cannot run workflow "${workflow.name}" (${workflowId}) because it is not owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
+          details: { started: false, denied: true },
+          isError: true,
         }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       try {
         const run = await svc.api.run(workflowId, p.input ?? {}, {
           trigger: {
@@ -784,8 +952,13 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
           if (waited.aborted) {
             return {
               text: `Started workflow run ${run.id}, wait aborted.`,
-              activityDetail: `Started workflow ${run.workflowName ?? run.workflowId} (run ${run.id})`,
-              details: { started: true, aborted: true, run: formatBoundedRunSummary(waited.detail?.run ?? run) },
+              activityDetail: redact(`Started workflow ${run.workflowName ?? run.workflowId} (run ${run.id})${targetSuffix}`),
+              details: {
+                started: true,
+                aborted: true,
+                ...(isSelf || !targetBotId ? {} : { targetBotId }),
+                run: formatBoundedRunSummary(waited.detail?.run ?? run),
+              },
             }
           }
           if (waited.detail) {
@@ -795,16 +968,18 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
             })
             return {
               text: formatted.text,
-              activityDetail: `Ran workflow ${run.workflowName ?? run.workflowId} (run ${run.id}, ${waited.detail.run.status})`,
-              details: { started: true, ...formatted.details },
+              activityDetail: redact(
+                `Ran workflow ${run.workflowName ?? run.workflowId} (run ${run.id}, ${waited.detail.run.status})${targetSuffix}`,
+              ),
+              details: { started: true, ...(isSelf || !targetBotId ? {} : { targetBotId }), ...formatted.details },
             }
           }
         }
 
         return {
-          text: `Started workflow run ${run.id} for "${run.workflowName ?? run.workflowId}" (rev ${run.revision}, status: ${run.status}).`,
-          activityDetail: `Started workflow ${run.workflowName ?? run.workflowId} (run ${run.id})`,
-          details: { started: true, run },
+          text: `Started workflow run ${run.id} for "${run.workflowName ?? run.workflowId}" (rev ${run.revision}, status: ${run.status})${targetSuffix}.`,
+          activityDetail: redact(`Started workflow ${run.workflowName ?? run.workflowId} (run ${run.id})${targetSuffix}`),
+          details: { started: true, run, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -821,12 +996,13 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List recent OpenGit durable workflow runs for your owned workflows with status and output/error summary',
+    promptSnippet: 'List recent OpenGit durable workflow runs for owned workflows with status and output/error summary',
     description:
-      'List recent OpenGit durable workflow runs for workflows owned by (or assigned to run as) this bot, optionally filtered by workflowId or status. Distinct from GitHub Actions `list_workflow_runs`.',
+      'List recent OpenGit durable workflow runs for workflows owned by (or assigned to run as) this bot (or an owned direct sub-bot via optional botId), optionally filtered by workflowId or status. Distinct from GitHub Actions `list_workflow_runs`.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         workflowId: { type: 'string', description: 'Optional workflow ID to filter runs.' },
         status: {
           type: 'string',
@@ -841,12 +1017,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      const p = asRecord(args)
-      return [stringParam(p.workflowId), stringParam(p.status)].filter(Boolean).join(' ')
+      return toolSummary('list_durable_workflow_runs', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { denied: resolved.code === 'access_denied', code: resolved.code, count: 0, runs: [] },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
       const workflowId = stringParam(p.workflowId)
       const rawStatus = stringParam(p.status)
       if (rawStatus && !isWorkflowRunStatus(rawStatus)) {
@@ -861,16 +1045,15 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       const limit = Math.max(1, Math.min(MAX_RUN_LIST_LIMIT, rawLimit))
 
       const svc = getService()
-      const { isBot, callerBotId } = resolveCaller(ctx)
 
       if (workflowId) {
         const wf = await svc.api.get(workflowId)
         if (!wf) {
           return { text: `Workflow "${workflowId}" was not found.`, details: { count: 0, runs: [] }, isError: true }
         }
-        if (isBot && (!callerBotId || !canBotAccessWorkflow(wf, callerBotId))) {
+        if (isBot && (!targetBotId || !canBotAccessWorkflow(wf, targetBotId))) {
           return {
-            text: `Access denied: cannot inspect runs for workflow "${wf.name}" (${workflowId}) because it is not owned by or runnable by this bot.`,
+            text: `Access denied: cannot inspect runs for workflow "${wf.name}" (${workflowId}) because it is not owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
             details: { denied: true, count: 0, runs: [] },
             isError: true,
           }
@@ -882,28 +1065,31 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         })
         const summaries = runs.map(formatBoundedRunSummary)
         if (summaries.length === 0) {
-          return { text: `No runs found for workflow "${wf.name}".`, details: { count: 0, runs: [] } }
+          return {
+            text: `No runs found for workflow "${wf.name}".`,
+            details: { count: 0, runs: [], ...(isSelf || !targetBotId ? {} : { targetBotId }) },
+          }
         }
         const lines = runs.map(
           (r) => `- ${r.id} [${r.status}] "${r.workflowName ?? r.workflowId}" rev ${r.revision}${r.error ? ` — error: ${truncatePreview(r.error, 160).text}` : ''}`,
         )
         return {
           text: `Found ${runs.length} workflow run(s):\n${lines.join('\n')}`,
-          details: { count: runs.length, runs: summaries },
+          details: { count: runs.length, runs: summaries, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
         }
       }
 
-      if (isBot) {
-        if (!callerBotId) {
-          return { text: 'Bot context is required to list workflow runs.', details: { count: 0, runs: [] }, isError: true }
-        }
+      if (isBot && targetBotId) {
         const accessibleIds = new Set(
           (await svc.api.list())
-            .filter((wf) => canBotAccessWorkflow(wf, callerBotId))
+            .filter((wf) => canBotAccessWorkflow(wf, targetBotId))
             .map((wf) => wf.id),
         )
         if (accessibleIds.size === 0) {
-          return { text: 'No workflow runs found for your workflows.', details: { count: 0, runs: [] } }
+          return {
+            text: 'No workflow runs found for your workflows.',
+            details: { count: 0, runs: [], ...(isSelf ? {} : { targetBotId }) },
+          }
         }
         const allRuns = await svc.api.listRuns({
           ...(status ? { statuses: [status] } : {}),
@@ -911,14 +1097,21 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         })
         const scopedRuns = allRuns.filter((r) => accessibleIds.has(r.workflowId)).slice(0, limit)
         if (scopedRuns.length === 0) {
-          return { text: 'No matching workflow runs found.', details: { count: 0, runs: [] } }
+          return {
+            text: 'No matching workflow runs found.',
+            details: { count: 0, runs: [], ...(isSelf ? {} : { targetBotId }) },
+          }
         }
         const lines = scopedRuns.map(
           (r) => `- ${r.id} [${r.status}] "${r.workflowName ?? r.workflowId}" rev ${r.revision}${r.error ? ` — error: ${truncatePreview(r.error, 160).text}` : ''}`,
         )
         return {
           text: `Found ${scopedRuns.length} workflow run(s):\n${lines.join('\n')}`,
-          details: { count: scopedRuns.length, runs: scopedRuns.map(formatBoundedRunSummary) },
+          details: {
+            count: scopedRuns.length,
+            runs: scopedRuns.map(formatBoundedRunSummary),
+            ...(isSelf ? {} : { targetBotId }),
+          },
         }
       }
 
@@ -949,10 +1142,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: false,
     promptSnippet: 'Inspect one durable workflow run’s status, output, error, wait state, and bounded step/tool timeline',
     description:
-      'Inspect a single OpenGit durable workflow run by runId, returning its status, bounded output/error, wait state, and step/tool execution timeline. Scoped to workflows owned by or runnable by this bot.',
+      'Inspect a single OpenGit durable workflow run by runId, returning its status, bounded output/error, wait state, and step/tool execution timeline. Scoped to workflows owned by or runnable by this bot (or an owned direct sub-bot via optional botId).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         runId: { type: 'string', description: 'Durable workflow run ID.' },
         includeSteps: { type: 'boolean', description: 'Include step/tool timeline (default true).' },
       },
@@ -960,11 +1154,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).runId) ?? ''
+      return toolSummary('get_workflow_run', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { found: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
       const runId = stringParam(p.runId)
       if (!runId) return { text: 'Provide a non-empty runId.', details: { found: false }, isError: true }
 
@@ -973,18 +1176,19 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!detail) {
         return { text: `Workflow run "${runId}" was not found.`, details: { found: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || !detail.workflow || !canBotAccessWorkflow(detail.workflow, callerBotId)) {
-          return {
-            text: `Access denied: workflow run "${runId}" belongs to a workflow not owned by or runnable by this bot.`,
-            details: { found: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || !detail.workflow || !canBotAccessWorkflow(detail.workflow, targetBotId))) {
+        return {
+          text: `Access denied: workflow run "${runId}" belongs to a workflow not owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
+          details: { found: false, denied: true },
+          isError: true,
         }
       }
 
-      return formatRunDetailTextAndPayload(detail, { includeSteps: p.includeSteps !== false })
+      const formatted = formatRunDetailTextAndPayload(detail, { includeSteps: p.includeSteps !== false })
+      return {
+        text: formatted.text,
+        details: { ...formatted.details, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
+      }
     },
   }
 
@@ -998,10 +1202,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     mutating: false,
     promptSnippet: 'Wait boundedly for a workflow run to finish or suspend (returns cleanly on waiting/paused/timeout)',
     description:
-      'Wait up to `timeoutMs` (default 15000, max 60000) for a durable workflow run to reach a terminal state (`succeeded`, `failed`, `cancelled`) or a suspended state (`waiting` on sleep/askUser/waitFor, or `paused`). Returns cleanly at timeout without hanging the turn.',
+      'Wait up to `timeoutMs` (default 15000, max 60000) for a durable workflow run owned by this bot (or an owned direct sub-bot via optional botId) to reach a terminal state (`succeeded`, `failed`, `cancelled`) or a suspended state (`waiting` on sleep/askUser/waitFor, or `paused`). Returns cleanly at timeout without hanging the turn.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         runId: { type: 'string', description: 'Durable workflow run ID to wait for.' },
         timeoutMs: {
           type: 'integer',
@@ -1012,11 +1217,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).runId) ?? ''
+      return toolSummary('wait_for_workflow_run', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { found: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
       const runId = stringParam(p.runId)
       if (!runId) return { text: 'Provide a non-empty runId.', details: { found: false }, isError: true }
 
@@ -1025,14 +1239,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!initial) {
         return { text: `Workflow run "${runId}" was not found.`, details: { found: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || !initial.workflow || !canBotAccessWorkflow(initial.workflow, callerBotId)) {
-          return {
-            text: `Access denied: workflow run "${runId}" belongs to a workflow not owned by or runnable by this bot.`,
-            details: { found: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || !initial.workflow || !canBotAccessWorkflow(initial.workflow, targetBotId))) {
+        return {
+          text: `Access denied: workflow run "${runId}" belongs to a workflow not owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
+          details: { found: false, denied: true },
+          isError: true,
         }
       }
 
@@ -1041,13 +1252,22 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (waited.aborted) {
         return {
           text: `Wait aborted for workflow run ${runId}.`,
-          details: { found: true, aborted: true, run: waited.detail ? formatBoundedRunSummary(waited.detail.run) : null },
+          details: {
+            found: true,
+            aborted: true,
+            ...(isSelf || !targetBotId ? {} : { targetBotId }),
+            run: waited.detail ? formatBoundedRunSummary(waited.detail.run) : null,
+          },
         }
       }
       if (!waited.detail) {
         return { text: `Workflow run "${runId}" was not found.`, details: { found: false }, isError: true }
       }
-      return formatRunDetailTextAndPayload(waited.detail, { includeSteps: true, timedOut: waited.timedOut })
+      const formatted = formatRunDetailTextAndPayload(waited.detail, { includeSteps: true, timedOut: waited.timedOut })
+      return {
+        text: formatted.text,
+        details: { ...formatted.details, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
+      }
     },
   }
 
@@ -1059,22 +1279,34 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Cancel an active, queued, waiting, or paused durable workflow run owned by this bot',
-    description: 'Cancel a non-terminal durable workflow run by its runId (scoped to owned/runnable workflows for bots).',
+    promptSnippet: 'Cancel an active, queued, waiting, or paused durable workflow run',
+    description:
+      'Cancel a non-terminal durable workflow run by its runId (scoped to workflows owned by or runnable by this bot, or an owned direct sub-bot via optional botId).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         runId: { type: 'string', description: 'Workflow run ID to cancel.' },
       },
       required: ['runId'],
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).runId) ?? ''
+      return toolSummary('cancel_workflow_run', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
-      const runId = stringParam(asRecord(args).runId)
+      const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { cancelled: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, targetName, isSelf } = resolved
+      const runId = stringParam(p.runId)
       if (!runId) return { text: 'Provide a non-empty runId.', details: { cancelled: false }, isError: true }
 
       const svc = getService()
@@ -1082,14 +1314,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!detail) {
         return { text: `Workflow run "${runId}" was not found.`, details: { cancelled: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
-      if (isBot) {
-        if (!callerBotId || !detail.workflow || !canBotAccessWorkflow(detail.workflow, callerBotId)) {
-          return {
-            text: `Access denied: you can only cancel runs of workflows owned by or runnable by this bot.`,
-            details: { cancelled: false, denied: true },
-            isError: true,
-          }
+      if (isBot && (!targetBotId || !detail.workflow || !canBotAccessWorkflow(detail.workflow, targetBotId))) {
+        return {
+          text: `Access denied: you can only cancel runs of workflows owned by or runnable by ${isSelf ? 'this bot' : `target bot "${targetBotId}"`}.`,
+          details: { cancelled: false, denied: true },
+          isError: true,
         }
       }
 
@@ -1097,10 +1326,11 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!run) {
         return { text: `Workflow run "${runId}" was not found.`, details: { cancelled: false }, isError: true }
       }
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       return {
-        text: `Cancelled workflow run ${run.id}.`,
-        activityDetail: `Cancelled run ${run.id}`,
-        details: { cancelled: true, run },
+        text: `Cancelled workflow run ${run.id}${targetSuffix}.`,
+        activityDetail: redact(`Cancelled run ${run.id}${targetSuffix}`),
+        details: { cancelled: true, run, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
       }
     },
   }
@@ -1113,27 +1343,39 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List UI actions binding your workflows to placements (e.g. issue.context-menu)',
+    promptSnippet: 'List UI actions binding workflows to placements (e.g. issue.context-menu)',
     description:
-      'List configured workflow UI actions, optionally filtered by placement (e.g. "issue.context-menu") or workflowId. Scoped to workflows owned by or runnable by this bot.',
+      'List configured workflow UI actions, optionally filtered by placement (e.g. "issue.context-menu") or workflowId. Scoped to workflows owned by or runnable by this bot (or an owned direct sub-bot via optional botId).',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         placement: { type: 'string', enum: [...WORKFLOW_PLACEMENTS] },
         workflowId: { type: 'string', description: 'Optional workflow ID filter.' },
       },
       additionalProperties: false,
     },
+    summarize(args) {
+      return toolSummary('list_workflow_actions', args)
+    },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { denied: resolved.code === 'access_denied', code: resolved.code, count: 0, actions: [] },
+          isError: true,
+        }
+      }
+      const { isBot, targetBotId, isSelf } = resolved
       const rawPlacement = stringParam(p.placement)
       const placement: WorkflowPlacement | undefined =
         rawPlacement && isWorkflowPlacement(rawPlacement) ? rawPlacement : undefined
       const workflowId = stringParam(p.workflowId)
 
       const svc = getService()
-      const { isBot, callerBotId } = resolveCaller(ctx)
       let actions = await svc.api.listActions(placement)
 
       if (workflowId) {
@@ -1141,7 +1383,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
         if (!wf) {
           return { text: `Workflow "${workflowId}" was not found.`, details: { count: 0, actions: [] }, isError: true }
         }
-        if (isBot && (!callerBotId || !canBotAccessWorkflow(wf, callerBotId))) {
+        if (isBot && (!targetBotId || !canBotAccessWorkflow(wf, targetBotId))) {
           return {
             text: `Access denied: cannot inspect actions for workflow "${wf.name}" (${workflowId}).`,
             details: { denied: true, count: 0, actions: [] },
@@ -1149,20 +1391,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
           }
         }
         actions = actions.filter((a) => a.workflowId === workflowId)
-      } else if (isBot) {
-        if (!callerBotId) {
-          return { text: 'Bot context is required to list workflow actions.', details: { count: 0, actions: [] }, isError: true }
-        }
+      } else if (isBot && targetBotId) {
         const accessibleIds = new Set(
           (await svc.api.list())
-            .filter((wf) => canBotAccessWorkflow(wf, callerBotId))
+            .filter((wf) => canBotAccessWorkflow(wf, targetBotId))
             .map((wf) => wf.id),
         )
         actions = actions.filter((a) => accessibleIds.has(a.workflowId))
       }
 
       if (actions.length === 0) {
-        return { text: 'No workflow actions found.', details: { count: 0, actions: [] } }
+        return {
+          text: 'No workflow actions found.',
+          details: { count: 0, actions: [], ...(isSelf || !targetBotId ? {} : { targetBotId }) },
+        }
       }
       const lines = actions.map(
         (a) =>
@@ -1170,7 +1412,7 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       )
       return {
         text: `Found ${actions.length} workflow action(s):\n${lines.join('\n')}`,
-        details: { count: actions.length, actions },
+        details: { count: actions.length, actions, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
       }
     },
   }
@@ -1183,12 +1425,13 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Bind one of your workflows to a UI placement such as issue.context-menu (starts disabled draft)',
+    promptSnippet: 'Bind a workflow to a UI placement such as issue.context-menu (starts disabled draft)',
     description:
-      'Create a custom UI action binding an owned (or assigned) workflow to a placement (v1: "issue.context-menu"). Agent-created actions start disabled/draft until enabled by the user.',
+      'Create a custom UI action binding an owned (or assigned) workflow (for this bot, or an owned direct sub-bot via optional botId) to a placement (v1: "issue.context-menu"). Agent-created actions start disabled/draft until enabled by the user.',
     parameters: {
       type: 'object',
       properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         name: { type: 'string', description: 'Menu item / button label.' },
         description: { type: 'string' },
         icon: { type: 'string' },
@@ -1204,11 +1447,20 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       additionalProperties: false,
     },
     summarize(args) {
-      return stringParam(asRecord(args).name) ?? ''
+      return toolSummary('create_workflow_action', args)
     },
     async handler(ctx: ToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const p = asRecord(args)
+      const resolved = resolveTarget(ctx, p.botId)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { created: false, denied: resolved.code === 'access_denied', code: resolved.code },
+          isError: true,
+        }
+      }
+      const { isBot, callerBotId, targetBotId, targetName, isSelf } = resolved
       const name = stringParam(p.name)
       const rawPlacement = stringParam(p.placement)
       const workflowId = stringParam(p.workflowId)
@@ -1227,7 +1479,6 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       if (!targetWf) {
         return { text: `Target workflow "${workflowId}" was not found.`, details: { created: false }, isError: true }
       }
-      const { isBot, callerBotId } = resolveCaller(ctx)
       if (isBot) {
         if (targetWf.authorKind === 'system') {
           return {
@@ -1236,15 +1487,16 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
             isError: true,
           }
         }
-        if (!callerBotId || !canBotAccessWorkflow(targetWf, callerBotId)) {
+        if (!targetBotId || !canBotAccessWorkflow(targetWf, targetBotId)) {
           return {
-            text: `Access denied: you can only create actions for workflows owned by or runnable by your bot (workflow "${targetWf.name}" is owned by ${formatOwnerTag(targetWf)}).`,
+            text: `Access denied: you can only create actions for workflows owned by or runnable by ${isSelf ? 'your bot' : `target bot "${targetBotId}"`} (workflow "${targetWf.name}" is owned by ${formatOwnerTag(targetWf)}).`,
             details: { created: false, denied: true },
             isError: true,
           }
         }
       }
 
+      const targetSuffix = formatTargetSuffix(targetBotId, targetName, isSelf)
       try {
         const action = await svc.api.createAction({
           name,
@@ -1258,9 +1510,9 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
           enabled: !isBot,
         })
         return {
-          text: `Created workflow action "${action.name}" (id: ${action.id}, placement: ${action.placement}, ${action.enabled ? 'enabled' : 'disabled draft'}).`,
-          activityDetail: `Created action "${action.name}" (${action.placement})`,
-          details: { created: true, action },
+          text: `Created workflow action "${action.name}" (id: ${action.id}, placement: ${action.placement}, ${action.enabled ? 'enabled' : 'disabled draft'})${targetSuffix}.`,
+          activityDetail: redact(`Created action "${action.name}" (${action.placement})${targetSuffix}`),
+          details: { created: true, action, ...(isSelf || !targetBotId ? {} : { targetBotId }) },
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)

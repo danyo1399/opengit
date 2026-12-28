@@ -1531,8 +1531,8 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       let ownerBotId: string | null
       if (authorKind === 'bot') {
         const explicitOwner = input.ownerBotId !== undefined ? (input.ownerBotId?.trim() || null) : undefined
-        if (explicitOwner !== undefined && authorBotId && explicitOwner !== authorBotId) {
-          throw new Error('Bot-authored workflows must be owned by the authoring bot.')
+        if (explicitOwner === null && authorBotId) {
+          throw new Error('Bot-authored workflows must have an owning bot.')
         }
         ownerBotId = explicitOwner !== undefined ? explicitOwner : authorBotId
       } else {

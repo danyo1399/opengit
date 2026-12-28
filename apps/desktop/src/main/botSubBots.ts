@@ -1,30 +1,43 @@
 /**
  * Sub-bots and monitoring: parentage helpers, depth/descendant guardrails,
- * notify-on-settle summary formatting, and the four `agent-management` tools
- * registered into `BotToolRegistry`:
- * - `create_bot(name, about, model?)` — depth-capped
- * - `bot_status(botId)` — inspect descendant state (running/idle/last message/unread)
- * - `list_bots(scope?)` — list children (default), descendants, messageable peers, or all
- * - `stop_bot(botId)` — abort a live descendant run
+ * owner-target authorization, notify-on-settle summary formatting, and the five
+ * `agent-management` tools registered into `BotToolRegistry`:
+ * - `create_bot(name, about, model?, backend?, harnessId?, reasoningEffort?)` — depth-capped
+ * - `update_bot(botId?, ...)` — self or owner-direct-sub-bot profile/appearance/model/CLI/MCP update
+ * - `bot_status(botId)` — inspect channel member state (running/idle/last message/unread)
+ * - `list_bots(scope?)` — list channel members (default), children, descendants, peers, or all
+ * - `stop_bot(botId)` — abort a live direct sub-bot run (owner-only)
  */
+import { toolSummary } from '../shared/agentChat'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
   areBotsInSameChannel,
+  BOT_AVATAR_COLOR_IDS,
+  BOT_AVATAR_KINDS,
   BOT_BACKEND_KINDS,
   botNameError,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
+  isValidBotAvatarColor,
+  isValidBotAvatarKind,
   resolveBotChannelId,
   SUPPORTED_CLI_BOT_HARNESSES,
+  validateBotAvatarEmoji,
   validateBotBackendCreateConfig,
+  validateCliBotModel,
+  validateCliBotReasoningEffort,
+  type BotAvatarColorId,
+  type BotAvatarKind,
   type BotBackendKind,
   type BotCliHarnessId,
 } from '../shared/bots'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
+import { redact } from './logFile'
 
 export const BOT_SUB_BOT_TOOL_NAMES: readonly string[] = [
   'create_bot',
+  'update_bot',
   'bot_status',
   'list_bots',
   'stop_bot',
@@ -43,6 +56,100 @@ export type BotCreationCheckResult =
 export type BotAccessCheckResult =
   | { allowed: true }
   | { allowed: false; code: 'not_found' | 'access_denied'; reason: string }
+
+export type BotOwnerTargetResult<T extends BotParentageNode = BotParentageNode> =
+  | { allowed: true; targetBotId: string; isSelf: boolean; target: T }
+  | { allowed: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
+
+function formatAllowedOwnerTargetsHint(
+  caller: BotParentageNode,
+  bots: ReadonlyArray<BotParentageNode>,
+): string {
+  const callerLabel = caller.name ? `"${caller.name}" (${caller.id})` : caller.id
+  if (caller.parentBotId !== null) {
+    return `Allowed target: self (${callerLabel}).`
+  }
+  const children = bots.filter((b) => b.parentBotId === caller.id)
+  if (children.length === 0) {
+    return `Allowed target: self (${callerLabel}); this bot has no direct sub-bots.`
+  }
+  const preview = children
+    .slice(0, 10)
+    .map((c) => (c.name ? `"${c.name}" (${c.id})` : c.id))
+    .join(', ')
+  const suffix = children.length > 10 ? `, …and ${children.length - 10} more` : ''
+  return `Allowed targets: self (${caller.id}) or owned direct sub-bots: ${preview}${suffix}.`
+}
+
+/**
+ * Shared owner-target authorization helper (FR-2, FR-8, TR-1, TR-4):
+ * - Omitted/null `requestedTargetBotId` defaults to `callerBotId` (self).
+ * - Self is always allowed (for both top-level bots and sub-bots).
+ * - Top-level bots may also target their own direct sub-bots (`target.parentBotId === callerBotId`).
+ * - Sub-bots may NEVER target parent, sibling, peer, or any other bot.
+ * - Top-level bots may NEVER target peer top-level bots or another channel's sub-bots.
+ */
+export function resolveOwnedTargetBot<T extends BotParentageNode>(
+  callerBotId: string,
+  requestedTargetBotId: unknown,
+  bots: ReadonlyArray<T>,
+): BotOwnerTargetResult<T> {
+  if (requestedTargetBotId !== undefined && requestedTargetBotId !== null) {
+    if (typeof requestedTargetBotId !== 'string' || !requestedTargetBotId.trim()) {
+      return {
+        allowed: false,
+        code: 'invalid_args',
+        reason: 'Invalid "botId": provide a non-empty bot ID string, or omit "botId" to target yourself.',
+      }
+    }
+  }
+  const byId = new Map<string, T>()
+  for (const bot of bots) byId.set(bot.id, bot)
+
+  const caller = byId.get(callerBotId)
+  if (!caller) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Caller bot "${callerBotId}" does not exist.`,
+    }
+  }
+
+  const targetBotId =
+    typeof requestedTargetBotId === 'string' && requestedTargetBotId.trim()
+      ? requestedTargetBotId.trim()
+      : callerBotId
+  const target = byId.get(targetBotId)
+  if (!target) {
+    return {
+      allowed: false,
+      code: 'not_found',
+      reason: `Target bot "${targetBotId}" does not exist. ${formatAllowedOwnerTargetsHint(caller, bots)}`,
+    }
+  }
+
+  if (target.id === caller.id) {
+    return { allowed: true, targetBotId: caller.id, isSelf: true, target }
+  }
+
+  if (caller.parentBotId !== null) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: sub-bot "${caller.name || caller.id}" (${caller.id}) can only manage itself, not "${target.name || target.id}" (${target.id}). ${formatAllowedOwnerTargetsHint(caller, bots)}`,
+    }
+  }
+
+  if (target.parentBotId !== caller.id) {
+    return {
+      allowed: false,
+      code: 'access_denied',
+      reason: `Access denied: cannot manage "${target.name || target.id}" (${target.id}) because it is not a direct sub-bot owned by this bot. ${formatAllowedOwnerTargetsHint(caller, bots)}`,
+    }
+  }
+
+  return { allowed: true, targetBotId: target.id, isSelf: false, target }
+}
 
 function buildNodeMap(bots: ReadonlyArray<BotParentageNode>): Map<string, BotParentageNode> {
   const map = new Map<string, BotParentageNode>()
@@ -635,6 +742,59 @@ export type StopSubBotResult =
   | { ok: true; botId: string; botName: string; wasRunning: boolean }
   | { ok: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
 
+export interface UpdateBotFromToolPatch {
+  name?: string
+  about?: string
+  avatarEmoji?: string
+  avatarColor?: BotAvatarColorId
+  avatarKind?: BotAvatarKind
+  avatarImagePath?: string
+  removeAvatarImage?: boolean
+  model?: AiModelRef | null
+  reasoningEffort?: AiReasoningEffort | null
+  cliModel?: string | null
+  cliReasoningEffort?: string | null
+  mcpServers?: string[]
+}
+
+export interface UpdateBotFromToolInput {
+  callerBotId: string
+  callerHomeDir?: string
+  targetBotId?: string
+  patch: UpdateBotFromToolPatch
+  signal?: AbortSignal
+}
+
+export type UpdateBotFromToolResult =
+  | {
+      ok: true
+      isSelf: boolean
+      changedFields: string[]
+      renamedFrom?: string
+      bot: {
+        id: string
+        name: string
+        about: string
+        parentBotId: string | null
+        backend: BotBackendKind
+        cliHarnessId: BotCliHarnessId | null
+        cliModel: string | null
+        cliReasoningEffort: string | null
+        model: AiModelRef | null
+        reasoningEffort: AiReasoningEffort | null
+        mcpServers: string[]
+        avatarKind: BotAvatarKind
+        avatarColor: BotAvatarColorId
+        avatarEmoji: string
+        avatarImageVersion: string | null
+      }
+    }
+  | {
+      ok: false
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'aborted' | 'error'
+      reason: string
+    }
+
 export interface CreateSubBotToolsOptions {
   maxDepth?: number
   createSubBot: (input: {
@@ -648,10 +808,42 @@ export interface CreateSubBotToolsOptions {
     model?: AiModelRef | null
     reasoningEffort?: AiReasoningEffort | null
   }) => Promise<CreateSubBotResult>
+  updateBot?: (input: UpdateBotFromToolInput) => Promise<UpdateBotFromToolResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
   listBots: (input: { callerBotId: string; scope: ListBotsScope }) => Promise<ListSubBotsResult>
   stopSubBot: (input: { callerBotId: string; targetBotId: string }) => Promise<StopSubBotResult>
 }
+
+const UPDATE_BOT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'botId',
+  'name',
+  'about',
+  'avatarEmoji',
+  'avatarColor',
+  'avatarKind',
+  'avatarImagePath',
+  'removeAvatarImage',
+  'model',
+  'reasoningEffort',
+  'cliModel',
+  'cliReasoningEffort',
+  'mcpServers',
+])
+
+const UPDATE_BOT_IMMUTABLE_BACKEND_KEYS: ReadonlySet<string> = new Set([
+  'backend',
+  'harnessId',
+  'cliHarnessId',
+])
+
+const UPDATE_BOT_TOP_LEVEL_ONLY_KEYS: ReadonlySet<string> = new Set([
+  'pinned',
+  'groupId',
+  'section',
+  'sectionId',
+  'position',
+  'order',
+])
 
 function formatModelLabel(model: AiModelRef | null): string {
   return model ? `${model.provider}/${model.id}` : 'app default'
@@ -1043,10 +1235,414 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     },
   }
 
-  return [createBotTool, botStatusTool, listBotsTool, stopBotTool]
+  const updateBotTool: BotTool = {
+    name: 'update_bot',
+    label: 'Update bot',
+    category: 'agent-management',
+    scope: 'bot',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    workflowEligible: false,
+    botEligible: true,
+    promptSnippet:
+      'Update this bot or one of its owned direct sub-bots (name, about, avatar emoji/color/image, model/CLI config, or MCP servers)',
+    description:
+      'Partially update the profile, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). Supports name, about, avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, and top-level-only fields (pin/section) cannot be changed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: {
+          type: 'string',
+          description:
+            'Optional target bot ID. Omit to update yourself; channel owners may specify one of their direct sub-bots.',
+        },
+        name: {
+          type: 'string',
+          description: 'Updated display name (1–80 characters).',
+        },
+        about: {
+          type: 'string',
+          description: 'Updated About description (Markdown).',
+        },
+        avatarEmoji: {
+          type: 'string',
+          description: 'Updated retained avatar emoji (exactly one visible Unicode grapheme cluster).',
+        },
+        avatarColor: {
+          type: 'string',
+          enum: [...BOT_AVATAR_COLOR_IDS],
+          description: `Updated avatar background/badge palette color ID (${BOT_AVATAR_COLOR_IDS.join(' | ')}). Retained behind active images.`,
+        },
+        avatarKind: {
+          type: 'string',
+          enum: [...BOT_AVATAR_KINDS],
+          description:
+            'Avatar display mode: "emoji" (reverts to retained emoji + color and removes active image) or "image" (requires avatarImagePath or an existing uploaded image).',
+        },
+        avatarImagePath: {
+          type: 'string',
+          description:
+            'Local readable static PNG, JPEG, or WebP file path (up to 5 MB) to process, normalize, strip metadata, and set as the avatar image.',
+        },
+        removeAvatarImage: {
+          type: 'boolean',
+          description: 'When true, deletes the active avatar image and reverts to the retained emoji and color.',
+        },
+        model: {
+          description:
+            'Pi-backed bots only: model override ({ provider, id }, "provider/id", "id", or null/"" to use app default).',
+          oneOf: [
+            { type: 'string' },
+            { type: 'null' },
+            {
+              type: 'object',
+              properties: {
+                provider: { type: 'string' },
+                id: { type: 'string' },
+              },
+              required: ['provider', 'id'],
+              additionalProperties: false,
+            },
+          ],
+        },
+        reasoningEffort: {
+          oneOf: [{ type: 'string' }, { type: 'null' }],
+          description: 'Pi-backed bots only: reasoning effort override (or null/"" to use default).',
+        },
+        cliModel: {
+          oneOf: [{ type: 'string' }, { type: 'null' }],
+          description: 'CLI-backed bots only: CLI model identifier passed via --model (or null/"" to clear).',
+        },
+        cliReasoningEffort: {
+          oneOf: [{ type: 'string' }, { type: 'null' }],
+          description: `CLI-backed bots only: CLI reasoning effort (${ANTIGRAVITY_CLI_REASONING_EFFORTS.join(' | ')}, or null/"" to clear).`,
+        },
+        mcpServers: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Pi-backed bots only: array of profile MCP server names assigned to the target bot.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('update_bot', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { updated: false, aborted: true }, isError: true }
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return {
+          text: 'Invalid arguments: expected an object with at least one field to update.',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      const params = args as Record<string, unknown>
+
+      for (const key of Object.keys(params)) {
+        if (key === 'parentBotId') {
+          return {
+            text: 'Bot parentage ("parentBotId") is immutable and cannot be changed.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        if (UPDATE_BOT_IMMUTABLE_BACKEND_KEYS.has(key)) {
+          return {
+            text: 'Changing a bot’s implementation backend or CLI harness after creation is not supported.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        if (UPDATE_BOT_TOP_LEVEL_ONLY_KEYS.has(key)) {
+          return {
+            text: `Top-level-only field "${key}" cannot be modified via update_bot.`,
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        if (!UPDATE_BOT_ALLOWED_KEYS.has(key)) {
+          return {
+            text: `Unknown field "${key}" in update_bot arguments.`,
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+      }
+
+      let targetBotId: string | undefined
+      if (params.botId !== undefined && params.botId !== null) {
+        if (typeof params.botId !== 'string' || !params.botId.trim()) {
+          return {
+            text: 'Invalid "botId": provide a non-empty bot ID string, or omit "botId" to target yourself.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        targetBotId = params.botId.trim()
+      }
+
+      const patch: UpdateBotFromToolPatch = {}
+      let mutableFieldCount = 0
+
+      if (params.name !== undefined) {
+        if (typeof params.name !== 'string') {
+          return { text: 'Invalid "name": expected a string.', details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        const trimmedName = params.name.trim()
+        const nameErr = botNameError(trimmedName)
+        if (nameErr) {
+          return { text: nameErr, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.name = trimmedName
+        mutableFieldCount++
+      }
+
+      if (params.about !== undefined) {
+        if (typeof params.about !== 'string') {
+          return { text: 'Invalid "about": expected a string.', details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.about = params.about
+        mutableFieldCount++
+      }
+
+      if (params.avatarEmoji !== undefined) {
+        const emojiCheck = validateBotAvatarEmoji(params.avatarEmoji)
+        if (!emojiCheck.ok) {
+          return { text: emojiCheck.error, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.avatarEmoji = emojiCheck.emoji
+        mutableFieldCount++
+      }
+
+      if (params.avatarColor !== undefined) {
+        if (!isValidBotAvatarColor(params.avatarColor)) {
+          return {
+            text: `Invalid avatarColor "${String(params.avatarColor)}". Valid colors: ${BOT_AVATAR_COLOR_IDS.join(', ')}.`,
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        patch.avatarColor = params.avatarColor
+        mutableFieldCount++
+      }
+
+      if (params.avatarKind !== undefined) {
+        if (!isValidBotAvatarKind(params.avatarKind)) {
+          return {
+            text: `Invalid avatarKind "${String(params.avatarKind)}". Expected "emoji" or "image".`,
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        patch.avatarKind = params.avatarKind
+        mutableFieldCount++
+      }
+
+      if (params.avatarImagePath !== undefined) {
+        if (typeof params.avatarImagePath !== 'string' || !params.avatarImagePath.trim()) {
+          return {
+            text: 'Invalid "avatarImagePath": provide a non-empty local file path.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        patch.avatarImagePath = params.avatarImagePath.trim()
+        mutableFieldCount++
+      }
+
+      if (params.removeAvatarImage !== undefined) {
+        if (typeof params.removeAvatarImage !== 'boolean') {
+          return {
+            text: 'Invalid "removeAvatarImage": expected a boolean.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        if (params.removeAvatarImage) {
+          patch.removeAvatarImage = true
+          mutableFieldCount++
+        }
+      }
+
+      if (patch.avatarImagePath && patch.removeAvatarImage) {
+        return {
+          text: 'Cannot specify both "avatarImagePath" and "removeAvatarImage: true" in the same update_bot call.',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (patch.avatarImagePath && patch.avatarKind === 'emoji') {
+        return {
+          text: 'Cannot set "avatarKind" to "emoji" while also providing "avatarImagePath".',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+      if (patch.avatarKind === 'image' && patch.removeAvatarImage) {
+        return {
+          text: 'Cannot set "avatarKind" to "image" while also setting "removeAvatarImage: true".',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const hasPiField =
+        params.model !== undefined || params.reasoningEffort !== undefined || params.mcpServers !== undefined
+      const hasCliField = params.cliModel !== undefined || params.cliReasoningEffort !== undefined
+      if (hasPiField && hasCliField) {
+        return {
+          text: 'Cannot mix Pi fields (model, reasoningEffort, mcpServers) with CLI fields (cliModel, cliReasoningEffort) in the same update_bot call.',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      if (params.model !== undefined) {
+        const parsedModel = parseCreateBotModelArg(params.model)
+        if (!parsedModel.ok) {
+          return { text: parsedModel.reason, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.model = parsedModel.model
+        mutableFieldCount++
+      }
+
+      if (params.reasoningEffort !== undefined) {
+        if (params.reasoningEffort === null || params.reasoningEffort === '') {
+          patch.reasoningEffort = null
+        } else {
+          const valid = validReasoningEffort(params.reasoningEffort)
+          if (!valid) {
+            return {
+              text: `Invalid reasoningEffort "${String(params.reasoningEffort)}" for Pi bot.`,
+              details: { updated: false, code: 'invalid_args' },
+              isError: true,
+            }
+          }
+          patch.reasoningEffort = valid
+        }
+        mutableFieldCount++
+      }
+
+      if (params.cliModel !== undefined) {
+        const cliModelCheck = validateCliBotModel(params.cliModel)
+        if (!cliModelCheck.ok) {
+          return { text: cliModelCheck.error, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.cliModel = cliModelCheck.value
+        mutableFieldCount++
+      }
+
+      if (params.cliReasoningEffort !== undefined) {
+        const cliEffortCheck = validateCliBotReasoningEffort(params.cliReasoningEffort, 'antigravity')
+        if (!cliEffortCheck.ok) {
+          return { text: cliEffortCheck.error, details: { updated: false, code: 'invalid_args' }, isError: true }
+        }
+        patch.cliReasoningEffort = cliEffortCheck.value
+        mutableFieldCount++
+      }
+
+      if (params.mcpServers !== undefined) {
+        if (!Array.isArray(params.mcpServers)) {
+          return {
+            text: 'Invalid "mcpServers": expected an array of MCP server name strings.',
+            details: { updated: false, code: 'invalid_args' },
+            isError: true,
+          }
+        }
+        const normalized: string[] = []
+        const seen = new Set<string>()
+        for (const entry of params.mcpServers) {
+          if (typeof entry !== 'string' || !entry.trim()) {
+            return {
+              text: 'Invalid "mcpServers": every server name must be a non-empty string.',
+              details: { updated: false, code: 'invalid_args' },
+              isError: true,
+            }
+          }
+          const trimmed = entry.trim()
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed)
+            normalized.push(trimmed)
+          }
+        }
+        patch.mcpServers = normalized
+        mutableFieldCount++
+      }
+
+      if (mutableFieldCount === 0) {
+        return {
+          text: 'Provide at least one mutable field to update (name, about, avatarEmoji, avatarColor, avatarKind, avatarImagePath, removeAvatarImage: true, model, reasoningEffort, cliModel, cliReasoningEffort, or mcpServers).',
+          details: { updated: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      if (!options.updateBot) {
+        return {
+          text: 'update_bot is not available in this context.',
+          details: { updated: false, code: 'error' },
+          isError: true,
+        }
+      }
+
+      const result = await options.updateBot({
+        callerBotId: ctx.botId,
+        callerHomeDir: ctx.homeDir,
+        ...(targetBotId ? { targetBotId } : {}),
+        patch,
+        signal: ctx.signal,
+      })
+
+      if (!result.ok) {
+        return {
+          text: redact(result.reason),
+          activityError: redact(result.reason),
+          details: { updated: false, code: result.code, reason: redact(result.reason) },
+          isError: true,
+        }
+      }
+
+      const { bot, isSelf, changedFields, renamedFrom } = result
+      const targetDesc = isSelf ? `self "${bot.name}" (${bot.id})` : `sub-bot "${bot.name}" (${bot.id})`
+      const changedList = changedFields.length > 0 ? changedFields.join(', ') : 'no changes'
+      const avatarSummary =
+        bot.avatarKind === 'image'
+          ? `image (color: ${bot.avatarColor}, retained emoji: ${bot.avatarEmoji})`
+          : `emoji ${bot.avatarEmoji} (color: ${bot.avatarColor})`
+      const backendSummary =
+        bot.backend === 'cli-agent'
+          ? `cli-agent/${bot.cliHarnessId ?? 'antigravity'} (cliModel: ${bot.cliModel ?? 'default'}, cliReasoningEffort: ${bot.cliReasoningEffort ?? 'default'})`
+          : `pi (model: ${formatModelLabel(bot.model)}, reasoningEffort: ${bot.reasoningEffort ?? 'default'}, mcpServers: ${bot.mcpServers.length > 0 ? bot.mcpServers.join(', ') : 'none'})`
+      const lines = [
+        `Updated ${targetDesc}.`,
+        `- Changed fields: ${changedList}`,
+        ...(renamedFrom ? [`- Renamed from: "${renamedFrom}" -> "${bot.name}"`] : []),
+        `- Avatar: ${avatarSummary}`,
+        `- Backend: ${backendSummary}`,
+      ]
+      const activityDetail = redact(`Updated ${targetDesc}: ${changedList}`)
+      return {
+        text: lines.join('\n'),
+        activityDetail,
+        details: {
+          updated: true,
+          isSelf,
+          changedFields,
+          ...(renamedFrom ? { renamedFrom } : {}),
+          bot,
+        },
+      }
+    },
+  }
+
+  return [createBotTool, updateBotTool, botStatusTool, listBotsTool, stopBotTool]
 }
 
-/** Register the four `agent-management` sub-bot and monitoring tools into `registry`. */
+/** Register the five `agent-management` sub-bot and monitoring tools into `registry`. */
 export function registerSubBotTools(registry: BotToolRegistry, options: CreateSubBotToolsOptions): void {
   registry.registerAll(createSubBotTools(options))
 }

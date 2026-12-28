@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#bots", "#sqlite", "#migrations", "#remote", "#security", "#ux"]
 created: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-29
 related: [docs/specs/bots/bots.md, docs/specs/app/sqlite-migrations.md, docs/specs/bots/message-attachments.md]
 ---
 
@@ -25,7 +25,7 @@ This spec defines persisted, customizable per-bot appearance — a shared access
 
 ## Non-goals
 
-- Bot-facing tools or APIs for bots to edit their own or sub-bots' appearance (human UI only in v1; `create_bot` auto-assigns appearance only).
+- Arbitrary cross-bot appearance edits via tools (`update_bot` allows only self or top-level channel owner → direct sub-bot appearance edits through the same server-side validation and image pipeline; `create_bot` auto-assigns appearance only).
 - Animated GIF, APNG, animated WebP, SVG, or HEIC avatar images.
 - Interactive crop or zoom editors (images display with circular center-cover).
 - Arbitrary custom hex color pickers, per-theme custom avatars, or syncing avatars to external forge accounts.
@@ -43,6 +43,7 @@ This spec defines persisted, customizable per-bot appearance — a shared access
 - **FR-8** — Desktop and Remote Web must render persisted bot avatars consistently across bot list rows, chat headers, empty-chat intro cards, assistant transcript bubbles, bot-origin transcript bubbles, and New/Edit bot dialogs while preserving avatar sizes and busy/waiting-approval status badges.
 - **FR-9** — Desktop and Remote Web New/Edit bot dialogs must provide live avatar preview, accessible keyboard/touch color swatches, Emoji/Image mode controls, curated emoji grid and custom emoji input with validation, and Image upload/replace/remove controls with pre-upload client validation. New bot creation must prefill the auto-suggested color and emoji; if uploading a selected image fails during creation, the bot must remain created with its emoji fallback and surface a clear error. Editing must apply color, emoji, and image upload/replace/remove changes only on save; canceling must leave the existing avatar untouched.
 - **FR-10** — Appearance updates and avatar image uploads/removals must synchronize live across open desktop windows and connected Remote Web clients and persist across restarts and browser reloads. When the Bots database is in degraded mode, all appearance and avatar image writes must be rejected.
+- **FR-11** — The `update_bot` tool (see `docs/specs/bots/bots.md` FR-70) must allow a bot to update its own appearance or a top-level owner to update a direct sub-bot's appearance using `avatarEmoji`, `avatarColor`, `avatarKind` (`emoji` | `image`), `avatarImagePath` (local readable static image file), and `removeAvatarImage`: setting `avatarEmoji`/`avatarColor` updates retained values (with color remaining editable and retained during image mode); setting `avatarImagePath` (optionally with `avatarKind: 'image'`) validates, normalizes, and strips metadata via the shared avatar image pipeline, stores a versioned file under the target bot's `avatar/` directory, sets `avatarKind = 'image'` and the new version, and deletes superseded avatar files; setting `removeAvatarImage: true` or `avatarKind: 'emoji'` deletes the active image file and version and reverts cleanly to the retained emoji and color; mutually exclusive or invalid inputs (such as `avatarImagePath` + `removeAvatarImage`, `avatarKind: 'image'` without an active or provided image, or missing/oversized/unsupported/animated/corrupt images) must fail cleanly without mutating target state; degraded-database writes must be rejected; and raw image bytes, base64 data URLs, or local `avatarImagePath` values must never be stored in SQLite or leaked into transcripts, tool summaries/inputs, activity audits, or Remote Web payloads.
 
 ## Technical requirements
 
@@ -52,6 +53,7 @@ This spec defines persisted, customizable per-bot appearance — a shared access
 - **TR-4** — Desktop must serve custom avatar images via a scoped `opengit-media://avatar/<botId>?v=<version>` protocol route that validates bot ID format, current persisted version, and realpath containment within the bot's avatar directory, returning accurate image `Content-Type`, `X-Content-Type-Options: nosniff`, and private cache-busted headers.
 - **TR-5** — Remote Web must expose authenticated, CSRF-protected `GET`/`HEAD` `/api/bots/:botId/avatar?v=<version>`, `POST /api/bots/:botId/avatar`, and `DELETE /api/bots/:botId/avatar` endpoints gated by the existing session authentication, same-origin CSRF checks, 5 MB upload cap, version/containment validation, accurate image `Content-Type`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, and private cache-busted caching, while keeping Remote Web's strict page CSP unchanged (`style-src 'self'`, `img-src 'self' data: blob:`) with zero inline `style` attributes in rendered DOM and mobile form-control font sizing (≥16px on mobile viewports).
 - **TR-6** — DB migration and CRUD/auto-assignment invariants, main-process image validation/normalization/cleanup/fallback, desktop protocol and Remote Web HTTP/SSE/auth/CSP contracts, desktop renderer dialog and avatar rendering, and Remote Web Playwright E2E (desktop and mobile viewports, emoji and image flows, reload persistence, desktop ↔ Remote Web live sync, zero inline styles) must be covered by automated tests.
+- **TR-7** — Tool-driven appearance updates via `update_bot` must reuse the shared appearance validators (palette color IDs, single-grapheme emoji) and main-process avatar image validation, normalization, metadata-stripping, versioned `<botHome>/avatar/` storage, rollback-on-error, and superseded-file cleanup pipeline without duplicating image handling, must redact `avatarImagePath` and omit image bytes/base64 from tool summaries, tool input previews, results, activity logs, and Remote Web responses, and must be verified with automated unit tests and Desktop/Remote Web E2E tests.
 
 ## Constraints
 
@@ -85,3 +87,4 @@ This spec defines persisted, customizable per-bot appearance — a shared access
 | TR-4 | Unit protocol tests verifying `opengit-media://avatar/<botId>?v=<version>` bot ID validation, version matching, realpath containment, headers, and caching |
 | TR-5 | Unit Remote Web server tests and Playwright E2E tests verifying auth, CSRF, GET/POST/DELETE avatar routes, headers, caching, strict CSP with zero inline styles, and mobile ≥16px inputs |
 | TR-6 | Passing typecheck, unit test suite, and desktop + Remote Web Playwright E2E suites |
+| FR-11, TR-7 | Unit tests and Desktop + Remote Web E2E tests verifying `update_bot` self and owner→direct-sub-bot emoji/color/image/remove-image updates, validation and mutually exclusive conflict rejection without mutation, image normalization/metadata stripping/versioned cleanup, zero path/base64 leakage in SQLite/transcripts/summaries/Remote Web, degraded-DB blocking, and live UI updates |
