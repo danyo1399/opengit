@@ -670,8 +670,10 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       const ownerRow = page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`)
       expect(await ownerRow.getByTestId('bot-row-channel-indicator').textContent()).toContain('2')
 
-      // 2. Open parent Channel & Sub-bots view via desktop row action
-      await ownerRow.getByTestId('bot-row-channel-btn').click()
+      // 2. Open parent Channel & Sub-bots view via desktop row action menu
+      await ownerRow.getByTestId('bot-row-menu-btn').click()
+      await page.getByTestId('bot-row-context-menu').waitFor()
+      await page.getByTestId('bot-context-channel').click()
       await page.getByTestId('bot-channel-view').waitFor()
       await expect.poll(() => page.getByTestId('bot-channel-participant').count()).toBe(3)
 

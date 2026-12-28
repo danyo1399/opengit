@@ -693,8 +693,11 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     expect(await page.getByTestId('bot-menu-new-conversation').isDisabled()).toBe(true)
     await page.keyboard.press('Escape')
 
-    // Also verify bot list row button is disabled while busy!
-    expect(await piRow.getByTestId('bot-row-new-conversation-btn').isDisabled()).toBe(true)
+    // Also verify bot list row menu disables New conversation while busy!
+    await piRow.getByTestId('bot-row-menu-btn').click()
+    await page.getByTestId('bot-row-context-menu').waitFor()
+    expect(await page.getByTestId('bot-context-new-conversation').isDisabled()).toBe(true)
+    await page.keyboard.press('Escape')
 
     const releaseFn = holdCtrl.release
     holdCtrl.gate = null
@@ -763,7 +766,9 @@ describe('Bots New conversation E2E (Issue #178)', () => {
     const queuedRwRow = page.locator(`[data-testid="bot-row"][data-bot-id="${queuedBot.id}"]`)
     await queuedRwRow.waitFor({ timeout: 5_000 })
     await expect.poll(() => queuedRwRow.getAttribute('data-queued-count'), { timeout: 5_000 }).toBe('1')
-    await queuedRwRow.getByTestId('bot-row-new-conversation-btn').click()
+    await queuedRwRow.getByTestId('bot-row-menu-btn').click()
+    await page.getByTestId('bot-row-context-menu').waitFor()
+    await page.getByTestId('bot-context-new-conversation').click()
     const rwQueuedWarning = page.getByTestId('new-conversation-queued-warning')
     await rwQueuedWarning.waitFor({ timeout: 5_000 })
     expect(await rwQueuedWarning.textContent()).toContain('1 pending queued prompt')

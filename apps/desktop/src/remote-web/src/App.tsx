@@ -28,7 +28,6 @@ import {
   ArrowUp,
   Bell,
   BellRing,
-  BookMarked,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -40,12 +39,12 @@ import {
   Clock,
   CornerDownRight,
   Download,
+  Ellipsis,
   EllipsisVertical,
   Eye,
   EyeOff,
   FileText,
   FolderInput,
-  FolderPlus,
   GripVertical,
   Hourglass,
   KeyRound,
@@ -53,7 +52,6 @@ import {
   LoaderCircle,
   LogOut,
   Minimize2,
-  Moon,
   Paperclip,
   Pencil,
   Pin,
@@ -65,13 +63,11 @@ import {
   Search,
   Send,
   Square,
-  Sun,
   Terminal,
   Trash2,
   WifiOff,
   Workflow,
   X,
-  ZoomIn,
 } from 'lucide-react'
 import {
   formatSessionRelativeTime,
@@ -126,15 +122,17 @@ import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/compon
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
+import { BotRowActionMenu } from './components/BotRowActionMenu'
 import { ChannelSubView } from './components/ChannelSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
-import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
+import { DisplayZoomControl } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
 import { SkillLibrarySubView } from './components/SkillLibrarySubView'
 import { PushNotificationSheet } from './components/PushNotificationSheet'
 import { RoutinesSubView } from './components/RoutinesSubView'
 import { TasksSubView } from './components/TasksSubView'
 import { WorkflowsSubView } from './components/WorkflowsSubView'
+import { WorkspaceAppMenu } from './components/WorkspaceAppMenu'
 import {
   BotAvatar,
   MessageAttachments,
@@ -146,7 +144,8 @@ import {
   type RemoteImagePreviewItem,
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
-import { formatZoomPercent, isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import { isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import { formatBotRowFullTimestamp, formatCompactRelativeTime } from './sidebarTime'
 import {
   applyKeyboardViewportState,
   createComposerActionPressTracker,
@@ -693,10 +692,7 @@ type RemoteActiveDrag =
 function BotListPanel({
   sidebarRef,
   showRowActions,
-  zoomSheetOpen,
-  pushSheetOpen,
   pushDeviceActive,
-  onOpenZoom,
   onOpenPush,
   onNewBot,
   onNewConversation,
@@ -707,10 +703,7 @@ function BotListPanel({
 }: {
   sidebarRef?: RefObject<HTMLElement | null>
   showRowActions: boolean
-  zoomSheetOpen: boolean
-  pushSheetOpen: boolean
   pushDeviceActive: boolean
-  onOpenZoom: () => void
   onOpenPush: () => void
   onNewBot: () => void
   onNewConversation: (bot: RemoteWebBotSummary) => void
@@ -745,6 +738,12 @@ function BotListPanel({
   const logout = useRemoteBots((state) => state.logout)
   const { canInstall, triggerInstall } = usePwaInstall()
 
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false)
+  const workspaceMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const botMenuTriggerRef = useRef<HTMLElement | null>(null)
+  const groupMenuTriggerRef = useRef<HTMLElement | null>(null)
+  const groupSheetRef = useRef<HTMLDivElement>(null)
+
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const renameInputRef = useRef<HTMLInputElement>(null)
@@ -769,6 +768,29 @@ function BotListPanel({
     [viewModel.sections],
   )
 
+  const closeWorkspaceMenu = useCallback((options?: { restoreFocus?: boolean }) => {
+    setWorkspaceMenuOpen(false)
+    if (options?.restoreFocus && workspaceMenuTriggerRef.current && document.contains(workspaceMenuTriggerRef.current)) {
+      workspaceMenuTriggerRef.current.focus()
+    }
+  }, [])
+
+  const closeBotMenu = useCallback((options?: { restoreFocus?: boolean }) => {
+    setBotMenuTargetId(null)
+    const trigger = botMenuTriggerRef.current
+    if (options?.restoreFocus && trigger && document.contains(trigger)) {
+      trigger.focus()
+    }
+  }, [])
+
+  const closeGroupMenu = useCallback((options?: { restoreFocus?: boolean }) => {
+    setGroupMenuTargetId(null)
+    const trigger = groupMenuTriggerRef.current
+    if (options?.restoreFocus && trigger && document.contains(trigger)) {
+      trigger.focus()
+    }
+  }, [])
+
   useEffect(() => {
     if (!renamingGroupId) return
     const input = renameInputRef.current
@@ -788,15 +810,29 @@ function BotListPanel({
   }, [groups, renamingGroupId, groupMenuTargetId])
 
   useEffect(() => {
+    if (botMenuTargetId && !bots.some((b) => b.id === botMenuTargetId)) {
+      setBotMenuTargetId(null)
+    }
+  }, [bots, botMenuTargetId])
+
+  useEffect(() => {
+    setWorkspaceMenuOpen(false)
+    setBotMenuTargetId(null)
+    setGroupMenuTargetId(null)
+  }, [activeBotId, skillLibraryOpen])
+
+  useEffect(() => {
     if (!groupMenuTargetId) return
+    groupSheetRef.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
-      setGroupMenuTargetId(null)
+      event.stopPropagation()
+      closeGroupMenu({ restoreFocus: true })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [groupMenuTargetId])
+  }, [groupMenuTargetId, closeGroupMenu])
 
   const beginInlineRename = useCallback((group: BotGroup) => {
     setGroupMenuTargetId(null)
@@ -971,7 +1007,7 @@ function BotListPanel({
   }
 
   const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
-  const zoomLabel = `Display zoom (${formatZoomPercent(zoomPercent)})`
+  const hasWorkspaceIndicator = !isDefaultZoom(zoomPercent) || pushDeviceActive
 
   const toggleTheme = () => {
     setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
@@ -979,9 +1015,10 @@ function BotListPanel({
 
   const renderBotRow = (
     bot: RemoteWebBotSummary,
-    options: { depth?: number; parentName?: string | null } = {},
+    options: { depth?: number; parentName?: string | null; inPinnedSection?: boolean } = {},
   ) => {
     const depth = options.depth ?? 0
+    const inPinnedSection = options.inPinnedSection ?? false
     const preview = bot.compacting
       ? 'Compacting…'
       : bot.cliManualControl
@@ -991,7 +1028,12 @@ function BotListPanel({
           : bot.busy
             ? 'Working…'
             : bot.lastMessage || 'No messages yet'
+    const isActivePreview = Boolean(
+      bot.busy || bot.waitingApproval || bot.compacting || bot.cliManualControl,
+    )
     const timestamp = bot.lastMessageAt ?? bot.createdAt
+    const compactTime = formatCompactRelativeTime(timestamp)
+    const fullTime = formatBotRowFullTimestamp(timestamp)
     const parentName =
       options.parentName !== undefined
         ? options.parentName
@@ -1000,9 +1042,18 @@ function BotListPanel({
           : null
     const isSubBot = bot.parentBotId !== null
     const isSelected = activeBotId === bot.id
+    const isMenuOpen = botMenuTargetId === bot.id
     const queuedCount = bot.queuedCount ?? 0
+    const activeTasksCount = bot.activeTasks?.activeCount ?? 0
     const channelSubBotCount = !isSubBot ? (bot.channel?.subBotCount ?? 0) : 0
     const channelActiveSubBotCount = !isSubBot ? (bot.channel?.activeSubBotCount ?? 0) : 0
+    const hasBadges =
+      activeTasksCount > 0 || channelSubBotCount > 0 || queuedCount > 0 || bot.unread > 0
+    const cliTooltip =
+      bot.cliHarnessAvailable === false
+        ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
+        : `${cliBotHarnessDisplayName(bot.cliHarnessId)}${bot.cliModel ? ` · ${bot.cliModel}` : ''}`
+
     return (
       <li
         key={bot.id}
@@ -1010,6 +1061,7 @@ function BotListPanel({
           'rw-bot-row',
           bot.pinned && 'rw-bot-row--pinned',
           isSelected && 'rw-bot-row--selected',
+          isMenuOpen && 'rw-bot-row--menu-open',
           depth > 0 && 'rw-bot-row--sub-bot',
           depth > 1 && 'rw-bot-row--sub-bot-deep',
         )}
@@ -1029,19 +1081,21 @@ function BotListPanel({
         onDragEnd={!isSubBot ? clearDragState : undefined}
         onContextMenu={(event) => {
           event.preventDefault()
+          botMenuTriggerRef.current = event.currentTarget.querySelector<HTMLElement>('.rw-bot-row__btn')
           setBotMenuTargetId(bot.id)
         }}
       >
         <button
           type="button"
           className={cx('rw-bot-row__btn', bot.unread > 0 && 'rw-bot-row__btn--unread')}
+          aria-current={isSelected ? 'page' : undefined}
           onClick={() => void openBot(bot.id)}
         >
           <BotAvatar bot={bot} size="md" />
           <span className="rw-bot-row__content">
             <span className="rw-bot-row__top">
               <span className="rw-bot-row__name-wrap">
-                {bot.pinned && (
+                {bot.pinned && !inPinnedSection && (
                   <Pin className="rw-icon-xs rw-pin-icon" aria-label="Pinned" data-testid="bot-pin-indicator" />
                 )}
                 <span className="rw-bot-row__name" title={bot.name}>
@@ -1050,39 +1104,20 @@ function BotListPanel({
                 {bot.backend === 'cli-agent' && (
                   <span
                     className={cx(
-                      'rw-cli-badge',
-                      bot.cliHarnessAvailable === false && 'rw-cli-badge--unavailable',
+                      'rw-bot-row__cli-icon',
+                      bot.cliHarnessAvailable === false && 'rw-bot-row__cli-icon--unavailable',
                     )}
                     data-testid="bot-cli-badge"
-                    title={
-                      bot.cliHarnessAvailable === false
-                        ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
-                        : `${cliBotHarnessDisplayName(bot.cliHarnessId)}${bot.cliModel ? ` · ${bot.cliModel}` : ''}`
-                    }
+                    title={cliTooltip}
+                    aria-label={cliTooltip}
                   >
-                    <Terminal className="rw-icon-xs" aria-hidden />
-                    <span>{bot.cliModel || cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
-                  </span>
-                )}
-                {channelSubBotCount > 0 && (
-                  <span
-                    className={cx(
-                      'rw-bot-row__channel-pill',
-                      channelActiveSubBotCount > 0 && 'rw-bot-row__channel-pill--active',
-                    )}
-                    data-testid="bot-row-channel-indicator"
-                    title={
-                      channelActiveSubBotCount > 0
-                        ? `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'} (${channelActiveSubBotCount} active)`
-                        : `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'}`
-                    }
-                  >
-                    <Radio className="rw-icon-xs" aria-hidden />
-                    <span>{channelSubBotCount}</span>
+                    <Terminal className="rw-icon-2xs" aria-hidden />
                   </span>
                 )}
               </span>
-              <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
+              <span className="rw-bot-row__time" title={fullTime}>
+                {compactTime}
+              </span>
             </span>
             {parentName && (
               <span className="rw-parent-tag" data-testid="bot-parent-badge">
@@ -1090,25 +1125,47 @@ function BotListPanel({
               </span>
             )}
             <span className="rw-bot-row__bottom">
-              <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
+              <span
+                className={cx(
+                  'rw-bot-row__preview',
+                  isActivePreview && 'rw-bot-row__preview--active',
+                )}
+              >
                 {preview}
               </span>
-              {(queuedCount > 0 || (bot.activeTasks?.activeCount ?? 0) > 0 || bot.unread > 0) && (
+              {hasBadges && (
                 <span className="rw-bot-row__badges">
-                  {(bot.activeTasks?.activeCount ?? 0) > 0 && (
+                  {activeTasksCount > 0 && (
                     <span
                       className={cx(
                         'rw-tasks-badge',
                         !bot.busy && 'rw-tasks-badge--waiting',
                       )}
                       data-testid="bot-active-tasks-badge"
-                      data-active-tasks={String(bot.activeTasks!.activeCount)}
+                      data-active-tasks={String(activeTasksCount)}
                       data-idle-waiting={!bot.busy ? 'true' : 'false'}
                       title={formatBotActiveTasksTooltip(bot.activeTasks)}
                       aria-label={formatBotActiveTasksTooltip(bot.activeTasks)}
                     >
-                      <Hourglass className="rw-icon-xs" aria-hidden />
-                      <span>{bot.activeTasks!.activeCount > 99 ? '99+' : bot.activeTasks!.activeCount}</span>
+                      <Hourglass className="rw-icon-2xs" aria-hidden />
+                      <span>{activeTasksCount > 99 ? '99+' : activeTasksCount}</span>
+                    </span>
+                  )}
+                  {channelSubBotCount > 0 && (
+                    <span
+                      className={cx(
+                        'rw-bot-row__channel-pill',
+                        channelActiveSubBotCount > 0 && 'rw-bot-row__channel-pill--active',
+                      )}
+                      data-testid="bot-row-channel-indicator"
+                      title={
+                        channelActiveSubBotCount > 0
+                          ? `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'} (${channelActiveSubBotCount} active)`
+                          : `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'}`
+                      }
+                    >
+                      <Radio className="rw-icon-2xs" aria-hidden />
+                      <span>{channelSubBotCount}</span>
                     </span>
                   )}
                   {queuedCount > 0 && (
@@ -1127,7 +1184,7 @@ function BotListPanel({
                       }
                       aria-label={`${queuedCount} queued`}
                     >
-                      <Clock className="rw-icon-xs" aria-hidden />
+                      <Clock className="rw-icon-2xs" aria-hidden />
                       <span>{queuedCount > 99 ? '99+' : queuedCount}</span>
                     </span>
                   )}
@@ -1142,95 +1199,21 @@ function BotListPanel({
           </span>
         </button>
         {showRowActions && (
-          <div className="rw-bot-row__actions">
-            {!isSubBot && (
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label={`Open channel for ${bot.name}`}
-                title={
-                  channelSubBotCount > 0
-                    ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
-                    : 'Channel & Sub-bots'
-                }
-                data-testid="bot-row-channel-btn"
-                onClick={() => void openBot(bot.id, { subView: 'channel' })}
-              >
-                <Radio className="rw-icon" aria-hidden />
-              </button>
-            )}
-            {bot.unread > 0 && (
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label={`Mark ${bot.name} as read`}
-                title="Mark read"
-                data-testid="bot-row-read-btn"
-                onClick={() => void markRead(bot.id)}
-              >
-                <CheckCheck className="rw-icon" aria-hidden />
-              </button>
-            )}
-            {!isSubBot && (
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label={`Move ${bot.name} to section`}
-                title="Move to section"
-                disabled={Boolean(degraded)}
-                data-testid="bot-row-move-section-btn"
-                onClick={() => onMoveBotToSection(bot)}
-              >
-                <FolderInput className="rw-icon" aria-hidden />
-              </button>
-            )}
-            {!isSubBot && (
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
-                title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
-                disabled={Boolean(degraded)}
-                data-testid="bot-row-pin-btn"
-                onClick={() => void setBotPinned(bot.id, !bot.pinned)}
-              >
-                {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
-              </button>
-            )}
-            <button
-              type="button"
-              className="rw-icon-btn"
-              aria-label={`New conversation for ${bot.name}`}
-              title="New conversation"
-              disabled={Boolean(degraded) || bot.busy || bot.compacting || Boolean(bot.cliManualControl)}
-              data-testid="bot-row-new-conversation-btn"
-              onClick={() => onNewConversation(bot)}
-            >
-              <RotateCcw className="rw-icon" aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rw-icon-btn"
-              aria-label={`Edit ${bot.name}`}
-              title="Edit bot"
-              disabled={Boolean(degraded)}
-              data-testid="bot-row-edit-btn"
-              onClick={() => onEditBot(bot)}
-            >
-              <Pencil className="rw-icon" aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rw-icon-btn rw-icon-btn--danger"
-              aria-label={`Delete ${bot.name}`}
-              title="Delete bot"
-              disabled={Boolean(degraded)}
-              data-testid="bot-row-delete-btn"
-              onClick={() => onDeleteBot(bot)}
-            >
-              <Trash2 className="rw-icon" aria-hidden />
-            </button>
-          </div>
+          <button
+            type="button"
+            className={cx('rw-icon-btn rw-bot-row__menu-btn', isMenuOpen && 'rw-icon-btn--active')}
+            aria-label={`Actions for ${bot.name}`}
+            aria-haspopup="menu"
+            aria-expanded={isMenuOpen}
+            title={`Actions for ${bot.name}`}
+            data-testid="bot-row-menu-btn"
+            onClick={(event) => {
+              botMenuTriggerRef.current = event.currentTarget
+              setBotMenuTargetId(bot.id)
+            }}
+          >
+            <Ellipsis className="rw-icon" aria-hidden />
+          </button>
         )}
       </li>
     )
@@ -1246,103 +1229,56 @@ function BotListPanel({
 
   return (
     <aside ref={sidebarRef} className="rw-sidebar" data-testid="remote-bot-list-view">
-      <header className="rw-topbar">
+      <header className="rw-topbar rw-topbar--sidebar">
         <div className="rw-topbar__brand">
           <BotMessageSquare className="rw-icon" aria-hidden />
-          <span className="rw-topbar__title">Bots</span>
-          <span className="rw-topbar__profile" data-testid="remote-profile-name">
-            {profileName}
+          <span className="rw-topbar__title" data-testid="remote-sidebar-title">
+            Bots
           </span>
         </div>
         <div className="rw-topbar__actions">
           <button
             type="button"
-            className={cx('rw-icon-btn', skillLibraryOpen && 'rw-icon-btn--active')}
-            aria-label="Skill Library"
-            aria-pressed={skillLibraryOpen}
-            title="Skill Library"
-            data-testid="bots-open-skill-library"
-            onClick={() => useRemoteBots.getState().openSkillLibrary(null)}
-          >
-            <BookMarked className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="rw-icon-btn"
-            aria-label="New section"
-            title="New section"
-            disabled={Boolean(degraded)}
-            data-testid="bot-new-section"
-            onClick={() => void handleCreateSection()}
-          >
-            <FolderPlus className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="rw-btn rw-btn--primary rw-btn--sm"
+            className="rw-btn rw-btn--primary rw-btn--sm rw-topbar__new-btn"
             aria-label="New bot"
+            title="New bot"
             disabled={Boolean(degraded)}
             data-testid="bots-new"
             onClick={onNewBot}
           >
             <Plus className="rw-icon" aria-hidden />
-            <span>New</span>
+            <span className="rw-topbar__new-label">New</span>
           </button>
-          {canInstall && (
+          <span className="rw-topbar__menu-wrap">
             <button
+              ref={workspaceMenuTriggerRef}
               type="button"
-              className="rw-icon-btn"
-              aria-label="Install app"
-              title="Install app"
-              data-testid="remote-install-btn"
-              onClick={() => void triggerInstall()}
+              className={cx(
+                'rw-icon-btn rw-topbar__menu-btn',
+                workspaceMenuOpen && 'rw-icon-btn--active',
+              )}
+              aria-label={
+                hasWorkspaceIndicator
+                  ? 'Workspace & App menu (active settings)'
+                  : 'Workspace & App menu'
+              }
+              aria-haspopup="menu"
+              aria-expanded={workspaceMenuOpen}
+              title="Workspace & App"
+              data-testid="remote-workspace-menu-toggle"
+              data-has-indicator={hasWorkspaceIndicator ? 'true' : 'false'}
+              onClick={() => setWorkspaceMenuOpen((prev) => !prev)}
             >
-              <Download className="rw-icon" aria-hidden />
+              <EllipsisVertical className="rw-icon" aria-hidden />
             </button>
-          )}
-          <button
-            type="button"
-            className={cx('rw-icon-btn', (pushDeviceActive || pushSheetOpen) && 'rw-icon-btn--active')}
-            aria-label={pushDeviceActive ? 'Notifications on this device (enabled)' : 'Notifications on this device'}
-            aria-expanded={pushSheetOpen}
-            title={pushDeviceActive ? 'Notifications enabled on this device' : 'Notifications on this device'}
-            data-testid="remote-push-toggle"
-            data-push-enabled={pushDeviceActive ? 'true' : 'false'}
-            onClick={onOpenPush}
-          >
-            {pushDeviceActive ? <BellRing className="rw-icon" aria-hidden /> : <Bell className="rw-icon" aria-hidden />}
-          </button>
-          <button
-            type="button"
-            className={cx('rw-icon-btn', (!isDefaultZoom(zoomPercent) || zoomSheetOpen) && 'rw-icon-btn--active')}
-            aria-label={zoomLabel}
-            aria-expanded={zoomSheetOpen}
-            title={zoomLabel}
-            data-testid="remote-zoom-toggle"
-            onClick={onOpenZoom}
-          >
-            <ZoomIn className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="rw-icon-btn"
-            aria-label={effectiveTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            title={effectiveTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            data-testid="remote-theme-toggle"
-            onClick={toggleTheme}
-          >
-            {effectiveTheme === 'dark' ? <Sun className="rw-icon" aria-hidden /> : <Moon className="rw-icon" aria-hidden />}
-          </button>
-          <button
-            type="button"
-            className="rw-icon-btn"
-            aria-label="Sign out"
-            title="Sign out"
-            data-testid="remote-logout"
-            onClick={() => void logout()}
-          >
-            <LogOut className="rw-icon" aria-hidden />
-          </button>
+            {hasWorkspaceIndicator && (
+              <span
+                className="rw-topbar__menu-dot"
+                data-testid="remote-workspace-menu-indicator"
+                aria-hidden
+              />
+            )}
+          </span>
         </div>
       </header>
 
@@ -1387,6 +1323,7 @@ function BotListPanel({
               const isRenaming = isCustom && renamingGroupId === section.id
               const listDomId = `rw-bot-group-list-${section.id}`
               const isDropTarget = dropTargetSectionId === section.id
+              const isGroupMenuOpen = groupMenuTargetId === section.id
               const dropPlacement = groupDropIndicator?.groupId === section.id ? groupDropIndicator.placement : null
 
               return (
@@ -1395,6 +1332,7 @@ function BotListPanel({
                   className={cx(
                     'rw-bot-group',
                     section.collapsed && 'rw-bot-group--collapsed',
+                    isGroupMenuOpen && 'rw-bot-group--menu-open',
                     isDropTarget && 'rw-bot-group--drop-target',
                     dropPlacement === 'before' && 'rw-bot-group--drop-before',
                     dropPlacement === 'after' && 'rw-bot-group--drop-after',
@@ -1416,31 +1354,6 @@ function BotListPanel({
                   onDrop={(event) => void handleSectionDrop(event, section)}
                 >
                   <div className="rw-bot-group__header" data-testid="bot-group-header">
-                    {isCustom && (
-                      <span
-                        className="rw-bot-group__drag-handle"
-                        data-testid="bot-group-drag-handle"
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`Reorder section ${section.name}`}
-                        title="Drag to reorder section"
-                        draggable={!degraded && !isRenaming}
-                        onDragStart={(event) => handleGroupDragStart(event, section.group!)}
-                        onDragEnd={clearDragState}
-                        onKeyDown={(event) => {
-                          if (degraded) return
-                          if (event.key === 'ArrowUp' && customIndex > 0) {
-                            event.preventDefault()
-                            void handleMoveGroup(section.id, 'up')
-                          } else if (event.key === 'ArrowDown' && customIndex < customSections.length - 1) {
-                            event.preventDefault()
-                            void handleMoveGroup(section.id, 'down')
-                          }
-                        }}
-                      >
-                        <GripVertical className="rw-icon-xs" aria-hidden />
-                      </span>
-                    )}
                     {isRenaming && section.group ? (
                       <div className="rw-bot-group__rename-wrap">
                         <input
@@ -1480,12 +1393,12 @@ function BotListPanel({
                         ) : (
                           <ChevronDown className="rw-icon-xs rw-bot-group__chevron" aria-hidden />
                         )}
-                        {section.builtin === BUILTIN_BOT_GROUP_PINNED && (
-                          <Pin className="rw-icon-xs rw-pin-icon" aria-hidden />
-                        )}
                         <span className="rw-bot-group__name" data-testid="bot-group-name">
                           {section.name}
                         </span>
+                        {section.builtin === BUILTIN_BOT_GROUP_PINNED && (
+                          <Pin className="rw-icon-2xs rw-pin-icon" aria-hidden />
+                        )}
                         <span className="rw-bot-group__count" data-testid="bot-group-count">
                           {section.totalBotCount}
                         </span>
@@ -1521,14 +1434,45 @@ function BotListPanel({
 
                     {isCustom && !isRenaming && (
                       <div className="rw-bot-group__actions">
+                        <span
+                          className="rw-bot-group__drag-handle"
+                          data-testid="bot-group-drag-handle"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Reorder section ${section.name}`}
+                          title="Drag or press Up/Down arrows to reorder section"
+                          draggable={!degraded && !isRenaming}
+                          onDragStart={(event) => handleGroupDragStart(event, section.group!)}
+                          onDragEnd={clearDragState}
+                          onKeyDown={(event) => {
+                            if (degraded) return
+                            if (event.key === 'ArrowUp' && customIndex > 0) {
+                              event.preventDefault()
+                              void handleMoveGroup(section.id, 'up')
+                            } else if (event.key === 'ArrowDown' && customIndex < customSections.length - 1) {
+                              event.preventDefault()
+                              void handleMoveGroup(section.id, 'down')
+                            }
+                          }}
+                        >
+                          <GripVertical className="rw-icon-xs" aria-hidden />
+                        </span>
                         <button
                           type="button"
-                          className="rw-icon-btn rw-bot-group__action-btn"
+                          className={cx(
+                            'rw-icon-btn rw-bot-group__action-btn',
+                            isGroupMenuOpen && 'rw-icon-btn--active',
+                          )}
                           aria-label={`Section actions for ${section.name}`}
+                          aria-haspopup="menu"
+                          aria-expanded={isGroupMenuOpen}
                           title="Section actions"
                           disabled={Boolean(degraded)}
                           data-testid="bot-group-menu"
-                          onClick={() => setGroupMenuTargetId(section.id)}
+                          onClick={(event) => {
+                            groupMenuTriggerRef.current = event.currentTarget
+                            setGroupMenuTargetId(section.id)
+                          }}
                         >
                           <EllipsisVertical className="rw-icon-xs" aria-hidden />
                         </button>
@@ -1547,7 +1491,11 @@ function BotListPanel({
                       ) : (
                         <ul className="rw-bot-list rw-bot-group__list">
                           {section.rows.map((row) =>
-                            renderBotRow(row.bot, { depth: row.depth, parentName: row.parentName }),
+                            renderBotRow(row.bot, {
+                              depth: row.depth,
+                              parentName: row.parentName,
+                              inPinnedSection: section.kind === 'pinned',
+                            }),
                           )}
                         </ul>
                       )}
@@ -1560,144 +1508,38 @@ function BotListPanel({
         )}
       </div>
 
+      {workspaceMenuOpen && (
+        <WorkspaceAppMenu
+          profileName={profileName}
+          skillLibraryOpen={skillLibraryOpen}
+          degraded={Boolean(degraded)}
+          pushDeviceActive={pushDeviceActive}
+          effectiveTheme={effectiveTheme}
+          canInstall={canInstall}
+          onOpenSkillLibrary={() => useRemoteBots.getState().openSkillLibrary(null)}
+          onCreateSection={() => void handleCreateSection()}
+          onOpenPush={onOpenPush}
+          onToggleTheme={toggleTheme}
+          onInstall={() => void triggerInstall()}
+          onLogout={() => void logout()}
+          onClose={closeWorkspaceMenu}
+        />
+      )}
+
       {botMenuTarget && (
-        <div
-          className="rw-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Actions for ${botMenuTarget.name}`}
-          data-testid="bot-row-context-menu"
-          onClick={() => setBotMenuTargetId(null)}
-        >
-          <div className="rw-sheet rw-sheet--sm" onClick={(e) => e.stopPropagation()}>
-            <div className="rw-sheet__head">
-              <h2>{botMenuTarget.name}</h2>
-              <button
-                type="button"
-                className="rw-icon-btn"
-                aria-label="Close bot actions"
-                onClick={() => setBotMenuTargetId(null)}
-              >
-                <X className="rw-icon" aria-hidden />
-              </button>
-            </div>
-            <div className="rw-sheet__body rw-menu-list">
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-context-open"
-                onClick={() => {
-                  const targetId = botMenuTarget.id
-                  setBotMenuTargetId(null)
-                  void openBot(targetId)
-                }}
-              >
-                <BotMessageSquare className="rw-icon" aria-hidden />
-                <span>Open chat</span>
-              </button>
-              {botMenuTarget.parentBotId === null && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  data-testid="bot-context-channel"
-                  onClick={() => {
-                    const targetId = botMenuTarget.id
-                    setBotMenuTargetId(null)
-                    void openBot(targetId, { subView: 'channel' })
-                  }}
-                >
-                  <Radio className="rw-icon" aria-hidden />
-                  <span>
-                    Channel &amp; Sub-bots
-                    {(botMenuTarget.channel?.subBotCount ?? 0) > 0
-                      ? ` (${botMenuTarget.channel!.subBotCount})`
-                      : ''}
-                  </span>
-                </button>
-              )}
-              {botMenuTarget.parentBotId === null && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={Boolean(degraded)}
-                  data-testid="bot-context-pin"
-                  onClick={() => {
-                    const target = botMenuTarget
-                    setBotMenuTargetId(null)
-                    void setBotPinned(target.id, !target.pinned)
-                  }}
-                >
-                  {botMenuTarget.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
-                  <span>{botMenuTarget.pinned ? 'Unpin from top' : 'Pin to top'}</span>
-                </button>
-              )}
-              {botMenuTarget.parentBotId === null && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={Boolean(degraded)}
-                  data-testid="bot-context-move-section"
-                  onClick={() => {
-                    const target = botMenuTarget
-                    setBotMenuTargetId(null)
-                    onMoveBotToSection(target)
-                  }}
-                >
-                  <FolderInput className="rw-icon" aria-hidden />
-                  <span>Move to section…</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="rw-menu-item rw-menu-item--danger"
-                disabled={
-                  Boolean(degraded) ||
-                  botMenuTarget.busy ||
-                  botMenuTarget.compacting ||
-                  Boolean(botMenuTarget.cliManualControl)
-                }
-                data-testid="bot-context-new-conversation"
-                onClick={() => {
-                  const target = botMenuTarget
-                  setBotMenuTargetId(null)
-                  onNewConversation(target)
-                }}
-              >
-                <RotateCcw className="rw-icon" aria-hidden />
-                <span>New conversation…</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                disabled={Boolean(degraded)}
-                data-testid="bot-context-edit"
-                onClick={() => {
-                  const target = botMenuTarget
-                  setBotMenuTargetId(null)
-                  onEditBot(target)
-                }}
-              >
-                <Pencil className="rw-icon" aria-hidden />
-                <span>Edit bot…</span>
-              </button>
-              <hr className="rw-menu-sep" />
-              <button
-                type="button"
-                className="rw-menu-item rw-menu-item--danger"
-                disabled={Boolean(degraded)}
-                data-testid="bot-context-delete"
-                onClick={() => {
-                  const target = botMenuTarget
-                  setBotMenuTargetId(null)
-                  onDeleteBot(target)
-                }}
-              >
-                <Trash2 className="rw-icon" aria-hidden />
-                <span>Delete bot…</span>
-              </button>
-            </div>
-          </div>
-        </div>
+        <BotRowActionMenu
+          bot={botMenuTarget}
+          degraded={Boolean(degraded)}
+          onOpenChat={(targetId) => void openBot(targetId)}
+          onOpenChannel={(targetId) => void openBot(targetId, { subView: 'channel' })}
+          onMarkRead={(targetId) => void markRead(targetId)}
+          onTogglePin={(target) => void setBotPinned(target.id, !target.pinned)}
+          onMoveToSection={onMoveBotToSection}
+          onEdit={onEditBot}
+          onNewConversation={onNewConversation}
+          onDelete={onDeleteBot}
+          onClose={closeBotMenu}
+        />
       )}
 
       {groupMenuSection && groupMenuSection.group && (
@@ -1707,70 +1549,79 @@ function BotListPanel({
           aria-modal="true"
           aria-label={`Section actions for ${groupMenuSection.name}`}
           data-testid="bot-group-sheet"
-          onClick={() => setGroupMenuTargetId(null)}
+          onClick={() => closeGroupMenu({ restoreFocus: true })}
         >
-          <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={groupSheetRef}
+            className="rw-sheet rw-sheet--sm"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="rw-sheet__head">
               <h2>{groupMenuSection.name}</h2>
               <button
                 type="button"
                 className="rw-icon-btn"
                 aria-label="Close section actions"
-                onClick={() => setGroupMenuTargetId(null)}
+                onClick={() => closeGroupMenu({ restoreFocus: true })}
               >
                 <X className="rw-icon" aria-hidden />
               </button>
             </div>
-            <div className="rw-sheet__body rw-menu-list">
+            <div className="rw-sheet__body rw-menu-list" role="menu" aria-label={`Section actions for ${groupMenuSection.name}`}>
               <button
                 type="button"
+                role="menuitem"
                 className="rw-menu-item"
                 data-testid="bot-group-action-rename"
                 onClick={() => beginInlineRename(groupMenuSection.group!)}
               >
                 <Pencil className="rw-icon" aria-hidden />
-                <span>Rename section</span>
+                <span className="rw-menu-item__label">Rename section</span>
               </button>
               <button
                 type="button"
+                role="menuitem"
                 className="rw-menu-item"
                 disabled={groupMenuIndex <= 0}
                 data-testid="bot-group-move-up"
                 onClick={() => {
-                  setGroupMenuTargetId(null)
+                  closeGroupMenu({ restoreFocus: true })
                   void handleMoveGroup(groupMenuSection.id, 'up')
                 }}
               >
                 <ArrowUp className="rw-icon" aria-hidden />
-                <span>Move up</span>
+                <span className="rw-menu-item__label">Move up</span>
               </button>
               <button
                 type="button"
+                role="menuitem"
                 className="rw-menu-item"
                 disabled={groupMenuIndex >= customSections.length - 1}
                 data-testid="bot-group-move-down"
                 onClick={() => {
-                  setGroupMenuTargetId(null)
+                  closeGroupMenu({ restoreFocus: true })
                   void handleMoveGroup(groupMenuSection.id, 'down')
                 }}
               >
                 <ArrowDown className="rw-icon" aria-hidden />
-                <span>Move down</span>
+                <span className="rw-menu-item__label">Move down</span>
               </button>
               <hr className="rw-menu-sep" />
               <button
                 type="button"
+                role="menuitem"
                 className="rw-menu-item rw-menu-item--danger"
                 data-testid="bot-group-action-delete"
                 onClick={() => {
                   const targetGroup = groupMenuSection.group!
                   const count = Math.max(groupMenuSection.assignedCount, groupMenuSection.totalBotCount)
-                  setGroupMenuTargetId(null)
+                  closeGroupMenu({ restoreFocus: false })
                   onRequestDeleteGroup(targetGroup, count)
                 }}
               >
                 <Trash2 className="rw-icon" aria-hidden />
-                <span>Delete section…</span>
+                <span className="rw-menu-item__label">Delete section…</span>
               </button>
             </div>
           </div>
@@ -4002,7 +3853,6 @@ export function App() {
   const [moveBotTargetId, setMoveBotTargetId] = useState<string | null>(null)
   const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
-  const [zoomSheetOpen, setZoomSheetOpen] = useState(false)
   const [pushSheetOpen, setPushSheetOpen] = useState(false)
   const [pushDeviceActive, setPushDeviceActive] = useState(false)
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>(() => readStoredSidebarWidth())
@@ -4040,7 +3890,6 @@ export function App() {
     if (authStatus !== 'authenticated') {
       sidebarDragRef.current = null
       setIsResizingSidebar(false)
-      setZoomSheetOpen(false)
       setPushSheetOpen(false)
       setPushDeviceActive(false)
       setMoveBotTargetId(null)
@@ -4305,10 +4154,7 @@ export function App() {
           <BotListPanel
             sidebarRef={sidebarRef}
             showRowActions={isDesktopSplitPane}
-            zoomSheetOpen={zoomSheetOpen}
-            pushSheetOpen={pushSheetOpen}
             pushDeviceActive={pushDeviceActive}
-            onOpenZoom={() => setZoomSheetOpen(true)}
             onOpenPush={() => setPushSheetOpen(true)}
             onNewBot={() => setBotDialog({ mode: 'create' })}
             onNewConversation={requestNewConversation}
@@ -4415,8 +4261,6 @@ export function App() {
           onConfirm={confirmState.onConfirm}
         />
       )}
-
-      {zoomSheetOpen && <DisplayZoomSheet onClose={() => setZoomSheetOpen(false)} />}
 
       {pushSheetOpen && (
         <PushNotificationSheet

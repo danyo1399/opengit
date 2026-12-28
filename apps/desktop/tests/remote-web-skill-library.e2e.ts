@@ -124,7 +124,8 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
       await page.getByTestId('remote-login-submit').click()
       await page.getByTestId('remote-app-shell').waitFor({ timeout: 15_000 })
 
-      // Open Skill Library from top bar.
+      // Open Skill Library from the Workspace & App menu.
+      await page.getByTestId('remote-workspace-menu-toggle').click()
       await page.getByTestId('bots-open-skill-library').click()
       await page.getByTestId('skill-library-view').waitFor()
 

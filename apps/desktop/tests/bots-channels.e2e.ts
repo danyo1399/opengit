@@ -489,7 +489,9 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
 
     // Root bot delete confirmation in Remote Web explicitly states that 2 sub-bots will be deleted.
     const row = page.locator(`[data-testid="bot-row"][data-bot-id="${owner.id}"]`)
-    await row.getByTestId('bot-row-delete-btn').click()
+    await row.getByTestId('bot-row-menu-btn').click()
+    await page.getByTestId('bot-row-context-menu').waitFor()
+    await page.getByTestId('bot-context-delete').click()
     const dialog = page.getByTestId('confirm-dialog')
     await dialog.waitFor()
     expect(await dialog.textContent()).toContain('2 sub-bots')

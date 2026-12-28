@@ -472,9 +472,7 @@ parity (including live SSE updates, customizable bot avatars (color palette, cur
 touch-friendly section and move-to-section sheets synchronized live with desktop,
 approvals, queueing, attachments,
 knowledge, scheduled routines (list with profile timezone/schedule display, accessible enable/pause toggle, Run now, confirmed delete, live SSE updates, and collapsed thinking-style routine trigger blocks hidden in simplified view), read-only bot-owned workflows (lazy-loaded list/detail/code/linked actions/recent runs/step timelines with live `bots:workflows` SSE updates, strict bot-ownership scoping excluding system/workspace/other-bot workflows, local-path sanitization, HTTP `405` rejection for mutations, and zero mutation controls or inline styles), and message pinning/search), mobile-first responsive navigation
-(with full-width tappable mobile Bots list rows free of right-side row action
-buttons, Pin/Unpin, Move to section, Edit, Delete, and Mark-as-read parity in
-the open bot's overflow menu, and desktop split-pane row actions preserved)
+(with a focused Option A Bots sidebar header containing `Bots`, responsive `+ New`, and a single **Workspace & App** menu housing profile identity, Skill Library, New section, inline Display Zoom, Notifications on this device with On/Off state, Theme toggle, conditional Install app, and Sign out; clean 2-line bot rows with strict overflow containment, compact relative timestamps, compact CLI indicators, a line-2 badge rail for active tasks/channel sub-bots/queued/unread counts, omitted redundant pin icons inside the Pinned section, aligned built-in and custom section headers, explicit `:focus-visible` outlines, `aria-current="page"`, full-width tappable mobile rows omitting per-row buttons with Pin/Unpin, Move to section, Edit, Delete, and Mark-as-read parity in the open bot's overflow menu, and a single hover/focus/touch-visible desktop `⋯` row trigger sharing the unified labeled right-click menu)
 with deep-linkable `/b/:botId` routes, installable standalone PWA support
 (complete `manifest.webmanifest` served as `application/manifest+json;
 charset=utf-8`, 192×192 / 512×512 / maskable 512×512 / 180×180 Apple touch
@@ -515,6 +513,7 @@ Covered by `apps/desktop/tests/remote-web-server.unit.ts`,
 `apps/desktop/tests/web-push.unit.ts`,
 `apps/desktop/tests/remote-web-pwa.unit.ts`,
 `apps/desktop/tests/remote-web-sidebar-width.unit.ts`,
+`apps/desktop/tests/remote-web-sidebar-redesign.unit.ts`,
 `apps/desktop/tests/remote-web-display-zoom.unit.ts`,
 `apps/desktop/tests/remote-web-mobile-composer.unit.ts`,
 `apps/desktop/tests/remote-web-inbox.e2e.ts` (durable per-bot inbox queued dock
@@ -541,7 +540,8 @@ cached loading of Pins/Attachments/Knowledge/Routines including transient error
 and Retry recovery, and zero CSP violations on mobile and desktop viewports),
 `apps/desktop/tests/remote-web-routines.e2e.ts`,
 `apps/desktop/tests/remote-web-workflows.e2e.ts`,
-`apps/desktop/tests/remote-web-push.e2e.ts`, and
+`apps/desktop/tests/remote-web-push.e2e.ts`,
+`apps/desktop/tests/remote-web-sidebar-redesign.e2e.ts` (Option A Bots sidebar header, Workspace & App menu, clean 2-line rows, unified `⋯`/right-click row menu, aligned section headers, `220/320/560px` × `80/100/150%` width/zoom matrix with zero overlaps or overflow, mobile/tablet/desktop ergonomics, focus/ARIA/tab-stop checks, live SSE badge updates, degraded guards, and zero CSP violations), and
 `apps/desktop/tests/remote-web.e2e.ts`.
 
 ## Agent workflows

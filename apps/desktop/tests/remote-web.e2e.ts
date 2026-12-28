@@ -306,6 +306,7 @@ describe('Remote Access: mobile web interface E2E', () => {
 
       // Mobile list rows omit right-side row action buttons; Beta is pinned above Alpha
       expect(await webPage.locator('.rw-bot-row__actions').count()).toBe(0)
+      expect(await webPage.getByTestId('bot-row-menu-btn').count()).toBe(0)
       expect(await webPage.getByTestId('bot-row-pin-btn').count()).toBe(0)
       await expect.poll(() => webPage.getByTestId('bot-row').first().getAttribute('data-bot-id')).toBe(betaId)
 
@@ -437,15 +438,17 @@ describe('Remote Access: mobile web interface E2E', () => {
       await deskWeb.getByTestId('remote-login-submit').click()
       await expect.poll(() => deskWeb.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
       await deskWeb.locator(`[data-testid="bot-row"][data-bot-id="${alphaId}"] .rw-bot-row__btn`).click()
-      // Both list and chat visible side-by-side at 1280px, and desktop row action buttons remain visible
+      // Both list and chat visible side-by-side at 1280px, and desktop row uses single overflow menu button (no permanent inline row buttons)
       expect(await deskWeb.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
       expect(await deskWeb.getByTestId('remote-bot-chat-view').isVisible()).toBe(true)
       expect(
-        await deskWeb.locator(`[data-testid="bot-row"][data-bot-id="${alphaId}"]`).getByTestId('bot-row-pin-btn').isVisible(),
-      ).toBe(true)
+        await deskWeb.locator(`[data-testid="bot-row"][data-bot-id="${alphaId}"]`).getByTestId('bot-row-menu-btn').count(),
+      ).toBe(1)
+      expect(await deskWeb.locator('.rw-bot-row__actions').count()).toBe(0)
       await deskWeb.getByTestId('remote-bot-chat-view').focus()
       await deskWeb.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f')
       await expect.poll(() => deskWeb.getByTestId('bot-search-input').isVisible()).toBe(true)
+      await deskWeb.getByTestId('remote-workspace-menu-toggle').click()
       await deskWeb.getByTestId('remote-logout').click()
       await expect.poll(() => deskWeb.getByTestId('remote-login-screen').isVisible()).toBe(true)
 
@@ -2504,6 +2507,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(afterReload.stored).toBe('460')
 
         // Survives logout and login in the same browser profile.
+        await page.getByTestId('remote-workspace-menu-toggle').click()
         await page.getByTestId('remote-logout').click()
         await expect.poll(() => page.getByTestId('remote-login-screen').isVisible()).toBe(true)
         await page.getByTestId('remote-login-key').fill(apiKey)
@@ -2990,9 +2994,9 @@ describe('Remote Access: mobile web interface E2E', () => {
           expect(base.computedZoom).toBeCloseTo(1, 2)
           expect(base.docScrollWidth).toBeLessThanOrEqual(base.docClientWidth)
 
-          // 1. Open zoom control from Bots list view (without opening a bot)
-          await page.getByTestId('remote-zoom-toggle').click()
-          await expect.poll(() => page.getByTestId('remote-zoom-sheet').isVisible()).toBe(true)
+          // 1. Open zoom control from Bots list Workspace & App menu (without opening a bot)
+          await page.getByTestId('remote-workspace-menu-toggle').click()
+          await expect.poll(() => page.getByTestId('remote-workspace-menu').isVisible()).toBe(true)
           expect(await page.getByTestId('remote-zoom-value').textContent()).toBe('100%')
           expect(await page.getByTestId('remote-zoom-reset').isDisabled()).toBe(true)
 
@@ -3010,15 +3014,17 @@ describe('Remote Access: mobile web interface E2E', () => {
 
           // Close via Escape; reopen and close via backdrop click
           await page.keyboard.press('Escape')
-          await expect.poll(() => page.getByTestId('remote-zoom-sheet').count()).toBe(0)
-          await page.getByTestId('remote-zoom-toggle').click()
-          await expect.poll(() => page.getByTestId('remote-zoom-sheet').isVisible()).toBe(true)
-          await page.getByTestId('remote-zoom-sheet').click({ position: { x: 4, y: 4 } })
-          await expect.poll(() => page.getByTestId('remote-zoom-sheet').count()).toBe(0)
+          await expect.poll(() => page.getByTestId('remote-workspace-menu').count()).toBe(0)
+          await page.getByTestId('remote-workspace-menu-toggle').click()
+          await expect.poll(() => page.getByTestId('remote-workspace-menu').isVisible()).toBe(true)
+          await page.getByTestId('remote-workspace-menu').click({ position: { x: 4, y: 4 } })
+          await expect.poll(() => page.getByTestId('remote-workspace-menu').count()).toBe(0)
 
           // Theme toggle remains independent from zoom
           const themeBefore = (await readZoomState()).theme
+          await page.getByTestId('remote-workspace-menu-toggle').click()
           await page.getByTestId('remote-theme-toggle').click()
+          await expect.poll(() => page.getByTestId('remote-workspace-menu').count()).toBe(0)
           const afterTheme = await readZoomState()
           expect(afterTheme.theme).not.toBe(themeBefore)
           expect(afterTheme.dataZoom).toBe('120')
@@ -3689,19 +3695,22 @@ describe('Remote Access: mobile web interface E2E', () => {
           window.dispatchEvent(evt)
         })
 
-        // Available in chat overflow menu AND list topbar
+        // Available in chat overflow menu AND list Workspace & App menu
         await page.getByTestId('bot-menu').click()
         await expect.poll(() => page.getByTestId('bot-menu-install').isVisible()).toBe(true)
         await page.keyboard.press('Escape')
         await page.getByTestId('bot-back').click()
+        await page.getByTestId('remote-workspace-menu-toggle').click()
         await expect.poll(() => page.getByTestId('remote-install-btn').isVisible()).toBe(true)
 
-        // Clicking Install triggers prompt() and hides the button; appinstalled keeps it hidden
+        // Clicking Install triggers prompt() and hides the item; appinstalled keeps it hidden
         await page.getByTestId('remote-install-btn').click()
-        await expect.poll(() => page.getByTestId('remote-install-btn').count()).toBe(0)
+        await expect.poll(() => page.getByTestId('remote-workspace-menu').count()).toBe(0)
         expect(await page.evaluate(() => (window as unknown as { __installPromptCalled?: number }).__installPromptCalled)).toBe(1)
         await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')))
+        await page.getByTestId('remote-workspace-menu-toggle').click()
         expect(await page.getByTestId('remote-install-btn').count()).toBe(0)
+        await page.keyboard.press('Escape')
 
         // 8. Sign-out-all invalidates session and reloads do not serve stale cached API responses
         await server.api.signOutAll()
@@ -3743,7 +3752,9 @@ describe('Remote Access: mobile web interface E2E', () => {
             evt.userChoice = Promise.resolve({ outcome: 'dismissed', platform: 'web' })
             window.dispatchEvent(evt)
           })
+          await standalonePage.getByTestId('remote-workspace-menu-toggle').click()
           expect(await standalonePage.getByTestId('remote-install-btn').count()).toBe(0)
+          await standalonePage.keyboard.press('Escape')
         } finally {
           await standalonePage.close()
         }
@@ -3918,7 +3929,8 @@ describe('Remote Access: mobile web interface E2E', () => {
         expect(await page.getByTestId('bot-row-move-section-btn').count()).toBe(0)
         expect(await page.getByTestId('bot-row-pin-btn').count()).toBe(0)
 
-        // 2. Create first section via New section button and inline rename on mobile viewport
+        // 2. Create first section via Workspace & App menu New section item and inline rename on mobile viewport
+        await page.getByTestId('remote-workspace-menu-toggle').click()
         await page.getByTestId('bot-new-section').click()
         const renameInput = page.getByTestId('bot-group-rename-input')
         await renameInput.waitFor()
@@ -4001,17 +4013,19 @@ describe('Remote Access: mobile web interface E2E', () => {
         await botsMgr.api.setPinned('bot-beta', false)
         await expect.poll(groupNames).toEqual(['Ops', 'Work', 'Ungrouped'])
 
-        // Desktop viewport preserves Move to section button on top-level rows while keeping sub-bots hidden
+        // Desktop viewport exposes Move to section via the unified row overflow menu while keeping sub-bots hidden
         await page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getByTestId('bot-group-collapse').click()
         await expect
           .poll(() => page.locator(`[data-testid="bot-group"][data-group-id="${workGroupId}"]`).getAttribute('data-collapsed'))
           .toBe('false')
-        expect(
-          await page
-            .locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
-            .getByTestId('bot-row-move-section-btn')
-            .isVisible(),
-        ).toBe(true)
+        await page
+          .locator('[data-testid="bot-row"][data-bot-id="bot-alpha"]')
+          .getByTestId('bot-row-menu-btn')
+          .click()
+        await page.getByTestId('bot-row-context-menu').waitFor()
+        expect(await page.getByTestId('bot-context-move-section').isVisible()).toBe(true)
+        await page.keyboard.press('Escape')
+        await expect.poll(() => page.getByTestId('bot-row-context-menu').count()).toBe(0)
         expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-child"]').count()).toBe(0)
 
         // 7. Delete non-empty Work section -> confirms and moves Alpha to Ungrouped without deleting bots (sub-bot remains hidden)
@@ -4526,9 +4540,11 @@ describe('Remote Access: mobile web interface E2E', () => {
         await expect.poll(() => page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
         const pinnedSection = page.locator('[data-testid="bot-group"][data-builtin-group="pinned"]')
         expect(await pinnedSection.isVisible()).toBe(true)
-        expect(
-          await pinnedSection.locator('[data-testid="bot-row"][data-bot-id="bot-long"]').getByTestId('bot-pin-indicator').isVisible(),
-        ).toBe(true)
+        const pinnedLongRow = pinnedSection.locator('[data-testid="bot-row"][data-bot-id="bot-long"]')
+        expect(await pinnedLongRow.isVisible()).toBe(true)
+        expect(await pinnedLongRow.getAttribute('data-pinned')).toBe('true')
+        // Redundant pin icon is omitted inside the Pinned section
+        expect(await pinnedLongRow.getByTestId('bot-pin-indicator').count()).toBe(0)
 
         // Unpin from top via menu
         await pinnedSection.locator('[data-testid="bot-row"][data-bot-id="bot-long"] .rw-bot-row__btn').click()
@@ -4593,37 +4609,44 @@ describe('Remote Access: mobile web interface E2E', () => {
         await expect.poll(() => page.getByTestId('remote-bot-list-view').isVisible()).toBe(true)
         await expect.poll(() => page.getByTestId('bot-row').count()).toBe(1)
 
-        // 6. Desktop viewport (>= 768px): split-pane list retains visible, functional row action buttons; sub-bot stays hidden
+        // 6. Desktop viewport (>= 768px): split-pane list uses single row menu button (no permanent inline buttons); sub-bot stays hidden
         await page.setViewportSize({ width: 1280, height: 800 })
         const longDesktopRow = page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]')
 
-        await expect.poll(() => longDesktopRow.getByTestId('bot-row-pin-btn').isVisible()).toBe(true)
-        expect(await longDesktopRow.getByTestId('bot-row-move-section-btn').isVisible()).toBe(true)
-        expect(await longDesktopRow.getByTestId('bot-row-edit-btn').isVisible()).toBe(true)
-        expect(await longDesktopRow.getByTestId('bot-row-delete-btn').isVisible()).toBe(true)
+        expect(await page.locator('.rw-bot-row__actions').count()).toBe(0)
+        for (const testId of rowActionTestIds) {
+          expect(await page.getByTestId(testId).count(), `desktop omits permanent inline ${testId}`).toBe(0)
+        }
+        await expect.poll(() => longDesktopRow.getByTestId('bot-row-menu-btn').count()).toBe(1)
         expect(await page.locator('[data-testid="bot-row"][data-bot-id="bot-sub"]').count()).toBe(0)
 
         // Root delete confirmation explicitly states cascaded sub-bot count before cancelling
-        await longDesktopRow.getByTestId('bot-row-delete-btn').click()
+        await longDesktopRow.getByTestId('bot-row-menu-btn').click()
+        await page.getByTestId('bot-row-context-menu').waitFor()
+        await page.getByTestId('bot-context-delete').click()
         await expect.poll(() => page.getByTestId('confirm-dialog').isVisible()).toBe(true)
         expect(await page.getByTestId('confirm-dialog').textContent()).toContain('1 sub-bot')
         await page.getByTestId('confirm-cancel').click()
         await expect.poll(() => page.getByTestId('confirm-dialog').count()).toBe(0)
 
-        // Exercise desktop row pin & move-to-section buttons
-        await longDesktopRow.getByTestId('bot-row-pin-btn').click()
+        // Exercise desktop row pin & move-to-section via unified row menu
+        await longDesktopRow.getByTestId('bot-row-menu-btn').click()
+        await page.getByTestId('bot-context-pin').click()
         await expect.poll(async () => (await botsMgr.api.list()).bots.find((b) => b.id === 'bot-long')?.pinned).toBe(true)
-        await page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]').getByTestId('bot-row-pin-btn').click()
+        await page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]').getByTestId('bot-row-menu-btn').click()
+        await page.getByTestId('bot-context-pin').click()
         await expect.poll(async () => (await botsMgr.api.list()).bots.find((b) => b.id === 'bot-long')?.pinned).toBe(false)
 
-        await page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]').getByTestId('bot-row-move-section-btn').click()
+        await page.locator('[data-testid="bot-row"][data-bot-id="bot-long"]').getByTestId('bot-row-menu-btn').click()
+        await page.getByTestId('bot-context-move-section').click()
         await expect.poll(() => page.getByTestId('bot-move-section-sheet').isVisible()).toBe(true)
         await page.locator('[data-testid="bot-move-section-option"][data-target-group-id="ungrouped"]').click()
         await expect.poll(async () => (await botsMgr.api.list()).bots.find((b) => b.id === 'bot-long')?.groupId).toBeNull()
 
-        // Resizing back to mobile viewport dynamically removes row action buttons from the DOM
+        // Resizing back to mobile viewport dynamically removes per-row menu button from the DOM
         await page.setViewportSize({ width: 390, height: 844 })
-        await expect.poll(() => page.locator('.rw-bot-row__actions').count()).toBe(0)
+        await expect.poll(() => page.getByTestId('bot-row-menu-btn').count()).toBe(0)
+        expect(await page.locator('.rw-bot-row__actions').count()).toBe(0)
         for (const testId of rowActionTestIds) {
           expect(await page.getByTestId(testId).count(), `mobile resize removes ${testId}`).toBe(0)
         }

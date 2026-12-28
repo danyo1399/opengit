@@ -444,7 +444,10 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
 
     await signInRemoteWeb(mobilePage, url, apiKey)
 
-    // Open Notifications on this device sheet from mobile topbar.
+    // Open Notifications on this device sheet from mobile Workspace & App menu.
+    await mobilePage.getByTestId('remote-workspace-menu-toggle').click()
+    await mobilePage.getByTestId('remote-workspace-menu').waitFor()
+    expect(await mobilePage.getByTestId('remote-push-status').textContent()).toBe('Off')
     await mobilePage.getByTestId('remote-push-toggle').click()
     await mobilePage.getByTestId('remote-push-sheet').waitFor()
     await mobilePage.getByTestId('remote-push-disabled').waitFor()
@@ -505,6 +508,7 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
 
     // Re-enable once more, close sheet, then sign out -> server device removed & browser unsubscribed.
     await mobilePage.getByTestId('remote-push-close').click()
+    await mobilePage.getByTestId('remote-workspace-menu-toggle').click()
     await mobilePage.getByTestId('remote-push-toggle').click()
     await mobilePage.getByTestId('remote-push-disabled').waitFor()
     await mobilePage.getByTestId('remote-push-name-input').fill('Logout Test Phone')
@@ -513,6 +517,8 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     await desktopDevice.waitFor()
     await mobilePage.getByTestId('remote-push-close').click()
 
+    await mobilePage.getByTestId('remote-workspace-menu-toggle').click()
+    expect(await mobilePage.getByTestId('remote-push-status').textContent()).toBe('On')
     await mobilePage.getByTestId('remote-logout').click()
     await mobilePage.getByTestId('remote-login-screen').waitFor()
     await app.page.getByTestId('remote-web-push-devices-empty').waitFor()
@@ -539,6 +545,7 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
         mode: check.mode,
       })
       await signInRemoteWeb(page, url, apiKey)
+      await page.getByTestId('remote-workspace-menu-toggle').click()
       await page.getByTestId('remote-push-toggle').click()
       const unavailable = page.getByTestId('remote-push-unavailable')
       await unavailable.waitFor()
@@ -623,6 +630,7 @@ describe('Remote Web Web Push device subscriptions & notify_user delivery (E2E)'
     await signInRemoteWeb(webPage, url, apiKey)
 
     // Enroll device in Remote Web.
+    await webPage.getByTestId('remote-workspace-menu-toggle').click()
     await webPage.getByTestId('remote-push-toggle').click()
     await webPage.getByTestId('remote-push-name-input').fill('Desktop Chrome')
     await webPage.getByTestId('remote-push-enable').click()
