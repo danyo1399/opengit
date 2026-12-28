@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, promises as fs } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -716,5 +717,217 @@ describe('Bots managed CLI agent lifecycle E2E', () => {
     expect(persisted?.id).toBe(stoppedAgentId)
     expect(persisted?.endedAt).not.toBeNull()
     expect(persisted?.status).toBe('idle')
+  }, 120_000)
+
+  test('stop_cli_agent preserves worktree by default, refuses unsafe cleanup without force (agent stays running), and cleans up merged worktree + local branch while preserving history', async () => {
+    const gitIn = (cwd: string, args: string[]): string =>
+      execFileSync('git', args, {
+        cwd,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      }).trim()
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bot cli-agents stop cleanup e2e\n')
+      f.commit('Initial', '2026-12-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), INTERACTIVE_FAKE_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    const realRepoPath = await fs.realpath(fixture.dir)
+    const repoBase = path.basename(realRepoPath)
+    const stopOnlyWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-stop-only')
+    const cleanupWtPath = path.join(path.dirname(realRepoPath), `${repoBase}.worktrees`, 'feat-stop-cleanup')
+
+    const toolResults: Array<{ step: string; text: string }> = []
+    let stopOnlyAgentId = ''
+    let cleanupAgentId = ''
+    let step = 0
+
+    const ai = await startMultiTurnAi(async (req) => {
+      const toolMsgs = req.messages.filter((m) => m.role === 'tool')
+      const lastTool = toolMsgs.at(-1)?.text ?? ''
+
+      // Turn 1: Start session in worktree -> wait idle -> stop_cli_agent (stop-only default) -> worktree preserved.
+      if (req.lastUser.includes('PHASE_1_STOP_ONLY')) {
+        if (step === 0) {
+          step = 1
+          return {
+            type: 'tool_call',
+            id: 'sc-1',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              agent: 'claude',
+              newBranch: 'feat-stop-only',
+              task: 'Stop only work',
+            },
+          }
+        }
+        if (step === 1) {
+          toolResults.push({ step: 'start_stop_only', text: lastTool })
+          stopOnlyAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
+          step = 2
+          return {
+            type: 'tool_call',
+            id: 'sc-2',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: stopOnlyAgentId, timeoutSeconds: 20 },
+          }
+        }
+        if (step === 2) {
+          toolResults.push({ step: 'wait_stop_only', text: lastTool })
+          step = 3
+          return {
+            type: 'tool_call',
+            id: 'sc-3',
+            name: 'stop_cli_agent',
+            args: { cliAgentId: stopOnlyAgentId },
+          }
+        }
+        toolResults.push({ step: 'stop_only', text: lastTool })
+        return `PHASE_1_DONE:${stopOnlyAgentId}`
+      }
+
+      // Turn 2: Start session in worktree -> wait idle -> unsafe cleanup refused (dirty; agent stays running) ->
+      // merge work cleanly -> stop_cli_agent with removeWorktree: true removes worktree + local branch.
+      if (req.lastUser.includes('PHASE_2_STOP_CLEANUP')) {
+        if (step === 3) {
+          step = 4
+          return {
+            type: 'tool_call',
+            id: 'sc-4',
+            name: 'start_cli_agent',
+            args: {
+              repoPath: realRepoPath,
+              agent: 'claude',
+              newBranch: 'feat-stop-cleanup',
+              task: 'Build merged feature',
+            },
+          }
+        }
+        if (step === 4) {
+          toolResults.push({ step: 'start_cleanup', text: lastTool })
+          cleanupAgentId = /cliAgentId:\s*(\S+)/.exec(lastTool)?.[1] ?? ''
+          step = 5
+          return {
+            type: 'tool_call',
+            id: 'sc-5',
+            name: 'wait_cli_agent',
+            args: { cliAgentId: cleanupAgentId, timeoutSeconds: 20 },
+          }
+        }
+        if (step === 5) {
+          toolResults.push({ step: 'wait_cleanup', text: lastTool })
+          // Make the worktree dirty so stop_cli_agent({ removeWorktree: true }) without force MUST refuse!
+          await fs.writeFile(path.join(cleanupWtPath, 'dirty-wip.txt'), 'uncommitted work\n')
+          step = 6
+          return {
+            type: 'tool_call',
+            id: 'sc-6',
+            name: 'stop_cli_agent',
+            args: { cliAgentId: cleanupAgentId, removeWorktree: true },
+          }
+        }
+        if (step === 6) {
+          toolResults.push({ step: 'stop_cleanup_refused', text: lastTool })
+          // Verify agent stayed live in runtime after refusal, then commit and merge cleanly!
+          const liveIds = await app!.page.evaluate(async () => {
+            const res = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+              ok: boolean
+              value?: Array<{ cliAgentId: string }>
+            }
+            return res.ok && Array.isArray(res.value) ? res.value.map((x) => x.cliAgentId) : []
+          })
+          expect(liveIds).toContain(cleanupAgentId)
+
+          await fs.rm(path.join(cleanupWtPath, 'dirty-wip.txt'))
+          await fs.writeFile(path.join(cleanupWtPath, 'merged-feature.txt'), 'completed feature\n')
+          gitIn(cleanupWtPath, ['add', 'merged-feature.txt'])
+          gitIn(cleanupWtPath, ['commit', '-m', 'Complete feature'])
+          gitIn(realRepoPath, ['merge', '--ff-only', 'feat-stop-cleanup'])
+
+          step = 7
+          return {
+            type: 'tool_call',
+            id: 'sc-7',
+            name: 'stop_cli_agent',
+            args: { cliAgentId: cleanupAgentId, removeWorktree: true },
+          }
+        }
+        toolResults.push({ step: 'stop_cleanup_success', text: lastTool })
+        return `PHASE_2_DONE:${cleanupAgentId}`
+      }
+
+      return 'UNEXPECTED'
+    })
+    cleanups.push(() => ai.close())
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-cli-cleanup-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    app = await launchApp({ userDataDir, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await configureAi(page, ai.url)
+    await createBot(page, 'Cleanup Orchestrator', 'Tests stop_cli_agent with optional managed worktree cleanup.')
+
+    // Phase 1: stop-only preserves worktree and local branch.
+    await sendBotMessage(page, 'PHASE_1_STOP_ONLY', 'PHASE_1_DONE:')
+    expect(stopOnlyAgentId).toBeTruthy()
+    expect(existsSync(stopOnlyWtPath)).toBe(true)
+    expect(gitIn(realRepoPath, ['branch', '--list', 'feat-stop-only'])).toContain('feat-stop-only')
+
+    // Phase 2: unsafe cleanup refused (agent stays running), then merged worktree + branch removed cleanly.
+    await sendBotMessage(page, 'PHASE_2_STOP_CLEANUP', 'PHASE_2_DONE:')
+    expect(cleanupAgentId).toBeTruthy()
+
+    const byStep = new Map(toolResults.map((r) => [r.step, r.text]))
+    expect(byStep.get('stop_only')).toContain('Stopped CLI agent')
+    expect(byStep.get('stop_only')).toContain('resumable: yes')
+    expect(byStep.get('stop_cleanup_refused')).toContain('agent left running')
+    expect(byStep.get('stop_cleanup_refused')).toContain('uncommitted or untracked')
+    expect(byStep.get('stop_cleanup_success')).toContain('removed its managed worktree')
+    expect(byStep.get('stop_cleanup_success')).toContain('Deleted local branch: feat-stop-cleanup')
+
+    // Worktree directory and local branch are gone, while merged file is in main and CLI history is preserved!
+    expect(existsSync(cleanupWtPath)).toBe(false)
+    expect(gitIn(realRepoPath, ['branch', '--list', 'feat-stop-cleanup'])).toBe('')
+    expect(existsSync(path.join(realRepoPath, 'merged-feature.txt'))).toBe(true)
+
+    const history = await page.evaluate(async (id) => {
+      const rec = (await window.opengit.invoke('cliAgents.get', [id])) as {
+        ok: boolean
+        value?: { id: string; endedAt: number | null; exitReason: string | null }
+      }
+      const msgs = (await window.opengit.invoke('cliAgents.messages', [id, { limit: 20 }])) as {
+        ok: boolean
+        value?: { messages: Array<{ text: string }> }
+      }
+      const live = (await window.opengit.invoke('cliAgents.listLive', [])) as {
+        ok: boolean
+        value?: Array<{ cliAgentId: string }>
+      }
+      return {
+        rec: rec.value ?? null,
+        texts: (msgs.value?.messages ?? []).map((m) => m.text),
+        liveIds: (live.value ?? []).map((x) => x.cliAgentId),
+      }
+    }, cleanupAgentId)
+
+    expect(history.rec?.id).toBe(cleanupAgentId)
+    expect(history.rec?.endedAt).not.toBeNull()
+    expect(history.rec?.exitReason).toBe('stopped')
+    expect(history.texts.some((t) => t.includes('E2E_INITIAL_DONE: Build merged feature'))).toBe(true)
+    expect(history.liveIds).not.toContain(cleanupAgentId)
   }, 120_000)
 })

@@ -46,6 +46,8 @@ import {
   type ResumeCliAgentInput,
   type SendCliAgentMessageResult,
   type StartCliAgentInput,
+  type StopCliAgentCleanupSkippedReason,
+  type StopCliAgentOptions,
   type StopCliAgentResult,
 } from '../shared/cliAgents'
 import { defaultBranchName } from '../shared/defaultBranch'
@@ -256,7 +258,7 @@ export interface CliAgentRuntime {
   startSession(input: StartCliAgentInput): Promise<CliAgentLaunchResult>
   resumeSession(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
   sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
-  stopSession(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult>
+  stopSession(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult>
   waitSession(cliAgentId: string, options?: WaitCliAgentOptions): Promise<WaitCliAgentResult>
   removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
   listLive(): CliAgentLaunchEvent[]
@@ -730,7 +732,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     if (botId && forBot >= maxPerBot) {
       throw new CliAgentRuntimeError(
         'concurrency_limit',
-        `Concurrent CLI agent limit reached for this bot (${forBot}/${maxPerBot} live sessions). Stop an existing session with stop_cli_agent before starting another.`,
+        `Concurrent CLI agent limit reached for this bot (${forBot}/${maxPerBot} live sessions). Stop an existing session with stop_cli_agent (optionally with removeWorktree: true for finished work) before starting another.`,
         { currentForBot: forBot, maxPerBot, totalBotSessions: totalBots, maxBotProfile },
       )
     }
@@ -1142,6 +1144,7 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         resumed: false,
         origin,
         ...(launchedByBotId !== null ? { launchedByBotId } : {}),
+        managedWorktree: useNewWorktree,
       },
     }
 
@@ -1640,6 +1643,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
         resumed: true,
         origin,
         ...(launchedByBotId !== null ? { launchedByBotId } : {}),
+        ...(typeof targetRecord?.config?.managedWorktree === 'boolean'
+          ? { managedWorktree: targetRecord.config.managedWorktree }
+          : {}),
       },
     }
 
@@ -1831,11 +1837,29 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function stopSession(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult> {
+  async function stopSession(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult> {
     const trimmedId = typeof cliAgentId === 'string' ? cliAgentId.trim() : ''
     if (!trimmedId) {
       throw new CliAgentRuntimeError('invalid_input', 'cliAgentId is required.')
     }
+    if (options?.removeWorktree !== undefined && typeof options.removeWorktree !== 'boolean') {
+      throw new CliAgentRuntimeError('invalid_input', 'removeWorktree must be a boolean.')
+    }
+    if (options?.deleteBranch !== undefined && typeof options.deleteBranch !== 'boolean') {
+      throw new CliAgentRuntimeError('invalid_input', 'deleteBranch must be a boolean.')
+    }
+    if (options?.force !== undefined && typeof options.force !== 'boolean') {
+      throw new CliAgentRuntimeError('invalid_input', 'force must be a boolean.')
+    }
+
+    const removeWorktreeRequested = options?.removeWorktree === true
+    if (!removeWorktreeRequested && options?.deleteBranch === true) {
+      throw new CliAgentRuntimeError('invalid_input', 'deleteBranch: true requires removeWorktree: true.')
+    }
+    if (!removeWorktreeRequested && options?.force === true) {
+      throw new CliAgentRuntimeError('invalid_input', 'force: true requires removeWorktree: true.')
+    }
+
     const record = await deps.cliAgents.cliAgentsApi.get(trimmedId)
     if (!record) {
       throw new CliAgentRuntimeError('not_found', `CLI agent session "${trimmedId}" was not found.`, {
@@ -1843,39 +1867,236 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       })
     }
 
-    const binding = isLiveTerminal(trimmedId)
-    if (!binding && record.endedAt !== null) {
-      const resumableInfo = isResumable(record)
-      return {
-        cliAgentId: trimmedId,
-        alreadyEnded: true,
-        stopped: false,
-        status: 'ended',
-        exitCode: record.exitCode,
-        exitReason: record.exitReason,
-        resumable: resumableInfo.resumable,
-      }
-    }
-
     const reason = options?.reason?.trim() || 'stopped'
-    if (binding) {
+
+    const stopTargetOnly = async (suppressSavedSession = false): Promise<{
+      wasLive: boolean
+      terminalId: string | null
+      after: CliAgentRecord
+    }> => {
+      const binding = isLiveTerminal(trimmedId)
+      if (!binding) {
+        return { wasLive: false, terminalId: null, after: record }
+      }
+      if (suppressSavedSession) {
+        suppressedSaveTerminals.add(binding.terminalId)
+      }
       deps.terminal.closeWithReason(binding.terminalId, reason, { broadcastExit: true })
       if (liveByAgentId.get(trimmedId)?.terminalId === binding.terminalId) {
         liveByAgentId.delete(trimmedId)
       }
       liveByTerminalId.delete(binding.terminalId)
+      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
+      return { wasLive: true, terminalId: binding.terminalId, after }
     }
 
-    const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
-    const resumableInfo = isResumable(after)
-    return {
-      cliAgentId: trimmedId,
-      alreadyEnded: !binding,
-      stopped: Boolean(binding),
-      status: 'ended',
-      exitCode: after.exitCode,
-      exitReason: after.exitReason ?? reason,
-      resumable: resumableInfo.resumable,
+    // Default stop-only behavior (unchanged).
+    if (!removeWorktreeRequested) {
+      const binding = isLiveTerminal(trimmedId)
+      if (!binding && record.endedAt !== null) {
+        const resumableInfo = isResumable(record)
+        return {
+          cliAgentId: trimmedId,
+          alreadyEnded: true,
+          stopped: false,
+          status: 'ended',
+          exitCode: record.exitCode,
+          exitReason: record.exitReason,
+          resumable: resumableInfo.resumable,
+        }
+      }
+      const { wasLive, after } = await stopTargetOnly(false)
+      const resumableInfo = isResumable(after)
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded: !wasLive,
+        stopped: wasLive,
+        status: 'ended',
+        exitCode: after.exitCode,
+        exitReason: after.exitReason ?? reason,
+        resumable: resumableInfo.resumable,
+      }
+    }
+
+    // Combined stop + managed worktree cleanup.
+    const deleteBranch = options?.deleteBranch ?? true
+    const force = options?.force === true
+
+    const finishWithSkippedCleanup = async (
+      skipReason: StopCliAgentCleanupSkippedReason,
+      skipMessage: string,
+      worktreePath: string | null,
+    ): Promise<StopCliAgentResult> => {
+      const { wasLive, after } = await stopTargetOnly(false)
+      const resumableInfo = isResumable(after)
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded: !wasLive,
+        stopped: wasLive,
+        status: 'ended',
+        exitCode: after.exitCode,
+        exitReason: after.exitReason ?? (wasLive ? reason : null),
+        resumable: resumableInfo.resumable,
+        cleanupRequested: true,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        branchName: after.branch ?? record.branch,
+        worktreePath,
+        cleanupSkippedReason: skipReason,
+        cleanupSkippedMessage: skipMessage,
+      }
+    }
+
+    // Ownership check: only remove a managed linked worktree owned by this session.
+    // Main checkouts, existing checkouts started via `worktreePath`, and sessions without
+    // managed worktree ownership metadata are never removed (even with `force: true`).
+    if (!record.worktreePath) {
+      const isMainCheckout = Boolean(record.repoPath && sameCanonicalPath(record.cwd, record.repoPath))
+      return finishWithSkippedCleanup(
+        isMainCheckout ? 'main_checkout' : 'no_managed_worktree',
+        isMainCheckout
+          ? 'Session ran in the main repository checkout; main checkouts are never removed.'
+          : 'Session has no managed linked worktree to remove.',
+        null,
+      )
+    }
+
+    if (record.config?.managedWorktree === false) {
+      return finishWithSkippedCleanup(
+        'existing_checkout',
+        `Session ran in an existing checkout ("${record.worktreePath}") passed via worktreePath rather than a session-managed worktree; worktree and branch were preserved.`,
+        record.worktreePath,
+      )
+    }
+
+    if (record.config?.managedWorktree !== true) {
+      return finishWithSkippedCleanup(
+        'no_managed_worktree',
+        `Session does not own a managed linked worktree ("${record.worktreePath}"); worktree and branch were preserved. Use remove_cli_worktree explicitly to remove a standalone linked worktree.`,
+        record.worktreePath,
+      )
+    }
+
+    // Preflight shared worktree cleanup guards BEFORE stopping the target session.
+    // Exclude the target session from the running-agent guard since we are about to stop it,
+    // while keeping guards active for any other live CLI agent or built-in chat in that worktree.
+    let plan: WorktreeCleanupPlan
+    try {
+      plan = await inspectWorktreeCleanupPlan({
+        repoPath: record.repoPath,
+        worktreePath: record.worktreePath,
+        deleteBranch,
+        deleteRemoteBranches: [],
+        force,
+        enforceAllGuards: true,
+        excludeCliAgentIds: new Set([trimmedId]),
+      })
+    } catch (error) {
+      if (
+        error instanceof CliAgentRuntimeError &&
+        (error.code === 'main_checkout_rejected' || error.code === 'path_outside_repo' || error.code === 'repo_not_found')
+      ) {
+        const skipReason: StopCliAgentCleanupSkippedReason =
+          error.code === 'main_checkout_rejected' ? 'main_checkout' : 'worktree_not_registered'
+        const skipMessage =
+          skipReason === 'main_checkout'
+            ? 'Target path resolved to the main repository checkout; main checkouts are never removed.'
+            : `Worktree "${record.worktreePath}" is not a registered linked worktree of "${record.repoPath}" (it may already have been removed or is unregistered); worktree cleanup skipped.`
+        return finishWithSkippedCleanup(skipReason, skipMessage, record.worktreePath)
+      }
+      throw error
+    }
+
+    // If preflight guards refuse without force: true, do NOT stop the agent or mutate anything.
+    if (plan.refused) {
+      const binding = isLiveTerminal(trimmedId)
+      const alreadyEnded = !binding && record.endedAt !== null
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded,
+        stopped: false,
+        status: alreadyEnded ? 'ended' : 'running',
+        exitCode: record.exitCode,
+        exitReason: record.exitReason,
+        resumable: isResumable(record).resumable,
+        cleanupRequested: true,
+        refused: true,
+        guard: plan.guard,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        branchName: plan.branchName,
+        worktreePath: plan.targetPath,
+      }
+    }
+
+    // Preflight succeeded (or force: true). Stop the target session first, then remove the worktree.
+    const { wasLive, terminalId: stoppedTerminalId } = await stopTargetOnly(true)
+
+    try {
+      const cleanup = await executeWorktreeCleanupPlan(plan)
+      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
+      const resumableInfo = isResumable(after)
+      const hasPartialFailures = cleanup.partialFailures.length > 0
+      const cleanupError = hasPartialFailures
+        ? cleanup.partialFailures.map((pf) => `${pf.step} (${pf.target}): ${pf.error}`).join('; ')
+        : undefined
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded: !wasLive,
+        stopped: wasLive,
+        status: 'ended',
+        exitCode: after.exitCode,
+        exitReason: after.exitReason ?? (wasLive ? reason : null),
+        resumable: resumableInfo.resumable,
+        cleanupRequested: true,
+        worktreeRemoved: cleanup.removed,
+        branchDeleted: cleanup.deletedBranch !== null,
+        branchName: cleanup.branch,
+        worktreePath: cleanup.worktreePath,
+        closedCliAgentIds: cleanup.closedCliAgentIds,
+        stoppedAgentChats: cleanup.stoppedAgentChats,
+        dismissedSavedSessions: cleanup.dismissedSavedSessions,
+        clearedPinnedWorktree: cleanup.clearedPinnedWorktree,
+        ...(hasPartialFailures
+          ? {
+              partialFailure: true,
+              cleanupError,
+              partialFailures: cleanup.partialFailures,
+            }
+          : {}),
+      }
+    } catch (cleanupErr) {
+      const errMessage = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+      const worktreeStillExists = existsSync(plan.targetPath)
+      const after = (await deps.cliAgents.cliAgentsApi.get(trimmedId)) ?? record
+      if (worktreeStillExists && stoppedTerminalId) {
+        suppressedSaveTerminals.delete(stoppedTerminalId)
+        persistPausedSessionIfResumable(after, stoppedTerminalId)
+      }
+      const resumableInfo = isResumable(after)
+      return {
+        cliAgentId: trimmedId,
+        alreadyEnded: !wasLive,
+        stopped: wasLive,
+        status: 'ended',
+        exitCode: after.exitCode,
+        exitReason: after.exitReason ?? (wasLive ? reason : null),
+        resumable: resumableInfo.resumable,
+        cleanupRequested: true,
+        worktreeRemoved: !worktreeStillExists,
+        branchDeleted: false,
+        branchName: plan.branchName,
+        worktreePath: plan.targetPath,
+        partialFailure: true,
+        cleanupError: errMessage,
+        partialFailures: [
+          {
+            step: 'remove_worktree',
+            target: plan.targetPath,
+            error: errMessage,
+          },
+        ],
+      }
     }
   }
 
@@ -2143,9 +2364,56 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
   }
 
-  async function removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult> {
-    const resolvedRepo = await resolveRepoTarget(input.repoPath)
-    const rawWorktreePath = typeof input.worktreePath === 'string' ? input.worktreePath.trim() : ''
+  interface WorktreeCleanupPlan {
+    resolvedRepo: {
+      mainRepoPath: string
+      inspectedPath: string
+      commonDir: string
+      info: RepoInfo
+    }
+    matched: Worktree
+    targetPath: string
+    branchName: string | null
+    wtExistsOnDisk: boolean
+    deleteBranch: boolean
+    force: boolean
+    remoteTargets: Array<{ name: string; remote: string; branch: string }>
+    liveAgentsInWorktree: LiveCliAgentBinding[]
+    runningAgentChats: number
+    guard: RemoveCliWorktreeGuardDetails
+    refused: boolean
+  }
+
+  function listLiveAgentsInWorktree(
+    targetPath: string,
+    excludeCliAgentIds?: ReadonlySet<string>,
+  ): LiveCliAgentBinding[] {
+    const matches: LiveCliAgentBinding[] = []
+    for (const [agentId, binding] of [...liveByAgentId.entries()]) {
+      if (!deps.terminal.isLive(binding.terminalId)) {
+        liveByAgentId.delete(agentId)
+        liveByTerminalId.delete(binding.terminalId)
+        continue
+      }
+      if (excludeCliAgentIds?.has(agentId)) continue
+      if (isSameOrSubpathCanonical(binding.cwd, targetPath)) {
+        matches.push(binding)
+      }
+    }
+    return matches
+  }
+
+  async function inspectWorktreeCleanupPlan(params: {
+    repoPath: string
+    worktreePath: string
+    deleteBranch: boolean
+    deleteRemoteBranches?: string[]
+    force: boolean
+    enforceAllGuards: boolean
+    excludeCliAgentIds?: ReadonlySet<string>
+  }): Promise<WorktreeCleanupPlan> {
+    const resolvedRepo = await resolveRepoTarget(params.repoPath)
+    const rawWorktreePath = typeof params.worktreePath === 'string' ? params.worktreePath.trim() : ''
     if (!rawWorktreePath) {
       throw new CliAgentRuntimeError('invalid_input', 'worktreePath is required.')
     }
@@ -2176,9 +2444,9 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     const targetPath = matched.path
-    const deleteBranch = Boolean(input.deleteBranch)
-    const force = Boolean(input.force)
-    const requestedRemotes = (input.deleteRemoteBranches ?? []).map((item) => item.trim()).filter(Boolean)
+    const deleteBranch = Boolean(params.deleteBranch)
+    const force = Boolean(params.force)
+    const requestedRemotes = (params.deleteRemoteBranches ?? []).map((item) => item.trim()).filter(Boolean)
 
     // Gather branches & remotes for guard checks and explicit remote validation.
     const [branches, remotes] = await Promise.all([
@@ -2210,18 +2478,8 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       }
     }
 
-    // Detect live CLI agents and running built-in agent chats inside this worktree.
-    const liveAgentsInWorktree: LiveCliAgentBinding[] = []
-    for (const [agentId, binding] of [...liveByAgentId.entries()]) {
-      if (!deps.terminal.isLive(binding.terminalId)) {
-        liveByAgentId.delete(agentId)
-        liveByTerminalId.delete(binding.terminalId)
-        continue
-      }
-      if (isSameOrSubpathCanonical(binding.cwd, targetPath)) {
-        liveAgentsInWorktree.push(binding)
-      }
-    }
+    // Detect live CLI agents (excluding any target session being stopped) and running built-in chats.
+    const liveAgentsInWorktree = listLiveAgentsInWorktree(targetPath, params.excludeCliAgentIds)
 
     let runningAgentChats = 0
     if (deps.chat?.listRunning) {
@@ -2236,12 +2494,19 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       }
     }
 
-    // Dirty check (only if directory still exists on disk).
+    // Dirty, conflict, and locked checks.
     const wtExistsOnDisk = existsSync(targetPath)
+    const locked = Boolean(matched.locked)
     let dirty = false
+    let conflicts = false
     if (wtExistsOnDisk) {
-      const clean = await deps.git.isWorktreeClean(resolvedRepo.mainRepoPath, targetPath).catch(() => false)
+      const [clean, wtStatus] = await Promise.all([
+        deps.git.isWorktreeClean(resolvedRepo.mainRepoPath, targetPath).catch(() => false),
+        deps.git.status(targetPath).catch(() => null),
+      ])
       dirty = !clean
+      conflicts = Boolean(wtStatus && wtStatus.conflictCount > 0)
+      if (conflicts) dirty = true
     }
 
     // Unmerged / unpushed check for the worktree's branch.
@@ -2273,60 +2538,79 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
     }
 
     // Enforce safety guards when !force.
-    // Bot calls have no interactive confirmation dialog, so dirty, unmerged/unpushed branch
-    // deletion, and running agents/chats all require explicit `force: true`.
-    // User calls arrive after the renderer confirmation dialog (which already warned about
-    // unmerged commits and running agents) and only refuse dirty worktrees without `force`.
-    const isBotCaller = input.origin === 'bot'
+    // Bot / combined stop-cleanup calls have no interactive confirmation dialog, so dirty,
+    // conflicts, locked, unmerged/unpushed branch deletion, and running agents/chats all
+    // require explicit `force: true`.
+    // User UI calls to removeWorktree arrive after the renderer confirmation dialog and
+    // refuse dirty/locked/conflicted worktrees without `force`.
     const reasons: string[] = []
+    if (locked) reasons.push('Worktree is locked.')
     if (dirty) reasons.push('Worktree has uncommitted or untracked changes.')
-    if (isBotCaller && deleteBranch && unmerged) reasons.push(`Branch "${branchName}" has commits that are not merged.`)
-    if (isBotCaller && deleteBranch && unpushed) reasons.push(`Branch "${branchName}" has unpushed commits.`)
-    if (isBotCaller && liveAgentsInWorktree.length > 0) {
+    if (conflicts) reasons.push('Worktree has unresolved merge/rebase conflicts.')
+    if (params.enforceAllGuards && deleteBranch && unmerged) {
+      reasons.push(`Branch "${branchName}" has commits that are not merged.`)
+    }
+    if (params.enforceAllGuards && deleteBranch && unpushed) {
+      reasons.push(`Branch "${branchName}" has unpushed commits.`)
+    }
+    if (params.enforceAllGuards && liveAgentsInWorktree.length > 0) {
       reasons.push(
         `${liveAgentsInWorktree.length} live CLI ${liveAgentsInWorktree.length === 1 ? 'agent is' : 'agents are'} running in this worktree.`,
       )
     }
-    if (isBotCaller && runningAgentChats > 0) {
+    if (params.enforceAllGuards && runningAgentChats > 0) {
       reasons.push(
         `${runningAgentChats} built-in agent ${runningAgentChats === 1 ? 'chat is' : 'chats are'} running in this worktree.`,
       )
     }
 
-    if (!force && reasons.length > 0) {
-      const guard: RemoveCliWorktreeGuardDetails = {
-        dirty,
-        unmerged,
-        unpushed,
-        runningCliAgents: liveAgentsInWorktree.length,
-        runningAgentChats,
-        reasons,
-      }
-      return {
-        removed: false,
-        refused: true,
-        guard,
-        repoPath: resolvedRepo.mainRepoPath,
-        worktreePath: targetPath,
-        worktreeName: matched.name,
-        branch: branchName,
-        deletedBranch: null,
-        deletedRemoteBranches: [],
-        closedCliAgentIds: [],
-        closedTerminalIds: [],
-        stoppedAgentChats: 0,
-        clearedPinnedWorktree: false,
-        dismissedSavedSessions: 0,
-        partialFailures: [],
-      }
+    const guard: RemoveCliWorktreeGuardDetails = {
+      dirty,
+      unmerged,
+      unpushed,
+      runningCliAgents: liveAgentsInWorktree.length,
+      runningAgentChats,
+      ...(locked ? { locked: true } : {}),
+      ...(conflicts ? { conflicts: true } : {}),
+      reasons,
     }
+
+    return {
+      resolvedRepo,
+      matched,
+      targetPath,
+      branchName,
+      wtExistsOnDisk,
+      deleteBranch,
+      force,
+      remoteTargets,
+      liveAgentsInWorktree,
+      runningAgentChats,
+      guard,
+      refused: !force && reasons.length > 0,
+    }
+  }
+
+  async function executeWorktreeCleanupPlan(plan: WorktreeCleanupPlan): Promise<RemoveCliWorktreeResult> {
+    const {
+      resolvedRepo,
+      matched,
+      targetPath,
+      branchName,
+      wtExistsOnDisk,
+      deleteBranch,
+      force,
+      remoteTargets,
+      runningAgentChats,
+    } = plan
 
     const partialFailures: Array<{ step: string; target: string; error: string }> = []
 
-    // 1. Close live CLI agent terminals under this worktree (preserving history rows as ended, not re-saving paused sessions).
+    // 1. Close any remaining live CLI agent terminals under this worktree (preserving history rows as ended, not re-saving paused sessions).
+    const liveAgentsToClose = listLiveAgentsInWorktree(targetPath)
     const closedCliAgentIds: string[] = []
     const closedTerminalIds: string[] = []
-    for (const binding of liveAgentsInWorktree) {
+    for (const binding of liveAgentsToClose) {
       suppressedSaveTerminals.add(binding.terminalId)
       deps.terminal.closeWithReason(binding.terminalId, 'worktree_removed', { broadcastExit: true })
       liveByAgentId.delete(binding.cliAgentId)
@@ -2481,6 +2765,39 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       dismissedSavedSessions,
       partialFailures,
     }
+  }
+
+  async function removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult> {
+    const plan = await inspectWorktreeCleanupPlan({
+      repoPath: input.repoPath,
+      worktreePath: input.worktreePath,
+      deleteBranch: Boolean(input.deleteBranch),
+      deleteRemoteBranches: input.deleteRemoteBranches,
+      force: Boolean(input.force),
+      enforceAllGuards: input.origin === 'bot',
+    })
+
+    if (plan.refused) {
+      return {
+        removed: false,
+        refused: true,
+        guard: plan.guard,
+        repoPath: plan.resolvedRepo.mainRepoPath,
+        worktreePath: plan.targetPath,
+        worktreeName: plan.matched.name,
+        branch: plan.branchName,
+        deletedBranch: null,
+        deletedRemoteBranches: [],
+        closedCliAgentIds: [],
+        closedTerminalIds: [],
+        stoppedAgentChats: 0,
+        clearedPinnedWorktree: false,
+        dismissedSavedSessions: 0,
+        partialFailures: [],
+      }
+    }
+
+    return executeWorktreeCleanupPlan(plan)
   }
 
   async function getSessionSnapshot(cliAgentId: string): Promise<CliAgentRuntimeSnapshot | null> {

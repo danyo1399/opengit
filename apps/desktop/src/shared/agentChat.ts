@@ -1323,8 +1323,17 @@ export function toolSummary(tool: string, args: unknown): string {
       return parts.join(' · ') || 'all'
     }
     case 'get_cli_agent':
-    case 'stop_cli_agent':
       return text('cliAgentId').trim()
+    case 'stop_cli_agent': {
+      const id = text('cliAgentId').trim()
+      const flags: string[] = []
+      if (input.removeWorktree === true) {
+        flags.push('removeWorktree')
+        flags.push(input.deleteBranch === false ? 'keepBranch' : 'deleteBranch')
+        if (input.force === true) flags.push('force')
+      }
+      return [id, flags.length > 0 ? `(${flags.join(', ')})` : ''].filter(Boolean).join(' ')
+    }
     case 'read_cli_agent_messages': {
       const id = text('cliAgentId').trim()
       const limit = typeof input.limit === 'number' ? `limit ${input.limit}` : ''

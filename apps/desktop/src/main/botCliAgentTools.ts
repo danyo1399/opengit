@@ -12,7 +12,7 @@
  * - `start_cli_agent`: start a managed CLI agent in a new worktree or existing checkout (inheriting Preferences).
  * - `send_cli_agent_message`: send a follow-up prompt safely to a live idle CLI agent.
  * - `resume_cli_agent`: resume a paused/ended session (with optional initial follow-up message).
- * - `stop_cli_agent`: idempotently stop a live CLI agent terminal while preserving history and resumability.
+ * - `stop_cli_agent`: idempotently stop a live CLI agent terminal while preserving history and resumability, with optional guarded removal of its managed worktree and local branch.
  * - `remove_cli_worktree`: remove a linked CLI agent worktree (and optionally branches) with safety guards.
  */
 import {
@@ -187,6 +187,7 @@ function sanitizeLaunchConfigForTool(config: CliAgentLaunchConfig | null): Recor
     hookSettingsCreated: config.hookSettingsCreated,
     ...(config.origin ? { origin: config.origin } : {}),
     ...(config.launchedByBotId !== undefined ? { launchedByBotId: config.launchedByBotId } : {}),
+    ...(typeof config.managedWorktree === 'boolean' ? { managedWorktree: config.managedWorktree } : {}),
   }
 }
 
@@ -1057,13 +1058,29 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Stop a running managed CLI agent terminal (idempotent; preserves history and resumability)',
+    promptSnippet:
+      'Stop a managed CLI agent (stop-only by default to preserve worktree for inspection/resume; pass removeWorktree: true to clean up completed worktree/branch safely)',
     description:
-      'Terminate a live CLI agent terminal cleanly, recording agent_exited while preserving its conversation history and resumability. Idempotent if the session has already ended.',
+      'Terminate a live CLI agent terminal cleanly (idempotent if already ended) while preserving its conversation history as an ended record. By default (removeWorktree omitted/false), stops only the agent to free concurrency slots while preserving its worktree, branch, and resumability for follow-up or inspection. After coding work is merged or no longer needed, pass removeWorktree: true to stop the session and remove its own managed linked worktree and local branch (deleteBranch defaults to true when removeWorktree is true; set deleteBranch: false only when you need to keep the local branch). Cleanup preflights safety guards BEFORE stopping — refusing dirty/untracked/conflicted/locked worktrees, unmerged/unpushed branches (when deleteBranch is true), or other running agents/chats in the same worktree without stopping the target agent. Main checkouts, existing checkouts started via worktreePath, and unregistered paths are never removed. Never pass force: true unless explicitly authorized to discard uncommitted changes or unmerged commits. Remote branches are never deleted by stop_cli_agent; use remove_cli_worktree with explicit deleteRemoteBranches if remote deletion is needed.',
     parameters: {
       type: 'object',
       properties: {
         cliAgentId: { type: 'string', description: 'The CLI agent session ID to stop.' },
+        removeWorktree: {
+          type: 'boolean',
+          description:
+            'When true, preflight safety guards and remove the session’s own managed linked worktree after stopping (default false; never removes main checkouts, existing checkouts used via worktreePath, or unregistered paths).',
+        },
+        deleteBranch: {
+          type: 'boolean',
+          description:
+            'When removeWorktree is true, delete the local branch checked out in that worktree (default true when removeWorktree is true; set false to keep the local branch). Rejected if true without removeWorktree: true.',
+        },
+        force: {
+          type: 'boolean',
+          description:
+            'When removeWorktree is true, override dirty/untracked, unmerged/unpushed, locked, and other-running-agent guards (default false; never implicitly defaulted and never overrides main-checkout/existing-checkout/unregistered protection). Never pass force: true unless explicitly authorized to discard uncommitted changes or unmerged commits.',
+        },
       },
       required: ['cliAgentId'],
       additionalProperties: false,
@@ -1075,9 +1092,154 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
       const cliAgentId = stringParam(params.cliAgentId)
       if (!cliAgentId) return errorResult('cliAgentId is required.', { code: 'invalid_input' })
 
+      if ('deleteRemoteBranches' in params) {
+        return errorResult(
+          'Remote branch deletion is not supported by stop_cli_agent; use remove_cli_worktree with explicit deleteRemoteBranches instead.',
+          { code: 'invalid_input' },
+        )
+      }
+      if (params.removeWorktree !== undefined && typeof params.removeWorktree !== 'boolean') {
+        return errorResult('removeWorktree must be a boolean.', { code: 'invalid_input' })
+      }
+      if (params.deleteBranch !== undefined && typeof params.deleteBranch !== 'boolean') {
+        return errorResult('deleteBranch must be a boolean.', { code: 'invalid_input' })
+      }
+      if (params.force !== undefined && typeof params.force !== 'boolean') {
+        return errorResult('force must be a boolean.', { code: 'invalid_input' })
+      }
+
+      const removeWorktree = params.removeWorktree === true
+      if (!removeWorktree && params.deleteBranch === true) {
+        return errorResult('deleteBranch: true requires removeWorktree: true.', { code: 'invalid_input' })
+      }
+      if (!removeWorktree && params.force === true) {
+        return errorResult('force: true requires removeWorktree: true.', { code: 'invalid_input' })
+      }
+
       const existing = await cliAgents.cliAgentsApi.get(cliAgentId)
       try {
-        const result = await runtime.stopSession(cliAgentId, { reason: 'stopped' })
+        const result = await runtime.stopSession(cliAgentId, {
+          reason: 'stopped',
+          ...(removeWorktree ? { removeWorktree: true } : {}),
+          ...(params.deleteBranch !== undefined ? { deleteBranch: params.deleteBranch } : {}),
+          ...(params.force !== undefined ? { force: params.force } : {}),
+          origin: 'bot',
+        })
+
+        // 1. Preflight guard refusal (agent was NOT stopped).
+        if (result.refused && result.guard) {
+          const reasonList = result.guard.reasons.map((r) => `- ${r}`).join('\n')
+          const heading = result.alreadyEnded
+            ? `CLI agent ${result.cliAgentId} was already ended, and worktree cleanup was refused without force: true:`
+            : `Refused to stop CLI agent ${result.cliAgentId} with worktree cleanup without force: true (agent left running; no files or branches changed):`
+          const targetLine = result.worktreePath
+            ? `Worktree: ${result.worktreePath}${result.branchName ? ` (branch: ${result.branchName})` : ''}`
+            : ''
+          const lines = [
+            heading,
+            ...(targetLine ? [targetLine] : []),
+            reasonList,
+            'Resolve the issues above, stop without removeWorktree to preserve the worktree, or re-run with force: true only if explicitly authorized to discard uncommitted changes or unmerged commits.',
+          ]
+          return errorResult(
+            lines.join('\n'),
+            {
+              code: 'guard_refused',
+              ...result,
+            },
+            existing?.repoPath ?? null,
+          )
+        }
+
+        // 2. Post-stop cleanup partial failure (agent stopped, cleanup failed — never claim full success).
+        if (result.partialFailure) {
+          const sanitizedError = result.cleanupError ? sanitizeText(result.cleanupError) : 'Worktree cleanup failed.'
+          const sanitizedFailures = (result.partialFailures ?? []).map((pf) => ({
+            ...pf,
+            error: sanitizeText(pf.error),
+          }))
+          const lines: string[] = [
+            `${
+              result.alreadyEnded
+                ? `CLI agent ${result.cliAgentId} was already ended`
+                : `Stopped CLI agent ${result.cliAgentId}`
+            }, but post-stop worktree cleanup failed: ${sanitizedError}`,
+            `Stopped: ${result.stopped ? 'true' : 'false'}${result.alreadyEnded ? ' (already ended)' : ''}`,
+            `Worktree removed: ${result.worktreeRemoved ? 'yes' : 'no'}${result.worktreePath ? ` (${result.worktreePath})` : ''}`,
+            ...(result.branchName
+              ? [`Local branch (${result.branchName}): ${result.branchDeleted ? 'deleted' : 'retained'}`]
+              : []),
+            `Resumable: ${result.resumable ? 'yes' : 'no'}`,
+          ]
+          if (sanitizedFailures.length > 0) {
+            lines.push(
+              '',
+              'Cleanup errors:',
+              ...sanitizedFailures.map((pf) => `- ${pf.step} (${pf.target}): ${pf.error}`),
+            )
+          }
+          return errorResult(
+            lines.join('\n'),
+            {
+              code: 'cleanup_failed',
+              ...result,
+              cleanupError: sanitizedError,
+              partialFailures: sanitizedFailures,
+            },
+            existing?.repoPath ?? null,
+          )
+        }
+
+        // 3. Cleanup skipped (no managed linked worktree — main checkout, existing checkout, or unregistered path).
+        if (result.cleanupSkippedReason) {
+          const stopLine = result.alreadyEnded
+            ? `CLI agent ${result.cliAgentId} was already ended (resumable: ${result.resumable ? 'yes' : 'no'}).`
+            : `Stopped CLI agent ${result.cliAgentId} (resumable: ${result.resumable ? 'yes' : 'no'}).`
+          const skipLine = `Worktree cleanup skipped (${result.cleanupSkippedReason}): ${result.cleanupSkippedMessage ?? 'No session-managed linked worktree to remove.'}`
+          return {
+            text: `${stopLine}\n${skipLine}`,
+            repoPath: existing?.repoPath ?? null,
+            activityDetail: `${result.alreadyEnded ? `${cliAgentId} (already ended)` : `Stopped ${cliAgentId}`}; cleanup skipped (${result.cleanupSkippedReason})`,
+            details: { ...result },
+          }
+        }
+
+        // 4. Full stop + cleanup success.
+        if (result.cleanupRequested && result.worktreeRemoved) {
+          const lines: string[] = [
+            `${
+              result.alreadyEnded
+                ? `CLI agent ${result.cliAgentId} was already ended`
+                : `Stopped CLI agent ${result.cliAgentId}`
+            } and removed its managed worktree (${result.worktreePath}).`,
+            ...(result.branchName
+              ? [
+                  result.branchDeleted
+                    ? `Deleted local branch: ${result.branchName} (remote branches untouched).`
+                    : `Kept local branch: ${result.branchName}.`,
+                ]
+              : []),
+            ...(result.closedCliAgentIds && result.closedCliAgentIds.length > 0
+              ? [`Closed other live CLI agents in worktree: ${result.closedCliAgentIds.join(', ')}`]
+              : []),
+            ...(result.stoppedAgentChats && result.stoppedAgentChats > 0
+              ? [`Stopped/relocated built-in agent chats: ${result.stoppedAgentChats}`]
+              : []),
+            ...(result.dismissedSavedSessions && result.dismissedSavedSessions > 0
+              ? [`Dismissed paused sessions: ${result.dismissedSavedSessions}`]
+              : []),
+            ...(result.clearedPinnedWorktree ? ['Cleared pinned worktree metadata.'] : []),
+            `Conversation history preserved as ended record (resumable: ${result.resumable ? 'yes' : 'no'}).`,
+          ]
+          return {
+            text: lines.join('\n'),
+            repoPath: existing?.repoPath ?? null,
+            activityDetail: `${result.alreadyEnded ? `${cliAgentId} (already ended)` : `Stopped ${cliAgentId}`}; removed worktree${result.branchDeleted && result.branchName ? ` + branch ${result.branchName}` : ''}`,
+            details: { ...result },
+          }
+        }
+
+        // 5. Stop-only (default).
         const summary = result.alreadyEnded
           ? `CLI agent ${result.cliAgentId} was already ended (resumable: ${result.resumable ? 'yes' : 'no'}).`
           : `Stopped CLI agent ${result.cliAgentId} (resumable: ${result.resumable ? 'yes' : 'no'}).`
@@ -1101,9 +1263,10 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Remove a linked CLI agent worktree (and optionally its branch) with dirty/unmerged/running-agent guards',
+    promptSnippet:
+      'Remove a linked CLI agent worktree (and optionally local/explicit remote branches) with safety guards; prefer stop_cli_agent with removeWorktree: true when stopping a finished session',
     description:
-      'Remove a linked Git worktree used by CLI agents (main repository checkout is always rejected). Without force: true, refuses if the worktree has uncommitted/untracked changes, unmerged/unpushed commits (when deleteBranch is true), or running CLI agents / built-in agent chats. Preserves CLI conversation history as ended records, stops/relocates chats, dismisses paused sessions, and clears pinned worktree metadata. Never deletes remote branches unless explicitly listed in deleteRemoteBranches.',
+      'Remove a linked Git worktree used by CLI agents (main repository checkout is always rejected). To stop a finished managed CLI agent and clean up its own worktree and local branch in one step after coding work is merged or no longer needed, you can call stop_cli_agent with removeWorktree: true (keep branches only when needed). Use remove_cli_worktree directly for standalone/existing linked worktrees or when explicit remote branch deletion via deleteRemoteBranches is required. Without force: true, refuses if the worktree has uncommitted/untracked changes, conflicts, is locked, has unmerged/unpushed commits (when deleteBranch is true), or has running CLI agents / built-in agent chats. Never pass force: true unless explicitly authorized to discard uncommitted changes or unmerged commits. Preserves CLI conversation history as ended records, stops/relocates chats, dismisses paused sessions, and clears pinned worktree metadata. Never deletes remote branches unless explicitly listed in deleteRemoteBranches.',
     parameters: {
       type: 'object',
       properties: {
@@ -1120,7 +1283,8 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
         },
         force: {
           type: 'boolean',
-          description: 'Override dirty, unmerged/unpushed, and running-agent safety guards (default false).',
+          description:
+            'Override dirty, unmerged/unpushed, locked, and running-agent safety guards (default false). Never use force: true unless explicitly authorized to discard uncommitted changes or unmerged commits.',
         },
       },
       required: ['repoPath', 'worktreePath'],

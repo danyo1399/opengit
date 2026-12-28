@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -33,6 +33,7 @@ import {
   DEFAULT_WAIT_TIMEOUT_SECONDS,
   MAX_WAIT_TIMEOUT_SECONDS,
 } from '../src/main/cliAgentRuntime'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createEventBus } from '../src/main/events'
 import { createGitApi } from '../src/main/git'
 import { createRepoPinsStore } from '../src/main/repoPins'
@@ -306,6 +307,7 @@ async function setupToolPlatform(options?: {
   return {
     dataDir,
     repoDir: realRepoDir,
+    git,
     cliAgents,
     runtime,
     savedSessions,
@@ -419,9 +421,43 @@ describe('cli-agents tool category, policy, permissions, and summaries', () => {
       expect(waitEntry.tool.description).not.toContain('120s')
     }
     expect(toolSummary('send_cli_agent_message', { cliAgentId: 'a1', text: 'Commit and push' })).toBe('a1: Commit and push')
+    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1' })).toBe('a1')
+    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: false })).toBe('a1')
+    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true })).toBe(
+      'a1 (removeWorktree, deleteBranch)',
+    )
+    expect(toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true, deleteBranch: false })).toBe(
+      'a1 (removeWorktree, keepBranch)',
+    )
+    expect(
+      toolSummary('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true, deleteBranch: true, force: true }),
+    ).toBe('a1 (removeWorktree, deleteBranch, force)')
+    expect(toolInput('stop_cli_agent', { cliAgentId: 'a1', removeWorktree: true })).toBeUndefined()
     expect(toolSummary('remove_cli_worktree', { worktreePath: '/repos/demo.worktrees/feat-x', deleteBranch: true, force: true })).toBe(
       'feat-x (deleteBranch, force)',
     )
+    const stopEntry = h.registry.get('stop_cli_agent')!
+    expect(stopEntry.kind).toBe('custom')
+    if (stopEntry.kind === 'custom') {
+      const props = (stopEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> }).properties
+      expect(props?.removeWorktree).toMatchObject({ type: 'boolean' })
+      expect(props?.deleteBranch).toMatchObject({ type: 'boolean' })
+      expect(props?.force).toMatchObject({ type: 'boolean' })
+      expect(props?.force?.default).toBeUndefined()
+      expect(stopEntry.tool.promptSnippet).toContain('removeWorktree')
+      expect(stopEntry.tool.description).toContain('removeWorktree')
+      expect(stopEntry.tool.description).toContain('deleteBranch')
+      expect(stopEntry.tool.description).toMatch(/explicitly authorized/i)
+      expect(stopEntry.tool.description).toContain('remove_cli_worktree')
+    }
+    const removeWtEntry = h.registry.get('remove_cli_worktree')!
+    expect(removeWtEntry.kind).toBe('custom')
+    if (removeWtEntry.kind === 'custom') {
+      expect(removeWtEntry.tool.promptSnippet).toContain('stop_cli_agent')
+      expect(removeWtEntry.tool.description).toContain('stop_cli_agent')
+      expect(removeWtEntry.tool.description).toContain('deleteRemoteBranches')
+      expect(removeWtEntry.tool.description).toMatch(/explicitly authorized/i)
+    }
     expect(toolInput('send_cli_agent_message', { cliAgentId: 'a1', text: 'Line 1\nLine 2' }, 'a1: Line 1 Line 2')).toBe(
       'a1:\nLine 1\nLine 2',
     )
@@ -1411,5 +1447,186 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       lifecycle: 'idle',
       liveActivity: 'done',
     })
+  })
+
+  it('stop_cli_agent validates arguments, preflights safety guards, reports cleanup outcomes and partial failures, and has MCP bridge parity', async () => {
+    const h = await setupToolPlatform()
+
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      task: 'Tool cleanup test',
+      newBranch: 'feat/tool-stop-cleanup',
+    })
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId, worktreePath } = started.details as { cliAgentId: string; worktreePath: string }
+
+    // 1. Argument validation & invalid combinations rejected clearly without stopping the agent.
+    const badDeleteBranch = await h.exec('stop_cli_agent', { cliAgentId, deleteBranch: true })
+    expect(badDeleteBranch.isError).toBe(true)
+    expect(badDeleteBranch.text).toContain('deleteBranch: true requires removeWorktree: true')
+
+    const badForce = await h.exec('stop_cli_agent', { cliAgentId, force: true })
+    expect(badForce.isError).toBe(true)
+    expect(badForce.text).toContain('force: true requires removeWorktree: true')
+
+    const badRemote = await h.exec('stop_cli_agent', {
+      cliAgentId,
+      removeWorktree: true,
+      deleteRemoteBranches: ['origin/feat/tool-stop-cleanup'],
+    })
+    expect(badRemote.isError).toBe(true)
+    expect(badRemote.text).toContain('remove_cli_worktree')
+
+    const badType = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: 'true' })
+    expect(badType.isError).toBe(true)
+    expect(badType.text).toContain('removeWorktree must be a boolean')
+    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
+
+    // 2. Dirty preflight refusal returns isError: true with code 'guard_refused' and leaves agent running!
+    await fs.writeFile(path.join(worktreePath, 'dirty.txt'), 'uncommitted\n')
+    const refused = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: true })
+    expect(refused.isError).toBe(true)
+    expect(refused.details).toMatchObject({
+      code: 'guard_refused',
+      refused: true,
+      stopped: false,
+      status: 'running',
+      worktreeRemoved: false,
+      branchDeleted: false,
+    })
+    expect(refused.text).toContain('agent left running')
+    expect(h.runtime.getLiveInfo(cliAgentId).live).toBe(true)
+
+    // Clean up dirty file, commit and merge into main so cleanup succeeds cleanly without force.
+    await fs.rm(path.join(worktreePath, 'dirty.txt'))
+    await fs.writeFile(path.join(worktreePath, 'done.txt'), 'done\n')
+    gitSync(worktreePath, ['add', 'done.txt'])
+    gitSync(worktreePath, ['commit', '-m', 'Feature done'])
+    gitSync(h.repoDir, ['merge', '--ff-only', 'feat/tool-stop-cleanup'])
+
+    const cleaned = await h.exec('stop_cli_agent', { cliAgentId, removeWorktree: true })
+    expect(cleaned.isError).toBeFalsy()
+    expect(cleaned.details).toMatchObject({
+      cliAgentId,
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: true,
+      branchDeleted: true,
+      branchName: 'feat/tool-stop-cleanup',
+      worktreePath,
+      resumable: false,
+    })
+    expect(cleaned.text).toContain('removed its managed worktree')
+    expect(cleaned.text).toContain('Deleted local branch: feat/tool-stop-cleanup')
+    expect(existsSync(worktreePath)).toBe(false)
+    expect(h.audits.some((a) => a.toolName === 'stop_cli_agent' && a.botId === 'bot-alpha' && a.ok)).toBe(true)
+
+    // 3. Main checkout session reports cleanup-skipped cleanly without removing repo.
+    const mainStarted = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Main check',
+    })
+    const mainId = (mainStarted.details as { cliAgentId: string }).cliAgentId
+    const mainSkipped = await h.exec('stop_cli_agent', { cliAgentId: mainId, removeWorktree: true })
+    expect(mainSkipped.isError).toBeFalsy()
+    expect(mainSkipped.details).toMatchObject({
+      stopped: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      cleanupSkippedReason: 'main_checkout',
+    })
+    expect(mainSkipped.text).toContain('Worktree cleanup skipped (main_checkout)')
+    expect(existsSync(h.repoDir)).toBe(true)
+
+    // 4. Post-stop cleanup failure surfaces isError: true (no silent success) with redacted cleanup error and stopped: true.
+    const failStarted = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      task: 'Cleanup failure test',
+      newBranch: 'feat/tool-partial-fail',
+    })
+    const failId = (failStarted.details as { cliAgentId: string }).cliAgentId
+    const removeSpy = vi
+      .spyOn(h.git, 'removeWorktree')
+      .mockRejectedValueOnce(new Error('Permission denied using token=ghp_1234567890abcdefghijklmnop'))
+    try {
+      const partial = await h.exec('stop_cli_agent', { cliAgentId: failId, removeWorktree: true })
+      expect(partial.isError).toBe(true)
+      expect(partial.details).toMatchObject({
+        code: 'cleanup_failed',
+        stopped: true,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        partialFailure: true,
+      })
+      expect(partial.text).toContain('post-stop worktree cleanup failed')
+      expect(partial.text).not.toContain('ghp_1234567890abcdefghijklmnop')
+      expect(partial.text).toContain('[redacted]')
+    } finally {
+      removeSpy.mockRestore()
+    }
+
+    // 5. CLI-backed bot MCP bridge parity: tools/list exposes new stop_cli_agent schema and tools/call executes cleanup!
+    const mcpStarted = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      agent: 'claude',
+      task: 'MCP parity session',
+      newBranch: 'feat/mcp-stop-cleanup',
+    })
+    const mcpAgentId = (mcpStarted.details as { cliAgentId: string }).cliAgentId
+    const mcpWtPath = (mcpStarted.details as { worktreePath: string }).worktreePath
+
+    const mcpBridge = createBotMcpBridgeServer()
+    closeables.push(() => {
+      void mcpBridge.close()
+    })
+    const session = await mcpBridge.registerSession({
+      botId: 'bot-alpha',
+      getBotName: () => 'Alpha',
+      homeDir: h.dataDir,
+      registry: h.registry,
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      emit: () => undefined,
+      recordAudit: (entry) => h.audits.push(entry),
+    })
+
+    const mcpRequest = async (method: string, params: Record<string, unknown> = {}) => {
+      const res = await fetch(session.endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      return (await res.json()) as { result?: Record<string, unknown> }
+    }
+
+    const listResp = await mcpRequest('tools/list')
+    const mcpTools = (listResp.result?.tools as Array<{ name: string; description: string; inputSchema: { properties?: Record<string, unknown> } }>) ?? []
+    const mcpStop = mcpTools.find((t) => t.name === 'stop_cli_agent')
+    expect(mcpStop).toBeDefined()
+    expect(mcpStop?.description).toContain('removeWorktree')
+    expect(mcpStop?.inputSchema?.properties).toMatchObject({
+      cliAgentId: { type: 'string' },
+      removeWorktree: { type: 'boolean' },
+      deleteBranch: { type: 'boolean' },
+      force: { type: 'boolean' },
+    })
+
+    const callResp = await mcpRequest('tools/call', {
+      name: 'stop_cli_agent',
+      arguments: { cliAgentId: mcpAgentId, removeWorktree: true },
+    })
+    expect(callResp.result?.isError).toBeFalsy()
+    const contentText = ((callResp.result?.content as Array<{ text?: string }>) ?? [])[0]?.text ?? ''
+    expect(contentText).toContain('removed its managed worktree')
+    expect(contentText).toContain('Deleted local branch: feat/mcp-stop-cleanup')
+    expect(existsSync(mcpWtPath)).toBe(false)
   })
 })

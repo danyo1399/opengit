@@ -247,7 +247,7 @@ export function formatCliAgentWatchGuidance(
       return (
         `Next steps: Act on the final assistant text above${
           options.truncated ? ' (truncated; call `read_cli_agent_messages` only if you need the omitted tail)' : ''
-        }. Follow up with \`send_cli_agent_message\` only if a next step is actually needed.`
+        }. Follow up with \`send_cli_agent_message\` only if a next step is actually needed; once coding work is merged or no longer needed, call \`stop_cli_agent\` with \`removeWorktree: true\` to clean up its managed worktree.`
       )
     case 'failed':
       return (

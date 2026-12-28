@@ -185,6 +185,7 @@ import type {
   ResumeCliAgentInput,
   SendCliAgentMessageResult,
   StartCliAgentInput,
+  StopCliAgentOptions,
   StopCliAgentResult,
   StoredEvent,
 } from './cliAgents'
@@ -956,6 +957,8 @@ export interface TerminalAgentLaunchOptions {
   origin?: CliAgentLaunchOrigin
   /** Bot ID that launched this session when `origin === 'bot'`. */
   launchedByBotId?: string | null
+  /** True when the session created and owns its managed linked worktree; false when run in an existing checkout. */
+  managedWorktree?: boolean
 }
 
 /** Optional context passed when opening a built-in terminal for a CLI agent (or plain shell). */
@@ -1333,8 +1336,8 @@ export interface CliAgentsApi {
   resume(input: ResumeCliAgentInput): Promise<CliAgentLaunchResult>
   /** Send a follow-up prompt safely to a live idle CLI agent PTY. */
   sendMessage(cliAgentId: string, text: string): Promise<SendCliAgentMessageResult>
-  /** Stop a live CLI agent terminal cleanly (idempotent if already ended). */
-  stop(cliAgentId: string, options?: { reason?: string }): Promise<StopCliAgentResult>
+  /** Stop a live CLI agent terminal cleanly (idempotent if already ended), optionally cleaning up its managed worktree. */
+  stop(cliAgentId: string, options?: StopCliAgentOptions): Promise<StopCliAgentResult>
   /** Remove a linked CLI agent worktree (and optionally its local/remote branches) with UI-parity cleanup and guards. */
   removeWorktree(input: RemoveCliWorktreeInput): Promise<RemoveCliWorktreeResult>
   /** List currently live main-process-managed CLI agent terminal sessions for late renderer adoption. */

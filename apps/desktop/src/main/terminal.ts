@@ -597,6 +597,7 @@ export function captureLaunchConfigForTerminal(
     hookSettingsCreated: Boolean(statusSettings),
     ...(launch?.origin ? { origin: launch.origin } : {}),
     ...(launch?.launchedByBotId !== undefined ? { launchedByBotId: launch.launchedByBotId } : {}),
+    ...(typeof launch?.managedWorktree === 'boolean' ? { managedWorktree: launch.managedWorktree } : {}),
   })
 }
 

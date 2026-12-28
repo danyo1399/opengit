@@ -1920,3 +1920,550 @@ describe('Renderer UI adoption of bot-launched sessions', () => {
     }
   })
 })
+
+describe('stopSession optional managed worktree cleanup (issue #184)', () => {
+  it('keeps stop-only default unchanged and cleans up a clean merged managed worktree + local branch while leaving remote branch untouched and preserving history', async () => {
+    const h = await createRuntimeHarness()
+
+    // 1. Stop-only default preserves worktree, branch, saved session, and resumability.
+    const sStopOnly = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Stop only work',
+      newBranch: 'feat/stop-only-keep',
+      origin: 'bot',
+      launchedByBotId: 'bot-clean',
+    })
+    h.cliAgents.handleHookNote(sStopOnly.terminalId, {
+      status: { activity: 'ready', detail: 'Idle', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-stop-only',
+    })
+    const stoppedOnly = await h.runtime.stopSession(sStopOnly.cliAgentId)
+    expect(stoppedOnly).toMatchObject({
+      cliAgentId: sStopOnly.cliAgentId,
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      resumable: true,
+    })
+    expect(stoppedOnly.cleanupRequested).toBeUndefined()
+    expect(existsSync(sStopOnly.worktreePath!)).toBe(true)
+    expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/stop-only-keep')).toBe(true)
+    expect((await h.savedSessions.list()).some((s) => s.sessionId === 'claude-stop-only')).toBe(true)
+
+    // Resuming preserves managedWorktree: true so stop+cleanup still works after resume!
+    const resumedStopOnly = await h.runtime.resumeSession({
+      cliAgentId: sStopOnly.cliAgentId,
+      origin: 'bot',
+      launchedByBotId: 'bot-clean',
+    })
+    expect(resumedStopOnly.config?.managedWorktree).toBe(true)
+    const cleanedAfterResume = await h.runtime.stopSession(resumedStopOnly.cliAgentId, {
+      removeWorktree: true,
+    })
+    expect(cleanedAfterResume).toMatchObject({
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: true,
+      branchDeleted: true,
+      branchName: 'feat/stop-only-keep',
+      resumable: false,
+    })
+    expect(existsSync(sStopOnly.worktreePath!)).toBe(false)
+
+    // 2. Clean merged worktree + pushed remote branch: removes worktree & local branch, leaves remote branch untouched!
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Implement merged feature',
+      newBranch: 'feat/merged-cleanup',
+      origin: 'bot',
+      launchedByBotId: 'bot-clean',
+    })
+    const wtPath = started.worktreePath!
+    h.cliAgents.handleHookNote(started.terminalId, {
+      status: { activity: 'done', detail: 'Merged work done', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-merged-1',
+      rawNote: {
+        hook_event_name: 'Stop',
+        session_id: 'claude-merged-1',
+        last_assistant_message: 'Implemented and merged feature.',
+      },
+    })
+
+    // Commit in worktree, push to origin, and merge into main so the branch is clean & merged.
+    await fs.writeFile(path.join(wtPath, 'merged.txt'), 'merged feature\n')
+    gitSync(wtPath, ['add', 'merged.txt'])
+    gitSync(wtPath, ['commit', '-m', 'Merged feature commit'])
+    gitSync(wtPath, ['push', '-u', 'origin', 'feat/merged-cleanup'])
+    gitSync(h.repo.dir, ['merge', '--ff-only', 'feat/merged-cleanup'])
+
+    const info = (await h.repos.inspect(h.repo.dir))!
+    await h.repoPins.setPinnedWorktrees(info.commonDir, [wtPath])
+
+    const worktreeRemovedEvents: unknown[] = []
+    h.eventBus.subscribe('worktree.removed', (payload) => {
+      worktreeRemovedEvents.push(payload)
+    })
+
+    const result = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      origin: 'bot',
+    })
+    expect(result).toMatchObject({
+      cliAgentId: started.cliAgentId,
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      resumable: false,
+      cleanupRequested: true,
+      worktreeRemoved: true,
+      branchDeleted: true,
+      branchName: 'feat/merged-cleanup',
+      worktreePath: wtPath,
+      clearedPinnedWorktree: true,
+    })
+    expect(result.partialFailure).toBeUndefined()
+    expect(existsSync(wtPath)).toBe(false)
+
+    // Local branch deleted, remote branch UNTOUCHED!
+    const branchesAfter = await h.git.branches(h.repo.dir)
+    expect(branchesAfter.some((b) => b.isLocal && b.name === 'feat/merged-cleanup')).toBe(false)
+    expect(branchesAfter.some((b) => b.isRemote && b.name === 'origin/feat/merged-cleanup')).toBe(true)
+
+    // Pinned worktree and paused sessions cleared.
+    expect(await h.repoPins.getPinnedWorktrees(info.commonDir)).toEqual([])
+    expect((await h.savedSessions.list()).filter((s) => s.cwd === wtPath)).toEqual([])
+
+    // Conversation history preserved as ended record!
+    const historyRow = await h.cliAgents.cliAgentsApi.get(started.cliAgentId)
+    expect(historyRow).not.toBeNull()
+    expect(historyRow?.endedAt).not.toBeNull()
+    expect(historyRow?.exitReason).toBe('stopped')
+    const msgs = await h.cliAgents.cliAgentsApi.messages(started.cliAgentId)
+    expect(msgs.messages.some((m) => m.text.includes('Implemented and merged feature.'))).toBe(true)
+
+    await new Promise((r) => setTimeout(r, 15))
+    expect(worktreeRemovedEvents).toHaveLength(1)
+  })
+
+  it('removes worktree while keeping local branch when deleteBranch is false (even with unmerged commits)', async () => {
+    const h = await createRuntimeHarness()
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Keep branch work',
+      newBranch: 'feat/keep-branch',
+      origin: 'bot',
+      launchedByBotId: 'bot-clean',
+    })
+    const wtPath = started.worktreePath!
+
+    // Make an unmerged commit (clean working tree) — with deleteBranch: false, branch is preserved so no force needed!
+    await fs.writeFile(path.join(wtPath, 'keep.txt'), 'unmerged commit\n')
+    gitSync(wtPath, ['add', 'keep.txt'])
+    gitSync(wtPath, ['commit', '-m', 'Unmerged commit on kept branch'])
+
+    const result = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      deleteBranch: false,
+      origin: 'bot',
+    })
+    expect(result).toMatchObject({
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: true,
+      branchDeleted: false,
+      branchName: 'feat/keep-branch',
+      worktreePath: wtPath,
+      resumable: false,
+    })
+    expect(existsSync(wtPath)).toBe(false)
+    expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/keep-branch')).toBe(true)
+  })
+
+  it('preflights safety guards BEFORE stopping (dirty, locked, unmerged/unpushed, another agent, running chat) and leaves agent running & repo unmutated without force, then overrides with force: true', async () => {
+    const h = await createRuntimeHarness()
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Guarded worktree',
+      newBranch: 'feat/guarded-stop',
+      origin: 'bot',
+      launchedByBotId: 'bot-guard',
+    })
+    const wtPath = started.worktreePath!
+
+    // 1. Dirty / untracked file -> refused before stopping, agent stays live!
+    const untrackedFile = path.join(wtPath, 'untracked.txt')
+    await fs.writeFile(untrackedFile, 'wip\n')
+
+    const dirtyRefused = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      origin: 'bot',
+    })
+    expect(dirtyRefused).toMatchObject({
+      stopped: false,
+      alreadyEnded: false,
+      status: 'running',
+      refused: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      branchName: 'feat/guarded-stop',
+      worktreePath: wtPath,
+    })
+    expect(dirtyRefused.guard?.dirty).toBe(true)
+    expect(dirtyRefused.guard?.runningCliAgents).toBe(0) // Target session excluded!
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+    expect(existsSync(untrackedFile)).toBe(true)
+
+    // 2. Clean worktree, unmerged/unpushed commit -> refused with deleteBranch: true (default), agent stays live!
+    await fs.rm(untrackedFile)
+    await fs.writeFile(path.join(wtPath, 'unmerged.txt'), 'not merged yet\n')
+    gitSync(wtPath, ['add', 'unmerged.txt'])
+    gitSync(wtPath, ['commit', '-m', 'Unmerged commit'])
+
+    const unmergedRefused = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      origin: 'bot',
+    })
+    expect(unmergedRefused.refused).toBe(true)
+    expect(unmergedRefused.stopped).toBe(false)
+    expect(unmergedRefused.guard?.unmerged).toBe(true)
+    expect(unmergedRefused.guard?.unpushed).toBe(true)
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+    expect(existsSync(wtPath)).toBe(true)
+    expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/guarded-stop')).toBe(true)
+
+    // 3. Locked worktree -> refused even with deleteBranch: false, agent stays live!
+    gitSync(h.repo.dir, ['worktree', 'lock', wtPath])
+    const lockedRefused = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      deleteBranch: false,
+      origin: 'bot',
+    })
+    expect(lockedRefused.refused).toBe(true)
+    expect(lockedRefused.stopped).toBe(false)
+    expect(lockedRefused.guard?.locked).toBe(true)
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+
+    // 4. Target session excluded from running guard while ANOTHER live CLI agent and a running chat block cleanup!
+    gitSync(h.repo.dir, ['worktree', 'unlock', wtPath])
+    const otherAgent = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: wtPath,
+      agent: 'codex',
+      task: 'Peer session in same worktree',
+      origin: 'bot',
+      launchedByBotId: 'bot-guard',
+    })
+    h.setRunningChats([{ id: 'chat-blocking', cwd: wtPath, busy: true }])
+
+    const peerRefused = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      deleteBranch: false,
+      origin: 'bot',
+    })
+    expect(peerRefused.refused).toBe(true)
+    expect(peerRefused.stopped).toBe(false)
+    expect(peerRefused.guard?.runningCliAgents).toBe(1) // Only the OTHER agent!
+    expect(peerRefused.guard?.runningAgentChats).toBe(1)
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+    expect(h.runtime.getLiveInfo(otherAgent.cliAgentId).live).toBe(true)
+
+    // 5. Push branch to origin + re-lock + make dirty, then force: true overrides all guards while leaving remote branch untouched!
+    gitSync(wtPath, ['push', '-u', 'origin', 'feat/guarded-stop'])
+    await fs.writeFile(path.join(wtPath, 'dirty-again.txt'), 'discard me\n')
+    gitSync(h.repo.dir, ['worktree', 'lock', wtPath])
+
+    const forced = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      deleteBranch: true,
+      force: true,
+      origin: 'bot',
+    })
+    expect(forced).toMatchObject({
+      stopped: true,
+      alreadyEnded: false,
+      status: 'ended',
+      worktreeRemoved: true,
+      branchDeleted: true,
+      branchName: 'feat/guarded-stop',
+      closedCliAgentIds: [otherAgent.cliAgentId],
+      stoppedAgentChats: 1,
+    })
+    expect(existsSync(wtPath)).toBe(false)
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(false)
+    expect(h.runtime.getLiveInfo(otherAgent.cliAgentId).live).toBe(false)
+    const branchesAfter = await h.git.branches(h.repo.dir)
+    expect(branchesAfter.some((b) => b.isLocal && b.name === 'feat/guarded-stop')).toBe(false)
+    // Remote branch must remain untouched by stop_cli_agent even with force: true!
+    expect(branchesAfter.some((b) => b.isRemote && b.name === 'origin/feat/guarded-stop')).toBe(true)
+  })
+
+  it('never removes main checkout, existing linked worktrees started via worktreePath, or unregistered paths (even with force: true)', async () => {
+    const h = await createRuntimeHarness()
+
+    // 1. Main checkout session
+    const mainSession = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      task: 'Main checkout work',
+      origin: 'bot',
+      launchedByBotId: 'bot-safe',
+    })
+    const mainStopped = await h.runtime.stopSession(mainSession.cliAgentId, {
+      removeWorktree: true,
+      force: true,
+      origin: 'bot',
+    })
+    expect(mainStopped).toMatchObject({
+      stopped: true,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      cleanupSkippedReason: 'main_checkout',
+    })
+    expect(existsSync(h.repo.dir)).toBe(true)
+
+    // 2. Existing linked worktree passed via worktreePath (NOT created by this session)
+    const existingWtPath = computeWorktreeFolder(h.repo.dir, 'feat/preexisting-wt')
+    await h.git.addWorktree(h.repo.dir, { path: existingWtPath, newBranch: 'feat/preexisting-wt' })
+    const existingSession = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: existingWtPath,
+      agent: 'claude',
+      task: 'Run in existing worktree',
+      origin: 'bot',
+      launchedByBotId: 'bot-safe',
+    })
+    expect(existingSession.config?.managedWorktree).toBe(false)
+
+    const existingStopped = await h.runtime.stopSession(existingSession.cliAgentId, {
+      removeWorktree: true,
+      force: true,
+      origin: 'bot',
+    })
+    expect(existingStopped).toMatchObject({
+      stopped: true,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      cleanupSkippedReason: 'existing_checkout',
+    })
+    expect(existsSync(existingWtPath)).toBe(true)
+    expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/preexisting-wt')).toBe(true)
+
+    // 3. Unregistered path outside repo (even if a record somehow points to it with managedWorktree: true)
+    const outsideDir = await makeTempDir('opengit-unregistered-dir-')
+    const registered = h.cliAgents.terminalHooks.createFromTerminal('term-unreg', {
+      cwd: outsideDir,
+      repoPath: h.repo.dir,
+      worktreePath: outsideDir,
+      branch: 'feat/fake',
+      harnessId: 'claude',
+      task: 'Unregistered',
+      config: {
+        harnessId: 'claude',
+        agentName: 'Claude Code',
+        customCommand: null,
+        customArgs: [],
+        launchCommand: null,
+        model: null,
+        usesDefaultModel: true,
+        allowAllTools: false,
+        setupCommands: [],
+        trustPaths: [],
+        attachments: [],
+        task: 'Unregistered',
+        sessionName: null,
+        harnessSessionId: null,
+        resumed: false,
+        hooksKind: null,
+        hookSettingsCreated: false,
+        managedWorktree: true,
+      },
+    })!
+    const unregStopped = await h.runtime.stopSession(registered.id, {
+      removeWorktree: true,
+      force: true,
+      origin: 'bot',
+    })
+    expect(unregStopped).toMatchObject({
+      alreadyEnded: true,
+      stopped: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      cleanupSkippedReason: 'worktree_not_registered',
+    })
+    expect(existsSync(outsideDir)).toBe(true)
+  })
+
+  it('supports already-ended session cleanup and idempotent repeat calls', async () => {
+    const h = await createRuntimeHarness()
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Already ended cleanup',
+      newBranch: 'feat/ended-cleanup',
+      origin: 'bot',
+      launchedByBotId: 'bot-idem',
+    })
+    const wtPath = started.worktreePath!
+
+    // Stop-only first.
+    const firstStop = await h.runtime.stopSession(started.cliAgentId)
+    expect(firstStop.stopped).toBe(true)
+    expect(existsSync(wtPath)).toBe(true)
+
+    // Now stop with removeWorktree: true on the already-ended session -> cleans up worktree & branch!
+    const cleanupEnded = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      origin: 'bot',
+    })
+    expect(cleanupEnded).toMatchObject({
+      alreadyEnded: true,
+      stopped: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: true,
+      branchDeleted: true,
+      branchName: 'feat/ended-cleanup',
+      worktreePath: wtPath,
+    })
+    expect(existsSync(wtPath)).toBe(false)
+
+    // Repeat call after worktree is gone -> idempotent cleanup-skipped result.
+    const repeat = await h.runtime.stopSession(started.cliAgentId, {
+      removeWorktree: true,
+      origin: 'bot',
+    })
+    expect(repeat).toMatchObject({
+      alreadyEnded: true,
+      stopped: false,
+      status: 'ended',
+      cleanupRequested: true,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      cleanupSkippedReason: 'worktree_not_registered',
+    })
+  })
+
+  it('returns structured partial-success results on post-stop cleanup failure (both worktree removal failure and branch deletion failure)', async () => {
+    const h = await createRuntimeHarness()
+
+    // Case 1: git.removeWorktree fails unexpectedly AFTER target process stopped.
+    const s1 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Partial failure wt',
+      newBranch: 'feat/partial-wt-fail',
+      origin: 'bot',
+      launchedByBotId: 'bot-partial',
+    })
+    const wt1 = s1.worktreePath!
+    h.cliAgents.handleHookNote(s1.terminalId, {
+      status: { activity: 'ready', detail: 'Idle', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-partial-1',
+    })
+
+    const removeSpy = vi.spyOn(h.git, 'removeWorktree').mockRejectedValueOnce(new Error('EACCES: directory busy'))
+    try {
+      const partial1 = await h.runtime.stopSession(s1.cliAgentId, {
+        removeWorktree: true,
+        origin: 'bot',
+      })
+      expect(partial1).toMatchObject({
+        cliAgentId: s1.cliAgentId,
+        stopped: true,
+        alreadyEnded: false,
+        status: 'ended',
+        cleanupRequested: true,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        branchName: 'feat/partial-wt-fail',
+        worktreePath: wt1,
+        partialFailure: true,
+        resumable: true,
+      })
+      expect(partial1.cleanupError).toContain('EACCES: directory busy')
+      expect(partial1.partialFailures).toHaveLength(1)
+      expect(h.runtime.getLiveInfo(s1.cliAgentId).live).toBe(false)
+      expect(existsSync(wt1)).toBe(true)
+      expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/partial-wt-fail')).toBe(true)
+      // Saved session re-persisted so user/bot can still resume after failed cleanup!
+      expect((await h.savedSessions.list()).some((s) => s.sessionId === 'claude-partial-1')).toBe(true)
+    } finally {
+      removeSpy.mockRestore()
+    }
+
+    // Case 2: git.removeWorktree succeeds, but git.deleteBranch fails -> worktreeRemoved: true, branchDeleted: false, partialFailure: true!
+    const s2 = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      agent: 'claude',
+      task: 'Partial failure branch',
+      newBranch: 'feat/partial-branch-fail',
+      origin: 'bot',
+      launchedByBotId: 'bot-partial',
+    })
+    const wt2 = s2.worktreePath!
+    const deleteBranchSpy = vi.spyOn(h.git, 'deleteBranch').mockRejectedValueOnce(new Error('branch locked by reflog'))
+    try {
+      const partial2 = await h.runtime.stopSession(s2.cliAgentId, {
+        removeWorktree: true,
+        deleteBranch: true,
+        origin: 'bot',
+      })
+      expect(partial2).toMatchObject({
+        cliAgentId: s2.cliAgentId,
+        stopped: true,
+        status: 'ended',
+        worktreeRemoved: true,
+        branchDeleted: false,
+        branchName: 'feat/partial-branch-fail',
+        worktreePath: wt2,
+        partialFailure: true,
+        resumable: false,
+      })
+      expect(partial2.cleanupError).toContain('branch locked by reflog')
+      expect(existsSync(wt2)).toBe(false)
+      expect((await h.git.branches(h.repo.dir)).some((b) => b.isLocal && b.name === 'feat/partial-branch-fail')).toBe(true)
+    } finally {
+      deleteBranchSpy.mockRestore()
+    }
+  })
+
+  it('rejects invalid stopSession option combinations clearly', async () => {
+    const h = await createRuntimeHarness()
+    const started = await h.runtime.startSession({
+      repoPath: h.repo.dir,
+      worktreePath: h.repo.dir,
+      agent: 'claude',
+      origin: 'bot',
+      launchedByBotId: 'bot-val',
+    })
+    await expect(
+      h.runtime.stopSession(started.cliAgentId, { deleteBranch: true }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      h.runtime.stopSession(started.cliAgentId, { force: true }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      h.runtime.stopSession(started.cliAgentId, { removeWorktree: 'yes' as unknown as boolean }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    // Session was never stopped by invalid calls.
+    expect(h.runtime.getLiveInfo(started.cliAgentId).live).toBe(true)
+  })
+})
