@@ -37,6 +37,9 @@ import {
   type BotMessagePin,
   type BotSkillInclusionItem,
   type BotSkillInclusionMode,
+  type BotTaskCancelResult,
+  type BotTasksChangedPayload,
+  type BotTaskSummary,
   type BotToolOutputDetail,
   type BotTranscriptPaginationState,
   type CopyBotSkillToLibraryResult,
@@ -213,7 +216,11 @@ export interface RemoteBotsStore {
   skillInclusionsLoadedByBot: Record<string, boolean>
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
-  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
+  tasksByBot: Record<string, BotTaskSummary[]>
+  tasksLoadedByBot: Record<string, boolean>
+  tasksLoadingByBot: Record<string, boolean>
+  tasksErrorByBot: Record<string, string | null>
   channelsById: Record<string, BotChannelDetail>
   channelLoadingById: Record<string, boolean>
   channelErrorById: Record<string, string | null>
@@ -240,10 +247,10 @@ export interface RemoteBotsStore {
     botId: string,
     options?: {
       pushHistory?: boolean
-      subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'
+      subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
     },
   ) => Promise<RemoteWebBotDetailResponse | null>
-  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null
   loadChannel: (
     channelId: string,
     options?: BotChannelQueryOptions & { appendOlder?: boolean },
@@ -285,6 +292,8 @@ export interface RemoteBotsStore {
   answerApproval: (botId: string, requestId: string, answer: AgentApproval) => Promise<void>
   setPendingQuote: (botId: string, quote: MessageQuote | null) => void
   setDraft: (botId: string, text: string) => void
+  loadBotTasks: (botId: string, options?: { force?: boolean }) => Promise<BotTaskSummary[]>
+  cancelBotTask: (botId: string, taskId: string) => Promise<BotTaskCancelResult>
 
   loadBotAttachments: (botId: string, options?: { force?: boolean }) => Promise<RemoteWebAttachmentRecord[]>
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
@@ -423,7 +432,11 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadedByBot: {} as Record<string, boolean>,
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
-  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null,
+  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | null,
+  tasksByBot: {} as Record<string, BotTaskSummary[]>,
+  tasksLoadedByBot: {} as Record<string, boolean>,
+  tasksLoadingByBot: {} as Record<string, boolean>,
+  tasksErrorByBot: {} as Record<string, string | null>,
   channelsById: {} as Record<string, BotChannelDetail>,
   channelLoadingById: {} as Record<string, boolean>,
   channelErrorById: {} as Record<string, string | null>,
@@ -431,7 +444,7 @@ const INITIAL_DATA_STATE = {
   channelLastViewedSeqById: {} as Record<string, number>,
 }
 
-const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
+const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0, activeTasks: 0 }
 
 function mergeReferencedAttachments(
   existing: Record<string, RemoteWebAttachmentRecord | null> | undefined,
@@ -487,6 +500,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   let inflightSkillLibrary: Promise<RemoteWebSkillLibraryListResponse | null> | null = null
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
+  const inflightTasks = new Map<string, Promise<BotTaskSummary[]>>()
   const inflightWorkflows = new Map<string, Promise<RemoteWebWorkflowSummary[]>>()
   const inflightWorkflowDetails = new Map<string, Promise<RemoteWebWorkflowDetailResponse>>()
   const inflightWorkflowRunDetails = new Map<string, Promise<RemoteWebWorkflowRunDetailResponse>>()
@@ -1195,6 +1209,42 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               ...(data.timezone ? { profileTimezone: data.timezone } : {}),
             }
           })
+          return
+        }
+        if (name === 'bots:tasks') {
+          const data = payload as BotTasksChangedPayload
+          set((state) => {
+            const prevCounts = state.countsByBot[data.botId] ?? EMPTY_COUNTS
+            const nextBots = state.bots.map((b) =>
+              b.id === data.botId
+                ? { ...b, activeTasks: data.activeSummary.activeCount > 0 ? data.activeSummary : null }
+                : b,
+            )
+            const nextChannels = { ...state.channelsById }
+            for (const [chId, detail] of Object.entries(nextChannels)) {
+              if (detail.participants.some((p) => p.botId === data.botId)) {
+                nextChannels[chId] = {
+                  ...detail,
+                  participants: detail.participants.map((p) =>
+                    p.botId === data.botId
+                      ? { ...p, activeTasks: data.activeSummary.activeCount > 0 ? data.activeSummary : null }
+                      : p,
+                  ),
+                }
+              }
+            }
+            return {
+              bots: nextBots,
+              channelsById: nextChannels,
+              countsByBot: {
+                ...state.countsByBot,
+                [data.botId]: { ...prevCounts, activeTasks: data.activeSummary.activeCount },
+              },
+            }
+          })
+          if (get().tasksLoadedByBot[data.botId]) {
+            void get().loadBotTasks(data.botId, { force: true }).catch(() => undefined)
+          }
           return
         }
         if (name === 'bots:workflows') {
@@ -3083,6 +3133,69 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
       inflightWorkflowRunDetails.set(key, promise)
       return promise
+    },
+
+    loadBotTasks: async (botId, opts) => {
+      if (!opts?.force && get().tasksLoadedByBot[botId]) {
+        return get().tasksByBot[botId] ?? []
+      }
+      const existing = inflightTasks.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: true },
+        tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+      }))
+      const promise = remoteApi
+        .listTasks(botId, { includeTerminal: true, limit: 100 })
+        .then((res) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
+              tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
+              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, activeTasks: res.activeCount },
+              },
+            }
+          })
+          return res.tasks
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set((state) => ({
+            tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+            tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          if (inflightTasks.get(botId) === promise) {
+            inflightTasks.delete(botId)
+          }
+        })
+      inflightTasks.set(botId, promise)
+      return promise
+    },
+
+    cancelBotTask: async (botId, taskId) => {
+      try {
+        const res = await remoteApi.cancelTask(botId, taskId)
+        if (get().tasksLoadedByBot[botId]) {
+          void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
+        }
+        return res
+      } catch (cause) {
+        return {
+          ok: false,
+          taskId,
+          outcome: 'failed',
+          code: 'cancel_failed',
+          error: remoteErrorMessage(cause),
+        }
+      }
     },
 
     loadToolOutput: async (botId, messageId) => {

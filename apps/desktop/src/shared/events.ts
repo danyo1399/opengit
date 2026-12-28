@@ -127,6 +127,7 @@ export interface EventMap {
   'bot.pins': AppEvents['bots:pins']
   'bot.routines': AppEvents['bots:routines']
   'bot.routineFailure': AppEvents['bots:routine-failed']
+  'bot.tasks': AppEvents['bots:tasks']
   'bot.metrics': AppEvents['bots:metrics']
   'bot.settled': BotSettledEvent
   'bot.message': BotMessageEvent

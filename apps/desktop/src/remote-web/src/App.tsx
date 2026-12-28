@@ -47,7 +47,9 @@ import {
   FolderInput,
   FolderPlus,
   GripVertical,
+  Hourglass,
   KeyRound,
+  ListTodo,
   LoaderCircle,
   LogOut,
   Minimize2,
@@ -90,6 +92,7 @@ import {
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
   cliBotHarnessDisplayName,
+  formatBotActiveTasksTooltip,
   formatBotMessageTime,
   formatPinAttributionLabel,
   formatQueuedOriginLabel,
@@ -130,6 +133,7 @@ import { KnowledgeSubView } from './components/KnowledgeSubView'
 import { SkillLibrarySubView } from './components/SkillLibrarySubView'
 import { PushNotificationSheet } from './components/PushNotificationSheet'
 import { RoutinesSubView } from './components/RoutinesSubView'
+import { TasksSubView } from './components/TasksSubView'
 import { WorkflowsSubView } from './components/WorkflowsSubView'
 import {
   BotAvatar,
@@ -1089,8 +1093,24 @@ function BotListPanel({
               <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
                 {preview}
               </span>
-              {(queuedCount > 0 || bot.unread > 0) && (
+              {(queuedCount > 0 || (bot.activeTasks?.activeCount ?? 0) > 0 || bot.unread > 0) && (
                 <span className="rw-bot-row__badges">
+                  {(bot.activeTasks?.activeCount ?? 0) > 0 && (
+                    <span
+                      className={cx(
+                        'rw-tasks-badge',
+                        !bot.busy && 'rw-tasks-badge--waiting',
+                      )}
+                      data-testid="bot-active-tasks-badge"
+                      data-active-tasks={String(bot.activeTasks!.activeCount)}
+                      data-idle-waiting={!bot.busy ? 'true' : 'false'}
+                      title={formatBotActiveTasksTooltip(bot.activeTasks)}
+                      aria-label={formatBotActiveTasksTooltip(bot.activeTasks)}
+                    >
+                      <Hourglass className="rw-icon-xs" aria-hidden />
+                      <span>{bot.activeTasks!.activeCount > 99 ? '99+' : bot.activeTasks!.activeCount}</span>
+                    </span>
+                  )}
                   {queuedCount > 0 && (
                     <span
                       className={cx(
@@ -1863,7 +1883,7 @@ function BotChatPanel({
   }, [isSubBot, parentBot, openBot, showList])
 
   const [activeSubView, setActiveSubView] = useState<
-    'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'
+    'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
   >('chat')
   const [menuOpen, setMenuOpen] = useState(false)
   const [pinsOpen, setPinsOpen] = useState(false)
@@ -2055,7 +2075,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows') => {
+    (next: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks') => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -2450,6 +2470,7 @@ function BotChatPanel({
   const storedWorkflowsCount = workflowsLoaded
     ? (storedWorkflows?.length ?? 0)
     : (botCounts?.workflows ?? 0)
+  const activeTasksCount = bot.activeTasks?.activeCount ?? botCounts?.activeTasks ?? 0
   const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
   const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
@@ -2721,6 +2742,31 @@ function BotChatPanel({
           >
             <Workflow className="rw-icon" aria-hidden />
           </button>
+          <span className="rw-topbar__tasks-wrap">
+            <button
+              type="button"
+              className={cx('rw-icon-btn', activeSubView === 'tasks' && 'rw-icon-btn--active')}
+              aria-label={activeTasksCount > 0 ? `Tasks (${activeTasksCount} active)` : 'Tasks'}
+              title={
+                activeTasksCount > 0
+                  ? formatBotActiveTasksTooltip(bot.activeTasks) || `Tasks (${activeTasksCount} active)`
+                  : 'Tasks'
+              }
+              aria-pressed={activeSubView === 'tasks'}
+              data-testid="bot-tasks-toggle"
+              data-active-tasks={String(activeTasksCount)}
+              onClick={() => switchSubView(activeSubView === 'tasks' ? 'chat' : 'tasks')}
+            >
+              <ListTodo className="rw-icon" aria-hidden />
+            </button>
+            {activeTasksCount > 0 && (
+              <span
+                className="rw-topbar__tasks-dot"
+                data-testid="bot-tasks-active-dot"
+                aria-hidden
+              />
+            )}
+          </span>
           <button
             type="button"
             className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
@@ -2756,13 +2802,14 @@ function BotChatPanel({
               {inheritedSectionName}
             </span>
           )}
-          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy) && (
+          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy || activeTasksCount > 0) && (
             <span
               className={cx(
                 'rw-subbot-bar__status-pill',
-                bot.waitingApproval && 'rw-subbot-bar__status-pill--waiting',
+                (bot.waitingApproval || (!bot.busy && activeTasksCount > 0)) && 'rw-subbot-bar__status-pill--waiting',
               )}
               data-testid="bot-subbot-status"
+              title={!bot.busy && activeTasksCount > 0 ? formatBotActiveTasksTooltip(bot.activeTasks) : undefined}
             >
               {bot.waitingApproval
                 ? 'Waiting approval'
@@ -2770,7 +2817,9 @@ function BotChatPanel({
                   ? 'Compacting…'
                   : bot.cliManualControl
                     ? 'Manual control'
-                    : 'Working…'}
+                    : bot.busy
+                      ? 'Working…'
+                      : `Waiting (${activeTasksCount} ${activeTasksCount === 1 ? 'task' : 'tasks'})`}
             </span>
           )}
         </div>
@@ -2901,6 +2950,8 @@ function BotChatPanel({
         <RoutinesSubView bot={bot} onBack={() => switchSubView('chat')} />
       ) : activeSubView === 'workflows' ? (
         <WorkflowsSubView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'tasks' ? (
+        <TasksSubView bot={bot} onBack={() => switchSubView('chat')} onJumpToMessage={jumpFromOverlay} />
       ) : (
         <div className="rw-chat__body">
           {searchOpen && (
@@ -3642,6 +3693,15 @@ function BotChatPanel({
               >
                 <Workflow className="rw-icon" aria-hidden />
                 <span>Workflows{storedWorkflowsCount > 0 ? ` (${storedWorkflowsCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-tasks"
+                onClick={() => switchSubView(activeSubView === 'tasks' ? 'chat' : 'tasks')}
+              >
+                <ListTodo className="rw-icon" aria-hidden />
+                <span>Tasks{activeTasksCount > 0 ? ` (${activeTasksCount} active)` : ''}</span>
               </button>
               <button
                 type="button"

@@ -29,6 +29,7 @@ import {
   CheckCircle2,
   FileText,
   Hash,
+  Hourglass,
   LoaderCircle,
   MessageSquare,
   Pencil,
@@ -53,6 +54,7 @@ import {
   cliBotHarnessDisplayName,
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
+  formatBotActiveTasksTooltip,
   formatBotMessageTime,
   projectChannelMessageText,
   resolveChannelDisplayName,
@@ -1157,6 +1159,21 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       <span className={cx('og-bots__channel-status', `og-bots__channel-status--${p.status}`)}>
                         {statusLabel(p.status)}
                       </span>
+                      {!isLeft && (p.activeTasks?.activeCount ?? summary?.activeTasks?.activeCount ?? 0) > 0 && (() => {
+                        const activeTasksSummary = p.activeTasks ?? summary?.activeTasks ?? null
+                        const count = activeTasksSummary?.activeCount ?? 0
+                        return (
+                          <span
+                            className="og-bots__channel-tasks-pill"
+                            data-testid="channel-participant-active-tasks"
+                            data-active-tasks={String(count)}
+                            title={formatBotActiveTasksTooltip(activeTasksSummary)}
+                          >
+                            <Hourglass className="og-bots__channel-tasks-icon" aria-hidden />
+                            <span>{count} {count === 1 ? 'task' : 'tasks'}</span>
+                          </span>
+                        )
+                      })()}
                       {unreadCount > 0 && !isLeft && (
                         <span className="og-bots__channel-unread-pill" data-testid="channel-subbot-unread">
                           {unreadCount > 99 ? '99+' : unreadCount} unread

@@ -20,6 +20,12 @@ import type {
   SkillLibraryListResult,
 } from './skillLibrary'
 import type {
+  BotTaskCancelResult,
+  BotTasksListOptions,
+  BotTasksListResult,
+  BotTaskSummary,
+} from './botTasks'
+import type {
   BotRoutine,
   BotRoutineRun,
   CreateRoutineInput,
@@ -1253,6 +1259,12 @@ export interface BotsApi {
   deleteRoutine(botId: string, routineId: string): Promise<boolean>
   /** Trigger an immediate manual run of a scheduled routine (does not shift schedule or auto-retry). */
   runRoutineNow(botId: string, routineId: string): Promise<{ routine: BotRoutine; run: BotRoutineRun }>
+  /** List unified active and recent terminal tasks for a bot. */
+  listTasks(botId: string, options?: BotTasksListOptions): Promise<BotTasksListResult>
+  /** Fetch one unified sanitized task summary by namespaced `taskId` scoped to `botId`. */
+  getTask(botId: string, taskId: string): Promise<BotTaskSummary | null>
+  /** Cancel a permitted non-terminal task owned by `botId`, dispatching to its owning primitive. */
+  cancelTask(botId: string, taskId: string): Promise<BotTaskCancelResult>
   /** Query aggregated AI usage, cost, efficiency, delegation, and comparison metrics for the Bots Dashboard. */
   getMetricsDashboard(query: BotMetricsQuery): Promise<BotMetricsDashboardData>
   /** List root traces matching dashboard filters for the Causation Explorer. */

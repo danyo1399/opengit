@@ -48,6 +48,8 @@ const botsApiMock = {
   setMessagePinned: vi.fn(),
   searchMessages: vi.fn(),
   getChannel: vi.fn(),
+  listTasks: vi.fn(),
+  cancelTask: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -841,5 +843,102 @@ describe('botStore', () => {
     await useBots.getState().openBot(sub.id)
     await useBots.getState().deleteBot(parent.id)
     expect(useBots.getState().activeBotId).toBeNull()
+  })
+
+  it('loads, live-syncs active task indicators on bot list and channel roster, and cancels tasks', async () => {
+    const owner = makeBot({ id: 'bot-owner', name: 'Owner' })
+    const sub = makeBot({ id: 'bot-sub', name: 'Sub', parentBotId: 'bot-owner' })
+    useBots.getState().syncBots({ bots: [owner, sub], models: [MODEL], defaultModel: MODEL })
+    useBots.setState({
+      channelsById: {
+        'bot-owner': {
+          channelId: 'bot-owner',
+          ownerBotId: 'bot-owner',
+          participants: [
+            {
+              botId: 'bot-sub',
+              name: 'Sub',
+              role: 'sub-bot',
+              status: 'idle',
+              busy: false,
+              compacting: false,
+              waitingApproval: false,
+              queuedCount: 0,
+              avatarKind: 'emoji',
+              avatarColor: 'blue',
+              avatarEmoji: '🤖',
+              avatarImageVersion: null,
+              highWaterMark: 1,
+              leftAt: null,
+            },
+          ],
+          events: [],
+          hasMore: false,
+          oldestSeq: null,
+          newestSeq: null,
+          latestSeq: 1,
+          totalEvents: 1,
+        },
+      },
+    })
+
+    const sampleTask = {
+      taskId: 'wait:w1',
+      kind: 'direct_wait' as const,
+      status: 'waiting' as const,
+      ownerBotId: 'bot-sub',
+      title: 'Waiting on reply',
+      target: { kind: 'bot' as const, id: 'bot-owner', name: 'Owner' },
+      createdAt: 1000,
+      updatedAt: 1000,
+      startedAt: 1000,
+      finishedAt: null,
+      cancellable: true,
+      nonCancellableReason: null,
+      outcome: null,
+      error: null,
+      cancelledBy: null,
+      refs: { sourceId: 'w1', targetBotId: 'bot-owner' },
+    }
+    botsApiMock.listTasks.mockResolvedValue({
+      botId: 'bot-sub',
+      tasks: [sampleTask],
+      activeCount: 1,
+      totalCount: 1,
+      hasMore: false,
+      updatedAt: 1000,
+    })
+
+    const loaded = await useBots.getState().loadBotTasks('bot-sub')
+    expect(loaded).toHaveLength(1)
+    expect(useBots.getState().countsByBot['bot-sub']?.activeTasks).toBe(1)
+
+    // Live bots:tasks sync updates both bot list activeTasks AND channel participant roster activeTasks!
+    useBots.getState().syncBotTasks({
+      botId: 'bot-sub',
+      activeSummary: {
+        activeCount: 1,
+        waitingCount: 1,
+        runningCount: 0,
+        topTasks: [{ taskId: 'wait:w1', kind: 'direct_wait', status: 'waiting', title: 'Waiting on reply', targetName: 'Owner' }],
+      },
+      reason: 'wait_created',
+      at: 1100,
+    })
+    expect(useBots.getState().bots.find((b) => b.id === 'bot-sub')?.activeTasks?.activeCount).toBe(1)
+    expect(useBots.getState().channelsById['bot-owner']?.participants[0]?.activeTasks?.activeCount).toBe(1)
+
+    // Cancel task delegates to API and returns structured result
+    botsApiMock.cancelTask.mockResolvedValueOnce({
+      ok: true,
+      taskId: 'wait:w1',
+      kind: 'direct_wait',
+      status: 'cancelled',
+      outcome: 'cancelled',
+    })
+    const cancelled = await useBots.getState().cancelBotTask('bot-sub', 'wait:w1')
+    expect(cancelled.ok).toBe(true)
+    expect(cancelled.outcome).toBe('cancelled')
+    expect(botsApiMock.cancelTask).toHaveBeenCalledWith('bot-sub', 'wait:w1')
   })
 })

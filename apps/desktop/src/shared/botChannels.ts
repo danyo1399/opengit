@@ -6,6 +6,7 @@
  * main-process services, Desktop renderer, and Remote Web.
  */
 import type { AgentAttachmentKind } from './agentChat'
+import type { BotActiveTasksSummary } from './botTasks'
 
 /** V1 event types persisted in `bot_channel_events` per top-level bot channel. */
 export const BOT_CHANNEL_EVENT_TYPES = [
@@ -239,6 +240,8 @@ export interface BotChannelParticipant {
   compacting: boolean
   waitingApproval: boolean
   queuedCount: number
+  /** Active non-terminal task indicator summary for this participant, when any. */
+  activeTasks?: BotActiveTasksSummary | null
   avatarKind: 'emoji' | 'image'
   avatarColor: string
   avatarEmoji: string

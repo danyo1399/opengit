@@ -124,6 +124,12 @@ export interface BotInboxItem {
   cliAgentWatchEvents?: CliAgentWatchWakeItem[]
   /** Correlation/causation lineage preserved across durable inbox queuing and restarts (metrics metadata only). */
   lineage?: BotQueuedLineage
+  /**
+   * Internal durable wait-task ID correlating this inbox delivery with an owning
+   * sender's `direct_wait` or `channel_wait` task record. Never injected into
+   * model-visible prompt text or user-facing message text (FR-4).
+   */
+  waitTaskId?: string
   /** Epoch ms when the prompt was durably enqueued. */
   createdAt: number
   /** True while actively promoted via Steer and awaiting backend `steer_delivered`. */

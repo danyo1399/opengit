@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   Clock,
   Hash,
+  Hourglass,
   LoaderCircle,
   MessageSquare,
   Pencil,
@@ -32,6 +33,7 @@ import {
   cliBotHarnessDisplayName,
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
+  formatBotActiveTasksTooltip,
   formatBotMessageTime,
   projectChannelMessageText,
   resolveChannelDisplayName,
@@ -502,6 +504,21 @@ export function ChannelSubView({
                       <span className={cx('rw-channel__status', `rw-channel__status--${p.status}`)}>
                         {statusLabel(p.status)}
                       </span>
+                      {!isLeft && (p.activeTasks?.activeCount ?? summary?.activeTasks?.activeCount ?? 0) > 0 && (() => {
+                        const activeTasksSummary = p.activeTasks ?? summary?.activeTasks ?? null
+                        const count = activeTasksSummary?.activeCount ?? 0
+                        return (
+                          <span
+                            className="rw-channel__tasks-pill"
+                            data-testid="channel-participant-active-tasks"
+                            data-active-tasks={String(count)}
+                            title={formatBotActiveTasksTooltip(activeTasksSummary)}
+                          >
+                            <Hourglass className="rw-icon-xs" aria-hidden />
+                            <span>{count} {count === 1 ? 'task' : 'tasks'}</span>
+                          </span>
+                        )
+                      })()}
                       {queuedCount > 0 && !isLeft && (
                         <span className="rw-channel__queued-pill">
                           <Clock className="rw-icon-xs" aria-hidden />

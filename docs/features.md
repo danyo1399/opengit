@@ -407,6 +407,21 @@ durable notification cards, simplified-view visibility, Pi JSONL non-duplication
 unread/list-preview updates, notification bell & OS alert suppression/emission,
 click navigation, mark-read/Show all filters, in-chat search, restart
 persistence, mobile layout, and zero CSP violations),
+`apps/desktop/tests/bots-tasks.e2e.ts` (unified per-bot **Tasks** sub-view and
+idle-waiting indicators on Desktop top-level bots, sub-bot detail views, bot
+list rows, and channel participant rosters plus Remote Web desktop & mobile
+parity with zero CSP violations and zero horizontal overflow; durable delegated
+wait tracking in `bots.sqlite` schema v28 `bot_wait_tasks` for direct
+`message_bot`/`respond_to_message` waits and event-correlated
+`post_channel_message` mention waits alongside read/cancel adapters projecting
+CLI agent watches, non-internal bot-owned background jobs without command-line
+leakage, and bot-owned/run-as workflow runs without replacing or duplicating
+existing primitives; shared `list_tasks`, `get_task`, and `cancel_task` tools
+enforcing self-or-owner→direct-sub-bot authorization and MCP bridge exposure;
+precision-scoped cancellation with kind-specific confirmation dialogs preserving
+unrelated target turns and queued prompts; live IPC/SSE `bots:tasks` updates;
+and restart/New-conversation/bot-delete lifecycle reconciliation; unit coverage:
+`apps/desktop/tests/bot-tasks.unit.ts` and `apps/desktop/tests/bot-store.unit.ts`),
 `apps/desktop/tests/bot-memory-and-lazy-loading.unit.ts` (bounded live-session
 in-memory transcript window and stable row-ID mapping across multi-turn
 tool/approval/marathon streams, idle live-session disposal and LRU eviction cap

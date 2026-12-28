@@ -51,6 +51,7 @@ import type {
   RemoteWebStatus,
 } from './remoteWeb'
 import type { BotRoutineFailureNotification, BotRoutinesChangedPayload } from './routines'
+import type { BotTasksChangedPayload } from './botTasks'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
 import type { SkillLibraryChangedEvent } from './skillLibrary'
 
@@ -1242,6 +1243,8 @@ export interface AppEvents {
   'bots:routines': BotRoutinesChangedPayload
   /** A bot's scheduled routine failed after retries were exhausted (or failed non-retryably). */
   'bots:routine-failed': BotRoutineFailureNotification
+  /** A bot's unified tasks list or active-task indicator summary changed. */
+  'bots:tasks': BotTasksChangedPayload
   /** Lightweight notification emitted when bot AI usage/cost metrics or turn lineage change. */
   'bots:metrics': { botId: string; traceId: string; turnId: string; at: number }
   /** The active profile's bot list or any bot's summary state changed. */

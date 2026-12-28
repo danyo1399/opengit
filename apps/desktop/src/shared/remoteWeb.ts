@@ -18,6 +18,13 @@ import type {
 } from './agentChat'
 import type { BotRoutine, BotRoutinesChangedPayload } from './routines'
 import type {
+  BotActiveTasksSummary,
+  BotTaskCancelResult,
+  BotTasksChangedPayload,
+  BotTasksListResult,
+  BotTaskSummary,
+} from './botTasks'
+import type {
   WorkflowActionRecord,
   WorkflowAuthorKind,
   WorkflowPlacement,
@@ -528,6 +535,7 @@ export interface RemoteWebSseEventMap {
   'bots:skill-library': SkillLibraryChangedEvent
   'bots:pins': { botId: string; pins: BotMessagePin[] }
   'bots:routines': BotRoutinesChangedPayload
+  'bots:tasks': BotTasksChangedPayload
   'bots:workflows': RemoteWebWorkflowsChangedEvent
   'mcp:changed': { servers: RemoteWebMcpServerSummary[] }
 }
@@ -614,6 +622,7 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     cliHarnessUnavailableReason,
     queueBlockedReason,
     channel,
+    activeTasks,
     ...rest
   } = bot
   const safeChannel = channel
@@ -622,9 +631,11 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
         latestEventPreview: channel.latestEventPreview ? stripLocalPathsFromText(channel.latestEventPreview) : null,
       }
     : channel
+  const safeActiveTasks = activeTasks ? sanitizeBotActiveTasksSummaryForWeb(activeTasks) : activeTasks
   return {
     ...rest,
     ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
+    ...(safeActiveTasks !== undefined ? { activeTasks: safeActiveTasks } : {}),
     ...(cliHarnessUnavailableReason !== undefined
       ? {
           cliHarnessUnavailableReason: cliHarnessUnavailableReason
@@ -681,7 +692,95 @@ export function sanitizeBotChannelLiveEventForWeb(
 export function sanitizeBotChannelDetailForWeb(detail: BotChannelDetail): BotChannelDetail {
   return {
     ...detail,
+    participants: detail.participants.map((p) => ({
+      ...p,
+      ...(p.activeTasks !== undefined
+        ? { activeTasks: p.activeTasks ? sanitizeBotActiveTasksSummaryForWeb(p.activeTasks) : null }
+        : {}),
+    })),
     events: detail.events.map(sanitizeBotChannelEventForWeb),
+  }
+}
+
+/** Strip local filesystem paths from an active-tasks indicator summary for Remote Web. */
+export function sanitizeBotActiveTasksSummaryForWeb(
+  summary: BotActiveTasksSummary,
+): BotActiveTasksSummary {
+  return {
+    activeCount: summary.activeCount,
+    waitingCount: summary.waitingCount,
+    runningCount: summary.runningCount,
+    topTasks: summary.topTasks.map((t) => ({
+      ...t,
+      title: stripLocalPathsFromText(t.title),
+      targetName: stripLocalPathsFromText(t.targetName),
+    })),
+  }
+}
+
+/** Strip local filesystem paths and ensure safe Remote Web DTO fields for a `BotTaskSummary`. */
+export function sanitizeBotTaskSummaryForWeb(task: BotTaskSummary): BotTaskSummary {
+  return {
+    ...task,
+    title: stripLocalPathsFromText(task.title),
+    target: {
+      ...task.target,
+      name: stripLocalPathsFromText(task.target.name),
+      ...(task.target.secondaryLabel !== undefined
+        ? {
+            secondaryLabel: task.target.secondaryLabel
+              ? stripLocalPathsFromText(task.target.secondaryLabel)
+              : null,
+          }
+        : {}),
+    },
+    outcome: task.outcome ? stripLocalPathsFromText(task.outcome) : null,
+    error: task.error ? stripLocalPathsFromText(task.error) : null,
+    cancelledBy: task.cancelledBy ? stripLocalPathsFromText(task.cancelledBy) : null,
+    ...(task.nonCancellableReason
+      ? { nonCancellableReason: stripLocalPathsFromText(task.nonCancellableReason) }
+      : { nonCancellableReason: null }),
+    ...(task.metadata
+      ? {
+          metadata: {
+            ...task.metadata,
+            ...(task.metadata.waitReason !== undefined
+              ? {
+                  waitReason: task.metadata.waitReason
+                    ? stripLocalPathsFromText(task.metadata.waitReason)
+                    : null,
+                }
+              : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+export function sanitizeBotTasksListForWeb(result: BotTasksListResult): BotTasksListResult {
+  return {
+    ...result,
+    tasks: result.tasks.map(sanitizeBotTaskSummaryForWeb),
+  }
+}
+
+export function sanitizeBotTaskCancelResultForWeb(result: BotTaskCancelResult): BotTaskCancelResult {
+  return {
+    ...result,
+    ...(result.task !== undefined
+      ? { task: result.task ? sanitizeBotTaskSummaryForWeb(result.task) : null }
+      : {}),
+    ...(result.error !== undefined ? { error: stripLocalPathsFromText(result.error) } : {}),
+    ...(result.partialErrors !== undefined
+      ? { partialErrors: result.partialErrors.map(stripLocalPathsFromText) }
+      : {}),
+  }
+}
+
+export function sanitizeBotTasksChangedForWeb(payload: BotTasksChangedPayload): BotTasksChangedPayload {
+  return {
+    ...payload,
+    activeSummary: sanitizeBotActiveTasksSummaryForWeb(payload.activeSummary),
   }
 }
 

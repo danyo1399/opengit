@@ -3,7 +3,7 @@ status: implemented
 tags: ["#bots", "#jobs", "#tools", "#notifications", "#remote-web", "#ux"]
 created: 2026-12-26
 updated: 2026-12-29
-related: [docs/specs/bots/bots.md, docs/specs/bots/metrics-dashboard.md, docs/specs/app/background-jobs.md, docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md]
+related: [docs/specs/bots/bots.md, docs/specs/bots/tasks.md, docs/specs/bots/metrics-dashboard.md, docs/specs/app/background-jobs.md, docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md]
 ---
 
 # Bot scheduled routines
@@ -32,6 +32,7 @@ Routines are first-class bot-owned entities backed by `bots.sqlite` and schedule
 - Manual create/edit routine forms in the Desktop or Remote Web UI in v1 (bots create and edit routines through tools).
 - Parsing structured JSON completion blocks out of final assistant prose (explicit `complete_routine` tool call only).
 - A full historical run-log browser UI in v1 (runs are retained internally and last-run metadata/summary/error are shown on each routine row).
+- Projecting scheduled future routines, routine run history, or `routine.fire` schedule jobs into the unified per-bot **Tasks** view (`docs/specs/bots/tasks.md`) in v1; routines remain managed exclusively in the per-bot **Routines** sub-view and `routines` tools (deferred from v1 Tasks).
 
 ## Functional requirements
 

@@ -1162,6 +1162,20 @@ export function toolSummary(tool: string, args: unknown): string {
       if (search) parts.push(`"${search}"`)
       return parts.join(' · ') || 'all'
     }
+    case 'list_tasks': {
+      const parts: string[] = []
+      if (input.activeOnly === true) parts.push('active')
+      if (Array.isArray(input.kinds) && input.kinds.length > 0) {
+        parts.push(input.kinds.filter((k): k is string => typeof k === 'string').join(','))
+      }
+      if (Array.isArray(input.statuses) && input.statuses.length > 0) {
+        parts.push(input.statuses.filter((s): s is string => typeof s === 'string').join(','))
+      }
+      return withTargetBot(parts.join(' · ') || 'all')
+    }
+    case 'get_task':
+    case 'cancel_task':
+      return withTargetBot(text('taskId'))
     case 'read':
     case 'write':
     case 'edit':
@@ -1613,6 +1627,9 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'get_job':
     case 'cancel_job':
     case 'retry_job':
+    case 'list_tasks':
+    case 'get_task':
+    case 'cancel_task':
       return undefined
     case 'start_cli_agent': {
       const task = (text('task') || text('prompt')).trim()

@@ -16,6 +16,10 @@ import type {
   BotSettingsPatch,
   BotSkillInclusionItem,
   BotSkillInclusionMode,
+  BotTaskCancelResult,
+  BotTasksListOptions,
+  BotTasksListResult,
+  BotTaskSummary,
   BotToolOutputDetail,
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
@@ -771,6 +775,34 @@ export const remoteApi = {
     )
   },
 
+  async listTasks(botId: string, options?: BotTasksListOptions): Promise<BotTasksListResult> {
+    const params = new URLSearchParams()
+    if (options?.activeOnly) params.set('activeOnly', '1')
+    if (options?.includeTerminal === false) params.set('includeTerminal', '0')
+    if (options?.kinds?.length) params.set('kinds', options.kinds.join(','))
+    if (options?.statuses?.length) params.set('statuses', options.statuses.join(','))
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    if (options?.offset !== undefined) params.set('offset', String(options.offset))
+    const qs = params.toString()
+    return requestJson<BotTasksListResult>(
+      `/api/bots/${encodeURIComponent(botId)}/tasks${qs ? `?${qs}` : ''}`,
+    )
+  },
+
+  async getTask(botId: string, taskId: string): Promise<BotTaskSummary | null> {
+    const res = await requestJson<{ task: BotTaskSummary }>(
+      `/api/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}`,
+    )
+    return res.task ?? null
+  },
+
+  async cancelTask(botId: string, taskId: string): Promise<BotTaskCancelResult> {
+    return requestJson<BotTaskCancelResult>(
+      `/api/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST' },
+    )
+  },
+
   async listWorkflows(botId: string): Promise<{ workflows: RemoteWebWorkflowSummary[] }> {
     return requestJson<{ workflows: RemoteWebWorkflowSummary[] }>(
       `/api/bots/${encodeURIComponent(botId)}/workflows`,
@@ -822,6 +854,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:skill-library',
   'bots:pins',
   'bots:routines',
+  'bots:tasks',
   'bots:workflows',
   'mcp:changed',
 ]

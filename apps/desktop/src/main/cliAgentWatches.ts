@@ -202,6 +202,8 @@ export interface CliAgentWatchService {
   pruneTerminalWatches(): number
   /** Return whether an internal timeout timer is currently armed (for zero-idle-timer tests). */
   hasArmedTimeoutTimer(): boolean
+  /** Subscribe to watch lifecycle changes (register, fire, timeout, cancel, bot delete) scoped by `botId`. */
+  onWatchChange(listener: (botId: string, watchId?: string) => void): () => void
   /** Unsubscribe listeners, cancel timers, and stop the wake consumer cleanly (preserving active watches in SQLite). */
   shutdown(): void
 }
@@ -613,6 +615,17 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
   const teardownTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const teardownGraceElapsed = new Set<string>()
   const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number; cliAgentId: string }>()
+  const watchChangeListeners = new Set<(botId: string, watchId?: string) => void>()
+
+  function notifyWatchChange(botId: string, watchId?: string): void {
+    for (const listener of watchChangeListeners) {
+      try {
+        listener(botId, watchId)
+      } catch {
+        // Isolate watch change listener errors.
+      }
+    }
+  }
 
   function getRawDb(): SqliteDatabase | null {
     if (shutDown) return null
@@ -1127,6 +1140,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       }
 
       enqueueRetryState.delete(watch.id)
+      notifyWatchChange(watch.botId, watch.id)
       scheduleEnqueueRetry()
       scheduleNextTimeout()
       syncNonHookPollTimer()
@@ -1756,6 +1770,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     )
 
     if (replacedWatchId) enqueueRetryState.delete(replacedWatchId)
+    notifyWatchChange(botId, watch.id)
     scheduleEnqueueRetry()
     scheduleNextTimeout()
     syncNonHookPollTimer()
@@ -1874,6 +1889,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
 
     if (result.ok && result.cancelled) {
       enqueueRetryState.delete(result.watch.id)
+      notifyWatchChange(botId, result.watch.id)
     }
     scheduleEnqueueRetry()
     scheduleNextTimeout()
@@ -1915,6 +1931,9 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
       if (!row || String(row.bot_id) === trimmed) {
         enqueueRetryState.delete(watchId)
       }
+    }
+    if (cancelled > 0) {
+      notifyWatchChange(trimmed)
     }
     scheduleEnqueueRetry()
     scheduleNextTimeout()
@@ -2288,6 +2307,7 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     firingWatchIds.clear()
     pendingEvaluationAgents.clear()
     evaluatingAgents.clear()
+    watchChangeListeners.clear()
   }
 
   return {
@@ -2302,6 +2322,12 @@ export function createCliAgentWatchService(options: CreateCliAgentWatchServiceOp
     checkTimeouts,
     pruneTerminalWatches,
     hasArmedTimeoutTimer: () => timeoutTimer !== null || retryTimer !== null,
+    onWatchChange(listener: (botId: string, watchId?: string) => void): () => void {
+      watchChangeListeners.add(listener)
+      return () => {
+        watchChangeListeners.delete(listener)
+      }
+    },
     shutdown,
   }
 }

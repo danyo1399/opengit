@@ -47,6 +47,8 @@ import { createBotsApi } from './bots'
 import { createBotBackgroundJobsService, type BotBackgroundJobsService } from './botBackgroundJobs'
 import { registerJobBotTools } from './botJobTools'
 import { createRoutineService, type RoutineService } from './botRoutines'
+import { createBotTasksService, type BotTasksService } from './botTasks'
+import { registerBotTaskTools } from './botTaskTools'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { BotToolRegistry } from './botToolRegistry'
 import { createPromptStore } from './prompts'
@@ -543,6 +545,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   let routineServiceRef: RoutineService | null = null
   let workflowsServiceRef: WorkflowsService | null = null
   let cliAgentWatchesRef: CliAgentWatchService | null = null
+  let botTasksServiceRef: BotTasksService | null = null
   let remoteWebRef: RemoteWebServerHandle | null = null
   const webPush = createWebPushService({
     dataDir: () => activeProfileDataDir(),
@@ -568,6 +571,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     eventBus: events,
     getRoutineService: () => routineServiceRef,
     getWorkflowsService: () => workflowsServiceRef,
+    getTasksService: () => botTasksServiceRef,
     dispatchPushNotification: (input) => webPush.dispatchNotification(input),
     onBotDeleted: (botId) => {
       cliAgentWatchesRef?.onBotDeleted(botId)
@@ -667,6 +671,25 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   workflows.register()
 
+  const botTasks = createBotTasksService({
+    getBotsDb: () => bots.getDb(),
+    getLiveTargetState: (botId) => bots.getLiveTargetState(botId),
+    isInboxItemQueued: (inboxId) => bots.isInboxItemQueued(inboxId),
+    cancelWaitTarget: (input) => bots.cancelWaitTarget(input),
+    onBotListIndicatorChanged: () => bots.broadcastList(),
+    jobs,
+    cliAgentWatches,
+    cliAgents: cliAgentsService,
+    cliAgentRuntime,
+    workflows,
+    eventBus: events,
+  })
+  botTasksServiceRef = botTasks
+  registerBotTaskTools(toolCatalog, {
+    getService: () => botTasks,
+    listBots: () => bots.getDb()?.listBots() ?? [],
+  })
+
   updaterRef = createDefaultUpdater({
     broadcast: (state) => events.publish('update.state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
@@ -765,10 +788,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   registerApi(api, {
     onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
   })
-  // Phase 2 startup: recover prior durable queue claims first so routine startup
-  // reconciliation sees queued `bot.inbox` triggers before auto-drain begins.
+  // Phase 2 startup: recover prior durable queue claims first so routine and wait-task
+  // startup reconciliation sees queued `bot.inbox` triggers before auto-drain begins.
   queues.start()
   botRoutines.reconcileOnStartup()
+  bots.reconcileWaitTasksOnStartup()
+  botTasks.start()
   void cliAgentWatches.start().catch((error: unknown) => {
     log.warn('failed to reconcile CLI agent watches on startup', { error })
   })
@@ -798,6 +823,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()
       cliAgentWatches.shutdown()
+      botTasks.shutdown()
       terminal.shutdown()
       setAgentStatusListener(null)
       setAgentStatusEventBus(null)

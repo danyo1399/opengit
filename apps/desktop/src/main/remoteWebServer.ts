@@ -66,6 +66,10 @@ import {
   sanitizeBotChannelLiveEventForWeb,
   sanitizeBotSkillInclusionForRemoteWeb,
   sanitizeBotSummaryForWeb,
+  sanitizeBotTaskCancelResultForWeb,
+  sanitizeBotTasksChangedForWeb,
+  sanitizeBotTasksListForWeb,
+  sanitizeBotTaskSummaryForWeb,
   sanitizeChatEventForWeb,
   sanitizeDegradedInfoForWeb,
   sanitizeErrorForWeb,
@@ -101,6 +105,7 @@ import {
 } from '../shared/skillLibrary'
 import { profileSkillAttachmentsDir } from './profileSkillAttachmentStore'
 import { validReasoningEffort } from '../shared/settings'
+import { isBotTaskKind, isBotTaskStatus, type BotTaskKind, type BotTaskStatus } from '../shared/botTasks'
 import { safeRoutineTimezone } from '../shared/routines'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
 import type { AiModelRef, ThemeId } from '../shared/types'
@@ -251,6 +256,9 @@ type OptionalRemoteBotsApiMethods =
   | 'removeExternalSkillSource'
   | 'rescanExternalSkillSources'
   | 'pickExternalSkillSourceFolder'
+  | 'listTasks'
+  | 'getTask'
+  | 'cancelTask'
 
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
@@ -806,6 +814,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           routines: payload.routines,
           timezone: payload.timezone,
         })
+      }),
+      options.eventBus.subscribe('bot.tasks', (payload) => {
+        broadcastSse('bots:tasks', sanitizeBotTasksChangedForWeb(payload))
       }),
       options.eventBus.subscribe('workflows.changed', (payload) => {
         // Strictly scope Remote Web SSE workflow notifications to bot-owned workflows;
@@ -3237,6 +3248,113 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           }
           const result = await options.bots.runRoutineNow(botId, routineId)
           sendJson(res, 200, result, responseHeaders)
+          return
+        }
+      }
+
+      // Tasks: /api/bots/:botId/tasks[/:taskId[/cancel]]
+      if (sub === 'tasks') {
+        if (segments.length === 4) {
+          if (method === 'GET') {
+            if (!options.bots.listTasks) {
+              throw new HttpError(503, 'Bot tasks are unavailable.')
+            }
+            const activeOnlyParam = searchParams.get('activeOnly')
+            const includeTerminalParam = searchParams.get('includeTerminal')
+            const kindsParam = searchParams.get('kinds')
+            const statusesParam = searchParams.get('statuses')
+            const limitParam = searchParams.get('limit')
+            const offsetParam = searchParams.get('offset')
+
+            const activeOnly = activeOnlyParam === 'true' || activeOnlyParam === '1'
+            const includeTerminal =
+              includeTerminalParam === 'false' || includeTerminalParam === '0' ? false : undefined
+            const kinds = kindsParam
+              ? (kindsParam
+                  .split(',')
+                  .map((s: string) => s.trim())
+                  .filter(isBotTaskKind) as BotTaskKind[])
+              : undefined
+            const statuses = statusesParam
+              ? (statusesParam
+                  .split(',')
+                  .map((s: string) => s.trim())
+                  .filter(isBotTaskStatus) as BotTaskStatus[])
+              : undefined
+            let limit: number | undefined
+            if (limitParam !== null && limitParam !== '') {
+              if (!/^\d+$/.test(limitParam)) throw new HttpError(400, 'limit must be a positive integer.')
+              limit = Number(limitParam)
+            }
+            let offset: number | undefined
+            if (offsetParam !== null && offsetParam !== '') {
+              if (!/^\d+$/.test(offsetParam)) throw new HttpError(400, 'offset must be a non-negative integer.')
+              offset = Number(offsetParam)
+            }
+
+            const result = await options.bots.listTasks(botId, {
+              activeOnly,
+              includeTerminal,
+              ...(kinds && kinds.length > 0 ? { kinds } : {}),
+              ...(statuses && statuses.length > 0 ? { statuses } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+              ...(offset !== undefined ? { offset } : {}),
+            })
+            sendJson(res, 200, sanitizeBotTasksListForWeb(result), responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        let taskId: string
+        try {
+          taskId = decodeURIComponent(segments[4] ?? '')
+        } catch {
+          throw new HttpError(400, 'Invalid task ID.')
+        }
+        if (!taskId || taskId.length > 200) {
+          throw new HttpError(400, 'Invalid task ID.')
+        }
+        if (segments.length === 5) {
+          if (method === 'GET') {
+            if (!options.bots.getTask) {
+              throw new HttpError(503, 'Bot tasks are unavailable.')
+            }
+            const task = await options.bots.getTask(botId, taskId)
+            if (!task) {
+              throw new HttpError(404, 'Task not found.')
+            }
+            sendJson(res, 200, { task: sanitizeBotTaskSummaryForWeb(task) }, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        if (segments.length === 6 && segments[5] === 'cancel') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.cancelTask) {
+            throw new HttpError(503, 'Bot tasks are unavailable.')
+          }
+          const result = await options.bots.cancelTask(botId, taskId)
+          const sanitized = sanitizeBotTaskCancelResultForWeb(result)
+          if (!sanitized.ok) {
+            const status =
+              sanitized.code === 'not_found'
+                ? 404
+                : sanitized.code === 'access_denied'
+                  ? 403
+                  : sanitized.code === 'not_cancellable'
+                    ? 409
+                    : sanitized.code === 'degraded'
+                      ? 503
+                      : 400
+            sendJson(res, status, sanitized, responseHeaders)
+            return
+          }
+          sendJson(res, 200, sanitized, responseHeaders)
           return
         }
       }

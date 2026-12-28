@@ -370,6 +370,10 @@ export interface WorkflowsService {
   onBotDeleted(botId: string): number
   /** Return the number of workflows currently owned by `botId`. */
   countByOwner(botId: string): number
+  /** Synchronously list workflow runs owned by or executed as `botId` (for unified Tasks projections). */
+  listRunsForBotSync(botId: string, options?: { activeOnly?: boolean; limit?: number }): WorkflowRunRecord[]
+  /** Synchronously resolve a workflow run's owning / run-as bot IDs (for task change routing). */
+  getRunBotAttributionSync(runId: string): { ownerBotId: string | null; runAsBotId: string | null } | null
   /** Subscribe to status transitions for a single run ID (used for bounded waits). */
   subscribeRunChanged(runId: string, listener: (status: WorkflowRunStatus) => void): () => void
   readonly api: WorkflowsApi
@@ -1905,6 +1909,11 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
         clauses.push('w.owner_bot_id = ?')
         params.push(listOptions.ownerBotId.trim())
       }
+      if (listOptions.botId) {
+        const trimmedBotId = listOptions.botId.trim()
+        clauses.push('(w.owner_bot_id = ? OR r.run_as_bot_id = ?)')
+        params.push(trimmedBotId, trimmedBotId)
+      }
       if (listOptions.statuses && listOptions.statuses.length > 0) {
         const valid = listOptions.statuses.filter(isWorkflowRunStatus)
         if (valid.length === 0) return []
@@ -2255,6 +2264,60 @@ export function createWorkflowsService(options: CreateWorkflowsServiceOptions): 
       if (!db) return 0
       const row = db.prepare('SELECT COUNT(*) AS count FROM workflows WHERE owner_bot_id = ?').get(trimmed)
       return Number(row?.count ?? 0) || 0
+    },
+
+    listRunsForBotSync(
+      botId: string,
+      listOptions?: { activeOnly?: boolean; limit?: number },
+    ): WorkflowRunRecord[] {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) return []
+      const db = tryGetDb()
+      if (!db) return []
+      const limit =
+        listOptions?.limit !== undefined && Number.isFinite(listOptions.limit) && listOptions.limit >= 1
+          ? Math.floor(listOptions.limit)
+          : 100
+      const activeClause = listOptions?.activeOnly
+        ? "AND r.status IN ('queued', 'running', 'waiting', 'paused')"
+        : ''
+      const rows = db
+        .prepare(`
+          SELECT r.*, w.name AS workflow_name
+          FROM workflow_runs r
+          LEFT JOIN workflows w ON w.id = r.workflow_id
+          WHERE (w.owner_bot_id = ? OR r.run_as_bot_id = ?)
+          ${activeClause}
+          ORDER BY
+            CASE WHEN r.status IN ('queued', 'running', 'waiting', 'paused') THEN 0 ELSE 1 END ASC,
+            COALESCE(r.finished_at, r.updated_at) DESC,
+            r.created_at DESC
+          LIMIT ?
+        `)
+        .all(trimmed, trimmed, limit)
+      return rows.map((row) => rowToWorkflowRun(row))
+    },
+
+    getRunBotAttributionSync(
+      runId: string,
+    ): { ownerBotId: string | null; runAsBotId: string | null } | null {
+      const trimmed = typeof runId === 'string' ? runId.trim() : ''
+      if (!trimmed) return null
+      const db = tryGetDb()
+      if (!db) return null
+      const row = db
+        .prepare(`
+          SELECT r.run_as_bot_id, w.owner_bot_id
+          FROM workflow_runs r
+          LEFT JOIN workflows w ON w.id = r.workflow_id
+          WHERE r.id = ?
+        `)
+        .get(trimmed)
+      if (!row) return null
+      return {
+        ownerBotId: nullableString(row.owner_bot_id),
+        runAsBotId: nullableString(row.run_as_bot_id),
+      }
     },
 
     subscribeRunChanged(runId: string, listener: (status: WorkflowRunStatus) => void): () => void {

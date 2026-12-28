@@ -24,6 +24,59 @@ import type { BotRoutine } from './routines'
 import { normalizeUserContextSettings } from './userContext'
 import { recordTranscriptItemsChange } from './transcriptProjection'
 import type { BotChannelSummary } from './botChannels'
+import type { BotActiveTasksSummary } from './botTasks'
+
+export {
+  activeTasksSummaryEqual,
+  BOT_TASK_ACTIVE_STATUSES,
+  BOT_TASK_KINDS,
+  BOT_TASK_STATUSES,
+  BOT_TASK_TERMINAL_STATUSES,
+  BOT_WAIT_TASK_KINDS,
+  BOT_WAIT_TASK_RETENTION_MAX_AGE_MS,
+  BOT_WAIT_TASK_RETENTION_MAX_PER_BOT,
+  botTaskKindLabel,
+  botTaskStatusLabel,
+  buildBotActiveTasksSummary,
+  buildCancelTaskConfirmationCopy,
+  DEFAULT_BOT_TASKS_LIMIT,
+  EMPTY_BOT_ACTIVE_TASKS_SUMMARY,
+  formatBotActiveTasksTooltip,
+  formatBotTaskId,
+  formatTaskDurationMs,
+  isActiveBotTaskStatus,
+  isBotTaskKind,
+  isBotTaskStatus,
+  isBotWaitTaskKind,
+  isTerminalBotTaskStatus,
+  MAX_BOT_TASKS_LIMIT,
+  parseBotTaskId,
+  sanitizeBotTaskDisplayText,
+  sortBotTasks,
+  type BotActiveTaskPreview,
+  type BotActiveTasksSummary,
+  type BotTaskCancelConfirmationCopy,
+  type BotTaskCancelEffect,
+  type BotTaskCancelErrorCode,
+  type BotTaskCancelOutcome,
+  type BotTaskCancelResult,
+  type BotTaskKind,
+  type BotTaskMetadata,
+  type BotTaskRefs,
+  type BotTasksChangedPayload,
+  type BotTasksListOptions,
+  type BotTasksListResult,
+  type BotTaskSourcePrefix,
+  type BotTaskStatus,
+  type BotTaskActiveStatus,
+  type BotTaskTerminalStatus,
+  type BotTaskSummary,
+  type BotTaskTarget,
+  type BotTaskTargetKind,
+  type BotWaitTaskKind,
+  type BotWaitTaskRecord,
+  type ParsedBotTaskId,
+} from './botTasks'
 
 export {
   areBotsInSameChannel,
@@ -1728,6 +1781,8 @@ export interface BotSummary {
   queueBlockedReason?: string | null
   /** Channel summary for top-level bots (`parentBotId === null`), including direct sub-bot count and latest stream activity. */
   channel?: BotChannelSummary | null
+  /** Active non-terminal tasks summary for list/header waiting indicators. */
+  activeTasks?: BotActiveTasksSummary | null
 }
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60
@@ -2176,6 +2231,7 @@ export interface BotDetailCounts {
   pins: number
   routines: number
   workflows?: number
+  activeTasks?: number
 }
 
 /** Full persisted tool call input/output fetched on demand when expanding a truncated tool card. */
@@ -2885,7 +2941,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- OpenGit tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), and CLI agents (prefer `watch_cli_agent` over polling `wait_cli_agent`).',
+      '- Tools cover repos (`list_repositories`), PRs, issues, actions, workflows (`list_workflows`/`get_workflow`/`run_workflow`), jobs (`list_jobs`/`get_job`/`cancel_job`/`retry_job`), CLI agents (`watch_cli_agent` over polling), and tasks (`list_tasks`/`get_task`/`cancel_task`).',
     ].join('\n'),
   )
   sections.push(

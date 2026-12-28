@@ -35,6 +35,22 @@
   gap: 2px;
 }
 
+.og-bots__subnav {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.og-bots__subnav-spacer {
+  flex: 1;
+  min-width: 4px;
+}
+
 /* Circular bot avatar (emoji or custom image over persisted palette color) */
 .og-bot-avatar {
   position: relative;
@@ -4722,4 +4738,360 @@
   border: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* ── Unified Bot Tasks view & active-task waiting indicators (#187) ─────── */
+
+.og-bots__tasks-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.og-bots__tasks-badge--waiting {
+  background: color-mix(in srgb, var(--warning, #e0a842) 16%, transparent);
+  color: var(--warning, #e0a842);
+  border-color: color-mix(in srgb, var(--warning, #e0a842) 45%, transparent);
+}
+
+.og-bots__tasks-badge-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.og-bots__header-tasks-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.og-bots__header-tasks-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning, #e0a842);
+  pointer-events: none;
+}
+
+.og-bots__channel-tasks-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--warning, #e0a842) 15%, transparent);
+  color: var(--warning, #e0a842);
+  border: 1px solid color-mix(in srgb, var(--warning, #e0a842) 40%, transparent);
+}
+
+.og-bots__channel-tasks-icon {
+  width: 10px;
+  height: 10px;
+}
+
+.og-bots__tasks-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.og-bots__tasks-active-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--warning, #e0a842) 16%, transparent);
+  color: var(--warning, #e0a842);
+  border: 1px solid color-mix(in srgb, var(--warning, #e0a842) 40%, transparent);
+}
+
+.og-bots__tasks-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-bots__tasks-filter-chip {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.og-bots__tasks-filter-chip:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.og-bots__tasks-filter-chip--active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-strong);
+}
+
+.og-bots__tasks-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.og-bots__tasks-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-bots__tasks-section-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.og-bots__tasks-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.og-bots__task-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+}
+
+.og-bots__task-item--running {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.og-bots__task-item--waiting,
+.og-bots__task-item--attention {
+  border-color: color-mix(in srgb, var(--warning, #e0a842) 45%, var(--border));
+}
+
+.og-bots__task-item--failed {
+  border-color: color-mix(in srgb, var(--danger, #e05d5d) 40%, var(--border));
+}
+
+.og-bots__task-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.og-bots__task-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.og-bots__task-kind-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.og-bots__task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.og-bots__task-status--running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-bots__task-status--waiting,
+.og-bots__task-status--attention {
+  background: color-mix(in srgb, var(--warning, #e0a842) 16%, transparent);
+  color: var(--warning, #e0a842);
+}
+
+.og-bots__task-status--completed {
+  background: color-mix(in srgb, var(--success, #3fb950) 15%, transparent);
+  color: var(--success, #3fb950);
+}
+
+.og-bots__task-status--failed {
+  background: color-mix(in srgb, var(--danger, #e05d5d) 15%, transparent);
+  color: var(--danger, #e05d5d);
+}
+
+.og-bots__task-status-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.og-bots__task-duration {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.og-bots__task-duration-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.og-bots__task-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-strong);
+  word-break: break-word;
+}
+
+.og-bots__task-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.og-bots__task-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.og-bots__task-target-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.og-bots__task-target-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.og-bots__task-target-secondary {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.og-bots__task-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.og-bots__task-outcome {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  word-break: break-word;
+}
+
+.og-bots__task-outcome--error {
+  color: var(--danger, #e05d5d);
+  background: color-mix(in srgb, var(--danger, #e05d5d) 10%, var(--bg-panel));
+}
+
+.og-bots__task-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.og-bots__task-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.og-bots__task-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.og-bots__task-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.og-bots__task-action-btn--danger {
+  color: var(--danger, #e05d5d);
+  border-color: color-mix(in srgb, var(--danger, #e05d5d) 40%, var(--border));
+}
+
+.og-bots__task-action-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger, #e05d5d) 14%, transparent);
+}
+
+.og-bots__task-action-icon {
+  width: 12px;
+  height: 12px;
 }

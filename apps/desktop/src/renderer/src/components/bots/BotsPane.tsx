@@ -35,6 +35,8 @@ import {
   FolderOpen,
   FolderPlus,
   GripVertical,
+  Hourglass,
+  ListTodo,
   LoaderCircle,
   Minimize2,
   Paperclip,
@@ -72,6 +74,7 @@ import {
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
   cliBotHarnessDisplayName,
+  formatBotActiveTasksTooltip,
   formatBotMessageTime,
   formatPinAttributionLabel,
   formatQueuedOriginLabel,
@@ -119,6 +122,7 @@ import { BotChannelView } from './BotChannelView'
 import { BotKnowledgeView } from './BotKnowledgeView'
 import { SkillLibraryView } from './SkillLibraryView'
 import { BotRoutinesView } from './BotRoutinesView'
+import { BotTasksView } from './BotTasksView'
 import {
   BotBubbleItem,
   BotTranscriptItem,
@@ -657,8 +661,24 @@ export function BotListView({ onClose }: { onClose: () => void }) {
               <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
                 {preview}
               </span>
-              {(showChannelPill || queuedCount > 0 || bot.unread > 0) && (
+              {(showChannelPill || queuedCount > 0 || (bot.activeTasks?.activeCount ?? 0) > 0 || bot.unread > 0) && (
                 <span className="og-bots__row-badges">
+                  {(bot.activeTasks?.activeCount ?? 0) > 0 && (
+                    <span
+                      className={cx(
+                        'og-bots__tasks-badge',
+                        !bot.busy && 'og-bots__tasks-badge--waiting',
+                      )}
+                      data-testid="bot-active-tasks-badge"
+                      data-active-tasks={String(bot.activeTasks!.activeCount)}
+                      data-idle-waiting={!bot.busy ? 'true' : 'false'}
+                      title={formatBotActiveTasksTooltip(bot.activeTasks)}
+                      aria-label={formatBotActiveTasksTooltip(bot.activeTasks)}
+                    >
+                      <Hourglass className="og-bots__tasks-badge-icon" aria-hidden />
+                      <span>{bot.activeTasks!.activeCount > 99 ? '99+' : bot.activeTasks!.activeCount}</span>
+                    </span>
+                  )}
                   {showChannelPill && (
                     <span
                       className={cx(
@@ -1140,7 +1160,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
   const channelLastViewedSeq = useBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const pendingSubView = useBots((state) => state.pendingSubView)
   const { consumePendingSubView } = useBots.getState()
@@ -1175,9 +1195,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     scrollHeightBefore: number
     scrollTopBefore: number
   } | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
+  const activeSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
   activeSubViewRef.current = activeSubView
-  const prevSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
+  const prevSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -1203,10 +1223,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         | 'knowledge'
         | 'routines'
         | 'workflows'
+        | 'tasks'
         | 'terminal'
         | ((
-            prev: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal',
-          ) => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'),
+            prev: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal',
+          ) => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'),
     ) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
@@ -1273,6 +1294,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         : (botCounts?.workflows ?? 0),
     [workflowsLoaded, allWorkflows, bot.id, botCounts?.workflows],
   )
+  const activeTasksCount = bot.activeTasks?.activeCount ?? botCounts?.activeTasks ?? 0
   const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
   const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
@@ -1998,6 +2020,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => switchSubView((prev) => (prev === 'workflows' ? 'chat' : 'workflows')),
       },
       {
+        label: activeTasksCount > 0 ? `Tasks (${activeTasksCount} active)` : 'Tasks',
+        icon: <ListTodo />,
+        checked: activeSubView === 'tasks',
+        onSelect: () => switchSubView((prev) => (prev === 'tasks' ? 'chat' : 'tasks')),
+      },
+      {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
         icon: showThinkingAndTools ? <Eye /> : <EyeOff />,
         checked: showThinkingAndTools,
@@ -2125,98 +2153,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         </span>
         <div className="og-bots__header-actions">
           <IconButton
-            icon={Search}
-            label="Search messages"
-            tip={platform() === 'darwin' ? 'Search messages (⌘F)' : 'Search messages (Ctrl+F)'}
-            size="sm"
-            active={searchOpen}
-            aria-pressed={searchOpen}
-            onClick={toggleChatSearch}
-            data-testid="bot-search-toggle"
-          />
-          {isRootBot && (
-            <span className="og-bots__header-channel-wrap">
-              <IconButton
-                icon={Radio}
-                label={channelSubBotCount > 0 ? `Channel (${channelSubBotCount})` : 'Channel'}
-                tip={
-                  channelSubBotCount > 0
-                    ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
-                    : 'View bot channel'
-                }
-                size="sm"
-                active={activeSubView === 'channel'}
-                aria-pressed={activeSubView === 'channel'}
-                onClick={() => switchSubView((prev) => (prev === 'channel' ? 'chat' : 'channel'))}
-                data-testid="bot-channel-toggle"
-                data-channel-activity={hasChannelActivity ? 'true' : 'false'}
-              />
-              {hasChannelActivity && (
-                <span
-                  className="og-bots__header-channel-dot"
-                  data-testid="bot-channel-activity-dot"
-                  aria-hidden
-                />
-              )}
-            </span>
-          )}
-          <IconButton
-            icon={Paperclip}
-            label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
-            tip={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'View stored attachments'}
-            size="sm"
-            active={activeSubView === 'attachments'}
-            aria-pressed={activeSubView === 'attachments'}
-            onClick={() => switchSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments'))}
-            data-testid="bot-attachments-toggle"
-          />
-          <IconButton
-            icon={BookOpen}
-            label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
-            tip={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'View knowledge (rules and skills)'}
-            size="sm"
-            active={activeSubView === 'knowledge'}
-            aria-pressed={activeSubView === 'knowledge'}
-            onClick={() => switchSubView((prev) => (prev === 'knowledge' ? 'chat' : 'knowledge'))}
-            data-testid="bot-knowledge-toggle"
-          />
-          <IconButton
-            icon={CalendarClock}
-            label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
-            tip={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'View scheduled routines'}
-            size="sm"
-            active={activeSubView === 'routines'}
-            aria-pressed={activeSubView === 'routines'}
-            onClick={() => switchSubView((prev) => (prev === 'routines' ? 'chat' : 'routines'))}
-            data-testid="bot-routines-toggle"
-          />
-          <IconButton
-            icon={Workflow}
-            label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
-            tip={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'View bot workflows'}
-            size="sm"
-            active={activeSubView === 'workflows'}
-            aria-pressed={activeSubView === 'workflows'}
-            onClick={() => switchSubView((prev) => (prev === 'workflows' ? 'chat' : 'workflows'))}
-            data-testid="bot-workflows-toggle"
-          />
-          <IconButton
-            icon={showThinkingAndTools ? Eye : EyeOff}
-            label="Show thinking & tool calls"
-            tip={
-              showThinkingAndTools
-                ? 'Hide thinking & tool calls'
-                : hiddenCount > 0
-                  ? `Show thinking & tool calls (${hiddenCount} hidden)`
-                  : 'Show thinking & tool calls'
-            }
-            size="sm"
-            active={showThinkingAndTools}
-            aria-pressed={showThinkingAndTools}
-            onClick={() => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)}
-            data-testid="bot-toggle-traces"
-          />
-          <IconButton
             icon={EllipsisVertical}
             label="Bot menu"
             tip="Bot actions (compact conversation, edit, delete)"
@@ -2251,6 +2187,125 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
         </div>
       </header>
+      <div className="og-bots__subnav" role="toolbar" aria-label="Bot views and tools">
+        <IconButton
+          icon={Search}
+          label="Search messages"
+          tip={platform() === 'darwin' ? 'Search messages (⌘F)' : 'Search messages (Ctrl+F)'}
+          size="sm"
+          active={searchOpen}
+          aria-pressed={searchOpen}
+          onClick={toggleChatSearch}
+          data-testid="bot-search-toggle"
+        />
+        {isRootBot && (
+          <span className="og-bots__header-channel-wrap">
+            <IconButton
+              icon={Radio}
+              label={channelSubBotCount > 0 ? `Channel (${channelSubBotCount})` : 'Channel'}
+              tip={
+                channelSubBotCount > 0
+                  ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
+                  : 'View bot channel'
+              }
+              size="sm"
+              active={activeSubView === 'channel'}
+              aria-pressed={activeSubView === 'channel'}
+              onClick={() => switchSubView((prev) => (prev === 'channel' ? 'chat' : 'channel'))}
+              data-testid="bot-channel-toggle"
+              data-channel-activity={hasChannelActivity ? 'true' : 'false'}
+            />
+            {hasChannelActivity && (
+              <span
+                className="og-bots__header-channel-dot"
+                data-testid="bot-channel-activity-dot"
+                aria-hidden
+              />
+            )}
+          </span>
+        )}
+        <IconButton
+          icon={Paperclip}
+          label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
+          tip={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'View stored attachments'}
+          size="sm"
+          active={activeSubView === 'attachments'}
+          aria-pressed={activeSubView === 'attachments'}
+          onClick={() => switchSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments'))}
+          data-testid="bot-attachments-toggle"
+        />
+        <IconButton
+          icon={BookOpen}
+          label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
+          tip={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'View knowledge (rules and skills)'}
+          size="sm"
+          active={activeSubView === 'knowledge'}
+          aria-pressed={activeSubView === 'knowledge'}
+          onClick={() => switchSubView((prev) => (prev === 'knowledge' ? 'chat' : 'knowledge'))}
+          data-testid="bot-knowledge-toggle"
+        />
+        <IconButton
+          icon={CalendarClock}
+          label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
+          tip={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'View scheduled routines'}
+          size="sm"
+          active={activeSubView === 'routines'}
+          aria-pressed={activeSubView === 'routines'}
+          onClick={() => switchSubView((prev) => (prev === 'routines' ? 'chat' : 'routines'))}
+          data-testid="bot-routines-toggle"
+        />
+        <IconButton
+          icon={Workflow}
+          label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
+          tip={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'View bot workflows'}
+          size="sm"
+          active={activeSubView === 'workflows'}
+          aria-pressed={activeSubView === 'workflows'}
+          onClick={() => switchSubView((prev) => (prev === 'workflows' ? 'chat' : 'workflows'))}
+          data-testid="bot-workflows-toggle"
+        />
+        <span className="og-bots__header-tasks-wrap">
+          <IconButton
+            icon={ListTodo}
+            label={activeTasksCount > 0 ? `Tasks (${activeTasksCount} active)` : 'Tasks'}
+            tip={
+              activeTasksCount > 0
+                ? formatBotActiveTasksTooltip(bot.activeTasks) || `Tasks (${activeTasksCount} active)`
+                : 'View async waits and background tasks'
+            }
+            size="sm"
+            active={activeSubView === 'tasks'}
+            aria-pressed={activeSubView === 'tasks'}
+            onClick={() => switchSubView((prev) => (prev === 'tasks' ? 'chat' : 'tasks'))}
+            data-testid="bot-tasks-toggle"
+            data-active-tasks={String(activeTasksCount)}
+          />
+          {activeTasksCount > 0 && (
+            <span
+              className="og-bots__header-tasks-dot"
+              data-testid="bot-tasks-active-dot"
+              aria-hidden
+            />
+          )}
+        </span>
+        <span className="og-bots__subnav-spacer" aria-hidden />
+        <IconButton
+          icon={showThinkingAndTools ? Eye : EyeOff}
+          label="Show thinking & tool calls"
+          tip={
+            showThinkingAndTools
+              ? 'Hide thinking & tool calls'
+              : hiddenCount > 0
+                ? `Show thinking & tool calls (${hiddenCount} hidden)`
+                : 'Show thinking & tool calls'
+          }
+          size="sm"
+          active={showThinkingAndTools}
+          aria-pressed={showThinkingAndTools}
+          onClick={() => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)}
+          data-testid="bot-toggle-traces"
+        />
+      </div>
 
       {isSubBot && (
         <div
@@ -2279,13 +2334,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               {inheritedSectionName}
             </span>
           )}
-          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy) && (
+          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy || activeTasksCount > 0) && (
             <span
               className={cx(
                 'og-bots__subbot-status-pill',
-                bot.waitingApproval && 'og-bots__subbot-status-pill--waiting',
+                (bot.waitingApproval || (!bot.busy && activeTasksCount > 0)) && 'og-bots__subbot-status-pill--waiting',
               )}
               data-testid="bot-subbot-status"
+              title={!bot.busy && activeTasksCount > 0 ? formatBotActiveTasksTooltip(bot.activeTasks) : undefined}
             >
               {bot.waitingApproval
                 ? 'Waiting approval'
@@ -2293,7 +2349,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                   ? 'Compacting…'
                   : bot.cliManualControl
                     ? 'Manual control'
-                    : 'Working…'}
+                    : bot.busy
+                      ? 'Working…'
+                      : `Waiting (${activeTasksCount} ${activeTasksCount === 1 ? 'task' : 'tasks'})`}
             </span>
           )}
         </div>
@@ -2439,6 +2497,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
       ) : activeSubView === 'workflows' ? (
         <BotWorkflowsView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'tasks' ? (
+        <BotTasksView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onJumpToMessage={(messageId) => jumpToMessageFromOverlay(messageId)}
+        />
       ) : (
       <div className="og-chat__body">
         {searchOpen && (

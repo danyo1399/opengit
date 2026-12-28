@@ -132,6 +132,7 @@ import {
   validateBotBackendCreateConfig,
   validateCliBotModel,
   validateCliBotReasoningEffort,
+  type BotActiveTasksSummary,
   type BotAttachmentRecord,
   type BotAvatarColorId,
   type BotAvatarKind,
@@ -156,6 +157,10 @@ import {
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
+  type BotTaskCancelResult,
+  type BotTasksListOptions,
+  type BotTasksListResult,
+  type BotTaskSummary,
   type BotToolOutputDetail,
   type BotTranscriptAroundOptions,
   type BotTranscriptPageMeta,
@@ -169,7 +174,13 @@ import {
   type SaveBotSkillInput,
   type SetBotAvatarImageInput,
   type UpdateBotInput,
+  buildBotActiveTasksSummary,
+  EMPTY_BOT_ACTIVE_TASKS_SUMMARY,
+  formatBotTaskId,
+  isTerminalBotTaskStatus,
+  sanitizeBotTaskDisplayText,
 } from '../shared/bots'
+import { generateUuidV7 } from '../shared/uuid'
 import { formatMcpToolLabel, isMcpToolName, mcpServerNamespace, normalizeBotMcpServerNames } from '../shared/mcp'
 import type { DatabaseAlert } from '../shared/notifications'
 import {
@@ -307,6 +318,7 @@ import {
 import type { QueueMessage } from '../shared/queues'
 import { createSharedOpengitDb, type SharedOpengitDb } from './db/opengitDb'
 import { logger } from './log'
+import { redact } from './logFile'
 import type { McpService } from './mcp'
 import type { EventPublisher } from './events'
 import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
@@ -374,6 +386,8 @@ interface PendingResponseObligation {
   inboundMessageId?: string
   chain?: MessageChainMeta
   lineage?: BotTurnLineage
+  /** Internal durable wait-task ID owned by `senderBotId` for this direct exchange. */
+  waitTaskId?: string
   satisfied: boolean
   outcome?: 'replied' | 'no_response'
   reminderCount: number
@@ -408,6 +422,10 @@ interface LiveBotSession {
   activeLineage?: BotTurnLineage
   /** Pending explicit response obligation for the active direct bot-origin message turn (null for user/channel/routine/system turns). */
   pendingResponseObligation: PendingResponseObligation | null
+  /** Internal durable wait-task ID(s) associated with the currently executing turn on this session. */
+  activeWaitTaskIds: Set<string>
+  /** True when the active turn is being aborted specifically for a precision-scoped wait-task cancellation. */
+  taskCancelAbortPending: boolean
   /** Plain prompt text of the currently running turn (for token budget accounting). */
   activeTurnPromptText: string
   /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
@@ -530,6 +548,18 @@ export interface CreateBotsApiOptions {
   getRoutineService?: () => RoutineService | null
   /** Optional workflows service accessor for owned-workflow counts and bot-deletion preservation/disabling. */
   getWorkflowsService?: () => { onBotDeleted(botId: string): number; countByOwner(botId: string): number } | null
+  /** Optional unified Bot Tasks service accessor for list/get/cancel delegation, active indicators, and live updates. */
+  getTasksService?: () => {
+    listTasks(botId: string, options?: BotTasksListOptions): Promise<BotTasksListResult>
+    getTask(botId: string, taskId: string): Promise<BotTaskSummary | null>
+    cancelTask(input: {
+      botId: string
+      taskId: string
+      actor: { kind: 'user' | 'bot' | 'system'; botId?: string }
+    }): Promise<BotTaskCancelResult>
+    getActiveTasksSummary(botId: string): BotActiveTasksSummary
+    notifyBotTasksChanged(botId: string, reason: string): void
+  } | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <
     K extends
@@ -545,6 +575,8 @@ export interface CreateBotsApiOptions {
     event: K,
     payload: AppEvents[K],
   ) => void
+  /** Optional broadcaster override for `bots:tasks` events in unit tests outside Electron. */
+  emitTasksEvent?: (payload: AppEvents['bots:tasks']) => void
   /** Optional broadcaster override for `bots:skill-library` events in unit tests outside Electron. */
   emitSkillLibraryEvent?: (payload: AppEvents['bots:skill-library']) => void
   /** Optional override for the default `~/.agents/skills` external skill source folder (used in tests). */
@@ -724,6 +756,37 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   cancelQueuedRoutinePrompts: (botId: string, routineId: string) => void
   /** Access the underlying `BotsDb` handle (initializing it lazily if needed, returning `null` in degraded mode). */
   getDb: () => BotsDb | null
+  /** Trigger a fresh `bots:list` broadcast (e.g. when unified active-task indicators change). */
+  broadcastList: () => void
+  /** Read live session target execution state for wait-task status projection. */
+  getLiveTargetState: (botId: string) => {
+    busy: boolean
+    waitingApproval: boolean
+    activeWaitTaskIds: ReadonlySet<string>
+    activeTurnId: string | null
+  } | null
+  /** Check whether a durable `bot.inbox` item is still queued/claimed. */
+  isInboxItemQueued: (inboxId: string) => boolean
+  /** Precision-scoped cancellation of a wait task's target inbox item and matching active turn. */
+  cancelWaitTarget: (input: {
+    targetBotId: string
+    waitTaskId: string
+    targetInboxId: string | null
+    targetTurnId: string | null
+  }) => Promise<{
+    inboxRemoved: boolean
+    targetTurnAborted: boolean
+    targetTurnSkippedReason: string | null
+    error?: string
+  }>
+  /** Reconcile persisted active wait tasks on startup after durable queues recover. */
+  reconcileWaitTasksOnStartup: () => {
+    reconciled: number
+    completed: number
+    failed: number
+    keptQueued: number
+    pruned: number
+  }
   /** Read the current profile-level user context (`{ name, timezone }`). */
   getUserContext: () => UserContextSettings
   /** Return the currently resolved shell tool (`'bash'` or `'powershell'`) for bot command parity. */
@@ -760,6 +823,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:knowledge'
       | 'bots:skill-library'
       | 'bots:pins'
+      | 'bots:tasks'
       | 'bots:metrics',
   >(
     event: K,
@@ -786,6 +850,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.skillLibrary', payload as AppEvents['bots:skill-library'])
       } else if (event === 'bots:pins') {
         options.eventBus.publish('bot.pins', payload as AppEvents['bots:pins'])
+      } else if (event === 'bots:tasks') {
+        options.eventBus.publish('bot.tasks', payload as AppEvents['bots:tasks'])
       } else if (event === 'bots:metrics') {
         options.eventBus.publish('bot.metrics', payload as AppEvents['bots:metrics'])
       }
@@ -796,6 +862,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } else if (options.emitEvent) {
         options.emitEvent(event as never, payload as never)
       } else if (!options.eventBus) {
+        broadcast(event, payload)
+      }
+      return
+    }
+    if (event === 'bots:tasks') {
+      if (options.emitTasksEvent) {
+        options.emitTasksEvent(payload as AppEvents['bots:tasks'])
+      } else if (!options.eventBus && !options.emitEvent) {
         broadcast(event, payload)
       }
       return
@@ -829,6 +903,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:knowledge'
       | 'bots:skill-library'
       | 'bots:pins'
+      | 'bots:tasks'
       | 'bots:metrics',
   >(
     event: K,
@@ -2234,6 +2309,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       record.parentBotId === null
         ? buildChannelSummaryForOwner(record.id, channelContext?.allRecords, channelContext?.channelMetaMap)
         : null
+    const activeTasks = activeTasksSummaryForBot(record.id)
     return {
       id: record.id,
       name: record.name,
@@ -2286,7 +2362,384 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       queuedCount,
       ...(queueBlockedReason ? { queueBlockedReason } : {}),
       ...(channel ? { channel } : {}),
+      ...(activeTasks.activeCount > 0 ? { activeTasks } : {}),
     }
+  }
+
+  function activeTasksSummaryForBot(botId: string): BotActiveTasksSummary {
+    const tasksSvc = options.getTasksService?.()
+    if (tasksSvc) {
+      try {
+        return tasksSvc.getActiveTasksSummary(botId)
+      } catch {
+        // Fall through to local wait-task fallback.
+      }
+    }
+    const store = tryEnsureDb()
+    if (!store) return EMPTY_BOT_ACTIVE_TASKS_SUMMARY
+    try {
+      const waits = store.listWaitTasksForOwner(botId, { activeOnly: true, limit: 50 })
+      if (waits.length === 0) return EMPTY_BOT_ACTIVE_TASKS_SUMMARY
+      const allBots = store.listBots()
+      const byId = new Map(allBots.map((b) => [b.id, b]))
+      const projected: BotTaskSummary[] = waits.map((w) => {
+        const targetBot = byId.get(w.targetBotId)
+        return {
+          taskId: formatBotTaskId('wait', w.id),
+          kind: w.kind,
+          status: w.status,
+          ownerBotId: w.ownerBotId,
+          title: w.summary || (w.kind === 'channel_wait' ? `Channel mention to ${targetBot?.name ?? w.targetBotName}` : `Direct message to ${targetBot?.name ?? w.targetBotName}`),
+          target: {
+            kind: 'bot',
+            id: w.targetBotId,
+            name: targetBot?.name ?? w.targetBotName,
+            deleted: !targetBot,
+          },
+          createdAt: w.createdAt,
+          updatedAt: w.updatedAt,
+          startedAt: w.startedAt,
+          finishedAt: w.finishedAt,
+          cancellable: true,
+          nonCancellableReason: null,
+          outcome: w.outcome,
+          error: w.failureReason,
+          cancelledBy: w.cancelledBy,
+          refs: {
+            sourceId: w.id,
+            targetBotId: w.targetBotId,
+            channelId: w.channelId,
+            channelSeq: w.channelSeq,
+            outgoingMessageId: w.sourceMessageId,
+            traceId: w.traceId,
+            parentTurnId: w.parentTurnId,
+            targetTurnId: w.targetTurnId,
+            chainId: w.chainId,
+          },
+        }
+      })
+      return buildBotActiveTasksSummary(projected)
+    } catch {
+      return EMPTY_BOT_ACTIVE_TASKS_SUMMARY
+    }
+  }
+
+  function notifyWaitTasksChanged(ownerBotId: string, reason: string): void {
+    const trimmed = ownerBotId.trim()
+    if (!trimmed || closed) return
+    const tasksSvc = options.getTasksService?.()
+    if (tasksSvc) {
+      try {
+        tasksSvc.notifyBotTasksChanged(trimmed, reason)
+      } catch {
+        // Isolate task notification errors.
+      }
+    } else {
+      emitAppEvent('bots:tasks', {
+        botId: trimmed,
+        activeSummary: activeTasksSummaryForBot(trimmed),
+        reason,
+        at: now(),
+      })
+    }
+    broadcastList()
+  }
+
+  function reconcileSettledWaitTasks(input: {
+    waitTaskIds: readonly string[]
+    aborted: boolean
+    manualAbort: boolean
+    turnError: string | null
+    finishedAt: number
+  }): void {
+    if (input.waitTaskIds.length === 0) return
+    const store = tryEnsureDb()
+    if (!store) return
+    const affectedOwners = new Set<string>()
+    for (const wtId of input.waitTaskIds) {
+      const existing = store.getWaitTask(wtId)
+      if (!existing || isTerminalBotTaskStatus(existing.status)) continue
+      if (existing.kind === 'direct_wait') {
+        const reason =
+          input.aborted || input.manualAbort
+            ? 'Target bot turn was stopped before replying.'
+            : input.turnError
+              ? sanitizeBotTaskDisplayText(redact(input.turnError), 240) || 'Target bot turn failed.'
+              : 'Target bot ended its turn without replying.'
+        const outcome =
+          input.aborted || input.manualAbort
+            ? 'target_aborted'
+            : input.turnError
+              ? 'target_error'
+              : 'no_reply'
+        const res = store.failWaitTask(wtId, { reason, outcome, finishedAt: input.finishedAt })
+        if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
+      } else {
+        if (input.aborted || input.manualAbort) {
+          const res = store.failWaitTask(wtId, {
+            reason: 'Target bot turn was stopped.',
+            outcome: 'target_aborted',
+            finishedAt: input.finishedAt,
+          })
+          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
+        } else if (input.turnError) {
+          const reason = sanitizeBotTaskDisplayText(redact(input.turnError), 240) || 'Target bot turn failed.'
+          const res = store.failWaitTask(wtId, {
+            reason,
+            outcome: 'target_error',
+            finishedAt: input.finishedAt,
+          })
+          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
+        } else {
+          const res = store.completeWaitTask(wtId, {
+            outcome: 'settled',
+            finishedAt: input.finishedAt,
+          })
+          if (res.transitioned && res.record) affectedOwners.add(res.record.ownerBotId)
+        }
+      }
+    }
+    for (const ownerId of affectedOwners) {
+      notifyWaitTasksChanged(ownerId, 'wait_settled')
+    }
+  }
+
+  function isInboxItemQueued(inboxId: string): boolean {
+    if (!inboxId || closed) return false
+    try {
+      const msg = inboxQueues.getCore()?.getMessage<BotInboxItem>(inboxId)
+      return Boolean(msg && msg.queue === BOT_INBOX_QUEUE_NAME && (msg.state === 'queued' || msg.state === 'claimed'))
+    } catch {
+      return false
+    }
+  }
+
+  async function cancelWaitTarget(input: {
+    targetBotId: string
+    waitTaskId: string
+    targetInboxId: string | null
+    targetTurnId: string | null
+  }): Promise<{
+    inboxRemoved: boolean
+    targetTurnAborted: boolean
+    targetTurnSkippedReason: string | null
+    error?: string
+  }> {
+    let inboxRemoved = false
+    let targetTurnAborted = false
+    let targetTurnSkippedReason: string | null = null
+    const errors: string[] = []
+
+    // Step 1: Remove ONLY the matching unstarted queued inbox item (never unrelated target prompts).
+    if (input.targetInboxId) {
+      try {
+        const core = inboxQueues.getCore()
+        const existing = core?.getMessage<BotInboxItem>(input.targetInboxId) ?? null
+        if (
+          existing &&
+          existing.queue === BOT_INBOX_QUEUE_NAME &&
+          existing.partitionKey === botInboxPartitionKey(input.targetBotId) &&
+          existing.state === 'queued'
+        ) {
+          const removed = inboxQueues.cancel(BOT_INBOX_QUEUE_NAME, input.targetInboxId)
+          if (removed) {
+            inboxRemoved = true
+            emitQueuedEventForBot(input.targetBotId, { type: 'queued_removed', id: input.targetInboxId })
+            if (isBotInboxItem(existing.payload)) {
+              cleanupUnlinkedAttachments(input.targetBotId, newlyCreatedAttachmentIdsOfItem(existing.payload))
+            }
+            if (getDurableQueuedCount(input.targetBotId) === 0) {
+              blockedBots.delete(input.targetBotId)
+            }
+            broadcastList()
+          }
+        }
+      } catch (err) {
+        errors.push(
+          sanitizeBotTaskDisplayText(redact(err instanceof Error ? err.message : String(err)), 200) ||
+            'Failed to remove queued target inbox item.',
+        )
+      }
+    }
+
+    // Step 2: Abort target bot ONLY if its currently active turn matches this exact wait task.
+    const live = resolvedLive.get(input.targetBotId)
+    if (!live || live.disposed) {
+      targetTurnSkippedReason = inboxRemoved ? null : 'target_not_running'
+    } else {
+      const matchesActiveTurn =
+        live.activeWaitTaskIds.has(input.waitTaskId) ||
+        (input.targetTurnId !== null && live.activeLineage?.turnId === input.targetTurnId) ||
+        live.pendingResponseObligation?.waitTaskId === input.waitTaskId
+      if (!matchesActiveTurn) {
+        targetTurnSkippedReason = live.transcript.busy ? 'target_running_unrelated_turn' : 'target_not_running'
+      } else {
+        try {
+          if (live.pendingResponseObligation?.waitTaskId === input.waitTaskId) {
+            live.pendingResponseObligation = null
+          }
+          live.taskCancelAbortPending = true
+          // Deny only pending approvals on this target bot's aborted turn; DO NOT clear unrelated queued prompts!
+          denyPendingForBot(input.targetBotId)
+          if (
+            live.handle.isStreaming ||
+            (isCliSessionHandle(live.handle) && live.handle.manualControlActive)
+          ) {
+            await abortHandle(live.handle)
+            targetTurnAborted = true
+          } else if (live.transcript.busy) {
+            const activeOrigin = live.activeOrigin
+            const activeLineage = live.activeLineage
+            clearActiveTurn(live)
+            if (botsSettings.recordAiMetrics && activeLineage) {
+              try {
+                const finAt = now()
+                tryEnsureDb()?.metrics.finishTurn({
+                  turnId: activeLineage.turnId,
+                  finishedAt: finAt,
+                  status: 'aborted',
+                  errorCategory: 'aborted',
+                  errorMessage: null,
+                })
+                emitAppEvent('bots:metrics', {
+                  botId: input.targetBotId,
+                  traceId: activeLineage.traceId,
+                  turnId: activeLineage.turnId,
+                  at: finAt,
+                })
+              } catch {
+                // Best-effort metric persistence.
+              }
+            }
+            emit(live, { type: 'settled', aborted: true }, { settledOrigin: activeOrigin })
+            targetTurnAborted = true
+          } else {
+            live.taskCancelAbortPending = false
+            targetTurnSkippedReason = 'target_already_settled'
+          }
+        } catch (err) {
+          errors.push(
+            sanitizeBotTaskDisplayText(redact(err instanceof Error ? err.message : String(err)), 200) ||
+              'Failed to abort matching target turn.',
+          )
+        }
+      }
+    }
+
+    return {
+      inboxRemoved,
+      targetTurnAborted,
+      targetTurnSkippedReason,
+      ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+    }
+  }
+
+  function reconcileWaitTasksOnStartup(): {
+    reconciled: number
+    completed: number
+    failed: number
+    keptQueued: number
+    pruned: number
+  } {
+    const store = tryEnsureDb()
+    if (!store) return { reconciled: 0, completed: 0, failed: 0, keptQueued: 0, pruned: 0 }
+    const activeWaits = store.listAllActiveWaitTasks()
+    const ts = now()
+    let reconciled = 0
+    let completed = 0
+    let failed = 0
+    let keptQueued = 0
+    const affectedOwners = new Set<string>()
+
+    for (const wt of activeWaits) {
+      const targetBot = store.getBot(wt.targetBotId)
+      if (!targetBot) {
+        const res = store.failWaitTask(wt.id, {
+          reason: 'Target bot was deleted.',
+          outcome: 'target_deleted',
+          finishedAt: ts,
+        })
+        if (res.transitioned) {
+          reconciled++
+          failed++
+          affectedOwners.add(wt.ownerBotId)
+        }
+        continue
+      }
+
+      if (wt.targetInboxId && isInboxItemQueued(wt.targetInboxId)) {
+        if (wt.status !== 'queued') {
+          store.updateWaitTaskStatus(wt.id, { status: 'queued', updatedAt: ts })
+          reconciled++
+          affectedOwners.add(wt.ownerBotId)
+        }
+        keptQueued++
+        continue
+      }
+
+      // Inbox item is no longer queued/claimed. Check if a live session is currently running it (rare on startup).
+      const liveTarget = resolvedLive.get(wt.targetBotId)
+      if (liveTarget && !liveTarget.disposed && liveTarget.activeWaitTaskIds.has(wt.id)) {
+        continue
+      }
+
+      // For channel waits, check if a matching `bot.turn.settled` event was persisted before restart.
+      if (wt.kind === 'channel_wait' && wt.channelId && wt.channelSeq !== null) {
+        const eventsPage = store.listChannelEventsPage(wt.channelId, { limit: 200 })
+        const matchingSettle = eventsPage.events.find(
+          (ev): ev is Extract<BotChannelEvent, { type: 'bot.turn.settled' }> =>
+            ev.type === 'bot.turn.settled' &&
+            ev.seq > wt.channelSeq! &&
+            ev.actorBotId === wt.targetBotId &&
+            (wt.targetTurnId ? ev.payload.sourceTurnId === wt.targetTurnId : true),
+        )
+        if (matchingSettle) {
+          if (matchingSettle.payload.status === 'error') {
+            const res = store.failWaitTask(wt.id, {
+              reason:
+                sanitizeBotTaskDisplayText(redact(matchingSettle.payload.error ?? ''), 240) ||
+                'Target bot channel turn failed.',
+              outcome: 'target_error',
+              finishedAt: matchingSettle.at,
+            })
+            if (res.transitioned) {
+              reconciled++
+              failed++
+              affectedOwners.add(wt.ownerBotId)
+            }
+          } else {
+            const res = store.completeWaitTask(wt.id, {
+              outcome: 'settled',
+              finishedAt: matchingSettle.at,
+            })
+            if (res.transitioned) {
+              reconciled++
+              completed++
+              affectedOwners.add(wt.ownerBotId)
+            }
+          }
+          continue
+        }
+      }
+
+      // Active turn was interrupted when the app closed without settling/replying.
+      const res = store.failWaitTask(wt.id, {
+        reason: 'Interrupted before completion (app restarted).',
+        outcome: 'interrupted',
+        finishedAt: ts,
+      })
+      if (res.transitioned) {
+        reconciled++
+        failed++
+        affectedOwners.add(wt.ownerBotId)
+      }
+    }
+
+    const pruned = store.pruneTerminalWaitTasks({ now: ts })
+    for (const ownerId of affectedOwners) {
+      notifyWaitTasksChanged(ownerId, 'startup_reconcile')
+    }
+    return { reconciled, completed, failed, keptQueued, pruned }
   }
 
   async function currentModels(): Promise<{
@@ -3103,6 +3556,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           turnError: null,
         })
       }
+      if (item.waitTaskId) {
+        const res = tryEnsureDb()?.failWaitTask(item.waitTaskId, {
+          reason: opts?.manualAbort
+            ? 'Target bot queue was stopped before running.'
+            : 'Queued prompt was removed before running.',
+          outcome: 'inbox_removed',
+          finishedAt: now(),
+        })
+        if (res?.transitioned && res.record) {
+          notifyWaitTasksChanged(res.record.ownerBotId, 'wait_inbox_removed')
+        }
+      }
     }
 
     // Fallback cleanup for any in-memory steer handles whose durable row was already removed.
@@ -3116,6 +3581,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           manualAbort: Boolean(opts?.manualAbort),
           turnError: null,
         })
+      }
+      if (steer.item.waitTaskId) {
+        const res = tryEnsureDb()?.failWaitTask(steer.item.waitTaskId, {
+          reason: opts?.manualAbort
+            ? 'Target bot queue was stopped before running.'
+            : 'Queued prompt was removed before running.',
+          outcome: 'inbox_removed',
+          finishedAt: now(),
+        })
+        if (res?.transitioned && res.record) {
+          notifyWaitTasksChanged(res.record.ownerBotId, 'wait_inbox_removed')
+        }
       }
     }
 
@@ -3233,6 +3710,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeChain = undefined
     session.activeLineage = undefined
     session.pendingResponseObligation = null
+    session.activeWaitTaskIds.clear()
+    session.taskCancelAbortPending = false
     session.activeTurnPromptText = ''
     session.activeTurnReplyText = ''
     session.activeTurnError = null
@@ -3505,6 +3984,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnReplyText = ''
     session.activeTurnError = null
     session.manualAbortPending = false
+    session.taskCancelAbortPending = false
+    session.activeWaitTaskIds.clear()
     session.lastChatExchangeId = null
     session.pendingAssistantReservedId = null
     session.pendingToolMetrics.clear()
@@ -3547,10 +4028,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ...(userMessageId ? { inboundMessageId: userMessageId } : {}),
             ...(entry.item.chain ? { chain: entry.item.chain } : {}),
             lineage: turnLineage,
+            ...(entry.item.waitTaskId ? { waitTaskId: entry.item.waitTaskId } : {}),
             satisfied: false,
             reminderCount: 0,
           }
         : null
+    if (entry.item.waitTaskId) {
+      session.activeWaitTaskIds.add(entry.item.waitTaskId)
+      const updatedWait = tryEnsureDb()?.updateWaitTaskTargetDispatch(entry.item.waitTaskId, {
+        status: 'running',
+        targetMessageId: userMessageId ?? null,
+        targetTurnId: turnLineage.turnId,
+        startedAt,
+        updatedAt: startedAt,
+      })
+      if (updatedWait) {
+        notifyWaitTasksChanged(updatedWait.ownerBotId, 'wait_running')
+      }
+    }
     session.handle.setPersonaPrompt?.(
       buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain, userMessageId)),
     )
@@ -3566,6 +4061,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
       const failedOrigin = session.activeOrigin ?? entry.item.origin
       const failedLineage = session.activeLineage
+      const failedWaitTaskIds = [...session.activeWaitTaskIds]
       const errorText = error instanceof Error ? error.message : String(error)
       if (botsSettings.recordAiMetrics && failedLineage) {
         try {
@@ -3618,6 +4114,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       emit(session, { type: 'notice', tone: 'error', text: errorText })
       emit(session, { type: 'settled', aborted: false }, { settledOrigin: failedOrigin })
+      reconcileSettledWaitTasks({
+        waitTaskIds: failedWaitTaskIds,
+        aborted: false,
+        manualAbort: false,
+        turnError: errorText,
+        finishedAt: now(),
+      })
       if (failedOrigin?.kind === 'system' && failedOrigin.source === 'routine' && failedOrigin.runId) {
         options.getRoutineService?.()?.onRoutineTurnSettled(failedOrigin.runId, {
           aborted: false,
@@ -4642,6 +5145,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       now: now(),
     })
 
+    const waitTaskId =
+      (channelId && resolvedMention) || (channelId === null && input.outgoingToolName)
+        ? generateUuidV7()
+        : undefined
+    const rawWaitSummary =
+      trimmed ||
+      (prepared && prepared.shown.length > 0
+        ? `${prepared.shown.length} ${prepared.shown.length === 1 ? 'attachment' : 'attachments'}`
+        : '')
+    const safeWaitSummary =
+      sanitizeBotTaskDisplayText(redact(rawWaitSummary), 120) ||
+      (channelId
+        ? `Mentioned ${target.name || target.id} in channel`
+        : `Messaged ${target.name || target.id}`)
+
     const inboxItem: BotInboxItem = {
       version: BOT_INBOX_PAYLOAD_VERSION,
       botId: resolvedTargetBotId,
@@ -4651,6 +5169,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       origin,
       chain: committed.nextChain,
       lineage: messageLineage,
+      ...(waitTaskId ? { waitTaskId } : {}),
       ...(inboxAttachmentRefs.length > 0 ? { attachments: inboxAttachmentRefs } : {}),
       createdAt: now(),
     }
@@ -4663,7 +5182,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         allowQueueWhenBusy: true,
         onEnqueued:
           channelId && resolvedMention
-            ? () => {
+            ? (inboxId) => {
                 // Delivery accepted: append immutable `message.posted` event to channel stream.
                 // Note: posting does NOT advance the sender's high-water mark cursor.
                 const eventAt = now()
@@ -4686,6 +5205,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   at: eventAt,
                 })
                 appendedChannelEvent = posted
+                if (waitTaskId) {
+                  store.createWaitTask({
+                    id: waitTaskId,
+                    ownerBotId: senderBotId,
+                    kind: 'channel_wait',
+                    targetBotId: target.id,
+                    targetBotName: target.name || target.id,
+                    channelId,
+                    channelSeq: posted.seq,
+                    targetInboxId: inboxId,
+                    chainId: committed.nextChain.chainId,
+                    traceId: messageLineage.traceId,
+                    parentTurnId: sourceTurnId,
+                    summary: safeWaitSummary,
+                    status: 'queued',
+                    createdAt: eventAt,
+                  })
+                  notifyWaitTasksChanged(senderBotId, 'wait_created')
+                }
                 emitChannelEvent(posted)
                 broadcastList()
                 return {
@@ -4699,7 +5237,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   },
                 }
               }
-            : undefined,
+            : waitTaskId
+              ? (inboxId) => {
+                  const createdAt = now()
+                  store.createWaitTask({
+                    id: waitTaskId,
+                    ownerBotId: senderBotId,
+                    kind: 'direct_wait',
+                    targetBotId: target.id,
+                    targetBotName: target.name || target.id,
+                    toolCallId: input.toolCallId ?? null,
+                    targetInboxId: inboxId,
+                    chainId: committed.nextChain.chainId,
+                    traceId: messageLineage.traceId,
+                    parentTurnId: senderLineage?.turnId ?? null,
+                    summary: safeWaitSummary,
+                    status: 'queued',
+                    createdAt,
+                  })
+                  notifyWaitTasksChanged(senderBotId, 'wait_created')
+                }
+              : undefined,
       })
     } catch (error) {
       if (prepared?.newlyCreatedRecords.length) {
@@ -4832,6 +5390,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           store.linkAttachmentsToMessage(senderBotId, senderStoredAttachmentIds, numericOutId)
           broadcastAttachments(senderBotId)
         }
+      }
+      if (waitTaskId && outgoingMessageId) {
+        store.updateWaitTaskSourceMessageId(waitTaskId, outgoingMessageId, outgoingAt)
       }
     }
 
@@ -4982,6 +5543,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (input.noResponse) {
       obligation.satisfied = true
       obligation.outcome = 'no_response'
+      if (obligation.waitTaskId) {
+        const closedWait = store.completeWaitTask(obligation.waitTaskId, {
+          outcome: 'no_response',
+          finishedAt: now(),
+        })
+        if (closedWait.transitioned && closedWait.record) {
+          notifyWaitTasksChanged(closedWait.record.ownerBotId, 'wait_completed')
+        }
+      }
       return {
         ok: true,
         mode: 'no_response',
@@ -5069,6 +5639,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     obligation.satisfied = true
     obligation.outcome = 'replied'
+    if (obligation.waitTaskId) {
+      const closedWait = store.completeWaitTask(obligation.waitTaskId, {
+        outcome: 'replied',
+        finishedAt: now(),
+        ...(delivered.messageId ? { targetMessageId: delivered.messageId } : {}),
+      })
+      if (closedWait.transitioned && closedWait.record) {
+        notifyWaitTasksChanged(closedWait.record.ownerBotId, 'wait_completed')
+      }
+    }
     return {
       ok: true,
       mode: 'replied',
@@ -7145,6 +7725,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         resolve: (answer) => {
           approvals.delete(requestId)
           emit(session, { type: 'approval_done', requestId, allowed: answer !== 'deny' })
+          if (session.activeWaitTaskIds.size > 0 && !hasPendingApproval(session.transcript)) {
+            const ts = now()
+            const store = tryEnsureDb()
+            for (const wtId of session.activeWaitTaskIds) {
+              const updated = store?.updateWaitTaskStatus(wtId, { status: 'running', updatedAt: ts })
+              if (updated && updated.status === 'running') {
+                notifyWaitTasksChanged(updated.ownerBotId, 'wait_running')
+              }
+            }
+          }
           resolve(answer)
         },
       })
@@ -7157,6 +7747,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ...(approvalOptions.input !== undefined ? { input: approvalOptions.input } : {}),
         ...(approvalOptions.allowAlways ? {} : { allowAlways: false }),
       })
+      if (session.activeWaitTaskIds.size > 0) {
+        const ts = now()
+        const store = tryEnsureDb()
+        for (const wtId of session.activeWaitTaskIds) {
+          const updated = store?.updateWaitTaskStatus(wtId, { status: 'waiting_approval', updatedAt: ts })
+          if (updated && updated.status === 'waiting_approval') {
+            notifyWaitTasksChanged(updated.ownerBotId, 'wait_approval')
+          }
+        }
+      }
     })
   }
 
@@ -7201,6 +7801,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ...(deliveredMsgId ? { inboundMessageId: deliveredMsgId } : {}),
           ...(delivered.item.chain ? { chain: delivered.item.chain } : {}),
           ...(session.activeLineage ? { lineage: session.activeLineage } : {}),
+          ...(delivered.item.waitTaskId ? { waitTaskId: delivered.item.waitTaskId } : {}),
           satisfied: false,
           reminderCount: 0,
         }
@@ -7215,6 +7816,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } else if (currentExternal && !deliveredExternal) {
         session.pendingResponseObligation = null
         session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord())
+      }
+      if (delivered.item.waitTaskId) {
+        session.activeWaitTaskIds.add(delivered.item.waitTaskId)
+        const ts = now()
+        const updatedWait = tryEnsureDb()?.updateWaitTaskTargetDispatch(delivered.item.waitTaskId, {
+          status: 'running',
+          targetMessageId: deliveredMsgId ?? null,
+          targetTurnId: session.activeLineage?.turnId ?? null,
+          startedAt: ts,
+          updatedAt: ts,
+        })
+        if (updatedWait) {
+          notifyWaitTasksChanged(updatedWait.ownerBotId, 'wait_running')
+        }
       }
       rememberDispatchedInboxId(delivered.inboxId)
       if (botsSettings.recordAiMetrics && session.activeLineage) {
@@ -7244,6 +7859,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledReplyText = session.activeTurnReplyText
       const settledTurnError = session.activeTurnError
       const wasManualAbort = session.manualAbortPending
+      const wasTaskCancelAbort = session.taskCancelAbortPending
+      const settledWaitTaskIds = [...session.activeWaitTaskIds]
       if (session.pendingToolMetrics.size > 0) {
         const settledAt = event.at ?? now()
         for (const [toolCallId, pending] of [...session.pendingToolMetrics.entries()]) {
@@ -7309,6 +7926,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
+      let waitTasksReconciled = false
+      const notifyWaitTasksSettled = (): void => {
+        if (waitTasksReconciled) return
+        waitTasksReconciled = true
+        reconcileSettledWaitTasks({
+          waitTaskIds: settledWaitTaskIds,
+          aborted: Boolean(event.aborted),
+          manualAbort: wasManualAbort,
+          turnError: settledTurnError,
+          finishedAt: event.at ?? now(),
+        })
+      }
+
       if (event.aborted) {
         session.runToken++
         session.pendingImageDescriptions.length = 0
@@ -7317,11 +7947,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           !wasManualAbort &&
           isCliSessionHandle(session.handle) &&
           session.handle.lastAbortWasManualTerminalCancel
-        if (!isCliManualTerminalCancel) {
+        if (!isCliManualTerminalCancel && !wasTaskCancelAbort) {
           clearQueuedPrompts(session.botId, { manualAbort: wasManualAbort, session })
         }
         emit(session, event, { settledOrigin })
         notifyRoutineSettled()
+        notifyWaitTasksSettled()
         applyPendingMcpReload(session)
         applyPendingModelAndReasoningSync(session)
         const record = ensureDb().getBot(session.botId)
@@ -7329,9 +7960,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         armIdleDisposeTimer(session.botId, session)
         evictLruIdleLiveSessions()
         if (
-          isCliManualTerminalCancel &&
-          isCliSessionHandle(session.handle) &&
-          !session.handle.manualControlActive &&
+          (wasTaskCancelAbort ||
+            (isCliManualTerminalCancel &&
+              isCliSessionHandle(session.handle) &&
+              !session.handle.manualControlActive)) &&
           getDurableQueuedCount(session.botId) > 0
         ) {
           inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
@@ -7377,6 +8009,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         if (firstSteer) {
           notifyRoutineSettled()
+          notifyWaitTasksSettled()
           const token = session.runToken
           const store = ensureDb()
           const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
@@ -7460,6 +8093,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const nextClaimed = claimReadyHeadForBot(session.botId, 'bot-next-turn')
         if (nextClaimed && isBotInboxItem(nextClaimed.payload)) {
           notifyRoutineSettled()
+          notifyWaitTasksSettled()
           const token = session.runToken
           const store = ensureDb()
           const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
@@ -7559,6 +8193,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       emit(session, event, { settledOrigin })
       notifyRoutineSettled()
+      notifyWaitTasksSettled()
       applyPendingMcpReload(session)
       applyPendingModelAndReasoningSync(session)
       const record =
@@ -7833,7 +8468,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     assertBotStartable(record.id)
 
     const beforeSettleHook: NonNullable<Parameters<AiBackend['createChatSession']>[0]['beforeSettle']> = ({ outcome }) => {
-      if (!session || session.disposed || closed || deletingBots.has(session.botId) || session.manualAbortPending) {
+      if (
+        !session ||
+        session.disposed ||
+        closed ||
+        deletingBots.has(session.botId) ||
+        session.manualAbortPending ||
+        session.taskCancelAbortPending
+      ) {
         if (session) session.pendingResponseObligation = null
         return undefined
       }
@@ -8270,6 +8912,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChain: undefined,
       activeLineage: undefined,
       pendingResponseObligation: null,
+      activeWaitTaskIds: new Set(),
+      taskCancelAbortPending: false,
       activeTurnPromptText: '',
       activeTurnReplyText: '',
       activeTurnError: null,
@@ -8518,11 +9162,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       (s) => s.source !== 'local',
     ).length
     const workflowsSvc = options.getWorkflowsService?.()
+    const activeTasksSummary = activeTasksSummaryForBot(botId)
     const counts = {
       ...rawCounts,
       knowledge: rawCounts.knowledge + includedSharedSkillCount,
       ...(includedSharedSkillCount > 0 ? { sharedSkills: includedSharedSkillCount } : {}),
       ...(workflowsSvc ? { workflows: workflowsSvc.countByOwner(botId) } : {}),
+      activeTasks: activeTasksSummary.activeCount,
     }
     const latestPin = counts.pins > 0 ? (store.listPinnedMessages(botId, { limit: 1 })[0] ?? null) : null
     const { referencedAttachments, referencedPins } = resolvePageReferences(
@@ -9194,6 +9840,48 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
 
       try {
+        // Fail active wait tasks owned by surviving bots that target any bot being deleted (FR-19),
+        // and remove any unstarted queued inbox items created by the deleting bot(s) on surviving targets.
+        const allDeletingSet = new Set(allDeletingIds)
+        const affectedSurvivingWaitOwners = new Set<string>()
+        const deleteAt = now()
+        for (const targetId of allDeletingIds) {
+          for (const incomingWait of store.listActiveWaitTasksForTarget(targetId)) {
+            if (allDeletingSet.has(incomingWait.ownerBotId)) continue
+            const failed = store.failWaitTask(incomingWait.id, {
+              reason: 'Target bot was deleted.',
+              outcome: 'target_deleted',
+              finishedAt: deleteAt,
+            })
+            if (failed.transitioned) {
+              affectedSurvivingWaitOwners.add(incomingWait.ownerBotId)
+            }
+          }
+          for (const outgoingWait of store.listWaitTasksForOwner(targetId, { activeOnly: true })) {
+            if (allDeletingSet.has(outgoingWait.targetBotId)) continue
+            if (outgoingWait.targetInboxId) {
+              try {
+                const msg = inboxQueues.getCore()?.getMessage<BotInboxItem>(outgoingWait.targetInboxId)
+                if (
+                  msg &&
+                  msg.queue === BOT_INBOX_QUEUE_NAME &&
+                  msg.partitionKey === botInboxPartitionKey(outgoingWait.targetBotId) &&
+                  msg.state === 'queued'
+                ) {
+                  if (inboxQueues.cancel(BOT_INBOX_QUEUE_NAME, outgoingWait.targetInboxId)) {
+                    emitQueuedEventForBot(outgoingWait.targetBotId, {
+                      type: 'queued_removed',
+                      id: outgoingWait.targetInboxId,
+                    })
+                  }
+                }
+              } catch {
+                // Best-effort cleanup.
+              }
+            }
+          }
+        }
+
         // Clean up sub-bots first (when deleting a root bot) and then the target bot itself.
         const cleanupOrder = [...childIds, botId]
         for (const targetId of cleanupOrder) {
@@ -9253,6 +9941,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
 
         broadcastList()
+        for (const ownerId of affectedSurvivingWaitOwners) {
+          notifyWaitTasksChanged(ownerId, 'target_deleted')
+        }
         broadcastSkillLibrary({ reason: 'bot-deleted', at: now(), affectedBotIds: allDeletingIds })
       } finally {
         for (const targetId of allDeletingIds) {
@@ -9639,6 +10330,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             turnError: null,
           })
         }
+        if (existing.payload.waitTaskId) {
+          const failed = tryEnsureDb()?.failWaitTask(existing.payload.waitTaskId, {
+            reason: 'Queued prompt was removed before running.',
+            outcome: 'inbox_removed',
+            finishedAt: now(),
+          })
+          if (failed?.transitioned && failed.record) {
+            notifyWaitTasksChanged(failed.record.ownerBotId, 'wait_inbox_removed')
+          }
+        }
       }
 
       if (getDurableQueuedCount(botId) === 0) {
@@ -9679,6 +10380,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } else if (live.transcript.busy || hadQueued) {
         const activeOrigin = live.activeOrigin
         const activeLineage = live.activeLineage
+        const abortedWaitTaskIds = [...live.activeWaitTaskIds]
         clearActiveTurn(live)
         if (botsSettings.recordAiMetrics && activeLineage) {
           try {
@@ -9701,6 +10403,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
         }
         emit(live, { type: 'settled', aborted: true }, { settledOrigin: activeOrigin })
+        reconcileSettledWaitTasks({
+          waitTaskIds: abortedWaitTaskIds,
+          aborted: true,
+          manualAbort: true,
+          turnError: null,
+          finishedAt: now(),
+        })
         if (activeOrigin?.kind === 'system' && activeOrigin.source === 'routine' && activeOrigin.runId) {
           options.getRoutineService?.()?.onRoutineTurnSettled(activeOrigin.runId, {
             aborted: true,
@@ -10129,6 +10838,44 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               finishedAt: clearedAt,
             })
           }
+        }
+
+        // Reconcile durable wait tasks on New conversation (#178, FR-18):
+        // 1. Cancel active wait tasks owned by the reset bot using precision-scoped target cleanup
+        //    (never silently aborting unrelated turns on other bots).
+        const ownedActiveWaits = store.listWaitTasksForOwner(botId, { activeOnly: true })
+        for (const wt of ownedActiveWaits) {
+          const cancelled = store.cancelWaitTask(wt.id, {
+            cancelledBy: 'user:new_conversation',
+            finishedAt: clearedAt,
+          })
+          if (cancelled.transitioned) {
+            await cancelWaitTarget({
+              targetBotId: wt.targetBotId,
+              waitTaskId: wt.id,
+              targetInboxId: wt.targetInboxId,
+              targetTurnId: wt.targetTurnId,
+            }).catch(() => undefined)
+          }
+        }
+        // 2. Fail active wait tasks owned by OTHER bots targeting this reset bot because its inbox/context cleared.
+        const affectedWaitOwners = new Set<string>()
+        for (const incomingWait of store.listActiveWaitTasksForTarget(botId)) {
+          if (incomingWait.ownerBotId === botId) continue
+          const failed = store.failWaitTask(incomingWait.id, {
+            reason: 'Target bot started a new conversation.',
+            outcome: 'target_reset',
+            finishedAt: clearedAt,
+          })
+          if (failed.transitioned) {
+            affectedWaitOwners.add(incomingWait.ownerBotId)
+          }
+        }
+        if (ownedActiveWaits.length > 0) {
+          notifyWaitTasksChanged(botId, 'conversation_cleared')
+        }
+        for (const ownerId of affectedWaitOwners) {
+          notifyWaitTasksChanged(ownerId, 'target_reset')
         }
 
         // Post-DB filesystem cleanup (safe per-file best-effort; DB rows are already consistently cleared).
@@ -10688,6 +11435,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           : busy
             ? 'active'
             : 'idle'
+        const participantActiveTasks = activeTasksSummaryForBot(record.id)
         return {
           botId: record.id,
           name: record.name,
@@ -10697,6 +11445,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           compacting,
           waitingApproval,
           queuedCount: queuedCounts.get(record.id) ?? 0,
+          ...(participantActiveTasks.activeCount > 0 ? { activeTasks: participantActiveTasks } : {}),
           avatarKind: hasValidAvatarImage ? 'image' : 'emoji',
           avatarColor: record.avatarColor,
           avatarEmoji: record.avatarEmoji,
@@ -10812,6 +11561,126 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const service = options.getRoutineService?.()
       if (!service) throw new Error('Routines service is unavailable.')
       return service.runRoutineNow(botId, routineId, 'user')
+    },
+
+    async listTasks(botId: string, listOptions?: BotTasksListOptions): Promise<BotTasksListResult> {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) throw new Error('Bot ID is required.')
+      const service = options.getTasksService?.()
+      if (service) {
+        return service.listTasks(trimmed, listOptions)
+      }
+      const store = tryEnsureDb()
+      if (!store || !store.getBot(trimmed)) {
+        throw new Error('That bot no longer exists.')
+      }
+      const waits = store.listWaitTasksForOwner(trimmed, {
+        activeOnly: Boolean(listOptions?.activeOnly),
+        limit: listOptions?.limit ?? 100,
+      })
+      const allBots = store.listBots()
+      const byId = new Map(allBots.map((b) => [b.id, b]))
+      const tasks: BotTaskSummary[] = waits.map((w) => {
+        const target = byId.get(w.targetBotId)
+        const terminal = isTerminalBotTaskStatus(w.status)
+        return {
+          taskId: formatBotTaskId('wait', w.id),
+          kind: w.kind,
+          status: w.status,
+          ownerBotId: w.ownerBotId,
+          title: w.summary || (w.kind === 'channel_wait' ? `Channel mention to ${target?.name ?? w.targetBotName}` : `Direct message to ${target?.name ?? w.targetBotName}`),
+          target: {
+            kind: 'bot',
+            id: w.targetBotId,
+            name: target?.name ?? w.targetBotName,
+            ...(target ? { avatarKind: target.avatarKind, avatarColor: target.avatarColor, avatarEmoji: target.avatarEmoji, avatarImageVersion: target.avatarImageVersion } : { deleted: true }),
+          },
+          createdAt: w.createdAt,
+          updatedAt: w.updatedAt,
+          startedAt: w.startedAt,
+          finishedAt: w.finishedAt,
+          cancellable: !terminal,
+          nonCancellableReason: terminal ? 'Task has already finished.' : null,
+          outcome: w.outcome,
+          error: w.failureReason,
+          cancelledBy: w.cancelledBy,
+          refs: {
+            sourceId: w.id,
+            targetBotId: w.targetBotId,
+            channelId: w.channelId,
+            channelSeq: w.channelSeq,
+            outgoingMessageId: w.sourceMessageId,
+            traceId: w.traceId,
+            parentTurnId: w.parentTurnId,
+            targetTurnId: w.targetTurnId,
+            chainId: w.chainId,
+          },
+        }
+      })
+      const activeCount = tasks.filter((t) => !isTerminalBotTaskStatus(t.status)).length
+      return {
+        botId: trimmed,
+        tasks,
+        activeCount,
+        totalCount: tasks.length,
+        hasMore: false,
+        updatedAt: now(),
+      }
+    },
+
+    async getTask(botId: string, taskId: string): Promise<BotTaskSummary | null> {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) throw new Error('Bot ID is required.')
+      const service = options.getTasksService?.()
+      if (service) {
+        return service.getTask(trimmed, taskId)
+      }
+      const res = await api.listTasks(trimmed, { includeTerminal: true, limit: 200 })
+      return res.tasks.find((t) => t.taskId === taskId) ?? null
+    },
+
+    async cancelTask(botId: string, taskId: string): Promise<BotTaskCancelResult> {
+      const trimmed = typeof botId === 'string' ? botId.trim() : ''
+      if (!trimmed) {
+        return {
+          ok: false,
+          taskId,
+          outcome: 'failed',
+          code: 'invalid_input',
+          error: 'Bot ID is required.',
+        }
+      }
+      const service = options.getTasksService?.()
+      if (!service) {
+        return {
+          ok: false,
+          taskId,
+          outcome: 'failed',
+          code: 'degraded',
+          error: 'Bot tasks service is unavailable.',
+        }
+      }
+      const startedAt = now()
+      const result = await service.cancelTask({
+        botId: trimmed,
+        taskId,
+        actor: { kind: 'user' },
+      })
+      if (result.outcome !== 'already_terminal') {
+        const botName = tryEnsureDb()?.getBot(trimmed)?.name ?? trimmed
+        recordActivity({
+          scope: 'bot',
+          botId: trimmed,
+          repoPath: null,
+          at: startedAt,
+          label: `User: Cancel task (${botName})`,
+          detail: redact(`${taskId}${result.kind ? ` (${result.kind})` : ''} -> ${result.outcome}`),
+          durationMs: Math.max(0, now() - startedAt),
+          ok: result.ok,
+          error: result.error ?? (result.partialErrors?.join('; ') || ''),
+        })
+      }
+      return result
     },
 
     async getMetricsDashboard(query: BotMetricsQuery): Promise<BotMetricsDashboardData> {
@@ -11330,6 +12199,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     hasPendingRoutineRun,
     cancelQueuedRoutinePrompts,
     getDb: () => tryEnsureDb(),
+    broadcastList,
+    getLiveTargetState(botId: string): {
+      busy: boolean
+      waitingApproval: boolean
+      activeWaitTaskIds: ReadonlySet<string>
+      activeTurnId: string | null
+    } | null {
+      const live = resolvedLive.get(botId.trim())
+      if (!live || live.disposed) return null
+      return {
+        busy: Boolean(live.transcript.busy || live.compacting || live.handle.isStreaming),
+        waitingApproval: hasPendingApproval(live.transcript),
+        activeWaitTaskIds: new Set(live.activeWaitTaskIds),
+        activeTurnId: live.activeLineage?.turnId ?? null,
+      }
+    },
+    isInboxItemQueued,
+    cancelWaitTarget,
+    reconcileWaitTasksOnStartup,
     getUserContext: () => ({ ...userContext }),
     getActiveShellTool: activeShellTool,
     handleMediaRequest(request: Request): Promise<Response> {

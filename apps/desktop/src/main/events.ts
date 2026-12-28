@@ -1540,6 +1540,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'bot.pins': 'bots:pins',
   'bot.routines': 'bots:routines',
   'bot.routineFailure': 'bots:routine-failed',
+  'bot.tasks': 'bots:tasks',
   'bot.metrics': 'bots:metrics',
   'github.hosts': 'github:hosts',
   'github.issueFilters': 'github:issueFilters',

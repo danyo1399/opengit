@@ -360,6 +360,8 @@ export interface UpdateWorkflowActionInput {
 export interface ListWorkflowRunsOptions {
   workflowId?: string
   ownerBotId?: string
+  /** Filter runs owned by or executed as `botId` (`w.owner_bot_id = ? OR r.run_as_bot_id = ?`). */
+  botId?: string
   statuses?: readonly WorkflowRunStatus[]
   limit?: number
 }

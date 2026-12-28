@@ -108,6 +108,15 @@ import {
   type BotTranscriptPageMeta,
   type CliBotLaunchConfigSnapshot,
 } from '../shared/bots'
+import {
+  BOT_WAIT_TASK_RETENTION_MAX_AGE_MS,
+  BOT_WAIT_TASK_RETENTION_MAX_PER_BOT,
+  isBotTaskStatus,
+  isBotWaitTaskKind,
+  type BotTaskStatus,
+  type BotWaitTaskKind,
+  type BotWaitTaskRecord,
+} from '../shared/botTasks'
 import { normalizeBotMcpServerNames } from '../shared/mcp'
 import {
   ROUTINE_MAX_ATTEMPTS,
@@ -366,7 +375,38 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 27
+export const BOTS_SCHEMA_VERSION = 28
+
+function rowToWaitTaskRecord(row: Record<string, unknown>): BotWaitTaskRecord {
+  const kind: BotWaitTaskKind = isBotWaitTaskKind(row.kind) ? row.kind : 'direct_wait'
+  const status: BotTaskStatus = isBotTaskStatus(row.status) ? row.status : 'failed'
+  return {
+    id: String(row.id),
+    ownerBotId: String(row.owner_bot_id),
+    kind,
+    targetBotId: String(row.target_bot_id),
+    targetBotName: typeof row.target_bot_name === 'string' ? row.target_bot_name : String(row.target_bot_id),
+    channelId: typeof row.channel_id === 'string' ? row.channel_id : null,
+    channelSeq: row.channel_seq === null || row.channel_seq === undefined ? null : Number(row.channel_seq),
+    sourceMessageId: typeof row.source_message_id === 'string' ? row.source_message_id : null,
+    toolCallId: typeof row.tool_call_id === 'string' ? row.tool_call_id : null,
+    targetInboxId: typeof row.target_inbox_id === 'string' ? row.target_inbox_id : null,
+    targetMessageId: typeof row.target_message_id === 'string' ? row.target_message_id : null,
+    targetTurnId: typeof row.target_turn_id === 'string' ? row.target_turn_id : null,
+    chainId: typeof row.chain_id === 'string' ? row.chain_id : null,
+    traceId: typeof row.trace_id === 'string' ? row.trace_id : null,
+    parentTurnId: typeof row.parent_turn_id === 'string' ? row.parent_turn_id : null,
+    summary: typeof row.summary === 'string' ? row.summary : '',
+    status,
+    outcome: typeof row.outcome === 'string' ? row.outcome : null,
+    failureReason: typeof row.failure_reason === 'string' ? row.failure_reason : null,
+    cancelledBy: typeof row.cancelled_by === 'string' ? row.cancelled_by : null,
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+    startedAt: row.started_at === null || row.started_at === undefined ? null : Number(row.started_at),
+    finishedAt: row.finished_at === null || row.finished_at === undefined ? null : Number(row.finished_at),
+  }
+}
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -1391,6 +1431,67 @@ export interface BotsDb {
     routineId: string,
     options?: { maxPerRoutine?: number; maxAgeMs?: number; now?: number },
   ): number
+  createWaitTask(input: {
+    id: string
+    ownerBotId: string
+    kind: BotWaitTaskKind
+    targetBotId: string
+    targetBotName: string
+    channelId?: string | null
+    channelSeq?: number | null
+    sourceMessageId?: string | null
+    toolCallId?: string | null
+    targetInboxId?: string | null
+    targetMessageId?: string | null
+    targetTurnId?: string | null
+    chainId?: string | null
+    traceId?: string | null
+    parentTurnId?: string | null
+    summary?: string
+    status?: BotTaskStatus
+    createdAt: number
+    startedAt?: number | null
+  }): { record: BotWaitTaskRecord; created: boolean }
+  getWaitTask(id: string): BotWaitTaskRecord | null
+  getWaitTaskByTargetInboxId(inboxId: string): BotWaitTaskRecord | null
+  getWaitTaskByChannelEvent(channelId: string, channelSeq: number): BotWaitTaskRecord | null
+  listWaitTasksForOwner(
+    ownerBotId: string,
+    options?: { activeOnly?: boolean; limit?: number },
+  ): BotWaitTaskRecord[]
+  listActiveWaitTasksForTarget(targetBotId: string): BotWaitTaskRecord[]
+  listAllActiveWaitTasks(): BotWaitTaskRecord[]
+  updateWaitTaskSourceMessageId(id: string, sourceMessageId: string | null, updatedAt?: number): BotWaitTaskRecord | null
+  updateWaitTaskTargetDispatch(
+    id: string,
+    patch: {
+      status?: BotTaskStatus
+      targetMessageId?: string | null
+      targetTurnId?: string | null
+      startedAt?: number | null
+      updatedAt: number
+    },
+  ): BotWaitTaskRecord | null
+  updateWaitTaskStatus(id: string, patch: { status: BotTaskStatus; updatedAt: number }): BotWaitTaskRecord | null
+  completeWaitTask(
+    id: string,
+    input: { outcome: string; finishedAt: number; targetMessageId?: string | null },
+  ): { record: BotWaitTaskRecord | null; transitioned: boolean }
+  failWaitTask(
+    id: string,
+    input: { reason: string; outcome?: string | null; finishedAt: number },
+  ): { record: BotWaitTaskRecord | null; transitioned: boolean }
+  cancelWaitTask(
+    id: string,
+    input: { cancelledBy: string; finishedAt: number },
+  ): { record: BotWaitTaskRecord | null; transitioned: boolean }
+  detachWaitTaskSourceMessages(ownerBotId: string): number
+  pruneTerminalWaitTasks(options?: {
+    ownerBotId?: string
+    maxPerBot?: number
+    maxAgeMs?: number
+    now?: number
+  }): number
   hasOlderMessages(botId: string, beforeMessageId: number): boolean
   hasNewerMessages(botId: string, afterMessageId: number): boolean
   findPathOnlyAttachmentMime(botId: string, resolvedPath: string): string | null
@@ -2846,6 +2947,54 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 28,
+    description: 'Add durable bot_wait_tasks table for direct bot-to-bot and channel mention waits',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_wait_tasks (
+          id                TEXT PRIMARY KEY,
+          owner_bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          kind              TEXT NOT NULL CHECK (kind IN ('direct_wait', 'channel_wait')),
+          target_bot_id     TEXT NOT NULL,
+          target_bot_name   TEXT NOT NULL,
+          channel_id        TEXT,
+          channel_seq       INTEGER,
+          source_message_id TEXT,
+          tool_call_id      TEXT,
+          target_inbox_id   TEXT,
+          target_message_id TEXT,
+          target_turn_id    TEXT,
+          chain_id          TEXT,
+          trace_id          TEXT,
+          parent_turn_id    TEXT,
+          summary           TEXT NOT NULL DEFAULT '',
+          status            TEXT NOT NULL CHECK (status IN (
+            'queued', 'waiting', 'running', 'waiting_approval', 'paused',
+            'completed', 'failed', 'cancelled', 'timed_out'
+          )),
+          outcome           TEXT,
+          failure_reason    TEXT,
+          cancelled_by      TEXT,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          started_at        INTEGER,
+          finished_at       INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_owner_status_time
+          ON bot_wait_tasks(owner_bot_id, status, updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_target_status
+          ON bot_wait_tasks(target_bot_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_wait_tasks_target_inbox
+          ON bot_wait_tasks(target_inbox_id) WHERE target_inbox_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wait_tasks_owner_inbox_unique
+          ON bot_wait_tasks(owner_bot_id, target_inbox_id) WHERE target_inbox_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_wait_tasks_channel_event_unique
+          ON bot_wait_tasks(owner_bot_id, channel_id, channel_seq)
+          WHERE kind = 'channel_wait' AND channel_id IS NOT NULL AND channel_seq IS NOT NULL;
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3520,6 +3669,148 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "INSERT INTO bot_attachments_fts(bot_attachments_fts, rowid, original_name, extracted_text, image_description) VALUES ('delete', ?, ?, ?, ?)",
   )
 
+  const stmtInsertWaitTask = db.prepare(`
+    INSERT INTO bot_wait_tasks (
+      id, owner_bot_id, kind, target_bot_id, target_bot_name,
+      channel_id, channel_seq, source_message_id, tool_call_id,
+      target_inbox_id, target_message_id, target_turn_id,
+      chain_id, trace_id, parent_turn_id, summary, status,
+      outcome, failure_reason, cancelled_by,
+      created_at, updated_at, started_at, finished_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
+  `)
+  const stmtGetWaitTask = db.prepare('SELECT * FROM bot_wait_tasks WHERE id = ?')
+  const stmtGetWaitTaskByOwnerAndInbox = db.prepare(
+    'SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND target_inbox_id = ? LIMIT 1',
+  )
+  const stmtGetWaitTaskByTargetInbox = db.prepare(
+    'SELECT * FROM bot_wait_tasks WHERE target_inbox_id = ? ORDER BY created_at DESC LIMIT 1',
+  )
+  const stmtGetWaitTaskByChannelEvent = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? ORDER BY created_at DESC LIMIT 1",
+  )
+  const stmtGetWaitTaskByOwnerChannelEvent = db.prepare(
+    "SELECT * FROM bot_wait_tasks WHERE owner_bot_id = ? AND kind = 'channel_wait' AND channel_id = ? AND channel_seq = ? LIMIT 1",
+  )
+  const stmtListWaitTasksForOwnerActive = db.prepare(`
+    SELECT * FROM bot_wait_tasks
+    WHERE owner_bot_id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+    ORDER BY updated_at DESC, created_at DESC, id DESC
+    LIMIT ?
+  `)
+  const stmtListWaitTasksForOwnerAll = db.prepare(`
+    SELECT * FROM bot_wait_tasks
+    WHERE owner_bot_id = ?
+    ORDER BY
+      CASE WHEN status NOT IN ('completed', 'failed', 'cancelled', 'timed_out') THEN 0 ELSE 1 END ASC,
+      COALESCE(finished_at, updated_at) DESC,
+      created_at DESC,
+      id DESC
+    LIMIT ?
+  `)
+  const stmtListActiveWaitTasksForTarget = db.prepare(`
+    SELECT * FROM bot_wait_tasks
+    WHERE target_bot_id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+    ORDER BY created_at ASC, id ASC
+  `)
+  const stmtListAllActiveWaitTasks = db.prepare(`
+    SELECT * FROM bot_wait_tasks
+    WHERE status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+    ORDER BY created_at ASC, id ASC
+  `)
+  const stmtCountActiveWaitTasksForOwner = db.prepare(`
+    SELECT COUNT(*) AS count FROM bot_wait_tasks
+    WHERE owner_bot_id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtUpdateWaitTaskSourceMessage = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET source_message_id = ?, updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
+    WHERE id = ?
+  `)
+  const stmtUpdateWaitTaskTargetDispatch = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET
+      status = COALESCE(?, status),
+      target_message_id = COALESCE(?, target_message_id),
+      target_turn_id = COALESCE(?, target_turn_id),
+      started_at = COALESCE(started_at, ?),
+      updated_at = ?
+    WHERE id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtUpdateWaitTaskStatus = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET status = ?, updated_at = ?
+    WHERE id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtCompleteWaitTask = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET
+      status = 'completed',
+      outcome = ?,
+      target_message_id = COALESCE(?, target_message_id),
+      finished_at = ?,
+      updated_at = ?
+    WHERE id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtFailWaitTask = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET
+      status = 'failed',
+      outcome = COALESCE(?, outcome),
+      failure_reason = ?,
+      finished_at = ?,
+      updated_at = ?
+    WHERE id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtCancelWaitTask = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET
+      status = 'cancelled',
+      outcome = 'cancelled',
+      cancelled_by = ?,
+      finished_at = ?,
+      updated_at = ?
+    WHERE id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtDetachWaitTaskSourceMessages = db.prepare(`
+    UPDATE bot_wait_tasks
+    SET source_message_id = NULL
+    WHERE owner_bot_id = ? AND source_message_id IS NOT NULL
+  `)
+  const stmtPruneTerminalWaitTasksByAgeAll = db.prepare(`
+    DELETE FROM bot_wait_tasks
+    WHERE status IN ('completed', 'failed', 'cancelled', 'timed_out')
+      AND COALESCE(finished_at, updated_at) < ?
+  `)
+  const stmtPruneTerminalWaitTasksByAgeForOwner = db.prepare(`
+    DELETE FROM bot_wait_tasks
+    WHERE owner_bot_id = ?
+      AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+      AND COALESCE(finished_at, updated_at) < ?
+  `)
+  const stmtListWaitTaskOwnerIdsWithTerminal = db.prepare(`
+    SELECT DISTINCT owner_bot_id FROM bot_wait_tasks
+    WHERE status IN ('completed', 'failed', 'cancelled', 'timed_out')
+  `)
+  const stmtPruneExcessTerminalWaitTasksForOwner = db.prepare(`
+    DELETE FROM bot_wait_tasks
+    WHERE id IN (
+      SELECT id FROM bot_wait_tasks
+      WHERE owner_bot_id = ?
+        AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+      ORDER BY COALESCE(finished_at, updated_at) DESC, created_at DESC, id DESC
+      LIMIT -1 OFFSET ?
+    )
+  `)
+
   const stmtInsertAiExchange = db.prepare(`
     INSERT INTO bot_ai_exchanges (
       id, bot_id, bot_name, session_id, source, provider, model, api, reasoning_level,
@@ -4098,6 +4389,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             stmtClearKnowledgeSourceMessagesForBot.run(botId).changes ?? 0,
           )
 
+          stmtDetachWaitTaskSourceMessages.run(botId)
+
           stmtResetBotConversationState.run(clearedAt, botId)
 
           const updatedRow = stmtGetBot.get(botId)
@@ -4663,11 +4956,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const knowRow = stmtCountKnowledgeForBot.get(botId) as { count?: unknown } | undefined
       const pinRow = stmtCountPinsForBot.get(botId) as { count?: unknown } | undefined
       const routRow = stmtCountRoutinesForBot.get(botId) as { count?: unknown } | undefined
+      const activeWaitRow = stmtCountActiveWaitTasksForOwner.get(botId) as { count?: unknown } | undefined
       return {
         attachments: Number(attRow?.count ?? 0) || 0,
         knowledge: Number(knowRow?.count ?? 0) || 0,
         pins: Number(pinRow?.count ?? 0) || 0,
         routines: Number(routRow?.count ?? 0) || 0,
+        activeTasks: Number(activeWaitRow?.count ?? 0) || 0,
       }
     },
     getLatestMessageId(botId) {
@@ -6356,6 +6651,223 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         })
       }
       return map
+    },
+    createWaitTask(input) {
+      return withTransaction(
+        db,
+        () => {
+          const existingById = stmtGetWaitTask.get(input.id)
+          if (existingById) {
+            return { record: rowToWaitTaskRecord(existingById), created: false }
+          }
+          if (input.targetInboxId) {
+            const existingByInbox = stmtGetWaitTaskByOwnerAndInbox.get(input.ownerBotId, input.targetInboxId)
+            if (existingByInbox) {
+              return { record: rowToWaitTaskRecord(existingByInbox), created: false }
+            }
+          }
+          if (input.kind === 'channel_wait' && input.channelId && input.channelSeq !== null && input.channelSeq !== undefined) {
+            const existingByChannel = stmtGetWaitTaskByOwnerChannelEvent.get(
+              input.ownerBotId,
+              input.channelId,
+              input.channelSeq,
+            )
+            if (existingByChannel) {
+              return { record: rowToWaitTaskRecord(existingByChannel), created: false }
+            }
+          }
+          const initialStatus: BotTaskStatus = input.status ?? 'queued'
+          stmtInsertWaitTask.run(
+            input.id,
+            input.ownerBotId,
+            input.kind,
+            input.targetBotId,
+            input.targetBotName,
+            input.channelId ?? null,
+            input.channelSeq ?? null,
+            input.sourceMessageId ?? null,
+            input.toolCallId ?? null,
+            input.targetInboxId ?? null,
+            input.targetMessageId ?? null,
+            input.targetTurnId ?? null,
+            input.chainId ?? null,
+            input.traceId ?? null,
+            input.parentTurnId ?? null,
+            input.summary ?? '',
+            initialStatus,
+            input.createdAt,
+            input.createdAt,
+            input.startedAt ?? null,
+          )
+          const inserted = stmtGetWaitTask.get(input.id)
+          if (!inserted) {
+            throw new Error(`Failed to persist bot wait task "${input.id}".`)
+          }
+          return { record: rowToWaitTaskRecord(inserted), created: true }
+        },
+        'IMMEDIATE',
+      )
+    },
+    getWaitTask(id) {
+      const row = stmtGetWaitTask.get(id)
+      return row ? rowToWaitTaskRecord(row) : null
+    },
+    getWaitTaskByTargetInboxId(inboxId) {
+      const row = stmtGetWaitTaskByTargetInbox.get(inboxId)
+      return row ? rowToWaitTaskRecord(row) : null
+    },
+    getWaitTaskByChannelEvent(channelId, channelSeq) {
+      const row = stmtGetWaitTaskByChannelEvent.get(channelId, channelSeq)
+      return row ? rowToWaitTaskRecord(row) : null
+    },
+    listWaitTasksForOwner(ownerBotId, listOptions) {
+      const limit =
+        listOptions?.limit !== undefined && Number.isFinite(listOptions.limit) && listOptions.limit >= 1
+          ? Math.floor(listOptions.limit)
+          : 200
+      const rows = listOptions?.activeOnly
+        ? stmtListWaitTasksForOwnerActive.all(ownerBotId, limit)
+        : stmtListWaitTasksForOwnerAll.all(ownerBotId, limit)
+      return rows.map(rowToWaitTaskRecord)
+    },
+    listActiveWaitTasksForTarget(targetBotId) {
+      return stmtListActiveWaitTasksForTarget.all(targetBotId).map(rowToWaitTaskRecord)
+    },
+    listAllActiveWaitTasks() {
+      return stmtListAllActiveWaitTasks.all().map(rowToWaitTaskRecord)
+    },
+    updateWaitTaskSourceMessageId(id, sourceMessageId, updatedAt) {
+      const ts = updatedAt ?? Date.now()
+      return withTransaction(
+        db,
+        () => {
+          stmtUpdateWaitTaskSourceMessage.run(sourceMessageId, ts, ts, id)
+          const row = stmtGetWaitTask.get(id)
+          return row ? rowToWaitTaskRecord(row) : null
+        },
+        'IMMEDIATE',
+      )
+    },
+    updateWaitTaskTargetDispatch(id, patch) {
+      return withTransaction(
+        db,
+        () => {
+          stmtUpdateWaitTaskTargetDispatch.run(
+            patch.status ?? null,
+            patch.targetMessageId ?? null,
+            patch.targetTurnId ?? null,
+            patch.startedAt ?? null,
+            patch.updatedAt,
+            id,
+          )
+          const row = stmtGetWaitTask.get(id)
+          return row ? rowToWaitTaskRecord(row) : null
+        },
+        'IMMEDIATE',
+      )
+    },
+    updateWaitTaskStatus(id, patch) {
+      return withTransaction(
+        db,
+        () => {
+          stmtUpdateWaitTaskStatus.run(patch.status, patch.updatedAt, id)
+          const row = stmtGetWaitTask.get(id)
+          return row ? rowToWaitTaskRecord(row) : null
+        },
+        'IMMEDIATE',
+      )
+    },
+    completeWaitTask(id, input) {
+      return withTransaction(
+        db,
+        () => {
+          const res = stmtCompleteWaitTask.run(
+            input.outcome,
+            input.targetMessageId ?? null,
+            input.finishedAt,
+            input.finishedAt,
+            id,
+          )
+          const row = stmtGetWaitTask.get(id)
+          return {
+            record: row ? rowToWaitTaskRecord(row) : null,
+            transitioned: Number(res.changes ?? 0) > 0,
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+    failWaitTask(id, input) {
+      return withTransaction(
+        db,
+        () => {
+          const res = stmtFailWaitTask.run(
+            input.outcome ?? null,
+            input.reason,
+            input.finishedAt,
+            input.finishedAt,
+            id,
+          )
+          const row = stmtGetWaitTask.get(id)
+          return {
+            record: row ? rowToWaitTaskRecord(row) : null,
+            transitioned: Number(res.changes ?? 0) > 0,
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+    cancelWaitTask(id, input) {
+      return withTransaction(
+        db,
+        () => {
+          const res = stmtCancelWaitTask.run(
+            input.cancelledBy,
+            input.finishedAt,
+            input.finishedAt,
+            id,
+          )
+          const row = stmtGetWaitTask.get(id)
+          return {
+            record: row ? rowToWaitTaskRecord(row) : null,
+            transitioned: Number(res.changes ?? 0) > 0,
+          }
+        },
+        'IMMEDIATE',
+      )
+    },
+    detachWaitTaskSourceMessages(ownerBotId) {
+      const res = stmtDetachWaitTaskSourceMessages.run(ownerBotId)
+      return Number(res.changes ?? 0)
+    },
+    pruneTerminalWaitTasks(pruneOptions) {
+      const nowMs = pruneOptions?.now ?? Date.now()
+      const maxAgeMs = pruneOptions?.maxAgeMs ?? BOT_WAIT_TASK_RETENTION_MAX_AGE_MS
+      const maxPerBot = pruneOptions?.maxPerBot ?? BOT_WAIT_TASK_RETENTION_MAX_PER_BOT
+      const cutoff = nowMs - Math.max(0, maxAgeMs)
+      return withTransaction(
+        db,
+        () => {
+          let deleted = 0
+          if (pruneOptions?.ownerBotId) {
+            deleted += Number(stmtPruneTerminalWaitTasksByAgeForOwner.run(pruneOptions.ownerBotId, cutoff).changes ?? 0)
+            deleted += Number(
+              stmtPruneExcessTerminalWaitTasksForOwner.run(pruneOptions.ownerBotId, Math.max(0, maxPerBot)).changes ?? 0,
+            )
+          } else {
+            deleted += Number(stmtPruneTerminalWaitTasksByAgeAll.run(cutoff).changes ?? 0)
+            const owners = stmtListWaitTaskOwnerIdsWithTerminal.all()
+            for (const row of owners) {
+              const ownerId = String(row.owner_bot_id)
+              deleted += Number(
+                stmtPruneExcessTerminalWaitTasksForOwner.run(ownerId, Math.max(0, maxPerBot)).changes ?? 0,
+              )
+            }
+          }
+          return deleted
+        },
+        'IMMEDIATE',
+      )
     },
     close() {
       db.close()

@@ -40,6 +40,9 @@ import {
   type BotSkillInclusionItem,
   type BotSkillInclusionMode,
   type BotSummary,
+  type BotTaskCancelResult,
+  type BotTasksChangedPayload,
+  type BotTaskSummary,
   type BotToolOutputDetail,
   type BotTranscriptPaginationState,
   type BotsDatabaseDegradedInfo,
@@ -127,6 +130,11 @@ export interface BotStoreState {
   routinesLoadedByBot: Record<string, boolean>
   routinesLoadingByBot: Record<string, boolean>
   routinesErrorByBot: Record<string, string | null>
+  /** Unified tasks keyed by `botId`. */
+  tasksByBot: Record<string, BotTaskSummary[]>
+  tasksLoadedByBot: Record<string, boolean>
+  tasksLoadingByBot: Record<string, boolean>
+  tasksErrorByBot: Record<string, string | null>
   /** Lightweight sub-view counts hydrated from slim `BotDetail` payloads and kept in sync on mutations/events. */
   countsByBot: Record<string, BotDetailCounts>
   /** On-demand full tool call inputs/outputs keyed by `botId -> messageId`. */
@@ -142,7 +150,7 @@ export interface BotStoreState {
   /** Timestamp of the most recent destructive New conversation clear per bot (for transient UI reset/empty state). */
   conversationClearedAtByBot: Record<string, number>
   /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button or CLI terminal). */
-  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null
+  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
   /** Profile-level Skill Library view state & cached payload. */
   skillLibraryOpen: boolean
   skillLibrarySelectedRef: { source: SharedSkillSourceKind; id: string } | null
@@ -161,9 +169,9 @@ export interface BotStoreState {
   togglePane: (open?: boolean) => void
   openBot: (
     botId: string,
-    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' },
+    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' },
   ) => Promise<BotDetail | null>
-  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null
+  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null
   loadChannel: (
     channelId: string,
     options?: BotChannelQueryOptions & { appendOlder?: boolean },
@@ -256,6 +264,9 @@ export interface BotStoreState {
   answerApproval: (requestId: string, answer: AgentApproval) => Promise<void>
   setPendingQuote: (botId: string, quote: MessageQuote | null) => void
   setDraft: (botId: string, text: string) => void
+  loadBotTasks: (botId: string, opts?: { force?: boolean }) => Promise<BotTaskSummary[]>
+  syncBotTasks: (payload: BotTasksChangedPayload) => void
+  cancelBotTask: (botId: string, taskId: string) => Promise<BotTaskCancelResult>
   reset: () => void
 }
 
@@ -299,6 +310,10 @@ const INITIAL_STATE = {
   routinesLoadedByBot: {} as Record<string, boolean>,
   routinesLoadingByBot: {} as Record<string, boolean>,
   routinesErrorByBot: {} as Record<string, string | null>,
+  tasksByBot: {} as Record<string, BotTaskSummary[]>,
+  tasksLoadedByBot: {} as Record<string, boolean>,
+  tasksLoadingByBot: {} as Record<string, boolean>,
+  tasksErrorByBot: {} as Record<string, string | null>,
   countsByBot: {} as Record<string, BotDetailCounts>,
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
   channelsById: {} as Record<string, BotChannelDetail>,
@@ -307,7 +322,7 @@ const INITIAL_STATE = {
   channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
   channelLastViewedSeqById: {} as Record<string, number>,
   conversationClearedAtByBot: {} as Record<string, number>,
-  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null,
+  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal' | null,
   skillLibraryOpen: false,
   skillLibrarySelectedRef: null as { source: SharedSkillSourceKind; id: string } | null,
   skillLibrary: null as SkillLibraryListResult | null,
@@ -321,7 +336,7 @@ const INITIAL_STATE = {
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
 }
 
-const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
+const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0, activeTasks: 0 }
 
 function mergeReferencedAttachments(
   existing: Record<string, BotAttachmentRecord | null> | undefined,
@@ -372,6 +387,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
   let inflightSkillLibrary: Promise<SkillLibraryListResult | null> | null = null
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
+  const inflightTasks = new Map<string, Promise<BotTaskSummary[]>>()
   const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
@@ -2454,6 +2470,104 @@ export const useBots = create<BotStoreState>()((set, get) => {
         drafts: { ...state.drafts, [botId]: text },
       })),
 
+    loadBotTasks: async (botId, opts) => {
+      if (!opts?.force && get().tasksLoadedByBot[botId]) {
+        return get().tasksByBot[botId] ?? []
+      }
+      const existing = inflightTasks.get(botId)
+      if (existing) return existing
+      set((state) => ({
+        tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: true },
+        tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+      }))
+      const promise = api.bots
+        .listTasks(botId, { includeTerminal: true, limit: 100 })
+        .then((res) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            return {
+              tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
+              tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
+              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, activeTasks: res.activeCount },
+              },
+            }
+          })
+          return res.tasks
+        })
+        .catch((cause) => {
+          const message = errorMessage(cause)
+          set((state) => ({
+            tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+            tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
+          }))
+          throw cause
+        })
+        .finally(() => {
+          if (inflightTasks.get(botId) === promise) {
+            inflightTasks.delete(botId)
+          }
+        })
+      inflightTasks.set(botId, promise)
+      return promise
+    },
+
+    syncBotTasks: ({ botId, activeSummary }) => {
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const nextBots = state.bots.map((b) =>
+          b.id === botId
+            ? { ...b, activeTasks: activeSummary.activeCount > 0 ? activeSummary : null }
+            : b,
+        )
+        const nextChannels = { ...state.channelsById }
+        for (const [chId, detail] of Object.entries(nextChannels)) {
+          if (detail.participants.some((p) => p.botId === botId)) {
+            nextChannels[chId] = {
+              ...detail,
+              participants: detail.participants.map((p) =>
+                p.botId === botId
+                  ? { ...p, activeTasks: activeSummary.activeCount > 0 ? activeSummary : null }
+                  : p,
+              ),
+            }
+          }
+        }
+        return {
+          bots: nextBots,
+          channelsById: nextChannels,
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, activeTasks: activeSummary.activeCount },
+          },
+        }
+      })
+      if (get().tasksLoadedByBot[botId]) {
+        void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
+      }
+    },
+
+    cancelBotTask: async (botId, taskId) => {
+      try {
+        const res = await api.bots.cancelTask(botId, taskId)
+        if (get().tasksLoadedByBot[botId]) {
+          void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
+        }
+        return res
+      } catch (cause) {
+        return {
+          ok: false,
+          taskId,
+          outcome: 'failed',
+          code: 'cancel_failed',
+          error: errorMessage(cause),
+        }
+      }
+    },
+
     reset: () => {
       paginationGeneration.clear()
       inflightAttachments.clear()
@@ -2462,6 +2576,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       inflightSkillLibrary = null
       inflightPins.clear()
       inflightRoutines.clear()
+      inflightTasks.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       set({ ...INITIAL_STATE })

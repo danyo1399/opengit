@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#app", "#jobs", "#queues", "#sqlite", "#migrations", "#profiles", "#retention"]
 created: 2026-12-25
-updated: 2026-12-27
-related: [docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md, docs/specs/bots/background-tool-execution.md]
+updated: 2026-12-29
+related: [docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md, docs/specs/bots/background-tool-execution.md, docs/specs/bots/tasks.md]
 ---
 
 # Background jobs service and queue view
@@ -12,7 +12,7 @@ related: [docs/specs/app/queue-core.md, docs/specs/app/sqlite-migrations.md, doc
 
 Desktop features such as attachment extraction, image description, session compaction, and workflow advancement need a durable main-process background execution service that survives restarts, prevents duplicate or conflicting work, backs off on transient errors, and gives users visibility and control over active and recent background tasks.
 
-This spec defines the durable background jobs service in each profile's `opengit.sqlite` database—built on the shared durable queue core (`docs/specs/app/queue-core.md`)—together with the user-visible **Background jobs** view.
+This spec defines the durable background jobs service in each profile's `opengit.sqlite` database—built on the shared durable queue core (`docs/specs/app/queue-core.md`)—together with the user-visible **Background jobs** view. The jobs service remains authoritative for executable background job state; per-bot non-internal jobs (such as `bot.command`, excluding internal `workflow.advance` engine jobs and `routine.fire` schedule jobs) are projected read-only into each bot's unified **Tasks** view (`docs/specs/bots/tasks.md`), where cancellation delegates back to `jobs.cancel` while internal jobs remain uncancellable directly.
 
 ## Goals
 
