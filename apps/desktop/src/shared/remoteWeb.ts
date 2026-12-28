@@ -427,12 +427,30 @@ export type RemoteWebSkillLibraryDetailResponse =
 
 export type RemoteWebBotSkillInclusionItem = BotSkillInclusionItem
 
+function sanitizeSkillConflictsForRemoteWeb(
+  conflicts: readonly ProfileSkillSummary['conflicts'][number][],
+): ProfileSkillSummary['conflicts'] {
+  return conflicts.map((c) => ({
+    ...c,
+    message: stripLocalPathsFromText(c.message),
+    ...(c.otherLabel ? { otherLabel: stripLocalPathsFromText(c.otherLabel) } : {}),
+  }))
+}
+
+export function sanitizeManagedSkillForRemoteWeb(skill: ProfileSkillSummary): ProfileSkillSummary {
+  return {
+    ...skill,
+    conflicts: sanitizeSkillConflictsForRemoteWeb(skill.conflicts),
+  }
+}
+
 export function sanitizeLibraryAttachmentForRemoteWeb(
   att: ProfileSkillAttachmentRecord,
 ): RemoteWebLibraryAttachmentRecord {
-  const { storedPath: _storedPath, originalPath: _originalPath, thumbnailPath, ...rest } = att
+  const { storedPath: _storedPath, originalPath: _originalPath, thumbnailPath, extractionError, ...rest } = att
   return {
     ...rest,
+    extractionError: extractionError ? stripLocalPathsFromText(extractionError) : null,
     ...(thumbnailPath ? { hasThumbnail: true } : {}),
   }
 }
@@ -440,18 +458,44 @@ export function sanitizeLibraryAttachmentForRemoteWeb(
 export function sanitizeExternalSourceForRemoteWeb(
   source: ExternalSkillSourceRecord,
 ): RemoteWebExternalSkillSourceRecord {
-  const { rootPath: _rootPath, ...rest } = source
+  const { rootPath: _rootPath, label, lastError, ...rest } = source
+  const safeLabel = stripLocalPathsFromText(label)
   return {
     ...rest,
-    displayLocation: source.isDefault ? '~/.agents/skills' : source.label,
+    label: safeLabel,
+    lastError: lastError ? stripLocalPathsFromText(lastError) : null,
+    displayLocation: source.isDefault ? '~/.agents/skills' : safeLabel,
   }
 }
 
 export function sanitizeExternalSkillForRemoteWeb(
   skill: ExternalSkillSummary,
 ): RemoteWebExternalSkillSummary {
-  const { folderPath: _folderPath, skillMdPath: _skillMdPath, ...rest } = skill
-  return rest
+  const {
+    folderPath: _folderPath,
+    skillMdPath: _skillMdPath,
+    sourceLabel,
+    validationError,
+    conflicts,
+    ...rest
+  } = skill
+  return {
+    ...rest,
+    sourceLabel: stripLocalPathsFromText(sourceLabel),
+    validationError: validationError ? stripLocalPathsFromText(validationError) : null,
+    conflicts: sanitizeSkillConflictsForRemoteWeb(conflicts),
+  }
+}
+
+export function sanitizeBotSkillInclusionForRemoteWeb(
+  item: BotSkillInclusionItem,
+): RemoteWebBotSkillInclusionItem {
+  return {
+    ...item,
+    validationError: item.validationError ? stripLocalPathsFromText(item.validationError) : null,
+    conflictReason: item.conflictReason ? stripLocalPathsFromText(item.conflictReason) : null,
+    ...(item.sourceLabel !== undefined ? { sourceLabel: stripLocalPathsFromText(item.sourceLabel) } : {}),
+  }
 }
 
 /** Response for `POST /api/bots/:id/attachments/upload`. */

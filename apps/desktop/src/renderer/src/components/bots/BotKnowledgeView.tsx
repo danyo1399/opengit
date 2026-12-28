@@ -399,6 +399,7 @@ interface SkillDetailProps {
   bot: BotSummary
   skill: BotKnowledgeItem
   attachments: readonly BotAttachmentRecord[]
+  degraded?: boolean
   onBackToKnowledge: () => void
   onEdit: () => void
   onCopyToLibrary: () => void
@@ -412,6 +413,7 @@ function SkillDetailView({
   bot,
   skill,
   attachments,
+  degraded = false,
   onBackToKnowledge,
   onEdit,
   onCopyToLibrary,
@@ -449,15 +451,23 @@ function SkillDetailView({
             <Button
               size="sm"
               icon={BookMarked}
+              disabled={degraded}
               data-testid="bot-skill-copy-to-library"
               onClick={onCopyToLibrary}
             >
               Copy to Library
             </Button>
-            <Button size="sm" icon={Pencil} data-testid="bot-skill-detail-edit" onClick={onEdit}>
+            <Button size="sm" icon={Pencil} disabled={degraded} data-testid="bot-skill-detail-edit" onClick={onEdit}>
               Edit
             </Button>
-            <Button size="sm" variant="danger" icon={Trash2} data-testid="bot-skill-detail-remove" onClick={onRemove}>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={Trash2}
+              disabled={degraded}
+              data-testid="bot-skill-detail-remove"
+              onClick={onRemove}
+            >
               Remove
             </Button>
           </div>
@@ -574,6 +584,7 @@ function IncludedSharedSkillDetailView({
   entry,
   detail,
   loading,
+  degraded = false,
   onBackToKnowledge,
   onDuplicateToBot,
   onOpenInLibrary,
@@ -583,6 +594,7 @@ function IncludedSharedSkillDetailView({
   entry: BotSkillInclusionItem
   detail: SkillLibraryDetailResult | null
   loading: boolean
+  degraded?: boolean
   onBackToKnowledge: () => void
   onDuplicateToBot?: () => void
   onOpenInLibrary?: () => void
@@ -612,7 +624,13 @@ function IncludedSharedSkillDetailView({
           </button>
           <div className="og-bots__skill-detail-actions">
             {!isExternal && onDuplicateToBot && (
-              <Button size="sm" icon={Copy} data-testid="bot-shared-skill-duplicate" onClick={onDuplicateToBot}>
+              <Button
+                size="sm"
+                icon={Copy}
+                disabled={degraded}
+                data-testid="bot-shared-skill-duplicate"
+                onClick={onDuplicateToBot}
+              >
                 Duplicate to bot
               </Button>
             )}
@@ -635,10 +653,11 @@ function IncludedSharedSkillDetailView({
               size="sm"
               variant="danger"
               icon={Unlink}
+              disabled={degraded}
               data-testid="bot-shared-skill-remove"
               onClick={onUnlinkOrOptOut}
             >
-              {entry.includedViaAllBots ? 'Opt out for this bot' : 'Remove from bot'}
+              {entry.includeInAllBots ? 'Opt out for this bot' : 'Remove from bot'}
             </Button>
           </div>
         </div>
@@ -849,7 +868,7 @@ export function BotKnowledgeView({
   const [sharedDetailLoading, setSharedDetailLoading] = useState(false)
   const [inclusionError, setInclusionError] = useState<string | null>(null)
   const [inclusionBusyKey, setInclusionBusyKey] = useState<string | null>(null)
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(true)
 
   useEffect(() => {
     setExpanded(false)
@@ -860,7 +879,7 @@ export function BotKnowledgeView({
     setSelectedSharedRef(null)
     setSharedDetail(null)
     setInclusionError(null)
-    setPickerOpen(false)
+    setPickerOpen(true)
     void useBots.getState().loadBotKnowledge(bot.id)
     void useBots.getState().loadBotSkillInclusions(bot.id, { force: true })
   }, [bot.id])
@@ -1100,16 +1119,16 @@ export function BotKnowledgeView({
 
   const handleRemoveSharedFromBot = useCallback(
     async (entry: BotSkillInclusionItem) => {
-      const isInherited = entry.includedViaAllBots
-      const nextMode: BotSkillInclusionMode = isInherited ? 'exclude' : 'inherit'
+      const requiresOptOut = entry.includeInAllBots
+      const nextMode: BotSkillInclusionMode = requiresOptOut ? 'exclude' : 'inherit'
       const confirmed = await confirm({
-        title: isInherited
+        title: requiresOptOut
           ? `Opt out of "${entry.name ?? entry.relativePath}" for ${bot.name}?`
           : `Remove "${entry.name ?? entry.relativePath}" from ${bot.name}?`,
-        description: isInherited
+        description: requiresOptOut
           ? 'This opts out only this bot from the "Include in all bots" skill. The library skill itself is NOT deleted and remains available to other bots.'
           : 'This unlinks the skill from this bot only. The skill remains in the profile Skill Library and is NOT deleted.',
-        confirmLabel: isInherited ? 'Opt out' : 'Remove from bot',
+        confirmLabel: requiresOptOut ? 'Opt out' : 'Remove from bot',
         danger: true,
       })
       if (!confirmed) return
@@ -1125,6 +1144,7 @@ export function BotKnowledgeView({
           entry={selectedSharedEntry}
           detail={sharedDetail}
           loading={sharedDetailLoading}
+          degraded={degraded}
           onBackToKnowledge={() => setSelectedSharedRef(null)}
           onDuplicateToBot={
             selectedSharedEntry.source === 'library'
@@ -1144,6 +1164,7 @@ export function BotKnowledgeView({
           bot={bot}
           skill={activeSkill}
           attachments={attachmentsByKnowledgeId.get(activeSkill.id) ?? EMPTY_ATTACHMENTS}
+          degraded={degraded}
           onBackToKnowledge={() => setMode({ view: 'list' })}
           onEdit={() => setMode(openEditSkillEditor(activeSkill.id, 'detail'))}
           onCopyToLibrary={() => void handleCopyToLibrary(activeSkill)}
@@ -1176,6 +1197,7 @@ export function BotKnowledgeView({
                 size="sm"
                 variant="primary"
                 icon={Plus}
+                disabled={degraded}
                 data-testid="bot-knowledge-new-skill"
                 onClick={() => setMode(openNewSkillEditor())}
               >
@@ -1389,7 +1411,7 @@ export function BotKnowledgeView({
                                     })
                                   }
                                   menuItems.push({
-                                    label: isAllBots ? 'Opt out for this bot' : 'Remove from bot',
+                                    label: entry.includeInAllBots ? 'Opt out for this bot' : 'Remove from bot',
                                     icon: <Unlink />,
                                     danger: true,
                                     disabled: degraded,
@@ -1600,7 +1622,7 @@ export function BotKnowledgeView({
                       </div>
                     )}
 
-                    {(pickerOpen || skillInclusions.length > 0) && (
+                    {pickerOpen && (
                       skillInclusions.length === 0 ? (
                         <p className="og-bots__library-picker-empty">
                           No skills in the profile Skill Library yet.
@@ -1699,7 +1721,7 @@ export function BotKnowledgeView({
                                         size="sm"
                                         disabled={busy || degraded}
                                         data-testid="bot-library-opt-out-btn"
-                                        onClick={() => void handleSetInclusion(entry, 'exclude')}
+                                        onClick={() => void handleRemoveSharedFromBot(entry)}
                                       >
                                         Opt out
                                       </Button>
@@ -1714,15 +1736,27 @@ export function BotKnowledgeView({
                                       Remove
                                     </Button>
                                   ) : (
-                                    <Button
-                                      size="sm"
-                                      variant="primary"
-                                      disabled={busy || degraded || unavailable}
-                                      data-testid="bot-library-include-btn"
-                                      onClick={() => void handleSetInclusion(entry, 'include')}
-                                    >
-                                      Include
-                                    </Button>
+                                    <>
+                                      {entry.mode === 'exclude' && (
+                                        <Button
+                                          size="sm"
+                                          disabled={busy || degraded}
+                                          data-testid="bot-library-reset-inherit"
+                                          onClick={() => void handleSetInclusion(entry, 'inherit')}
+                                        >
+                                          Inherit
+                                        </Button>
+                                      )}
+                                      <Button
+                                        size="sm"
+                                        variant="primary"
+                                        disabled={busy || degraded || unavailable}
+                                        data-testid="bot-library-include-btn"
+                                        onClick={() => void handleSetInclusion(entry, 'include')}
+                                      >
+                                        Include
+                                      </Button>
+                                    </>
                                   )}
                                 </div>
                               </li>

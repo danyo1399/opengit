@@ -785,7 +785,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (event === 'bots:skill-library') {
       if (options.emitSkillLibraryEvent) {
         options.emitSkillLibraryEvent(payload as AppEvents['bots:skill-library'])
-      } else if (!options.eventBus && !options.emitEvent) {
+      } else if (options.emitEvent) {
+        options.emitEvent(event as never, payload as never)
+      } else if (!options.eventBus) {
         broadcast(event, payload)
       }
       return
@@ -2711,6 +2713,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       options.eventBus?.publish('rule.changed', { botId, items })
     } catch (error) {
       log.warn('failed to broadcast bot knowledge', { botId, error })
+    }
+  }
+
+  function broadcastSkillLibrary(event: AppEvents['bots:skill-library']): void {
+    if (closed) return
+    try {
+      emitAppEvent('bots:skill-library', event)
+    } catch (error) {
+      log.warn('failed to broadcast skill library event', { reason: event.reason, error })
     }
   }
 
@@ -5885,6 +5896,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const { models, defaultModel, cliHarnesses } = await currentModels()
     const summary = summaryOfRecord(record, models, defaultModel, undefined, undefined, cliHarnesses)
     broadcastList()
+    broadcastSkillLibrary({ reason: 'bot-created', at: now(), affectedBotIds: [record.id] })
     return summary
   }
 
@@ -8189,6 +8201,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const counts = {
       ...rawCounts,
       knowledge: rawCounts.knowledge + includedSharedSkillCount,
+      ...(includedSharedSkillCount > 0 ? { sharedSkills: includedSharedSkillCount } : {}),
       ...(workflowsSvc ? { workflows: workflowsSvc.countByOwner(botId) } : {}),
     }
     const latestPin = counts.pins > 0 ? (store.listPinnedMessages(botId, { limit: 1 })[0] ?? null) : null
@@ -8531,6 +8544,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const { models, defaultModel, cliHarnesses } = await currentModels()
       const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
+      if (patch.name !== undefined) {
+        broadcastSkillLibrary({ reason: 'bot-updated', at: now(), affectedBotIds: [botId] })
+      }
       return summary
     },
 
@@ -8858,6 +8874,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
 
         broadcastList()
+        broadcastSkillLibrary({ reason: 'bot-deleted', at: now(), affectedBotIds: allDeletingIds })
       } finally {
         for (const targetId of allDeletingIds) {
           if (deletingBots.get(targetId) === deleteGate) {
@@ -10173,6 +10190,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     listSkillLibrary: (opts) => skillLibraryService.listSkillLibrary(opts),
     getLibrarySkillDetail: (ref) => skillLibraryService.getLibrarySkillDetail(ref),
+    getLibraryAttachment: async (attachmentId) => skillLibraryService.getLibraryAttachment(attachmentId),
     saveLibrarySkill: (input) => skillLibraryService.saveLibrarySkill(input),
     setLibrarySkillIncludeInAllBots: (ref, includeInAllBots) =>
       skillLibraryService.setLibrarySkillIncludeInAllBots(ref, includeInAllBots),
@@ -10853,10 +10871,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
     broadcastKnowledge,
     broadcastAttachments,
-    broadcastSkillLibrary: (event) => {
-      if (closed) return
-      emitAppEvent('bots:skill-library', event)
-    },
+    broadcastSkillLibrary,
     recordActivity,
     trackBackgroundTask: (promise, scopeKey) => {
       trackBackgroundTask(promise, scopeKey)

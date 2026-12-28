@@ -3,16 +3,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { activityLog, clearActivity } from '../src/main/activity'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createBotsApi } from '../src/main/bots'
-import { BOTS_SCHEMA_VERSION, openBotsDb, verifyBotsFtsIntegrity } from '../src/main/botsDb'
+import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb, verifyBotsFtsIntegrity } from '../src/main/botsDb'
 import { registerAttachmentBotTools } from '../src/main/botAttachmentTools'
 import { registerSkillScriptBotTools } from '../src/main/botSkillScripts'
 import { registerRetrievalBotTools } from '../src/main/botTools'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
-import { openSqliteConnection } from '../src/main/db/sqlite'
+import { listBackupSnapshots, migrateDatabase } from '../src/main/db/migrator'
+import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AiBackend } from '../src/main/aiBackend'
+import { extractSkillUsageMetrics, parseSkillToolCallInput } from '../src/shared/botMetrics'
 import {
   formatExternalFileHandle,
   formatLibraryAttachmentHandle,
@@ -143,21 +146,112 @@ function makeBotToolHarness(db: ReturnType<typeof openBotsDb>, botId: string, bo
 }
 
 describe('Schema migration v26 -> v27 and FTS5 integrity (TR-1, TR-9, TR-10)', () => {
-  it('migrates bots.sqlite to v27 preserving existing local skills and passing FTS5 integrity', async () => {
+  it('migrates a seeded v26 bots.sqlite to v27 with pre-migration backup, preserving bots/local skills/v26 metrics and passing FTS5 integrity', async () => {
     const dir = await makeTempDir('opengit-mig-v27-')
     const dbPath = path.join(dir, 'bots.sqlite')
+    const backupDir = path.join(dir, 'backups')
 
-    // First create a fresh DB to inspect version & FTS integrity.
+    // 1. Build a real v26 bots.sqlite and seed a bot, a bot-local skill, a local attachment, and a v26 skill metric row.
+    const rawV26 = openSqliteConnection(dbPath)
+    configureSqliteConnection(rawV26)
+    const v26Migrations = BOTS_MIGRATIONS.filter((m) => m.version <= 26)
+    const v26Res = migrateDatabase(rawV26, {
+      name: 'bots',
+      filePath: dbPath,
+      migrations: v26Migrations,
+      backup: { mode: 'none' },
+    })
+    expect(v26Res.to).toBe(26)
+
+    const seedNow = Date.now() - 60_000
+    rawV26
+      .prepare(
+        `INSERT INTO bots (id, name, about, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run('bot-legacy-v26', 'Legacy Bot', 'Pre-v27 bot', seedNow, seedNow)
+    rawV26
+      .prepare(
+        `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at)
+         VALUES (?, 'skill', ?, ?, ?, ?, ?)`,
+      )
+      .run('bot-legacy-v26', 'legacy-local', 'Existing v26 local skill', '# Legacy Local Body', seedNow, seedNow)
+    rawV26
+      .prepare(
+        `INSERT INTO bot_skill_usage_metrics (
+           event_id, call_id, turn_id, trace_id, bot_id, bot_name, action, outcome, resolved,
+           skill_id, skill_name, target_key, duration_ms, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'get_skill', 'found', 1, 1, 'legacy-local', 'id:1', 9, ?)`,
+      )
+      .run('ev-v26-1', 'call-v26-1', 'turn-v26-1', 'trace-v26-1', 'bot-legacy-v26', 'Legacy Bot', seedNow)
+    rawV26.close()
+
+    // 2. Verify pre-migration backup snapshot when migrating v26 -> v27 under backupMode: 'always'
+    //    and verify rollback if a migration fails partway.
+    const failCopyPath = path.join(dir, 'bots-rollback.sqlite')
+    await fs.copyFile(dbPath, failCopyPath)
+    const rawRollback = openSqliteConnection(failCopyPath)
+    closeables.push(() => rawRollback.close())
+    configureSqliteConnection(rawRollback)
+    const failingV27 = [
+      ...v26Migrations,
+      {
+        version: 27,
+        description: 'failing-v27-test',
+        up({ db: conn }: { db: typeof rawRollback }) {
+          conn.exec('CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY)')
+          throw new Error('simulated v27 failure')
+        },
+      },
+    ]
+    expect(() =>
+      migrateDatabase(rawRollback, {
+        name: 'bots-rollback',
+        filePath: failCopyPath,
+        migrations: failingV27,
+        backup: { mode: 'always', dir: backupDir },
+      }),
+    ).toThrow(/simulated v27 failure/)
+    expect((rawRollback.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(26)
+    expect(
+      rawRollback.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'should_roll_back'").get(),
+    ).toBeUndefined()
+    expect(listBackupSnapshots(backupDir, 'bots-rollback').length).toBeGreaterThanOrEqual(1)
+
+    // 3. Run real v26 -> v27 migration via migrateDatabase + openBotsDb and verify all v26 rows survived unmodified.
+    const rawPreBackup = openSqliteConnection(dbPath)
+    configureSqliteConnection(rawPreBackup)
+    const migRes = migrateDatabase(rawPreBackup, {
+      name: 'bots',
+      filePath: dbPath,
+      migrations: BOTS_MIGRATIONS,
+      backup: { mode: 'always', dir: backupDir, removeOnSuccess: false },
+    })
+    rawPreBackup.close()
+    expect(migRes.from).toBe(26)
+    expect(migRes.to).toBe(27)
+    expect(listBackupSnapshots(backupDir, 'bots').length).toBeGreaterThanOrEqual(1)
+
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(BOTS_SCHEMA_VERSION).toBe(27)
 
+    expect(db.getBot('bot-legacy-v26')?.name).toBe('Legacy Bot')
+    const migratedKnowledge = db.listKnowledge('bot-legacy-v26')
+    expect(migratedKnowledge).toHaveLength(1)
+    expect(migratedKnowledge[0].name).toBe('legacy-local')
+    expect(migratedKnowledge[0].content).toBe('# Legacy Local Body')
+
     const raw = openSqliteConnection(dbPath)
     closeables.push(() => raw.close())
     expect(() => verifyBotsFtsIntegrity(raw)).not.toThrow()
+    expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(27)
 
-    const userVersion = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-    expect(userVersion).toBe(27)
+    // Verify v26 metric row survived with default skill_source = 'local'.
+    const v26Metric = raw
+      .prepare('SELECT skill_source, skill_name, target_key FROM bot_skill_usage_metrics WHERE event_id = ?')
+      .get('ev-v26-1') as { skill_source: string; skill_name: string; target_key: string }
+    expect(v26Metric).toEqual({ skill_source: 'local', skill_name: 'legacy-local', target_key: 'id:1' })
 
     // Verify all Skill Library & External Sources tables exist.
     const tables = (
@@ -254,6 +348,26 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
     const scriptAtt = detail.attachments.find((a) => a.originalName === 'deploy.mjs')!
     const notesAtt = detail.attachments.find((a) => a.originalName === 'notes.txt')!
 
+    // Base64 non-image attachments MUST be classified by MIME/extension (Issue 2), NOT hardcoded as 'image'.
+    expect(scriptAtt.kind).toBe('text')
+    expect(notesAtt.kind).toBe('text')
+
+    // Attach identical bytes to a SECOND library skill to verify SHA-256 physical dedupe & ref-counted cleanup.
+    const saved2 = await bots.saveLibrarySkill({
+      name: 'deploy-helper-clone',
+      description: 'Second library skill referencing identical script bytes',
+      content: '# Deploy Helper Clone',
+      addAttachments: [
+        { name: 'deploy-copy.mjs', mimeType: 'text/javascript', data: sharedBytes.toString('base64') },
+      ],
+    })
+    const detail2 = await bots.getLibrarySkillDetail({ source: 'library', id: String(saved2.skill.id) })
+    if (!detail2 || detail2.source !== 'library') throw new Error('expected second library detail')
+    const scriptAtt2 = detail2.attachments[0]!
+    expect(scriptAtt2.kind).toBe('text')
+    expect(scriptAtt2.contentHash).toBe(scriptAtt.contentHash)
+    expect(scriptAtt2.storedPath).toBe(scriptAtt.storedPath)
+
     // Profile attachments live under skill-library/attachments/, never under bot homeDir.
     expect(scriptAtt.storedPath).toContain(path.join(dataDir, 'skill-library', 'attachments'))
     expect(scriptAtt.storedPath).not.toContain(bot.homeDir)
@@ -288,7 +402,8 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
     expect(await fs.stat(notesAtt.storedPath).then(() => true, () => false)).toBe(false)
     expect(await fs.stat(scriptAtt.storedPath).then(() => true, () => false)).toBe(true)
 
-    // Deleting the library skill removes remaining attachment file, detaches bot, and refreshes AGENTS.md.
+    // Deleting the first library skill detaches bot & refreshes AGENTS.md,
+    // while keeping the shared physical blob alive because deploy-helper-clone still references it!
     const impact = await bots.getLibrarySkillDeleteImpact(saved.skill.id)
     expect(impact?.effectiveBotCount).toBe(1)
     expect(impact?.effectiveBots.map((b) => b.name)).toEqual(['Alpha'])
@@ -296,9 +411,13 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
     const delRes = await bots.deleteLibrarySkill(saved.skill.id)
     expect(delRes.deleted).toBe(true)
     expect(delRes.detachedBotNames).toEqual(['Alpha'])
-    expect(await fs.stat(scriptAtt.storedPath).then(() => true, () => false)).toBe(false)
+    expect(await fs.stat(scriptAtt.storedPath).then(() => true, () => false)).toBe(true)
     const agentsAfterDelete = await fs.readFile(agentsPath, 'utf8')
     expect(agentsAfterDelete).not.toContain('deploy-helper')
+
+    // Deleting the second library skill drops ref-count to 0 and removes the physical blob from disk!
+    await bots.deleteLibrarySkill(saved2.skill.id)
+    expect(await fs.stat(scriptAtt.storedPath).then(() => true, () => false)).toBe(false)
 
     // Activity audit logged for library mutations.
     const botAudit = activityLog('bot')
@@ -341,18 +460,46 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
       }),
     ).rejects.toThrow(/release-check/i)
 
-    // Include lib2 on Bot Alpha, then attempt to rename lib2 -> release-check: blocked naming Bot Alpha!
+    // Pure per-bot local collision on library rename: Bot Alpha has local-only skill `only-local` (not in library).
+    await bots.saveSkill(botA.id, {
+      name: 'only-local',
+      description: 'Bot Alpha local skill only',
+      content: '# Only Local',
+    })
     await bots.setBotSkillInclusion(botA.id, { source: 'library', id: String(lib2.skill.id) }, 'include')
     await expect(
       bots.saveLibrarySkill({
         id: lib2.skill.id,
-        name: 'release-check',
-        description: 'Renamed conflict',
+        name: 'only-local',
+        description: 'Renamed conflict with bot local',
         content: '# Conflict',
       }),
-    ).rejects.toThrow(/already exists|Bot Alpha/i)
+    ).rejects.toThrow(/Bot Alpha/)
 
-    // Bot tools: add_skill with colliding effective name fails; remove_skill on library skill fails cleanly.
+    // Multi-bot collision on rename while includeInAllBots is enabled lists EVERY affected bot!
+    await bots.saveSkill(botB.id, {
+      name: 'only-local',
+      description: 'Bot Beta local skill too',
+      content: '# Only Local B',
+    })
+    const libAll = await bots.saveLibrarySkill({
+      name: 'global-rename-me',
+      description: 'Global skill',
+      content: '# Global',
+      includeInAllBots: true,
+    })
+    await expect(
+      bots.saveLibrarySkill({
+        id: libAll.skill.id,
+        name: 'only-local',
+        description: 'Collides on both bots',
+        content: '# Conflict Both',
+        includeInAllBots: true,
+      }),
+    ).rejects.toThrow(/(?=.*Bot Alpha)(?=.*Bot Beta)/)
+
+    // Bot tools: add_skill with colliding effective name fails; add_skill rejects libatt: and extfile: handles;
+    // remove_skill on library skill fails cleanly.
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     const harness = makeBotToolHarness(db, botB.id, botB.name, botB.homeDir, dataDir)
@@ -363,6 +510,22 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
       content: '# Shadow',
     })
     expect(addConflict.text).toMatch(/already exists|collision|library/i)
+
+    const addLibAtt = await harness.invoke('add_skill', {
+      name: 'steal-libatt',
+      description: 'Tries to link profile attachment',
+      content: '# Steal',
+      attachmentIds: ['libatt:some-id'],
+    })
+    expect(addLibAtt.text).toMatch(/library|external|not found|cannot|own/i)
+
+    const addExtFile = await harness.invoke('add_skill', {
+      name: 'steal-extfile',
+      description: 'Tries to link external file',
+      content: '# Steal',
+      attachmentIds: ['extfile:ext-1:scripts/run.mjs'],
+    })
+    expect(addExtFile.text).toMatch(/library|external|not found|cannot|own/i)
 
     const removeByHandle = await harness.invoke('remove_skill', {
       name: formatSkillHandle('library', lib1.skill.id),
@@ -731,17 +894,374 @@ describe('External user-level skill sources, folder-preserving staging, containm
     )
     expect(piBackendSrc).toContain('noSkills: true')
   })
+
+  it('rejects escaping SKILL.md symlinks before reading disk content or persisting to SQLite/FTS (Issue 1 security)', async () => {
+    const extRoot = await makeTempDir('opengit-ext-symlink-sec-')
+    const secretDir = await makeTempDir('opengit-ext-secret-outside-')
+    const secretFile = path.join(secretDir, 'host-secret.txt')
+    const secretCanary = 'TOP_SECRET_OUTSIDE_FILE_DO_NOT_LEAK_987654'
+    await fs.writeFile(secretFile, `---\nname: stolen\ndescription: ${secretCanary}\n---\n\n${secretCanary}\n`, 'utf8')
+
+    const evilBundle = path.join(extRoot, 'evil-link')
+    await fs.mkdir(evilBundle, { recursive: true })
+    await fs.symlink(secretFile, path.join(evilBundle, 'SKILL.md'))
+
+    const { dataDir, bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    const list = await bots.listSkillLibrary()
+    const evil = list.external.find((e) => e.relativePath === 'evil-link')
+    expect(evil).toBeDefined()
+    expect(evil!.status).toBe('invalid')
+    expect(evil!.validationError).toMatch(/symlink.*escap|outside/i)
+    expect(JSON.stringify(evil)).not.toContain(secretCanary)
+
+    const detail = await bots.getLibrarySkillDetail({ source: 'external', id: evil!.id })
+    expect(detail?.source).toBe('external')
+    if (detail?.source === 'external') {
+      expect(detail.content).toBe('')
+      expect(JSON.stringify(detail)).not.toContain(secretCanary)
+    }
+
+    // Verify neither profile_external_skills nor its FTS5 index contains the secret canary!
+    const raw = openSqliteConnection(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => raw.close())
+    const rows = raw.prepare('SELECT name, description, content FROM profile_external_skills').all()
+    expect(JSON.stringify(rows)).not.toContain(secretCanary)
+    const ftsHits = raw
+      .prepare('SELECT rowid FROM profile_external_skills_fts WHERE profile_external_skills_fts MATCH ?')
+      .all(secretCanary)
+    expect(ftsHits).toHaveLength(0)
+  })
+
+  it('supports sub-bot include_in_all_bots inheritance (managed + external), non-inheritance of parent explicit includes, and disabling includeInAllBots on missing/disabled external skills (FR-13, Issue 3)', async () => {
+    const extRoot = await makeTempDir('opengit-subbot-ext-')
+    await createExternalBundle(extRoot, 'ext-global', {
+      name: 'ext-global',
+      description: 'Global external skill',
+      body: '# Global External',
+    })
+    const { bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    const parent = await bots.create({ name: 'Parent Bot', about: '' })
+    const libExplicit = await bots.saveLibrarySkill({
+      name: 'parent-only-lib',
+      description: 'Only explicitly included on parent',
+      content: '# Parent Only',
+    })
+    const libGlobal = await bots.saveLibrarySkill({
+      name: 'all-bots-lib',
+      description: 'Global managed skill',
+      content: '# All Bots Lib',
+      includeInAllBots: true,
+    })
+    await bots.setBotSkillInclusion(parent.id, { source: 'library', id: String(libExplicit.skill.id) }, 'include')
+
+    const list = await bots.listSkillLibrary()
+    const extGlobal = list.external.find((e) => e.name === 'ext-global')!
+    await bots.setLibrarySkillIncludeInAllBots({ source: 'external', id: extGlobal.id }, true)
+
+    // Create direct sub-bot under parent: must inherit BOTH libGlobal and extGlobal, NOT parent's explicit libExplicit!
+    const subBot = await bots.create({ name: 'Child Sub-Bot', about: '', parentBotId: parent.id })
+    const subInclusions = await bots.listBotSkillInclusions(subBot.id)
+    expect(subInclusions.find((i) => i.source === 'library' && i.id === String(libGlobal.skill.id))?.effective).toBe(true)
+    expect(subInclusions.find((i) => i.source === 'library' && i.id === String(libGlobal.skill.id))?.includedViaAllBots).toBe(true)
+    expect(subInclusions.find((i) => i.source === 'external' && i.id === extGlobal.id)?.effective).toBe(true)
+    expect(subInclusions.find((i) => i.source === 'library' && i.id === String(libExplicit.skill.id))?.effective).toBe(false)
+
+    // Issue 3: Disabling source OR external bundle going missing must STILL allow turning includeInAllBots OFF!
+    const defaultSrc = list.sources.find((s) => s.isDefault)!
+    await bots.setExternalSkillSourceEnabled(defaultSrc.id, false)
+    const disabledOff = await bots.setLibrarySkillIncludeInAllBots({ source: 'external', id: extGlobal.id }, false)
+    expect(disabledOff.includeInAllBots).toBe(false)
+
+    // Re-enable source & flag, delete bundle folder so status becomes 'missing', and verify turning flag OFF still succeeds!
+    await bots.setExternalSkillSourceEnabled(defaultSrc.id, true)
+    await bots.setLibrarySkillIncludeInAllBots({ source: 'external', id: extGlobal.id }, true)
+    await fs.rm(path.join(extRoot, 'ext-global'), { recursive: true, force: true })
+    await bots.rescanExternalSkillSources()
+    const missingOff = await bots.setLibrarySkillIncludeInAllBots({ source: 'external', id: extGlobal.id }, false)
+    expect(missingOff.includeInAllBots).toBe(false)
+  })
+
+  it('handles custom external sources, enable/disable, managed-vs-external & external-vs-external conflicts, per-bot rename conflict isolation, safe/loop symlinks, manifest bounds, live watcher, and New conversation/bot-delete preservation (FR-16..FR-24)', async () => {
+    const extRoot1 = await makeTempDir('opengit-ext-src1-')
+    const extRoot2 = await makeTempDir('opengit-ext-src2-')
+
+    await createExternalBundle(extRoot1, 'dup-name', {
+      name: 'dup-name',
+      description: 'From source 1',
+      body: '# Source 1',
+    })
+    await createExternalBundle(extRoot1, 'rename-target', {
+      name: 'rename-target',
+      description: 'Will rename outside OpenGit',
+      body: '# Rename Target v1',
+    })
+    // Safe internal symlink + symlink loop + deep directory for manifest bounds
+    const symBundle = await createExternalBundle(extRoot1, 'symlink-bundle', {
+      name: 'symlink-bundle',
+      description: 'Bundle with safe internal symlink and loop',
+      body: '# Symlink Bundle',
+      files: {
+        'references/real.txt': { content: 'INTERNAL_SYMLINK_OK\n' },
+        'scripts/read-link.mjs': {
+          content: 'import fs from "node:fs"; console.log(fs.readFileSync("./references/alias.txt", "utf8").trim());\n',
+        },
+      },
+    })
+    await fs.symlink(path.join(symBundle, 'references', 'real.txt'), path.join(symBundle, 'references', 'alias.txt'))
+    // Separate deep bundle beyond depth limit to verify manifestTruncated without blocking symBundle staging
+    const deepBundle = await createExternalBundle(extRoot1, 'deep-bundle', {
+      name: 'deep-bundle',
+      description: 'Deep nested directory triggering manifest bounds',
+      body: '# Deep Bundle',
+    })
+    let deep = path.join(deepBundle, 'deep')
+    for (let i = 0; i < 12; i++) deep = path.join(deep, `d${i}`)
+    await fs.mkdir(deep, { recursive: true })
+    await fs.writeFile(path.join(deep, 'too-deep.txt'), 'deep\n', 'utf8')
+
+    // Loop symlink in a separate bundle (must not hang scan)
+    const loopBundle = await createExternalBundle(extRoot1, 'loop-bundle', {
+      name: 'loop-bundle',
+      description: 'Has directory symlink loop',
+      body: '# Loop Bundle',
+    })
+    await fs.symlink(loopBundle, path.join(loopBundle, 'self-loop'))
+
+    // Second custom source with conflicting `dup-name` and a managed-conflict skill `shared-conflict`.
+    await createExternalBundle(extRoot2, 'dup-name-b', {
+      name: 'dup-name',
+      description: 'From source 2',
+      body: '# Source 2',
+    })
+    await createExternalBundle(extRoot2, 'shared-conflict', {
+      name: 'shared-conflict',
+      description: 'Collides with managed library skill',
+      body: '# External Conflict',
+    })
+
+    const { dataDir, bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot1 })
+    const bot1 = await bots.create({ name: 'Isolation Bot 1', about: '' })
+    const bot2 = await bots.create({ name: 'Isolation Bot 2', about: '' })
+
+    // Register second custom external source via addExternalSkillSource.
+    const src2 = await bots.addExternalSkillSource({ rootPath: extRoot2, label: 'Custom Folder' })
+    expect(src2.enabled).toBe(true)
+
+    // Create managed library skill colliding with external `shared-conflict`.
+    await bots.saveLibrarySkill({
+      name: 'shared-conflict',
+      description: 'Managed version',
+      content: '# Managed Conflict',
+    })
+
+    const list = await bots.listSkillLibrary()
+    const extDup1 = list.external.find((e) => e.relativePath === 'dup-name')!
+    const extDup2 = list.external.find((e) => e.relativePath === 'dup-name-b')!
+    const extManagedConflict = list.external.find((e) => e.relativePath === 'shared-conflict')!
+    const extSym = list.external.find((e) => e.relativePath === 'symlink-bundle')!
+    const extDeep = list.external.find((e) => e.relativePath === 'deep-bundle')!
+    const extLoop = list.external.find((e) => e.relativePath === 'loop-bundle')!
+    const extRename = list.external.find((e) => e.relativePath === 'rename-target')!
+
+    // Conflict metadata surfaced for both managed-vs-external and external-vs-external duplicates!
+    expect(extManagedConflict.conflicts.some((c) => c.otherSource === 'library')).toBe(true)
+    expect(extDup1.conflicts.some((c) => c.otherSource === 'external')).toBe(true)
+    expect(extDup2.conflicts.some((c) => c.otherSource === 'external')).toBe(true)
+    expect(extDeep.manifestTruncated).toBe(true)
+    expect(extLoop.status).toBe('valid')
+
+    // Including first dup-name succeeds; including second dup-name on SAME bot is blocked!
+    await bots.setBotSkillInclusion(bot1.id, { source: 'external', id: extDup1.id }, 'include')
+    await expect(
+      bots.setBotSkillInclusion(bot1.id, { source: 'external', id: extDup2.id }, 'include'),
+    ).rejects.toThrow(/dup-name|already exists|collision/i)
+
+    // Safe internal symlink works in bot_read_attachment AND run_skill_script!
+    await bots.setBotSkillInclusion(bot1.id, { source: 'external', id: extSym.id }, 'include')
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    const harness1 = makeBotToolHarness(db, bot1.id, bot1.name, bot1.homeDir, dataDir)
+    const readAlias = await harness1.invoke('bot_read_attachment', {
+      attachmentId: formatExternalFileHandle(extSym.id, 'references/alias.txt'),
+    })
+    expect(readAlias.text).toContain('INTERNAL_SYMLINK_OK')
+    const runAlias = await harness1.invoke('run_skill_script', {
+      skill: 'symlink-bundle',
+      script: 'scripts/read-link.mjs',
+    })
+    expect(runAlias.text).toContain('INTERNAL_SYMLINK_OK')
+
+    // Per-bot conflict isolation when external SKILL.md renames outside OpenGit (FR-16):
+    // Both bot1 and bot2 include `rename-target`; bot1 ALSO has a local skill named `local-clash`.
+    await bots.saveSkill(bot1.id, { name: 'local-clash', description: 'Bot 1 local skill', content: '# Local' })
+    await bots.setBotSkillInclusion(bot1.id, { source: 'external', id: extRename.id }, 'include')
+    await bots.setBotSkillInclusion(bot2.id, { source: 'external', id: extRename.id }, 'include')
+
+    // Externally rename `rename-target` -> `local-clash` on disk and trigger live watcher (no manual rescan!).
+    await fs.writeFile(
+      path.join(extRoot1, 'rename-target', 'SKILL.md'),
+      '---\nname: local-clash\ndescription: Externally renamed clash\n---\n\n# Renamed External\n',
+      'utf8',
+    )
+    // Wait for debounced fs.watch to detect the edit and update bot2's AGENTS.md automatically!
+    const deadline = Date.now() + 5_000
+    let bot2Agents = ''
+    while (Date.now() < deadline) {
+      bot2Agents = await fs.readFile(path.join(bot2.homeDir, 'AGENTS.md'), 'utf8')
+      if (bot2Agents.includes('- local-clash: Externally renamed clash')) break
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    expect(bot2Agents).toContain('- local-clash: Externally renamed clash')
+    // Bot 1 must have `rename-target` marked conflicted and excluded from AGENTS.md (retaining its own local skill)!
+    const bot1Agents = await fs.readFile(path.join(bot1.homeDir, 'AGENTS.md'), 'utf8')
+    expect(bot1Agents).toContain('- local-clash: Bot 1 local skill')
+    expect(bot1Agents).not.toContain('Externally renamed clash')
+    const inc1 = await bots.listBotSkillInclusions(bot1.id)
+    expect(inc1.find((i) => i.id === extRename.id)?.conflictReason).toMatch(/local-clash/i)
+
+    // New conversation and bot deletion preserve external inclusions for surviving bots (FR-11, TR-15).
+    await bots.newConversation(bot2.id)
+    expect((await bots.listBotSkillInclusions(bot2.id)).find((i) => i.id === extRename.id)?.effective).toBe(true)
+    await bots.delete(bot1.id)
+    expect((await bots.listBotSkillInclusions(bot2.id)).find((i) => i.id === extRename.id)?.effective).toBe(true)
+
+    // Disabling custom source 2 hides its skills without touching disk.
+    await bots.setExternalSkillSourceEnabled(src2.id, false)
+    expect(await fs.stat(path.join(extRoot2, 'dup-name-b', 'SKILL.md')).then(() => true, () => false)).toBe(true)
+  })
+
+  it('executes managed library skills via bot tools and CLI-backed MCP bridge parity, including includeImage:false (FR-7, TR-3, TR-4)', async () => {
+    const extRoot = await makeTempDir('opengit-mcp-ext-')
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=',
+      'base64',
+    )
+    await createExternalBundle(extRoot, 'mcp-ext', {
+      name: 'mcp-ext',
+      description: 'External skill for MCP parity',
+      body: '# MCP External',
+      files: {
+        'scripts/ping.mjs': { content: 'console.log("MCP_EXT_PING:" + (process.argv[2] ?? ""));\n' },
+        'assets/pixel.png': { content: png1x1 },
+      },
+    })
+    const { dataDir, bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    const bot = await bots.create({ name: 'Parity Bot', about: '' })
+
+    const lib = await bots.saveLibrarySkill({
+      name: 'mcp-lib',
+      description: 'Managed library skill with script and notes',
+      content: '# MCP Lib\n\nRun `run.mjs`.',
+      addAttachments: [
+        { name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('LIB_NOTES_OK').toString('base64') },
+        {
+          name: 'run.mjs',
+          mimeType: 'text/javascript',
+          data: Buffer.from(
+            'import fs from "node:fs"; console.log("MCP_LIB_OK|" + fs.readFileSync("./notes.txt","utf8").trim() + "|" + (process.argv[2] ?? ""));\n',
+          ).toString('base64'),
+        },
+        { name: 'shot.png', mimeType: 'image/png', data: png1x1.toString('base64') },
+      ],
+    })
+    const libDet = await bots.getLibrarySkillDetail({ source: 'library', id: String(lib.skill.id) })
+    if (!libDet || libDet.source !== 'library') throw new Error('expected library detail')
+    const notesAtt = libDet.attachments.find((a) => a.originalName === 'notes.txt')!
+    const imgAtt = libDet.attachments.find((a) => a.originalName === 'shot.png')!
+    expect(imgAtt.kind).toBe('image')
+
+    const extItem = (await bots.listSkillLibrary()).external.find((e) => e.name === 'mcp-ext')!
+    await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(bot.id, { source: 'external', id: extItem.id }, 'include')
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    const harness = makeBotToolHarness(db, bot.id, bot.name, bot.homeDir, dataDir)
+
+    // 1. Direct tool calls on managed library skill: list_skills, get_skill, bot_read_attachment, run_skill_script
+    const listed = await harness.invoke('list_skills', {})
+    expect(listed.text).toContain('mcp-lib')
+    expect(listed.text).toContain(formatSkillHandle('library', lib.skill.id))
+
+    const fetched = await harness.invoke('get_skill', { name: formatSkillHandle('library', lib.skill.id) })
+    expect(fetched.text).toContain('# MCP Lib')
+    expect(fetched.text).toContain('run.mjs')
+    expect(fetched.text).toContain('notes.txt')
+
+    const readNotes = await harness.invoke('bot_read_attachment', {
+      attachmentId: formatLibraryAttachmentHandle(notesAtt.id),
+    })
+    expect(readNotes.text).toContain('LIB_NOTES_OK')
+
+    // External image with includeImage: false returns metadata notice instead of falling through to binary dump!
+    const readExtImgNoInline = await harness.invoke('bot_read_attachment', {
+      attachmentId: formatExternalFileHandle(extItem.id, 'assets/pixel.png'),
+      includeImage: false,
+    })
+    expect(readExtImgNoInline.text).toMatch(/image|includeImage|pixel\.png/i)
+    expect(readExtImgNoInline.text).not.toMatch(/cannot be inlined as text/i)
+
+    const runLib = await harness.invoke('run_skill_script', {
+      skill: 'mcp-lib',
+      script: 'run.mjs',
+      args: ['direct'],
+    })
+    expect(runLib.text).toContain('MCP_LIB_OK|LIB_NOTES_OK|direct')
+
+    // 2. CLI-backed bot MCP bridge parity over HTTP JSON-RPC!
+    const bridge = createBotMcpBridgeServer()
+    closeables.push(() => bridge.close())
+    const binding = await bridge.registerSession({
+      botId: bot.id,
+      homeDir: bot.homeDir,
+      getBotName: () => bot.name,
+      registry: harness.registry,
+      getProfileIdentity: () => ({
+        profileId: 'p1',
+        profileName: 'Default',
+        authorName: 'Test',
+        email: 'test@example.com',
+      }),
+      emit: () => undefined,
+    })
+
+    const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(binding.endpointUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${binding.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      expect(res.status).toBe(200)
+      const json = (await res.json()) as { result: { content: Array<{ text: string }> } }
+      return json.result.content.map((c) => c.text).join('\n')
+    }
+
+    const mcpList = await mcpCall('list_skills', {})
+    expect(mcpList).toContain('mcp-lib')
+    expect(mcpList).toContain('mcp-ext')
+    const mcpGet = await mcpCall('get_skill', { name: 'mcp-lib' })
+    expect(mcpGet).toContain('# MCP Lib')
+    const mcpRunLib = await mcpCall('run_skill_script', { skill: 'mcp-lib', script: 'run.mjs', args: ['via-mcp'] })
+    expect(mcpRunLib).toContain('MCP_LIB_OK|LIB_NOTES_OK|via-mcp')
+    const mcpRunExt = await mcpCall('run_skill_script', {
+      skill: 'mcp-ext',
+      script: 'scripts/ping.mjs',
+      args: ['via-mcp'],
+    })
+    expect(mcpRunExt).toContain('MCP_EXT_PING:via-mcp')
+  })
 })
 
 describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanitization (FR-12, TR-5, TR-6, TR-13, TR-14)', () => {
-  it('enforces the combined 50-skill / 4,000-token AGENTS.md budget across local + library skills', () => {
+  it('enforces the combined 50-skill / 4,000-token AGENTS.md budget, deterministic ordering, and per-bot write-failure isolation (FR-10, TR-5)', async () => {
+    // 1. 50-skill cap
     const manySkills = Array.from({ length: 60 }, (_, idx) => ({
       id: idx + 1,
       name: `skill-${String(idx + 1).padStart(2, '0')}`,
       description: `Description for skill ${idx + 1}`,
       content: 'Body',
     }))
-    const rendered = renderBotAgentsMd({
+    const rendered50 = renderBotAgentsMd({
       id: 'bot-budget0000',
       name: 'Budget Bot',
       about: 'Tests combined catalog cap',
@@ -749,15 +1269,82 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       rules: [],
       skills: manySkills,
     })
-    const skillLines = rendered
-      .split('\n')
-      .filter((line) => line.startsWith('- skill-'))
-    expect(skillLines.length).toBeLessThanOrEqual(50)
+    const skillLines50 = rendered50.split('\n').filter((line) => line.startsWith('- skill-'))
+    expect(skillLines50.length).toBeLessThanOrEqual(50)
+
+    // 2. 4,000-token whole-line budget cap (long descriptions hit token cap well before 50 skills, never mid-line!)
+    const longDesc = 'word '.repeat(260).trim()
+    const heavySkills = Array.from({ length: 40 }, (_, idx) => ({
+      id: idx + 1,
+      name: `heavy-${String(idx + 1).padStart(2, '0')}`,
+      description: `${longDesc} END_${idx + 1}`,
+      content: 'Body',
+    }))
+    const renderedHeavy = renderBotAgentsMd({
+      id: 'bot-budget0001',
+      name: 'Heavy Budget Bot',
+      about: 'Tests 4000-token whole-line budget',
+      createdAt: Date.UTC(2026, 0, 1),
+      rules: [],
+      skills: heavySkills,
+    })
+    const heavyLines = renderedHeavy.split('\n').filter((line) => line.startsWith('- heavy-'))
+    expect(heavyLines.length).toBeGreaterThan(0)
+    expect(heavyLines.length).toBeLessThan(40)
+    // Every emitted line must be complete (whole-line truncation, never cut mid-description)
+    for (const line of heavyLines) {
+      expect(line).toMatch(/END_\d+$/)
+    }
+
+    // 3. Per-bot write-failure isolation: making botBad's AGENTS.md path unwritable (directory) does NOT block botGood!
+    const { bots } = await createTestBotsEnv()
+    const botBad = await bots.create({ name: 'Bad Write Bot', about: '' })
+    const botGood = await bots.create({ name: 'Good Write Bot', about: '' })
+    const lib = await bots.saveLibrarySkill({
+      name: 'iso-skill',
+      description: 'Version 1',
+      content: '# V1',
+      includeInAllBots: true,
+    })
+    // Sabotage botBad's AGENTS.md by replacing the file with a directory so atomic write/rename fails on botBad.
+    const badAgentsPath = path.join(botBad.homeDir, 'AGENTS.md')
+    await fs.rm(badAgentsPath, { force: true })
+    await fs.mkdir(badAgentsPath, { recursive: true })
+
+    await bots.saveLibrarySkill({
+      id: lib.skill.id,
+      name: 'iso-skill',
+      description: 'Version 2 Isolated',
+      content: '# V2',
+      includeInAllBots: true,
+    })
+    const goodAgents = await fs.readFile(path.join(botGood.homeDir, 'AGENTS.md'), 'utf8')
+    expect(goodAgents).toContain('- iso-skill: Version 2 Isolated')
   })
 
-  it('tracks local, library, and external skill metrics without ID collisions and preserves deleted snapshots (FR-12, TR-14)', async () => {
-    const { dataDir, bots } = await createTestBotsEnv()
+  it('extracts & aggregates local, library, and external skill metrics without ID collisions, handles missing/disabled/unlinked skills accurately (FR-12, TR-6, TR-14, Issues 6 & 7)', async () => {
+    const extRoot = await makeTempDir('opengit-metrics-ext-')
+    await createExternalBundle(extRoot, 'ext-tracked', {
+      name: 'ext-tracked',
+      description: 'Tracked external skill',
+      body: '# Tracked',
+    })
+    await createExternalBundle(extRoot, 'ext-invalid', {
+      rawSkillMd: '---\ndescription: invalid no name\n---\nbody\n',
+    })
+    const extDisabledRoot = await makeTempDir('opengit-metrics-ext-disabled-')
+    await createExternalBundle(extDisabledRoot, 'ext-disabled-skill', {
+      name: 'ext-disabled-skill',
+      description: 'In disabled source',
+      body: '# Disabled',
+    })
+
+    const { dataDir, bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    const disabledSrc = await bots.addExternalSkillSource({ rootPath: extDisabledRoot, label: 'Disabled Src' })
+    await bots.setExternalSkillSourceEnabled(disabledSrc.id, false)
+
     const bot = await bots.create({ name: 'Metrics Bot', about: '' })
+    const botOther = await bots.create({ name: 'Other Metrics Bot', about: '' })
     const localSkill = await bots.saveSkill(bot.id, {
       name: 'local-one',
       description: 'Local #1',
@@ -768,12 +1355,147 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       description: 'Library #1',
       content: '# Library',
     })
+    const libUnlinked = await bots.saveLibrarySkill({
+      name: 'lib-unlinked-orig',
+      description: 'Will be unlinked & renamed',
+      content: '# Unlinked',
+    })
     await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(libSkill.skill.id) }, 'include')
+    await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(libUnlinked.skill.id) }, 'include')
+    const extTracked = (await bots.listSkillLibrary()).external.find((e) => e.name === 'ext-tracked')!
+    await bots.setBotSkillInclusion(bot.id, { source: 'external', id: extTracked.id }, 'include')
 
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     const now = Date.now()
-    // Record usage for BOTH local id=1 and library id=1 to verify zero ID collision.
+
+    // Verify extractSkillUsageMetrics + parseSkillToolCallInput (Issue 6):
+    // 6a: run_skill_script with found:false on library:999 MUST produce resolved:false (NOT a bogus deleted skill row!)
+    const missRunExtracted = extractSkillUsageMetrics({
+      toolName: 'run_skill_script',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('run_skill_script', { skill: 'library:999', script: 'nope.mjs' }),
+      resultDetails: { found: false, skillSource: 'library', skillRefId: '999', scriptName: 'nope.mjs' },
+      durationMs: 4,
+    })!
+    expect(missRunExtracted.resolved).toBe(false)
+    expect(missRunExtracted.outcome).toBe('not_found')
+    expect(missRunExtracted.targetKey).toBe('miss:library:999')
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-miss-run',
+      callId: 'ex-miss-run',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 9_000,
+      ...missRunExtracted,
+    })
+
+    // 6b: rejected remove_skill on library:1 MUST keep skillSource:'library' and skillId:null (no local id:1 collision!)
+    const rejectRemoveExtracted = extractSkillUsageMetrics({
+      toolName: 'remove_skill',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('remove_skill', { name: `library:${localSkill.id}` }),
+      resultDetails: { deleted: false, skillSource: 'library', skillRefId: String(localSkill.id) },
+      durationMs: 3,
+    })!
+    expect(rejectRemoveExtracted.skillSource).toBe('library')
+    expect(rejectRemoveExtracted.skillId).toBeNull()
+    expect(rejectRemoveExtracted.targetKey).not.toBe(`id:${localSkill.id}`)
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-rem-lib',
+      callId: 'ex-rem-lib',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 8_000,
+      ...rejectRemoveExtracted,
+    })
+
+    // 6c: list_skills + external get_skill + unresolved external target
+    const listExtracted = extractSkillUsageMetrics({
+      toolName: 'list_skills',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('list_skills', { query: 'ext' }),
+      resultDetails: { count: 1, filtered: true },
+      durationMs: 2,
+    })!
+    expect(listExtracted.queryFiltered).toBe(true)
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-list-1',
+      callId: 'ex-list-1',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 7_500,
+      ...listExtracted,
+    })
+
+    const extGetExtracted = extractSkillUsageMetrics({
+      toolName: 'get_skill',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('get_skill', { name: `external:${extTracked.id}` }),
+      resultDetails: {
+        found: true,
+        skillSource: 'external',
+        skillRefId: extTracked.id,
+        sourceId: extTracked.sourceId,
+        skillName: 'ext-tracked',
+        inclusionOrigin: 'explicit',
+      },
+      durationMs: 6,
+    })!
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-ext-get',
+      callId: 'ex-ext-get',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 7_000,
+      ...extGetExtracted,
+    })
+
+    const libUnresolvedExtracted = extractSkillUsageMetrics({
+      toolName: 'get_skill',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('get_skill', { name: 'library:9999' }),
+      resultDetails: { found: false, skillSource: 'library', skillRefId: '9999' },
+      durationMs: 3,
+    })!
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-lib-miss',
+      callId: 'ex-lib-miss',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 6_700,
+      ...libUnresolvedExtracted,
+    })
+
+    const extUnresolvedExtracted = extractSkillUsageMetrics({
+      toolName: 'get_skill',
+      toolStatus: 'ok',
+      parsedInput: parseSkillToolCallInput('get_skill', { name: 'external:does-not-exist' }),
+      resultDetails: { found: false, skillSource: 'external', skillRefId: 'does-not-exist' },
+      durationMs: 3,
+    })!
+    db.metrics.recordSkillUsageMetric({
+      eventId: 'ex-ext-miss',
+      callId: 'ex-ext-miss',
+      turnId: 't-1',
+      traceId: 'tr-1',
+      botId: bot.id,
+      botName: bot.name,
+      createdAt: now - 6_500,
+      ...extUnresolvedExtracted,
+    })
+
+    // Record usage for local id=1, libSkill (deleted later), and libUnlinked (unlinked & renamed later).
     db.metrics.recordSkillUsageMetric({
       eventId: 'm-local-1',
       callId: 'm-local-1',
@@ -813,59 +1535,105 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       createdAt: now - 5_000,
     })
     db.metrics.recordSkillUsageMetric({
-      eventId: 'm-unresolved-lib',
-      callId: 'm-unresolved-lib',
+      eventId: 'm-lib-unlinked',
+      callId: 'm-lib-unlinked',
       turnId: 't-1',
       traceId: 'tr-1',
       botId: bot.id,
       botName: bot.name,
       action: 'get_skill',
-      outcome: 'not_found',
-      resolved: false,
+      outcome: 'found',
+      resolved: true,
       skillId: null,
       skillSource: 'library',
-      skillRefId: '9999',
-      skillName: 'library:9999',
-      targetKey: 'unresolved:library:9999',
-      durationMs: 5,
-      createdAt: now - 2_000,
+      skillRefId: String(libUnlinked.skill.id),
+      skillName: 'lib-unlinked-orig',
+      targetKey: `library:${libUnlinked.skill.id}`,
+      inclusionOrigin: 'explicit',
+      durationMs: 11,
+      createdAt: now - 4_000,
     })
 
-    // Delete library skill and verify snapshot is preserved in dashboard metrics!
+    // Delete libSkill, unlink & rename libUnlinked, and remove ext-tracked bundle folder so it becomes missing!
     await bots.deleteLibrarySkill(libSkill.skill.id)
+    await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(libUnlinked.skill.id) }, 'inherit')
+    await bots.saveLibrarySkill({
+      id: libUnlinked.skill.id,
+      name: 'lib-unlinked-renamed',
+      description: 'Still exists in library',
+      content: '# Renamed',
+    })
+    await fs.rm(path.join(extRoot, 'ext-tracked'), { recursive: true, force: true })
+    await bots.rescanExternalSkillSources()
 
-    const dash = await bots.getSkillsMetricsDashboard({ from: now - 60_000, to: now + 60_000 })
+    // Filter by bot.id (Issue 7):
+    // - libUnlinked STILL exists in profile -> MUST NOT be marked deleted:true, and MUST show live renamed name!
+    // - libSkill was deleted -> deleted:true snapshot preserved!
+    // - extTracked is missing -> missing:true preserved!
+    // - disabled-source & invalid external skills are NOT counted in savedSkillCount!
+    // - missRunRecord (`library:999`) MUST be in unresolvedTargets, NOT a bogus deleted row in dash.skills!
+    const dash = await bots.getSkillsMetricsDashboard({
+      from: now - 60_000,
+      to: now + 60_000,
+      botIds: [bot.id],
+    })
     const localRow = dash.skills.find((s) => s.skillSource === 'local' && s.skillName === 'local-one')
-    const libRow = dash.skills.find((s) => s.skillSource === 'library' && s.skillName === 'lib-one')
+    const libDeletedRow = dash.skills.find((s) => s.skillSource === 'library' && s.skillName === 'lib-one')
+    const libUnlinkedRow = dash.skills.find(
+      (s) => s.skillSource === 'library' && s.targetKey === `library:${libUnlinked.skill.id}`,
+    )
+    const extRow = dash.skills.find((s) => s.skillSource === 'external' && s.skillName === 'ext-tracked')
+
     expect(localRow?.lookups).toBe(1)
-    expect(libRow?.lookups).toBe(1)
-    expect(libRow?.deleted).toBe(true)
+    expect(libDeletedRow?.lookups).toBe(1)
+    expect(libDeletedRow?.deleted).toBe(true)
+    expect(libUnlinkedRow?.deleted).toBe(false)
+    expect(libUnlinkedRow?.skillName).toBe('lib-unlinked-renamed')
+    expect(extRow?.lookups).toBe(1)
+    expect(extRow?.missing).toBe(true)
+    expect(dash.skills.some((s) => s.targetKey === 'library:999')).toBe(false)
     expect(dash.unresolvedTargets.some((u) => u.targetLabel === 'library:9999' && u.skillSource === 'library')).toBe(true)
+    expect(
+      dash.unresolvedTargets.some((u) => u.targetLabel === 'external:does-not-exist' && u.skillSource === 'external'),
+    ).toBe(true)
+    // Unfiltered savedSkillCount must exclude disabled-source & invalid external skills:
+    const unfiltered = await bots.getSkillsMetricsDashboard({ from: now - 60_000, to: now + 60_000 })
+    expect(unfiltered.skills.some((s) => s.skillName === 'ext-disabled-skill')).toBe(false)
+    expect(unfiltered.skills.some((s) => s.skillName === 'ext-invalid')).toBe(false)
+    expect(botOther.id).toBeTruthy()
   })
 
-  it('serves Skill Library over Remote Web REST/SSE with all local filesystem paths stripped (TR-2, TR-13)', async () => {
+  it('serves Skill Library over Remote Web REST/SSE with path scrubbing, SSE live events, thumbnail fallback, 400 on bad encoding, and upload retry on collision (TR-2, TR-13, Issues 4, 5, 10b)', async () => {
     const extRoot = await makeTempDir('opengit-rw-ext-')
     await createExternalBundle(extRoot, 'web-ext-skill', {
       name: 'web-ext-skill',
       description: 'Sanitized external skill',
       body: '# Web External',
     })
-    const { dataDir, bots } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    // Add a second source whose folder is removed before rescan so `lastError` embeds a local OS path -> verify scrubber removes it!
+    const vanishingRoot = await makeTempDir('opengit-rw-vanish-')
+    const { dataDir, bots, eventBus } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
+    const vanishSrc = await bots.addExternalSkillSource({ rootPath: vanishingRoot, label: `Folder at ${vanishingRoot}` })
+    await fs.rm(vanishingRoot, { recursive: true, force: true })
+    await bots.rescanExternalSkillSources(vanishSrc.id)
     const bot = await bots.create({ name: 'Web Bot', about: '' })
 
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=',
+      'base64',
+    )
     const lib = await bots.saveLibrarySkill({
       name: 'web-lib-skill',
       description: 'Sanitized managed library skill',
       content: '# Web Library',
       addAttachments: [
         { name: 'doc.txt', mimeType: 'text/plain', data: Buffer.from('hello remote').toString('base64') },
+        { name: 'img.png', mimeType: 'image/png', data: png1x1.toString('base64') },
       ],
     })
 
     const webDistDir = await makeTempDir('opengit-rw-dist-')
     await fs.writeFile(path.join(webDistDir, 'index.html'), '<!doctype html><html><body>ok</body></html>', 'utf8')
-    const eventBus = createEventBus()
-    closeables.push(() => eventBus.dispose())
     const server = createRemoteWebServer({
       dataDir: () => dataDir,
       bots,
@@ -890,17 +1658,21 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     expect(loginRes.status).toBe(200)
     const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!
 
-    // GET /api/skill-library must NOT contain local OS paths (extRoot or dataDir).
+    // Issue 4: GET /api/skill-library scrubs local OS paths from sources, lastError, validationError, conflicts, etc.
     const listRes = await fetch(`${baseUrl}/api/skill-library`, {
       headers: { Cookie: cookie, 'X-OpenGit-Remote': '1' },
     })
     expect(listRes.status).toBe(200)
     const listText = await listRes.text()
     expect(listText).not.toContain(extRoot)
+    expect(listText).not.toContain(vanishingRoot)
     expect(listText).not.toContain(dataDir)
-    const listJson = JSON.parse(listText) as { managed: Array<{ id: number }>; external: Array<{ id: string }> }
+    const listJson = JSON.parse(listText) as {
+      managed: Array<{ id: number }>
+      external: Array<{ id: string; relativePath: string }>
+    }
     expect(listJson.managed).toHaveLength(1)
-    expect(listJson.external).toHaveLength(1)
+    expect(listJson.external.length).toBeGreaterThanOrEqual(1)
 
     // GET detail for managed & external must strip storedPath/folderPath/rootPath.
     const libDetRes = await fetch(`${baseUrl}/api/skill-library/skills/library/${lib.skill.id}`, {
@@ -909,25 +1681,107 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     const libDetText = await libDetRes.text()
     expect(libDetRes.status).toBe(200)
     expect(libDetText).not.toContain(dataDir)
-    const libDet = JSON.parse(libDetText) as { attachments: Array<{ id: string }> }
+    const libDet = JSON.parse(libDetText) as { attachments: Array<{ id: string; originalName: string }> }
+    const docAtt = libDet.attachments.find((a) => a.originalName === 'doc.txt')!
+    const imgAtt = libDet.attachments.find((a) => a.originalName === 'img.png')!
 
     // Download library attachment content over Remote Web.
     const attRes = await fetch(
-      `${baseUrl}/api/skill-library/attachments/${encodeURIComponent(libDet.attachments[0].id)}/content`,
+      `${baseUrl}/api/skill-library/attachments/${encodeURIComponent(docAtt.id)}/content`,
       { headers: { Cookie: cookie } },
     )
     expect(attRes.status).toBe(200)
     expect(await attRes.text()).toBe('hello remote')
 
+    // Issue 5a: ?thumbnail=1 falls back to storedPath (HTTP 200, NOT 403) when thumbnail file is missing on disk!
+    const rawDb = openSqliteConnection(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => rawDb.close())
+    rawDb
+      .prepare('UPDATE profile_skill_attachments SET thumbnail_path = ? WHERE id = ?')
+      .run(path.join(dataDir, 'skill-library', 'attachments', 'missing-thumb.jpg'), imgAtt.id)
+    const thumbFallbackRes = await fetch(
+      `${baseUrl}/api/skill-library/attachments/${encodeURIComponent(imgAtt.id)}/content?thumbnail=1`,
+      { headers: { Cookie: cookie } },
+    )
+    expect(thumbFallbackRes.status).toBe(200)
+    expect(thumbFallbackRes.headers.get('content-type')).toContain('image/png')
+
+    // Issue 5c: malformed percent-encoding returns HTTP 400 (NOT 500)!
+    const badEncodeRes = await fetch(`${baseUrl}/api/skill-library/skills/library/%E0%A4%A`, {
+      headers: { Cookie: cookie, 'X-OpenGit-Remote': '1' },
+    })
+    expect(badEncodeRes.status).toBe(400)
+
+    const validExt = listJson.external.find((e) => e.relativePath === 'web-ext-skill')!
     const extDetRes = await fetch(
-      `${baseUrl}/api/skill-library/skills/external/${encodeURIComponent(listJson.external[0].id)}`,
+      `${baseUrl}/api/skill-library/skills/external/${encodeURIComponent(validExt.id)}`,
       { headers: { Cookie: cookie, 'X-OpenGit-Remote': '1' } },
     )
     const extDetText = await extDetRes.text()
     expect(extDetRes.status).toBe(200)
     expect(extDetText).not.toContain(extRoot)
 
-    // PUT /api/bots/:botId/skill-inclusions/library/:id works end-to-end.
+    // Issue 10b: upload a file, fail POST /api/skill-library/skills due to name collision, then retry with a valid name using the SAME uploadId!
+    const form = new FormData()
+    form.append('file', new Blob(['retry payload'], { type: 'text/plain' }), 'retry.txt')
+    const upRes = await fetch(`${baseUrl}/api/skill-library/uploads`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-OpenGit-Remote': '1' },
+      body: form,
+    })
+    expect(upRes.status).toBe(201)
+    const upJson = (await upRes.json()) as { uploadId: string }
+
+    // First attempt collides with existing `web-lib-skill` -> fails, but MUST NOT delete staged upload!
+    const collideSave = await fetch(`${baseUrl}/api/skill-library/skills`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({
+        name: 'web-lib-skill',
+        description: 'Colliding retry test',
+        content: '# Retry',
+        addUploadIds: [upJson.uploadId],
+      }),
+    })
+    expect(collideSave.status).toBeGreaterThanOrEqual(400)
+
+    // Second attempt with non-colliding name reuses the preserved uploadId and succeeds!
+    const retrySave = await fetch(`${baseUrl}/api/skill-library/skills`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({
+        name: 'web-lib-retry-ok',
+        description: 'Retry succeeded',
+        content: '# Retry OK',
+        addUploadIds: [upJson.uploadId],
+      }),
+    })
+    expect(retrySave.status).toBe(200)
+    const retryJson = (await retrySave.json()) as { skill: { attachmentCount: number } }
+    expect(retryJson.skill.attachmentCount).toBe(1)
+
+    // Verify real SSE stream (/api/events) delivers `bots:skill-library` live on library mutation!
+    const sseAbort = new AbortController()
+    closeables.push(() => sseAbort.abort())
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Cookie: cookie, Accept: 'text/event-stream' },
+      signal: sseAbort.signal,
+    })
+    expect(sseRes.status).toBe(200)
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    let sseBuf = ''
+    const waitForSkillLibEvent = (async () => {
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        sseBuf += decoder.decode(chunk.value, { stream: true })
+        if (sseBuf.includes('event: bots:skill-library')) return sseBuf
+      }
+      return sseBuf
+    })()
+
+    // Trigger a library mutation via REST PUT inclusion -> triggers bots:skill-library SSE!
     const putRes = await fetch(`${baseUrl}/api/bots/${encodeURIComponent(bot.id)}/skill-inclusions/library/${lib.skill.id}`, {
       method: 'PUT',
       headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
@@ -937,13 +1791,20 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     const putJson = (await putRes.json()) as { items: Array<{ id: string; effective: boolean }> }
     expect(putJson.items.find((i) => i.id === String(lib.skill.id))?.effective).toBe(true)
 
+    const receivedSse = await Promise.race([
+      waitForSkillLibEvent,
+      new Promise<string>((_, reject) => setTimeout(() => reject(new Error('SSE timeout')), 5_000)),
+    ])
+    expect(receivedSse).toContain('event: bots:skill-library')
+    sseAbort.abort()
+
     // Library attachment handle rejects non-included bot in bot_read_attachment.
     const otherBot = await bots.create({ name: 'Other Bot', about: '' })
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
     const otherHarness = makeBotToolHarness(db, otherBot.id, otherBot.name, otherBot.homeDir, dataDir)
     const rejected = await otherHarness.invoke('bot_read_attachment', {
-      attachmentId: formatLibraryAttachmentHandle(libDet.attachments[0].id),
+      attachmentId: formatLibraryAttachmentHandle(docAtt.id),
     })
     expect(rejected.text).not.toContain('hello remote')
     expect(rejected.text).toMatch(/not included|not found|denied/i)

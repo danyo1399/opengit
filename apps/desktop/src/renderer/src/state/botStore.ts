@@ -1036,6 +1036,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
         let referencedPinsByBot = state.referencedPinsByBot
         let toolOutputsByBot = state.toolOutputsByBot
         let conversationClearedAtByBot = state.conversationClearedAtByBot
+        let skillInclusionsByBot = state.skillInclusionsByBot
+        let skillInclusionsLoadedByBot = state.skillInclusionsLoadedByBot
+        let skillInclusionsLoadingByBot = state.skillInclusionsLoadingByBot
+        let skillInclusionsErrorByBot = state.skillInclusionsErrorByBot
         let prunedRemoved = false
         if (removedIds.length > 0) {
           for (const removedId of removedIds) {
@@ -1045,7 +1049,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
               removedId in referencedAttachmentsByBot ||
               removedId in referencedPinsByBot ||
               removedId in toolOutputsByBot ||
-              removedId in conversationClearedAtByBot
+              removedId in conversationClearedAtByBot ||
+              removedId in skillInclusionsByBot ||
+              removedId in skillInclusionsLoadedByBot ||
+              removedId in skillInclusionsLoadingByBot ||
+              removedId in skillInclusionsErrorByBot
             ) {
               if (!prunedRemoved) {
                 transcripts = { ...state.transcripts }
@@ -1054,6 +1062,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 referencedPinsByBot = { ...state.referencedPinsByBot }
                 toolOutputsByBot = { ...state.toolOutputsByBot }
                 conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
+                skillInclusionsByBot = { ...state.skillInclusionsByBot }
+                skillInclusionsLoadedByBot = { ...state.skillInclusionsLoadedByBot }
+                skillInclusionsLoadingByBot = { ...state.skillInclusionsLoadingByBot }
+                skillInclusionsErrorByBot = { ...state.skillInclusionsErrorByBot }
                 prunedRemoved = true
               }
               delete transcripts[removedId]
@@ -1062,6 +1074,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
               delete referencedPinsByBot[removedId]
               delete toolOutputsByBot[removedId]
               delete conversationClearedAtByBot[removedId]
+              delete skillInclusionsByBot[removedId]
+              delete skillInclusionsLoadedByBot[removedId]
+              delete skillInclusionsLoadingByBot[removedId]
+              delete skillInclusionsErrorByBot[removedId]
+              inflightSkillInclusions.delete(removedId)
             }
           }
         }
@@ -1122,6 +1139,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 referencedPinsByBot,
                 toolOutputsByBot,
                 conversationClearedAtByBot,
+                skillInclusionsByBot,
+                skillInclusionsLoadedByBot,
+                skillInclusionsLoadingByBot,
+                skillInclusionsErrorByBot,
               }
             : {}),
           activeBotId: activeExists ? state.activeBotId : null,
@@ -1703,7 +1724,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const includedSharedCount = state.skillInclusionsLoadedByBot[botId]
               ? (state.skillInclusionsByBot[botId] ?? []).filter((entry) => entry.effective).length
-              : 0
+              : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
@@ -1711,7 +1732,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: items.length + includedSharedCount },
+                [botId]: {
+                  ...prevCounts,
+                  knowledge: items.length + includedSharedCount,
+                  sharedSkills: includedSharedCount,
+                },
               },
             }
           })
@@ -1738,7 +1763,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const includedSharedCount = state.skillInclusionsLoadedByBot[botId]
           ? (state.skillInclusionsByBot[botId] ?? []).filter((entry) => entry.effective).length
-          : 0
+          : (prevCounts.sharedSkills ?? 0)
         return {
           knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
           knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
@@ -1746,7 +1771,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
           knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
           countsByBot: {
             ...state.countsByBot,
-            [botId]: { ...prevCounts, knowledge: items.length + includedSharedCount },
+            [botId]: {
+              ...prevCounts,
+              knowledge: items.length + includedSharedCount,
+              sharedSkills: includedSharedCount,
+            },
           },
         }
       })
@@ -1761,13 +1790,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const includedSharedCount = state.skillInclusionsLoadedByBot[botId]
           ? (state.skillInclusionsByBot[botId] ?? []).filter((entry) => entry.effective).length
-          : 0
+          : (prevCounts.sharedSkills ?? 0)
         return {
           knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
           knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
           countsByBot: {
             ...state.countsByBot,
-            [botId]: { ...prevCounts, knowledge: nextList.length + includedSharedCount },
+            [botId]: {
+              ...prevCounts,
+              knowledge: nextList.length + includedSharedCount,
+              sharedSkills: includedSharedCount,
+            },
           },
         }
       })
@@ -1779,16 +1812,21 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const deleted = await api.bots.deleteKnowledge(botId, id)
         if (deleted) {
           set((state) => {
-            const nextList = (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id)
+            const existing = state.knowledgeByBot[botId] ?? []
+            const nextList = existing.filter((item) => item.id !== id)
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const includedSharedCount = state.skillInclusionsLoadedByBot[botId]
               ? (state.skillInclusionsByBot[botId] ?? []).filter((entry) => entry.effective).length
-              : 0
+              : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: nextList.length + includedSharedCount },
+                [botId]: {
+                  ...prevCounts,
+                  knowledge: nextList.length + includedSharedCount,
+                  sharedSkills: includedSharedCount,
+                },
               },
             }
           })
@@ -1885,21 +1923,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const localCount = state.knowledgeLoadedByBot[botId]
               ? (state.knowledgeByBot[botId] ?? []).length
-              : null
+              : Math.max(0, prevCounts.knowledge - (prevCounts.sharedSkills ?? 0))
             const sharedCount = entries.filter((e) => e.effective).length
             return {
               skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: entries },
               skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
               skillInclusionsLoadingByBot: { ...state.skillInclusionsLoadingByBot, [botId]: false },
               skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
-              ...(localCount !== null
-                ? {
-                    countsByBot: {
-                      ...state.countsByBot,
-                      [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
-                    },
-                  }
-                : {}),
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, knowledge: localCount + sharedCount, sharedSkills: sharedCount },
+              },
             }
           })
           return entries
@@ -1927,20 +1961,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const localCount = state.knowledgeLoadedByBot[botId]
           ? (state.knowledgeByBot[botId] ?? []).length
-          : null
+          : Math.max(0, prevCounts.knowledge - (prevCounts.sharedSkills ?? 0))
         const sharedCount = entries.filter((e) => e.effective).length
         return {
           skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: entries },
           skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
           skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
-          ...(localCount !== null
-            ? {
-                countsByBot: {
-                  ...state.countsByBot,
-                  [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
-                },
-              }
-            : {}),
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, knowledge: localCount + sharedCount, sharedSkills: sharedCount },
+          },
         }
       })
       if (get().skillLibraryLoaded) {
@@ -1976,6 +2006,38 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     duplicateLibrarySkillToBot: async (botId, librarySkillId, options) => {
       const created = await api.bots.duplicateLibrarySkillToBot(botId, librarySkillId, options)
+      set((state) => {
+        const existing = state.knowledgeByBot[botId] ?? []
+        const nextList = [created.skill, ...existing.filter((item) => item.id !== created.skill.id)]
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const nextInclusions = state.skillInclusionsLoadedByBot[botId]
+          ? (state.skillInclusionsByBot[botId] ?? []).map((entry) =>
+              created.unlinkedLibrary &&
+              entry.source === 'library' &&
+              entry.id === String(librarySkillId)
+                ? { ...entry, effective: false, includedViaAllBots: false }
+                : entry,
+            )
+          : undefined
+        const includedSharedCount = nextInclusions
+          ? nextInclusions.filter((entry) => entry.effective).length
+          : Math.max(0, (prevCounts.sharedSkills ?? 0) - (created.unlinkedLibrary ? 1 : 0))
+        return {
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+          ...(nextInclusions
+            ? { skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: nextInclusions } }
+            : {}),
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: {
+              ...prevCounts,
+              knowledge: nextList.length + includedSharedCount,
+              sharedSkills: includedSharedCount,
+            },
+          },
+        }
+      })
       void get().loadBotKnowledge(botId, { force: true })
       void get().loadBotAttachments(botId, { force: true })
       void get().loadBotSkillInclusions(botId, { force: true })

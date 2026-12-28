@@ -327,16 +327,32 @@ export async function scanExternalSkillBundle(options: {
   const id = makeExternalSkillId(options.sourceId, options.relativePath)
   const skillMdPath = path.join(options.folderPath, EXTERNAL_SKILL_MD_FILENAME)
 
+  const bundleRootReal = await fs.realpath(options.folderPath).catch(() => path.resolve(options.folderPath))
   let skillMdRawBytes: Buffer | null = null
   let readError: string | null = null
   try {
-    const st = await fs.stat(skillMdPath)
-    if (!st.isFile()) {
-      readError = 'SKILL.md is not a regular file.'
-    } else if (st.size > EXTERNAL_SKILL_MAX_SKILL_MD_BYTES) {
-      readError = `SKILL.md exceeds maximum supported size (${EXTERNAL_SKILL_MAX_SKILL_MD_BYTES} bytes).`
+    const lst = await fs.lstat(skillMdPath)
+    let targetReal = skillMdPath
+    if (lst.isSymbolicLink()) {
+      targetReal = await fs.realpath(skillMdPath)
+      if (!isRealPathInsideRoot(bundleRootReal, targetReal, false)) {
+        readError = 'SKILL.md is a symlink resolving outside the skill folder and is blocked.'
+      }
     } else {
-      skillMdRawBytes = await fs.readFile(skillMdPath)
+      targetReal = await fs.realpath(skillMdPath).catch(() => skillMdPath)
+      if (!isRealPathInsideRoot(bundleRootReal, targetReal, false)) {
+        readError = 'SKILL.md resolves outside the skill folder and is blocked.'
+      }
+    }
+    if (!readError) {
+      const st = await fs.stat(targetReal)
+      if (!st.isFile()) {
+        readError = 'SKILL.md is not a regular file.'
+      } else if (st.size > EXTERNAL_SKILL_MAX_SKILL_MD_BYTES) {
+        readError = `SKILL.md exceeds maximum supported size (${EXTERNAL_SKILL_MAX_SKILL_MD_BYTES} bytes).`
+      } else {
+        skillMdRawBytes = await fs.readFile(targetReal)
+      }
     }
   } catch (error) {
     readError = `Could not read SKILL.md: ${error instanceof Error ? error.message : String(error)}`
@@ -359,7 +375,6 @@ export async function scanExternalSkillBundle(options: {
     .update(skillMdRawBytes ?? Buffer.from(parsed.validationError ?? '', 'utf8'))
     .digest('hex')
 
-  const bundleRootReal = await fs.realpath(options.folderPath).catch(() => path.resolve(options.folderPath))
   const manifest: ExternalSkillFileEntry[] = []
   let manifestTruncated = false
   let skippedSymlinks = 0

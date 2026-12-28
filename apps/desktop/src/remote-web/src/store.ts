@@ -709,9 +709,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             workflowRunDetailsByKey: {},
           })
           void get().hydrate()
+          if (get().skillLibraryOpen) {
+            void get().loadSkillLibrary({ force: true })
+          }
           const activeId = get().activeBotId
           if (activeId) {
             void get().openBot(activeId, { pushHistory: false })
+            void get().loadBotSkillInclusions(activeId, { force: true })
           }
         }
       },
@@ -759,6 +763,34 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             let botModelsCloned = false
             let botReasoningEfforts = state.botReasoningEfforts
             let botEffortsCloned = false
+            const liveBotIds = new Set(data.bots.map((bot) => bot.id))
+            const removedBotIds = state.bots.filter((bot) => !liveBotIds.has(bot.id)).map((bot) => bot.id)
+            let skillInclusionsByBot = state.skillInclusionsByBot
+            let skillInclusionsLoadedByBot = state.skillInclusionsLoadedByBot
+            let skillInclusionsLoadingByBot = state.skillInclusionsLoadingByBot
+            let skillInclusionsErrorByBot = state.skillInclusionsErrorByBot
+            let prunedRemovedInclusions = false
+            for (const removedId of removedBotIds) {
+              if (
+                removedId in skillInclusionsByBot ||
+                removedId in skillInclusionsLoadedByBot ||
+                removedId in skillInclusionsLoadingByBot ||
+                removedId in skillInclusionsErrorByBot
+              ) {
+                if (!prunedRemovedInclusions) {
+                  skillInclusionsByBot = { ...state.skillInclusionsByBot }
+                  skillInclusionsLoadedByBot = { ...state.skillInclusionsLoadedByBot }
+                  skillInclusionsLoadingByBot = { ...state.skillInclusionsLoadingByBot }
+                  skillInclusionsErrorByBot = { ...state.skillInclusionsErrorByBot }
+                  prunedRemovedInclusions = true
+                }
+                delete skillInclusionsByBot[removedId]
+                delete skillInclusionsLoadedByBot[removedId]
+                delete skillInclusionsLoadingByBot[removedId]
+                delete skillInclusionsErrorByBot[removedId]
+                inflightSkillInclusions.delete(removedId)
+              }
+            }
             for (const bot of data.bots) {
               if (bot.id in botModels) {
                 const prevModel = botModels[bot.id]
@@ -812,6 +844,14 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               loaded: true,
               ...(botModelsCloned ? { botModels } : {}),
               ...(botEffortsCloned ? { botReasoningEfforts } : {}),
+              ...(prunedRemovedInclusions
+                ? {
+                    skillInclusionsByBot,
+                    skillInclusionsLoadedByBot,
+                    skillInclusionsLoadingByBot,
+                    skillInclusionsErrorByBot,
+                  }
+                : {}),
               activeBotId: activeExists ? state.activeBotId : null,
             }
           })
@@ -885,7 +925,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             const prevCounts = state.countsByBot[data.botId] ?? EMPTY_COUNTS
             const sharedCount = state.skillInclusionsLoadedByBot[data.botId]
               ? (state.skillInclusionsByBot[data.botId] ?? []).filter((e) => e.effective).length
-              : 0
+              : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [data.botId]: data.items },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [data.botId]: true },
@@ -893,7 +933,11 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [data.botId]: null },
               countsByBot: {
                 ...state.countsByBot,
-                [data.botId]: { ...prevCounts, knowledge: data.items.length + sharedCount },
+                [data.botId]: {
+                  ...prevCounts,
+                  knowledge: data.items.length + sharedCount,
+                  sharedSkills: sharedCount,
+                },
               },
             }
           })
@@ -914,7 +958,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           if (
             state.activeBotId &&
             !botsToRefresh.includes(state.activeBotId) &&
-            state.skillInclusionsLoadedByBot[state.activeBotId]
+            (affected.size === 0 || affected.has(state.activeBotId))
           ) {
             botsToRefresh.push(state.activeBotId)
           }
@@ -1718,6 +1762,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       paginationGeneration.delete(botId)
       inflightAttachments.delete(botId)
       inflightKnowledge.delete(botId)
+      inflightSkillInclusions.delete(botId)
       inflightPins.delete(botId)
       inflightRoutines.delete(botId)
       inflightWorkflows.delete(botId)
@@ -1746,6 +1791,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
         const knowledgeLoadingByBot = { ...state.knowledgeLoadingByBot }
         const knowledgeErrorByBot = { ...state.knowledgeErrorByBot }
+        const skillInclusionsByBot = { ...state.skillInclusionsByBot }
+        const skillInclusionsLoadedByBot = { ...state.skillInclusionsLoadedByBot }
+        const skillInclusionsLoadingByBot = { ...state.skillInclusionsLoadingByBot }
+        const skillInclusionsErrorByBot = { ...state.skillInclusionsErrorByBot }
         const pinsByBot = { ...state.pinsByBot }
         const pinsLoadedByBot = { ...state.pinsLoadedByBot }
         const pinsLoadingByBot = { ...state.pinsLoadingByBot }
@@ -1778,6 +1827,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         delete knowledgeLoadedByBot[botId]
         delete knowledgeLoadingByBot[botId]
         delete knowledgeErrorByBot[botId]
+        delete skillInclusionsByBot[botId]
+        delete skillInclusionsLoadedByBot[botId]
+        delete skillInclusionsLoadingByBot[botId]
+        delete skillInclusionsErrorByBot[botId]
         delete pinsByBot[botId]
         delete pinsLoadedByBot[botId]
         delete pinsLoadingByBot[botId]
@@ -1812,6 +1865,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           knowledgeLoadedByBot,
           knowledgeLoadingByBot,
           knowledgeErrorByBot,
+          skillInclusionsByBot,
+          skillInclusionsLoadedByBot,
+          skillInclusionsLoadingByBot,
+          skillInclusionsErrorByBot,
           pinsByBot,
           pinsLoadedByBot,
           pinsLoadingByBot,
@@ -2078,7 +2135,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const sharedCount = state.skillInclusionsLoadedByBot[botId]
               ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
-              : 0
+              : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
@@ -2086,7 +2143,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: items.length + sharedCount },
+                [botId]: { ...prevCounts, knowledge: items.length + sharedCount, sharedSkills: sharedCount },
               },
             }
           })
@@ -2117,13 +2174,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const sharedCount = state.skillInclusionsLoadedByBot[botId]
           ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
-          : 0
+          : (prevCounts.sharedSkills ?? 0)
         return {
           knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
           knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
           countsByBot: {
             ...state.countsByBot,
-            [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount },
+            [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount, sharedSkills: sharedCount },
           },
         }
       })
@@ -2135,16 +2192,17 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const res = await remoteApi.deleteKnowledge(botId, id)
         if (res.deleted) {
           set((state) => {
-            const nextList = (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id)
+            const existing = state.knowledgeByBot[botId] ?? []
+            const nextList = existing.filter((item) => item.id !== id)
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const sharedCount = state.skillInclusionsLoadedByBot[botId]
               ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
-              : 0
+              : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount },
+                [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount, sharedSkills: sharedCount },
               },
             }
           })
@@ -2221,21 +2279,17 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const localCount = state.knowledgeLoadedByBot[botId]
               ? (state.knowledgeByBot[botId] ?? []).length
-              : null
+              : Math.max(0, prevCounts.knowledge - (prevCounts.sharedSkills ?? 0))
             const sharedCount = items.filter((e) => e.effective).length
             return {
               skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: items },
               skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
               skillInclusionsLoadingByBot: { ...state.skillInclusionsLoadingByBot, [botId]: false },
               skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
-              ...(localCount !== null
-                ? {
-                    countsByBot: {
-                      ...state.countsByBot,
-                      [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
-                    },
-                  }
-                : {}),
+              countsByBot: {
+                ...state.countsByBot,
+                [botId]: { ...prevCounts, knowledge: localCount + sharedCount, sharedSkills: sharedCount },
+              },
             }
           })
           return items
@@ -2263,20 +2317,16 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const localCount = state.knowledgeLoadedByBot[botId]
           ? (state.knowledgeByBot[botId] ?? []).length
-          : null
+          : Math.max(0, prevCounts.knowledge - (prevCounts.sharedSkills ?? 0))
         const sharedCount = items.filter((e) => e.effective).length
         return {
           skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: items },
           skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
           skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
-          ...(localCount !== null
-            ? {
-                countsByBot: {
-                  ...state.countsByBot,
-                  [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
-                },
-              }
-            : {}),
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: { ...prevCounts, knowledge: localCount + sharedCount, sharedSkills: sharedCount },
+          },
         }
       })
       if (get().skillLibraryLoaded) {
@@ -2312,6 +2362,38 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
 
     duplicateLibrarySkillToBot: async (botId, librarySkillId, options) => {
       const result = await remoteApi.duplicateLibrarySkillToBot(botId, librarySkillId, options)
+      set((state) => {
+        const existing = state.knowledgeByBot[botId] ?? []
+        const nextList = [result.skill, ...existing.filter((item) => item.id !== result.skill.id)]
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const nextInclusions = state.skillInclusionsLoadedByBot[botId]
+          ? (state.skillInclusionsByBot[botId] ?? []).map((entry) =>
+              result.unlinkedLibrary &&
+              entry.source === 'library' &&
+              entry.id === String(librarySkillId)
+                ? { ...entry, effective: false, includedViaAllBots: false }
+                : entry,
+            )
+          : undefined
+        const sharedCount = nextInclusions
+          ? nextInclusions.filter((e) => e.effective).length
+          : Math.max(0, (prevCounts.sharedSkills ?? 0) - (result.unlinkedLibrary ? 1 : 0))
+        return {
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+          ...(nextInclusions
+            ? { skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: nextInclusions } }
+            : {}),
+          countsByBot: {
+            ...state.countsByBot,
+            [botId]: {
+              ...prevCounts,
+              knowledge: nextList.length + sharedCount,
+              sharedSkills: sharedCount,
+            },
+          },
+        }
+      })
       void get().loadBotKnowledge(botId, { force: true })
       void get().loadBotAttachments(botId, { force: true })
       void get().loadBotSkillInclusions(botId, { force: true })

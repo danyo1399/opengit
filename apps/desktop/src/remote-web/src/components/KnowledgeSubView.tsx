@@ -643,16 +643,16 @@ export function KnowledgeSubView({
   }
 
   const requestRemoveSharedFromBot = (entry: BotSkillInclusionItem) => {
-    const isInherited = entry.includedViaAllBots
-    const nextMode: BotSkillInclusionMode = isInherited ? 'exclude' : 'inherit'
+    const requiresOptOut = entry.includeInAllBots
+    const nextMode: BotSkillInclusionMode = requiresOptOut ? 'exclude' : 'inherit'
     setConfirmState({
-      title: isInherited
+      title: requiresOptOut
         ? `Opt out of "${entry.name ?? entry.relativePath}" for ${bot.name}?`
         : `Remove "${entry.name ?? entry.relativePath}" from ${bot.name}?`,
-      description: isInherited
+      description: requiresOptOut
         ? 'This opts out only this bot from the "Include in all bots" skill. The library skill itself is NOT deleted and remains available to other bots.'
         : 'This unlinks the skill from this bot only. The skill remains in the profile Skill Library and is NOT deleted.',
-      confirmLabel: isInherited ? 'Opt out' : 'Remove from bot',
+      confirmLabel: requiresOptOut ? 'Opt out' : 'Remove from bot',
       danger: true,
       onConfirm: async () => {
         await executeSetInclusion(entry, nextMode)
@@ -724,7 +724,7 @@ export function KnowledgeSubView({
               onClick={() => requestRemoveSharedFromBot(selectedSharedEntry)}
             >
               <Unlink className="rw-icon" aria-hidden />
-              <span>{selectedSharedEntry.includedViaAllBots ? 'Opt out' : 'Remove'}</span>
+              <span>{selectedSharedEntry.includeInAllBots ? 'Opt out' : 'Remove'}</span>
             </button>
           </div>
         </div>
@@ -862,6 +862,7 @@ export function KnowledgeSubView({
             <button
               type="button"
               className="rw-btn rw-btn--sm"
+              disabled={degraded}
               data-testid="bot-skill-detail-edit"
               onClick={() => setEditing({ mode: 'edit', skill: selectedLocalSkill })}
             >
@@ -872,6 +873,7 @@ export function KnowledgeSubView({
               type="button"
               className="rw-icon-btn rw-icon-btn--danger"
               aria-label="Remove skill"
+              disabled={degraded}
               data-testid="bot-skill-detail-remove"
               onClick={() => onRequestDelete(selectedLocalSkill)}
             >
@@ -937,6 +939,7 @@ export function KnowledgeSubView({
           <button
             type="button"
             className="rw-btn rw-btn--primary rw-btn--sm"
+            disabled={degraded}
             data-testid="bot-knowledge-new-skill"
             onClick={() => setEditing({ mode: 'new' })}
           >
@@ -1116,8 +1119,8 @@ export function KnowledgeSubView({
                           <button
                             type="button"
                             className="rw-icon-btn rw-icon-btn--danger"
-                            aria-label={isAllBots ? 'Opt out for this bot' : 'Remove from bot'}
-                            title={isAllBots ? 'Opt out for this bot' : 'Remove from bot'}
+                            aria-label={entry.includeInAllBots ? 'Opt out for this bot' : 'Remove from bot'}
+                            title={entry.includeInAllBots ? 'Opt out for this bot' : 'Remove from bot'}
                             disabled={degraded}
                             data-testid="bot-knowledge-shared-remove"
                             onClick={() => requestRemoveSharedFromBot(entry)}
@@ -1357,7 +1360,7 @@ export function KnowledgeSubView({
                                   className="rw-btn rw-btn--sm"
                                   disabled={busy || degraded}
                                   data-testid="bot-library-opt-out-btn"
-                                  onClick={() => handleSetInclusion(entry, 'exclude')}
+                                  onClick={() => requestRemoveSharedFromBot(entry)}
                                 >
                                   Opt out
                                 </button>
@@ -1373,15 +1376,28 @@ export function KnowledgeSubView({
                                 Remove
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                className="rw-btn rw-btn--primary rw-btn--sm"
-                                disabled={busy || degraded || unavailable}
-                                data-testid="bot-library-include-btn"
-                                onClick={() => handleSetInclusion(entry, 'include')}
-                              >
-                                Include
-                              </button>
+                              <>
+                                {entry.mode === 'exclude' && (
+                                  <button
+                                    type="button"
+                                    className="rw-btn rw-btn--sm"
+                                    disabled={busy || degraded}
+                                    data-testid="bot-library-reset-inherit"
+                                    onClick={() => handleSetInclusion(entry, 'inherit')}
+                                  >
+                                    Inherit
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="rw-btn rw-btn--primary rw-btn--sm"
+                                  disabled={busy || degraded || unavailable}
+                                  data-testid="bot-library-include-btn"
+                                  onClick={() => handleSetInclusion(entry, 'include')}
+                                >
+                                  Include
+                                </button>
+                              </>
                             )}
                           </div>
                         </li>

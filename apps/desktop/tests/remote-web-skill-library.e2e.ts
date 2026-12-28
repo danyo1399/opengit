@@ -171,13 +171,27 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
       await inheritedRow.filter({ hasText: 'rw-checklist' }).waitFor({ timeout: 10_000 })
       await inheritedRow.getByTestId('bot-knowledge-all-bots-badge').filter({ hasText: 'Included via all bots' }).waitFor()
 
-      // Opt out RW Alpha.
+      // Opt out RW Alpha (confirming opt-out dialog).
       const pickerLibRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
       await pickerLibRow.getByTestId('bot-library-opt-out-btn').click()
+      const optOutDialog = page.getByRole('dialog').filter({ hasText: /Opt out of "rw-checklist"/i })
+      await optOutDialog.waitFor()
+      await optOutDialog.getByRole('button', { name: 'Opt out' }).click()
       await pickerLibRow.filter({ hasText: 'Opted out' }).waitFor({ timeout: 10_000 })
       await vi.waitFor(async () => {
         expect(await inheritedRow.count()).toBe(0)
       })
+
+      // Include external skill rw-ext-bundle on RW Alpha (accepting trust confirmation dialog).
+      const pickerExtRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="external"]')
+      await pickerExtRow.getByTestId('bot-library-include-btn').click()
+      const trustDialog = page.getByRole('dialog').filter({ hasText: /OS user permissions/i })
+      await trustDialog.waitFor()
+      await trustDialog.getByRole('button', { name: 'Include skill' }).click()
+      await page
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="external"]')
+        .filter({ hasText: 'rw-ext-bundle' })
+        .waitFor({ timeout: 10_000 })
 
       // Copy local skill alpha-local to Skill Library.
       await page
@@ -185,10 +199,34 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
         .getByTestId('bot-knowledge-copy-to-library')
         .click()
 
-      // Open Skill Library via Manage Library button and verify alpha-local is listed & delete rw-checklist with impact count.
+      // Switch to RW Beta -> Knowledge -> Duplicate rw-checklist to bot (Issue 9 race check: opens local detail immediately!).
+      await page.locator('[data-testid="bot-row"]', { hasText: 'RW Beta' }).locator('.rw-bot-row__btn').click()
+      await page.getByTestId('bot-chat-title').filter({ hasText: 'RW Beta' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('bot-knowledge-toggle').click()
+      await page
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+        .filter({ hasText: 'rw-checklist' })
+        .getByTestId('bot-knowledge-open-shared')
+        .click()
+      await page.getByTestId('bot-shared-skill-detail').waitFor()
+      await page.getByTestId('bot-shared-skill-duplicate').click()
+      await page.getByTestId('bot-skill-detail-name').filter({ hasText: 'rw-checklist' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('bot-skill-detail-back').click()
+
+      // Open Skill Library via Manage Library button and verify alpha-local is listed.
       await page.getByTestId('bot-knowledge-open-library').click()
       await page.getByTestId('skill-library-list').filter({ hasText: 'alpha-local' }).waitFor({ timeout: 10_000 })
 
+      // Live SSE update: mutate Skill Library directly on backend and verify UI updates live via bots:skill-library SSE!
+      await botsSvc.api.saveLibrarySkill({
+        name: 'sse-live-skill',
+        description: 'Pushed from backend over SSE',
+        content: '# SSE Live',
+      })
+      await page.getByTestId('skill-library-list').filter({ hasText: 'sse-live-skill' }).waitFor({ timeout: 10_000 })
+
+      // Delete rw-checklist (RW Alpha opted out and RW Beta duplicated/unlinked -> 0 bots, or include on RW Beta via SSE first).
+      await botsSvc.api.setBotSkillInclusion(botAlpha.id, { source: 'library', id: '1' }, 'include')
       await page
         .locator('[data-testid="skill-library-item"]', { hasText: 'rw-checklist' })
         .getByTestId('skill-library-open')

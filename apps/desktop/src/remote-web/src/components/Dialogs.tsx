@@ -755,12 +755,16 @@ export function ConfirmDialog({
 }) {
   useEscapeClose(onClose)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
   const handleConfirm = async () => {
     setBusy(true)
+    setError(null)
     try {
       await onConfirm()
       onClose()
+    } catch (cause) {
+      setError(remoteErrorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -778,6 +782,11 @@ export function ConfirmDialog({
         <div className="rw-sheet__body">
           <p className="rw-sheet__desc">{description}</p>
           {body}
+          {error && (
+            <div className="rw-form-error" role="alert" data-testid="confirm-error">
+              {error}
+            </div>
+          )}
         </div>
         <div className="rw-sheet__foot">
           <button type="button" className="rw-btn" disabled={busy} data-testid="confirm-cancel" onClick={onClose}>

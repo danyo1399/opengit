@@ -62,6 +62,7 @@ import {
   normalizeRemoteWebPort,
   sanitizeAttachmentForWeb,
   sanitizeBotChannelLiveEventForWeb,
+  sanitizeBotSkillInclusionForRemoteWeb,
   sanitizeBotSummaryForWeb,
   sanitizeChatEventForWeb,
   sanitizeDegradedInfoForWeb,
@@ -69,12 +70,14 @@ import {
   sanitizeExternalSkillForRemoteWeb,
   sanitizeExternalSourceForRemoteWeb,
   sanitizeLibraryAttachmentForRemoteWeb,
+  sanitizeManagedSkillForRemoteWeb,
   sanitizeMcpServersForWeb,
   sanitizeTranscriptForWeb,
   sanitizeTranscriptPageForWeb,
   sanitizeWorkflowDetailForWeb,
   sanitizeWorkflowRunDetailForWeb,
   sanitizeWorkflowSummaryForWeb,
+  stripLocalPathsFromText,
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebGenerateKeyResult,
@@ -231,6 +234,7 @@ type OptionalRemoteBotsApiMethods =
   | 'newConversation'
   | 'listSkillLibrary'
   | 'getLibrarySkillDetail'
+  | 'getLibraryAttachment'
   | 'saveLibrarySkill'
   | 'setLibrarySkillIncludeInAllBots'
   | 'getLibrarySkillDeleteImpact'
@@ -1592,6 +1596,14 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       return
     }
 
+    const decodePathSegment = (rawSegment: string, label: string): string => {
+      try {
+        return decodeURIComponent(rawSegment)
+      } catch {
+        throw new HttpError(400, `Invalid ${label}.`)
+      }
+    }
+
     // 5b. Profile Skill Library & External Sources: /api/skill-library[/...]
     const allSegments = pathname.split('/').filter(Boolean)
     if (allSegments[0] === 'api' && allSegments[1] === 'skill-library') {
@@ -1617,10 +1629,15 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           ...(sourceId?.trim() ? { sourceId } : {}),
         })
         const sanitized: RemoteWebSkillLibraryListResponse = {
-          managed: raw.managed,
+          managed: raw.managed.map(sanitizeManagedSkillForRemoteWeb),
           external: raw.external.map(sanitizeExternalSkillForRemoteWeb),
           sources: raw.sources.map(sanitizeExternalSourceForRemoteWeb),
-          ...(raw.degraded ? { degraded: true, degradedMessage: raw.degradedMessage ?? null } : {}),
+          ...(raw.degraded
+            ? {
+                degraded: true,
+                degradedMessage: raw.degradedMessage ? stripLocalPathsFromText(raw.degradedMessage) : null,
+              }
+            : {}),
         }
         sendJson(res, 200, sanitized, responseHeaders)
         return
@@ -1734,7 +1751,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
           return
         }
-        const uploadId = allSegments[3]
+        const uploadId = decodePathSegment(allSegments[3], 'upload ID')
         const entry = stagedUploads.get(uploadId)
         if (entry && entry.sessionId === session.id && entry.botId === SKILL_LIB_UPLOAD_SCOPE) {
           await removeStagedUpload(uploadId)
@@ -1779,20 +1796,23 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           : []
         const staged =
           addUploadIds.length > 0 ? consumeStagedUploads(session.id, SKILL_LIB_UPLOAD_SCOPE, addUploadIds) : null
-        try {
-          const result = await options.bots.saveLibrarySkill({
-            ...(id !== undefined ? { id } : {}),
-            name: name.trim(),
-            description: descResult.description,
-            content: content.trim(),
-            ...(includeInAllBots !== undefined ? { includeInAllBots } : {}),
-            ...(staged ? { addAttachments: staged.attachments } : {}),
-            ...(removeAttachmentIds.length > 0 ? { removeAttachmentIds } : {}),
-          })
-          sendJson(res, 200, result, responseHeaders)
-        } finally {
-          await staged?.cleanup()
-        }
+        // Only remove staged uploads after saveLibrarySkill succeeds so users can fix validation/collision errors and retry.
+        const result = await options.bots.saveLibrarySkill({
+          ...(id !== undefined ? { id } : {}),
+          name: name.trim(),
+          description: descResult.description,
+          content: content.trim(),
+          ...(includeInAllBots !== undefined ? { includeInAllBots } : {}),
+          ...(staged ? { addAttachments: staged.attachments } : {}),
+          ...(removeAttachmentIds.length > 0 ? { removeAttachmentIds } : {}),
+        })
+        await staged?.cleanup()
+        sendJson(
+          res,
+          200,
+          { ...result, skill: sanitizeManagedSkillForRemoteWeb(result.skill) },
+          responseHeaders,
+        )
         return
       }
 
@@ -1834,14 +1854,14 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         if (!options.bots.getLibrarySkillDetail) throw new HttpError(501, 'Skill Library is unavailable.')
         const src = allSegments[3]
         if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
-        const skillId = decodeURIComponent(allSegments[4])
+        const skillId = decodePathSegment(allSegments[4], 'skill ID')
         const detail = await options.bots.getLibrarySkillDetail({ source: src, id: skillId })
         if (!detail) throw new HttpError(404, 'Skill not found.')
         const sanitized: RemoteWebSkillLibraryDetailResponse =
           detail.source === 'library'
             ? {
                 source: 'library',
-                skill: detail.skill,
+                skill: sanitizeManagedSkillForRemoteWeb(detail.skill),
                 attachments: detail.attachments.map(sanitizeLibraryAttachmentForRemoteWeb),
                 bots: detail.bots,
               }
@@ -1867,7 +1887,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         if (!options.bots.setLibrarySkillIncludeInAllBots) throw new HttpError(501, 'Skill Library is unavailable.')
         const src = allSegments[3]
         if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
-        const skillId = decodeURIComponent(allSegments[4])
+        const skillId = decodePathSegment(allSegments[4], 'skill ID')
         const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
         if (!isPlainObject(body) || typeof body.includeInAllBots !== 'boolean') {
           throw new HttpError(400, 'includeInAllBots (boolean) is required.')
@@ -1886,14 +1906,13 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD' })
           return
         }
-        if (!options.bots.listSkillLibrary || !options.bots.getLibrarySkillDetail) {
+        if (!options.bots.getLibraryAttachment && (!options.bots.listSkillLibrary || !options.bots.getLibrarySkillDetail)) {
           throw new HttpError(501, 'Skill Library is unavailable.')
         }
-        const attachmentId = decodeURIComponent(allSegments[3])
+        const attachmentId = decodePathSegment(allSegments[3], 'attachment ID')
         if (!attachmentId || attachmentId.includes('/') || attachmentId.includes('\\') || attachmentId.includes('..')) {
           throw new HttpError(400, 'Invalid attachment ID.')
         }
-        const libList = await options.bots.listSkillLibrary({ kind: 'managed' })
         let foundAtt:
           | {
               id: string
@@ -1904,31 +1923,53 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
               kind: string
             }
           | null = null
-        for (const m of libList.managed) {
-          const det = await options.bots.getLibrarySkillDetail({ source: 'library', id: String(m.id) })
-          if (det && det.source === 'library') {
-            const hit = det.attachments.find((a) => a.id === attachmentId)
-            if (hit) {
-              foundAtt = hit
-              break
+        if (options.bots.getLibraryAttachment) {
+          foundAtt = await options.bots.getLibraryAttachment(attachmentId)
+        } else if (options.bots.listSkillLibrary && options.bots.getLibrarySkillDetail) {
+          const libList = await options.bots.listSkillLibrary({ kind: 'managed' })
+          for (const m of libList.managed) {
+            const det = await options.bots.getLibrarySkillDetail({ source: 'library', id: String(m.id) })
+            if (det && det.source === 'library') {
+              const hit = det.attachments.find((a) => a.id === attachmentId)
+              if (hit) {
+                foundAtt = hit
+                break
+              }
             }
           }
         }
         if (!foundAtt) throw new HttpError(404, 'Library attachment not found.')
         const expectedDir = await fs.realpath(profileSkillAttachmentsDir(options.dataDir())).catch(() => null)
+        if (!expectedDir) throw new HttpError(403, 'Attachment path is not permitted.')
         const wantThumb = searchParams.get('thumbnail') === '1' || searchParams.get('thumbnail') === 'true'
-        const candidatePath = wantThumb && foundAtt.thumbnailPath ? foundAtt.thumbnailPath : foundAtt.storedPath
-        const realTarget = await fs.realpath(candidatePath).catch(() => null)
-        if (!realTarget || !expectedDir || !isInsideRealDir(expectedDir, realTarget)) {
-          throw new HttpError(403, 'Attachment path is not permitted.')
+        let servingThumbnail = false
+        let realTarget: string | null = null
+        if (wantThumb && foundAtt.thumbnailPath) {
+          const thumbReal = await fs.realpath(foundAtt.thumbnailPath).catch(() => null)
+          if (thumbReal && isInsideRealDir(expectedDir, thumbReal)) {
+            const thumbStat = await fs.stat(thumbReal).catch(() => null)
+            if (thumbStat?.isFile()) {
+              realTarget = thumbReal
+              servingThumbnail = true
+            }
+          }
+        }
+        if (!realTarget) {
+          const storedReal = await fs.realpath(foundAtt.storedPath).catch(() => null)
+          if (!storedReal || !isInsideRealDir(expectedDir, storedReal)) {
+            throw new HttpError(403, 'Attachment path is not permitted.')
+          }
+          realTarget = storedReal
         }
         const stat = await fs.stat(realTarget).catch(() => null)
         if (!stat || !stat.isFile()) throw new HttpError(404, 'Attachment file not found.')
         const forceDownload = searchParams.get('download') === '1' || searchParams.get('download') === 'true'
-        const normalizedMime = (foundAtt.mimeType || inferMimeTypeFromName(foundAtt.originalName))
-          .trim()
-          .toLowerCase()
-          .split(';')[0] ?? 'application/octet-stream'
+        const normalizedMime = servingThumbnail
+          ? inferMimeTypeFromName(realTarget, 'image/jpeg').trim().toLowerCase().split(';')[0] ?? 'image/jpeg'
+          : (foundAtt.mimeType || inferMimeTypeFromName(foundAtt.originalName))
+              .trim()
+              .toLowerCase()
+              .split(';')[0] ?? 'application/octet-stream'
         const canInline = !forceDownload && SAFE_INLINE_IMAGE_MIMES.has(normalizedMime)
         const safeContentType = canInline
           ? normalizedMime
@@ -1990,7 +2031,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             return
           }
           if (!options.bots.setExternalSkillSourceEnabled) throw new HttpError(501, 'Skill Library is unavailable.')
-          const sourceId = decodeURIComponent(allSegments[3])
+          const sourceId = decodePathSegment(allSegments[3], 'source ID')
           const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
           if (!isPlainObject(body) || typeof body.enabled !== 'boolean') {
             throw new HttpError(400, 'enabled (boolean) is required.')
@@ -2005,7 +2046,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             return
           }
           if (!options.bots.removeExternalSkillSource) throw new HttpError(501, 'Skill Library is unavailable.')
-          const sourceId = decodeURIComponent(allSegments[3])
+          const sourceId = decodePathSegment(allSegments[3], 'source ID')
           const removed = await options.bots.removeExternalSkillSource(sourceId)
           sendJson(res, 200, { removed }, responseHeaders)
           return
@@ -2895,7 +2936,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           }
           if (!options.bots.listBotSkillInclusions) throw new HttpError(501, 'Skill Library is unavailable.')
           const items = await options.bots.listBotSkillInclusions(botId)
-          sendJson(res, 200, { items }, responseHeaders)
+          sendJson(res, 200, { items: items.map(sanitizeBotSkillInclusionForRemoteWeb) }, responseHeaders)
           return
         }
         if (segments.length === 6) {
@@ -2906,7 +2947,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           if (!options.bots.setBotSkillInclusion) throw new HttpError(501, 'Skill Library is unavailable.')
           const src = segments[4]
           if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
-          const refId = decodeURIComponent(segments[5])
+          const refId = decodePathSegment(segments[5], 'skill ID')
           const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
           if (!isPlainObject(body) || !isValidBotSkillInclusionMode(body.mode)) {
             throw new HttpError(400, 'mode must be "inherit", "include", or "exclude".')
@@ -2916,7 +2957,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             { source: src as SharedSkillSourceKind, id: refId },
             body.mode,
           )
-          sendJson(res, 200, { items }, responseHeaders)
+          sendJson(res, 200, { items: items.map(sanitizeBotSkillInclusionForRemoteWeb) }, responseHeaders)
           return
         }
       }

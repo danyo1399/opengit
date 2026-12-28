@@ -1340,6 +1340,10 @@ export function createBotToolSkillMetricsSubStore(
         for (const ext of extRows) {
           const refId = cleanStr(ext.id)
           if (!refId) continue
+          const sourceEnabled = num(ext.source_enabled) === 1
+          const extStatus = cleanStr(ext.status)
+          // Exclude disabled sources and invalid bundles from active saved counts (Issue #182 TR-14).
+          if (!sourceEnabled || extStatus === 'invalid') continue
           const incAll = num(ext.include_in_all_bots) === 1
           const effectiveForAny = botIdsToCheck.some((bid) => {
             const m = modeBySkillAndBot.get(`${refId}:${bid}`) ?? 'inherit'
@@ -1357,9 +1361,95 @@ export function createBotToolSkillMetricsSubStore(
             name: cleanStr(ext.name) || cleanStr(ext.relative_path) || refId,
             botId: null,
             botName: null,
-            missing: cleanStr(ext.status) === 'missing',
+            missing: extStatus === 'missing',
           })
         }
+      }
+    }
+
+    return map
+  }
+
+  /**
+   * Full profile existence map across all local, managed library, and external skills
+   * (unfiltered by bot inclusion) so historical metrics for still-existing but unlinked
+   * or disabled-source skills are never mislabeled as `deleted: true` and keep live names/status.
+   */
+  function loadAllExistingSkillsLookup(): Map<string, SavedSkillInfo> {
+    const map = new Map<string, SavedSkillInfo>()
+    const localRows = db
+      .prepare(
+        `SELECT k.id, k.bot_id, k.name, b.name AS bot_name
+         FROM bot_knowledge k
+         LEFT JOIN bots b ON b.id = k.bot_id
+         WHERE k.kind = 'skill'`,
+      )
+      .all()
+    for (const r of localRows) {
+      const id = num(r.id)
+      const botId = cleanStr(r.bot_id)
+      if (!id || !botId) continue
+      const targetKey = `id:${id}`
+      map.set(targetKey, {
+        targetKey,
+        skillSource: 'local',
+        skillRefId: null,
+        sourceLabel: null,
+        relativePath: null,
+        id,
+        name: cleanStr(r.name) || `skill-${id}`,
+        botId,
+        botName: cleanStr(r.bot_name) || botId,
+        missing: false,
+      })
+    }
+
+    const hasProfileSkills = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_skills'").get(),
+    )
+    if (hasProfileSkills) {
+      const libRows = db.prepare('SELECT id, name FROM profile_skills').all()
+      for (const lib of libRows) {
+        const refId = String(lib.id)
+        const targetKey = `library:${refId}`
+        map.set(targetKey, {
+          targetKey,
+          skillSource: 'library',
+          skillRefId: refId,
+          sourceLabel: 'Skill Library',
+          relativePath: null,
+          id: null,
+          name: cleanStr(lib.name) || `library:${refId}`,
+          botId: null,
+          botName: null,
+          missing: false,
+        })
+      }
+
+      const extRows = db
+        .prepare(
+          `SELECT e.id, e.name, e.relative_path, e.status,
+                  COALESCE(NULLIF(s.label, ''), e.source_id) AS source_label
+           FROM profile_external_skills e
+           LEFT JOIN profile_skill_sources s ON s.id = e.source_id`,
+        )
+        .all()
+      for (const ext of extRows) {
+        const refId = cleanStr(ext.id)
+        if (!refId) continue
+        const targetKey = `external:${refId}`
+        map.set(targetKey, {
+          targetKey,
+          skillSource: 'external',
+          skillRefId: refId,
+          sourceLabel: cleanStr(ext.source_label) || 'External',
+          relativePath: nullableStr(ext.relative_path),
+          id: null,
+          name: cleanStr(ext.name) || cleanStr(ext.relative_path) || refId,
+          botId: null,
+          botName: null,
+          missing: cleanStr(ext.status) === 'missing',
+        })
       }
     }
 
@@ -1379,6 +1469,7 @@ export function createBotToolSkillMetricsSubStore(
     const split = resolveTableRawSplit('bot_skill_usage_metrics', fromMs, toMs, rollupGran)
 
     const savedSkills = loadCurrentSavedSkills(filter.botIds)
+    const allExistingSkills = loadAllExistingSkillsLookup()
 
     interface ScriptAcc {
       scriptName: string
@@ -1504,7 +1595,7 @@ export function createBotToolSkillMetricsSubStore(
               : 'local'
       let acc = bySkill.get(canonicalKey)
       if (!acc) {
-        const current = savedSkills.get(canonicalKey)
+        const current = savedSkills.get(canonicalKey) ?? allExistingSkills.get(canonicalKey)
         acc = {
           targetKey: canonicalKey,
           skillSource: current?.skillSource ?? inferredSource,
@@ -1534,7 +1625,7 @@ export function createBotToolSkillMetricsSubStore(
           scripts: new Map(),
         }
         bySkill.set(canonicalKey, acc)
-      } else if (!savedSkills.has(canonicalKey) && snapshotName && sampleAt >= acc.skillNameUpdatedAt) {
+      } else if (!savedSkills.has(canonicalKey) && !allExistingSkills.has(canonicalKey) && snapshotName && sampleAt >= acc.skillNameUpdatedAt) {
         acc.skillName = snapshotName
         acc.skillNameUpdatedAt = sampleAt
         if (!acc.sourceLabel && sourceLabel) acc.sourceLabel = sourceLabel
@@ -1996,7 +2087,7 @@ export function createBotToolSkillMetricsSubStore(
     const toMs = Math.floor(filter.to)
     const rollupGran: 'hour' | 'day' = resolvedBucket === 'hour' ? 'hour' : 'day'
     const split = resolveTableRawSplit('bot_skill_usage_metrics', fromMs, toMs, rollupGran)
-    const savedSkills = loadCurrentSavedSkills(filter.botIds)
+    const allExistingSkills = loadAllExistingSkillsLookup()
 
     const buckets = new Map<
       number,
@@ -2070,9 +2161,9 @@ export function createBotToolSkillMetricsSubStore(
             : sample.skillId
               ? `id:${sample.skillId}`
               : sample.targetKey
-        if (lookupKey && savedSkills.has(lookupKey)) {
+        if (lookupKey && allExistingSkills.has(lookupKey)) {
           segKey = lookupKey
-          segLabel = savedSkills.get(lookupKey)!.name
+          segLabel = allExistingSkills.get(lookupKey)!.name
         } else {
           segKey = sample.targetKey || 'unknown'
           segLabel = sample.skillName || (sample.skillId ? `#${sample.skillId}` : 'Unresolved')

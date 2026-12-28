@@ -246,6 +246,19 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
       }
       await createBot('Bot Alpha')
       await createBot('Bot Beta')
+      await createBot('Bot Gamma')
+
+      // Helper to read a bot's AGENTS.md from userDataDir/bots/<id>/AGENTS.md
+      const findBotAgentsMd = async (botName: string): Promise<string> => {
+        const botsRoot = path.join(userDataDir, 'bots')
+        const dirs = await fs.readdir(botsRoot)
+        for (const d of dirs) {
+          const p = path.join(botsRoot, d, 'AGENTS.md')
+          const txt = await fs.readFile(p, 'utf8').catch(() => '')
+          if (txt.includes(`name: ${botName}`) || txt.includes(`name: "${botName}"`)) return txt
+        }
+        throw new Error(`AGENTS.md not found for ${botName}`)
+      }
 
       // Open Skill Library from Bots header.
       await page.getByTestId('bots-open-skill-library').click()
@@ -272,9 +285,22 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
       await page.getByTestId('skill-library-detail-name').filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
       await page.getByTestId('skill-library-detail-attachments').filter({ hasText: 'verify.mjs' }).waitFor()
 
-      // Enable "Include in all bots" on shared-release -> both Bot Alpha and Bot Beta inherit it.
+      // Enable "Include in all bots" on shared-release -> all 3 bots (Alpha, Beta, Gamma) inherit it.
       await page.getByTestId('skill-library-detail-include-all').click()
-      await page.getByTestId('skill-library-detail-counts').filter({ hasText: '2 included' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('skill-library-detail-counts').filter({ hasText: '3 included' }).waitFor({ timeout: 10_000 })
+
+      // Live edit propagation: edit shared-release description and verify multiple including bots' AGENTS.md update!
+      await page.getByTestId('skill-library-detail-edit').click()
+      await page.getByTestId('skill-library-description').fill('Shared release verification v2')
+      await page.getByTestId('skill-library-save').click()
+      await page
+        .getByTestId('skill-library-detail-description')
+        .filter({ hasText: 'Shared release verification v2' })
+        .waitFor({ timeout: 10_000 })
+      await vi.waitFor(async () => {
+        expect(await findBotAgentsMd('Bot Alpha')).toContain('Shared release verification v2')
+        expect(await findBotAgentsMd('Bot Gamma')).toContain('Shared release verification v2')
+      })
 
       // Go back to Bots list and open Bot Beta -> Knowledge -> verify "Included via all bots" badge & opt out!
       await page.getByTestId('skill-library-detail-back').click()
@@ -285,11 +311,15 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
 
       const sharedInBeta = page.locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
       await sharedInBeta.filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
+      await sharedInBeta.filter({ hasText: 'Shared release verification v2' }).waitFor({ timeout: 10_000 })
       await sharedInBeta.getByTestId('bot-knowledge-all-bots-badge').filter({ hasText: 'Included via all bots' }).waitFor()
 
-      // Opt out Bot Beta via the Library skills picker.
+      // Opt out Bot Beta via the Library skills picker (confirming opt-out dialog).
       const betaPickerRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
       await betaPickerRow.getByTestId('bot-library-opt-out-btn').click()
+      const optOutDialog = page.getByRole('dialog').filter({ hasText: /Opt out of "shared-release"/i })
+      await optOutDialog.waitFor()
+      await optOutDialog.getByRole('button', { name: 'Opt out' }).click()
       await betaPickerRow.filter({ hasText: 'Opted out' }).waitFor({ timeout: 10_000 })
       await vi.waitFor(async () => {
         expect(await sharedInBeta.count()).toBe(0)
@@ -347,25 +377,60 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
         .click()
       await page.getByTestId('bot-skill-copy-to-library').click()
 
-      // Open Skill Library, verify local-promoted exists, and delete shared-release with impact confirmation.
+      // Open Skill Library, verify local-promoted exists, enable Include in all bots on local-promoted
+      // (after opting out Bot Beta later, or opt out Bot Alpha already has local-promoted -> opt out Bot Beta on a fresh skill)
+      // and delete shared-release while Bot Gamma still effectively includes it (asserting non-zero affected bot count!).
       await page.getByTestId('bot-skill-detail-back').click()
       await page.getByTestId('bot-knowledge-open-library').click()
       await page.getByTestId('skill-library-list').filter({ hasText: 'local-promoted' }).waitFor({ timeout: 10_000 })
 
+      // Create a skill with Include in all bots on, then opt out Bot Beta so we verify opt-out persistence across restart!
+      await page.getByTestId('skill-library-new').click()
+      await page.getByTestId('skill-library-name').fill('persist-global')
+      await page.getByTestId('skill-library-description').fill('Persists opt-out across restart')
+      await page.getByTestId('skill-library-include-all-checkbox').check()
+      await page.getByTestId('skill-library-content').fill('# Persist Global')
+      await page.getByTestId('skill-library-save').click()
+      await page.getByTestId('skill-library-detail-name').filter({ hasText: 'persist-global' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('skill-library-detail-back').click()
+
+      // Delete shared-release: Bot Gamma still effectively includes it -> confirmation MUST state "1 bot" (Bot Gamma)!
       await page
         .locator('[data-testid="skill-library-item"]', { hasText: 'shared-release' })
         .getByTestId('skill-library-open')
         .click()
       await page.getByTestId('skill-library-detail-delete').click()
-      const deleteDialog = page.getByRole('dialog').filter({ hasText: /Delete library skill "shared-release"/i })
+      const deleteDialog = page
+        .getByRole('dialog')
+        .filter({ hasText: /Delete library skill "shared-release"/i })
       await deleteDialog.waitFor()
+      await expect(deleteDialog.innerText()).resolves.toMatch(/1 bot.*Bot Gamma/i)
       await deleteDialog.getByRole('button', { name: 'Delete library skill' }).click()
       await vi.waitFor(async () => {
         const text = await page.getByTestId('skill-library-list').innerText()
         expect(text).not.toContain('shared-release')
       }, { timeout: 10_000 })
 
-      // Restart app and verify local-promoted library skill & ext-deploy external source persist!
+      // Verify Bot Gamma's AGENTS.md no longer has shared-release, while Bot Alpha's duplicated local copy survived!
+      await vi.waitFor(async () => {
+        expect(await findBotAgentsMd('Bot Gamma')).not.toContain('shared-release')
+        expect(await findBotAgentsMd('Bot Alpha')).toContain('shared-release')
+      })
+
+      // Opt out Bot Beta from persist-global before restart.
+      await page.getByTestId('skill-library-back').click()
+      await page.locator('[data-testid="bot-row"]', { hasText: 'Bot Beta' }).click()
+      await page.getByTestId('bot-knowledge-toggle').click()
+      const betaPersistRow = page
+        .locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
+        .filter({ hasText: 'persist-global' })
+      await betaPersistRow.getByTestId('bot-library-opt-out-btn').click()
+      const optOutPersistDialog = page.getByRole('dialog').filter({ hasText: /Opt out of "persist-global"/i })
+      await optOutPersistDialog.waitFor()
+      await optOutPersistDialog.getByRole('button', { name: 'Opt out' }).click()
+      await betaPersistRow.filter({ hasText: 'Opted out' }).waitFor({ timeout: 10_000 })
+
+      // Restart app and verify library skills, external source, Bot Alpha's external inclusion, and Bot Beta's opt-out persist!
       await app.close()
       app = null
 
@@ -376,6 +441,26 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
       await p2.getByTestId('bots-open-skill-library').click()
       await p2.getByTestId('skill-library-list').filter({ hasText: 'local-promoted' }).waitFor({ timeout: 15_000 })
       await p2.getByTestId('skill-library-list').filter({ hasText: 'ext-deploy' }).waitFor({ timeout: 15_000 })
+
+      // Verify Bot Beta's opt-out persisted across restart!
+      await p2.getByTestId('skill-library-back').click()
+      await p2.locator('[data-testid="bot-row"]', { hasText: 'Bot Beta' }).click()
+      await p2.getByTestId('bot-knowledge-toggle').click()
+      await p2
+        .locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
+        .filter({ hasText: 'persist-global' })
+        .filter({ hasText: 'Opted out' })
+        .waitFor({ timeout: 15_000 })
+
+      // Verify Bot Alpha's external inclusion persisted across restart!
+      await p2.getByTestId('bot-knowledge-back').click()
+      await p2.getByTestId('bot-back').click()
+      await p2.locator('[data-testid="bot-row"]', { hasText: 'Bot Alpha' }).click()
+      await p2.getByTestId('bot-knowledge-toggle').click()
+      await p2
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="external"]')
+        .filter({ hasText: 'ext-deploy' })
+        .waitFor({ timeout: 15_000 })
     },
   )
 })

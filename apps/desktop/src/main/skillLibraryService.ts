@@ -96,6 +96,7 @@ export interface SkillLibraryService {
   startupInit(): Promise<void>
   listSkillLibrary(options?: SkillLibraryListOptions): Promise<SkillLibraryListResult>
   getLibrarySkillDetail(ref: { source: SharedSkillSourceKind; id: string }): Promise<SkillLibraryDetailResult | null>
+  getLibraryAttachment(attachmentId: string): ProfileSkillAttachmentRecord | null
   saveLibrarySkill(input: SaveLibrarySkillInput): Promise<SaveLibrarySkillResult>
   setLibrarySkillIncludeInAllBots(
     ref: { source: SharedSkillSourceKind; id: string },
@@ -272,18 +273,21 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
   async function rescanSourceInternal(
     sourceId: string,
     opts: { broadcast?: boolean } = {},
-  ): Promise<ExternalSkillSourceRescanResult> {
+  ): Promise<ExternalSkillSourceRescanResult & { uiAffectedBotIds: string[] }> {
     const existingPromise = inFlightSourceScans.get(sourceId)
-    if (existingPromise) return existingPromise
+    if (existingPromise) {
+      const res = await existingPromise
+      return { ...res, uiAffectedBotIds: res.metadataChangedBotIds }
+    }
 
-    const task = (async (): Promise<ExternalSkillSourceRescanResult> => {
+    const task = (async (): Promise<ExternalSkillSourceRescanResult & { uiAffectedBotIds: string[] }> => {
       const store = deps.tryEnsureDb()
       if (!store || closed) {
-        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [] }
+        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [], uiAffectedBotIds: [] }
       }
       const source = store.skillLibrary.getSource(sourceId)
       if (!source || !source.enabled) {
-        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [] }
+        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [], uiAffectedBotIds: [] }
       }
 
       const scanAt = deps.now()
@@ -294,12 +298,12 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       })
 
       if (closed) {
-        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [] }
+        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [], uiAffectedBotIds: [] }
       }
 
       const freshStore = deps.tryEnsureDb()
       if (!freshStore) {
-        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [] }
+        return { sourcesScanned: 0, added: 0, updated: 0, missing: 0, metadataChangedBotIds: [], uiAffectedBotIds: [] }
       }
 
       let added = 0
@@ -409,15 +413,15 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       if (metadataChangedBotIds.length > 0) {
         await deps.refreshBotsAgentsMd(metadataChangedBotIds)
       }
-      if (opts.broadcast && (anyChange || uiAffectedBots.size > 0)) {
-        const affectedForBroadcast = uniqueBotIds(uiAffectedBots)
-        for (const botId of affectedForBroadcast) {
+      const uiAffectedBotIds = uniqueBotIds(uiAffectedBots)
+      if (opts.broadcast && (anyChange || uiAffectedBotIds.length > 0)) {
+        for (const botId of uiAffectedBotIds) {
           deps.broadcastKnowledge(botId)
         }
         deps.broadcastSkillLibrary({
           reason: 'external-rescan',
           at: deps.now(),
-          ...(affectedForBroadcast.length > 0 ? { affectedBotIds: affectedForBroadcast } : {}),
+          ...(uiAffectedBotIds.length > 0 ? { affectedBotIds: uiAffectedBotIds } : {}),
         })
       }
 
@@ -427,6 +431,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         updated,
         missing,
         metadataChangedBotIds,
+        uiAffectedBotIds,
       }
     })()
 
@@ -601,6 +606,12 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         degraded: false,
         degradedMessage: null,
       }
+    },
+
+    getLibraryAttachment(attachmentId: string): ProfileSkillAttachmentRecord | null {
+      const store = deps.tryEnsureDb()
+      if (!store) return null
+      return store.skillLibrary.getProfileAttachment(attachmentId)
     },
 
     async getLibrarySkillDetail(ref) {
@@ -874,16 +885,18 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         } else {
           const row = store.skillLibrary.getExternalSkill(ref.id)
           if (!row) throw new Error(`External skill "${ref.id}" was not found.`)
-          const src = store.skillLibrary.getSource(row.sourceId)
-          if (!src || !src.enabled) {
-            throw new Error('Cannot enable Include in all bots while this external skill’s source is disabled.')
+          if (includeInAllBots) {
+            const src = store.skillLibrary.getSource(row.sourceId)
+            if (!src || !src.enabled) {
+              throw new Error('Cannot enable Include in all bots while this external skill’s source is disabled.')
+            }
+            if (row.status !== 'valid' || !row.name) {
+              throw new Error(
+                `Cannot enable Include in all bots for invalid or missing external skill: ${row.validationError ?? row.relativePath}.`,
+              )
+            }
           }
-          if (row.status !== 'valid' || !row.name) {
-            throw new Error(
-              `Cannot enable Include in all bots for invalid or missing external skill: ${row.validationError ?? row.relativePath}.`,
-            )
-          }
-          currentName = row.name
+          currentName = row.name ?? row.relativePath
           currentIncludeAll = row.includeInAllBots
         }
 
@@ -1471,6 +1484,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
       let updated = 0
       let missing = 0
       const metadataChangedBots = new Set<string>()
+      const uiAffectedBots = new Set<string>()
 
       for (const src of sources) {
         const res = await rescanSourceInternal(src.id, { broadcast: false })
@@ -1479,14 +1493,16 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         updated += res.updated
         missing += res.missing
         for (const id of res.metadataChangedBotIds) metadataChangedBots.add(id)
+        for (const id of res.uiAffectedBotIds) uiAffectedBots.add(id)
       }
 
-      const affectedBotIds = uniqueBotIds(metadataChangedBots)
-      for (const botId of affectedBotIds) deps.broadcastKnowledge(botId)
+      const metadataChangedBotIds = uniqueBotIds(metadataChangedBots)
+      const affectedForBroadcast = uniqueBotIds(new Set([...metadataChangedBots, ...uiAffectedBots]))
+      for (const botId of affectedForBroadcast) deps.broadcastKnowledge(botId)
       deps.broadcastSkillLibrary({
         reason: 'external-rescan',
         at: deps.now(),
-        ...(affectedBotIds.length > 0 ? { affectedBotIds } : {}),
+        ...(affectedForBroadcast.length > 0 ? { affectedBotIds: affectedForBroadcast } : {}),
       })
 
       return {
@@ -1494,7 +1510,7 @@ export function createSkillLibraryService(deps: CreateSkillLibraryServiceDeps): 
         added,
         updated,
         missing,
-        metadataChangedBotIds: affectedBotIds,
+        metadataChangedBotIds,
       }
     },
 

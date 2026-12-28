@@ -1340,28 +1340,28 @@ function parsePrefixedSkillTarget(raw: unknown): {
   const trimmed = raw.trim()
   if (!trimmed) return { source: null, refId: null, numericId: null, name: null }
   if (trimmed.startsWith('library:')) {
-    const ref = trimmed.slice('library:'.length).trim()
+    const ref = sanitizeShortMetricMeta(trimmed.slice('library:'.length), 64)
     return {
       source: 'library',
-      refId: ref || null,
+      refId: ref,
       numericId: parsePositiveSkillInt(ref),
       name: null,
     }
   }
   if (trimmed.startsWith('external:')) {
-    const ref = trimmed.slice('external:'.length).trim()
+    const ref = sanitizeShortMetricMeta(trimmed.slice('external:'.length), 80)
     return {
       source: 'external',
-      refId: ref || null,
+      refId: ref,
       numericId: null,
       name: null,
     }
   }
   if (trimmed.startsWith('local:')) {
-    const ref = trimmed.slice('local:'.length).trim()
+    const ref = sanitizeShortMetricMeta(trimmed.slice('local:'.length), 64)
     return {
       source: 'local',
-      refId: ref || null,
+      refId: ref,
       numericId: parsePositiveSkillInt(ref),
       name: null,
     }
@@ -1732,46 +1732,50 @@ export function extractSkillUsageMetrics(input: {
       outcome = 'error'
     }
 
-    if (detSource === 'library' && det?.skillRefId) {
-      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 64)!
-      return {
-        action,
-        skillSource: 'library',
-        skillRefId: refId,
-        sourceId: null,
-        sourceLabel: 'Skill Library',
-        relativePath: null,
-        inclusionOrigin: inclusionOrigin ?? 'explicit',
-        skillId: null,
-        skillName: resolvedName ?? `library:${refId}`,
-        targetKey: `library:${refId}`,
-        resolved: true,
-        queryFiltered: null,
-        scriptName,
-        scriptRuntime,
-        outcome,
-        durationMs: detailDuration,
+    if (det?.found !== false && detSource === 'library' && det?.skillRefId) {
+      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 64)
+      if (refId) {
+        return {
+          action,
+          skillSource: 'library',
+          skillRefId: refId,
+          sourceId: null,
+          sourceLabel: 'Skill Library',
+          relativePath: null,
+          inclusionOrigin: inclusionOrigin ?? 'explicit',
+          skillId: null,
+          skillName: resolvedName ?? `library:${refId}`,
+          targetKey: `library:${refId}`,
+          resolved: true,
+          queryFiltered: null,
+          scriptName,
+          scriptRuntime,
+          outcome,
+          durationMs: detailDuration,
+        }
       }
     }
-    if (detSource === 'external' && det?.skillRefId) {
-      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 80)!
-      return {
-        action,
-        skillSource: 'external',
-        skillRefId: refId,
-        sourceId,
-        sourceLabel,
-        relativePath,
-        inclusionOrigin: inclusionOrigin ?? 'explicit',
-        skillId: null,
-        skillName: resolvedName ?? relativePath ?? refId,
-        targetKey: `external:${refId}`,
-        resolved: true,
-        queryFiltered: null,
-        scriptName,
-        scriptRuntime,
-        outcome,
-        durationMs: detailDuration,
+    if (det?.found !== false && detSource === 'external' && det?.skillRefId) {
+      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 80)
+      if (refId) {
+        return {
+          action,
+          skillSource: 'external',
+          skillRefId: refId,
+          sourceId,
+          sourceLabel,
+          relativePath,
+          inclusionOrigin: inclusionOrigin ?? 'explicit',
+          skillId: null,
+          skillName: resolvedName ?? relativePath ?? refId,
+          targetKey: `external:${refId}`,
+          resolved: true,
+          queryFiltered: null,
+          scriptName,
+          scriptRuntime,
+          outcome,
+          durationMs: detailDuration,
+        }
       }
     }
 
@@ -1827,33 +1831,58 @@ export function extractSkillUsageMetrics(input: {
   const resolvedName = sanitizeSkillMetricName(skillObj?.name)
   const reqId = parsed?.requestedSkillId ?? null
   const reqName = parsed?.requestedSkillName ?? null
-  const skillId = resolvedId ?? reqId
-  const skillName = resolvedName ?? reqName ?? (skillId !== null ? `#${skillId}` : null)
+  const reqSource = parsed?.requestedSkillSource ?? null
+  const reqRefId = parsed?.requestedSkillRefId ? sanitizeShortMetricMeta(parsed.requestedSkillRefId, 80) : null
+  const detSourceForMgmt = resolveSkillSourceFromDetails(det, reqSource ?? 'local')
+  const detRefId =
+    det?.skillRefId !== undefined && det?.skillRefId !== null
+      ? sanitizeShortMetricMeta(String(det.skillRefId), 80)
+      : reqRefId
+  const isNonLocalTarget = resolvedId === null && (detSourceForMgmt === 'library' || detSourceForMgmt === 'external')
+
+  const skillId = isNonLocalTarget ? null : (resolvedId ?? reqId)
+  const skillRefId = isNonLocalTarget ? detRefId : null
+  const skillName =
+    resolvedName ??
+    reqName ??
+    (isNonLocalTarget && skillRefId
+      ? `${detSourceForMgmt}:${skillRefId}`
+      : skillId !== null
+        ? `#${skillId}`
+        : null)
   const resolved = resolvedId !== null
   const targetKey = resolved
     ? `id:${resolvedId}`
-    : skillName
-      ? `name:${skillName.toLowerCase()}`
-      : skillId !== null
-        ? `id:${skillId}`
-        : 'unknown'
+    : isNonLocalTarget && skillRefId
+      ? `${detSourceForMgmt}:${skillRefId}`
+      : isNonLocalTarget && skillName
+        ? `${detSourceForMgmt}:name:${skillName.toLowerCase()}`
+        : skillName
+          ? `name:${skillName.toLowerCase()}`
+          : skillId !== null
+            ? `id:${skillId}`
+            : 'unknown'
   const outcome: BotSkillUsageOutcome =
     input.toolStatus === 'ok'
       ? 'ok'
       : input.toolStatus === 'blocked' || input.toolStatus === 'denied' || input.toolStatus === 'aborted'
         ? input.toolStatus
-        : action === 'remove_skill' && det?.removed === false && det?.ambiguous !== true && (reqName !== null || reqId !== null)
+        : action === 'remove_skill' &&
+            det?.removed === false &&
+            det?.ambiguous !== true &&
+            det?.error !== 'library-skill-readonly' &&
+            (reqName !== null || reqId !== null)
           ? 'not_found'
           : 'error'
 
   return {
     action,
-    skillSource: resolveSkillSourceFromDetails(det, 'local'),
-    skillRefId: null,
+    skillSource: detSourceForMgmt,
+    skillRefId,
     sourceId: null,
-    sourceLabel: null,
+    sourceLabel: detSourceForMgmt === 'library' ? 'Skill Library' : null,
     relativePath: null,
-    inclusionOrigin: 'local',
+    inclusionOrigin: isNonLocalTarget ? null : 'local',
     skillId,
     skillName,
     targetKey,

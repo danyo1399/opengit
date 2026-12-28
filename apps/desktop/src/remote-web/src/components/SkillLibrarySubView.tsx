@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   BookMarked,
   Download,
+  Eye,
   Globe,
   Paperclip,
   Pencil,
@@ -47,7 +48,8 @@ import type {
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from '../api'
 import { useRemoteBots } from '../store'
-import { ConfirmDialog } from './Dialogs'
+import { ConfirmDialog, ImageLightbox } from './Dialogs'
+import type { RemoteImagePreviewItem } from './TranscriptView'
 import { MarkdownContent } from './MarkdownContent'
 
 const SEARCH_DEBOUNCE_MS = 180
@@ -386,10 +388,19 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
   const [confirmState, setConfirmState] = useState<LocalConfirm | null>(null)
+  const [lightboxItems, setLightboxItems] = useState<RemoteImagePreviewItem[]>([])
+  const [lightboxIndex, setLightboxIndex] = useState(0)
+  const detailSeqRef = useRef(0)
 
   useEffect(() => {
     void loadSkillLibrary({ force: true })
   }, [loadSkillLibrary])
+
+  useEffect(() => {
+    if (sourceFilter !== 'all' && !(data?.sources ?? []).some((src) => src.id === sourceFilter)) {
+      setSourceFilter('all')
+    }
+  }, [data?.sources, sourceFilter])
 
   useEffect(() => {
     if (selectedRef) {
@@ -398,15 +409,22 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
   }, [selectedRef])
 
   const fetchDetail = useCallback(async (source: SharedSkillSourceKind, id: string) => {
+    const seq = ++detailSeqRef.current
     setDetailLoading(true)
     setActionError(null)
     try {
       const res = await remoteApi.getLibrarySkillDetail({ source, id })
-      setDetail(res)
+      if (detailSeqRef.current === seq) {
+        setDetail(res)
+      }
     } catch {
-      setDetail(null)
+      if (detailSeqRef.current === seq) {
+        setDetail(null)
+      }
     } finally {
-      setDetailLoading(false)
+      if (detailSeqRef.current === seq) {
+        setDetailLoading(false)
+      }
     }
   }, [])
 
@@ -514,16 +532,21 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
       confirmLabel: 'Delete library skill',
       danger: true,
       onConfirm: async () => {
-        const res = await deleteLibrarySkill(skill.id)
-        setMode({ view: 'list' })
-        setDetail(null)
-        pushToast(
-          'info',
-          `Deleted "${skill.name}"`,
-          res.detachedBotNames.length > 0
-            ? `Detached from ${res.detachedBotNames.join(', ')}.`
-            : 'Removed from Skill Library.',
-        )
+        try {
+          const res = await deleteLibrarySkill(skill.id)
+          setMode({ view: 'list' })
+          setDetail(null)
+          pushToast(
+            'info',
+            `Deleted "${skill.name}"`,
+            res.detachedBotNames.length > 0
+              ? `Detached from ${res.detachedBotNames.join(', ')}.`
+              : 'Removed from Skill Library.',
+          )
+        } catch (cause) {
+          pushToast('error', `Could not delete "${skill.name}"`, remoteErrorMessage(cause))
+          throw cause
+        }
       },
     })
   }
@@ -566,7 +589,12 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
       confirmLabel: 'Remove source',
       danger: true,
       onConfirm: async () => {
-        await removeExternalSkillSource(src.id)
+        try {
+          await removeExternalSkillSource(src.id)
+        } catch (cause) {
+          pushToast('error', `Could not remove source "${src.label}"`, remoteErrorMessage(cause))
+          throw cause
+        }
       },
     })
   }
@@ -829,7 +857,10 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                     </span>
                   </label>
                   <div className="rw-skill-detail__counts" data-testid="skill-library-detail-counts">
-                    <span>Included in {detail.skill.effectiveBotCount} bots</span>
+                    <span>
+                      Included in {detail.skill.effectiveBotCount}{' '}
+                      {detail.skill.effectiveBotCount === 1 ? 'bot' : 'bots'}
+                    </span>
                     <span>Opted out: {detail.skill.optedOutBotCount}</span>
                   </div>
                   {actionError && (
@@ -870,6 +901,29 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                               </span>
                             )}
                             <span className="rw-chip__meta">{formatAttachmentBytes(att.sizeBytes)}</span>
+                            {att.kind === 'image' && (
+                              <button
+                                type="button"
+                                className="rw-icon-btn"
+                                aria-label={`Preview ${att.originalName}`}
+                                data-testid="skill-library-detail-attachment-preview"
+                                onClick={() => {
+                                  const imgs: RemoteImagePreviewItem[] = detail.attachments
+                                    .filter((a) => a.kind === 'image')
+                                    .map((a) => ({
+                                      key: a.id,
+                                      name: a.originalName,
+                                      src: `/api/skill-library/attachments/${encodeURIComponent(a.id)}/content`,
+                                      downloadUrl: `/api/skill-library/attachments/${encodeURIComponent(a.id)}/content?download=1`,
+                                    }))
+                                  const idx = imgs.findIndex((i) => i.key === att.id)
+                                  setLightboxItems(imgs)
+                                  setLightboxIndex(idx >= 0 ? idx : 0)
+                                }}
+                              >
+                                <Eye className="rw-icon-xs" aria-hidden />
+                              </button>
+                            )}
                             <a
                               className="rw-icon-btn"
                               href={`/api/skill-library/attachments/${encodeURIComponent(att.id)}/content?download=1`}
@@ -903,12 +957,17 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                     <span>Folder: {detail.skill.relativePath}</span>
                     <span>Read-only external bundle</span>
                   </div>
-                  {detail.skill.status === 'valid' && (
+                  {(detail.skill.status === 'valid' || detail.skill.includeInAllBots) && (
                     <label className="rw-skill-toggle-row">
                       <input
                         type="checkbox"
                         checked={detail.skill.includeInAllBots}
-                        disabled={degraded || actionBusy || !detail.skill.sourceEnabled}
+                        disabled={
+                          degraded ||
+                          actionBusy ||
+                          (!detail.skill.includeInAllBots &&
+                            (!detail.skill.sourceEnabled || detail.skill.status !== 'valid'))
+                        }
                         data-testid="skill-library-detail-include-all"
                         onChange={(e) =>
                           handleToggleIncludeAll({ source: 'external', id: detail.skill.id }, e.target.checked)
@@ -920,7 +979,10 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
                     </label>
                   )}
                   <div className="rw-skill-detail__counts" data-testid="skill-library-detail-counts">
-                    <span>Included in {detail.skill.effectiveBotCount} bots</span>
+                    <span>
+                      Included in {detail.skill.effectiveBotCount}{' '}
+                      {detail.skill.effectiveBotCount === 1 ? 'bot' : 'bots'}
+                    </span>
                     <span>Opted out: {detail.skill.optedOutBotCount}</span>
                   </div>
                   {actionError && (
@@ -1252,6 +1314,14 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
           danger={confirmState.danger}
           onClose={() => setConfirmState(null)}
           onConfirm={confirmState.onConfirm}
+        />
+      )}
+      {lightboxItems.length > 0 && (
+        <ImageLightbox
+          items={lightboxItems}
+          activeIndex={lightboxIndex}
+          onSelect={setLightboxIndex}
+          onClose={() => setLightboxItems([])}
         />
       )}
     </section>

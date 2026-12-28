@@ -1514,9 +1514,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         (parsedIdHandle && parsedIdHandle.source !== 'local') ||
         (parsedNameHandle && parsedNameHandle.source !== 'local')
       ) {
+        const rejected =
+          parsedIdHandle && parsedIdHandle.source !== 'local' ? parsedIdHandle : parsedNameHandle!
         return {
           text: 'Skill Library and External skills are user-managed and cannot be modified or removed by bot tools. Manage library inclusions in the Knowledge panel or Skill Library UI.',
-          details: { removed: false, error: 'library-skill-readonly' },
+          details: {
+            removed: false,
+            error: 'library-skill-readonly',
+            skillSource: rejected.source,
+            skillRefId: rejected.id,
+          },
           isError: true,
         }
       }
@@ -1540,7 +1547,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           if (eff.ok && eff.skill.source !== 'local') {
             return {
               text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
-              details: { removed: false, error: 'library-skill-readonly', skillSource: eff.skill.source },
+              details: {
+                removed: false,
+                error: 'library-skill-readonly',
+                skillSource: eff.skill.source,
+                skillRefId: eff.skill.source === 'library' ? String(eff.skill.libraryId) : eff.skill.externalId,
+              },
               isError: true,
             }
           }
@@ -1572,7 +1584,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           if (eff.ok && eff.skill.source !== 'local') {
             return {
               text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
-              details: { removed: false, error: 'library-skill-readonly', skillSource: eff.skill.source },
+              details: {
+                removed: false,
+                error: 'library-skill-readonly',
+                skillSource: eff.skill.source,
+                skillRefId: eff.skill.source === 'library' ? String(eff.skill.libraryId) : eff.skill.externalId,
+              },
               isError: true,
             }
           }

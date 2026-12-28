@@ -126,12 +126,16 @@ export async function addAttachmentsToProfileSkill(options: {
     if ('data' in raw) {
       rawBytes = Buffer.from(raw.data, 'base64')
       sizeBytes = rawBytes.length
-      if (sizeBytes > MAX_IMAGE_BYTES) {
-        throw new Error(`${raw.name || 'image'} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
+      originalName = (raw.name?.trim() || 'attachment.bin').replace(/[\\/]+/g, ' ').trim() || 'attachment.bin'
+      const rawMime = raw.mimeType?.trim() || ''
+      mimeType =
+        rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : inferMimeTypeFromName(originalName, rawMime || 'application/octet-stream')
+      kind = classifyAttachmentKind(mimeType, originalName)
+      if (kind === 'image' && sizeBytes > MAX_IMAGE_BYTES) {
+        throw new Error(`${originalName} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
       }
-      originalName = (raw.name?.trim() || 'image.png').replace(/[\\/]+/g, ' ').trim() || 'image.png'
-      mimeType = raw.mimeType?.trim() || inferMimeTypeFromName(originalName, 'image/png')
-      kind = 'image'
       contentHash = computeBufferSha256(rawBytes)
     } else if ('path' in raw) {
       const resolved = path.resolve(raw.path)

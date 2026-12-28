@@ -2170,6 +2170,8 @@ export const BOT_TOOL_INPUT_PREVIEW_CHARS = 600
 export interface BotDetailCounts {
   attachments: number
   knowledge: number
+  /** Effectively included profile Skill Library + external skills counted in `knowledge`. */
+  sharedSkills?: number
   pins: number
   routines: number
   workflows?: number

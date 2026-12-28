@@ -653,10 +653,17 @@ export function SkillLibraryView({
   const [detailLoading, setDetailLoading] = useState(false)
   const [toggleError, setToggleError] = useState<string | null>(null)
   const [toggleBusy, setToggleBusy] = useState(false)
+  const detailSeqRef = useRef(0)
 
   useEffect(() => {
     void useBots.getState().loadSkillLibrary({ force: true })
   }, [])
+
+  useEffect(() => {
+    if (sourceFilter !== 'all' && !(data?.sources ?? []).some((src) => src.id === sourceFilter)) {
+      setSourceFilter('all')
+    }
+  }, [data?.sources, sourceFilter])
 
   useEffect(() => {
     if (selectedRef) {
@@ -665,15 +672,22 @@ export function SkillLibraryView({
   }, [selectedRef])
 
   const loadDetail = useCallback(async (source: SharedSkillSourceKind, id: string) => {
+    const seq = ++detailSeqRef.current
     setDetailLoading(true)
     setToggleError(null)
     try {
       const res = await api.bots.getLibrarySkillDetail({ source, id })
-      setDetail(res)
+      if (detailSeqRef.current === seq) {
+        setDetail(res)
+      }
     } catch {
-      setDetail(null)
+      if (detailSeqRef.current === seq) {
+        setDetail(null)
+      }
     } finally {
-      setDetailLoading(false)
+      if (detailSeqRef.current === seq) {
+        setDetailLoading(false)
+      }
     }
   }, [])
 
@@ -1120,8 +1134,8 @@ export function SkillLibraryView({
                     disabled={
                       toggleBusy ||
                       degraded ||
-                      !externalDetail.skill.sourceEnabled ||
-                      externalDetail.skill.status !== 'valid'
+                      (!externalDetail.skill.includeInAllBots &&
+                        (!externalDetail.skill.sourceEnabled || externalDetail.skill.status !== 'valid'))
                     }
                     data-testid="skill-library-detail-include-all"
                     onChange={(e) =>

@@ -574,12 +574,12 @@ export function BotsDashboardSkillsTab({
                       <span>{row.targetLabel}</span>
                       {row.skillSource === 'library' && (
                         <span className="og-bdash__badge og-bdash__badge--info" data-testid="unresolved-badge-library">
-                          {' '}Library
+                          Library
                         </span>
                       )}
                       {row.skillSource === 'external' && (
                         <span className="og-bdash__badge og-bdash__badge--info" data-testid="unresolved-badge-external">
-                          {' '}External
+                          External
                         </span>
                       )}
                     </td>

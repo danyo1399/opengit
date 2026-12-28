@@ -219,8 +219,10 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
         let images: Array<{ type: 'image'; data: string; mimeType: string }> | undefined
         let extractedTruncated = false
 
-        if (kind === 'image' && includeImage) {
-          if (stat.size > MAX_IMAGE_BYTES) {
+        if (kind === 'image') {
+          if (!includeImage) {
+            sections.push('Note: Image content omitted (includeImage is false).')
+          } else if (stat.size > MAX_IMAGE_BYTES) {
             sections.push(`Note: Image exceeds ${formatAttachmentBytes(MAX_IMAGE_BYTES)} inline limit; inspect at ${contained.realPath}.`)
           } else if (!activeModelSupportsImages(ctx.botId)) {
             sections.push('Note: Active model does not support image inputs; raw image omitted.')
@@ -360,8 +362,14 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
               if (resizer) {
                 payload = await resizer(libAtt.storedPath).catch(() => null)
               } else if (STANDARD_IMAGE_MIMES.has(libAtt.mimeType.toLowerCase())) {
-                const bytes = await fs.readFile(libAtt.storedPath).catch(() => null)
-                if (bytes) payload = { data: bytes.toString('base64'), mimeType: libAtt.mimeType.toLowerCase() }
+                if (libAtt.sizeBytes <= MAX_IMAGE_BYTES) {
+                  const bytes = await fs.readFile(libAtt.storedPath).catch(() => null)
+                  if (bytes && bytes.byteLength <= MAX_IMAGE_BYTES) {
+                    payload = { data: bytes.toString('base64'), mimeType: libAtt.mimeType.toLowerCase() }
+                  }
+                } else {
+                  sections.push(`Note: Image exceeds ${formatAttachmentBytes(MAX_IMAGE_BYTES)} inline limit; inspect at ${libAtt.storedPath}.`)
+                }
               }
               if (payload) images = [{ type: 'image', data: payload.data, mimeType: payload.mimeType }]
             }

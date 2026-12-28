@@ -224,6 +224,7 @@ import type {
   BotNewConversationResult,
   CliBotTerminalSnapshot,
   CreateBotInput,
+  ProfileSkillAttachmentRecord,
   SaveBotAttachmentThumbnailInput,
   SaveBotSkillInput,
   SetBotAvatarImageInput,
@@ -1180,6 +1181,8 @@ export interface BotsApi {
   listSkillLibrary(options?: SkillLibraryListOptions): Promise<SkillLibraryListResult>
   /** Fetch full detail (instructions, attachments/files, scripts, bot inclusions) for one managed or external library skill. */
   getLibrarySkillDetail(ref: { source: SharedSkillSourceKind; id: string }): Promise<SkillLibraryDetailResult | null>
+  /** Direct main-process lookup of a single profile library attachment record by ID. */
+  getLibraryAttachment?(attachmentId: string): Promise<ProfileSkillAttachmentRecord | null>
   /** Create or update a managed profile Skill Library skill and its attachments, refreshing affected bots. */
   saveLibrarySkill(input: SaveLibrarySkillInput): Promise<SaveLibrarySkillResult>
   /** Toggle profile-wide Include in all bots flag for a managed or external skill (validating collisions across non-opted-out bots). */
