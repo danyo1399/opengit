@@ -67,7 +67,7 @@ const log = logger('cli-agent-runtime')
 export const DEFAULT_MAX_CONCURRENT_CLI_AGENTS_PER_BOT = 5
 export const DEFAULT_MAX_CONCURRENT_BOT_CLI_AGENTS_PROFILE = 15
 export const DEFAULT_WAIT_TIMEOUT_SECONDS = 30
-export const MAX_WAIT_TIMEOUT_SECONDS = 120
+export const MAX_WAIT_TIMEOUT_SECONDS = 600
 
 export type CliAgentRuntimeErrorCode =
   | 'invalid_input'

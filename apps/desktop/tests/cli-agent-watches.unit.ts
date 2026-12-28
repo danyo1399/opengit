@@ -527,14 +527,25 @@ describe('watch_cli_agent tool registration, validation, policy, audit, and guid
       expect(isToolAllowedByPermissions(WORKFLOW_DEFAULT_PERMISSIONS, name, 'cli-agents')).toBe(false)
     }
 
-    // wait_cli_agent stays bounded (30s/120s) and guides bots to watch_cli_agent for long waits.
+    // wait_cli_agent stays bounded (30s default / 600s max) and guides bots to watch_cli_agent for longer-running sessions.
     expect(DEFAULT_WAIT_TIMEOUT_SECONDS).toBe(30)
-    expect(MAX_WAIT_TIMEOUT_SECONDS).toBe(120)
+    expect(MAX_WAIT_TIMEOUT_SECONDS).toBe(600)
     const waitEntry = h.registry.get('wait_cli_agent')!
     expect(waitEntry.kind).toBe('custom')
     if (waitEntry.kind === 'custom') {
+      const timeoutSchema = (waitEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> })
+        .properties?.timeoutSeconds
+      expect(timeoutSchema).toMatchObject({ type: 'integer', minimum: 1, maximum: 600 })
+      expect(waitEntry.tool.description).toContain('30s')
+      expect(waitEntry.tool.description).toContain('600s')
+      expect(waitEntry.tool.description).toContain('10 minutes')
       expect(waitEntry.tool.description).toContain('watch_cli_agent')
+      expect(waitEntry.tool.description).not.toContain('120s')
+      expect(waitEntry.tool.promptSnippet).toContain('30s')
+      expect(waitEntry.tool.promptSnippet).toContain('600s')
+      expect(waitEntry.tool.promptSnippet).toContain('10 minutes')
       expect(waitEntry.tool.promptSnippet).toContain('watch_cli_agent')
+      expect(waitEntry.tool.promptSnippet).not.toContain('120s')
     }
     const watchEntry = h.registry.get('watch_cli_agent')!
     expect(watchEntry.kind).toBe('custom')

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MAX_SESSION_NAME_LENGTH } from '../src/shared/agents'
 import { toolInput, toolSummary } from '../src/shared/agentChat'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
@@ -28,7 +28,11 @@ import { generateUuidV7 } from '../src/shared/uuid'
 import { TRANSCRIPT_PARSER_VERSIONS } from '../src/main/cliAgentTranscript'
 import { openOpengitDb } from '../src/main/db/opengitDb'
 import { createCliAgentsService } from '../src/main/cliAgents'
-import { createCliAgentRuntime } from '../src/main/cliAgentRuntime'
+import {
+  createCliAgentRuntime,
+  DEFAULT_WAIT_TIMEOUT_SECONDS,
+  MAX_WAIT_TIMEOUT_SECONDS,
+} from '../src/main/cliAgentRuntime'
 import { createEventBus } from '../src/main/events'
 import { createGitApi } from '../src/main/git'
 import { createRepoPinsStore } from '../src/main/repoPins'
@@ -390,6 +394,29 @@ describe('cli-agents tool category, policy, permissions, and summaries', () => {
       expect(startEntry.tool.description).toContain('sessionName')
       const sessionNameSchema = (startEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> }).properties?.sessionName
       expect(sessionNameSchema).toMatchObject({ type: 'string', maxLength: MAX_SESSION_NAME_LENGTH })
+    }
+    const waitEntry = h.registry.get('wait_cli_agent')!
+    expect(waitEntry.kind).toBe('custom')
+    if (waitEntry.kind === 'custom') {
+      const timeoutSchema = (waitEntry.tool.parameters as { properties?: Record<string, Record<string, unknown>> }).properties
+        ?.timeoutSeconds
+      expect(timeoutSchema).toMatchObject({
+        type: 'integer',
+        minimum: 1,
+        maximum: 600,
+      })
+      expect(timeoutSchema?.description).toContain('1–600')
+      expect(timeoutSchema?.description).toContain('default 30')
+      expect(waitEntry.tool.promptSnippet).toContain('30s')
+      expect(waitEntry.tool.promptSnippet).toContain('600s')
+      expect(waitEntry.tool.promptSnippet).toContain('10 minutes')
+      expect(waitEntry.tool.promptSnippet).toContain('watch_cli_agent')
+      expect(waitEntry.tool.promptSnippet).not.toContain('120s')
+      expect(waitEntry.tool.description).toContain('30s')
+      expect(waitEntry.tool.description).toContain('600s')
+      expect(waitEntry.tool.description).toContain('10 minutes')
+      expect(waitEntry.tool.description).toContain('watch_cli_agent')
+      expect(waitEntry.tool.description).not.toContain('120s')
     }
     expect(toolSummary('send_cli_agent_message', { cliAgentId: 'a1', text: 'Commit and push' })).toBe('a1: Commit and push')
     expect(toolSummary('remove_cli_worktree', { worktreePath: '/repos/demo.worktrees/feat-x', deleteBranch: true, force: true })).toBe(
@@ -1273,6 +1300,116 @@ describe('cli-agents bot tools end-to-end execution & guardrails', () => {
       terminalId: failingTermId,
       exitCode: 1,
       exitReason: 'shell_died',
+    })
+  })
+
+  it('wait_cli_agent accepts timeoutSeconds up to 600 and clamps values outside [1, 600] via both tool handler and runtime', async () => {
+    expect(DEFAULT_WAIT_TIMEOUT_SECONDS).toBe(30)
+    expect(MAX_WAIT_TIMEOUT_SECONDS).toBe(600)
+
+    const h = await setupToolPlatform()
+    const started = await h.exec('start_cli_agent', {
+      repoPath: h.repoDir,
+      worktreePath: h.repoDir,
+      agent: 'claude',
+      task: 'Long-running task within 10 minutes',
+    })
+    expect(started.isError).toBeFalsy()
+    const { cliAgentId, terminalId } = started.details as { cliAgentId: string; terminalId: string }
+
+    h.cliAgents.handleHookNote(terminalId, {
+      status: { activity: 'working', detail: 'Running test suite', at: Date.now() },
+      agentName: 'Claude Code',
+      sessionId: 'claude-timeout-clamp',
+      rawNote: { hook_event_name: 'UserPromptSubmit', session_id: 'claude-timeout-clamp' },
+    })
+
+    const waitSessionSpy = vi.spyOn(h.runtime, 'waitSession')
+    const recordedDelays: number[] = []
+    const origSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof ms === 'number' && ms >= 1_000) {
+        recordedDelays.push(ms)
+        return origSetTimeout(fn, 5, ...args)
+      }
+      return origSetTimeout(fn, ms, ...args)
+    }) as typeof globalThis.setTimeout)
+
+    try {
+      // 1. Tool handler accepts 600s and arms a 600,000ms timer (no real 10-minute wait).
+      const atMax = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 600 })
+      expect(atMax.isError).toBeFalsy()
+      expect(atMax.details).toMatchObject({ timedOut: true, lifecycle: 'working' })
+      expect(waitSessionSpy).toHaveBeenLastCalledWith(
+        cliAgentId,
+        expect.objectContaining({ timeoutSeconds: 600, until: 'idle_or_ended' }),
+      )
+      expect(recordedDelays.at(-1)).toBe(600_000)
+
+      // 2. Tool handler clamps values above 600 to 600.
+      const aboveMax = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 999 })
+      expect(aboveMax.isError).toBeFalsy()
+      expect(aboveMax.details).toMatchObject({ timedOut: true, lifecycle: 'working' })
+      expect(waitSessionSpy).toHaveBeenLastCalledWith(
+        cliAgentId,
+        expect.objectContaining({ timeoutSeconds: 600, until: 'idle_or_ended' }),
+      )
+      expect(recordedDelays.at(-1)).toBe(600_000)
+
+      // 3. Tool handler defaults omitted timeoutSeconds to 30 and clamps < 1 to 1.
+      const defaulted = await h.exec('wait_cli_agent', { cliAgentId })
+      expect(defaulted.isError).toBeFalsy()
+      expect(waitSessionSpy).toHaveBeenLastCalledWith(
+        cliAgentId,
+        expect.objectContaining({ timeoutSeconds: 30 }),
+      )
+      expect(recordedDelays.at(-1)).toBe(30_000)
+
+      const belowMin = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 0 })
+      expect(belowMin.isError).toBeFalsy()
+      expect(waitSessionSpy).toHaveBeenLastCalledWith(
+        cliAgentId,
+        expect.objectContaining({ timeoutSeconds: 1 }),
+      )
+      expect(recordedDelays.at(-1)).toBe(1_000)
+
+      // 4. Shared runtime.waitSession itself accepts 600 and clamps > 600 to 600 and < 1 to 1.
+      const directMax = await h.runtime.waitSession(cliAgentId, { timeoutSeconds: 600 })
+      expect(directMax.timedOut).toBe(true)
+      expect(recordedDelays.at(-1)).toBe(600_000)
+
+      const directAboveMax = await h.runtime.waitSession(cliAgentId, { timeoutSeconds: 1_200 })
+      expect(directAboveMax.timedOut).toBe(true)
+      expect(recordedDelays.at(-1)).toBe(600_000)
+
+      const directBelowMin = await h.runtime.waitSession(cliAgentId, { timeoutSeconds: 0 })
+      expect(directBelowMin.timedOut).toBe(true)
+      expect(recordedDelays.at(-1)).toBe(1_000)
+    } finally {
+      setTimeoutSpy.mockRestore()
+      waitSessionSpy.mockRestore()
+    }
+
+    // 5. Real completion with timeoutSeconds: 600 resolves immediately without waiting 10 minutes.
+    setTimeout(() => {
+      h.cliAgents.handleHookNote(terminalId, {
+        status: { activity: 'done', detail: 'Finished test suite', at: Date.now() },
+        agentName: 'Claude Code',
+        sessionId: 'claude-timeout-clamp',
+        rawNote: { hook_event_name: 'Stop', session_id: 'claude-timeout-clamp', last_assistant_message: 'All tests passed.' },
+      })
+    }, 15)
+
+    const completed = await h.exec('wait_cli_agent', { cliAgentId, timeoutSeconds: 600 })
+    expect(completed.isError).toBeFalsy()
+    expect(completed.details).toMatchObject({
+      timedOut: false,
+      lifecycle: 'idle',
+      liveActivity: 'done',
     })
   })
 })

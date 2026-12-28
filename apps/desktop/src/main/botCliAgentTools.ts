@@ -683,9 +683,9 @@ export function createCliAgentBotTools(options: CreateCliAgentBotToolsOptions): 
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Short bounded long-poll (default 30s, max 120s) for a CLI agent; prefer watch_cli_agent for long-running sessions instead of polling in a loop',
+      'Bounded long-poll (default 30s, max 600s / 10 minutes) for a CLI agent; prefer watch_cli_agent for longer-running sessions instead of polling in a loop',
     description:
-      'Short bounded long-poll (default 30s, max 120s) that blocks the current turn waiting for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Reserve wait_cli_agent for brief interactive waits; for long-running CLI agent sessions or routines, use watch_cli_agent instead of calling wait_cli_agent repeatedly in a loop so your turn ends immediately and you are woken automatically on completion/transition. Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
+      'Bounded long-poll (default 30s, max 600s / 10 minutes) that blocks the current turn waiting for a CLI agent session to finish any pending initial or follow-up task and become idle/ended (default, ignoring boot-time SessionStart/ready while a task is pending and resolving promptly on failure, exit, or recorded transcript turn completion) or to wake on any startup/status/activity transition (until: "status_change"). Pass a timeout up to 600s (10 minutes) for tasks expected to finish within that window; for longer-running CLI agent sessions or routines, use watch_cli_agent instead of calling wait_cli_agent repeatedly in a loop so your turn ends immediately and you are woken automatically on completion/transition. Returns current status, lifecycle, startupState, activity, recent message excerpts, recent turn completion statuses, and timedOut/changed flags.',
     parameters: {
       type: 'object',
       properties: {
