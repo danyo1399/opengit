@@ -611,7 +611,7 @@ export function ChannelSubView({
             <button
               key={chip.id}
               type="button"
-              className={cx('rw-chip', filter === chip.id && 'rw-chip--active')}
+              className={cx('rw-filter-chip', filter === chip.id && 'rw-filter-chip--active')}
               aria-pressed={filter === chip.id}
               data-testid={`bot-channel-filter-${chip.id}`}
               onClick={() => setFilter(chip.id)}
@@ -626,7 +626,7 @@ export function ChannelSubView({
       {/* Event stream */}
       <div className="rw-channel__stream" data-testid="bot-channel-events">
         {error && (
-          <div className="rw-banner rw-banner--error">
+          <div className="rw-banner rw-banner--danger">
             <span>{error}</span>
             <button
               type="button"

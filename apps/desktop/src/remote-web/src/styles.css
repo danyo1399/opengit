@@ -2591,6 +2591,21 @@ body,
   background: var(--bg-panel);
 }
 
+.rw-subview__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .rw-subview__meta {
   display: flex;
   align-items: center;

@@ -304,11 +304,31 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
         await page.locator('[data-testid="bot-channel-event"][data-event-type="bot.turn.settled"]').count(),
       ).toBe(0)
 
-      // Re-open sub-bot via explicit `channel-subbot-open` button on participant row, then delete from detail view
+      // Re-open sub-bot via explicit `channel-subbot-open` button on participant row
       const renamedParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${setup.subId}"]`)
       await renamedParticipant.getByTestId('channel-subbot-open').click()
       await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
 
+      // Verify Activity Log › Bots filter lists the sub-bot with parent attribution (FR-9)
+      await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+      await page.getByTestId('activity-view').waitFor()
+      await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+      const botFilterSelect = page.getByTestId('activity-bot-select')
+      await botFilterSelect.waitFor()
+      await expect
+        .poll(async () => {
+          const texts = await botFilterSelect.locator('option').allTextContents()
+          return texts.find((t) => t.includes('Worker Sub Renamed')) ?? ''
+        })
+        .toContain('sub-bot of Channel Lead')
+      await botFilterSelect.selectOption(setup.subId)
+      await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(1)
+
+      // Return from Activity log tab to the repository view (Bots pane remains open on the sub-bot)
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await page.getByTestId('bot-chat-title').getByText('Worker Sub Renamed').waitFor()
+
+      // Delete the sub-bot from its detail view
       await page.getByTestId('bot-delete').click()
       const delDialog = page.getByRole('dialog')
       await delDialog.waitFor()
@@ -722,16 +742,21 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
       await page.reload()
       await page.getByTestId('bot-chat-title').getByText('RW Sub Alpha Renamed').waitFor()
 
-      // Back returns to parent Channel
+      // Back returns to parent Channel; verify live `bots:channel` SSE updates stream without manual refresh
       await page.getByTestId('bot-back').click()
       await page.getByTestId('bot-channel-view').waitFor()
+      await botsMgr.api.update(subB.id, { name: 'RW Sub Beta Live' })
+      await page
+        .locator('[data-testid="bot-channel-event"][data-event-type="bot.renamed"]')
+        .filter({ hasText: 'RW Sub Beta Live' })
+        .waitFor({ timeout: 10_000 })
 
       // Open subB, then delete subB server-side to verify graceful concurrent deletion recovery!
       await page
         .locator(`[data-testid="bot-channel-participant"][data-bot-id="${subB.id}"]`)
         .getByTestId('channel-subbot-open')
         .click()
-      await page.getByTestId('bot-chat-title').getByText('RW Sub Beta').waitFor()
+      await page.getByTestId('bot-chat-title').getByText('RW Sub Beta Live').waitFor()
       await botsMgr.api.delete(subB.id)
       // Automatically recovers to parent Channel view with a notice
       await page.getByTestId('bot-channel-view').waitFor({ timeout: 10_000 })

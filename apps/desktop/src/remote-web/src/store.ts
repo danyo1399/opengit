@@ -717,6 +717,89 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     })
   }
 
+  const resolveActiveBotRemoval = (
+    prevActiveId: string | null,
+    prevBots: readonly RemoteWebBotSummary[],
+    nextBots: readonly RemoteWebBotSummary[],
+    nextDegraded: RemoteWebDegradedInfo | null,
+    prevPendingSubView: RemoteBotsStore['pendingSubView'],
+  ): {
+    nextActiveBotId: string | null
+    nextPendingSubView: RemoteBotsStore['pendingSubView']
+    recoveredParentId: string | null
+    replaceUrlTarget: string | null
+    recoveryToast: { title: string; detail: string } | null
+  } => {
+    const activeExists = !nextDegraded && (!prevActiveId || nextBots.some((bot) => bot.id === prevActiveId))
+    if (activeExists) {
+      return {
+        nextActiveBotId: prevActiveId,
+        nextPendingSubView: prevPendingSubView,
+        recoveredParentId: null,
+        replaceUrlTarget: null,
+        recoveryToast: null,
+      }
+    }
+    if (nextDegraded || !prevActiveId) {
+      return {
+        nextActiveBotId: null,
+        nextPendingSubView: prevPendingSubView,
+        recoveredParentId: null,
+        replaceUrlTarget: null,
+        recoveryToast: null,
+      }
+    }
+    const prevActiveBot = prevBots.find((bot) => bot.id === prevActiveId) ?? null
+    if (prevActiveBot?.parentBotId) {
+      const survivingParent = nextBots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
+      if (survivingParent) {
+        return {
+          nextActiveBotId: survivingParent.id,
+          nextPendingSubView: 'channel',
+          recoveredParentId: survivingParent.id,
+          replaceUrlTarget: botUrlPath(survivingParent.id),
+          recoveryToast: {
+            title: 'Sub-bot removed',
+            detail: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
+          },
+        }
+      }
+      return {
+        nextActiveBotId: null,
+        nextPendingSubView: null,
+        recoveredParentId: null,
+        replaceUrlTarget: '/',
+        recoveryToast: {
+          title: 'Sub-bot removed',
+          detail: `"${prevActiveBot.name}" and its parent bot were deleted.`,
+        },
+      }
+    }
+    return {
+      nextActiveBotId: null,
+      nextPendingSubView: null,
+      recoveredParentId: null,
+      replaceUrlTarget: '/',
+      recoveryToast: null,
+    }
+  }
+
+  const applyActiveBotRemovalSideEffects = (removal: {
+    recoveredParentId: string | null
+    replaceUrlTarget: string | null
+    recoveryToast: { title: string; detail: string } | null
+  }) => {
+    if (removal.replaceUrlTarget && window.location.pathname !== removal.replaceUrlTarget) {
+      window.history.replaceState({ botId: removal.recoveredParentId }, '', removal.replaceUrlTarget)
+    }
+    if (removal.recoveryToast) {
+      get().pushToast('info', removal.recoveryToast.title, removal.recoveryToast.detail)
+    }
+    if (removal.recoveredParentId) {
+      void get().openBot(removal.recoveredParentId, { pushHistory: false, subView: 'channel' })
+    }
+  }
+
   const connectSse = () => {
     disconnectSse()
     set({ connectionStatus: 'connecting' })
@@ -724,7 +807,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       onOpen: (isReconnect) => {
         set({ connectionStatus: 'connected' })
         if (isReconnect) {
-          // Mark cached lazy sub-views stale after a disconnect so reopening fetches fresh state.
+          const activeId = get().activeBotId
+          const hadActiveChannel = Boolean(activeId && get().channelsById[activeId])
+          const activeChannelQuery = activeId ? get().channelQueryById[activeId] : undefined
+          // Mark cached lazy sub-views and inactive channels stale after a disconnect so reopening fetches fresh state.
           set((state) => ({
             attachmentsLoadedByBot: {},
             knowledgeLoadedByBot: {},
@@ -736,16 +822,28 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             workflowsLoadedByBot: {},
             workflowDetailsByKey: {},
             workflowRunDetailsByKey: {},
+            channelsById:
+              activeId && state.channelsById[activeId]
+                ? { [activeId]: state.channelsById[activeId] }
+                : {},
+            channelLoadingById: {},
+            channelErrorById: {},
           }))
-          void get().hydrate()
-          if (get().skillLibraryOpen) {
-            void get().loadSkillLibrary({ force: true })
-          }
-          const activeId = get().activeBotId
-          if (activeId) {
-            void get().openBot(activeId, { pushHistory: false })
-            void get().loadBotSkillInclusions(activeId, { force: true })
-          }
+          void get()
+            .hydrate()
+            .then(() => {
+              if (get().skillLibraryOpen) {
+                void get().loadSkillLibrary({ force: true })
+              }
+              const currentActiveId = get().activeBotId
+              if (activeId && currentActiveId === activeId) {
+                void get().openBot(activeId, { pushHistory: false })
+                void get().loadBotSkillInclusions(activeId, { force: true })
+                if (hadActiveChannel) {
+                  void get().loadChannel(activeId, activeChannelQuery)
+                }
+              }
+            })
         }
       },
       onError: () => {
@@ -779,44 +877,16 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             cliHarnesses?: BotCliHarnessInfo[]
             degraded?: RemoteWebDegradedInfo | null
           }
-          const prevState = get()
-          const prevActiveId = prevState.activeBotId
-          const prevActiveBot = prevActiveId
-            ? (prevState.bots.find((bot) => bot.id === prevActiveId) ?? null)
-            : null
-          let recoveredParentId: string | null = null
-          let recoveryToast: { title: string; detail: string } | null = null
-          let replaceUrlTarget: string | null = null
+          let removal: ReturnType<typeof resolveActiveBotRemoval> | null = null
           set((state) => {
             const nextDegraded = data.degraded === undefined ? state.degraded : data.degraded
-            const activeExists =
-              !nextDegraded && (!state.activeBotId || data.bots.some((bot) => bot.id === state.activeBotId))
-            let nextActiveBotId: string | null = activeExists ? state.activeBotId : null
-            let nextPendingSubView = state.pendingSubView
-            if (!nextDegraded && state.activeBotId && !activeExists) {
-              if (prevActiveBot?.parentBotId) {
-                const survivingParent = data.bots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
-                if (survivingParent) {
-                  nextActiveBotId = survivingParent.id
-                  nextPendingSubView = 'channel'
-                  recoveredParentId = survivingParent.id
-                  replaceUrlTarget = botUrlPath(survivingParent.id)
-                  recoveryToast = {
-                    title: 'Sub-bot removed',
-                    detail: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
-                  }
-                } else {
-                  nextActiveBotId = null
-                  replaceUrlTarget = '/'
-                  recoveryToast = {
-                    title: 'Sub-bot removed',
-                    detail: `"${prevActiveBot.name}" and its parent bot were deleted.`,
-                  }
-                }
-              } else {
-                replaceUrlTarget = '/'
-              }
-            }
+            removal = resolveActiveBotRemoval(
+              state.activeBotId,
+              state.bots,
+              data.bots,
+              nextDegraded,
+              state.pendingSubView,
+            )
             const nextDefaultModel = data.defaultModel !== undefined ? data.defaultModel : state.defaultModel
             const nextDefaultEffort =
               data.defaultReasoningEffort !== undefined
@@ -915,19 +985,12 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                     skillInclusionsErrorByBot,
                   }
                 : {}),
-              activeBotId: nextActiveBotId,
-              pendingSubView: nextPendingSubView,
+              activeBotId: removal!.nextActiveBotId,
+              pendingSubView: removal!.nextPendingSubView,
             }
           })
-          if (replaceUrlTarget && window.location.pathname !== replaceUrlTarget) {
-            window.history.replaceState({ botId: recoveredParentId }, '', replaceUrlTarget)
-          }
-          if (recoveryToast) {
-            const notice = recoveryToast as { title: string; detail: string }
-            get().pushToast('info', notice.title, notice.detail)
-          }
-          if (recoveredParentId) {
-            void get().openBot(recoveredParentId, { pushHistory: false, subView: 'channel' })
+          if (removal) {
+            applyActiveBotRemovalSideEffects(removal)
           }
           return
         }
@@ -1392,9 +1455,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       try {
         const list = await remoteApi.listBots()
         const degraded = list.degraded ?? null
+        let removal: ReturnType<typeof resolveActiveBotRemoval> | null = null
         set((state) => {
-          const activeExists =
-            !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
+          removal = resolveActiveBotRemoval(
+            state.activeBotId,
+            state.bots,
+            list.bots,
+            degraded,
+            state.pendingSubView,
+          )
           return {
             bots: list.bots,
             groups: sortBotGroups(list.groups ?? []),
@@ -1408,9 +1477,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             loaded: true,
             loading: false,
             error: null,
-            activeBotId: activeExists ? state.activeBotId : null,
+            activeBotId: removal.nextActiveBotId,
+            pendingSubView: removal.nextPendingSubView,
           }
         })
+        if (removal) {
+          applyActiveBotRemovalSideEffects(removal)
+        }
       } catch (cause) {
         set({ loading: false, loaded: true, error: remoteErrorMessage(cause) })
       }
