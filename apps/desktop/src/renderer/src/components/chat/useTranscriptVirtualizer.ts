@@ -364,7 +364,18 @@ export function useTranscriptVirtualizer(
         if (anchorEl && anchorEl.isConnected) {
           const contentTopAfter = getElementContentTop(anchorEl, scroller, scale)
           if (contentTopAfter !== null) {
-            const layoutDelta = computeAnchorScrollDelta(anchor.contentTopBefore, contentTopAfter)
+            const layoutDelta = computeAnchorScrollDelta(
+              anchor.contentTopBefore,
+              contentTopAfter,
+              undefined,
+              anchor.scrollTopBefore !== undefined
+                ? {
+                    scrollTopBefore: anchor.scrollTopBefore,
+                    scrollTopAfter: scroller.scrollTop,
+                    maxScrollAfter: Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+                  }
+                : undefined,
+            )
             if (layoutDelta !== 0) {
               adjustScrollByDeltaRef.current(layoutDelta)
               stateRef.current.scrollTop = getRelativeScrollTop(scroller)

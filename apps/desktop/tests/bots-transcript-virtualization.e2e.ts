@@ -409,4 +409,184 @@ describe('Bots transcript virtualization & streaming optimization E2E (issue #14
       .poll(() => jumpedOldPin.evaluate((el) => el.classList.contains('og-bots__row--highlight')))
       .toBe(true)
   })
+
+  test('scrolls smoothly through tall messages and overflowing tool rows without clamping jumps or compositing bleed', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-virtual-scroll-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const dbPath = path.join(userDataDir, 'bots.sqlite')
+    const seed = openBotsDb(dbPath)
+    let latestId = ''
+    try {
+      seed.insertBot({
+        id: 'bot-virtual-scroll',
+        name: 'Smooth Scroll Bot',
+        parentBotId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+        about: 'Tests desktop virtualized scroll stability across tall messages and overflowing tool cards.',
+        model: null,
+        reasoningEffort: null,
+        settings: { ...defaultBotSettings(), showThinkingAndTools: true },
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: 'Done.',
+        lastMessageAt: 1_700_000_500_000,
+        unread: 0,
+      })
+
+      let ts = 1_700_000_001_000
+      for (let i = 1; i <= 35; i++) {
+        seed.insertMessage(
+          'bot-virtual-scroll',
+          { kind: i % 2 ? 'user' : 'assistant', text: `Earlier message #${i}`, thinking: '', streaming: false, at: ts++ },
+          ts,
+        )
+      }
+      const tallBody = Array.from(
+        { length: 22 },
+        (_, p) =>
+          `### Tall Section ${p + 1}\n\n- Detailed bullet ${p + 1} with \`code_${p}\` and verification notes.`,
+      ).join('\n\n')
+      seed.insertMessage(
+        'bot-virtual-scroll',
+        { kind: 'assistant', text: tallBody, thinking: 'Reasoning trace', thinkingDurationMs: 2200, streaming: false, at: ts++ },
+        ts,
+      )
+      seed.insertMessage(
+        'bot-virtual-scroll',
+        { kind: 'user', text: 'Follow-up question after tall response', at: ts++ },
+        ts,
+      )
+      const medBody = Array.from(
+        { length: 4 },
+        (_, p) => `### Step ${p + 1}\n\n- Bullet A for step ${p + 1}\n- Bullet B for step ${p + 1}`,
+      ).join('\n\n')
+      seed.insertMessage(
+        'bot-virtual-scroll',
+        { kind: 'assistant', text: medBody, thinking: 'More reasoning', thinkingDurationMs: 4400, streaming: false, at: ts++ },
+        ts,
+      )
+      // 38 overflowing ToolItems at the tail so scrolling upward mounts short unmeasured rows near bottom
+      // and scrolling downward unmounts the tall message simultaneously with mounting ToolItems.
+      for (let t = 1; t <= 38; t++) {
+        seed.insertMessage(
+          'bot-virtual-scroll',
+          {
+            kind: 'tool',
+            id: `tool-tail-${t}`,
+            name: 'bash',
+            summary: `very-long-command-that-overflows-the-tool-header-summary-width-and-tests-async-overflow-measurement-step-${t}-src/components/chat/deep/file.ts`,
+            status: 'done',
+            output: 'ok',
+            at: ts++,
+          },
+          ts,
+        )
+      }
+      const id = seed.insertMessage(
+        'bot-virtual-scroll',
+        { kind: 'assistant', text: 'Done.', thinking: '', streaming: false, at: ts++ },
+        ts,
+      )
+      latestId = String(id)
+    } finally {
+      seed.close()
+    }
+
+    app = await launchApp({ userDataDir })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    await page.getByTestId('welcome-bots').click()
+    await page.locator('[data-testid="bot-row"][data-bot-id="bot-virtual-scroll"]').click()
+
+    const transcript = page.getByTestId('bot-transcript')
+    await transcript.locator(`[data-message-id="${latestId}"]`).waitFor({ state: 'visible' })
+
+    // Verify Desktop stacking isolation, paint clipping, scoped spacer vars, and async tool overflow tooltip.
+    const layoutChecks = await page.evaluate(() => {
+      const controls = document.querySelector<HTMLElement>('.og-chat__controls')
+      const body = document.querySelector<HTMLElement>('.og-chat__body')
+      const wrap = document.querySelector<HTMLElement>('.og-chat__transcript-wrap')
+      const vlist = document.querySelector<HTMLElement>('[data-testid="bot-transcript-list"]')
+      if (!controls || !body || !wrap || !vlist) return null
+      const controlsStyle = getComputedStyle(controls)
+      const bodyStyle = getComputedStyle(body)
+      const wrapStyle = getComputedStyle(wrap)
+      return {
+        controlsZ: Number(controlsStyle.zIndex),
+        controlsIsolation: controlsStyle.isolation,
+        bodyZ: Number(bodyStyle.zIndex),
+        bodyOverflow: bodyStyle.overflow,
+        bodyContain: bodyStyle.contain,
+        wrapOverflow: wrapStyle.overflow,
+        wrapContain: wrapStyle.contain,
+        vlistTop: Number.parseInt(vlist.style.getPropertyValue('--og-vlist-bots-top') || '0', 10),
+        docRootTop: document.documentElement.style.getPropertyValue('--og-vlist-bots-top'),
+      }
+    })
+    expect(layoutChecks).not.toBeNull()
+    expect(layoutChecks!.controlsZ).toBeGreaterThan(layoutChecks!.bodyZ)
+    expect(layoutChecks!.controlsIsolation).toBe('isolate')
+    expect(layoutChecks!.bodyOverflow).toBe('hidden')
+    expect(layoutChecks!.bodyContain).toContain('paint')
+    expect(layoutChecks!.wrapOverflow).toBe('hidden')
+    expect(layoutChecks!.wrapContain).toContain('paint')
+    expect(layoutChecks!.vlistTop).toBeGreaterThan(0)
+    expect(layoutChecks!.docRootTop).toBe('')
+
+    // Overflowing tool summary tooltip still populates asynchronously via useEffect.
+    await expect
+      .poll(() => transcript.getByTestId('bot-tool-summary').last().getAttribute('data-tip'))
+      .toContain('very-long-command-that-overflows')
+
+    // Scroll up 22 steps across the tall message, then back down 24 steps so the tall message unmounts
+    // while overflowing ToolItems mount near the bottom. Verify zero anchor drift on both frames.
+    const steps = [
+      ...Array.from({ length: 22 }, () => -200),
+      ...Array.from({ length: 24 }, () => 200),
+    ]
+    let rangeTransitions = 0
+    for (const deltaY of steps) {
+      const check = await transcript.evaluate(async (el, delta) => {
+        const scrollerRect = el.getBoundingClientRect()
+        const rows = Array.from(el.querySelectorAll<HTMLElement>('.og-vlist__item[data-vlist-key]'))
+        const anchorEl = rows.find((row) => {
+          const rect = row.getBoundingClientRect()
+          return rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4
+        })
+        const anchorKey = anchorEl?.dataset.vlistKey ?? null
+        const offsetBefore = anchorEl ? anchorEl.getBoundingClientRect().top - scrollerRect.top : null
+        const beforeTop = el.scrollTop
+        const targetTop = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, beforeTop + delta))
+        const appliedDelta = targetTop - beforeTop
+        const firstBefore = rows[0]?.dataset.vlistKey
+        const lastBefore = rows.at(-1)?.dataset.vlistKey
+
+        el.scrollTop = targetTop
+        await new Promise<void>((r) => requestAnimationFrame(() => r()))
+        const f1Anchor = anchorKey
+          ? el.querySelector<HTMLElement>(`.og-vlist__item[data-vlist-key="${anchorKey}"]`)
+          : null
+        const f1Offset = f1Anchor ? f1Anchor.getBoundingClientRect().top - el.getBoundingClientRect().top : null
+        await new Promise<void>((r) => requestAnimationFrame(() => r()))
+        const f2Anchor = anchorKey
+          ? el.querySelector<HTMLElement>(`.og-vlist__item[data-vlist-key="${anchorKey}"]`)
+          : null
+        const f2Offset = f2Anchor ? f2Anchor.getBoundingClientRect().top - el.getBoundingClientRect().top : null
+        const rowsAfter = Array.from(el.querySelectorAll<HTMLElement>('.og-vlist__item[data-vlist-key]'))
+        const expectedOffset = offsetBefore !== null ? offsetBefore - appliedDelta : null
+        return {
+          f1Drift: expectedOffset !== null && f1Offset !== null ? Math.abs(f1Offset - expectedOffset) : 0,
+          f2Drift: expectedOffset !== null && f2Offset !== null ? Math.abs(f2Offset - expectedOffset) : 0,
+          rangeChanged:
+            rowsAfter[0]?.dataset.vlistKey !== firstBefore || rowsAfter.at(-1)?.dataset.vlistKey !== lastBefore,
+        }
+      }, deltaY)
+      if (check.rangeChanged) rangeTransitions++
+      expect(check.f1Drift).toBeLessThan(8)
+      expect(check.f2Drift).toBeLessThan(8)
+    }
+    expect(rangeTransitions).toBeGreaterThanOrEqual(10)
+  })
 })

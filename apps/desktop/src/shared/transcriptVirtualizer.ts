@@ -80,6 +80,18 @@ export interface VisibleScrollAnchor {
    * invariant to user scrolling occurring between capture and commit.
    */
   readonly contentTopBefore: number
+  /**
+   * Scroller `scrollTop` at anchor capture time, used to avoid double-subtracting
+   * browser scroll clamping when `scrollHeight` shrinks near the bottom before
+   * anchor compensation runs.
+   */
+  readonly scrollTopBefore?: number
+}
+
+export interface AnchorClampContext {
+  readonly scrollTopBefore: number
+  readonly scrollTopAfter: number
+  readonly maxScrollAfter: number
 }
 
 export interface ComputeRangeOptions {
@@ -630,6 +642,7 @@ export function selectVisibleScrollAnchor(options: {
         key: candidate.key,
         index: candidate.index,
         contentTopBefore: candidate.viewportTop + scrollTop,
+        scrollTopBefore: scrollTop,
       }
     }
   }
@@ -640,14 +653,32 @@ export function selectVisibleScrollAnchor(options: {
  * Compute the scrollTop compensation needed to keep an anchored row stationary
  * in the viewport, ignoring subpixel/spacer-rounding noise so touch momentum
  * scrolling is not perturbed unnecessarily.
+ *
+ * When `clampContext` is provided and `scrollHeight` shrank below
+ * `scrollTopBefore + clientHeight` (clamping `scrollTopAfter` down to
+ * `maxScrollAfter`), the desired target is computed from `scrollTopBefore` and
+ * clamped to `maxScrollAfter` so the browser's clamp is not double-subtracted.
  */
 export function computeAnchorScrollDelta(
   contentTopBefore: number,
   contentTopAfter: number,
   epsilon = ANCHOR_SCROLL_DELTA_EPSILON,
+  clampContext?: AnchorClampContext,
 ): number {
   if (!Number.isFinite(contentTopBefore) || !Number.isFinite(contentTopAfter)) return 0
-  const delta = contentTopAfter - contentTopBefore
+  const rawDelta = contentTopAfter - contentTopBefore
+  let delta = rawDelta
+  if (
+    clampContext &&
+    Number.isFinite(clampContext.scrollTopBefore) &&
+    Number.isFinite(clampContext.scrollTopAfter) &&
+    Number.isFinite(clampContext.maxScrollAfter) &&
+    clampContext.scrollTopBefore > clampContext.maxScrollAfter &&
+    Math.abs(clampContext.scrollTopAfter - clampContext.maxScrollAfter) <= 1.5
+  ) {
+    const desiredTarget = Math.max(0, Math.min(clampContext.scrollTopBefore + rawDelta, clampContext.maxScrollAfter))
+    delta = desiredTarget - clampContext.scrollTopAfter
+  }
   return Math.abs(delta) <= epsilon ? 0 : delta
 }
 

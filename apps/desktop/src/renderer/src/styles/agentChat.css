@@ -137,6 +137,9 @@
   white-space: nowrap;
 }
 .og-chat__controls {
+  position: relative;
+  z-index: 2;
+  isolation: isolate;
   display: flex;
   flex: none;
   flex-wrap: wrap;
@@ -180,10 +183,14 @@
   color: var(--accent);
 }
 .og-chat__body {
+  position: relative;
+  z-index: 0;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+  contain: paint;
   background: var(--bg-graph);
 }
 .og-chat__transcript-wrap {
@@ -192,6 +199,8 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+  contain: paint;
 }
 .og-chat__transcript {
   display: flex;

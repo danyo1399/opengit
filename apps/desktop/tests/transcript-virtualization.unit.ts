@@ -724,15 +724,54 @@ describe('TranscriptVirtualizerEngine', () => {
       key: 'msg:75',
       index: 75,
       contentTopBefore: 6900, // -1500 + 8400
+      scrollTopBefore: 8400,
     })
 
     // Suppose before commit, touch momentum scrolled up by 120px (scrollTop 8400 -> 8280),
     // AND an unmeasured tall row above msg:75 expanded by +2916px.
     // At commit time: viewportTopAfter = -1500 + 120 + 2916 = +1536, scrollTopAfter = 8280.
     // contentTopAfter = 1536 + 8280 = 9816 -> delta = 9816 - 6900 = +2916 (pure layout shift, preserving the 120px user scroll!).
-    expect(computeAnchorScrollDelta(tallAnchor!.contentTopBefore, 1536 + 8280)).toBe(2916)
+    expect(
+      computeAnchorScrollDelta(tallAnchor!.contentTopBefore, 1536 + 8280, undefined, {
+        scrollTopBefore: tallAnchor!.scrollTopBefore!,
+        scrollTopAfter: 8280,
+        maxScrollAfter: 14_000,
+      }),
+    ).toBe(2916)
 
-    // 2. Subpixel/spacer rounding noise (<= ANCHOR_SCROLL_DELTA_EPSILON) returns 0 so momentum scrolling is not disturbed.
+    // 2. When shorter-than-estimated rows mount above the viewport near the bottom,
+    // scrollHeight shrinks and the browser clamps scrollTop from scrollTopBefore (5092)
+    // down to maxScrollAfter (5074) before anchor compensation runs.
+    // The clamp (18px) must NOT be double-subtracted on top of the -218px content shift.
+    expect(
+      computeAnchorScrollDelta(5200, 5200 - 218, undefined, {
+        scrollTopBefore: 5092,
+        scrollTopAfter: 5074,
+        maxScrollAfter: 5074,
+      }),
+    ).toBe(-200)
+
+    // If scrollHeight shrinks purely below the viewport (contentTop unchanged) and clamps
+    // scrollTop to maxScrollAfter, no redundant scrollTop adjustment is emitted.
+    expect(
+      computeAnchorScrollDelta(5200, 5200, undefined, {
+        scrollTopBefore: 5282,
+        scrollTopAfter: 5182,
+        maxScrollAfter: 5182,
+      }),
+    ).toBe(0)
+
+    // If touch momentum already scrolled past the clamped maxScrollAfter ceiling,
+    // preserve the user's extra upward scroll rather than snapping back to scrollTopBefore.
+    expect(
+      computeAnchorScrollDelta(5200, 5200 - 218, undefined, {
+        scrollTopBefore: 5092,
+        scrollTopAfter: 5020,
+        maxScrollAfter: 5074,
+      }),
+    ).toBe(-218)
+
+    // 3. Subpixel/spacer rounding noise (<= ANCHOR_SCROLL_DELTA_EPSILON) returns 0 so momentum scrolling is not disturbed.
     expect(computeAnchorScrollDelta(6900, 6900 + ANCHOR_SCROLL_DELTA_EPSILON)).toBe(0)
     expect(computeAnchorScrollDelta(6900, 6900 - 0.5)).toBe(0)
     expect(computeAnchorScrollDelta(6900, 6901)).toBe(1)

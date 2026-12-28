@@ -2,7 +2,7 @@
  * Reusable transcript rendering primitives shared between repository Agent Chat
  * (`AgentChatView`) and persistent profile-scoped Bots (`BotsPane`).
  */
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 import {
   Check,
   ChevronRight,
@@ -729,7 +729,11 @@ export function ThinkingBlock({
 function useIsOverflowing(ref: RefObject<HTMLElement | null>, content: string): boolean {
   const [overflowing, setOverflowing] = useState(false)
 
-  useLayoutEffect(() => {
+  // Measure in useEffect (not useLayoutEffect) so mounting tool/approval rows inside
+  // a virtualized transcript never forces synchronous browser layout before the parent
+  // virtualizer's useLayoutEffect applies updated spacer heights (which would temporarily
+  // shrink scrollHeight and clamp scrollTop upward).
+  useEffect(() => {
     const el = ref.current
     if (!el) {
       setOverflowing(false)
