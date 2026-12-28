@@ -1826,6 +1826,7 @@ export async function createCliBotSessionHandle(
   function applyCanonicalTranscriptItem(
     item: CanonicalTimelineItem,
     preBoundTranscriptMatches?: ReadonlyMap<string, TrackedToolCall>,
+    preBoundReserved?: ReadonlySet<TrackedToolCall>,
   ): void {
     if (disposed) return
     if (reconciledKeys.has(item.sourceKey)) return
@@ -1879,6 +1880,7 @@ export async function createCliBotSessionHandle(
           name: normalized.toolName,
           input: normalized.input,
           canonicalArgs,
+          exclude: preBoundReserved,
         })
       if (matched) {
         if (!matched.transcriptCallId) {
@@ -1986,7 +1988,7 @@ export async function createCliBotSessionHandle(
       }
     }
     for (const item of items) {
-      applyCanonicalTranscriptItem(item, preBound)
+      applyCanonicalTranscriptItem(item, preBound, reserved)
     }
   }
 

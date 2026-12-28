@@ -73,6 +73,8 @@ export interface FakeInteractiveAgyToolStep {
   mcpCalls?: Array<{ name: string; args?: Record<string, unknown>; hookCallId?: string }>
   parallelCalls?: boolean
   hookBeforeTranscript?: boolean
+  /** Optional indices of calls whose PreToolUse fires before PLANNER_RESPONSE while remaining calls fire after. */
+  preHookIndices?: number[]
   reverseHookOrder?: boolean
   deferToolResults?: boolean
   omitTranscriptToolIds?: boolean
@@ -621,9 +623,30 @@ async function handlePromptTurn(promptText) {
     }
 
     const hookOrderCalls = reverseHookOrder ? [...combinedCalls].reverse() : combinedCalls
+    const preHookIndexSet = Array.isArray(st.preHookIndices) ? new Set(st.preHookIndices) : null
+    const preHookEmitted = new Set()
 
-    if (hookBeforeTranscript) {
+    if (preHookIndexSet && preHookIndexSet.size > 0) {
+      for (let i = 0; i < combinedCalls.length; i++) {
+        if (!preHookIndexSet.has(i)) continue
+        const c = combinedCalls[i]
+        preHookEmitted.add(c.callId)
+        emitHook(
+          {
+            hookEventName: 'PreToolUse',
+            toolCall: { id: c.callId, name: c.rawName, args: c.rawArgs },
+            ...(activeConvId ? { conversationId: activeConvId } : {}),
+            ...hookTranscriptField,
+          },
+          turnUseHookRelay,
+        )
+      }
+      await sleepCancellable(80)
+      writePlannerStep()
+      await sleepCancellable(80)
+    } else if (hookBeforeTranscript) {
       for (const c of hookOrderCalls) {
+        preHookEmitted.add(c.callId)
         emitHook(
           {
             hookEventName: 'PreToolUse',
@@ -641,6 +664,7 @@ async function handlePromptTurn(promptText) {
       writePlannerStep()
       if (parallel) {
         for (const c of hookOrderCalls) {
+          preHookEmitted.add(c.callId)
           emitHook(
             {
               hookEventName: 'PreToolUse',
@@ -658,7 +682,7 @@ async function handlePromptTurn(promptText) {
     const deferredResults = []
     for (let i = 0; i < combinedCalls.length; i++) {
       const c = combinedCalls[i]
-      if (!parallel && !hookBeforeTranscript) {
+      if (!preHookEmitted.has(c.callId)) {
         emitHook(
           {
             hookEventName: 'PreToolUse',

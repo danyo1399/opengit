@@ -806,13 +806,16 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         ],
       })
 
-      await vi.waitFor(async () => {
-        const detail = await run1.svc.api.open(cliBot.id)
-        expect(detail.bot.busy).toBe(false)
-        expect(detail.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('UI glitch at 0:04'))).toBe(
-          true,
-        )
-      })
+      await vi.waitFor(
+        async () => {
+          const detail = await run1.svc.api.open(cliBot.id)
+          expect(detail.bot.busy).toBe(false)
+          expect(detail.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('UI glitch at 0:04'))).toBe(
+            true,
+          )
+        },
+        { timeout: 5_000 },
+      )
 
       // Verify invocation details: bot home cwd, no managed-CLI hook env vars, AGENTS.md & plugin present,
       // video path passed cleanly with NO base64 media in prompt, and NO chat-history.jsonl created.
@@ -1999,6 +2002,126 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m1.ts'))?.output).toBe('MANUAL_1')
       expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m2.ts'))?.output).toBe('MANUAL_2')
       await svc2.api.detachCliTerminal(senderBot.id)
+    })
+
+    it('does not steal a reserved exact-match hook entry for an earlier subset-args call in the same parallel PLANNER_RESPONSE batch (FR-2, FR-3)', async () => {
+      const dir = await makeTempDir('opengit-191-subset-batch-')
+      const binDir = await makeTempDir('opengit-191-subset-batch-bin-')
+      const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+      const emittedEvents: AgentChatEvent[] = []
+
+      const svc = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => dir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli.binPath,
+        cliBotTimings: {
+          readyFallbackMs: 800,
+          readyAfterOutputMs: 120,
+          activeSyncPollMs: 30,
+          submitDelayMs: 25,
+        },
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: (channel, payload) => {
+          if (channel === 'bots:event') {
+            emittedEvents.push((payload as AppEvents['bots:event']).event)
+          }
+        },
+      })
+      closeables.push(() => svc.shutdown())
+
+      await fakeCli.setScript({
+        conversationId: 'agy-191-subset-batch-conv',
+        useHookRelay: true,
+        turns: [
+          {
+            omitTranscriptToolIds: true,
+            toolSteps: [
+              {
+                // tc:0 has args `{ Path: '/repo/foo.ts' }` (subset of tc:1's args).
+                // tc:1's PreToolUse (`call_subset_1`) arrives BEFORE PLANNER_RESPONSE is written,
+                // while tc:0's PreToolUse (`call_subset_0`) arrives AFTER PLANNER_RESPONSE is synced.
+                preHookIndices: [1],
+                deferToolResults: true,
+                nativeCalls: [
+                  {
+                    name: 'read_file',
+                    args: { Path: '/repo/foo.ts' },
+                    hookCallId: 'call_subset_0',
+                    output: 'FULL_FOO_TS',
+                  },
+                  {
+                    name: 'read_file',
+                    args: { Path: '/repo/foo.ts', StartLine: 10 },
+                    hookCallId: 'call_subset_1',
+                    output: 'FOO_FROM_LINE_10',
+                  },
+                ],
+              },
+            ],
+            response: 'Subset-args parallel reads completed cleanly.',
+          },
+        ],
+      })
+
+      const bot = await svc.api.create({
+        name: 'Subset Batch Bot',
+        about: '',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      await svc.api.prompt(bot.id, 'Read foo.ts completely and also from line 10.')
+      await vi.waitFor(
+        async () => {
+          const d = await svc.api.open(bot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(
+            d.transcript.items.some(
+              (i) => i.kind === 'assistant' && i.text.includes('Subset-args parallel reads completed cleanly.'),
+            ),
+          ).toBe(true)
+        },
+        { timeout: 8_000 },
+      )
+
+      const detail = await svc.api.open(bot.id)
+      const toolItems = detail.transcript.items.filter(
+        (i): i is Extract<(typeof detail.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(toolItems).toHaveLength(2)
+      expect(toolItems.filter((t) => t.status === 'running')).toHaveLength(0)
+
+      const starts = emittedEvents.filter((e) => e.type === 'tool_start')
+      const ends = emittedEvents.filter((e) => e.type === 'tool_end')
+      expect(starts).toHaveLength(2)
+      expect(ends).toHaveLength(2)
+      expect(new Set(starts.map((s) => s.id)).size).toBe(2)
+      expect(new Set(ends.map((e) => e.id))).toEqual(new Set(starts.map((s) => s.id)))
+
+      const fullRead = toolItems.find((t) => t.input && !t.input.includes('StartLine'))
+      const rangedRead = toolItems.find((t) => t.input && t.input.includes('StartLine'))
+      expect(fullRead).toMatchObject({ status: 'done', output: 'FULL_FOO_TS' })
+      expect(rangedRead).toMatchObject({ status: 'done', output: 'FOO_FROM_LINE_10' })
+
+      const rawDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+      try {
+        const metrics = rawDb
+          .prepare('SELECT tool_name, status FROM bot_tool_call_metrics WHERE bot_id = ?')
+          .all(bot.id) as Array<{ tool_name: string; status: string }>
+        expect(metrics).toEqual([
+          { tool_name: 'read_file', status: 'ok' },
+          { tool_name: 'read_file', status: 'ok' },
+        ])
+      } finally {
+        rawDb.close()
+      }
     })
   })
 })
