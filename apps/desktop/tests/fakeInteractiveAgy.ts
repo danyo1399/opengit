@@ -59,6 +59,10 @@ export interface FakeInteractiveAgyTurnScript {
   error?: string
   exitCode?: number
   mcpCalls?: Array<{ name: string; args?: Record<string, unknown> }>
+  /** Emit all PreToolUse hooks upfront before invoking MCP calls (exercises parallel tool call tracking). */
+  parallelMcpCalls?: boolean
+  /** Defer writing GENERIC tool_result rows until after all PostToolUse hooks fire. */
+  deferToolResults?: boolean
 }
 
 export interface FakeInteractiveAgyCompactScript {
@@ -455,34 +459,81 @@ async function handlePromptTurn(promptText) {
       content: '',
       tool_calls: toolCalls,
     })
+    const deferredResults = []
+    if (turn.parallelMcpCalls) {
+      for (let i = 0; i < turn.mcpCalls.length; i++) {
+        const call = turn.mcpCalls[i]
+        const callId = 'tc_' + idx + '_' + i
+        const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
+        emitHook({
+          hookEventName: 'PreToolUse',
+          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          transcriptPath,
+        })
+      }
+      await sleepCancellable(60)
+    }
     for (let i = 0; i < turn.mcpCalls.length; i++) {
       const call = turn.mcpCalls[i]
       const callId = 'tc_' + idx + '_' + i
       const mcpParams = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
-      emitHook({
-        hookEventName: 'PreToolUse',
-        toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-        ...(activeConvId ? { conversationId: activeConvId } : {}),
-        transcriptPath,
-      })
+      if (!turn.parallelMcpCalls) {
+        emitHook({
+          hookEventName: 'PreToolUse',
+          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          transcriptPath,
+        })
+        if (turn.deferToolResults) {
+          await sleepCancellable(40)
+        }
+      }
       const resp = await callMcp(call.name, call.args ?? {})
       const outText = resp?.result?.content?.[0]?.text ?? JSON.stringify(resp)
       const isErr = Boolean(resp?.result?.isError || resp?.error)
-      appendTranscript({
+      const resultEntry = {
         type: 'GENERIC',
         tool_call_id: callId,
         tool_name: 'call_mcp_tool',
         content: outText,
         is_error: isErr,
         status: isErr ? 'ERROR' : 'DONE',
-      })
-      emitHook({
-        hookEventName: 'PostToolUse',
-        toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
-        ...(isErr ? { error: outText } : {}),
-        ...(activeConvId ? { conversationId: activeConvId } : {}),
-        transcriptPath,
-      })
+      }
+      if (turn.deferToolResults || turn.parallelMcpCalls) {
+        deferredResults.push({ callId, mcpParams, isErr, outText, resultEntry })
+        if (!turn.parallelMcpCalls) {
+          emitHook({
+            hookEventName: 'PostToolUse',
+            toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
+            ...(isErr ? { error: outText } : {}),
+            ...(activeConvId ? { conversationId: activeConvId } : {}),
+            transcriptPath,
+          })
+          await sleepCancellable(40)
+        }
+      } else {
+        appendTranscript(resultEntry)
+        emitHook({
+          hookEventName: 'PostToolUse',
+          toolCall: { id: callId, name: 'call_mcp_tool', args: mcpParams },
+          ...(isErr ? { error: outText } : {}),
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          transcriptPath,
+        })
+      }
+    }
+    for (const item of deferredResults) {
+      appendTranscript(item.resultEntry)
+      if (turn.parallelMcpCalls) {
+        emitHook({
+          hookEventName: 'PostToolUse',
+          toolCall: { id: item.callId, name: 'call_mcp_tool', args: item.mcpParams },
+          ...(item.isErr ? { error: item.outText } : {}),
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          transcriptPath,
+        })
+      }
     }
   }
 

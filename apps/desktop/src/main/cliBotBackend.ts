@@ -1188,6 +1188,7 @@ export async function createCliBotSessionHandle(
 
   // Active turn & tool deduplication state
   const activeTools = new Map<string, { id: string; name: string; startedAt: number; isOpengitMcpTool: boolean }>()
+  const claimedMcpToolCallIds = new Set<string>()
   const completedToolCallIds = new Set<string>()
   const mcpBridgeManagedStepIds = new Set<string>()
   let suppressNextUserInputCount = 0
@@ -1514,6 +1515,7 @@ export async function createCliBotSessionHandle(
       mcpBridgeManagedStepIds.delete(active.id)
     }
     activeTools.clear()
+    claimedMcpToolCallIds.clear()
   }
 
   function applyCanonicalTranscriptItem(item: CanonicalTimelineItem): void {
@@ -1606,6 +1608,7 @@ export async function createCliBotSessionHandle(
       completedToolCallIds.add(toolCallId)
       const active = activeTools.get(toolCallId)
       if (active) activeTools.delete(toolCallId)
+      claimedMcpToolCallIds.delete(toolCallId)
       const rawOutput = item.output || item.error || ''
       emitEvent({
         type: 'tool_end',
@@ -1825,6 +1828,7 @@ export async function createCliBotSessionHandle(
     currentTurnLastEventKind = 'none'
     completedToolCallIds.clear()
     activeTools.clear()
+    claimedMcpToolCallIds.clear()
     mcpBridgeManagedStepIds.clear()
   }
 
@@ -1946,6 +1950,7 @@ export async function createCliBotSessionHandle(
         if (ev.toolError) {
           const active = activeTools.get(ev.toolCallId)!
           activeTools.delete(ev.toolCallId)
+          claimedMcpToolCallIds.delete(ev.toolCallId)
           completedToolCallIds.add(ev.toolCallId)
           emitEvent({
             type: 'tool_end',
@@ -2234,7 +2239,8 @@ export async function createCliBotSessionHandle(
         onToolExecuted: options.onToolExecuted,
         resolveActiveToolCallId: (toolName) => {
           for (const active of activeTools.values()) {
-            if (active.isOpengitMcpTool && active.name === toolName) {
+            if (active.isOpengitMcpTool && active.name === toolName && !claimedMcpToolCallIds.has(active.id)) {
+              claimedMcpToolCallIds.add(active.id)
               return active.id
             }
           }
@@ -3271,6 +3277,7 @@ export async function createCliBotSessionHandle(
       }
       mcpBridgeManagedStepIds.clear()
       activeTools.clear()
+      claimedMcpToolCallIds.clear()
       completedToolCallIds.clear()
       setStatus('ended')
       listeners.clear()

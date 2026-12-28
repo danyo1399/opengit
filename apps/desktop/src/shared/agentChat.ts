@@ -2108,7 +2108,11 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
       if (event.toolCallId) {
         const toolIdx = items.findIndex(
-          (item) => item.kind === 'tool' && item.id === event.toolCallId && item.status !== 'error',
+          (item) =>
+            item.kind === 'tool' &&
+            item.id === event.toolCallId &&
+            item.status !== 'error' &&
+            !item.linkedOutgoingMessageId,
         )
         if (toolIdx >= 0) {
           const linkedId = event.messageId ?? event.toolCallId

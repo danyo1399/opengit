@@ -45,6 +45,7 @@ import { createBotsApi } from '../src/main/bots'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { openBotsDb } from '../src/main/botsDb'
+import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 
 vi.mock('@renderer/api/client', () => ({
   api: {
@@ -739,10 +740,205 @@ describe('Outgoing direct bot messages (Issue #180)', () => {
     const out = hydrated.transcript.items.find((i) => i.kind === 'outgoing_bot_message')
     expect(out?.kind === 'outgoing_bot_message' && out.toolCallId).toBe('agy-pretool-call-99')
 
-    // TR-5: CLI compaction context stats MUST ignore outgoing_bot_message mirror rows!
+    // TR-5: CLI compaction context stats & compactable history MUST ignore outgoing_bot_message mirror rows!
+    expect(db.hasCliCompactableHistory(cliBot.id)).toBe(false)
     const afterStats = db.getCliCompactionContextStats(cliBot.id)
     expect(afterStats.hasHistory).toBe(false)
+    expect(afterStats.alreadyCompacted).toBe(false)
     expect(afterStats.estimatedTokens).toBe(0)
+
+    // Even after a compaction/reset boundary notice followed only by outgoing_bot_message rows,
+    // compactable history remains false and alreadyCompacted only becomes true if real conversational
+    // messages existed before the boundary.
+    db.insertMessage(
+      cliBot.id,
+      { kind: 'notice', tone: 'info', text: 'Compacted conversation.' },
+      Date.now() + 10,
+    )
+    db.insertMessage(
+      cliBot.id,
+      {
+        kind: 'outgoing_bot_message',
+        text: 'Post-boundary outgoing mirror only',
+        targetBotId: peer.id,
+        targetBotName: peer.name,
+        targetRole: 'peer',
+        deliveryStatus: 'delivered',
+        toolName: 'message_bot',
+        toolCallId: 'agy-pretool-call-100',
+      },
+      Date.now() + 20,
+    )
+    expect(db.hasCliCompactableHistory(cliBot.id)).toBe(false)
+    const afterEmptyBoundaryStats = db.getCliCompactionContextStats(cliBot.id)
+    expect(afterEmptyBoundaryStats.hasHistory).toBe(false)
+    expect(afterEmptyBoundaryStats.alreadyCompacted).toBe(false)
+    expect(afterEmptyBoundaryStats.estimatedTokens).toBe(0)
+
+    // Now record a real user message, then a compaction notice, then an outgoing_bot_message mirror:
+    // alreadyCompacted should be true (real history existed prior to compaction) while hasCliCompactableHistory stays false!
+    db.insertMessage(
+      cliBot.id,
+      { kind: 'user', text: 'Real user prompt before compaction', origin: { kind: 'user' } },
+      Date.now() + 30,
+    )
+    expect(db.hasCliCompactableHistory(cliBot.id)).toBe(true)
+    db.insertMessage(
+      cliBot.id,
+      { kind: 'notice', tone: 'info', text: 'Compacted conversation.' },
+      Date.now() + 40,
+    )
+    db.insertMessage(
+      cliBot.id,
+      {
+        kind: 'outgoing_bot_message',
+        text: 'Outgoing mirror after real compaction',
+        targetBotId: peer.id,
+        targetBotName: peer.name,
+        targetRole: 'peer',
+        deliveryStatus: 'delivered',
+        toolName: 'message_bot',
+        toolCallId: 'agy-pretool-call-101',
+      },
+      Date.now() + 50,
+    )
+    expect(db.hasCliCompactableHistory(cliBot.id)).toBe(false)
+    const afterRealCompactionStats = db.getCliCompactionContextStats(cliBot.id)
+    expect(afterRealCompactionStats.hasHistory).toBe(false)
+    expect(afterRealCompactionStats.alreadyCompacted).toBe(true)
+    expect(afterRealCompactionStats.estimatedTokens).toBe(0)
+  })
+
+  it('tracks distinct claimed MCP toolCallIds across multiple CLI message_bot calls in a single turn (parallel failed-then-succeeded and sequential deferred tool_result) without overwriting linked tool rows (FR-2, TR-2, TR-3)', async () => {
+    const dir = await makeTempDir('opengit-cli-multi-send-')
+    const binDir = await makeTempDir('opengit-cli-multi-send-bin-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    const peerReceived: Array<{ peerId: string; message: string }> = []
+
+    const fake = createFakeBotBackend({
+      async onPrompt(ctx) {
+        peerReceived.push({ peerId: ctx.sessionId, message: ctx.message })
+        await ctx.callTool('respond_to_message', { noResponse: true })
+        ctx.emit({ type: 'text', delta: 'Ack.' })
+        ctx.emit({ type: 'message_end' })
+      },
+    })
+
+    const svc = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const cliSender = await svc.api.create({
+      name: 'CLI Multi Sender',
+      about: 'Sends multiple direct messages in one turn.',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+    const peerA = await svc.api.create({ name: 'Peer Alpha', about: 'First target.' })
+    const peerB = await svc.api.create({ name: 'Peer Beta', about: 'Second target.' })
+
+    await fakeCli.setScript({
+      conversationId: 'agy-conv-multi-send-1',
+      turns: [
+        {
+          // Turn 1: parallel PreToolUse hooks for 3 message_bot calls:
+          // call 0 fails (self-send), call 1 succeeds (Peer Alpha), call 2 succeeds (Peer Beta).
+          parallelMcpCalls: true,
+          mcpCalls: [
+            { name: 'message_bot', args: { botId: cliSender.id, text: 'Self send should fail' } },
+            { name: 'message_bot', args: { botId: peerA.id, text: 'Parallel direct message to Alpha' } },
+            { name: 'message_bot', args: { botId: peerB.id, text: 'Parallel direct message to Beta' } },
+          ],
+          response: 'Turn 1 multi-send complete.',
+        },
+        {
+          // Turn 2: sequential calls where PostToolUse fires before transcript tool_result is written
+          // (so the first call stays in activeTools while the second call runs).
+          deferToolResults: true,
+          mcpCalls: [
+            { name: 'message_bot', args: { botId: peerA.id, text: 'Sequential deferred message 1' } },
+            { name: 'message_bot', args: { botId: peerB.id, text: 'Sequential deferred message 2' } },
+          ],
+          response: 'Turn 2 sequential deferred multi-send complete.',
+        },
+      ],
+    })
+
+    // Turn 1: failed + 2 succeeded parallel message_bot calls in one CLI turn.
+    await svc.api.prompt(cliSender.id, 'Send turn 1 direct messages')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(cliSender.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 1 multi-send complete.')),
+        ).toBe(true)
+      },
+      { timeout: 15_000 },
+    )
+
+    const detail1 = await svc.api.open(cliSender.id)
+    const outgoing1 = detail1.transcript.items.filter(
+      (i): i is Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }> => i.kind === 'outgoing_bot_message',
+    )
+    expect(outgoing1).toHaveLength(2)
+    expect(outgoing1.map((o) => o.toolCallId)).toEqual(['tc_0_1', 'tc_0_2'])
+
+    const msgTools1 = detail1.transcript.items.filter(
+      (i): i is Extract<AgentTranscriptItem, { kind: 'tool' }> => i.kind === 'tool' && i.name === 'message_bot',
+    )
+    expect(msgTools1).toHaveLength(3)
+    const failedTool = msgTools1.find((t) => t.id === 'tc_0_0')!
+    const okTool1 = msgTools1.find((t) => t.id === 'tc_0_1')!
+    const okTool2 = msgTools1.find((t) => t.id === 'tc_0_2')!
+    expect(failedTool.status).toBe('error')
+    expect(failedTool.linkedOutgoingMessageId).toBeUndefined()
+    expect(okTool1.status).toBe('done')
+    expect(okTool1.linkedOutgoingMessageId).toBe(outgoing1[0].id)
+    expect(okTool2.status).toBe('done')
+    expect(okTool2.linkedOutgoingMessageId).toBe(outgoing1[1].id)
+
+    // With Show thinking & tool calls ON: failed tc_0_0 remains visible, BOTH tc_0_1 and tc_0_2 are suppressed!
+    const shown1 = visibleBotTranscriptItems(detail1.transcript.items, true)
+    const visibleMsgTools1 = shown1.entries.filter((e) => e.item.kind === 'tool' && e.item.name === 'message_bot')
+    expect(visibleMsgTools1).toHaveLength(1)
+    expect(visibleMsgTools1[0].item.kind === 'tool' && visibleMsgTools1[0].item.id).toBe('tc_0_0')
+    expect(shown1.entries.filter((e) => e.item.kind === 'outgoing_bot_message')).toHaveLength(2)
+
+    // Turn 2: two sequential message_bot calls where PostToolUse keeps tc_1_0 in activeTools during tc_1_1.
+    await svc.api.prompt(cliSender.id, 'Send turn 2 sequential messages')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(cliSender.id)
+        expect(d.bot.busy).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Turn 2 sequential deferred multi-send complete.'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 15_000 },
+    )
+
+    const detail2 = await svc.api.open(cliSender.id)
+    const outgoing2 = detail2.transcript.items.filter(
+      (i): i is Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }> => i.kind === 'outgoing_bot_message',
+    )
+    expect(outgoing2).toHaveLength(4)
+    expect(outgoing2.slice(2).map((o) => o.toolCallId)).toEqual(['tc_1_0', 'tc_1_1'])
+
+    const shown2 = visibleBotTranscriptItems(detail2.transcript.items, true)
+    const visibleMsgTools2 = shown2.entries.filter((e) => e.item.kind === 'tool' && e.item.name === 'message_bot')
+    // Only the failed tc_0_0 tool row remains visible; all 4 successful sends have their generic chips suppressed!
+    expect(visibleMsgTools2).toHaveLength(1)
+    expect(visibleMsgTools2[0].item.kind === 'tool' && visibleMsgTools2[0].item.id).toBe('tc_0_0')
+    expect(shown2.entries.filter((e) => e.item.kind === 'outgoing_bot_message')).toHaveLength(4)
+    expect(peerReceived.length).toBeGreaterThanOrEqual(4)
   })
 
   it('suppresses linked tool chips incrementally across live updates, CLI tool_end reconciliation, and paginated prepends while preserving unlinked/legacy tool rows (TR-3, FR-4, FR-8)', () => {
@@ -825,6 +1021,41 @@ describe('Outgoing direct bot messages (Issue #180)', () => {
     cliProj = projectBotTranscriptIncremental(cliProj, cliTranscript.items, true, 'cli-1')
     expect(cliProj.entries).toHaveLength(1)
     expect(cliProj.entries[0].item.kind).toBe('outgoing_bot_message')
+
+    // 2b. Guard against overwriting an already-linked tool row if a duplicate toolCallId arrives.
+    const dupLinked = applyAgentChatEvents(EMPTY_TRANSCRIPT, [
+      {
+        type: 'tool_start',
+        id: 'tc-shared-guard',
+        name: 'message_bot',
+        summary: 'to bot-2: First',
+        at: 2500,
+      },
+      {
+        type: 'outgoing_bot_message',
+        messageId: '201',
+        text: 'First outgoing',
+        targetBotId: 'bot-2',
+        targetBotName: 'Worker',
+        deliveryStatus: 'delivered',
+        toolName: 'message_bot',
+        toolCallId: 'tc-shared-guard',
+        at: 2501,
+      },
+      {
+        type: 'outgoing_bot_message',
+        messageId: '202',
+        text: 'Second outgoing with colliding toolCallId',
+        targetBotId: 'bot-2',
+        targetBotName: 'Worker',
+        deliveryStatus: 'delivered',
+        toolName: 'message_bot',
+        toolCallId: 'tc-shared-guard',
+        at: 2502,
+      },
+    ])
+    const guardedTool = dupLinked.items.find((i) => i.kind === 'tool' && i.id === 'tc-shared-guard')
+    expect(guardedTool?.kind === 'tool' && guardedTool.linkedOutgoingMessageId).toBe('201')
 
     // 3. Paginated prepend: older page contains linked tool row + legacy unlinked tool row + failed tool row!
     const newerPage: AgentTranscriptItem[] = [

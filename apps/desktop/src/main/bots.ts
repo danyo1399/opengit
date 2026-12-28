@@ -6645,9 +6645,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           nextItems[idx] = nextItem
           let matchedToolIdx = -1
           if (stamped.toolCallId) {
-            matchedToolIdx = nextItems.findIndex(
-              (entry) => entry.kind === 'tool' && entry.id === stamped.toolCallId && entry.status !== 'error',
-            )
+            matchedToolIdx = nextItems.findIndex((entry, entryIdx) => {
+              if (entry.kind !== 'tool' || entry.id !== stamped.toolCallId || entry.status === 'error') {
+                return false
+              }
+              const prevEntry = prevItems[entryIdx]
+              return !(prevEntry?.kind === 'tool' && prevEntry.linkedOutgoingMessageId)
+            })
             if (matchedToolIdx >= 0) {
               const matchedTool = nextItems[matchedToolIdx] as Extract<AgentTranscriptItem, { kind: 'tool' }>
               const updatedTool: AgentTranscriptItem = {

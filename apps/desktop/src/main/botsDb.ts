@@ -3022,10 +3022,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     `SELECT id, payload FROM bot_messages WHERE bot_id = ? AND kind = 'notice' ORDER BY id DESC`,
   )
   const stmtHasConversationalMessageAfter = db.prepare(
-    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') LIMIT 1`,
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') != 'outgoing_bot_message') LIMIT 1`,
   )
   const stmtHasAnyConversationalMessage = db.prepare(
-    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND kind IN ('text', 'tool', 'thinking') LIMIT 1`,
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND kind IN ('text', 'tool', 'thinking') AND (kind != 'text' OR COALESCE(json_extract(payload, '$.kind'), '') != 'outgoing_bot_message') LIMIT 1`,
   )
   const stmtListConversationalMessagesAfter = db.prepare(
     `SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') ORDER BY id ASC`,
