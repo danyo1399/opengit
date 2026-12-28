@@ -754,13 +754,15 @@ export function ToolItem({
   item,
   actorLabel,
   onAnswer,
+  readOnly = false,
   cachedToolOutput,
   onLoadToolOutput,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
   actorLabel?: string
-  onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
+  onAnswer?: (requestId: string, answer: AgentApproval) => Promise<void> | void
+  readOnly?: boolean
   cachedToolOutput?: BotToolOutputDetail
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   testIdPrefix?: string
@@ -850,6 +852,11 @@ export function ToolItem({
           {headerSummary}
         </span>
         {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
+        {waiting && (readOnly || !onAnswer) && (
+          <span className="og-chat__tool-answer og-chat__tool-answer--pending" data-testid={`${testIdPrefix}-approval-status`}>
+            awaiting approval
+          </span>
+        )}
         {running ? (
           <ElapsedTimer since={item.startedAt} testId={`${testIdPrefix}-tool-timer`} />
         ) : (
@@ -869,7 +876,7 @@ export function ToolItem({
           </pre>
         </div>
       )}
-      {waiting && item.approval && (
+      {waiting && item.approval && !readOnly && onAnswer && (
         <ApprovalActions
           requestId={item.approval.requestId}
           tool={item.name}
@@ -917,11 +924,13 @@ export function ApprovalItem({
   item,
   actorLabel,
   onAnswer,
+  readOnly = false,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'approval' }>
   actorLabel?: string
-  onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
+  onAnswer?: (requestId: string, answer: AgentApproval) => Promise<void> | void
+  readOnly?: boolean
   testIdPrefix?: string
 }) {
   const [open, setOpen] = useState(false)
@@ -954,6 +963,11 @@ export function ApprovalItem({
           {headerSummary}
         </span>
         {!pending && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
+        {pending && (readOnly || !onAnswer) && (
+          <span className="og-chat__tool-answer og-chat__tool-answer--pending" data-testid={`${testIdPrefix}-approval-status`}>
+            awaiting approval
+          </span>
+        )}
       </button>
       {showCall && (
         <div className="og-chat__tool-section og-chat__tool-section--call">
@@ -963,7 +977,7 @@ export function ApprovalItem({
           </pre>
         </div>
       )}
-      {pending && (
+      {pending && !readOnly && onAnswer && (
         <ApprovalActions
           requestId={item.requestId}
           tool={item.tool}

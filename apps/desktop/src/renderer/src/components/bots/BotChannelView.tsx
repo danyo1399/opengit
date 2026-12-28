@@ -9,11 +9,21 @@
  * - Chronological, live-updating, paginated stream of immutable channel events
  *   (`channel.created`, `bot.joined`, `bot.left`, `bot.renamed`, `message.posted`, `bot.turn.settled`),
  *   projecting mentions using current bot names with `nameAtSend` fallback.
- * - Read-only/debug participant transcript drawer when clicking any live participant.
+ * - Read-only participant transcript drawer reusing the shared Bot chat transcript
+ *   renderer (`BotTranscriptItem`) and `botStore` live/paginated transcript pipeline.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   CheckCircle2,
   FileText,
@@ -33,29 +43,51 @@ import {
 } from 'lucide-react'
 import type { AgentTranscriptItem } from '@shared/agentChat'
 import {
+  activeTranscriptStatusFromProjection,
+  projectBotTranscriptIncremental,
+  type IncrementalBotTranscriptProjection,
+} from '@shared/transcriptProjection'
+import {
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
   formatBotMessageTime,
   projectChannelMessageText,
   resolveChannelDisplayName,
+  resolveQuoteAuthorLabel,
   type BotAvatarColorId,
   type BotChannelEvent,
   type BotChannelEventFilter,
   type BotChannelParticipant,
+  type BotMessagePin,
   type BotSummary,
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
-import { toast } from '@renderer/state/uiStore'
+import { openContextMenu, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
+import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { TranscriptActivity } from '@renderer/components/chat/ChatTranscriptItems'
+import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
+import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/components/chat/useTranscriptVirtualizer'
 import { cx } from '@renderer/util/cx'
+import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
+import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
 import { joinPath } from '@renderer/util/paths'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
+import {
+  BotTranscriptItem,
+  buildBotOriginDirectory,
+  deriveBotTranscriptAttachments,
+  deriveBotTranscriptPinMap,
+  parseNumericMessageId,
+} from './BotTranscriptItem'
 import { confirmDeleteBot, confirmNewConversation } from './botDialogs'
 
 const SEARCH_DEBOUNCE_MS = 200
+const EMPTY_TRANSCRIPT_ITEMS: readonly AgentTranscriptItem[] = []
+const EMPTY_PINS: BotMessagePin[] = []
 
 function participantAvatarSubject(p: BotChannelParticipant): BotAvatarSubject {
   return {
@@ -103,7 +135,7 @@ function statusLabel(status: BotChannelParticipant['status']): string {
   }
 }
 
-function ParticipantTranscriptDrawer({
+export function ParticipantTranscriptDrawer({
   participant,
   homeDir,
   onClose,
@@ -112,75 +144,366 @@ function ParticipantTranscriptDrawer({
   homeDir: string
   onClose: () => void
 }) {
-  const [items, setItems] = useState<AgentTranscriptItem[]>([])
-  const [hasMore, setHasMore] = useState(false)
-  const [oldestId, setOldestId] = useState<number | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [loadingOlder, setLoadingOlder] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const botId = participant.botId
+  const allBots = useBots((state) => state.bots)
+  const transcript = useBots((state) => state.transcripts[botId] ?? null)
+  const transcriptPagination = useBots((state) => state.transcriptPagination[botId] ?? null)
+  const storedAttachments = useBots((state) => state.attachmentsByBot[botId])
+  const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[botId]))
+  const referencedAttachments = useBots((state) => state.referencedAttachmentsByBot[botId])
+  const pinnedMessages = useBots((state) => state.pinsByBot[botId] ?? EMPTY_PINS)
+  const pinsLoaded = useBots((state) => Boolean(state.pinsLoadedByBot[botId]))
+  const referencedPins = useBots((state) => state.referencedPinsByBot[botId])
+  const toolOutputs = useBots((state) => state.toolOutputsByBot[botId])
+  const conversationClearedAt = useBots((state) => state.conversationClearedAtByBot[botId] ?? null)
+  const { loadLatestMessages, loadOlderMessages, loadToolOutput } = useBots.getState()
 
-  const loadLatest = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const page = await api.bots.listMessagesPage(participant.botId, { limit: 60 })
-      setItems(page.items)
-      setHasMore(page.page.hasMore)
-      setOldestId(page.page.oldestMessageId)
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setLoading(false)
-    }
-  }, [participant.botId])
+  const [imagePreview, setImagePreview] = useState<{ items: ImagePreviewItem[]; index: number } | null>(null)
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const pendingPrependAnchorRef = useRef<{
+    botId: string
+    prevPrependSeq: number
+    anchorMessageId: string | null
+    anchorOffsetBefore: number | null
+    scrollHeightBefore: number
+    scrollTopBefore: number
+  } | null>(null)
+  const originAvatarCacheRef = useRef<Map<string, BotAvatarSubject>>(new Map())
+  const projectionRef = useRef<{ botId: string; value: IncrementalBotTranscriptProjection | null }>({
+    botId,
+    value: null,
+  })
 
-  const conversationClearedAt = useBots((state) => state.conversationClearedAtByBot[participant.botId] ?? null)
+  const {
+    pinned,
+    isPinned,
+    setPinned,
+    scheduleScroll,
+    scrollToBottom,
+    adjustForPrepend,
+    adjustScrollByDelta,
+    handleScroll,
+    handleWheel,
+  } = useTranscriptAutoScroll(scrollerRef)
+
+  const handleRefresh = useCallback(() => {
+    pendingPrependAnchorRef.current = null
+    void loadLatestMessages(botId, { silent: true })
+  }, [botId, loadLatestMessages])
 
   useEffect(() => {
-    void loadLatest()
-  }, [loadLatest])
+    setImagePreview(null)
+    pendingPrependAnchorRef.current = null
+    const state = useBots.getState()
+    const existingTranscript = state.transcripts[botId]
+    const existingPage = state.transcriptPagination[botId]
+    // Preserve an already-loaded, non-detached transcript for the active root bot so
+    // inspecting the owner inside Channel never discards its loaded scroll history.
+    if (botId === state.activeBotId && existingTranscript && !existingPage?.hasNewer) {
+      return
+    }
+    void loadLatestMessages(botId, { silent: true })
+  }, [botId, loadLatestMessages])
 
   useEffect(() => {
     if (conversationClearedAt === null) return
-    setItems([])
-    setHasMore(false)
-    setOldestId(null)
+    setImagePreview(null)
+    pendingPrependAnchorRef.current = null
   }, [conversationClearedAt])
 
-  const loadOlder = useCallback(async () => {
-    if (!hasMore || oldestId === null || loadingOlder) return
-    setLoadingOlder(true)
-    try {
-      const page = await api.bots.listMessagesPage(participant.botId, {
-        beforeMessageId: oldestId,
-        limit: 60,
-      })
-      setItems((prev) => [...page.items, ...prev])
-      setHasMore(page.page.hasMore)
-      setOldestId(page.page.oldestMessageId)
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      setLoadingOlder(false)
+  const transcriptItems = transcript?.items ?? EMPTY_TRANSCRIPT_ITEMS
+  const projection = useMemo(() => {
+    const prev = projectionRef.current.botId === botId ? projectionRef.current.value : null
+    // Full transcript visibility (thinking, tool cards, routine triggers, approvals, notices, notifications).
+    const next = projectBotTranscriptIncremental(prev, transcriptItems, true, `drawer:${botId}`)
+    projectionRef.current = { botId, value: next }
+    return next
+  }, [botId, transcriptItems])
+  const visibleItems = projection.entries
+  const visibleKeys = projection.keys
+  const transcriptItemById = projection.itemById
+
+  const { liveAttachmentIds, deletedAttachmentIds, attachmentRecordsById } = useMemo(
+    () =>
+      deriveBotTranscriptAttachments({
+        attachmentsLoaded,
+        storedAttachments,
+        referencedAttachments,
+      }),
+    [attachmentsLoaded, storedAttachments, referencedAttachments],
+  )
+
+  const pinByMessageId = useMemo(
+    () =>
+      deriveBotTranscriptPinMap({
+        pinsLoaded,
+        pinnedMessages,
+        referencedPins,
+      }),
+    [pinsLoaded, pinnedMessages, referencedPins],
+  )
+
+  const { botNameById, originBotAvatarById } = useMemo(() => {
+    const dir = buildBotOriginDirectory(allBots, originAvatarCacheRef.current)
+    originAvatarCacheRef.current = dir.originBotAvatarById
+    return dir
+  }, [allBots])
+
+  const participantAvatar = useMemo<BotAvatarSubject>(
+    () => ({
+      id: participant.botId,
+      name: participant.name,
+      avatarKind: participant.avatarKind,
+      avatarColor: participant.avatarColor as BotAvatarColorId,
+      avatarEmoji: participant.avatarEmoji,
+      avatarImageVersion: participant.avatarImageVersion,
+      busy: participant.busy,
+      waitingApproval: participant.waitingApproval,
+    }),
+    [
+      participant.botId,
+      participant.name,
+      participant.avatarKind,
+      participant.avatarColor,
+      participant.avatarEmoji,
+      participant.avatarImageVersion,
+      participant.busy,
+      participant.waitingApproval,
+    ],
+  )
+
+  const {
+    range: virtualRange,
+    listRef: virtualListRef,
+    observeItem: observeVirtualItem,
+    handleVirtualScroll,
+    syncToBottom: syncVirtualToBottom,
+    getPrependedHeight,
+  } = useTranscriptVirtualizer({
+    scopeKey: `drawer:${botId}`,
+    keys: visibleKeys,
+    scrollerRef,
+    isPinned,
+    scheduleScroll,
+    adjustScrollByDelta,
+    gap: 10,
+    detachedWindow: Boolean(transcriptPagination?.hasNewer),
+    mountKey: 'channel-drawer',
+    cssVarPrefix: '--og-vlist-bots',
+  })
+
+  const prevBotIdRef = useRef(botId)
+  useLayoutEffect(() => {
+    if (prevBotIdRef.current === botId) return
+    prevBotIdRef.current = botId
+    setPinned(true)
+    syncVirtualToBottom()
+    scrollToBottom()
+  }, [botId, setPinned, syncVirtualToBottom, scrollToBottom])
+
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current
+    if (!anchor || anchor.botId !== botId) return
+    const currentSeq = transcriptPagination?.prependSeq ?? 0
+    if (currentSeq <= anchor.prevPrependSeq) return
+    pendingPrependAnchorRef.current = null
+    const el = scrollerRef.current
+    if (el && anchor.anchorMessageId && anchor.anchorOffsetBefore !== null) {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(anchor.anchorMessageId)
+          : anchor.anchorMessageId.replace(/"/g, '\\"')
+      const anchorEl = el.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      if (anchorEl) {
+        const nextOffset = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top
+        adjustScrollByDelta(nextOffset - anchor.anchorOffsetBefore)
+        handleVirtualScroll()
+        return
+      }
     }
-  }, [participant.botId, hasMore, oldestId, loadingOlder])
+    const prependedHeight = getPrependedHeight()
+    if (prependedHeight > 0) {
+      adjustScrollByDelta(prependedHeight)
+    } else {
+      adjustForPrepend(anchor.scrollHeightBefore, anchor.scrollTopBefore)
+    }
+    handleVirtualScroll()
+  }, [
+    transcriptPagination?.prependSeq,
+    botId,
+    adjustForPrepend,
+    adjustScrollByDelta,
+    getPrependedHeight,
+    handleVirtualScroll,
+  ])
+
+  useEffect(() => {
+    if (pendingPrependAnchorRef.current) return
+    if (transcriptPagination?.hasNewer) return
+    scheduleScroll()
+  }, [transcript, transcriptPagination?.hasNewer, scheduleScroll])
+
+  const handleLoadOlder = useCallback(() => {
+    const el = scrollerRef.current
+    const prevPrependSeq = useBots.getState().transcriptPagination[botId]?.prependSeq ?? 0
+    if (el) {
+      const containerRect = el.getBoundingClientRect()
+      const rows = el.querySelectorAll<HTMLElement>('[data-message-id]')
+      let anchorEl: HTMLElement | null = null
+      for (const row of rows) {
+        if (!row.dataset.messageId) continue
+        if (row.getBoundingClientRect().bottom >= containerRect.top) {
+          anchorEl = row
+          break
+        }
+      }
+      if (!anchorEl) {
+        for (const row of rows) {
+          if (row.dataset.messageId) {
+            anchorEl = row
+            break
+          }
+        }
+      }
+      pendingPrependAnchorRef.current = {
+        botId,
+        prevPrependSeq,
+        anchorMessageId: anchorEl?.dataset.messageId ?? null,
+        anchorOffsetBefore: anchorEl ? anchorEl.getBoundingClientRect().top - containerRect.top : null,
+        scrollHeightBefore: el.scrollHeight,
+        scrollTopBefore: el.scrollTop,
+      }
+    }
+    setPinned(false)
+    void loadOlderMessages(botId).finally(() => {
+      const curAnchor = pendingPrependAnchorRef.current
+      if (!curAnchor || curAnchor.botId !== botId || curAnchor.prevPrependSeq !== prevPrependSeq) return
+      const nextSeq = useBots.getState().transcriptPagination[botId]?.prependSeq ?? 0
+      if (nextSeq <= prevPrependSeq) {
+        pendingPrependAnchorRef.current = null
+      }
+    })
+  }, [botId, loadOlderMessages, setPinned])
+
+  const handleScrollToLatest = useCallback(() => {
+    pendingPrependAnchorRef.current = null
+    if (useBots.getState().transcriptPagination[botId]?.hasNewer) {
+      void loadLatestMessages(botId, { silent: true }).then((ok) => {
+        if (ok) {
+          requestAnimationFrame(() => {
+            syncVirtualToBottom()
+            scrollToBottom()
+          })
+        }
+      })
+    } else {
+      syncVirtualToBottom()
+      scrollToBottom()
+    }
+  }, [botId, loadLatestMessages, scrollToBottom, syncVirtualToBottom])
+
+  const handleLoadToolOutput = useCallback(
+    (messageId: number) => loadToolOutput(botId, messageId),
+    [botId, loadToolOutput],
+  )
+
+  const openMessageImagePreview = useCallback(
+    (items: ImagePreviewItem[], index: number) => setImagePreview({ items, index }),
+    [],
+  )
+
+  const handleOpenBotFile = useCallback(
+    (rel: string) => {
+      void api.app.openPath(joinPath(homeDir, rel)).catch((cause) => {
+        toast('error', 'Could not open file', errorMessage(cause))
+      })
+    },
+    [homeDir],
+  )
+
+  const handleOpenAbsolutePath = useCallback((filePath: string) => {
+    void api.app.openPath(filePath).catch((cause) => {
+      toast('error', 'Could not open file', errorMessage(cause))
+    })
+  }, [])
+
+  const handleInspectAttachment = useCallback(
+    (attachmentId: string) => {
+      const record = attachmentRecordsById?.get(attachmentId)
+      if (record?.storedPath) {
+        handleOpenAbsolutePath(record.storedPath)
+        return
+      }
+      void api.bots
+        .getAttachment(botId, attachmentId)
+        .then((detail) => {
+          if (detail?.storedPath) {
+            handleOpenAbsolutePath(detail.storedPath)
+          } else {
+            toast('error', 'Attachment unavailable', 'That attachment is no longer stored on disk.')
+          }
+        })
+        .catch((cause) => {
+          toast('error', 'Could not open attachment', errorMessage(cause))
+        })
+    },
+    [attachmentRecordsById, botId, handleOpenAbsolutePath],
+  )
+
+  const openDrawerContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const linkItems = consumeLinkContextMenuItems(event, createMarkdownLinkActions(handleOpenBotFile))
+    const selected = window.getSelection()?.toString() ?? ''
+    const rowEl = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-message-id]') : null
+    const messageId = rowEl?.dataset.messageId ?? ''
+    const matchedRaw = messageId ? transcriptItemById.get(messageId) : undefined
+    const matchedText =
+      matchedRaw && (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant')
+        ? matchedRaw.text.trim()
+        : matchedRaw?.kind === 'notification'
+          ? (matchedRaw.title ? `${matchedRaw.title}\n\n${matchedRaw.message}` : matchedRaw.message).trim()
+          : ''
+    const messageItems: MenuItem[] = []
+    if (selected || matchedText) {
+      messageItems.push({
+        label: 'Copy',
+        disabled: !selected,
+        onSelect: () => void navigator.clipboard.writeText(selected),
+      })
+      if (matchedText) {
+        messageItems.push({
+          label: 'Copy message',
+          onSelect: () => void navigator.clipboard.writeText(matchedText),
+        })
+      }
+    }
+    const items = combineLinkAndMessageMenuItems(linkItems, messageItems)
+    if (items.length === 0) return
+    openContextMenu(event, items)
+  }
+
+  const loadingLatest = Boolean(transcriptPagination?.loadingLatest)
+  const loadError = transcriptPagination?.error ?? null
+  const loadingInitial = !transcript && (loadingLatest || !loadError)
+  const activity = activeTranscriptStatusFromProjection(transcript, projection, {
+    hideThinkingAndTools: false,
+  })
 
   return (
     <aside
       className="og-bots__channel-drawer"
       aria-label={`Transcript for ${participant.name}`}
       data-testid="bot-channel-transcript-drawer"
-      data-bot-id={participant.botId}
+      data-bot-id={botId}
     >
       <div className="og-bots__channel-drawer-head">
         <div className="og-bots__channel-drawer-title">
-          <BotAvatar bot={participantAvatarSubject(participant)} size="sm" />
+          <BotAvatar bot={participantAvatar} size="sm" />
           <div className="og-bots__channel-drawer-meta">
             <span className="og-bots__channel-drawer-name" data-testid="bot-channel-drawer-name">
               {participant.name}
             </span>
             <span className="og-bots__channel-drawer-sub">
-              {participant.role === 'owner' ? 'Owner' : 'Sub-bot'} · {statusLabel(participant.status)} · Read-only transcript
+              {participant.role === 'owner' ? 'Owner' : 'Sub-bot'} · {statusLabel(participant.status)} · Transcript (read-only)
             </span>
           </div>
         </div>
@@ -190,7 +513,9 @@ function ParticipantTranscriptDrawer({
             label="Refresh transcript"
             tip="Refresh transcript"
             size="sm"
-            onClick={() => void loadLatest()}
+            disabled={loadingLatest}
+            onClick={handleRefresh}
+            data-testid="bot-channel-drawer-refresh"
           />
           <IconButton
             icon={X}
@@ -203,145 +528,177 @@ function ParticipantTranscriptDrawer({
         </div>
       </div>
 
-      <div className="og-bots__channel-drawer-body" data-testid="bot-channel-drawer-messages">
-        {loading ? (
-          <div className="og-bots__channel-empty">
-            <LoaderCircle className="og-spin" aria-hidden /> Loading transcript…
-          </div>
-        ) : error ? (
-          <div className="og-chat__notice og-chat__notice--error">
-            {error}{' '}
-            <button type="button" className="og-link-btn" onClick={() => void loadLatest()}>
-              Retry
-            </button>
-          </div>
-        ) : items.length === 0 ? (
-          <div className="og-bots__channel-empty" data-testid="bot-channel-drawer-empty">
-            No transcript messages yet for {participant.name}.
-          </div>
-        ) : (
-          <>
-            {hasMore && (
-              <div className="og-bots__channel-more">
-                <Button size="sm" disabled={loadingOlder} onClick={() => void loadOlder()}>
-                  {loadingOlder ? 'Loading older…' : 'Load older messages'}
-                </Button>
-              </div>
-            )}
-            <ul className="og-bots__channel-drawer-list">
-              {items.map((item, idx) => {
-                const key =
-                  ('id' in item && item.id) || ('requestId' in item && item.requestId) || `item-${idx}`
-                if (item.kind === 'user') {
-                  const originLabel =
-                    item.origin?.kind === 'bot'
-                      ? `From ${item.origin.botName || item.origin.botId}`
-                      : item.origin?.kind === 'system'
-                        ? item.origin.label || 'System'
-                        : 'User'
-                  return (
-                    <li
-                      key={key}
-                      className="og-bots__channel-debug-item og-bots__channel-debug-item--user"
-                      data-testid="bot-channel-drawer-item"
-                      data-kind="user"
-                    >
-                      <div className="og-bots__channel-debug-head">
-                        <span className="og-bots__channel-debug-role">{originLabel}</span>
-                        {item.at !== undefined && (
-                          <span className="og-bots__channel-debug-time">{formatBotMessageTime(item.at)}</span>
-                        )}
-                      </div>
-                      <div className="og-bots__channel-debug-text selectable">{item.text}</div>
-                    </li>
-                  )
-                }
-                if (item.kind === 'assistant') {
-                  return (
-                    <li
-                      key={key}
-                      className="og-bots__channel-debug-item og-bots__channel-debug-item--assistant"
-                      data-testid="bot-channel-drawer-item"
-                      data-kind="assistant"
-                    >
-                      <div className="og-bots__channel-debug-head">
-                        <span className="og-bots__channel-debug-role">{participant.name}</span>
-                        {item.at !== undefined && (
-                          <span className="og-bots__channel-debug-time">{formatBotMessageTime(item.at)}</span>
-                        )}
-                      </div>
-                      {item.text ? (
-                        <div className="og-bots__channel-debug-text selectable">
-                          <MarkdownView
-                            source={item.text}
-                            path=""
-                            repoPath={homeDir}
-                            onOpenFile={(rel) =>
-                              void api.app.openPath(joinPath(homeDir, rel)).catch((cause) => {
-                                toast('error', 'Could not open file', errorMessage(cause))
+      <div className="og-chat__transcript-wrap og-bots__channel-drawer-wrap">
+        <div
+          ref={scrollerRef}
+          className="og-chat__transcript og-bots__transcript og-bots__channel-drawer-body"
+          data-testid="bot-channel-drawer-messages"
+          data-loaded-count={String(visibleItems.length)}
+          onScroll={() => {
+            handleScroll()
+            handleVirtualScroll()
+          }}
+          onWheel={(event) => handleWheel(event.deltaY)}
+          onContextMenu={openDrawerContextMenu}
+        >
+          {loadingInitial ? (
+            <div className="og-bots__channel-empty">
+              <LoaderCircle className="og-spin" aria-hidden /> Loading transcript…
+            </div>
+          ) : loadError && !transcript ? (
+            <div className="og-chat__notice og-chat__notice--error">
+              {loadError}{' '}
+              <button type="button" className="og-link-btn" onClick={handleRefresh}>
+                Retry
+              </button>
+            </div>
+          ) : (
+            <>
+              {loadError && (
+                <div className="og-chat__notice og-chat__notice--error">
+                  {loadError}{' '}
+                  <button type="button" className="og-link-btn" onClick={handleRefresh}>
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {transcriptPagination?.hasMore && (
+                <div className="og-bots__load-older" data-testid="bot-load-older">
+                  <button
+                    type="button"
+                    className="og-bots__load-older-btn"
+                    data-testid="bot-load-older-btn"
+                    disabled={
+                      transcriptPagination.loadingOlder ||
+                      transcriptPagination.loadingAround ||
+                      transcriptPagination.loadingLatest
+                    }
+                    aria-busy={transcriptPagination.loadingOlder || undefined}
+                    onClick={handleLoadOlder}
+                  >
+                    {transcriptPagination.loadingOlder ? (
+                      <>
+                        <LoaderCircle className="og-chat__spin og-bots__load-older-icon" aria-hidden />
+                        <span>Loading older messages…</span>
+                      </>
+                    ) : (
+                      <span>Load older messages</span>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {visibleItems.length === 0 ? (
+                <div className="og-bots__channel-empty" data-testid="bot-channel-drawer-empty">
+                  {conversationClearedAt !== null
+                    ? `New conversation started. No transcript messages yet for ${participant.name}.`
+                    : `No transcript messages yet for ${participant.name}.`}
+                </div>
+              ) : (
+                <div
+                  ref={virtualListRef}
+                  className="og-vlist og-vlist--bots"
+                  data-testid="bot-transcript-list"
+                  data-total-count={String(visibleItems.length)}
+                  data-rendered-count={String(
+                    virtualRange.endIndex >= virtualRange.startIndex
+                      ? virtualRange.endIndex - virtualRange.startIndex + 1
+                      : 0,
+                  )}
+                >
+                  <div className="og-vlist__spacer og-vlist__spacer--top" aria-hidden="true" />
+                  <div className="og-vlist__items">
+                    {virtualRange.endIndex >= virtualRange.startIndex &&
+                      visibleItems.slice(virtualRange.startIndex, virtualRange.endIndex + 1).map((entry, offset) => {
+                        const visibleIdx = virtualRange.startIndex + offset
+                        const { item, showThinking } = entry
+                        const itemKey = visibleKeys[visibleIdx]
+                        const hasAttachments =
+                          (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                        const originBotAvatar =
+                          item.kind === 'user' && item.origin?.kind === 'bot'
+                            ? originBotAvatarById.get(item.origin.botId)
+                            : undefined
+                        const originBotName =
+                          item.kind === 'user' && item.origin?.kind === 'bot'
+                            ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                            : undefined
+                        const quoteAuthorLabel =
+                          item.kind === 'user' && item.quote
+                            ? resolveQuoteAuthorLabel(item.quote, {
+                                currentBotName: participant.name,
+                                resolveBotName: (id) => botNameById.get(id),
                               })
-                            }
-                            copyCodeBlocks
-                          />
-                        </div>
-                      ) : null}
-                      {item.error ? (
-                        <div className="og-chat__notice og-chat__notice--error">{item.error}</div>
-                      ) : null}
-                    </li>
-                  )
-                }
-                if (item.kind === 'tool') {
-                  return (
-                    <li
-                      key={key}
-                      className={cx(
-                        'og-bots__channel-debug-item og-bots__channel-debug-item--tool',
-                        item.status === 'error' && 'og-bots__channel-debug-item--error',
-                      )}
-                      data-testid="bot-channel-drawer-item"
-                      data-kind="tool"
-                    >
-                      <div className="og-bots__channel-debug-head">
-                        <span className="og-bots__channel-debug-role">
-                          Tool · {item.name}
-                          {item.summary ? ` (${item.summary})` : ''}
-                        </span>
-                        <span className="og-bots__channel-debug-time">{item.status}</span>
-                      </div>
-                      {item.output ? (
-                        <pre className="og-bots__channel-debug-pre selectable">{item.output}</pre>
-                      ) : null}
-                    </li>
-                  )
-                }
-                if (item.kind === 'notice' || item.kind === 'notification') {
-                  const body = item.kind === 'notification' ? item.message : item.text
-                  return (
-                    <li
-                      key={key}
-                      className="og-bots__channel-debug-item og-bots__channel-debug-item--notice"
-                      data-testid="bot-channel-drawer-item"
-                      data-kind={item.kind}
-                    >
-                      <div className="og-bots__channel-debug-head">
-                        <span className="og-bots__channel-debug-role">
-                          {item.kind === 'notification' ? item.title || 'Notification' : 'Notice'}
-                        </span>
-                        {item.at !== undefined && (
-                          <span className="og-bots__channel-debug-time">{formatBotMessageTime(item.at)}</span>
-                        )}
-                      </div>
-                      <div className="og-bots__channel-debug-text selectable">{body}</div>
-                    </li>
-                  )
-                }
-                return null
-              })}
-            </ul>
-          </>
+                            : undefined
+                        const numericMessageId =
+                          item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                        const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
+                        const toolMessageId = item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
+                        const cachedToolOutput = toolMessageId !== null ? toolOutputs?.[toolMessageId] : undefined
+                        return (
+                          <VirtualTranscriptRow key={itemKey} itemKey={itemKey} observe={observeVirtualItem}>
+                            <BotTranscriptItem
+                              item={item}
+                              showThinking={showThinking}
+                              botId={botId}
+                              botName={participant.name}
+                              botAvatar={participantAvatar}
+                              botHomeDir={homeDir}
+                              originBotName={originBotName}
+                              originBotAvatar={originBotAvatar}
+                              quoteAuthorLabel={quoteAuthorLabel}
+                              pin={pin}
+                              readOnly
+                              onPreviewImage={openMessageImagePreview}
+                              onOpenFile={handleOpenBotFile}
+                              onOpenFilePath={handleOpenAbsolutePath}
+                              liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                              deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
+                              attachmentRecordsById={hasAttachments ? attachmentRecordsById : undefined}
+                              onInspectAttachment={hasAttachments ? handleInspectAttachment : undefined}
+                              cachedToolOutput={cachedToolOutput}
+                              onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
+                            />
+                          </VirtualTranscriptRow>
+                        )
+                      })}
+                  </div>
+                  <div className="og-vlist__spacer og-vlist__spacer--bottom" aria-hidden="true" />
+                </div>
+              )}
+
+              {activity ? (
+                <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />
+              ) : participant.compacting ? (
+                <TranscriptActivity label="Compacting…" testIdPrefix="bot" />
+              ) : null}
+            </>
+          )}
+        </div>
+
+        {!pinned && !loadingInitial && visibleItems.length > 0 && (
+          <button
+            type="button"
+            className="og-chat__jump"
+            aria-label="Scroll to latest"
+            title="Scroll to latest"
+            data-testid="bot-scroll-bottom"
+            onClick={handleScrollToLatest}
+          >
+            <ArrowDown className="og-btn__icon" aria-hidden />
+          </button>
         )}
       </div>
+
+      {imagePreview && (
+        <ImagePreviewModal
+          items={imagePreview.items}
+          activeIndex={imagePreview.index}
+          onSelect={(index) => setImagePreview((prev) => (prev ? { ...prev, index } : prev))}
+          onClose={() => setImagePreview(null)}
+        />
+      )}
     </aside>
   )
 }

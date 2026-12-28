@@ -1,14 +1,18 @@
 /**
- * End-to-end tests for flat event-sourced Bot Channels (#166):
+ * End-to-end tests for flat event-sourced Bot Channels (#166) and shared Bot chat
+ * transcript rendering in the read-only participant transcript drawer (#179):
  * - Sub-bots hidden from Desktop Bots list and Remote Web Bots list
  * - Opening a root bot's Channel sub-view from header and row entry point
  * - Participant roster (owner + direct sub-bots with status), live message/lifecycle/settle events
  * - Search and message vs lifecycle filters
- * - Participant read-only/debug transcript drawer
+ * - Participant read-only transcript drawer reusing BotTranscriptItem + botStore pipeline
+ *   (origin-bot bubbles, Markdown, collapsible tool cards with full output, attachments/image preview,
+ *   pinned display indicators, read-only pending approval status, pagination, live updates,
+ *   #178 cleared-transcript sync, narrow layout, and zero composer/mutating controls)
  * - Individual sub-bot delete confirmation retaining channel history + bot.left + left participant state
  * - Root bot delete confirmation stating sub-bot count and cascading deletion
  */
-import { existsSync, promises as fs } from 'node:fs'
+import { existsSync, mkdirSync, promises as fs, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import os from 'node:os'
@@ -16,14 +20,22 @@ import path from 'node:path'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { AgentModelInfo } from '../src/shared/agentChat'
+import { defaultBotSettings } from '../src/shared/bots'
 import type { AiBackend } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
+import { openBotsDb } from '../src/main/botsDb'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import { cleanupFixtures, createFixture } from './fixture'
 import { AI_KEY, buildDir, configureAi, launchApp, type LaunchedApp } from './harness'
 
 const require = createRequire(import.meta.url)
+
+// Valid 1x1 PNG image for attachment preview lightbox testing in the drawer.
+const TINY_PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
 
 let app: LaunchedApp | null = null
 let browser: Browser | null = null
@@ -354,13 +366,30 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await page.getByTestId('bot-channel-search').fill('')
     await expect.poll(() => stream.getByTestId('bot-channel-event').count()).toBeGreaterThanOrEqual(5)
 
-    // 5. Clicking Analyst opens its individual read-only/debug transcript drawer showing channel-only activity (no message_bot).
+    // 5. Clicking Analyst opens its individual read-only transcript drawer using the shared Bot chat row UI.
     const analystParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${analystId}"]`)
     await analystParticipant.locator('button.og-bots__channel-participant-btn').click()
     const drawer = page.getByTestId('bot-channel-transcript-drawer')
     await drawer.waitFor()
     expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Analyst')
-    await expect.poll(async () => (await drawer.textContent()) ?? '').toContain('ANALYST_SETTLE_TOKEN_42')
+    expect(await drawer.getAttribute('aria-label')).toBe('Transcript for Analyst')
+    await drawer.getByTestId('bot-message-assistant').filter({ hasText: 'ANALYST_SETTLE_TOKEN_42' }).waitFor()
+    // Shared Bot chat row primitives render instead of legacy debug markup.
+    expect(await drawer.getByTestId('bot-channel-drawer-item').count()).toBe(0)
+    expect(await drawer.locator('[data-testid="bot-message-user"][data-origin="bot"]').count()).toBeGreaterThanOrEqual(1)
+    expect(await drawer.getByTestId('bot-origin-avatar').count()).toBeGreaterThanOrEqual(1)
+    expect(await drawer.getByTestId('bot-message-origin').first().textContent()).toContain('from Channel Owner')
+    expect(await drawer.getByTestId('bot-copy-btn').count()).toBeGreaterThanOrEqual(1)
+    // Shared collapsible tool card expands to show tool output.
+    const drawerTool = drawer.getByTestId('bot-tool').first()
+    await drawerTool.waitFor()
+    await drawerTool.locator('button.og-chat__tool-head').click()
+    await drawerTool.getByTestId('bot-tool-output').waitFor()
+    // Read-only mode suppresses composer and mutating controls.
+    expect(await drawer.getByTestId('bot-composer').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-pin-btn').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-quote-btn').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-approval').count()).toBe(0)
     expect((await drawer.textContent()) ?? '').not.toContain('message_bot')
     await drawer.getByTestId('bot-channel-drawer-close').click()
     await expect.poll(() => page.getByTestId('bot-channel-transcript-drawer').count()).toBe(0)
@@ -465,5 +494,350 @@ describe('Bots: flat event-sourced channels (Desktop & Remote Web E2E)', () => {
     await dialog.waitFor()
     expect(await dialog.textContent()).toContain('2 sub-bots')
     await dialog.getByTestId('confirm-cancel').click()
+  })
+
+  test('renders shared Bot chat rows in read-only channel transcript drawer with live updates, pagination, Markdown, tool full output, attachments/preview, and zero mutating controls (#179)', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# drawer parity demo\n')
+      f.commit('Initial', '2026-12-28T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bot-channel-drawer-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const ownerId = 'bot-owner17900'
+    const workerId = 'bot-workr17900'
+    const workerHome = path.join(userDataDir, 'bots', workerId)
+    const workerAttachmentsDir = path.join(workerHome, 'attachments')
+    mkdirSync(workerAttachmentsDir, { recursive: true })
+    const imageFilePath = path.join(workerAttachmentsDir, '0001-aa-preview.png')
+    writeFileSync(imageFilePath, TINY_PNG_BYTES)
+
+    // Pre-seed owner + worker sub-bot + >100 historical messages, attachments, pins,
+    // truncated tool output, pending approval, system, routine-trigger, notice, and notification rows.
+    const dbPath = path.join(userDataDir, 'bots.sqlite')
+    const seed = openBotsDb(dbPath)
+    const LONG_TOOL_SENTINEL = 'FULL_TOOL_OUTPUT_TAIL_TOKEN_9988'
+    try {
+      const baseAt = 1_700_000_000_000
+      seed.insertBot({
+        id: ownerId,
+        name: 'John Keating',
+        parentBotId: null,
+        createdAt: baseAt,
+        updatedAt: baseAt,
+        about: 'Leads the channel.',
+        model: null,
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: 'Root chat sentinel',
+        lastMessageAt: baseAt + 5000,
+        unread: 0,
+      })
+      seed.insertMessage(
+        ownerId,
+        { kind: 'assistant', text: 'ROOT_CHAT_PRESERVED_TOKEN_777', thinking: '', streaming: false, at: baseAt + 5000 },
+        baseAt + 5000,
+      )
+      seed.insertBot({
+        id: workerId,
+        name: 'Research Sub',
+        parentBotId: ownerId,
+        createdAt: baseAt + 1000,
+        updatedAt: baseAt + 1000,
+        about: 'Inspects logs and builds.',
+        model: null,
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: null,
+        greeted: true,
+        lastMessage: 'Latest assistant markdown reply',
+        lastMessageAt: baseAt + 300_000,
+        unread: 0,
+      })
+      // Seed 108 older turns so Load older messages is required to reach the oldest message.
+      seed.insertMessage(
+        workerId,
+        { kind: 'user', text: 'OLDEST_PAGE_MESSAGE_TOKEN_001', at: baseAt + 2000 },
+        baseAt + 2000,
+      )
+      for (let i = 1; i <= 108; i++) {
+        const at = baseAt + 2000 + i * 1000
+        seed.insertMessage(
+          workerId,
+          i % 2 === 1
+            ? { kind: 'user', text: `History user #${i}`, at }
+            : { kind: 'assistant', text: `History reply #${i}`, thinking: '', streaming: false, at },
+          at,
+        )
+      }
+
+      // Rich recent rows on the latest page:
+      const t = baseAt + 200_000
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'user',
+          text: 'Run nightly release check',
+          origin: {
+            kind: 'system',
+            source: 'routine',
+            routineId: 'rt-179',
+            routineName: 'Release Watch',
+            triggerKind: 'manual',
+          },
+          at: t,
+        },
+        t,
+      )
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'user',
+          text: 'System status ping',
+          origin: { kind: 'system', source: 'background-job', label: 'Background' },
+          at: t + 1000,
+        },
+        t + 1000,
+      )
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'user',
+          text: 'Please inspect the release logs and diagram.',
+          origin: { kind: 'bot', botId: ownerId, botName: 'John Keating' },
+          chain: { chainId: 'chain-179', hops: 1, path: [ownerId, workerId] },
+          at: t + 2000,
+        },
+        t + 2000,
+      )
+      const hugeOutput = `${'line-of-tool-output '.repeat(400)}\n${LONG_TOOL_SENTINEL}`
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'tool',
+          id: 'tool-long-179',
+          name: 'bash',
+          summary: 'cat build.log',
+          input: 'cat build.log --verbose',
+          output: hugeOutput,
+          status: 'done',
+          durationMs: 42,
+        },
+        t + 3000,
+      )
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'approval',
+          requestId: 'req-readonly-179',
+          tool: 'delete_issue',
+          summary: 'Delete issue #999',
+          allowAlways: true,
+          answer: 'pending',
+        },
+        t + 4000,
+      )
+      seed.insertMessage(
+        workerId,
+        { kind: 'notice', tone: 'info', text: 'Compacted earlier history.' },
+        t + 5000,
+      )
+      seed.insertMessage(
+        workerId,
+        {
+          kind: 'notification',
+          notificationId: 'notif-179',
+          botId: workerId,
+          botName: 'Research Sub',
+          title: 'Build Notice',
+          message: 'Artifact **ready** for review.',
+          at: t + 6000,
+        },
+        t + 6000,
+      )
+      const pinnedAssistantId = seed.insertMessage(
+        workerId,
+        {
+          kind: 'assistant',
+          text: 'Verified **Markdown bold** and `inline_code_179` with attached preview.',
+          thinking: 'Checking build logs carefully.',
+          streaming: false,
+          at: t + 7000,
+          attachments: [
+            {
+              name: 'preview.png',
+              attachmentId: 'att-img-179',
+              attachmentKind: 'image',
+              mimeType: 'image/png',
+            },
+          ],
+        },
+        t + 7000,
+      )
+      seed.insertAttachment({
+        id: 'att-img-179',
+        botId: workerId,
+        messageId: pinnedAssistantId,
+        storedName: '0001-aa-preview.png',
+        storedPath: imageFilePath,
+        originalPath: imageFilePath,
+        originalName: 'preview.png',
+        mimeType: 'image/png',
+        sizeBytes: TINY_PNG_BYTES.length,
+        kind: 'image',
+        extractionStatus: 'done',
+        extractionError: null,
+        extractedText: '',
+        imageDescription: 'Tiny test preview',
+        createdAt: t + 7000,
+      })
+      seed.pinMessage(workerId, pinnedAssistantId, { kind: 'user' }, t + 8000)
+    } finally {
+      seed.close()
+    }
+
+    let liveCall = 0
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (req.lastUser.includes('LIVE_DRAWER_PING')) {
+        if (last?.role === 'tool') {
+          return 'LIVE_DRAWER_REPLY_99 with **live markdown**!'
+        }
+        liveCall++
+        return {
+          type: 'tool_call',
+          id: `live-tool-${liveCall}`,
+          name: 'bot_search_history',
+          args: { query: 'OLDEST_PAGE_MESSAGE_TOKEN_001' },
+        }
+      }
+      return 'OK'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    // Open Owner chat -> verify root chat message is present, then switch to Channel view.
+    await page.getByTestId('toolbar-bots').click()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${ownerId}"]`).click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
+    await page.getByTestId('bot-channel-toggle').click()
+    await page.getByTestId('bot-channel-view').waitFor()
+
+    // Click Research Sub to open the shared read-only transcript drawer.
+    const workerParticipant = page.locator(`[data-testid="bot-channel-participant"][data-bot-id="${workerId}"]`)
+    await workerParticipant.locator('button.og-bots__channel-participant-btn').click()
+    const drawer = page.getByTestId('bot-channel-transcript-drawer')
+    await drawer.waitFor()
+    expect(await drawer.getByTestId('bot-channel-drawer-name').textContent()).toBe('Research Sub')
+
+    const drawerScroller = drawer.getByTestId('bot-channel-drawer-messages')
+
+    // Verify Markdown, thinking block, origin-bot bubble + avatar, pinned indicator, copy button,
+    // routine trigger, system-origin, notice, notification, and read-only pending approval status.
+    const pinnedAssistant = drawer.getByTestId('bot-message-assistant').filter({ hasText: 'inline_code_179' })
+    await pinnedAssistant.waitFor()
+    expect(await pinnedAssistant.locator('strong').textContent()).toBe('Markdown bold')
+    expect(await pinnedAssistant.locator('code').textContent()).toBe('inline_code_179')
+    expect(await pinnedAssistant.getByTestId('bot-thinking').count()).toBe(1)
+    expect(await pinnedAssistant.getByTestId('bot-message-pinned-indicator').count()).toBe(1)
+    expect(await pinnedAssistant.getByTestId('bot-copy-btn').count()).toBe(1)
+
+    const originRow = drawer.locator('[data-testid="bot-message-user"][data-origin="bot"]').first()
+    await originRow.waitFor()
+    expect(await originRow.getByTestId('bot-origin-avatar').count()).toBe(1)
+    expect(await originRow.getByTestId('bot-message-origin').textContent()).toContain('from John Keating')
+    expect(await originRow.textContent()).toContain('hop 1')
+
+    await drawer.getByTestId('bot-routine-trigger').waitFor()
+    await drawer.getByTestId('bot-message-system').waitFor()
+    await drawer.getByTestId('bot-notice').waitFor()
+    await drawer.getByTestId('bot-message-notification').waitFor()
+    const approvalCard = drawer.getByTestId('bot-tool').filter({ hasText: 'delete_issue' })
+    await approvalCard.waitFor()
+    expect(await approvalCard.textContent()).toContain('denied')
+
+    // Verify ZERO composer, pin, quote, approval-response, or legacy debug controls in the drawer.
+    expect(await drawer.getByTestId('bot-composer').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-input').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-send').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-pin-btn').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-quote-btn').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-approval').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-allow').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-allow-always').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-deny').count()).toBe(0)
+    expect(await drawer.getByTestId('bot-channel-drawer-item').count()).toBe(0)
+
+    // Verify narrow drawer has zero horizontal overflow.
+    const overflowPx = await drawerScroller.evaluate((el) => el.scrollWidth - el.clientWidth)
+    expect(overflowPx).toBeLessThanOrEqual(1)
+
+    // Verify tool expansion loads full output via loadToolOutput.
+    const bashTool = drawer.getByTestId('bot-tool').filter({ hasText: 'cat build.log' })
+    await bashTool.locator('button.og-chat__tool-head').click()
+    await bashTool.getByTestId('bot-tool-call').waitFor()
+    expect(await bashTool.getByTestId('bot-tool-call').textContent()).toContain('cat build.log --verbose')
+    await expect
+      .poll(async () => (await bashTool.getByTestId('bot-tool-output').textContent()) ?? '')
+      .toContain(LONG_TOOL_SENTINEL)
+
+    // Verify image attachment preview lightbox opens cleanly from the drawer.
+    await pinnedAssistant.getByTestId('chat-message-image-preview').click()
+    const modal = page.getByTestId('image-preview-modal')
+    await modal.waitFor()
+    expect(await modal.getByTestId('image-preview-name').textContent()).toBe('preview.png')
+    await modal.getByTestId('image-preview-close').click()
+    await expect.poll(() => page.getByTestId('image-preview-modal').count()).toBe(0)
+
+    // Verify older-message pagination loads older messages in the drawer.
+    await drawerScroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    const loadOlderBtn = drawer.getByTestId('bot-load-older-btn')
+    await loadOlderBtn.waitFor()
+    await loadOlderBtn.click()
+    await expect.poll(() => drawer.getByTestId('bot-load-older-btn').count()).toBe(0)
+    await drawerScroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await drawer
+      .getByTestId('bot-message-user')
+      .filter({ hasText: 'OLDEST_PAGE_MESSAGE_TOKEN_001' })
+      .waitFor()
+
+    // Scroll back to bottom so live updates auto-scroll into view.
+    await drawerScroller.evaluate((el) => {
+      el.scrollTop = el.scrollHeight
+    })
+
+    // Verify LIVE updates while the drawer remains open (no manual Refresh!).
+    const promptRes = (await page.evaluate(
+      (id: string) => window.opengit.invoke('bots.prompt', [id, 'LIVE_DRAWER_PING']),
+      workerId,
+    )) as { ok: boolean }
+    expect(promptRes.ok).toBe(true)
+
+    const liveReply = drawer.getByTestId('bot-message-assistant').filter({ hasText: 'LIVE_DRAWER_REPLY_99' })
+    await liveReply.waitFor({ timeout: 15_000 })
+    expect(await liveReply.locator('strong').textContent()).toBe('live markdown')
+    expect(await drawer.getByTestId('bot-tool').filter({ hasText: 'bot_search_history' }).count()).toBeGreaterThanOrEqual(1)
+
+    // Verify #178 cleared-transcript broadcast immediately clears the open drawer to empty state.
+    await workerParticipant.getByTestId('channel-subbot-new-conversation').click()
+    const clearDialog = page.getByRole('dialog')
+    await clearDialog.waitFor()
+    await clearDialog.getByRole('button', { name: 'New conversation' }).click()
+    await drawer.getByTestId('bot-channel-drawer-empty').waitFor()
+    expect(await drawer.getByTestId('bot-channel-drawer-empty').textContent()).toContain('New conversation started')
+
+    // Verify returning to root bot chat preserved the root bot's own transcript untouched.
+    await page.getByTestId('bot-channel-back').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'ROOT_CHAT_PRESERVED_TOKEN_777' }).waitFor()
   })
 })

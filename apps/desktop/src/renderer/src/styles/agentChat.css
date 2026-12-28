@@ -548,6 +548,10 @@
 .og-chat__tool-answer--denied {
   color: var(--danger);
 }
+.og-chat__tool-answer--pending {
+  color: var(--warning);
+  font-weight: 500;
+}
 .og-chat__approval-actions {
   display: flex;
   flex-wrap: wrap;

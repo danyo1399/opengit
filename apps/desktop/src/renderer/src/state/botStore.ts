@@ -146,7 +146,7 @@ export interface BotStoreState {
   observeChannelEvent: (payload: BotChannelLiveEventPayload) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
-  loadLatestMessages: (botId: string) => Promise<boolean>
+  loadLatestMessages: (botId: string, options?: { silent?: boolean }) => Promise<boolean>
   showList: () => void
   syncBots: (payload: {
     bots: BotSummary[]
@@ -857,7 +857,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadLatestMessages: async (botId) => {
+    loadLatestMessages: async (botId, options) => {
       const gen = bumpGen(botId)
       eventBatcher.clear(botId)
       set((state) => {
@@ -921,7 +921,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
             },
           }
         })
-        toast('error', 'Could not load latest messages', message)
+        if (!options?.silent) {
+          toast('error', 'Could not load latest messages', message)
+        }
         return false
       }
     },
@@ -933,6 +935,20 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, cliHarnesses, degraded }) => {
+      const prevBots = get().bots
+      const nextBotIds = new Set(bots.map((bot) => bot.id))
+      const removedIds: string[] = []
+      for (const prev of prevBots) {
+        if (!nextBotIds.has(prev.id)) removedIds.push(prev.id)
+      }
+      for (const removedId of removedIds) {
+        paginationGeneration.delete(removedId)
+        inflightAttachments.delete(removedId)
+        inflightKnowledge.delete(removedId)
+        inflightPins.delete(removedId)
+        inflightRoutines.delete(removedId)
+        eventBatcher.clear(removedId)
+      }
       set((state) => {
         const nextDegraded = degraded === undefined ? state.degraded : degraded
         const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
@@ -942,6 +958,41 @@ export const useBots = create<BotStoreState>()((set, get) => {
         let botModelsCloned = false
         let botReasoningEfforts = state.botReasoningEfforts
         let botEffortsCloned = false
+        let transcripts = state.transcripts
+        let transcriptPagination = state.transcriptPagination
+        let referencedAttachmentsByBot = state.referencedAttachmentsByBot
+        let referencedPinsByBot = state.referencedPinsByBot
+        let toolOutputsByBot = state.toolOutputsByBot
+        let conversationClearedAtByBot = state.conversationClearedAtByBot
+        let prunedRemoved = false
+        if (removedIds.length > 0) {
+          for (const removedId of removedIds) {
+            if (
+              removedId in transcripts ||
+              removedId in transcriptPagination ||
+              removedId in referencedAttachmentsByBot ||
+              removedId in referencedPinsByBot ||
+              removedId in toolOutputsByBot ||
+              removedId in conversationClearedAtByBot
+            ) {
+              if (!prunedRemoved) {
+                transcripts = { ...state.transcripts }
+                transcriptPagination = { ...state.transcriptPagination }
+                referencedAttachmentsByBot = { ...state.referencedAttachmentsByBot }
+                referencedPinsByBot = { ...state.referencedPinsByBot }
+                toolOutputsByBot = { ...state.toolOutputsByBot }
+                conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
+                prunedRemoved = true
+              }
+              delete transcripts[removedId]
+              delete transcriptPagination[removedId]
+              delete referencedAttachmentsByBot[removedId]
+              delete referencedPinsByBot[removedId]
+              delete toolOutputsByBot[removedId]
+              delete conversationClearedAtByBot[removedId]
+            }
+          }
+        }
         for (const bot of bots) {
           if (bot.id in botModels) {
             const prevModel = botModels[bot.id]
@@ -991,6 +1042,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
           loaded: true,
           ...(botModelsCloned ? { botModels } : {}),
           ...(botEffortsCloned ? { botReasoningEfforts } : {}),
+          ...(prunedRemoved
+            ? {
+                transcripts,
+                transcriptPagination,
+                referencedAttachmentsByBot,
+                referencedPinsByBot,
+                toolOutputsByBot,
+                conversationClearedAtByBot,
+              }
+            : {}),
           activeBotId: activeExists ? state.activeBotId : null,
         }
       })
@@ -1253,12 +1314,20 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     deleteBot: async (botId) => {
       await api.bots.delete(botId)
-      paginationGeneration.delete(botId)
-      inflightAttachments.delete(botId)
-      inflightKnowledge.delete(botId)
-      inflightPins.delete(botId)
-      inflightRoutines.delete(botId)
-      eventBatcher.clear(botId)
+      const deletedIds = [
+        botId,
+        ...get()
+          .bots.filter((bot) => bot.parentBotId === botId)
+          .map((bot) => bot.id),
+      ]
+      for (const id of deletedIds) {
+        paginationGeneration.delete(id)
+        inflightAttachments.delete(id)
+        inflightKnowledge.delete(id)
+        inflightPins.delete(id)
+        inflightRoutines.delete(id)
+        eventBatcher.clear(id)
+      }
       set((state) => {
         const transcripts = { ...state.transcripts }
         const transcriptPagination = { ...state.transcriptPagination }
@@ -1293,39 +1362,41 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const channelQueryById = { ...state.channelQueryById }
         const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
-        delete channelsById[botId]
-        delete channelLoadingById[botId]
-        delete channelErrorById[botId]
-        delete channelQueryById[botId]
-        delete channelLastViewedSeqById[botId]
-        delete conversationClearedAtByBot[botId]
-        delete transcripts[botId]
-        delete transcriptPagination[botId]
-        delete botModels[botId]
-        delete botReasoningEfforts[botId]
-        delete pendingQuotes[botId]
-        delete drafts[botId]
-        delete attachmentsByBot[botId]
-        delete attachmentsLoadedByBot[botId]
-        delete attachmentsLoadingByBot[botId]
-        delete attachmentsErrorByBot[botId]
-        delete referencedAttachmentsByBot[botId]
-        delete knowledgeByBot[botId]
-        delete knowledgeLoadedByBot[botId]
-        delete knowledgeLoadingByBot[botId]
-        delete knowledgeErrorByBot[botId]
-        delete pinsByBot[botId]
-        delete pinsLoadedByBot[botId]
-        delete pinsLoadingByBot[botId]
-        delete pinsErrorByBot[botId]
-        delete latestPinByBot[botId]
-        delete referencedPinsByBot[botId]
-        delete routinesByBot[botId]
-        delete routinesLoadedByBot[botId]
-        delete routinesLoadingByBot[botId]
-        delete routinesErrorByBot[botId]
-        delete countsByBot[botId]
-        delete toolOutputsByBot[botId]
+        for (const id of deletedIds) {
+          delete channelsById[id]
+          delete channelLoadingById[id]
+          delete channelErrorById[id]
+          delete channelQueryById[id]
+          delete channelLastViewedSeqById[id]
+          delete conversationClearedAtByBot[id]
+          delete transcripts[id]
+          delete transcriptPagination[id]
+          delete botModels[id]
+          delete botReasoningEfforts[id]
+          delete pendingQuotes[id]
+          delete drafts[id]
+          delete attachmentsByBot[id]
+          delete attachmentsLoadedByBot[id]
+          delete attachmentsLoadingByBot[id]
+          delete attachmentsErrorByBot[id]
+          delete referencedAttachmentsByBot[id]
+          delete knowledgeByBot[id]
+          delete knowledgeLoadedByBot[id]
+          delete knowledgeLoadingByBot[id]
+          delete knowledgeErrorByBot[id]
+          delete pinsByBot[id]
+          delete pinsLoadedByBot[id]
+          delete pinsLoadingByBot[id]
+          delete pinsErrorByBot[id]
+          delete latestPinByBot[id]
+          delete referencedPinsByBot[id]
+          delete routinesByBot[id]
+          delete routinesLoadedByBot[id]
+          delete routinesLoadingByBot[id]
+          delete routinesErrorByBot[id]
+          delete countsByBot[id]
+          delete toolOutputsByBot[id]
+        }
         return {
           bots: state.bots.filter((bot) => bot.id !== botId && bot.parentBotId !== botId),
           transcripts,
