@@ -1128,6 +1128,8 @@ export interface BotsDb {
     alreadyCompacted: boolean
     hasHistory: boolean
   }
+  /** Fast O(1) check for whether a CLI-backed bot has any uncompacted conversational history since its latest compaction/reset notice. */
+  hasCliCompactableHistory(botId: string): boolean
   getPersistedMessageItem(
     botId: string,
     messageId: number,
@@ -2933,6 +2935,18 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtHasOlderMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id < ? LIMIT 1')
   const stmtHasNewerMessage = db.prepare('SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? LIMIT 1')
   const stmtLatestMessageId = db.prepare('SELECT id FROM bot_messages WHERE bot_id = ? ORDER BY id DESC LIMIT 1')
+  const stmtListNoticeMessagesDesc = db.prepare(
+    `SELECT id, payload FROM bot_messages WHERE bot_id = ? AND kind = 'notice' ORDER BY id DESC`,
+  )
+  const stmtHasConversationalMessageAfter = db.prepare(
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') LIMIT 1`,
+  )
+  const stmtHasAnyConversationalMessage = db.prepare(
+    `SELECT 1 FROM bot_messages WHERE bot_id = ? AND kind IN ('text', 'tool', 'thinking') LIMIT 1`,
+  )
+  const stmtListConversationalMessagesAfter = db.prepare(
+    `SELECT id, bot_id, role, kind, tool_name, payload, search_text, at FROM bot_messages WHERE bot_id = ? AND id > ? AND kind IN ('text', 'tool', 'thinking') ORDER BY id ASC`,
+  )
   const stmtCountAttachmentsForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_attachments WHERE bot_id = ?')
   const stmtCountKnowledgeForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_knowledge WHERE bot_id = ?')
   const stmtCountPinsForBot = db.prepare('SELECT COUNT(*) AS count FROM bot_message_pins WHERE bot_id = ?')
@@ -4252,39 +4266,64 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const id = Number(row.id)
       return Number.isInteger(id) && id > 0 ? id : null
     },
-    getCliCompactionContextStats(botId) {
-      const rows = stmtListMessages.all(botId)
-      let boundaryIndex = -1
-      let totalConversational = 0
-      for (let i = 0; i < rows.length; i++) {
-        const msgRow = rowToMessageRow(rows[i])
-        if (msgRow.kind === 'notice') {
-          const parsed = parsePersistedItem(msgRow)
-          if (parsed?.kind === 'notice') {
-            const trimmed = parsed.text.trim()
-            const isResetNotice = trimmed.startsWith(CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX)
-            const isSuccessfulCompaction =
-              isTerminalCompactionNotice({ tone: parsed.tone, text: parsed.text }) &&
-              parsed.tone !== 'error' &&
-              !trimmed.startsWith('Compaction failed') &&
-              trimmed !== 'Compaction cancelled.' &&
-              trimmed !== COMPACTION_INTERRUPTED_NOTICE_TEXT
-            if (isResetNotice || isSuccessfulCompaction) {
-              boundaryIndex = i
-            }
+    hasCliCompactableHistory(botId) {
+      let boundaryId = 0
+      const noticeRows = stmtListNoticeMessagesDesc.all(botId) as Array<{ id?: unknown; payload?: unknown }>
+      for (const row of noticeRows) {
+        if (typeof row.payload !== 'string') continue
+        try {
+          const parsed = JSON.parse(row.payload) as { kind?: unknown; tone?: unknown; text?: unknown }
+          if (parsed?.kind !== 'notice' || typeof parsed.text !== 'string') continue
+          const trimmed = parsed.text.trim()
+          const isResetNotice = trimmed.startsWith(CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX)
+          const tone = parsed.tone === 'error' ? 'error' : 'info'
+          const isSuccessfulCompaction =
+            isTerminalCompactionNotice({ tone, text: parsed.text }) &&
+            tone !== 'error' &&
+            !trimmed.startsWith('Compaction failed') &&
+            trimmed !== 'Compaction cancelled.' &&
+            trimmed !== COMPACTION_INTERRUPTED_NOTICE_TEXT
+          if (isResetNotice || isSuccessfulCompaction) {
+            boundaryId = Number(row.id) || 0
+            break
           }
-          continue
+        } catch {
+          // Ignore malformed notice rows.
         }
-        if (msgRow.kind === 'text' || msgRow.kind === 'tool' || msgRow.kind === 'thinking') {
-          totalConversational++
+      }
+      return Boolean(stmtHasConversationalMessageAfter.get(botId, boundaryId))
+    },
+    getCliCompactionContextStats(botId) {
+      let boundaryId = 0
+      const noticeRows = stmtListNoticeMessagesDesc.all(botId) as Array<{ id?: unknown; payload?: unknown }>
+      for (const row of noticeRows) {
+        if (typeof row.payload !== 'string') continue
+        try {
+          const parsed = JSON.parse(row.payload) as { kind?: unknown; tone?: unknown; text?: unknown }
+          if (parsed?.kind !== 'notice' || typeof parsed.text !== 'string') continue
+          const trimmed = parsed.text.trim()
+          const isResetNotice = trimmed.startsWith(CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX)
+          const tone = parsed.tone === 'error' ? 'error' : 'info'
+          const isSuccessfulCompaction =
+            isTerminalCompactionNotice({ tone, text: parsed.text }) &&
+            tone !== 'error' &&
+            !trimmed.startsWith('Compaction failed') &&
+            trimmed !== 'Compaction cancelled.' &&
+            trimmed !== COMPACTION_INTERRUPTED_NOTICE_TEXT
+          if (isResetNotice || isSuccessfulCompaction) {
+            boundaryId = Number(row.id) || 0
+            break
+          }
+        } catch {
+          // Ignore malformed notice rows.
         }
       }
 
+      const rows = stmtListConversationalMessagesAfter.all(botId, boundaryId)
       let uncompactedCount = 0
       let totalChars = 0
-      for (let i = boundaryIndex + 1; i < rows.length; i++) {
-        const msgRow = rowToMessageRow(rows[i])
-        if (msgRow.kind !== 'text' && msgRow.kind !== 'tool' && msgRow.kind !== 'thinking') continue
+      for (const rawRow of rows) {
+        const msgRow = rowToMessageRow(rawRow)
         uncompactedCount++
         const parsed = parsePersistedItem(msgRow)
         if (!parsed) continue
@@ -4302,10 +4341,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
 
       const estimatedTokens = totalChars > 0 ? Math.ceil(totalChars / 4) : 0
+      const hasAnyConversational =
+        uncompactedCount > 0 ? true : Boolean(stmtHasAnyConversationalMessage.get(botId))
       return {
         estimatedTokens,
         estimatedTokensUnknown: uncompactedCount > 0 && totalChars === 0,
-        alreadyCompacted: uncompactedCount === 0 && totalConversational > 0,
+        alreadyCompacted: uncompactedCount === 0 && hasAnyConversational,
         hasHistory: uncompactedCount > 0,
       }
     },

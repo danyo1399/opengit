@@ -817,6 +817,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   const mcpBridge: BotMcpBridgeServer = createBotMcpBridgeServer()
   const cliSessionStatuses = new Map<string, CliBotSessionStatus>()
+  const cancelledCliAttachments = new Map<string, Set<string>>()
+  let nextCliAttachSeq = 0
 
   function isCliSessionHandle(handle: AgentChatSessionHandle): handle is CliBotSessionHandle {
     return (handle as Partial<CliBotSessionHandle>).isCliBackend === true
@@ -2130,12 +2132,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const cliLogFilePath = isCliBot
       ? (activeCliHandle?.logFilePath ?? cliBotLogFilePath(homeDir, record.cliHarnessId ?? 'antigravity'))
       : null
-    const cliCompactionStats = isCliBot ? (tryEnsureDb()?.getCliCompactionContextStats(record.id) ?? null) : null
-    const cliHasConversation = isCliBot
-      ? Boolean(record.cliSessionId || activeCliHandle?.conversationId || cliCompactionStats?.hasHistory || record.lastMessageAt !== null)
-      : false
     const cliHasCompactableHistory = isCliBot
-      ? Boolean(cliCompactionStats?.hasHistory)
+      ? Boolean(tryEnsureDb()?.hasCliCompactableHistory(record.id))
+      : false
+    const cliHasConversation = isCliBot
+      ? Boolean(record.cliSessionId || activeCliHandle?.conversationId || cliHasCompactableHistory || record.lastMessageAt !== null)
       : false
     const queuedCount = queuedCounts ? (queuedCounts.get(record.id) ?? 0) : getDurableQueuedCount(record.id)
     const unavailableFallbackReason = isCliBot
@@ -6681,7 +6682,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.runToken++
         session.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(session)
-        clearQueuedPrompts(session.botId, { manualAbort: wasManualAbort, session })
+        const isCliManualTerminalCancel =
+          !wasManualAbort &&
+          isCliSessionHandle(session.handle) &&
+          session.handle.lastAbortWasManualTerminalCancel
+        if (!isCliManualTerminalCancel) {
+          clearQueuedPrompts(session.botId, { manualAbort: wasManualAbort, session })
+        }
         emit(session, event, { settledOrigin })
         notifyRoutineSettled()
         applyPendingMcpReload(session)
@@ -6689,6 +6696,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (record) armIdleTimer(session.botId, record, session)
         armIdleDisposeTimer(session.botId, session)
         evictLruIdleLiveSessions()
+        if (
+          isCliManualTerminalCancel &&
+          isCliSessionHandle(session.handle) &&
+          !session.handle.manualControlActive &&
+          getDurableQueuedCount(session.botId) > 0
+        ) {
+          inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        }
         return
       }
       const turnStartRowId = session.activeTurnStartRowId
@@ -7474,9 +7489,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           cliSessionStatuses.set(record.id, status)
           broadcastList()
         },
-        onTerminalData: (data) => {
+        onTerminalData: (data, seq) => {
           if (closed) return
-          emitAppEvent('bots:cli-terminal-data', { botId: record.id, data })
+          emitAppEvent('bots:cli-terminal-data', { botId: record.id, data, seq })
         },
         onTerminalState: (state) => {
           if (closed) return
@@ -9069,29 +9084,96 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     },
 
-    async attachCliTerminal(botId: string, attachOpts?: { cols?: number; rows?: number }) {
+    async attachCliTerminal(botId: string, attachOpts?: { cols?: number; rows?: number; attachmentId?: string }) {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
       if (record.backend !== 'cli-agent') {
         throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
       }
+      const attachmentId = attachOpts?.attachmentId?.trim() || `bots-attach-${++nextCliAttachSeq}`
       clearIdleDisposeTimer(botId)
-      const live = await ensureLiveSession(botId)
-      if (!isCliSessionHandle(live.handle)) {
-        throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
+      let live: LiveBotSession | null = null
+      try {
+        live = await ensureLiveSession(botId)
+        if (!isCliSessionHandle(live.handle)) {
+          throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
+        }
+        if (cancelledCliAttachments.get(botId)?.delete(attachmentId)) {
+          if (cancelledCliAttachments.get(botId)?.size === 0) cancelledCliAttachments.delete(botId)
+          if (!live.handle.terminalAttached && !isSessionBusyOrManual(live)) {
+            armIdleDisposeTimer(botId, live)
+          }
+          broadcastList()
+          return {
+            botId,
+            attachmentId,
+            attached: false,
+            live: live.handle.isLiveProcess,
+            status: live.handle.cliSessionStatus,
+            manualControlActive: live.handle.manualControlActive,
+            logFilePath: live.handle.logFilePath,
+            conversationId: live.handle.conversationId,
+            pid: live.handle.pid,
+            scrollback: '',
+            scrollbackSeq: 0,
+            cols: attachOpts?.cols ?? 120,
+            rows: attachOpts?.rows ?? 36,
+          }
+        }
+        const snapshot = await live.handle.attachTerminal({ ...attachOpts, attachmentId })
+        if (cancelledCliAttachments.get(botId)?.delete(attachmentId)) {
+          if (cancelledCliAttachments.get(botId)?.size === 0) cancelledCliAttachments.delete(botId)
+          live.handle.detachTerminal(attachmentId)
+          if (!live.handle.terminalAttached && !isSessionBusyOrManual(live)) {
+            const current = tryEnsureDb()?.getBot(botId)
+            if (current) armIdleTimer(botId, current, live)
+            armIdleDisposeTimer(botId, live)
+          }
+          broadcastList()
+          return { ...snapshot, attached: false }
+        }
+        broadcastList()
+        return snapshot
+      } catch (err) {
+        cancelledCliAttachments.get(botId)?.delete(attachmentId)
+        if (cancelledCliAttachments.get(botId)?.size === 0) cancelledCliAttachments.delete(botId)
+        const currentLive = live ?? resolvedLive.get(botId) ?? null
+        if (
+          currentLive &&
+          !currentLive.disposed &&
+          isCliSessionHandle(currentLive.handle) &&
+          !currentLive.handle.terminalAttached &&
+          !isSessionBusyOrManual(currentLive)
+        ) {
+          armIdleDisposeTimer(botId, currentLive)
+        }
+        broadcastList()
+        throw err
       }
-      const snapshot = await live.handle.attachTerminal(attachOpts)
-      broadcastList()
-      return snapshot
     },
 
-    async detachCliTerminal(botId: string) {
+    async detachCliTerminal(botId: string, attachmentId?: string) {
+      const id = attachmentId?.trim() || undefined
       const live = resolvedLive.get(botId)
-      if (!live || live.disposed || !isCliSessionHandle(live.handle)) return
-      live.handle.detachTerminal()
+      if (!live || live.disposed || !isCliSessionHandle(live.handle)) {
+        if (id) {
+          let set = cancelledCliAttachments.get(botId)
+          if (!set) {
+            set = new Set()
+            cancelledCliAttachments.set(botId, set)
+          }
+          set.add(id)
+          if (set.size > 128) {
+            const oldest = set.values().next().value
+            if (oldest) set.delete(oldest)
+          }
+        }
+        return
+      }
+      live.handle.detachTerminal(id)
       const record = tryEnsureDb()?.getBot(botId)
-      if (record && !isSessionBusyOrManual(live)) {
+      if (record && !live.handle.terminalAttached && !isSessionBusyOrManual(live)) {
         armIdleTimer(botId, record, live)
         armIdleDisposeTimer(botId, live)
       }

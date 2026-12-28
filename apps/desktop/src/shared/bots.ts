@@ -129,6 +129,7 @@ export type CliBotTerminalControlMode = 'readonly' | 'interactive'
 /** Snapshot returned when attaching to a CLI-backed bot's hidden interactive terminal. */
 export interface CliBotTerminalSnapshot {
   botId: string
+  attachmentId: string
   attached: boolean
   live: boolean
   status: CliBotSessionStatus
@@ -137,6 +138,7 @@ export interface CliBotTerminalSnapshot {
   conversationId: string | null
   pid: number | null
   scrollback: string
+  scrollbackSeq: number
   cols: number
   rows: number
 }

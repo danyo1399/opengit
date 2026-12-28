@@ -1030,7 +1030,7 @@ export interface CreateCliBotSessionHandleOptions {
   onConversationId?: (conversationId: string | null) => void
   onLaunchConfig?: (snapshot: CliBotLaunchConfigSnapshot) => void
   onStatusChange?: (status: CliBotSessionStatus) => void
-  onTerminalData?: (data: string) => void
+  onTerminalData?: (data: string, seq: number) => void
   onTerminalState?: (state: CliBotTerminalStateEvent) => void
   onManualControlChange?: (active: boolean) => void
   /** Invoked when a manual user-origin prompt typed into the attached terminal is reconciled. */
@@ -1051,6 +1051,8 @@ export interface CliBotSessionHandle extends AgentChatSessionHandle {
   readonly isLiveProcess: boolean
   readonly manualControlActive: boolean
   readonly terminalAttached: boolean
+  /** True when the most recent aborted turn settlement came from interactive terminal `Esc` rather than `abort()`. */
+  readonly lastAbortWasManualTerminalCancel: boolean
   /** True when the session can be safely disposed while idle and resumed later. */
   readonly canResumeOnIdle: boolean
   /** True when `toolCallId` belongs to a step whose metrics are already recorded via the MCP bridge. */
@@ -1058,9 +1060,9 @@ export interface CliBotSessionHandle extends AgentChatSessionHandle {
   /** Update CLI model and/or reasoning effort; restarts/resumes cleanly when idle or after the current turn settles. */
   updateCliConfig(next: { model?: string | null; reasoningEffort?: string | null }): void
   /** Attach a UI diagnostic terminal viewer to the existing (or lazily started) persistent PTY. */
-  attachTerminal(options?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot>
+  attachTerminal(options?: { cols?: number; rows?: number; attachmentId?: string }): Promise<CliBotTerminalSnapshot>
   /** Detach the UI terminal viewer without killing the persistent CLI process. */
-  detachTerminal(): void
+  detachTerminal(attachmentId?: string): void
   /** Forward interactive keyboard input into the persistent PTY (pauses automatic inbox & compaction until settled). */
   writeTerminal(data: string): void
   /** Resize the persistent PTY. */
@@ -1139,14 +1141,22 @@ export async function createCliBotSessionHandle(
   let intentionalKillInProgress = false
   let lastInterruptWasUserInitiated = false
 
-  let terminalAttached = false
+  const activeAttachmentIds = new Set<string>()
+  const cancelledAttachmentIds = new Set<string>()
+  let nextAttachmentSeq = 0
+  const isTerminalAttached = (): boolean => activeAttachmentIds.size > 0
   let manualControlActive = false
   let manualTurnActive = false
   let manualCompactionActive = false
   let manualInterventionActive = false
+  let compactionManualIntervention = false
+  let lastAbortWasManualTerminalCancel = false
   let manualInputBuffer = ''
+  let manualBracketedPasteActive = false
+  let pendingQueuedManualInputs = 0
   let manualSlashSettleTimer: NodeJS.Timeout | null = null
   let manualIdleCancelTimer: NodeJS.Timeout | null = null
+  let manualCompactionTimer: NodeJS.Timeout | null = null
 
   let activeTurnAbortController: AbortController | null = null
   let abortRequested = false
@@ -1289,6 +1299,38 @@ export async function createCliBotSessionHandle(
       clearTimeout(manualIdleCancelTimer)
       manualIdleCancelTimer = null
     }
+    if (manualCompactionTimer) {
+      clearTimeout(manualCompactionTimer)
+      manualCompactionTimer = null
+    }
+  }
+
+  function startManualCompaction(): void {
+    if (manualCompactionActive) return
+    ptySignalWindow = ''
+    manualCompactionActive = true
+    compacting = true
+    compactionAbortRequested = false
+    clearManualTimers()
+    manualCompactionTimer = setTimeout(() => {
+      manualCompactionTimer = null
+      if (manualCompactionActive) {
+        resolveCompactionOutcome({
+          outcome: 'failed',
+          error: 'Compaction timed out waiting for Antigravity CLI.',
+        })
+      }
+    }, compactionTimeoutMs)
+    manualCompactionTimer.unref?.()
+    setStatus('compacting')
+    emitEvent({
+      type: 'notice',
+      tone: 'info',
+      text: COMPACTION_START_NOTICE_TEXT,
+      transient: true,
+      at: now(),
+    })
+    startActiveSyncPolling()
   }
 
   function startActiveSyncPolling(): void {
@@ -1414,6 +1456,14 @@ export async function createCliBotSessionHandle(
 
     const switchingToNewPath = transcriptPath !== resolved
     transcriptPath = resolved
+    if (switchingToNewPath) {
+      // Reset offsets when switching files (e.g. `transcript.jsonl` -> newly created `transcript_full.jsonl`);
+      // `reconciledKeys` deduplicates any items already emitted from the previous file.
+      transcriptByteOffset = 0
+      transcriptLineCount = 0
+      transcriptLastTurnId = null
+      transcriptPendingToolCalls = []
+    }
     if (switchingToNewPath && opts.fastForwardIfResumed) {
       // When resuming a conversation that has no saved sync watermark yet (e.g. upgraded from #173),
       // fast-forward to EOF so prior turns already mirrored in `bots.sqlite` are never duplicated.
@@ -1746,8 +1796,21 @@ export async function createCliBotSessionHandle(
       })
     }
     resetPerTurnTracking()
+    suppressNextUserInputCount = 0
+    lastAbortWasManualTerminalCancel = res.aborted && !abortRequested
     emitEvent({ type: 'settled', aborted: res.aborted, at: now() })
-    setManualControl(false)
+    if (manualInputBuffer.length === 0 && !manualBracketedPasteActive && pendingQueuedManualInputs === 0) {
+      setManualControl(false)
+    } else if (pendingQueuedManualInputs > 0 && manualInputBuffer.length === 0 && !manualBracketedPasteActive) {
+      manualSlashSettleTimer = setTimeout(() => {
+        manualSlashSettleTimer = null
+        pendingQueuedManualInputs = 0
+        if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting && !manualInputBuffer && !manualBracketedPasteActive) {
+          setManualControl(false)
+        }
+      }, slashCommandSettleMs)
+      manualSlashSettleTimer.unref?.()
+    }
     if (!disposed) {
       await maybeApplyPendingConfigRestart()
     }
@@ -1793,11 +1856,7 @@ export async function createCliBotSessionHandle(
     if (ev.compactionPhase === 'start') {
       if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
       if (!compacting && !manualCompactionActive && manualControlActive) {
-        manualCompactionActive = true
-        compacting = true
-        setStatus('compacting')
-        emitEvent({ type: 'notice', tone: 'info', text: COMPACTION_START_NOTICE_TEXT, transient: true, at: now() })
-        startActiveSyncPolling()
+        startManualCompaction()
       }
       return
     }
@@ -1821,6 +1880,9 @@ export async function createCliBotSessionHandle(
       clearManualTimers()
       // If a turn started while not dispatched by `prompt()`, it's a manual user turn from the interactive terminal!
       if (!streaming && !compacting && !manualCompactionActive) {
+        if (pendingQueuedManualInputs > 0) {
+          pendingQueuedManualInputs--
+        }
         if (!manualTurnActive) {
           resetPerTurnTracking()
           manualTurnActive = true
@@ -1838,6 +1900,9 @@ export async function createCliBotSessionHandle(
           }
         }
       } else if (streaming) {
+        if (manualInterventionActive && pendingQueuedManualInputs > 0 && ev.lastUserInput) {
+          pendingQueuedManualInputs--
+        }
         setStatus('working')
       }
       return
@@ -2010,10 +2075,10 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  function handlePtyChunk(chunk: string): void {
+  function handlePtyChunk(chunk: string, seq: number): void {
     if (disposed) return
-    if (terminalAttached) {
-      options.onTerminalData?.(chunk)
+    if (isTerminalAttached()) {
+      options.onTerminalData?.(chunk, seq)
     }
     const stripped = stripAnsiSequences(chunk)
     ptySignalWindow = `${ptySignalWindow}${stripped}`.slice(-512)
@@ -2036,11 +2101,7 @@ export async function createCliBotSessionHandle(
       if (signal.type === 'compaction_start') {
         if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
         if (!compacting && !manualCompactionActive && manualControlActive) {
-          manualCompactionActive = true
-          compacting = true
-          setStatus('compacting')
-          emitEvent({ type: 'notice', tone: 'info', text: COMPACTION_START_NOTICE_TEXT, transient: true, at: now() })
-          startActiveSyncPolling()
+          startManualCompaction()
         }
         consumedCompactionSignal = true
       } else if (signal.type === 'compaction_succeeded') {
@@ -2133,6 +2194,10 @@ export async function createCliBotSessionHandle(
         })
       } else if (!wasIntentional) {
         // Genuine unexpected exit while idle: surface transparently and allow clean resume on next turn.
+        manualInputBuffer = ''
+        manualBracketedPasteActive = false
+        pendingQueuedManualInputs = 0
+        clearManualTimers()
         setManualControl(false)
         if (info.exitCode !== 0 && info.exitCode !== null && info.exitCode !== undefined) {
           emitEvent({
@@ -2223,7 +2288,20 @@ export async function createCliBotSessionHandle(
     }
 
     if (launchPromise) {
-      return launchPromise
+      const pty = await launchPromise
+      if (
+        !opts?.skipRestartWait &&
+        !disposed &&
+        pendingConfigRestart &&
+        (cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort) &&
+        !streaming &&
+        !compacting &&
+        !manualControlActive
+      ) {
+        await restartProcessCleanly()
+        if (activePty?.isLive()) return activePty
+      }
+      return pty
     }
 
     launchPromise = (async () => {
@@ -2305,7 +2383,7 @@ export async function createCliBotSessionHandle(
       }
 
       activePty = pty
-      pty.onData((data) => handlePtyChunk(data))
+      pty.onData((data, seq) => handlePtyChunk(data, seq))
       pty.onExit((info) => handlePtyExit(pty, info))
       emitTerminalState()
 
@@ -2329,7 +2407,20 @@ export async function createCliBotSessionHandle(
       launchPromise = null
     })
 
-    return launchPromise
+    const launchedPty = await launchPromise
+    if (
+      !opts?.skipRestartWait &&
+      !disposed &&
+      pendingConfigRestart &&
+      (cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort) &&
+      !streaming &&
+      !compacting &&
+      !manualControlActive
+    ) {
+      await restartProcessCleanly()
+      if (activePty?.isLive()) return activePty
+    }
+    return launchedPty
   }
 
   async function restartProcessCleanly(): Promise<void> {
@@ -2340,7 +2431,7 @@ export async function createCliBotSessionHandle(
       if (activePty?.isLive()) {
         await stopLivePty({ force: false, userInitiated: false })
       }
-      if (!disposed && (terminalAttached || currentModel)) {
+      if (!disposed && (isTerminalAttached() || currentModel)) {
         await ensureProcessRunning(undefined, { skipRestartWait: true }).catch((error) => {
           log.warn('CLI bot restart after config update failed', { botId: options.botId, error })
         })
@@ -2348,7 +2439,17 @@ export async function createCliBotSessionHandle(
     })().finally(() => {
       restartPromise = null
     })
-    return restartPromise
+    await restartPromise
+    if (
+      !disposed &&
+      pendingConfigRestart &&
+      (cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort) &&
+      !streaming &&
+      !compacting &&
+      !manualControlActive
+    ) {
+      await restartProcessCleanly()
+    }
   }
 
   async function maybeApplyPendingConfigRestart(): Promise<void> {
@@ -2407,6 +2508,7 @@ export async function createCliBotSessionHandle(
     const written = await pty.writePrompt(promptText, { submitDelayMs })
     if (!written) {
       activeTurnWaiter = null
+      suppressNextUserInputCount = 0
       stopActiveSyncPolling()
       const msg = `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
       emitEvent({ type: 'message_end', error: msg, at: now() })
@@ -2422,6 +2524,7 @@ export async function createCliBotSessionHandle(
     stopActiveSyncPolling()
     await drainSpool()
     await syncTranscript(true)
+    suppressNextUserInputCount = 0
 
     if (!result.aborted && !currentTurnEmittedAssistant && result.fallbackText?.trim()) {
       currentTurnEmittedAssistant = true
@@ -2459,6 +2562,7 @@ export async function createCliBotSessionHandle(
     ptySignalWindow = ''
     compacting = true
     compactionAbortRequested = false
+    compactionManualIntervention = false
     setStatus('compacting')
     emitEvent({
       type: 'notice',
@@ -2517,15 +2621,25 @@ export async function createCliBotSessionHandle(
       compacting = false
       compactionAbortRequested = false
       stopActiveSyncPolling()
+      if (compactionManualIntervention) {
+        compactionManualIntervention = false
+        if (!manualTurnActive && !manualCompactionActive && !streaming && manualInputBuffer.length === 0 && !manualBracketedPasteActive) {
+          setManualControl(false)
+        }
+      }
       if (!disposed) {
-        setStatus(activePty?.isLive() || currentModel ? 'idle' : 'error')
+        if (!manualControlActive) {
+          setStatus(activePty?.isLive() || currentModel ? 'idle' : 'error')
+        }
         await maybeApplyPendingConfigRestart()
       }
     }
   }
 
-  function handleManualInputWhenIdle(data: string): void {
-    clearManualTimers()
+  function handleManualInput(data: string, mode: 'idle' | 'active-turn'): void {
+    if (mode === 'idle') {
+      clearManualTimers()
+    }
     setManualControl(true)
 
     for (let i = 0; i < data.length; i++) {
@@ -2534,34 +2648,42 @@ export async function createCliBotSessionHandle(
         const next = data[i + 1]
         if (!next) {
           manualInputBuffer = ''
-          if (manualTurnActive) {
-            abortRequested = true
-          } else if (!manualCompactionActive) {
-            manualIdleCancelTimer = setTimeout(() => {
-              manualIdleCancelTimer = null
-              if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
-                setManualControl(false)
-              }
-            }, 120)
-            manualIdleCancelTimer.unref?.()
+          manualBracketedPasteActive = false
+          if (mode === 'idle') {
+            if (!manualTurnActive && !manualCompactionActive) {
+              manualIdleCancelTimer = setTimeout(() => {
+                manualIdleCancelTimer = null
+                if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting && !manualInputBuffer && !manualBracketedPasteActive) {
+                  setManualControl(false)
+                }
+              }, 120)
+              manualIdleCancelTimer.unref?.()
+            }
           }
         } else if (next === '[') {
-          // Skip CSI escape sequence (arrows, bracketed paste markers `\x1b[200~` / `\x1b[201~`, etc.).
+          // Parse CSI escape sequence, tracking bracketed-paste start (`\x1b[200~`) and end (`\x1b[201~`).
           let j = i + 2
           while (j < data.length && !(data.charCodeAt(j) >= 0x40 && data.charCodeAt(j) <= 0x7e)) {
             j++
+          }
+          const seqText = data.slice(i, j + 1)
+          if (seqText === '\x1b[200~') {
+            manualBracketedPasteActive = true
+          } else if (seqText === '\x1b[201~') {
+            manualBracketedPasteActive = false
           }
           i = j
         }
         continue
       }
       if (ch === '\x03') {
-        // Ctrl-C while idle cancels typed line.
+        // Ctrl-C clears typed line.
         manualInputBuffer = ''
-        if (!manualTurnActive && !manualCompactionActive) {
+        manualBracketedPasteActive = false
+        if (mode === 'idle' && !manualTurnActive && !manualCompactionActive) {
           manualIdleCancelTimer = setTimeout(() => {
             manualIdleCancelTimer = null
-            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting && !manualInputBuffer && !manualBracketedPasteActive) {
               setManualControl(false)
             }
           }, 120)
@@ -2579,13 +2701,24 @@ export async function createCliBotSessionHandle(
         continue
       }
       if (ch === '\r' || ch === '\n') {
+        if (manualBracketedPasteActive) {
+          // Inside bracketed paste, newlines are part of the pasted multiline text, not submission.
+          manualInputBuffer += '\n'
+          continue
+        }
         const submitted = manualInputBuffer.trim()
         manualInputBuffer = ''
+        if (mode === 'active-turn') {
+          if (submitted) {
+            pendingQueuedManualInputs++
+          }
+          continue
+        }
         if (!submitted) {
           if (!manualTurnActive && !manualCompactionActive) {
             manualIdleCancelTimer = setTimeout(() => {
               manualIdleCancelTimer = null
-              if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+              if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting && !manualInputBuffer && !manualBracketedPasteActive) {
                 setManualControl(false)
               }
             }, 150)
@@ -2594,19 +2727,7 @@ export async function createCliBotSessionHandle(
           continue
         }
         if (/^\/compact(?:\s|$)/i.test(submitted)) {
-          ptySignalWindow = ''
-          manualCompactionActive = true
-          compacting = true
-          compactionAbortRequested = false
-          setStatus('compacting')
-          emitEvent({
-            type: 'notice',
-            tone: 'info',
-            text: COMPACTION_START_NOTICE_TEXT,
-            transient: true,
-            at: now(),
-          })
-          startActiveSyncPolling()
+          startManualCompaction()
           continue
         }
         if (submitted.startsWith('/')) {
@@ -2614,7 +2735,7 @@ export async function createCliBotSessionHandle(
           // settle manual control cleanly if no turn or compaction starts within `slashCommandSettleMs`.
           manualSlashSettleTimer = setTimeout(() => {
             manualSlashSettleTimer = null
-            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting && !manualInputBuffer && !manualBracketedPasteActive) {
               setManualControl(false)
             }
           }, slashCommandSettleMs)
@@ -2623,6 +2744,7 @@ export async function createCliBotSessionHandle(
         }
         // Regular manual prompt: mark manual turn active and reconcile via hooks + transcript.
         abortRequested = false
+        lastAbortWasManualTerminalCancel = false
         resetPerTurnTracking()
         manualTurnActive = true
         setStatus('manual')
@@ -2657,10 +2779,13 @@ export async function createCliBotSessionHandle(
       return manualControlActive
     },
     get terminalAttached(): boolean {
-      return terminalAttached
+      return isTerminalAttached()
+    },
+    get lastAbortWasManualTerminalCancel(): boolean {
+      return lastAbortWasManualTerminalCancel
     },
     get canResumeOnIdle(): boolean {
-      if (terminalAttached || manualControlActive) return false
+      if (isTerminalAttached() || manualControlActive) return false
       return Boolean(conversationId) || !hasCompletedUnresumableTurn
     },
     isMcpBridgeManagedToolCall(toolCallId: string): boolean {
@@ -2716,6 +2841,7 @@ export async function createCliBotSessionHandle(
 
       streaming = true
       abortRequested = false
+      lastAbortWasManualTerminalCancel = false
       manualInterventionActive = false
       activeTurnAbortController = new AbortController()
       let aborted = false
@@ -2742,6 +2868,12 @@ export async function createCliBotSessionHandle(
             await options.beforeSettle?.({ outcome: 'error' })
             break
           }
+          if (manualInterventionActive) {
+            // FR-6: After manual intervention during an active turn, do not fire automated
+            // beforeSettle obligation reminder loops over the user-steered turn.
+            await options.beforeSettle?.({ outcome: 'aborted' })
+            break
+          }
           const settleDecision = await options.beforeSettle?.({ outcome: 'completed' })
           if (settleDecision?.continueMessage?.trim()) {
             nextPrompt = settleDecision.continueMessage.trim()
@@ -2752,12 +2884,47 @@ export async function createCliBotSessionHandle(
       } finally {
         streaming = false
         activeTurnAbortController = null
-        if (manualInterventionActive) {
-          manualInterventionActive = false
-          setManualControl(false)
+        const hadManualIntervention = manualInterventionActive
+        manualInterventionActive = false
+        lastAbortWasManualTerminalCancel = aborted && !abortRequested && hadManualIntervention
+        if (hadManualIntervention) {
+          const hasRemainingManualInput =
+            manualInputBuffer.length > 0 ||
+            manualBracketedPasteActive ||
+            pendingQueuedManualInputs > 0 ||
+            manualTurnActive ||
+            manualCompactionActive
+          if (!hasRemainingManualInput) {
+            setManualControl(false)
+          } else if (
+            pendingQueuedManualInputs > 0 &&
+            manualInputBuffer.length === 0 &&
+            !manualBracketedPasteActive &&
+            !manualTurnActive &&
+            !manualCompactionActive
+          ) {
+            setStatus('manual')
+            manualSlashSettleTimer = setTimeout(() => {
+              manualSlashSettleTimer = null
+              pendingQueuedManualInputs = 0
+              if (
+                !manualTurnActive &&
+                !manualCompactionActive &&
+                !streaming &&
+                !compacting &&
+                !manualInputBuffer &&
+                !manualBracketedPasteActive
+              ) {
+                setManualControl(false)
+              }
+            }, slashCommandSettleMs)
+            manualSlashSettleTimer.unref?.()
+          }
         }
         if (!disposed) {
-          setStatus(finalError && !activePty?.isLive() ? 'error' : 'idle')
+          if (!manualControlActive) {
+            setStatus(finalError && !activePty?.isLive() ? 'error' : 'idle')
+          }
           emitEvent({ type: 'settled', aborted, at: now() })
           await maybeApplyPendingConfigRestart()
         }
@@ -2773,6 +2940,7 @@ export async function createCliBotSessionHandle(
     },
     async abort(): Promise<void> {
       abortRequested = true
+      lastAbortWasManualTerminalCancel = false
       if (compacting || manualCompactionActive) {
         compactionAbortRequested = true
       }
@@ -2788,11 +2956,26 @@ export async function createCliBotSessionHandle(
           activeTurnWaiter = null
           waiter.resolve({ aborted: true, error: null })
         }
+        manualInputBuffer = ''
+        manualBracketedPasteActive = false
+        pendingQueuedManualInputs = 0
+        clearManualTimers()
+        if (manualControlActive && !manualTurnActive && !manualCompactionActive) {
+          setManualControl(false)
+        }
         return
       }
 
       const wasRunningSomething = streaming || compacting || manualTurnActive || manualCompactionActive
       if (!wasRunningSomething) {
+        if (manualControlActive || manualInputBuffer.length > 0 || manualBracketedPasteActive || pendingQueuedManualInputs > 0) {
+          pty.write('\x1b')
+          manualInputBuffer = ''
+          manualBracketedPasteActive = false
+          pendingQueuedManualInputs = 0
+          clearManualTimers()
+          setManualControl(false)
+        }
         return
       }
 
@@ -2861,24 +3044,72 @@ export async function createCliBotSessionHandle(
       if (currentModel) {
         currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
       }
-      if (changed && activePty?.isLive()) {
-        const differsFromLaunched = cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort
+      if (changed && (activePty?.isLive() || launchPromise || restartPromise)) {
+        const differsFromLaunched =
+          Boolean(launchPromise || restartPromise) ||
+          cliModel !== launchedModel ||
+          cliReasoningEffort !== launchedReasoningEffort
         if (differsFromLaunched) {
           pendingConfigRestart = true
           // FR-13: Restart/resume cleanly when idle; never change flags mid-turn.
-          if (!streaming && !compacting && !manualControlActive) {
+          if (!streaming && !compacting && !manualControlActive && !launchPromise && !restartPromise) {
             void restartProcessCleanly()
           }
         }
       }
     },
-    async attachTerminal(attachOpts?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot> {
+    async attachTerminal(attachOpts?: {
+      cols?: number
+      rows?: number
+      attachmentId?: string
+    }): Promise<CliBotTerminalSnapshot> {
       if (disposed) throw new Error('CLI bot session has been disposed.')
-      terminalAttached = true
-      try {
-        const pty = await ensureProcessRunning(attachOpts)
+      const attachmentId = attachOpts?.attachmentId?.trim() || `cli-attach-${++nextAttachmentSeq}`
+      if (cancelledAttachmentIds.delete(attachmentId)) {
+        const snap = activePty?.isLive() ? activePty.getScrollbackSnapshot() : { data: '', seq: 0 }
         return {
           botId: options.botId,
+          attachmentId,
+          attached: false,
+          live: Boolean(activePty?.isLive()),
+          status: sessionStatus,
+          manualControlActive,
+          logFilePath,
+          conversationId,
+          pid: activePty?.isLive() ? activePty.pid : null,
+          scrollback: snap.data,
+          scrollbackSeq: snap.seq,
+          cols: activePty?.cols ?? ptyCols,
+          rows: activePty?.rows ?? ptyRows,
+        }
+      }
+      activeAttachmentIds.add(attachmentId)
+      try {
+        const pty = await ensureProcessRunning(attachOpts)
+        if (cancelledAttachmentIds.delete(attachmentId) || !activeAttachmentIds.has(attachmentId) || disposed) {
+          activeAttachmentIds.delete(attachmentId)
+          emitTerminalState()
+          const snap = pty.getScrollbackSnapshot()
+          return {
+            botId: options.botId,
+            attachmentId,
+            attached: false,
+            live: pty.isLive(),
+            status: sessionStatus,
+            manualControlActive,
+            logFilePath,
+            conversationId,
+            pid: pty.isLive() ? pty.pid : null,
+            scrollback: snap.data,
+            scrollbackSeq: snap.seq,
+            cols: pty.cols,
+            rows: pty.rows,
+          }
+        }
+        const snap = pty.getScrollbackSnapshot()
+        return {
+          botId: options.botId,
+          attachmentId,
           attached: true,
           live: pty.isLive(),
           status: sessionStatus,
@@ -2886,22 +3117,46 @@ export async function createCliBotSessionHandle(
           logFilePath,
           conversationId,
           pid: pty.isLive() ? pty.pid : null,
-          scrollback: pty.getScrollback(),
+          scrollback: snap.data,
+          scrollbackSeq: snap.seq,
           cols: pty.cols,
           rows: pty.rows,
         }
       } catch (err) {
+        activeAttachmentIds.delete(attachmentId)
+        cancelledAttachmentIds.delete(attachmentId)
         emitTerminalState()
         throw err
       }
     },
-    detachTerminal(): void {
-      terminalAttached = false
+    detachTerminal(attachmentId?: string): void {
+      if (attachmentId && attachmentId.trim()) {
+        const id = attachmentId.trim()
+        if (!activeAttachmentIds.delete(id)) {
+          cancelledAttachmentIds.add(id)
+          if (cancelledAttachmentIds.size > 128) {
+            const oldest = cancelledAttachmentIds.values().next().value
+            if (oldest) cancelledAttachmentIds.delete(oldest)
+          }
+        }
+      } else {
+        const last = Array.from(activeAttachmentIds).pop()
+        if (last) activeAttachmentIds.delete(last)
+      }
       // Closing the terminal view must NEVER kill the persistent CLI process (FR-3).
-      // If manual control was only holding an unsubmitted input buffer (no active manual turn/compaction),
-      // release manual control so durable inbox draining & idle compaction resume cleanly.
-      if (manualControlActive && !manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+      // If no terminal viewer remains attached and manual control was only holding an unsubmitted input buffer
+      // (no active manual turn/compaction), release manual control so durable inbox draining & idle compaction resume cleanly.
+      if (
+        !isTerminalAttached() &&
+        manualControlActive &&
+        !manualTurnActive &&
+        !manualCompactionActive &&
+        !streaming &&
+        !compacting
+      ) {
         manualInputBuffer = ''
+        manualBracketedPasteActive = false
+        pendingQueuedManualInputs = 0
         clearManualTimers()
         setManualControl(false)
       } else {
@@ -2914,26 +3169,28 @@ export async function createCliBotSessionHandle(
         throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} terminal process is not running.`)
       }
       if (streaming) {
-        // FR-6: While actively working, forward input following Antigravity's interactive semantics
-        // and record manual intervention so turn completion/abort reconciles from hooks/transcript.
+        // FR-6: While actively working, forward input following Antigravity's interactive semantics,
+        // track typed/submitted manual input, and reconcile completion/abort from hooks/transcript.
         manualInterventionActive = true
-        setManualControl(true)
-        if (data.includes('\x1b') && data.length === 1) {
-          abortRequested = true
-        }
+        handleManualInput(data, 'active-turn')
         activePty.write(data)
         return
       }
       if (compacting || manualCompactionActive) {
+        if (!manualCompactionActive) {
+          compactionManualIntervention = true
+        }
         setManualControl(true)
         if (data === '\x1b' || data.includes('\x03')) {
           compactionAbortRequested = true
+          manualInputBuffer = ''
+          manualBracketedPasteActive = false
         }
         activePty.write(data)
         return
       }
       // Bot is idle: manual input pauses automatic inbox dispatch & idle compaction until settled.
-      handleManualInputWhenIdle(data)
+      handleManualInput(data, 'idle')
       activePty.write(data)
     },
     resizeTerminal(cols: number, rows: number): void {
@@ -2949,12 +3206,14 @@ export async function createCliBotSessionHandle(
       const previousConversationId = conversationId
       conversationId = null
       hasCompletedUnresumableTurn = false
+      suppressNextUserInputCount = 0
+      lastAbortWasManualTerminalCancel = false
       options.onConversationId?.(null)
       await clearPersistedSyncState()
       if (activePty?.isLive()) {
         await stopLivePty({ force: false, userInitiated: false })
       }
-      if (terminalAttached && !disposed) {
+      if (isTerminalAttached() && !disposed) {
         await ensureProcessRunning().catch((error) => {
           log.warn('failed to restart CLI bot terminal after conversation reset', { botId: options.botId, error })
         })
@@ -2975,10 +3234,22 @@ export async function createCliBotSessionHandle(
       stopSpoolWatcher()
       stopTranscriptWatcher()
       if (activeCompactionWaiter) {
-        clearTimeout(activeCompactionWaiter.timer)
+        const waiter = activeCompactionWaiter
         activeCompactionWaiter = null
+        clearTimeout(waiter.timer)
+        waiter.resolve({ outcome: 'cancelled' })
       }
-      activeTurnWaiter = null
+      if (activeTurnWaiter) {
+        const waiter = activeTurnWaiter
+        activeTurnWaiter = null
+        waiter.resolve({ aborted: true, error: null })
+      }
+      activeAttachmentIds.clear()
+      cancelledAttachmentIds.clear()
+      manualInputBuffer = ''
+      manualBracketedPasteActive = false
+      pendingQueuedManualInputs = 0
+      suppressNextUserInputCount = 0
       void stopLivePty({ force: false, userInitiated: false })
       if (mcpBinding) {
         mcpBinding.revoke()

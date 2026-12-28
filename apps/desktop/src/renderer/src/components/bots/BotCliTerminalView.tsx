@@ -147,6 +147,14 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
     termRef.current = terminal
     fitRef.current = fitAddon
 
+    const attachmentId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `cli-term-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    let snapshotApplied = false
+    let lastWrittenSeq = 0
+    const pendingChunks: Array<{ seq: number; data: string }> = []
+
     const inputDisposable = terminal.onData((data) => {
       if (controlModeRef.current !== 'interactive') return
       void api.bots.writeCliTerminal(bot.id, data).catch((cause) => {
@@ -156,6 +164,12 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
 
     const offData = window.opengit.on('bots:cli-terminal-data', (event) => {
       if (event.botId !== bot.id) return
+      if (!snapshotApplied) {
+        pendingChunks.push({ seq: event.seq, data: event.data })
+        return
+      }
+      if (event.seq <= lastWrittenSeq) return
+      lastWrittenSeq = event.seq
       terminal.write(event.data)
       setPlainScrollback((prev) => `${prev}${event.data}`.slice(-32_000))
     })
@@ -188,7 +202,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
     setAttaching(true)
     setAttachError(null)
     void api.bots
-      .attachCliTerminal(bot.id, { cols: terminal.cols || 100, rows: terminal.rows || 30 })
+      .attachCliTerminal(bot.id, { cols: terminal.cols || 100, rows: terminal.rows || 30, attachmentId })
       .then((snapshot) => {
         if (cancelled) return
         setLive(snapshot.live)
@@ -197,15 +211,27 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
         setLogFilePath(snapshot.logFilePath)
         setConversationId(snapshot.conversationId)
         setPid(snapshot.pid)
+        lastWrittenSeq = snapshot.scrollbackSeq
+        let combinedPlain = snapshot.scrollback
         if (snapshot.scrollback) {
           terminal.write(snapshot.scrollback)
-          setPlainScrollback(snapshot.scrollback.slice(-32_000))
+        }
+        snapshotApplied = true
+        for (const chunk of pendingChunks.splice(0)) {
+          if (chunk.seq <= lastWrittenSeq) continue
+          lastWrittenSeq = chunk.seq
+          terminal.write(chunk.data)
+          combinedPlain += chunk.data
+        }
+        if (combinedPlain) {
+          setPlainScrollback(combinedPlain.slice(-32_000))
         }
         setAttaching(false)
         requestAnimationFrame(resize)
       })
       .catch((cause) => {
         if (cancelled) return
+        pendingChunks.length = 0
         const msg = errorMessage(cause)
         setAttachError(msg)
         setAttaching(false)
@@ -213,6 +239,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
 
     return () => {
       cancelled = true
+      pendingChunks.length = 0
       resizeObserver.disconnect()
       inputDisposable.dispose()
       offData()
@@ -220,7 +247,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
       terminal.dispose()
       termRef.current = null
       fitRef.current = null
-      void api.bots.detachCliTerminal(bot.id).catch(() => undefined)
+      void api.bots.detachCliTerminal(bot.id, attachmentId).catch(() => undefined)
     }
   }, [bot.id])
 

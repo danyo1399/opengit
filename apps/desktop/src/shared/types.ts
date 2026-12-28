@@ -1221,7 +1221,7 @@ export interface AppEvents {
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
   /** A CLI-backed bot's hidden interactive terminal emitted output bytes (only for attached diagnostic viewers). */
-  'bots:cli-terminal-data': { botId: string; data: string }
+  'bots:cli-terminal-data': { botId: string; data: string; seq: number }
   /** A CLI-backed bot's persistent interactive terminal state changed. */
   'bots:cli-terminal-state': CliBotTerminalStateEvent
   /** A top-level bot channel appended a new immutable event. */

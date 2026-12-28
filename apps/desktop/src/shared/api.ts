@@ -1113,9 +1113,12 @@ export interface BotsApi {
   /** Manually compact a bot's active session context (Pi compaction or native CLI `/compact`), with optional focus instructions for Pi bots. */
   compact(botId: string, customInstructions?: string): Promise<BotCompactionResult>
   /** Attach to a CLI-backed bot's existing persistent interactive PTY (or start it lazily if idle/stopped) and return scrollback + diagnostics. */
-  attachCliTerminal(botId: string, options?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot>
+  attachCliTerminal(
+    botId: string,
+    options?: { cols?: number; rows?: number; attachmentId?: string },
+  ): Promise<CliBotTerminalSnapshot>
   /** Detach the UI terminal viewer from a CLI-backed bot without terminating its persistent CLI process. */
-  detachCliTerminal(botId: string): Promise<void>
+  detachCliTerminal(botId: string, attachmentId?: string): Promise<void>
   /** Forward raw interactive keyboard input to an attached CLI-backed bot's persistent PTY (pauses automatic inbox dispatch & compaction until settled). */
   writeCliTerminal(botId: string, data: string): Promise<void>
   /** Resize a CLI-backed bot's persistent interactive PTY. */

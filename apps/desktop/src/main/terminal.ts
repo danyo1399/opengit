@@ -36,7 +36,8 @@ export interface HiddenPtySession {
   writePrompt(text: string, options?: { submitDelayMs?: number }): Promise<boolean>
   resize(cols: number, rows: number): void
   getScrollback(): string
-  onData(listener: (data: string) => void): () => void
+  getScrollbackSnapshot(): { data: string; seq: number }
+  onData(listener: (data: string, seq: number) => void): () => void
   onExit(listener: (info: SessionExitInfo) => void): () => void
   kill(options?: { force?: boolean; escalationMs?: number }): Promise<void>
 }
@@ -86,7 +87,8 @@ export function createHiddenPtySession(options: CreateHiddenPtyOptions): HiddenP
   let live = true
   let scrollbackChunks: string[] = []
   let scrollbackSize = 0
-  const dataListeners = new Set<(data: string) => void>()
+  let dataSeq = 0
+  const dataListeners = new Set<(data: string, seq: number) => void>()
   const exitListeners = new Set<(info: SessionExitInfo) => void>()
   const cleanupTimers = new Set<NodeJS.Timeout>()
 
@@ -105,9 +107,10 @@ export function createHiddenPtySession(options: CreateHiddenPtyOptions): HiddenP
   pty.onData((raw) => {
     const chunk = options.sanitizeOutput ? options.sanitizeOutput(raw) : raw
     appendScrollback(chunk)
+    const seq = ++dataSeq
     for (const listener of [...dataListeners]) {
       try {
-        listener(chunk)
+        listener(chunk, seq)
       } catch {
         // Ignore listener errors.
       }
@@ -215,13 +218,22 @@ export function createHiddenPtySession(options: CreateHiddenPtyOptions): HiddenP
         return false
       }
       const delayMs = Math.max(0, promptOpts?.submitDelayMs ?? DEFAULT_PROMPT_SUBMIT_DELAY_MS)
-      if (delayMs > 0) {
+      if (delayMs > 0 && live) {
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
             cleanupTimers.delete(timer)
+            exitListeners.delete(finish)
             resolve()
-          }, delayMs)
+          }
+          const timer = setTimeout(finish, delayMs)
+          timer.unref?.()
           cleanupTimers.add(timer)
+          exitListeners.add(finish)
+          if (!live) finish()
         })
       }
       if (!live) return false
@@ -244,6 +256,9 @@ export function createHiddenPtySession(options: CreateHiddenPtyOptions): HiddenP
     },
     getScrollback() {
       return scrollbackChunks.join('')
+    },
+    getScrollbackSnapshot() {
+      return { data: scrollbackChunks.join(''), seq: dataSeq }
     },
     onData(listener) {
       dataListeners.add(listener)

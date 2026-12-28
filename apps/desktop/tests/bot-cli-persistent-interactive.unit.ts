@@ -20,6 +20,7 @@ import { openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { createCliAgentsService } from '../src/main/cliAgents'
 import { createSharedOpengitDb } from '../src/main/db/opengitDb'
+import { createHiddenPtySession } from '../src/main/terminal'
 import { createFakeInteractiveAntigravityBin } from './fakeInteractiveAgy'
 
 const tempDirs: string[] = []
@@ -996,5 +997,304 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     expect(procs).toHaveLength(2)
     expect(procs[1].conversationArg).toBe('agy-edge-conv-1')
     await svc.api.detachCliTerminal(bot.id)
+  })
+
+  it('resolves writePrompt() promptly as false if hidden PTY exits during submitDelayMs', async () => {
+    const dir = await makeTempDir('opengit-hidden-pty-exit-')
+    const pty = createHiddenPtySession({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => process.exit(0), 120);'],
+      cwd: dir,
+      cols: 80,
+      rows: 24,
+    })
+    closeables.push(() => pty.kill({ force: true }))
+
+    const startedAt = Date.now()
+    const written = await pty.writePrompt('trigger immediate exit', { submitDelayMs: 5_000 })
+    const elapsedMs = Date.now() - startedAt
+    expect(written).toBe(false)
+    expect(elapsedMs).toBeLessThan(2_500)
+  })
+
+  it('clears manualControlActive when cancelling programmatic compaction via terminal Esc and drains queued prompts (FR-10)', async () => {
+    const dir = await makeTempDir('opengit-cli-compact-esc-')
+    const binDir = await makeTempDir('opengit-fake-agy-compact-esc-')
+    let clock = 1_700_000_000_000
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-compact-esc-conv-1',
+      turns: [
+        { response: 'Turn 1 establishes compactable history.' },
+        { response: 'Queued prompt drained cleanly after Esc-cancelled compaction.' },
+      ],
+      compactions: [
+        { delayMs: 2_500, summary: 'Should be cancelled.' },
+      ],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: FAST_TIMINGS,
+      now: () => clock,
+      initialBotsSettings: {
+        ...DEFAULT_BOTS_SETTINGS,
+        proactiveIdleCompact: false,
+        resumeCompactIdleMs: 0,
+      },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Compact Esc Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.prompt(bot.id, 'Seed turn')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 1 establishes'))).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+    const dbCheck = openBotsDb(path.join(dir, 'bots.sqlite'))
+    const initialAnchor = dbCheck.getBot(bot.id)?.idleCompactionAnchorAt
+    dbCheck.close()
+    expect(initialAnchor).toBeTypeOf('number')
+
+    await svc.api.attachCliTerminal(bot.id)
+    clock += 10 * 60 * 1_000
+    const compactOutcome = svc.api.compact(bot.id).then(
+      () => null,
+      (err: Error) => err,
+    )
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.compacting).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+
+    // Queue an inbound prompt while programmatic compaction is running, then cancel via terminal Esc!
+    await svc.api.prompt(bot.id, 'Queued prompt behind Esc-cancelled compaction')
+    await svc.api.writeCliTerminal(bot.id, '\x1b')
+
+    const compactErr = await compactOutcome
+    expect(compactErr).toBeInstanceOf(Error)
+    expect(compactErr?.message).toMatch(/cancel/i)
+    const dbAfterCancel = openBotsDb(path.join(dir, 'bots.sqlite'))
+    expect(dbAfterCancel.getBot(bot.id)?.idleCompactionAnchorAt).toBe(initialAnchor)
+    dbAfterCancel.close()
+
+    // Manual control must NOT remain wedged, and the queued prompt must drain cleanly!
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.compacting).toBe(false)
+        expect(d.bot.cliManualControl).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Queued prompt drained cleanly')),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+    await svc.api.detachCliTerminal(bot.id)
+  })
+
+  it('preserves and drains durable queued inbox prompts when a manual terminal turn is cancelled with Esc (FR-6)', async () => {
+    const dir = await makeTempDir('opengit-cli-manual-esc-queue-')
+    const binDir = await makeTempDir('opengit-fake-agy-manual-esc-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-manual-esc-conv-1',
+      turns: [
+        { delayMs: 2_500, response: 'Should be cancelled by manual Esc.' },
+        { response: 'Durable inbox prompt survived manual Esc and drained cleanly.' },
+      ],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: FAST_TIMINGS,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Manual Esc Queue Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.attachCliTerminal(bot.id)
+    // Start a slow manual terminal turn.
+    await svc.api.writeCliTerminal(bot.id, 'Slow manual prompt\r')
+    await vi.waitFor(
+      async () => {
+        expect((await fakeCli.readTurns()).filter((t) => t.kind === 'prompt').length).toBe(1)
+      },
+      { timeout: 5_000 },
+    )
+
+    // Queue a durable inbox prompt while the manual turn is running.
+    await svc.api.prompt(bot.id, 'Durable queued prompt')
+    expect((await svc.api.open(bot.id)).bot.queuedCount).toBe(1)
+
+    // Cancel the manual turn via terminal Esc -> must NOT purge the durable inbox queue!
+    await svc.api.writeCliTerminal(bot.id, '\x1b')
+
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.cliManualControl).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Durable inbox prompt survived manual Esc'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+    await svc.api.detachCliTerminal(bot.id)
+  })
+
+  it('holds manualControlActive across active-turn unsubmitted input, handles bracketed paste, releases on abort(), and times out stuck manual /compact', async () => {
+    const dir = await makeTempDir('opengit-cli-state-edges-')
+    const binDir = await makeTempDir('opengit-fake-agy-state-edges-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-state-edges-conv-1',
+      turns: [
+        { delayMs: 400, response: 'Active turn 1 finished.' },
+        { response: 'Queued inbox turn drained only after manual input cleared.' },
+        { response: 'Bracketed paste multiline reply.' },
+      ],
+      compactions: [
+        // Simulate a hung manual `/compact` that never finishes within compactionTimeoutMs.
+        { delayMs: 10_000, summary: 'Too late.' },
+      ],
+    })
+
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: { ...FAST_TIMINGS, compactionTimeoutMs: 450 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'State Edges Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+    })
+
+    await svc.api.attachCliTerminal(bot.id, { attachmentId: 'win-1' })
+
+    // 1. Active-turn manual intervention: user starts typing unsubmitted text during turn 1;
+    // when turn 1 settles, manualControlActive MUST remain true so queued prompt 2 does NOT interleave!
+    await svc.api.prompt(bot.id, 'Active turn 1')
+    await vi.waitFor(
+      async () => {
+        expect((await fakeCli.readTurns()).filter((t) => t.kind === 'prompt').length).toBe(1)
+      },
+      { timeout: 5_000 },
+    )
+    await svc.api.writeCliTerminal(bot.id, 'partial unsubmitted note')
+    await svc.api.prompt(bot.id, 'Queued behind unsubmitted manual input')
+
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Active turn 1 finished'))).toBe(
+          true,
+        )
+      },
+      { timeout: 5_000 },
+    )
+    // Manual control is still held because unsubmitted input remains; queued prompt has NOT interleaved!
+    const midDetail = await svc.api.open(bot.id)
+    expect(midDetail.bot.cliManualControl).toBe(true)
+    expect(midDetail.bot.queuedCount).toBe(1)
+
+    // Clearing via Ctrl-U + Esc releases manual control and drains the queued prompt!
+    await svc.api.writeCliTerminal(bot.id, '\x15\x1b')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.bot.cliManualControl).toBe(false)
+        expect(
+          d.transcript.items.some(
+            (i) => i.kind === 'assistant' && i.text.includes('Queued inbox turn drained only after manual input cleared'),
+          ),
+        ).toBe(true)
+      },
+      { timeout: 6_000 },
+    )
+
+    // 2. Bracketed paste with embedded newline does NOT prematurely start manualTurnActive until Enter is pressed!
+    await svc.api.writeCliTerminal(bot.id, '\x1b[200~line one\nline two\x1b[201~')
+    const duringPaste = await svc.api.open(bot.id)
+    expect(duringPaste.bot.cliManualControl).toBe(true)
+    expect(duringPaste.bot.busy).toBe(false)
+
+    // Explicit abort() while manualControlActive is held on unsubmitted input clears it cleanly!
+    await svc.api.abort(bot.id)
+    const afterAbort = await svc.api.open(bot.id)
+    expect(afterAbort.bot.cliManualControl).toBe(false)
+
+    // 3. Multi-attachment ref-counting + detach-before-attach safety.
+    const snap2 = await svc.api.attachCliTerminal(bot.id, { attachmentId: 'win-2' })
+    expect(snap2.attached).toBe(true)
+    expect(snap2.attachmentId).toBe('win-2')
+    expect(snap2.scrollbackSeq).toBeGreaterThan(0)
+    await svc.api.detachCliTerminal(bot.id, 'win-1')
+    expect((await svc.api.open(bot.id)).bot.cliTerminalAttached).toBe(true)
+
+    // 4. Hung manual `/compact` times out cleanly via compactionTimeoutMs instead of wedging!
+    await svc.api.writeCliTerminal(bot.id, '/compact\r')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.compacting).toBe(false)
+        expect(d.bot.cliManualControl).toBe(false)
+        expect(
+          d.transcript.items.some((i) => i.kind === 'notice' && /compaction failed:.*timed out/i.test(i.text)),
+        ).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+
+    await svc.api.detachCliTerminal(bot.id, 'win-2')
+    expect((await svc.api.open(bot.id)).bot.cliTerminalAttached).toBe(false)
+
+    // 5. Fast hasCliCompactableHistory boundary check in botsDb.
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    try {
+      expect(db.hasCliCompactableHistory(bot.id)).toBe(true)
+      await svc.api.resetCliConversation(bot.id)
+      expect(db.hasCliCompactableHistory(bot.id)).toBe(false)
+    } finally {
+      db.close()
+    }
   })
 })
