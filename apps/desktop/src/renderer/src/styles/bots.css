@@ -1046,10 +1046,61 @@
 .og-bots__bubble--origin-system {
   width: 100%;
   max-width: 96%;
+  min-width: 0;
   color: var(--text-muted);
   background: color-mix(in srgb, var(--bg-raised) 85%, transparent);
   border: 1px dashed var(--border);
   border-radius: 8px;
+}
+
+.og-bots__bubble--origin-system .og-markdown,
+.og-bots__bubble--origin-bot .og-markdown {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.og-bots__bubble--origin-system .og-markdown > *,
+.og-bots__bubble--origin-bot .og-markdown > * {
+  max-width: 100%;
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.og-bots__bubble--origin-system .og-markdown > :first-child,
+.og-bots__bubble--origin-bot .og-markdown > :first-child {
+  margin-top: 0;
+}
+
+.og-bots__bubble--origin-system .og-markdown > :last-child,
+.og-bots__bubble--origin-bot .og-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.og-bots__bubble--origin-system .og-markdown p,
+.og-bots__bubble--origin-bot .og-markdown p {
+  white-space: pre-line;
+}
+
+.og-bots__bubble--origin-system .og-markdown a[href],
+.og-bots__bubble--origin-bot .og-markdown a[href] {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.og-bots__bubble--origin-system .og-markdown .og-markdown__code-block,
+.og-bots__bubble--origin-bot .og-markdown .og-markdown__code-block {
+  max-width: 100%;
+}
+
+.og-bots__bubble--origin-system .og-markdown pre,
+.og-bots__bubble--origin-bot .og-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .og-bots__origin-header {

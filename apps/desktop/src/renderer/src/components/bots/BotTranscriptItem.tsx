@@ -176,6 +176,30 @@ export function QuoteBlock({
   )
 }
 
+/** Shared Markdown body renderer for bot transcript items (assistant, system-origin, bot-origin, outgoing, notification). */
+function BotMarkdownBody({
+  source,
+  botHomeDir,
+  onOpenFile,
+  streaming = false,
+}: {
+  source: string
+  botHomeDir: string
+  onOpenFile: (rel: string) => void
+  streaming?: boolean
+}) {
+  return (
+    <MarkdownView
+      source={source}
+      path=""
+      repoPath={botHomeDir}
+      onOpenFile={onOpenFile}
+      copyCodeBlocks
+      streaming={streaming}
+    />
+  )
+}
+
 export interface BotTranscriptItemProps {
   item: AgentTranscriptItem
   showThinking: boolean
@@ -343,7 +367,13 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                   onOpenFilePath={onOpenFilePath}
                 />
               ) : null}
-              {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+              {item.text && (
+                <BotMarkdownBody
+                  source={item.text}
+                  botHomeDir={botHomeDir}
+                  onOpenFile={onOpenFile}
+                />
+              )}
               {item.at !== undefined && (
                 <div className="og-bots__bubble-meta">
                   <time className="og-bots__timestamp" data-testid="bot-message-time">
@@ -411,7 +441,13 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                   onOpenFilePath={onOpenFilePath}
                 />
               ) : null}
-              {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+              {item.text && (
+                <BotMarkdownBody
+                  source={item.text}
+                  botHomeDir={botHomeDir}
+                  onOpenFile={onOpenFile}
+                />
+              )}
               {(item.at !== undefined || pinLabel) && (
                 <div className="og-bots__bubble-meta">
                   {pinLabel && pin && (
@@ -607,12 +643,10 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
               />
             ) : null}
             {item.text && (
-              <MarkdownView
+              <BotMarkdownBody
                 source={item.text}
-                path=""
-                repoPath={botHomeDir}
+                botHomeDir={botHomeDir}
                 onOpenFile={onOpenFile}
-                copyCodeBlocks
                 streaming={item.streaming}
               />
             )}
@@ -744,12 +778,10 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
               </div>
             )}
             <div className="og-bots__notification-body" data-testid="bot-notification-body">
-              <MarkdownView
+              <BotMarkdownBody
                 source={item.message}
-                path=""
-                repoPath={botHomeDir}
+                botHomeDir={botHomeDir}
                 onOpenFile={onOpenFile}
-                copyCodeBlocks
               />
             </div>
             {item.at !== undefined && (
@@ -833,12 +865,10 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
             ) : null}
             {item.text && (
               <div className="og-bots__outgoing-body" data-testid="bot-outgoing-body">
-                <MarkdownView
+                <BotMarkdownBody
                   source={item.text}
-                  path=""
-                  repoPath={botHomeDir}
+                  botHomeDir={botHomeDir}
                   onOpenFile={onOpenFile}
-                  copyCodeBlocks
                 />
               </div>
             )}

@@ -795,10 +795,11 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           <div
             className={cx('rw-msg-row rw-msg-row--system', highlighted && 'rw-msg-row--highlight')}
             data-testid="bot-message-system"
+            data-origin="system"
             data-message-id={item.id ?? ''}
           >
             <div className="rw-bubble rw-bubble--system selectable">
-              <div className="rw-origin-head">
+              <div className="rw-origin-head" data-testid="bot-message-origin">
                 <Info className="rw-icon" aria-hidden />
                 <span>{label ? `System · ${label}` : 'System'}</span>
               </div>
@@ -812,10 +813,17 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   onInspectAttachment={onInspectAttachment}
                 />
               ) : null}
-              {item.text && <div className="rw-bubble__text">{item.text}</div>}
-              {item.at !== undefined && (
-                <div className="rw-bubble__meta">
-                  <time>{formatBotMessageTime(item.at)}</time>
+              {item.text && <MarkdownContent source={item.text} />}
+              {(item.at !== undefined || item.text.trim()) && (
+                <div className="rw-bubble__footer">
+                  <div className="rw-bubble__meta">
+                    {item.at !== undefined && <time>{formatBotMessageTime(item.at)}</time>}
+                  </div>
+                  {item.text.trim() && (
+                    <div className="rw-bubble__actions">
+                      <CopyButton text={item.text} />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -865,7 +873,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
             data-avatar-color={originColor}
           >
             {isFromBot && (
-              <div className="rw-origin-head">
+              <div className="rw-origin-head" data-testid="bot-message-origin">
                 <span>from {senderName}</span>
                 {item.chain && <span className="rw-origin-hop">hop {item.chain.hops}</span>}
               </div>
@@ -889,7 +897,12 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 onInspectAttachment={onInspectAttachment}
               />
             ) : null}
-            {item.text && <div className="rw-bubble__text">{item.text}</div>}
+            {item.text &&
+              (isFromBot ? (
+                <MarkdownContent source={item.text} />
+              ) : (
+                <div className="rw-bubble__text">{item.text}</div>
+              ))}
             <div className="rw-bubble__footer">
               <div className="rw-bubble__meta">
                 {pinLabel && pin && (
