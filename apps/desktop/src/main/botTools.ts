@@ -484,6 +484,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       } else if (message.origin?.kind === 'system') {
         const label = message.origin.label || message.origin.source || 'system'
         sections.push(`Origin: system (${label})`)
+      } else if (message.outgoing) {
+        const target = message.outgoing.targetBotName
+          ? `${message.outgoing.targetBotName} (${message.outgoing.targetBotId})`
+          : message.outgoing.targetBotId
+        const roleSuffix = message.outgoing.targetRole ? `, ${message.outgoing.targetRole}` : ''
+        const statusLabel =
+          message.outgoing.deliveryStatus === 'queued' ? 'queued behind active run' : 'delivered'
+        const hopSuffix = message.chain ? `, hop ${message.chain.hops}` : ''
+        sections.push(
+          `Outgoing direct message to: ${target}${roleSuffix} (${statusLabel}, via ${message.outgoing.toolName}${hopSuffix})`,
+        )
       }
       if (message.quote) {
         const quoteWho =

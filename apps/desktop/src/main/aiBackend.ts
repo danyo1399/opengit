@@ -171,7 +171,7 @@ export interface AgentCustomTool {
   parameters: Record<string, unknown>
   /** When true, remains active and allowed even when the session is in read-only tool mode. */
   readOnlySafe?: boolean
-  execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentCustomToolResult>
+  execute(params: Record<string, unknown>, signal?: AbortSignal, toolCallId?: string): Promise<AgentCustomToolResult>
 }
 
 /** Local context token estimate and compaction eligibility for a chat session (never calls a provider). */

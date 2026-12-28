@@ -87,6 +87,7 @@ export interface BotToolContext {
   botId: string
   botName?: string
   homeDir?: string
+  toolCallId?: string
   profileIdentity: BotProfileIdentity
   emit: (event: AgentChatEvent) => void
   signal?: AbortSignal
@@ -190,6 +191,7 @@ function adaptBotToolToCatalogTool(tool: BotTool): CatalogTool {
           botId: ctx.botId ?? '',
           botName: ctx.botName,
           homeDir: ctx.homeDir,
+          ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
           profileIdentity: ctx.profileIdentity,
           emit: ctx.emit ?? (() => undefined),
           signal: ctx.signal,
@@ -249,6 +251,7 @@ export class BotToolRegistry extends ToolCatalog {
         botId: ctx.botId,
         botName: ctx.botName,
         homeDir: ctx.homeDir,
+        ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
         profileIdentity: ctx.profileIdentity,
         emit: ctx.emit,
         signal: ctx.signal,

@@ -1066,6 +1066,38 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(invs[0].prompt).not.toContain(externalVideoPath)
       // Second turn was the bounded obligation reminder on the SAME persistent interactive session!
       expect(invs[1].prompt).toMatch(/respond_to_message/i)
+
+      // Issue #180: Verify BOTH parent Pi bot (`message_bot`) and CLI sub-bot (`respond_to_message` via MCP)
+      // persisted first-class `outgoing_bot_message` rows and suppressed their linked tool chips in projection!
+      const parentDetail = await svc.api.open(parent.id)
+      const parentOutgoing = parentDetail.transcript.items.filter((i) => i.kind === 'outgoing_bot_message')
+      expect(parentOutgoing).toHaveLength(1)
+      expect(parentOutgoing[0]).toMatchObject({
+        kind: 'outgoing_bot_message',
+        targetBotId: createdSubBotId,
+        targetBotName: 'Video Sub-Bot',
+        targetRole: 'sub-bot',
+        toolName: 'message_bot',
+        deliveryStatus: 'delivered',
+        text: 'Please analyze the attached demo recording.',
+      })
+
+      const subDetail = await svc.api.open(createdSubBotId)
+      const subOutgoing = subDetail.transcript.items.filter((i) => i.kind === 'outgoing_bot_message')
+      expect(subOutgoing).toHaveLength(1)
+      expect(subOutgoing[0]).toMatchObject({
+        kind: 'outgoing_bot_message',
+        targetBotId: parent.id,
+        targetBotName: 'Parent Coordinator',
+        targetRole: 'parent',
+        toolName: 'respond_to_message',
+        deliveryStatus: 'delivered',
+        text: 'Analysis complete: button overlaps header at 0:08.',
+      })
+      const { visibleBotTranscriptItems } = await import('../src/shared/agentChat')
+      const subVisible = visibleBotTranscriptItems(subDetail.transcript.items, true)
+      expect(subVisible.entries.some((e) => e.item.kind === 'outgoing_bot_message')).toBe(true)
+      expect(subVisible.entries.some((e) => e.item.kind === 'tool' && e.item.name === 'respond_to_message')).toBe(false)
       },
       15_000,
     )

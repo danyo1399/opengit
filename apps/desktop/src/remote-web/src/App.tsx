@@ -2300,8 +2300,12 @@ function BotChatPanel({
 
   const resolveMessageAuthor = useCallback(
     (messageId: number, role: 'user' | 'assistant' | 'system'): string => {
-      if (role === 'assistant') return bot.name
       const item = transcriptItemById.get(String(messageId))
+      if (item?.kind === 'outgoing_bot_message') {
+        const target = botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId
+        return `To ${target}`
+      }
+      if (role === 'assistant') return bot.name
       if (item?.kind === 'user' && item.origin?.kind === 'bot') {
         return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
       }
@@ -2924,7 +2928,8 @@ function BotChatPanel({
                         const { item, showThinking } = entry
                         const itemKey = visibleKeys[visibleIdx]
                         const hasAttachments =
-                          (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                          (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+                          Boolean(item.attachments?.length)
                         const originBotAvatar =
                           item.kind === 'user' && item.origin?.kind === 'bot'
                             ? originBotAvatarById.get(item.origin.botId)
@@ -2933,20 +2938,33 @@ function BotChatPanel({
                           item.kind === 'user' && item.origin?.kind === 'bot'
                             ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                             : undefined
+                        const targetBotAvatar =
+                          item.kind === 'outgoing_bot_message'
+                            ? originBotAvatarById.get(item.targetBotId)
+                            : undefined
+                        const targetBotName =
+                          item.kind === 'outgoing_bot_message'
+                            ? (botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId)
+                            : undefined
                         const quoteAuthorLabel =
-                          item.kind === 'user' && item.quote
+                          (item.kind === 'user' || item.kind === 'outgoing_bot_message') && item.quote
                             ? resolveQuoteAuthorLabel(item.quote, {
                                 currentBotName: bot.name,
                                 resolveBotName: (id) => botNameById.get(id),
                               })
                             : undefined
                         const highlighted = Boolean(
-                          (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
+                          (item.kind === 'user' ||
+                            item.kind === 'assistant' ||
+                            item.kind === 'notification' ||
+                            item.kind === 'outgoing_bot_message') &&
                             item.id &&
                             highlightedId === item.id,
                         )
                         const numericId =
-                          item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                          item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                            ? parseNumericMessageId(item.id)
+                            : null
                         const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined
                         const toolMessageId =
                           item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
@@ -2962,6 +2980,8 @@ function BotChatPanel({
                               botAvatar={botAvatarSubject}
                               originBotName={originBotName}
                               originBotAvatar={originBotAvatar}
+                              targetBotName={targetBotName}
+                              targetBotAvatar={targetBotAvatar}
                               quoteAuthorLabel={quoteAuthorLabel}
                               pin={pin}
                               highlighted={highlighted}

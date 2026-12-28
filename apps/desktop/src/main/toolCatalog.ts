@@ -120,6 +120,8 @@ export interface ToolContext {
   botId?: string
   botName?: string
   homeDir?: string
+  /** Originating tool call ID when invoked via Pi or the CLI MCP bridge. */
+  toolCallId?: string
   profileIdentity: BotProfileIdentity
   emit?: (event: AgentChatEvent) => void
   signal?: AbortSignal
@@ -1069,7 +1071,7 @@ export class ToolCatalog {
           ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
           parameters: tool.parameters,
           readOnlySafe: entry.readOnlySafe,
-          execute: (params, signal) => {
+          execute: (params, signal, toolCallId) => {
             const botName = resolveBotName()
             return this.executeCatalogTool(
               entry.name,
@@ -1079,6 +1081,7 @@ export class ToolCatalog {
                 botId: options.botId,
                 botName,
                 homeDir: options.homeDir,
+                ...(toolCallId ? { toolCallId } : {}),
                 profileIdentity: getProfileIdentity(),
                 emit,
                 signal,

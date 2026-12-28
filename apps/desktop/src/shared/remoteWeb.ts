@@ -649,6 +649,26 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
       ...(safeMeta ? { meta: safeMeta } : {}),
     }
   }
+  if (item.kind === 'outgoing_bot_message') {
+    const nextAttachments = item.attachments?.length
+      ? item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+      : undefined
+    return {
+      kind: 'outgoing_bot_message',
+      ...(item.id ? { id: item.id } : {}),
+      text: item.text,
+      targetBotId: item.targetBotId,
+      ...(item.targetBotName ? { targetBotName: item.targetBotName } : {}),
+      ...(item.targetRole ? { targetRole: item.targetRole } : {}),
+      deliveryStatus: item.deliveryStatus,
+      toolName: item.toolName,
+      ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+      ...(nextAttachments?.length ? { attachments: nextAttachments } : {}),
+      ...(item.quote ? { quote: item.quote } : {}),
+      ...(item.chain ? { chain: item.chain } : {}),
+      ...(item.at !== undefined ? { at: item.at } : {}),
+    }
+  }
   return item
 }
 
@@ -764,6 +784,27 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
       message: event.message,
       ...(event.messageId ? { messageId: event.messageId } : {}),
       ...(safeMeta ? { meta: safeMeta } : {}),
+      ...(event.at !== undefined ? { at: event.at } : {}),
+      ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
+    }
+  }
+  if (event.type === 'outgoing_bot_message') {
+    const nextAttachments = event.attachments?.length
+      ? event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
+      : undefined
+    return {
+      type: 'outgoing_bot_message',
+      text: event.text,
+      targetBotId: event.targetBotId,
+      ...(event.targetBotName ? { targetBotName: event.targetBotName } : {}),
+      ...(event.targetRole ? { targetRole: event.targetRole } : {}),
+      deliveryStatus: event.deliveryStatus,
+      toolName: event.toolName,
+      ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+      ...(nextAttachments?.length ? { attachments: nextAttachments } : {}),
+      ...(event.quote ? { quote: event.quote } : {}),
+      ...(event.chain ? { chain: event.chain } : {}),
+      ...(event.messageId ? { messageId: event.messageId } : {}),
       ...(event.at !== undefined ? { at: event.at } : {}),
       ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
     }

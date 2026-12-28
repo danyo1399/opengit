@@ -25,6 +25,9 @@ import {
   type MessageChainMeta,
   type MessageOrigin,
   type MessageQuote,
+  type OutgoingBotMessageDeliveryStatus,
+  type OutgoingBotMessageTargetRole,
+  type OutgoingBotMessageToolName,
 } from '../shared/agentChat'
 import {
   BOT_AI_EXCHANGE_MAX_AGE_MS,
@@ -240,6 +243,15 @@ export interface BotReadableMessage {
     title?: string
     message: string
     meta?: BotNotificationMeta
+  }
+  outgoing?: {
+    targetBotId: string
+    targetBotName?: string
+    targetRole?: OutgoingBotMessageTargetRole
+    deliveryStatus: OutgoingBotMessageDeliveryStatus
+    toolName: OutgoingBotMessageToolName
+    toolCallId?: string
+    recipientMessageId?: string
   }
 }
 
@@ -600,6 +612,9 @@ function rowToMessagePin(row: Record<string, unknown>): BotMessagePin {
         parsed.text.trim() ||
         parsed.error?.trim() ||
         formatAttachmentSummaryPreview(parsed.attachments)
+    } else if (parsed?.kind === 'outgoing_bot_message') {
+      rawExcerpt =
+        parsed.text.trim() || formatAttachmentSummaryPreview(parsed.attachments)
     }
   }
   const excerpt = botMessagePreview(rawExcerpt, 200)
@@ -816,6 +831,8 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): {
       return { role: 'system', kind: 'notice', toolName: null }
     case 'notification':
       return { role: 'assistant', kind: 'notification', toolName: null }
+    case 'outgoing_bot_message':
+      return { role: 'assistant', kind: 'text', toolName: null }
   }
 }
 
@@ -862,6 +879,20 @@ export function extractMessageSearchText(item: AgentTranscriptItem): string {
       return ''
     case 'notification':
       return [item.title?.trim(), item.message.trim()].filter(Boolean).join(' ')
+    case 'outgoing_bot_message': {
+      const parts: string[] = []
+      const recipient = item.targetBotName?.trim() || item.targetBotId.trim()
+      if (recipient) parts.push(`To ${recipient}`)
+      const text = item.text.trim()
+      if (text) parts.push(text)
+      for (const att of item.attachments ?? []) {
+        const name = att.name.trim()
+        if (name) parts.push(name)
+        const id = att.attachmentId?.trim()
+        if (id) parts.push(id)
+      }
+      return parts.join(' ')
+    }
   }
 }
 
@@ -962,6 +993,9 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       output: typeof obj.output === 'string' ? obj.output : '',
       at: row.at,
       ...(typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs) ? { durationMs: obj.durationMs } : {}),
+      ...(typeof obj.linkedOutgoingMessageId === 'string' && obj.linkedOutgoingMessageId.trim()
+        ? { linkedOutgoingMessageId: obj.linkedOutgoingMessageId.trim() }
+        : {}),
       ...(approval ? { approval } : {}),
     }
   }
@@ -1007,6 +1041,44 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       message,
       at: row.at,
       ...(meta ? { meta } : {}),
+    }
+  }
+  if (kind === 'outgoing_bot_message') {
+    const targetBotId = typeof obj.targetBotId === 'string' ? obj.targetBotId.trim() : ''
+    const targetBotName =
+      typeof obj.targetBotName === 'string' && obj.targetBotName.trim() ? obj.targetBotName.trim() : undefined
+    const targetRole: OutgoingBotMessageTargetRole | undefined =
+      obj.targetRole === 'parent' || obj.targetRole === 'sub-bot' || obj.targetRole === 'peer'
+        ? obj.targetRole
+        : undefined
+    const deliveryStatus: OutgoingBotMessageDeliveryStatus =
+      obj.deliveryStatus === 'queued' ? 'queued' : 'delivered'
+    const toolName: OutgoingBotMessageToolName =
+      obj.toolName === 'respond_to_message' ? 'respond_to_message' : 'message_bot'
+    const toolCallId =
+      typeof obj.toolCallId === 'string' && obj.toolCallId.trim() ? obj.toolCallId.trim() : undefined
+    const recipientMessageId =
+      typeof obj.recipientMessageId === 'string' && obj.recipientMessageId.trim()
+        ? obj.recipientMessageId.trim()
+        : undefined
+    const quote = parseMessageQuote(obj.quote)
+    const chain = parseMessageChain(obj.chain)
+    const attachments = Array.isArray(obj.attachments) ? (obj.attachments as AgentAttachmentInfo[]) : undefined
+    return {
+      kind: 'outgoing_bot_message',
+      id: String(row.id),
+      text: typeof obj.text === 'string' ? obj.text : '',
+      targetBotId,
+      ...(targetBotName ? { targetBotName } : {}),
+      ...(targetRole ? { targetRole } : {}),
+      deliveryStatus,
+      toolName,
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(attachments?.length ? { attachments } : {}),
+      ...(quote ? { quote } : {}),
+      ...(chain ? { chain } : {}),
+      ...(recipientMessageId ? { recipientMessageId } : {}),
+      at: row.at,
     }
   }
   return null
@@ -4085,6 +4157,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               case 'notification':
                 excerptRaw = formatBotNotificationPreview(parsed.title, parsed.message, 400)
                 break
+              case 'outgoing_bot_message': {
+                const target = parsed.targetBotName?.trim() || parsed.targetBotId
+                const body = parsed.text.trim() || formatAttachmentSummaryPreview(parsed.attachments)
+                excerptRaw = target && body ? `To ${target}: ${body}` : body || (target ? `To ${target}` : '')
+                break
+              }
             }
           }
         }
@@ -4244,6 +4322,26 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
               ...(item.title ? { title: item.title } : {}),
               message: item.message,
               ...(item.meta ? { meta: item.meta } : {}),
+            },
+          }
+        case 'outgoing_bot_message':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.text,
+            ...(item.quote ? { quote: item.quote } : {}),
+            ...(item.chain ? { chain: item.chain } : {}),
+            ...formatAttachmentDetails(item.attachments),
+            outgoing: {
+              targetBotId: item.targetBotId,
+              ...(item.targetBotName ? { targetBotName: item.targetBotName } : {}),
+              ...(item.targetRole ? { targetRole: item.targetRole } : {}),
+              deliveryStatus: item.deliveryStatus,
+              toolName: item.toolName,
+              ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+              ...(item.recipientMessageId ? { recipientMessageId: item.recipientMessageId } : {}),
             },
           }
       }
@@ -4428,8 +4526,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       let totalChars = 0
       for (const rawRow of rows) {
         const msgRow = rowToMessageRow(rawRow)
-        uncompactedCount++
         const parsed = parsePersistedItem(msgRow)
+        // Outgoing direct bot messages are UI/search mirror records and must not alter model/compaction context stats.
+        if (parsed?.kind === 'outgoing_bot_message') continue
+        uncompactedCount++
         if (!parsed) continue
         if (parsed.kind === 'user') {
           totalChars += parsed.text.length
@@ -5638,7 +5738,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           payload: String(row.payload ?? ''),
           at: Number(row.at ?? 0),
         })
-        if (!parsed || (parsed.kind !== 'user' && parsed.kind !== 'assistant') || !parsed.attachments?.length) {
+        if (
+          !parsed ||
+          (parsed.kind !== 'user' && parsed.kind !== 'assistant' && parsed.kind !== 'outgoing_bot_message') ||
+          !parsed.attachments?.length
+        ) {
           continue
         }
         for (const att of parsed.attachments) {

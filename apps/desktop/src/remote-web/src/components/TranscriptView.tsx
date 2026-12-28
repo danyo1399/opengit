@@ -9,9 +9,11 @@ import {
   Bell,
   CalendarClock,
   Check,
+  CheckCheck,
   ChevronRight,
   CircleAlert,
   CircleHelp,
+  Clock,
   Copy,
   FileText,
   Info,
@@ -37,6 +39,7 @@ import {
 } from '@shared/agentChat'
 import {
   fallbackBotAvatarColor,
+  formatAttachmentSummaryPreview,
   formatBotMessageTime,
   formatPinAttributionLabel,
   isQuoteJumpableInBot,
@@ -666,6 +669,8 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   botAvatar,
   originBotName,
   originBotAvatar,
+  targetBotName,
+  targetBotAvatar,
   quoteAuthorLabel,
   pin,
   highlighted,
@@ -687,6 +692,8 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   botAvatar?: RemoteBotAvatarSubject
   originBotName?: string
   originBotAvatar?: RemoteBotAvatarSubject
+  targetBotName?: string
+  targetBotAvatar?: RemoteBotAvatarSubject
   quoteAuthorLabel?: string
   pin?: BotMessagePin
   highlighted: boolean
@@ -1111,6 +1118,153 @@ export const TranscriptBubble = memo(function TranscriptBubble({
               <div className="rw-bubble__actions">
                 <CopyButton text={copyText} />
               </div>
+            </div>
+          </div>
+        </div>
+      )
+    }
+    case 'outgoing_bot_message': {
+      const recipientName = targetBotName ?? item.targetBotName ?? item.targetBotId
+      const recipientAvatar: RemoteBotAvatarSubject = targetBotAvatar
+        ? { ...targetBotAvatar, name: recipientName, busy: false, waitingApproval: false }
+        : { id: item.targetBotId, name: recipientName, busy: false, waitingApproval: false }
+      const targetColor = targetBotAvatar?.avatarColor ?? fallbackBotAvatarColor(item.targetBotId)
+      const numericId = parseNumericMessageId(item.id)
+      const quoteSourceText = item.text.trim() || formatAttachmentSummaryPreview(item.attachments)
+      const canQuote = Boolean(item.id && quoteSourceText)
+      const canPin = Boolean(numericId)
+      const roleTag =
+        item.targetRole === 'sub-bot' ? 'Sub-bot' : item.targetRole === 'parent' ? 'Parent' : null
+      const statusText = item.deliveryStatus === 'queued' ? 'Queued behind active run' : 'Delivered'
+      const statusTip =
+        item.deliveryStatus === 'queued'
+          ? 'Queued behind target bot’s active run'
+          : 'Delivered and woke target bot'
+      return (
+        <div
+          className={cx('rw-msg-row rw-msg-row--outgoing-bot', highlighted && 'rw-msg-row--highlight')}
+          data-testid="bot-message-outgoing"
+          data-target-bot-id={item.targetBotId}
+          data-delivery-status={item.deliveryStatus}
+          data-tool-name={item.toolName}
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <div
+            className={cx(
+              'rw-bubble rw-bubble--outgoing-bot selectable',
+              isPinned && 'rw-bubble--pinned',
+            )}
+            data-avatar-color={targetColor}
+          >
+            <div className="rw-outgoing-head" data-testid="bot-outgoing-header">
+              <span className="rw-outgoing-avatar" data-testid="bot-outgoing-avatar">
+                <BotAvatar bot={recipientAvatar} size="sm" />
+              </span>
+              <span className="rw-outgoing-recipient" data-testid="bot-outgoing-recipient">
+                To {recipientName}
+              </span>
+              {roleTag && <span className="rw-outgoing-role">{roleTag}</span>}
+              {item.chain && <span className="rw-origin-hop">hop {item.chain.hops}</span>}
+            </div>
+            {item.quote && (
+              <QuoteBlock
+                quote={item.quote}
+                botId={botId}
+                botName={botName}
+                authorLabel={quoteAuthorLabel}
+                onJump={onJumpToMessage}
+              />
+            )}
+            {item.attachments?.length ? (
+              <MessageAttachments
+                botId={botId}
+                items={item.attachments}
+                liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
+                onPreviewImage={onPreviewImage}
+                onInspectAttachment={onInspectAttachment}
+              />
+            ) : null}
+            {item.text && (
+              <div className="rw-outgoing-body" data-testid="bot-outgoing-body">
+                <MarkdownContent source={item.text} />
+              </div>
+            )}
+            <div className="rw-bubble__footer">
+              <div className="rw-bubble__meta">
+                <span
+                  className={cx(
+                    'rw-outgoing-status',
+                    item.deliveryStatus === 'queued'
+                      ? 'rw-outgoing-status--queued'
+                      : 'rw-outgoing-status--delivered',
+                  )}
+                  title={statusTip}
+                  data-testid="bot-outgoing-status"
+                  data-delivery-status={item.deliveryStatus}
+                >
+                  {item.deliveryStatus === 'queued' ? (
+                    <Clock className="rw-icon-xs" aria-hidden />
+                  ) : (
+                    <CheckCheck className="rw-icon-xs" aria-hidden />
+                  )}
+                  <span>{statusText}</span>
+                </span>
+                {pinLabel && pin && (
+                  <span
+                    className="rw-pin-badge"
+                    title={pinLabel}
+                    aria-label={pinLabel}
+                    data-testid="bot-message-pinned-indicator"
+                    data-pinned-by-kind={pin.pinnedBy.kind}
+                  >
+                    <Pin className="rw-icon-xs" aria-hidden />
+                  </span>
+                )}
+                {item.at !== undefined && <time data-testid="bot-message-time">{formatBotMessageTime(item.at)}</time>}
+              </div>
+              {(canPin || canQuote || item.text.trim()) && (
+                <div className="rw-bubble__actions">
+                  {canPin && numericId !== null && (
+                    <button
+                      type="button"
+                      className={cx('rw-action-btn', isPinned && 'rw-action-btn--active')}
+                      aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                      data-testid="bot-pin-btn"
+                      data-pinned={isPinned ? 'true' : 'false'}
+                      onClick={() => onTogglePin(numericId, !isPinned)}
+                    >
+                      {isPinned ? (
+                        <PinOff className="rw-icon" aria-hidden />
+                      ) : (
+                        <Pin className="rw-icon" aria-hidden />
+                      )}
+                    </button>
+                  )}
+                  {canQuote && (
+                    <button
+                      type="button"
+                      className="rw-action-btn"
+                      aria-label="Quote message"
+                      data-testid="bot-quote-btn"
+                      onClick={() =>
+                        onQuote({
+                          messageId: item.id!,
+                          author: 'bot',
+                          authorBotId: botId,
+                          authorBotName: botName,
+                          sourceBotId: botId,
+                          excerpt: makeQuoteExcerpt(quoteSourceText),
+                        })
+                      }
+                    >
+                      <Reply className="rw-icon" aria-hidden />
+                    </button>
+                  )}
+                  {item.text.trim() && <CopyButton text={item.text} />}
+                </div>
+              )}
             </div>
           </div>
         </div>

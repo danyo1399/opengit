@@ -55,6 +55,8 @@ export interface RegisterBotMcpSessionOptions {
   excludeTools?: ReadonlySet<string>
   recordAudit?: BotToolAuditSink
   onToolExecuted?: (event: BotMcpBridgeToolCallEvent) => void
+  /** Optional resolver returning the currently active harness toolCallId for `toolName` (when `PreToolUse` fired first). */
+  resolveActiveToolCallId?: (toolName: string) => string | undefined
   /** Optional explicit abort signal getter for the currently running CLI turn. */
   getTurnSignal?: () => AbortSignal | undefined
 }
@@ -296,7 +298,11 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
         }
       }
 
-      const toolCallId = `mcp_${randomBytes(6).toString('hex')}`
+      const resolvedActiveToolCallId = session.resolveActiveToolCallId?.(toolName)
+      const toolCallId =
+        typeof resolvedActiveToolCallId === 'string' && resolvedActiveToolCallId.trim()
+          ? resolvedActiveToolCallId.trim()
+          : `mcp_${randomBytes(6).toString('hex')}`
       const startedAt = Date.now()
       try {
         if (session.beforeToolCall) {
@@ -337,6 +343,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
             botId: session.botId,
             botName: session.getBotName(),
             homeDir: session.homeDir,
+            toolCallId,
             profileIdentity: session.getProfileIdentity(),
             emit: session.emit,
             signal: session.getTurnSignal?.(),

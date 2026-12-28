@@ -437,7 +437,9 @@ describe('message_bot quoted replies and cross-bot quote rendering E2E (issue #1
     await page.getByTestId('bot-input').fill('Same-chat user quote follow-up')
     await page.getByTestId('bot-send').click()
 
-    const sameChatQuote = page.locator('[data-testid="bot-message-quote"][data-quote-jumpable="true"]')
+    const sameChatQuote = page.locator(
+      '[data-testid="bot-message-user"][data-origin="user"] [data-testid="bot-message-quote"][data-quote-jumpable="true"]',
+    )
     await sameChatQuote.waitFor()
     expect(await sameChatQuote.evaluate((el) => el.tagName)).toBe('BUTTON')
     expect(await sameChatQuote.textContent()).toContain('Reviewer')

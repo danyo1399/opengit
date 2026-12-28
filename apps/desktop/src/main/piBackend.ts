@@ -535,9 +535,9 @@ function wrapAgentCustomTool(tool: AgentCustomTool): ToolDefinition {
     description: tool.description,
     ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
     parameters: tool.parameters as ToolDefinition['parameters'],
-    async execute(_toolCallId, params, signal) {
+    async execute(toolCallId, params, signal) {
       const input = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
-      const result = await tool.execute(input, signal)
+      const result = await tool.execute(input, signal, toolCallId)
       const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
         { type: 'text', text: result.text },
         ...(result.images ?? []),

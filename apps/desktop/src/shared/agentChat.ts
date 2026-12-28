@@ -78,6 +78,15 @@ export interface BotNotificationMeta {
   pushSummary?: BotNotificationPushSummary
 }
 
+/** Delivery outcome for an outgoing direct bot-to-bot message (`message_bot` or `respond_to_message`). */
+export type OutgoingBotMessageDeliveryStatus = 'delivered' | 'queued'
+
+/** Originating communication tool that produced an outgoing direct bot-to-bot message. */
+export type OutgoingBotMessageToolName = 'message_bot' | 'respond_to_message'
+
+/** Relationship/role context of the direct message recipient relative to the sender bot. */
+export type OutgoingBotMessageTargetRole = 'parent' | 'sub-bot' | 'peer'
+
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
   | {
@@ -123,7 +132,7 @@ export type AgentChatEvent =
       timestamp?: number
     }
   | { type: 'tool_start'; id: string; name: string; summary: string; input?: string; at?: number; timestamp?: number }
-  | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; at?: number }
+  | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; linkedOutgoingMessageId?: string; at?: number }
   /** A tool call waits for the user to allow it. */
   | {
       type: 'approval'
@@ -149,6 +158,23 @@ export type AgentChatEvent =
       message: string
       messageId?: string
       meta?: BotNotificationMeta
+      at?: number
+      timestamp?: number
+    }
+  | {
+      type: 'outgoing_bot_message'
+      text: string
+      targetBotId: string
+      targetBotName?: string
+      targetRole?: OutgoingBotMessageTargetRole
+      deliveryStatus: OutgoingBotMessageDeliveryStatus
+      toolName: OutgoingBotMessageToolName
+      toolCallId?: string
+      attachments?: AgentAttachmentInfo[]
+      quote?: MessageQuote
+      chain?: MessageChainMeta
+      recipientMessageId?: string
+      messageId?: string
       at?: number
       timestamp?: number
     }
@@ -214,6 +240,8 @@ export type AgentTranscriptItem =
       startedAt?: number
       /** Total ms spent executing, once finished. */
       durationMs?: number
+      /** When set, this successful direct-message tool call is represented by the linked outgoing message row. */
+      linkedOutgoingMessageId?: string
       approval?: { requestId: string; answer: AgentApprovalState; allowAlways?: boolean }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
@@ -229,6 +257,35 @@ export type AgentTranscriptItem =
       message: string
       at?: number
       meta?: BotNotificationMeta
+    }
+  | {
+      kind: 'outgoing_bot_message'
+      /** Optional stable message identifier (SQLite row id in the sender's `bot_messages`). */
+      id?: string
+      /** Full sender-local Markdown message text (never truncated tool input). */
+      text: string
+      /** Recipient bot ID. */
+      targetBotId: string
+      /** Snapshot of recipient bot display name at send time (fallback if renamed/deleted). */
+      targetBotName?: string
+      /** Optional relationship/role context of the target relative to the sender. */
+      targetRole?: OutgoingBotMessageTargetRole
+      /** Delivery status at acceptance (`delivered` = woke target, `queued` = queued behind active run). */
+      deliveryStatus: OutgoingBotMessageDeliveryStatus
+      /** Originating tool name (`message_bot` or `respond_to_message`). */
+      toolName: OutgoingBotMessageToolName
+      /** Originating tool call ID used to suppress the duplicate generic tool chip in display projections. */
+      toolCallId?: string
+      /** Optional sender-local attachment metadata chips. */
+      attachments?: AgentAttachmentInfo[]
+      /** Optional server-built quote metadata when `quotedMessageId` was used. */
+      quote?: MessageQuote
+      /** Optional chain metadata (chainId, hops, path) recorded at delivery time. */
+      chain?: MessageChainMeta
+      /** Optional recipient-side persisted message ID when immediately dispatched. */
+      recipientMessageId?: string
+      /** Epoch ms timestamp when the outgoing message was accepted for delivery. */
+      at?: number
     }
 
 export interface AgentQueuedMessage {
@@ -1931,7 +1988,12 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           ...transcript,
           items: update(
             (item) => item.kind === 'tool' && item.id === event.id,
-            (item) => closeTool(item as ToolItem, event.isError ? 'error' : 'done', event.output, event.at, event.durationMs),
+            (item) => {
+              const closed = closeTool(item as ToolItem, event.isError ? 'error' : 'done', event.output, event.at, event.durationMs)
+              return event.linkedOutgoingMessageId && !event.isError
+                ? { ...closed, linkedOutgoingMessageId: event.linkedOutgoingMessageId }
+                : closed
+            },
           ),
         },
         event.at ?? transcript.activityStartedAt,
@@ -2023,6 +2085,48 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           ...(event.meta ? { meta: event.meta } : {}),
         }),
       }
+    case 'outgoing_bot_message': {
+      const outgoingItem: AgentTranscriptItem = {
+        kind: 'outgoing_bot_message',
+        text: event.text,
+        targetBotId: event.targetBotId,
+        ...(event.targetBotName ? { targetBotName: event.targetBotName } : {}),
+        ...(event.targetRole ? { targetRole: event.targetRole } : {}),
+        deliveryStatus: event.deliveryStatus,
+        toolName: event.toolName,
+        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+        ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+        ...(event.quote ? { quote: event.quote } : {}),
+        ...(event.chain ? { chain: event.chain } : {}),
+        ...(event.recipientMessageId ? { recipientMessageId: event.recipientMessageId } : {}),
+        ...(event.messageId ? { id: event.messageId } : {}),
+        ...(event.timestamp !== undefined
+          ? { at: event.timestamp }
+          : event.at !== undefined
+            ? { at: event.at }
+            : {}),
+      }
+      if (event.toolCallId) {
+        const toolIdx = items.findIndex(
+          (item) => item.kind === 'tool' && item.id === event.toolCallId && item.status !== 'error',
+        )
+        if (toolIdx >= 0) {
+          const linkedId = event.messageId ?? event.toolCallId
+          const nextItems = items.slice()
+          const targetTool = nextItems[toolIdx] as ToolItem
+          nextItems[toolIdx] = { ...targetTool, linkedOutgoingMessageId: linkedId }
+          nextItems.push(outgoingItem)
+          return {
+            ...transcript,
+            items: withChange(nextItems, toolIdx),
+          }
+        }
+      }
+      return {
+        ...transcript,
+        items: appendItem(outgoingItem),
+      }
+    }
     case 'settled': {
       // Whatever was still going is over: a message left open, a tool that never reported back.
       let firstChanged = -1
@@ -2116,7 +2220,37 @@ export function transcriptItemKey(item: AgentTranscriptItem, index: number): str
       return item.id ? `notice:${item.id}` : `notice:${index}`
     case 'notification':
       return item.id ? `notification:${item.id}` : `notification:${item.notificationId}`
+    case 'outgoing_bot_message':
+      return item.id
+        ? `outgoing:${item.id}`
+        : item.toolCallId
+          ? `outgoing:${item.toolCallId}`
+          : `outgoing:${index}`
   }
+}
+
+/** Collect toolCallIds referenced by `outgoing_bot_message` items for linked tool-chip suppression. */
+export function collectLinkedOutgoingToolCallIds(items: readonly AgentTranscriptItem[]): ReadonlySet<string> {
+  let set: Set<string> | null = null
+  for (const item of items) {
+    if (item.kind === 'outgoing_bot_message' && item.toolCallId) {
+      if (!set) set = new Set<string>()
+      set.add(item.toolCallId)
+    }
+  }
+  return set ?? EMPTY_LINKED_TOOL_CALL_IDS
+}
+
+const EMPTY_LINKED_TOOL_CALL_IDS: ReadonlySet<string> = new Set()
+
+/** True when a `tool` item is represented by a linked `outgoing_bot_message` and must be suppressed in transcript display. */
+export function isSuppressedLinkedOutgoingTool(
+  item: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  linkedToolCallIds: ReadonlySet<string>,
+): boolean {
+  if (item.status === 'error') return false
+  if (item.approval?.answer === 'pending' || item.approval?.answer === 'denied') return false
+  return Boolean(item.linkedOutgoingMessageId) || linkedToolCallIds.has(item.id)
 }
 
 export interface VisibleTranscriptEntry {
@@ -2134,9 +2268,13 @@ export interface VisibleTranscriptEntry {
  * notices stay visible.
  */
 export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], minimal: boolean): VisibleTranscriptEntry[] {
+  const linkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
   const entries: VisibleTranscriptEntry[] = []
   for (let index = 0; index < items.length; index++) {
     const item = items[index]
+    if (item.kind === 'tool' && isSuppressedLinkedOutgoingTool(item, linkedToolCallIds)) {
+      continue
+    }
     if (!minimal) {
       entries.push({
         item,
@@ -2149,6 +2287,7 @@ export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], mi
       case 'user':
       case 'notice':
       case 'notification':
+      case 'outgoing_bot_message':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {
@@ -2181,17 +2320,23 @@ export interface BotTranscriptProjection {
 /**
  * Project a bot chat transcript for rendering. When `showThinkingAndTools` is false
  * (the default), thinking traces, non-interactive tool-call chips, and allowed
- * standalone approvals are hidden while user/bot bubbles, errors, notices,
- * pending approvals, denied approvals, and failed approval results stay visible.
+ * standalone approvals are hidden while user/bot bubbles, outgoing direct bot
+ * messages, errors, notices, pending approvals, denied approvals, and failed
+ * approval results stay visible. Linked `message_bot`/`respond_to_message` tool
+ * calls represented by an outgoing message are suppressed in all modes.
  */
 export function visibleBotTranscriptItems(
   items: readonly AgentTranscriptItem[],
   showThinkingAndTools: boolean,
 ): BotTranscriptProjection {
+  const linkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
   const entries: VisibleTranscriptEntry[] = []
   let hiddenCount = 0
   for (let index = 0; index < items.length; index++) {
     const item = items[index]
+    if (item.kind === 'tool' && isSuppressedLinkedOutgoingTool(item, linkedToolCallIds)) {
+      continue
+    }
     if (showThinkingAndTools) {
       entries.push({
         item,
@@ -2210,6 +2355,7 @@ export function visibleBotTranscriptItems(
         break
       case 'notice':
       case 'notification':
+      case 'outgoing_bot_message':
         entries.push({ item, index, showThinking: false })
         break
       case 'assistant': {

@@ -4,10 +4,11 @@
  * transcript drawer (`BotChannelView`).
  */
 import { memo } from 'react'
-import { Bell, CalendarClock, ChevronRight, Info, Pin, PinOff, Reply } from 'lucide-react'
+import { Bell, CalendarClock, CheckCheck, ChevronRight, Clock, Info, Pin, PinOff, Reply } from 'lucide-react'
 import type { AgentTranscriptItem, MessageQuote } from '@shared/agentChat'
 import {
   fallbackBotAvatarColor,
+  formatAttachmentSummaryPreview,
   formatBotMessageTime,
   formatPinAttributionLabel,
   isQuoteJumpableInBot,
@@ -184,6 +185,8 @@ export interface BotTranscriptItemProps {
   botHomeDir: string
   originBotName?: string
   originBotAvatar?: BotAvatarSubject
+  targetBotName?: string
+  targetBotAvatar?: BotAvatarSubject
   quoteAuthorLabel?: string
   pin?: BotMessagePin
   /** When true, suppresses mutating controls (pin/unpin, quote, approval actions) while keeping read-only interactions and badges. */
@@ -213,6 +216,8 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
   botHomeDir,
   originBotName,
   originBotAvatar,
+  targetBotName,
+  targetBotAvatar,
   quoteAuthorLabel,
   pin,
   readOnly = false,
@@ -757,6 +762,165 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
             <div className="og-bots__bubble-actions">
               <CopyButton text={copyText} className="og-bots__action-copy" testId="bot-copy-btn" />
             </div>
+          </div>
+        </div>
+      )
+    }
+    case 'outgoing_bot_message': {
+      const recipientName = targetBotName ?? item.targetBotName ?? item.targetBotId
+      const recipientAvatar: BotAvatarSubject = targetBotAvatar
+        ? { ...targetBotAvatar, name: recipientName, busy: false, waitingApproval: false }
+        : { id: item.targetBotId, name: recipientName, busy: false, waitingApproval: false }
+      const targetColor = targetBotAvatar?.avatarColor ?? fallbackBotAvatarColor(item.targetBotId)
+      const numericId = parseNumericMessageId(item.id)
+      const quoteSourceText = item.text.trim() || formatAttachmentSummaryPreview(item.attachments)
+      const canQuote = allowMutations && Boolean(item.id && quoteSourceText && onQuote)
+      const canPin = allowMutations && Boolean(numericId && onTogglePin)
+      const roleTag =
+        item.targetRole === 'sub-bot' ? 'Sub-bot' : item.targetRole === 'parent' ? 'Parent' : null
+      const statusText = item.deliveryStatus === 'queued' ? 'Queued behind active run' : 'Delivered'
+      const statusTip =
+        item.deliveryStatus === 'queued'
+          ? 'Queued behind target bot’s active run'
+          : 'Delivered and woke target bot'
+      return (
+        <div
+          className={cx('og-bots__row og-bots__row--outgoing-bot', highlighted && 'og-bots__row--highlight')}
+          data-testid="bot-message-outgoing"
+          data-target-bot-id={item.targetBotId}
+          data-delivery-status={item.deliveryStatus}
+          data-tool-name={item.toolName}
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <div
+            className={cx(
+              'og-bots__bubble og-bots__bubble--outgoing-bot selectable',
+              isPinned && 'og-bots__bubble--pinned',
+            )}
+            data-avatar-color={targetColor}
+          >
+            <div className="og-bots__outgoing-header" data-testid="bot-outgoing-header">
+              <span className="og-bots__outgoing-avatar" data-testid="bot-outgoing-avatar">
+                <BotAvatar bot={recipientAvatar} size="sm" />
+              </span>
+              <span className="og-bots__outgoing-recipient" data-testid="bot-outgoing-recipient">
+                To {recipientName}
+              </span>
+              {roleTag && <span className="og-bots__outgoing-role">{roleTag}</span>}
+              {item.chain && <span className="og-bots__origin-hop">hop {item.chain.hops}</span>}
+            </div>
+            {item.quote && (
+              <QuoteBlock
+                quote={item.quote}
+                botId={botId}
+                botName={botName}
+                authorLabel={quoteAuthorLabel}
+                onJump={onJumpToMessage}
+              />
+            )}
+            {item.attachments?.length ? (
+              <Attachments
+                items={item.attachments}
+                botId={botId}
+                onPreviewImage={onPreviewImage}
+                liveAttachmentIds={liveAttachmentIds}
+                deletedAttachmentIds={deletedAttachmentIds}
+                attachmentRecordsById={attachmentRecordsById}
+                onInspectAttachment={onInspectAttachment}
+                onOpenFilePath={onOpenFilePath}
+              />
+            ) : null}
+            {item.text && (
+              <div className="og-bots__outgoing-body" data-testid="bot-outgoing-body">
+                <MarkdownView
+                  source={item.text}
+                  path=""
+                  repoPath={botHomeDir}
+                  onOpenFile={onOpenFile}
+                  copyCodeBlocks
+                />
+              </div>
+            )}
+            <div className="og-bots__bubble-meta og-bots__outgoing-meta">
+              <span
+                className={cx(
+                  'og-bots__outgoing-status',
+                  item.deliveryStatus === 'queued'
+                    ? 'og-bots__outgoing-status--queued'
+                    : 'og-bots__outgoing-status--delivered',
+                )}
+                title={statusTip}
+                data-tip={statusTip}
+                data-testid="bot-outgoing-status"
+                data-delivery-status={item.deliveryStatus}
+              >
+                {item.deliveryStatus === 'queued' ? (
+                  <Clock className="og-bots__outgoing-status-icon" aria-hidden />
+                ) : (
+                  <CheckCheck className="og-bots__outgoing-status-icon" aria-hidden />
+                )}
+                <span>{statusText}</span>
+              </span>
+              {pinLabel && pin && (
+                <span
+                  className="og-bots__msg-pin-badge"
+                  title={pinLabel}
+                  data-tip={pinLabel}
+                  aria-label={pinLabel}
+                  data-testid="bot-message-pinned-indicator"
+                  data-pinned-by-kind={pin.pinnedBy.kind}
+                >
+                  <Pin className="og-bots__msg-pin-icon" aria-hidden />
+                </span>
+              )}
+              {item.at !== undefined && (
+                <time className="og-bots__timestamp" data-testid="bot-message-time">
+                  {formatBotMessageTime(item.at)}
+                </time>
+              )}
+            </div>
+            {(canPin || canQuote || item.text.trim()) && (
+              <div className="og-bots__bubble-actions">
+                {canPin && numericId !== null && (
+                  <button
+                    type="button"
+                    className={cx('og-bots__action-btn', isPinned && 'og-bots__action-btn--active')}
+                    aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-tip={isPinned ? 'Unpin message' : 'Pin message'}
+                    data-testid="bot-pin-btn"
+                    data-pinned={isPinned ? 'true' : 'false'}
+                    onClick={() => onTogglePin!(numericId, !isPinned)}
+                  >
+                    {isPinned ? <PinOff className="og-btn__icon" aria-hidden /> : <Pin className="og-btn__icon" aria-hidden />}
+                  </button>
+                )}
+                {canQuote && (
+                  <button
+                    type="button"
+                    className="og-bots__action-btn"
+                    aria-label="Quote message"
+                    data-tip="Quote message"
+                    data-testid="bot-quote-btn"
+                    onClick={() =>
+                      onQuote!({
+                        messageId: item.id!,
+                        author: 'bot',
+                        authorBotId: botId,
+                        authorBotName: botName,
+                        sourceBotId: botId,
+                        excerpt: makeQuoteExcerpt(quoteSourceText),
+                      })
+                    }
+                  >
+                    <Reply className="og-btn__icon" aria-hidden />
+                  </button>
+                )}
+                {item.text.trim() && (
+                  <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />
+                )}
+              </div>
+            )}
           </div>
         </div>
       )

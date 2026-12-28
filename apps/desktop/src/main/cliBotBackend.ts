@@ -2232,6 +2232,14 @@ export async function createCliBotSessionHandle(
         },
         beforeToolCall: options.beforeToolCall,
         onToolExecuted: options.onToolExecuted,
+        resolveActiveToolCallId: (toolName) => {
+          for (const active of activeTools.values()) {
+            if (active.isOpengitMcpTool && active.name === toolName) {
+              return active.id
+            }
+          }
+          return undefined
+        },
         getTurnSignal: () => activeTurnAbortController?.signal,
       })
     }

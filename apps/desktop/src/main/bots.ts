@@ -162,6 +162,8 @@ import {
   type BotTranscriptPageResult,
   type CliBotSessionStatus,
   type CreateBotInput,
+  type OutgoingBotMessageTargetRole,
+  type OutgoingBotMessageToolName,
   type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
   type SetBotAvatarImageInput,
@@ -262,6 +264,8 @@ import { registerSkillScriptBotTools } from './botSkillScripts'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
 import {
   addAttachmentsToKnowledge,
+  buildAttachmentInfoForRecord,
+  buildPathOnlyAttachmentInfo,
   copyAttachmentsToBotStore,
   estimateValidatedAttachmentsPromptText,
   hardDeleteBotAttachment,
@@ -271,6 +275,7 @@ import {
   prepareAttachmentsForRecipient,
   removeAttachmentFilesFromDisk,
   validateAndResolveBotAttachmentInputs,
+  type PathOnlyAttachmentDescriptor,
 } from './botAttachmentStore'
 import { registerAttachmentBotTools, type StagedBotAttachment } from './botAttachmentTools'
 import {
@@ -421,6 +426,8 @@ interface LiveBotSession {
   lastChatExchangeId: string | null
   /** In-flight tool call metric metadata keyed by `toolCallId` (handles parallel calls, denials, blocks, and skill inputs). */
   pendingToolMetrics: Map<string, PendingToolMetricMeta>
+  /** Unlinked outgoing direct bot messages awaiting CLI transcript-sync tool reconciliation (keyed by toolName). */
+  pendingUnlinkedOutgoingByToolName: Map<string, Array<{ outgoingMessageId: string; mcpToolCallId?: string }>>
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
   /** True while an unmatched live compaction-start notice is awaiting a terminal compaction notice. */
@@ -649,6 +656,12 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
     if (item.kind === 'notification') {
       const text = formatBotNotificationPreview(item.title, item.message)
       if (text) return { text, at: item.at ?? fallbackAt }
+    }
+    if (item.kind === 'outgoing_bot_message') {
+      const body = item.text.trim() || formatAttachmentSummaryPreview(item.attachments)
+      const recipient = item.targetBotName?.trim() || item.targetBotId
+      const combined = recipient && body ? `To ${recipient}: ${body}` : body || (recipient ? `To ${recipient}` : '')
+      if (combined) return { text: botMessagePreview(combined), at: item.at ?? fallbackAt }
     }
     if (item.kind === 'assistant') {
       if (item.text.trim()) return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
@@ -2386,6 +2399,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         return item.id ? `notice:${item.id}` : null
       case 'notification':
         return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
+      case 'outgoing_bot_message':
+        return item.id ? `outgoing:${item.id}` : item.toolCallId ? `outgoing:${item.toolCallId}` : null
       case 'tool':
         return item.id ? `tool:${item.id}` : null
       case 'approval':
@@ -2405,7 +2420,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const mapped = session.rowIdByKey.get(key)
       if (mapped !== undefined) return mapped
     }
-    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') {
+    if (
+      item.kind === 'user' ||
+      item.kind === 'assistant' ||
+      item.kind === 'notice' ||
+      item.kind === 'notification' ||
+      item.kind === 'outgoing_bot_message'
+    ) {
       const numeric = parseNumericId(item.id)
       if (numeric !== undefined) return numeric
     }
@@ -4315,6 +4336,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     allowDirectContinuation?: boolean
     activeChainOverride?: MessageChainMeta | null
     senderLineageOverride?: BotTurnLineage | null
+    outgoingToolName?: OutgoingBotMessageToolName
+    toolCallId?: string
   }): Promise<DispatchBotMessageResult> {
     const { store, senderRecord, target, channelId, resolvedMention } = input
     const senderBotId = senderRecord.id
@@ -4599,6 +4622,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             : undefined,
       })
     } catch (error) {
+      if (prepared?.newlyCreatedRecords.length) {
+        cleanupUnlinkedAttachments(
+          resolvedTargetBotId,
+          prepared.newlyCreatedRecords.map((r) => r.id),
+        )
+      }
       return {
         ok: false,
         code: 'invalid_args',
@@ -4621,6 +4650,111 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
     }
 
+    // Persist and broadcast a first-class outgoing direct bot message in the sender's transcript
+    // strictly AFTER delivery/queueing has succeeded (never for channel posts or failed/refused sends).
+    let outgoingMessageId: string | undefined
+    if (channelId === null && input.outgoingToolName) {
+      const outgoingAt = now()
+      const targetRole: OutgoingBotMessageTargetRole =
+        target.parentBotId === senderRecord.id
+          ? 'sub-bot'
+          : senderRecord.parentBotId === target.id
+            ? 'parent'
+            : 'peer'
+      const senderAttachments: AgentAttachmentInfo[] = []
+      const senderStoredAttachmentIds: string[] = []
+      if (validatedAttachments?.ok && validatedAttachments.items.length > 0) {
+        for (const att of validatedAttachments.items) {
+          if (att.mode === 'attachmentId' && att.sourceRecord) {
+            senderAttachments.push(
+              buildAttachmentInfoForRecord(att.sourceRecord, {
+                displayName: att.displayName,
+                botId: senderBotId,
+              }),
+            )
+            senderStoredAttachmentIds.push(att.sourceRecord.id)
+          } else {
+            const descriptor: PathOnlyAttachmentDescriptor = {
+              name: att.displayName,
+              path: att.sourcePath,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes,
+              kind: att.kind,
+            }
+            const mediaUrl =
+              descriptor.kind === 'image' || descriptor.kind === 'video' || descriptor.kind === 'audio'
+                ? mediaRegistry.registerPath(senderBotId, descriptor.path, descriptor.mimeType)
+                : undefined
+            senderAttachments.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
+          }
+        }
+      }
+      const deliveryStatus = delivery.queued ? 'queued' : 'delivered'
+      const outgoingEvent: Extract<AgentChatEvent, { type: 'outgoing_bot_message' }> = {
+        type: 'outgoing_bot_message',
+        text: trimmed,
+        targetBotId: target.id,
+        targetBotName: target.name,
+        targetRole,
+        deliveryStatus,
+        toolName: input.outgoingToolName,
+        ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+        ...(senderAttachments.length > 0 ? { attachments: senderAttachments } : {}),
+        ...(input.quote ? { quote: input.quote } : {}),
+        chain: committed.nextChain,
+        ...(delivery.messageId ? { recipientMessageId: delivery.messageId } : {}),
+        at: outgoingAt,
+      }
+      const reservedOutgoingId = store.reserveMessageId()
+      const currentSenderLive = resolvedLive.get(senderBotId)
+      if (currentSenderLive && !currentSenderLive.disposed) {
+        outgoingMessageId = emit(currentSenderLive, outgoingEvent, { reservedMessageId: reservedOutgoingId })
+      } else {
+        const outgoingItem: Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }> = {
+          kind: 'outgoing_bot_message',
+          id: String(reservedOutgoingId),
+          text: trimmed,
+          targetBotId: target.id,
+          targetBotName: target.name,
+          targetRole,
+          deliveryStatus,
+          toolName: input.outgoingToolName,
+          ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+          ...(senderAttachments.length > 0 ? { attachments: senderAttachments } : {}),
+          ...(input.quote ? { quote: input.quote } : {}),
+          chain: committed.nextChain,
+          ...(delivery.messageId ? { recipientMessageId: delivery.messageId } : {}),
+          at: outgoingAt,
+        }
+        const insertedId = store.insertMessage(senderBotId, outgoingItem, outgoingAt, reservedOutgoingId)
+        outgoingMessageId = String(insertedId)
+        if (insertedId !== reservedOutgoingId) {
+          store.updateMessage(insertedId, { ...outgoingItem, id: outgoingMessageId }, outgoingAt)
+        }
+        const bodyPreview = trimmed || formatAttachmentSummaryPreview(senderAttachments)
+        const listPreview = botMessagePreview(
+          bodyPreview ? `To ${target.name || target.id}: ${bodyPreview}` : `To ${target.name || target.id}`,
+        )
+        store.updateBot(senderBotId, {
+          ...(listPreview ? { lastMessage: listPreview } : {}),
+          lastMessageAt: outgoingAt,
+          updatedAt: outgoingAt,
+        })
+        emitAppEvent('bots:event', {
+          botId: senderBotId,
+          event: { ...outgoingEvent, messageId: outgoingMessageId, timestamp: outgoingAt },
+        })
+        broadcastList()
+      }
+      if (outgoingMessageId && senderStoredAttachmentIds.length > 0) {
+        const numericOutId = Number(outgoingMessageId)
+        if (Number.isInteger(numericOutId) && numericOutId > 0) {
+          store.linkAttachmentsToMessage(senderBotId, senderStoredAttachmentIds, numericOutId)
+          broadcastAttachments(senderBotId)
+        }
+      }
+    }
+
     return {
       ok: true,
       targetBotId: target.id,
@@ -4628,6 +4762,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: committed.nextChain,
       queued: delivery.queued,
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+      ...(outgoingMessageId ? { outgoingMessageId } : {}),
       ...(input.quotedMessageId !== undefined ? { quotedMessageId: input.quotedMessageId } : {}),
       ...(appendedChannelEvent
         ? {
@@ -4652,6 +4787,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     text: string
     attachments?: readonly unknown[]
     quotedMessageId?: number
+    toolCallId?: string
   }): Promise<DispatchBotMessageResult> {
     const store = ensureDb()
     const allBots = store.listBots()
@@ -4723,6 +4859,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolvedMention: null,
       attachmentAuditLabel: 'Message bot attachments',
       allowDirectContinuation: true,
+      outgoingToolName: 'message_bot',
+      ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
     })
   }
 
@@ -4739,6 +4877,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     text?: string
     attachments?: readonly unknown[]
     quotedMessageId?: number
+    toolCallId?: string
   }): Promise<RespondToMessageResult> {
     const store = ensureDb()
     const live = resolvedLive.get(input.responderBotId)
@@ -4831,6 +4970,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       allowDirectContinuation: true,
       activeChainOverride: obligation.chain ?? live?.activeChain ?? null,
       senderLineageOverride: obligation.lineage ?? live?.activeLineage ?? null,
+      outgoingToolName: 'respond_to_message',
+      ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
     })
 
     if (!delivered.ok) {
@@ -4856,6 +4997,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: delivered.chain,
       queued: delivered.queued,
       ...(delivered.messageId ? { messageId: delivered.messageId } : {}),
+      ...(delivered.outgoingMessageId ? { outgoingMessageId: delivered.outgoingMessageId } : {}),
       ...(delivered.quotedMessageId !== undefined ? { quotedMessageId: delivered.quotedMessageId } : {}),
       ...(delivered.attachmentCount !== undefined ? { attachmentCount: delivered.attachmentCount } : {}),
       ...(delivered.attachmentNames ? { attachmentNames: delivered.attachmentNames } : {}),
@@ -6284,12 +6426,56 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (stamped.type === 'tool_end') {
       const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
-      if (idx >= 0) persistItemAt(session, idx, at)
+      let reconciledOutgoingId: string | undefined
+      if (idx >= 0) {
+        const currentTool = items[idx]
+        if (
+          currentTool?.kind === 'tool' &&
+          !stamped.isError &&
+          !currentTool.linkedOutgoingMessageId &&
+          (currentTool.name === 'message_bot' || currentTool.name === 'respond_to_message') &&
+          currentTool.summary !== 'no response'
+        ) {
+          const pendingList = session.pendingUnlinkedOutgoingByToolName.get(currentTool.name)
+          const pending = pendingList?.shift()
+          if (pendingList && pendingList.length === 0) {
+            session.pendingUnlinkedOutgoingByToolName.delete(currentTool.name)
+          }
+          if (pending) {
+            reconciledOutgoingId = pending.outgoingMessageId
+            const updatedTool: AgentTranscriptItem = {
+              ...currentTool,
+              linkedOutgoingMessageId: reconciledOutgoingId,
+            }
+            const nextItems = items.slice()
+            nextItems[idx] = updatedTool
+            const outgoingIdx = nextItems.findIndex(
+              (entry) => entry.kind === 'outgoing_bot_message' && entry.id === reconciledOutgoingId,
+            )
+            if (outgoingIdx >= 0) {
+              const outItem = nextItems[outgoingIdx] as Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }>
+              const updatedOut: AgentTranscriptItem = { ...outItem, toolCallId: currentTool.id }
+              nextItems[outgoingIdx] = updatedOut
+              const outRowId = getItemRowId(session, outItem)
+              if (outRowId !== undefined) {
+                setItemRowId(session, updatedOut, outRowId)
+                store.updateMessage(outRowId, updatedOut, outItem.at ?? at)
+              }
+            }
+            session.transcript = { ...session.transcript, items: nextItems }
+            const toolRowId = getItemRowId(session, currentTool)
+            if (toolRowId !== undefined) {
+              setItemRowId(session, updatedTool, toolRowId)
+            }
+          }
+        }
+        persistItemAt(session, idx, at)
+      }
       const mcpBridgeManaged =
         isCliSessionHandle(session.handle) && session.handle.isMcpBridgeManagedToolCall(stamped.id)
       const pendingMetric = mcpBridgeManaged ? undefined : session.pendingToolMetrics.get(stamped.id)
       if (pendingMetric && !pendingMetric.recorded) {
-        const toolItem = idx >= 0 ? items[idx] : undefined
+        const toolItem = idx >= 0 ? session.transcript.items[idx] : undefined
         const resolvedToolName =
           pendingMetric.toolName || (toolItem?.kind === 'tool' ? toolItem.name : '')
         if (resolvedToolName) {
@@ -6329,7 +6515,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
         trimLiveTranscriptWindow(session, { allowDuringTurn: true })
       }
-      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: reconciledOutgoingId ? { ...stamped, linkedOutgoingMessageId: reconciledOutgoingId } : stamped,
+      })
       return
     }
 
@@ -6443,6 +6632,76 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return messageId
     }
 
+    if (stamped.type === 'outgoing_bot_message') {
+      const idx = items.length - 1
+      let messageId: string | undefined
+      const rowId = persistItemAt(session, idx, at, emitOptions?.reservedMessageId)
+      if (rowId !== null) {
+        messageId = String(rowId)
+        const currentItem = items[idx]
+        if (currentItem?.kind === 'outgoing_bot_message') {
+          const nextItem: AgentTranscriptItem = { ...currentItem, id: messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
+          let matchedToolIdx = -1
+          if (stamped.toolCallId) {
+            matchedToolIdx = nextItems.findIndex(
+              (entry) => entry.kind === 'tool' && entry.id === stamped.toolCallId && entry.status !== 'error',
+            )
+            if (matchedToolIdx >= 0) {
+              const matchedTool = nextItems[matchedToolIdx] as Extract<AgentTranscriptItem, { kind: 'tool' }>
+              const updatedTool: AgentTranscriptItem = {
+                ...matchedTool,
+                linkedOutgoingMessageId: messageId,
+              }
+              nextItems[matchedToolIdx] = updatedTool
+              const toolRowId = getItemRowId(session, matchedTool)
+              if (toolRowId !== undefined) {
+                setItemRowId(session, updatedTool, toolRowId)
+                store.updateMessage(toolRowId, updatedTool, matchedTool.at ?? at)
+              }
+            }
+          }
+          if (matchedToolIdx < 0) {
+            const list = session.pendingUnlinkedOutgoingByToolName.get(stamped.toolName) ?? []
+            list.push({
+              outgoingMessageId: messageId,
+              ...(stamped.toolCallId ? { mcpToolCallId: stamped.toolCallId } : {}),
+            })
+            session.pendingUnlinkedOutgoingByToolName.set(stamped.toolName, list)
+          }
+          session.transcript = {
+            ...session.transcript,
+            items: nextItems,
+          }
+          setItemRowId(session, nextItem, rowId)
+          store.updateMessage(rowId, nextItem, at)
+        }
+      }
+      const bodyPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
+      const recipient = stamped.targetBotName?.trim() || stamped.targetBotId
+      const listPreview = botMessagePreview(
+        recipient && bodyPreview ? `To ${recipient}: ${bodyPreview}` : bodyPreview || (recipient ? `To ${recipient}` : ''),
+      )
+      const record = store.getBot(session.botId)
+      if (record) {
+        store.updateBot(session.botId, {
+          ...(listPreview ? { lastMessage: listPreview } : {}),
+          lastMessageAt: at,
+          updatedAt: at,
+        })
+      }
+      if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
+        trimLiveTranscriptWindow(session, { allowDuringTurn: true })
+      }
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: { ...stamped, ...(messageId ? { messageId } : {}), timestamp: at },
+      })
+      broadcastList()
+      return messageId
+    }
+
     if (stamped.type === 'settled') {
       if (!session.compacting) {
         session.hasPendingCompactionStart = false
@@ -6463,6 +6722,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })
       }
       session.pendingBuiltinAudit.clear()
+      session.pendingUnlinkedOutgoingByToolName.clear()
 
       // Persist only unpersisted or settled-modified items (e.g. aborted assistant stream, stopped notice, running tools closed on abort).
       let updatedItems: AgentTranscriptItem[] | null = null
@@ -6475,7 +6735,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           const rowId = persistItemAt(session, i, item.at ?? at)
           if (
             rowId !== null &&
-            (item.kind === 'assistant' || item.kind === 'user' || item.kind === 'notice' || item.kind === 'notification') &&
+            (item.kind === 'assistant' ||
+              item.kind === 'user' ||
+              item.kind === 'notice' ||
+              item.kind === 'notification' ||
+              item.kind === 'outgoing_bot_message') &&
             !item.id
           ) {
             const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }
@@ -7654,6 +7918,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       pendingBuiltinAudit: new Map(),
       lastChatExchangeId: null,
       pendingToolMetrics: new Map(),
+      pendingUnlinkedOutgoingByToolName: new Map(),
       compacting: false,
       hasPendingCompactionStart: false,
       compactionTerminalEmitted: false,
@@ -9302,6 +9567,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           liveNow.pendingBuiltinAudit.clear()
           liveNow.lastChatExchangeId = null
           liveNow.pendingToolMetrics.clear()
+          liveNow.pendingUnlinkedOutgoingByToolName.clear()
           liveNow.compacting = false
           liveNow.hasPendingCompactionStart = false
           liveNow.compactionTerminalEmitted = false
@@ -9669,7 +9935,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       let found = false
       if (live && !live.disposed) {
         for (const item of live.transcript.items) {
-          if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+          if (
+            (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+            item.attachments?.length
+          ) {
             for (const att of item.attachments) {
               if (!att.attachmentId && att.path && path.resolve(att.path) === resolved) {
                 found = true

@@ -619,51 +619,61 @@ body,
 
 .rw-avatar[data-avatar-color='green'],
 .rw-bubble--bot-origin[data-avatar-color='green'],
+.rw-bubble--outgoing-bot[data-avatar-color='green'],
 .rw-appearance__swatch[data-avatar-color='green'] {
   --rw-avatar-bg: var(--bot-avatar-green);
 }
 .rw-avatar[data-avatar-color='amber'],
 .rw-bubble--bot-origin[data-avatar-color='amber'],
+.rw-bubble--outgoing-bot[data-avatar-color='amber'],
 .rw-appearance__swatch[data-avatar-color='amber'] {
   --rw-avatar-bg: var(--bot-avatar-amber);
 }
 .rw-avatar[data-avatar-color='purple'],
 .rw-bubble--bot-origin[data-avatar-color='purple'],
+.rw-bubble--outgoing-bot[data-avatar-color='purple'],
 .rw-appearance__swatch[data-avatar-color='purple'] {
   --rw-avatar-bg: var(--bot-avatar-purple);
 }
 .rw-avatar[data-avatar-color='blue'],
 .rw-bubble--bot-origin[data-avatar-color='blue'],
+.rw-bubble--outgoing-bot[data-avatar-color='blue'],
 .rw-appearance__swatch[data-avatar-color='blue'] {
   --rw-avatar-bg: var(--bot-avatar-blue);
 }
 .rw-avatar[data-avatar-color='red'],
 .rw-bubble--bot-origin[data-avatar-color='red'],
+.rw-bubble--outgoing-bot[data-avatar-color='red'],
 .rw-appearance__swatch[data-avatar-color='red'] {
   --rw-avatar-bg: var(--bot-avatar-red);
 }
 .rw-avatar[data-avatar-color='teal'],
 .rw-bubble--bot-origin[data-avatar-color='teal'],
+.rw-bubble--outgoing-bot[data-avatar-color='teal'],
 .rw-appearance__swatch[data-avatar-color='teal'] {
   --rw-avatar-bg: var(--bot-avatar-teal);
 }
 .rw-avatar[data-avatar-color='pink'],
 .rw-bubble--bot-origin[data-avatar-color='pink'],
+.rw-bubble--outgoing-bot[data-avatar-color='pink'],
 .rw-appearance__swatch[data-avatar-color='pink'] {
   --rw-avatar-bg: var(--bot-avatar-pink);
 }
 .rw-avatar[data-avatar-color='orange'],
 .rw-bubble--bot-origin[data-avatar-color='orange'],
+.rw-bubble--outgoing-bot[data-avatar-color='orange'],
 .rw-appearance__swatch[data-avatar-color='orange'] {
   --rw-avatar-bg: var(--bot-avatar-orange);
 }
 .rw-avatar[data-avatar-color='indigo'],
 .rw-bubble--bot-origin[data-avatar-color='indigo'],
+.rw-bubble--outgoing-bot[data-avatar-color='indigo'],
 .rw-appearance__swatch[data-avatar-color='indigo'] {
   --rw-avatar-bg: var(--bot-avatar-indigo);
 }
 .rw-avatar[data-avatar-color='slate'],
 .rw-bubble--bot-origin[data-avatar-color='slate'],
+.rw-bubble--outgoing-bot[data-avatar-color='slate'],
 .rw-appearance__swatch[data-avatar-color='slate'] {
   --rw-avatar-bg: var(--bot-avatar-slate);
 }
@@ -825,6 +835,13 @@ body,
 
 .rw-bubble--bot-origin[data-avatar-color] {
   border-left: 3px solid var(--rw-avatar-bg, var(--accent));
+}
+
+.rw-bubble--outgoing-bot[data-avatar-color] {
+  background: color-mix(in srgb, var(--rw-avatar-bg, var(--accent)) 10%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--rw-avatar-bg, var(--accent)) 32%, var(--border-soft));
+  border-right: 3px solid var(--rw-avatar-bg, var(--accent));
+  border-bottom-right-radius: 4px;
 }
 
 .rw-appearance__file-name {
@@ -1564,8 +1581,68 @@ body,
   min-width: 0;
 }
 
-.rw-msg-row--user {
+.rw-msg-row--user,
+.rw-msg-row--outgoing-bot {
   justify-content: flex-end;
+}
+
+.rw-outgoing-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--rw-avatar-bg, var(--accent));
+}
+
+.rw-outgoing-avatar {
+  display: inline-flex;
+  flex: none;
+}
+
+.rw-outgoing-avatar .rw-avatar--sm {
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+}
+
+.rw-outgoing-recipient {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rw-outgoing-role {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+}
+
+.rw-outgoing-body {
+  min-width: 0;
+}
+
+.rw-outgoing-body > :first-child {
+  margin-top: 0;
+}
+
+.rw-outgoing-body > :last-child {
+  margin-bottom: 0;
+}
+
+.rw-outgoing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rw-outgoing-status--queued {
+  color: var(--warning, var(--text-muted));
 }
 
 .rw-msg-row--system {

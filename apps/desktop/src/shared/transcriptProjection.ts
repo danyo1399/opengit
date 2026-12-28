@@ -5,7 +5,9 @@
  * and Node unit tests (zero React, DOM, Electron, or Node-only dependencies).
  */
 import {
+  collectLinkedOutgoingToolCallIds,
   isRoutineTriggerItem,
+  isSuppressedLinkedOutgoingTool,
   transcriptItemKey,
   type AgentChatEvent,
   type AgentTranscript,
@@ -114,16 +116,33 @@ function isItemPendingApproval(item: AgentTranscriptItem): boolean {
   )
 }
 
-function isItemRunningTool(item: AgentTranscriptItem): boolean {
-  return item.kind === 'tool' && item.status === 'running'
+function isItemRunningTool(
+  item: AgentTranscriptItem,
+  linkedToolCallIds: ReadonlySet<string>,
+): boolean {
+  return (
+    item.kind === 'tool' &&
+    item.status === 'running' &&
+    !isSuppressedLinkedOutgoingTool(item, linkedToolCallIds)
+  )
 }
 
 function getLookupId(item: AgentTranscriptItem): string | null {
-  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') && item.id ? item.id : null
+  return (item.kind === 'user' ||
+    item.kind === 'assistant' ||
+    item.kind === 'notification' ||
+    item.kind === 'outgoing_bot_message') &&
+    item.id
+    ? item.id
+    : null
 }
 
 function getVisibleMessageId(item: AgentTranscriptItem): string | null {
-  return (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') &&
+  return (item.kind === 'user' ||
+    item.kind === 'assistant' ||
+    item.kind === 'notice' ||
+    item.kind === 'notification' ||
+    item.kind === 'outgoing_bot_message') &&
     item.id
     ? item.id
     : null
@@ -138,10 +157,15 @@ function projectBotSingleItem(
   item: AgentTranscriptItem,
   index: number,
   showThinkingAndTools: boolean,
+  linkedToolCallIds: ReadonlySet<string>,
 ): SingleItemProjection {
   let flags = 0
   if (isItemPendingApproval(item)) flags |= FLAG_PENDING_APPROVAL
-  if (isItemRunningTool(item)) flags |= FLAG_RUNNING_TOOL
+  if (isItemRunningTool(item, linkedToolCallIds)) flags |= FLAG_RUNNING_TOOL
+
+  if (item.kind === 'tool' && isSuppressedLinkedOutgoingTool(item, linkedToolCallIds)) {
+    return { entry: null, flags }
+  }
 
   if (showThinkingAndTools) {
     flags |= FLAG_VISIBLE
@@ -165,6 +189,7 @@ function projectBotSingleItem(
       return { entry: { item, index, showThinking: false }, flags }
     case 'notice':
     case 'notification':
+    case 'outgoing_bot_message':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {
@@ -201,10 +226,15 @@ function projectAgentSingleItem(
   item: AgentTranscriptItem,
   index: number,
   minimal: boolean,
+  linkedToolCallIds: ReadonlySet<string>,
 ): SingleItemProjection {
   let flags = 0
   if (isItemPendingApproval(item)) flags |= FLAG_PENDING_APPROVAL
-  if (isItemRunningTool(item)) flags |= FLAG_RUNNING_TOOL
+  if (isItemRunningTool(item, linkedToolCallIds)) flags |= FLAG_RUNNING_TOOL
+
+  if (item.kind === 'tool' && isSuppressedLinkedOutgoingTool(item, linkedToolCallIds)) {
+    return { entry: null, flags }
+  }
 
   if (!minimal) {
     flags |= FLAG_VISIBLE
@@ -222,6 +252,7 @@ function projectAgentSingleItem(
     case 'user':
     case 'notice':
     case 'notification':
+    case 'outgoing_bot_message':
       flags |= FLAG_VISIBLE
       return { entry: { item, index, showThinking: false }, flags }
     case 'assistant': {
@@ -274,6 +305,8 @@ export interface IncrementalBotTranscriptProjection {
   /** Incremental counts for O(1) activeTranscriptStatus evaluation. */
   readonly pendingApprovalCount: number
   readonly runningToolCount: number
+  /** Tool call IDs referenced by `outgoing_bot_message` items for linked tool-chip suppression. */
+  readonly _linkedToolCallIds: ReadonlySet<string>
   /** Internal compact per-source-index flags. */
   readonly _flags: Uint8Array
 }
@@ -289,6 +322,7 @@ export const EMPTY_BOT_INCREMENTAL_PROJECTION: IncrementalBotTranscriptProjectio
   visibleIndexByMessageId: new Map(),
   pendingApprovalCount: 0,
   runningToolCount: 0,
+  _linkedToolCallIds: new Set(),
   _flags: new Uint8Array(0),
 }
 
@@ -297,6 +331,7 @@ function buildFullBotProjection(
   showThinkingAndTools: boolean,
   keyPrefix: string,
 ): IncrementalBotTranscriptProjection {
+  const linkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
   const entries: VisibleTranscriptEntry[] = []
   const keys: string[] = []
   const itemById = new Map<string, AgentTranscriptItem>()
@@ -311,7 +346,7 @@ function buildFullBotProjection(
     const lookupId = getLookupId(item)
     if (lookupId) itemById.set(lookupId, item)
 
-    const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+    const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools, linkedToolCallIds)
     flagsArr[i] = flags
     if (flags & FLAG_HIDDEN) hiddenCount++
     if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
@@ -336,6 +371,7 @@ function buildFullBotProjection(
     visibleIndexByMessageId,
     pendingApprovalCount,
     runningToolCount,
+    _linkedToolCallIds: linkedToolCallIds,
     _flags: flagsArr,
   }
 }
@@ -392,6 +428,40 @@ export function projectBotTranscriptIncremental(
       const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
       const prevLen = prev.sourceItems.length
 
+      // If any removed or added `outgoing_bot_message` changes the linked tool set,
+      // check whether an earlier kept item (< fromIndex) could be affected; if so, rebuild cleanly.
+      let linkedSetChanged = false
+      for (let i = fromIndex; i < prevLen; i++) {
+        const oldItem = prev.sourceItems[i]
+        if (oldItem.kind === 'outgoing_bot_message' && oldItem.toolCallId) {
+          linkedSetChanged = true
+          break
+        }
+      }
+      if (!linkedSetChanged) {
+        for (let i = fromIndex; i < items.length; i++) {
+          const item = items[i]
+          if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+            linkedSetChanged = true
+            break
+          }
+        }
+      }
+      let nextLinkedToolCallIds: ReadonlySet<string> = prev._linkedToolCallIds
+      if (linkedSetChanged) {
+        nextLinkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
+        // Check if any kept tool item before `fromIndex` changed suppression state.
+        for (let i = 0; i < fromIndex; i++) {
+          const kept = items[i]
+          if (kept.kind !== 'tool') continue
+          const wasSuppressed = isSuppressedLinkedOutgoingTool(kept, prev._linkedToolCallIds)
+          const nowSuppressed = isSuppressedLinkedOutgoingTool(kept, nextLinkedToolCallIds)
+          if (wasSuppressed !== nowSuppressed) {
+            return buildFullBotProjection(items, showThinkingAndTools, keyPrefix)
+          }
+        }
+      }
+
       let droppedVisible = 0
       let hiddenCount = prev.hiddenCount
       let pendingApprovalCount = prev.pendingApprovalCount
@@ -425,7 +495,7 @@ export function projectBotTranscriptIncremental(
         const item = items[i]
         if (!itemByIdChanged && getLookupId(item) !== null) itemByIdChanged = true
 
-        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools, nextLinkedToolCallIds)
         nextFlags[i] = flags
         if (flags & FLAG_HIDDEN) hiddenCount++
         if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
@@ -487,12 +557,44 @@ export function projectBotTranscriptIncremental(
         visibleIndexByMessageId: nextVisibleIndexByMessageId,
         pendingApprovalCount,
         runningToolCount,
+        _linkedToolCallIds: nextLinkedToolCallIds,
         _flags: nextFlags,
       }
     }
 
     if (change?.kind === 'prepend' && change.addedCount > 0 && change.addedCount <= items.length) {
       const added = change.addedCount
+      let nextLinkedToolCallIds: ReadonlySet<string> = prev._linkedToolCallIds
+      let addedNewLinked = false
+      for (let i = 0; i < added; i++) {
+        const item = items[i]
+        if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+          addedNewLinked = true
+          break
+        }
+      }
+      if (addedNewLinked) {
+        const merged = new Set(prev._linkedToolCallIds)
+        for (let i = 0; i < added; i++) {
+          const item = items[i]
+          if (item.kind === 'outgoing_bot_message' && item.toolCallId) {
+            merged.add(item.toolCallId)
+          }
+        }
+        nextLinkedToolCallIds = merged
+        // If any previously-projected tool in `prev.sourceItems` is now suppressed, rebuild cleanly.
+        for (let i = 0; i < prev.sourceItems.length; i++) {
+          const existing = prev.sourceItems[i]
+          if (
+            existing.kind === 'tool' &&
+            !isSuppressedLinkedOutgoingTool(existing, prev._linkedToolCallIds) &&
+            isSuppressedLinkedOutgoingTool(existing, nextLinkedToolCallIds)
+          ) {
+            return buildFullBotProjection(items, showThinkingAndTools, keyPrefix)
+          }
+        }
+      }
+
       const prependedEntries: VisibleTranscriptEntry[] = []
       const prependedKeys: string[] = []
       const nextFlags = new Uint8Array(items.length)
@@ -509,7 +611,7 @@ export function projectBotTranscriptIncremental(
         const lookupId = getLookupId(item)
         if (lookupId) nextItemById.set(lookupId, item)
 
-        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools)
+        const { entry, flags } = projectBotSingleItem(item, i, showThinkingAndTools, nextLinkedToolCallIds)
         nextFlags[i] = flags
         if (flags & FLAG_HIDDEN) hiddenCount++
         if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
@@ -555,6 +657,7 @@ export function projectBotTranscriptIncremental(
         visibleIndexByMessageId: nextVisibleIndexByMessageId,
         pendingApprovalCount,
         runningToolCount,
+        _linkedToolCallIds: nextLinkedToolCallIds,
         _flags: nextFlags,
       }
     }
@@ -576,6 +679,7 @@ export interface IncrementalAgentTranscriptProjection {
   readonly keys: readonly string[]
   readonly pendingApprovalCount: number
   readonly runningToolCount: number
+  readonly _linkedToolCallIds: ReadonlySet<string>
   readonly _flags: Uint8Array
 }
 
@@ -587,6 +691,7 @@ export const EMPTY_AGENT_INCREMENTAL_PROJECTION: IncrementalAgentTranscriptProje
   keys: [],
   pendingApprovalCount: 0,
   runningToolCount: 0,
+  _linkedToolCallIds: new Set(),
   _flags: new Uint8Array(0),
 }
 
@@ -595,6 +700,7 @@ function buildFullAgentProjection(
   minimal: boolean,
   keyPrefix: string,
 ): IncrementalAgentTranscriptProjection {
+  const linkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
   const entries: VisibleTranscriptEntry[] = []
   const keys: string[] = []
   const flagsArr = new Uint8Array(items.length)
@@ -602,7 +708,7 @@ function buildFullAgentProjection(
   let runningToolCount = 0
 
   for (let i = 0; i < items.length; i++) {
-    const { entry, flags } = projectAgentSingleItem(items[i], i, minimal)
+    const { entry, flags } = projectAgentSingleItem(items[i], i, minimal, linkedToolCallIds)
     flagsArr[i] = flags
     if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
     if (flags & FLAG_RUNNING_TOOL) runningToolCount++
@@ -620,6 +726,7 @@ function buildFullAgentProjection(
     keys,
     pendingApprovalCount,
     runningToolCount,
+    _linkedToolCallIds: linkedToolCallIds,
     _flags: flagsArr,
   }
 }
@@ -667,6 +774,36 @@ export function projectAgentTranscriptIncremental(
     if (change?.kind === 'update-from') {
       const fromIndex = Math.max(0, Math.min(change.fromIndex, prev.sourceItems.length))
       const prevLen = prev.sourceItems.length
+      let linkedSetChanged = false
+      for (let i = fromIndex; i < prevLen; i++) {
+        const oldItem = prev.sourceItems[i]
+        if (oldItem.kind === 'outgoing_bot_message' && oldItem.toolCallId) {
+          linkedSetChanged = true
+          break
+        }
+      }
+      if (!linkedSetChanged) {
+        for (let i = fromIndex; i < items.length; i++) {
+          const item = items[i]
+          if (item.kind === 'outgoing_bot_message' && item.toolCallId && !prev._linkedToolCallIds.has(item.toolCallId)) {
+            linkedSetChanged = true
+            break
+          }
+        }
+      }
+      let nextLinkedToolCallIds: ReadonlySet<string> = prev._linkedToolCallIds
+      if (linkedSetChanged) {
+        nextLinkedToolCallIds = collectLinkedOutgoingToolCallIds(items)
+        for (let i = 0; i < fromIndex; i++) {
+          const kept = items[i]
+          if (kept.kind !== 'tool') continue
+          const wasSuppressed = isSuppressedLinkedOutgoingTool(kept, prev._linkedToolCallIds)
+          const nowSuppressed = isSuppressedLinkedOutgoingTool(kept, nextLinkedToolCallIds)
+          if (wasSuppressed !== nowSuppressed) {
+            return buildFullAgentProjection(items, minimal, keyPrefix)
+          }
+        }
+      }
 
       let droppedVisible = 0
       let pendingApprovalCount = prev.pendingApprovalCount
@@ -687,7 +824,7 @@ export function projectAgentTranscriptIncremental(
       }
 
       for (let i = fromIndex; i < items.length; i++) {
-        const { entry, flags } = projectAgentSingleItem(items[i], i, minimal)
+        const { entry, flags } = projectAgentSingleItem(items[i], i, minimal, nextLinkedToolCallIds)
         nextFlags[i] = flags
         if (flags & FLAG_PENDING_APPROVAL) pendingApprovalCount++
         if (flags & FLAG_RUNNING_TOOL) runningToolCount++
@@ -715,6 +852,7 @@ export function projectAgentTranscriptIncremental(
         keys: keysEqual ? prev.keys : nextKeys,
         pendingApprovalCount,
         runningToolCount,
+        _linkedToolCallIds: nextLinkedToolCallIds,
         _flags: nextFlags,
       }
     }

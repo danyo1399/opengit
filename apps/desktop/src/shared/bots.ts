@@ -15,6 +15,9 @@ import type {
   MessageChainMeta,
   MessageOrigin,
   MessageQuote,
+  OutgoingBotMessageDeliveryStatus,
+  OutgoingBotMessageTargetRole,
+  OutgoingBotMessageToolName,
 } from './agentChat'
 import type { AiModelRef, AiReasoningEffort, UserContextSettings } from './types'
 import type { BotRoutine } from './routines'
@@ -83,7 +86,16 @@ export {
   type BotInboxRoutineMeta,
 } from './botInbox'
 
-export type { AgentAttachmentKind, BotNotificationMeta, MessageChainMeta, MessageOrigin, MessageQuote }
+export type {
+  AgentAttachmentKind,
+  BotNotificationMeta,
+  MessageChainMeta,
+  MessageOrigin,
+  MessageQuote,
+  OutgoingBotMessageDeliveryStatus,
+  OutgoingBotMessageTargetRole,
+  OutgoingBotMessageToolName,
+}
 
 export type BotAttachmentKind = AgentAttachmentKind
 
@@ -2244,6 +2256,8 @@ export function transcriptItemDedupKey(item: AgentTranscriptItem): string | null
       return item.id ? `notice:${item.id}` : null
     case 'notification':
       return item.id ? `notification:${item.id}` : item.notificationId ? `notification:${item.notificationId}` : null
+    case 'outgoing_bot_message':
+      return item.id ? `outgoing:${item.id}` : item.toolCallId ? `outgoing:${item.toolCallId}` : null
     case 'tool':
       return item.id ? `tool:${item.id}` : null
     case 'approval':
@@ -2324,7 +2338,13 @@ export function applyLiveEventsToPaginationState(
   let newest = current.newestMessageId
   let changed = false
   for (const event of events) {
-    if (event.type === 'user' || event.type === 'message_end' || event.type === 'notice' || event.type === 'notification') {
+    if (
+      event.type === 'user' ||
+      event.type === 'message_end' ||
+      event.type === 'notice' ||
+      event.type === 'notification' ||
+      event.type === 'outgoing_bot_message'
+    ) {
       const id = parsePositiveIntId(event.messageId)
       if (id !== null) {
         if (oldest === null || id < oldest) {
@@ -2361,7 +2381,11 @@ export function transcriptHasMessageId(
   if (!target) return false
   for (const item of transcript.items) {
     if (
-      (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice' || item.kind === 'notification') &&
+      (item.kind === 'user' ||
+        item.kind === 'assistant' ||
+        item.kind === 'notice' ||
+        item.kind === 'notification' ||
+        item.kind === 'outgoing_bot_message') &&
       item.id === target
     ) {
       return true
@@ -2377,7 +2401,10 @@ export function collectReferencedAttachmentIds(
 ): string[] {
   const ids = new Set<string>()
   for (const item of items) {
-    if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+    if (
+      (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+      item.attachments?.length
+    ) {
       for (const att of item.attachments) {
         if (att.attachmentId) ids.add(att.attachmentId)
       }
@@ -2394,11 +2421,11 @@ export function collectReferencedAttachmentIds(
   return [...ids]
 }
 
-/** Collect all unique positive integer message IDs present on user/assistant items in a page. */
+/** Collect all unique positive integer message IDs present on pinnable text items in a page. */
 export function collectPageMessageIds(items: readonly AgentTranscriptItem[]): number[] {
   const ids = new Set<number>()
   for (const item of items) {
-    if (item.kind === 'user' || item.kind === 'assistant') {
+    if (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') {
       const id = parsePositiveIntId(item.id)
       if (id !== null) ids.add(id)
     }
@@ -2443,7 +2470,10 @@ export function compactTranscriptItemsForPayload(
   let changed = false
 
   const compacted = items.map((item, index) => {
-    if ((item.kind === 'user' || item.kind === 'assistant') && item.attachments?.length) {
+    if (
+      (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+      item.attachments?.length
+    ) {
       const hasBase64 = item.attachments.some(
         (att) =>
           (typeof att.image === 'string' && att.image.startsWith('data:')) ||

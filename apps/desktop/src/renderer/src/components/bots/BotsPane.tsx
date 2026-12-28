@@ -1482,8 +1482,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const resolveMessageAuthor = useCallback(
     (messageId: number, role: 'user' | 'assistant' | 'system'): string => {
-      if (role === 'assistant') return bot.name
       const item = transcriptItemById.get(String(messageId))
+      if (item?.kind === 'outgoing_bot_message') {
+        const target = botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId
+        return `To ${target}`
+      }
+      if (role === 'assistant') return bot.name
       if (item?.kind === 'user' && item.origin?.kind === 'bot') {
         return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
       }
@@ -1798,9 +1802,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     const messageId = rowEl?.dataset.messageId ?? ''
     const isUser = rowEl?.dataset.testid === 'bot-message-user'
     const isBot = rowEl?.dataset.testid === 'bot-message-assistant'
+    const isOutgoing = rowEl?.dataset.testid === 'bot-message-outgoing'
     const matchedRaw = messageId ? transcriptItemById.get(messageId) : undefined
     const matchedItem =
-      matchedRaw && (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant')
+      matchedRaw &&
+      (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant' || matchedRaw.kind === 'outgoing_bot_message')
         ? matchedRaw
         : undefined
     const messageText = matchedItem?.text.trim() ?? ''
@@ -1809,14 +1815,18 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       numericId &&
         matchedItem &&
         ((isUser && matchedItem.kind === 'user' && matchedItem.origin?.kind !== 'system') ||
-          (isBot && matchedItem.kind === 'assistant' && !matchedItem.streaming && (matchedItem.text.trim() || matchedItem.error))),
+          (isBot &&
+            matchedItem.kind === 'assistant' &&
+            !matchedItem.streaming &&
+            (matchedItem.text.trim() || matchedItem.error)) ||
+          (isOutgoing && matchedItem.kind === 'outgoing_bot_message')),
     )
     const messageItems: MenuItem[] = []
     if (selected || messageText || isPinnable) {
       messageItems.push({ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) })
       if (messageText) {
         messageItems.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
-        if ((isUser || isBot) && messageId) {
+        if ((isUser || isBot || isOutgoing) && messageId) {
           const botOrigin = matchedItem?.kind === 'user' && matchedItem.origin?.kind === 'bot' ? matchedItem.origin : null
           messageItems.push({
             label: 'Quote message',
@@ -1832,11 +1842,20 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                       sourceBotId: bot.id,
                       excerpt: makeQuoteExcerpt(messageText),
                     }
-                  : {
-                      messageId,
-                      author: isUser ? 'user' : 'bot',
-                      excerpt: makeQuoteExcerpt(messageText),
-                    },
+                  : isOutgoing
+                    ? {
+                        messageId,
+                        author: 'bot',
+                        authorBotId: bot.id,
+                        authorBotName: bot.name,
+                        sourceBotId: bot.id,
+                        excerpt: makeQuoteExcerpt(messageText),
+                      }
+                    : {
+                        messageId,
+                        author: isUser ? 'user' : 'bot',
+                        excerpt: makeQuoteExcerpt(messageText),
+                      },
               ),
           })
         }
@@ -2701,7 +2720,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                       const { item, showThinking } = entry
                       const itemKey = visibleKeys[visibleIdx]
                       const hasAttachments =
-                        (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                        (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+                        Boolean(item.attachments?.length)
                       const originBotAvatar =
                         item.kind === 'user' && item.origin?.kind === 'bot'
                           ? originBotAvatarById.get(item.origin.botId)
@@ -2710,20 +2730,33 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                         item.kind === 'user' && item.origin?.kind === 'bot'
                           ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                           : undefined
+                      const targetBotAvatar =
+                        item.kind === 'outgoing_bot_message'
+                          ? originBotAvatarById.get(item.targetBotId)
+                          : undefined
+                      const targetBotName =
+                        item.kind === 'outgoing_bot_message'
+                          ? (botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId)
+                          : undefined
                       const quoteAuthorLabel =
-                        item.kind === 'user' && item.quote
+                        (item.kind === 'user' || item.kind === 'outgoing_bot_message') && item.quote
                           ? resolveQuoteAuthorLabel(item.quote, {
                               currentBotName: bot.name,
                               resolveBotName: (id) => botNameById.get(id),
                             })
                           : undefined
                       const highlighted = Boolean(
-                        (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notification') &&
+                        (item.kind === 'user' ||
+                          item.kind === 'assistant' ||
+                          item.kind === 'notification' ||
+                          item.kind === 'outgoing_bot_message') &&
                           item.id &&
                           highlightedId === item.id,
                       )
                       const numericMessageId =
-                        item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                        item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                          ? parseNumericMessageId(item.id)
+                          : null
                       const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
                       const toolMessageId =
                         item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
@@ -2740,6 +2773,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                             botHomeDir={bot.homeDir}
                             originBotName={originBotName}
                             originBotAvatar={originBotAvatar}
+                            targetBotName={targetBotName}
+                            targetBotAvatar={targetBotAvatar}
                             quoteAuthorLabel={quoteAuthorLabel}
                             pin={pin}
                             onTogglePin={handleTogglePin}

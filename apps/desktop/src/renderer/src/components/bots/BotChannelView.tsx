@@ -457,7 +457,8 @@ export function ParticipantTranscriptDrawer({
     const messageId = rowEl?.dataset.messageId ?? ''
     const matchedRaw = messageId ? transcriptItemById.get(messageId) : undefined
     const matchedText =
-      matchedRaw && (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant')
+      matchedRaw &&
+      (matchedRaw.kind === 'user' || matchedRaw.kind === 'assistant' || matchedRaw.kind === 'outgoing_bot_message')
         ? matchedRaw.text.trim()
         : matchedRaw?.kind === 'notification'
           ? (matchedRaw.title ? `${matchedRaw.title}\n\n${matchedRaw.message}` : matchedRaw.message).trim()
@@ -615,7 +616,8 @@ export function ParticipantTranscriptDrawer({
                         const { item, showThinking } = entry
                         const itemKey = visibleKeys[visibleIdx]
                         const hasAttachments =
-                          (item.kind === 'user' || item.kind === 'assistant') && Boolean(item.attachments?.length)
+                          (item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message') &&
+                          Boolean(item.attachments?.length)
                         const originBotAvatar =
                           item.kind === 'user' && item.origin?.kind === 'bot'
                             ? originBotAvatarById.get(item.origin.botId)
@@ -624,15 +626,25 @@ export function ParticipantTranscriptDrawer({
                           item.kind === 'user' && item.origin?.kind === 'bot'
                             ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
                             : undefined
+                        const targetBotAvatar =
+                          item.kind === 'outgoing_bot_message'
+                            ? originBotAvatarById.get(item.targetBotId)
+                            : undefined
+                        const targetBotName =
+                          item.kind === 'outgoing_bot_message'
+                            ? (botNameById.get(item.targetBotId) ?? item.targetBotName ?? item.targetBotId)
+                            : undefined
                         const quoteAuthorLabel =
-                          item.kind === 'user' && item.quote
+                          (item.kind === 'user' || item.kind === 'outgoing_bot_message') && item.quote
                             ? resolveQuoteAuthorLabel(item.quote, {
                                 currentBotName: participant.name,
                                 resolveBotName: (id) => botNameById.get(id),
                               })
                             : undefined
                         const numericMessageId =
-                          item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                          item.kind === 'user' || item.kind === 'assistant' || item.kind === 'outgoing_bot_message'
+                            ? parseNumericMessageId(item.id)
+                            : null
                         const pin = numericMessageId !== null ? pinByMessageId.get(numericMessageId) : undefined
                         const toolMessageId = item.kind === 'tool' ? parseNumericMessageId(item.messageId) : null
                         const cachedToolOutput = toolMessageId !== null ? toolOutputs?.[toolMessageId] : undefined
@@ -647,6 +659,8 @@ export function ParticipantTranscriptDrawer({
                               botHomeDir={homeDir}
                               originBotName={originBotName}
                               originBotAvatar={originBotAvatar}
+                              targetBotName={targetBotName}
+                              targetBotAvatar={targetBotAvatar}
                               quoteAuthorLabel={quoteAuthorLabel}
                               pin={pin}
                               readOnly

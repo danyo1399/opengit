@@ -404,6 +404,7 @@ export type DispatchBotMessageResult =
       chain: MessageChainMeta
       queued: boolean
       messageId?: string
+      outgoingMessageId?: string
       channelId?: string
       channelSeq?: number
       mentions?: BotChannelMention[]
@@ -468,6 +469,7 @@ export type RespondToMessageResult =
       chain: MessageChainMeta
       queued: boolean
       messageId?: string
+      outgoingMessageId?: string
       attachmentCount?: number
       attachmentNames?: string[]
       quotedMessageId?: number
@@ -498,6 +500,7 @@ export interface CreateCommunicationBotToolsOptions {
     text: string
     attachments?: readonly unknown[]
     quotedMessageId?: number
+    toolCallId?: string
   }) => Promise<DispatchBotMessageResult>
   respondToMessage?: (input: {
     responderBotId: string
@@ -505,6 +508,7 @@ export interface CreateCommunicationBotToolsOptions {
     text?: string
     attachments?: readonly unknown[]
     quotedMessageId?: number
+    toolCallId?: string
   }) => Promise<RespondToMessageResult>
   postChannelMessage?: (input: {
     senderBotId: string
@@ -671,6 +675,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
         text,
         ...(attachments?.length ? { attachments } : {}),
         ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
+        ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
       })
 
       if (!result.ok) {
@@ -701,6 +706,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           chain: result.chain,
           queued: result.queued,
           ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.outgoingMessageId ? { outgoingMessageId: result.outgoingMessageId } : {}),
           ...(result.quotedMessageId !== undefined ? { quotedMessageId: result.quotedMessageId } : {}),
           ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
           ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
@@ -844,6 +850,7 @@ export function createRespondToMessageTool(options: {
         ...(text ? { text } : {}),
         ...(attachments?.length ? { attachments } : {}),
         ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
+        ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
       })
 
       if (!result.ok) {
@@ -891,6 +898,7 @@ export function createRespondToMessageTool(options: {
           chain: result.chain,
           queued: result.queued,
           ...(result.messageId ? { messageId: result.messageId } : {}),
+          ...(result.outgoingMessageId ? { outgoingMessageId: result.outgoingMessageId } : {}),
           ...(result.quotedMessageId !== undefined ? { quotedMessageId: result.quotedMessageId } : {}),
           ...(result.attachmentCount !== undefined ? { attachmentCount: result.attachmentCount } : {}),
           ...(result.attachmentNames ? { attachmentNames: result.attachmentNames } : {}),
