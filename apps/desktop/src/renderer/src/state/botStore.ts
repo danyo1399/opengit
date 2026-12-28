@@ -1898,7 +1898,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
         affected.size > 0
           ? loadedBots.filter((id) => affected.has(id))
           : loadedBots
-      if (state.activeBotId && !botsToRefresh.includes(state.activeBotId) && state.skillInclusionsLoadedByBot[state.activeBotId]) {
+      if (
+        state.activeBotId &&
+        !botsToRefresh.includes(state.activeBotId) &&
+        (affected.size === 0 || affected.has(state.activeBotId))
+      ) {
         botsToRefresh.push(state.activeBotId)
       }
       for (const botId of botsToRefresh) {

@@ -433,6 +433,9 @@ export function SkillLibrarySubView({ onBack }: { onBack: () => void }) {
       void fetchDetail(mode.source, mode.id)
     } else if (mode.view === 'edit' && mode.skillId !== null) {
       void fetchDetail('library', String(mode.skillId))
+    } else {
+      detailSeqRef.current += 1
+      setDetailLoading(false)
     }
   }, [mode, revision, fetchDetail])
 

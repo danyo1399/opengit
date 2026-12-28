@@ -12,6 +12,7 @@ import { registerRetrievalBotTools } from '../src/main/botTools'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { listBackupSnapshots, migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, openSqliteConnection } from '../src/main/db/sqlite'
+import { sortEffectiveSkillsForAgentsMd, type EffectiveSkillEntry } from '../src/main/effectiveSkills'
 import { createEventBus } from '../src/main/events'
 import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AiBackend } from '../src/main/aiBackend'
@@ -1296,6 +1297,121 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       expect(line).toMatch(/END_\d+$/)
     }
 
+    // 2b. Deterministic AGENTS.md ordering tie-breakers (TR-5):
+    //     updatedAt DESC -> same-source id DESC (local/library) -> source priority (local > library > external) -> name ASC -> handle ASC
+    const mkLocal = (id: number, name: string, updatedAt: number): EffectiveSkillEntry => ({
+      source: 'local',
+      handle: `local:${id}`,
+      localId: id,
+      name,
+      nameKey: name,
+      description: `local ${name}`,
+      content: '# L',
+      updatedAt,
+      lastUsedAt: null,
+      inclusionOrigin: 'local',
+      readOnly: false,
+      knowledgeItem: {
+        id,
+        botId: 'b1',
+        kind: 'skill',
+        name,
+        description: `local ${name}`,
+        content: '# L',
+        sourceMessageId: null,
+        createdAt: updatedAt,
+        updatedAt,
+        lastUsedAt: null,
+      },
+    })
+    const mkLib = (id: number, name: string, updatedAt: number): EffectiveSkillEntry => ({
+      source: 'library',
+      handle: `library:${id}`,
+      libraryId: id,
+      name,
+      nameKey: name,
+      description: `lib ${name}`,
+      content: '# P',
+      updatedAt,
+      lastUsedAt: null,
+      inclusionOrigin: 'explicit',
+      readOnly: true,
+      profileSkill: {
+        id,
+        name,
+        nameKey: name,
+        description: `lib ${name}`,
+        content: '# P',
+        includeInAllBots: false,
+        createdAt: updatedAt,
+        updatedAt,
+        lastUsedAt: null,
+      },
+    })
+    const mkExt = (id: string, name: string, updatedAt: number): EffectiveSkillEntry => ({
+      source: 'external',
+      handle: `external:${id}`,
+      externalId: id,
+      sourceId: 'src-1',
+      sourceLabel: '~/.agents/skills',
+      relativePath: name,
+      folderPath: `/tmp/${name}`,
+      skillMdPath: `/tmp/${name}/SKILL.md`,
+      name,
+      nameKey: name,
+      description: `ext ${name}`,
+      content: '# E',
+      manifest: [],
+      updatedAt,
+      lastUsedAt: null,
+      inclusionOrigin: 'explicit',
+      readOnly: true,
+      externalSkill: {
+        seq: 1,
+        id,
+        sourceId: 'src-1',
+        relativePath: name,
+        folderPath: `/tmp/${name}`,
+        skillMdPath: `/tmp/${name}/SKILL.md`,
+        name,
+        nameKey: name,
+        description: `ext ${name}`,
+        content: '# E',
+        status: 'valid',
+        validationError: null,
+        contentHash: null,
+        manifest: [],
+        fileCount: 0,
+        scriptCount: 0,
+        manifestTruncated: false,
+        includeInAllBots: false,
+        discoveredAt: updatedAt,
+        updatedAt,
+        lastSeenAt: updatedAt,
+      },
+    })
+
+    const sorted = sortEffectiveSkillsForAgentsMd([
+      mkExt('ext-b', 'zeta', 2000),
+      mkExt('ext-a', 'alpha', 2000),
+      mkLib(3, 'lib-low-id', 2000),
+      mkLib(9, 'lib-high-id', 2000),
+      mkLocal(2, 'local-low-id', 2000),
+      mkLocal(7, 'local-high-id', 2000),
+      mkExt('ext-newest', 'newest-ext', 3000),
+      mkLocal(99, 'oldest-local', 1000),
+    ])
+    expect(sorted.map((s) => s.handle)).toEqual([
+      'external:ext-newest', // highest updatedAt (3000)
+      'local:7', // updatedAt 2000, local id DESC (7 before 2)
+      'local:2',
+      'library:9', // updatedAt 2000, library after local, id DESC (9 before 3)
+      'library:3',
+      'external:ext-a', // updatedAt 2000, external after library, name ASC (alpha before zeta)
+      'external:ext-b',
+      'local:99', // lowest updatedAt (1000)
+    ])
+
     // 3. Per-bot write-failure isolation: making botBad's AGENTS.md path unwritable (directory) does NOT block botGood!
     const { bots } = await createTestBotsEnv()
     const botBad = await bots.create({ name: 'Bad Write Bot', about: '' })
@@ -1610,12 +1726,24 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
       description: 'Sanitized external skill',
       body: '# Web External',
     })
+    // Also add an invalid bundle whose validationError contains a local OS path (e.g., escaping SKILL.md symlink or injected path error)
+    const outsideSecret = path.join(await makeTempDir('opengit-rw-outside-'), 'secret.md')
+    await fs.writeFile(outsideSecret, 'secret', 'utf8')
+    await fs.mkdir(path.join(extRoot, 'web-bad-link'), { recursive: true })
+    await fs.symlink(outsideSecret, path.join(extRoot, 'web-bad-link', 'SKILL.md'))
     // Add a second source whose folder is removed before rescan so `lastError` embeds a local OS path -> verify scrubber removes it!
     const vanishingRoot = await makeTempDir('opengit-rw-vanish-')
     const { dataDir, bots, eventBus } = await createTestBotsEnv({ defaultExternalSkillsDir: extRoot })
     const vanishSrc = await bots.addExternalSkillSource({ rootPath: vanishingRoot, label: `Folder at ${vanishingRoot}` })
     await fs.rm(vanishingRoot, { recursive: true, force: true })
     await bots.rescanExternalSkillSources(vanishSrc.id)
+    // Finish startup scan of extRoot, then inject a path-bearing validation_error to assert Remote Web scrubs validationError too!
+    await bots.listSkillLibrary()
+    const seedErrDb = openSqliteConnection(path.join(dataDir, 'bots.sqlite'))
+    seedErrDb
+      .prepare('UPDATE profile_external_skills SET validation_error = ? WHERE relative_path = ?')
+      .run(`Failed reading ${extRoot}/web-bad-link/SKILL.md: symlink escape`, 'web-bad-link')
+    seedErrDb.close()
     const bot = await bots.create({ name: 'Web Bot', about: '' })
 
     const png1x1 = Buffer.from(
@@ -1666,13 +1794,62 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     const listText = await listRes.text()
     expect(listText).not.toContain(extRoot)
     expect(listText).not.toContain(vanishingRoot)
+    expect(listText).not.toContain(outsideSecret)
     expect(listText).not.toContain(dataDir)
     const listJson = JSON.parse(listText) as {
       managed: Array<{ id: number }>
-      external: Array<{ id: string; relativePath: string }>
+      external: Array<{ id: string; relativePath: string; validationError: string | null }>
     }
     expect(listJson.managed).toHaveLength(1)
-    expect(listJson.external.length).toBeGreaterThanOrEqual(1)
+    expect(listJson.external.length).toBeGreaterThanOrEqual(2)
+    const badLinkDto = listJson.external.find((e) => e.relativePath === 'web-bad-link')!
+    expect(badLinkDto.validationError).toContain('symlink escape')
+    expect(badLinkDto.validationError).not.toContain(extRoot)
+
+    // Verify degraded-mode GET /api/skill-library scrubs local OS paths from degradedMessage too (Issue 4)!
+    const degradedDataDir = await makeTempDir('opengit-rw-degraded-dir-')
+    const degradedDbRaw = openSqliteConnection(path.join(degradedDataDir, 'bots.sqlite'))
+    degradedDbRaw.exec('PRAGMA user_version = 999;')
+    degradedDbRaw.close()
+    const degradedSvc = createBotsApi({
+      backend: createMinimalBackend(),
+      dataDir: () => degradedDataDir,
+      toolCatalog: new BotToolRegistry(),
+      defaultExternalSkillsDir: extRoot,
+      emitEvent: () => {},
+    })
+    closeables.push(() => degradedSvc.shutdown())
+    const degradedBus = createEventBus()
+    closeables.push(() => degradedBus.dispose())
+    const degradedServer = createRemoteWebServer({
+      dataDir: () => degradedDataDir,
+      bots: degradedSvc.api,
+      eventBus: degradedBus,
+      webDistDir,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+      getTheme: () => 'dark',
+      getProfileName: () => 'Degraded',
+    })
+    const degKey = await degradedServer.api.generateApiKey()
+    const degStarted = await degradedServer.start()
+    closeables.push(() => degradedServer.close())
+    const degLogin = await fetch(`${degStarted.url!}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({ apiKey: degKey.apiKey }),
+    })
+    const degCookie = degLogin.headers.get('set-cookie')!.split(';')[0]!
+    const degListRes = await fetch(`${degStarted.url!}/api/skill-library`, {
+      headers: { Cookie: degCookie, 'X-OpenGit-Remote': '1' },
+    })
+    expect(degListRes.status).toBe(200)
+    const degListText = await degListRes.text()
+    expect(degListText).not.toContain(degradedDataDir)
+    expect(degListText).not.toContain(extRoot)
+    const degListJson = JSON.parse(degListText) as { degraded: boolean; degradedMessage?: string | null }
+    expect(degListJson.degraded).toBe(true)
+    expect(degListJson.degradedMessage).toBeTruthy()
 
     // GET detail for managed & external must strip storedPath/folderPath/rootPath.
     const libDetRes = await fetch(`${baseUrl}/api/skill-library/skills/library/${lib.skill.id}`, {

@@ -696,6 +696,9 @@ export function SkillLibraryView({
       void loadDetail(mode.source, mode.id)
     } else if (mode.view === 'edit' && mode.skillId !== null) {
       void loadDetail('library', String(mode.skillId))
+    } else {
+      detailSeqRef.current += 1
+      setDetailLoading(false)
     }
   }, [mode, revision, loadDetail])
 

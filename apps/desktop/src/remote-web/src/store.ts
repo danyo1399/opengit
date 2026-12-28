@@ -697,17 +697,18 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         set({ connectionStatus: 'connected' })
         if (isReconnect) {
           // Mark cached lazy sub-views stale after a disconnect so reopening fetches fresh state.
-          set({
+          set((state) => ({
             attachmentsLoadedByBot: {},
             knowledgeLoadedByBot: {},
             skillInclusionsLoadedByBot: {},
             skillLibraryLoaded: false,
+            skillLibraryRevision: state.skillLibraryRevision + 1,
             pinsLoadedByBot: {},
             routinesLoadedByBot: {},
             workflowsLoadedByBot: {},
             workflowDetailsByKey: {},
             workflowRunDetailsByKey: {},
-          })
+          }))
           void get().hydrate()
           if (get().skillLibraryOpen) {
             void get().loadSkillLibrary({ force: true })
