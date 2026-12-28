@@ -321,6 +321,7 @@ import { logger } from './log'
 import { redact } from './logFile'
 import type { McpService } from './mcp'
 import type { EventPublisher } from './events'
+import { createLockService, type LockService } from './lockService'
 import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
 import { createQueuesService, type QueueConsumeContext, type QueueConsumerHandle, type QueuesService } from './queues'
 import { broadcast } from './rpc'
@@ -542,6 +543,8 @@ export interface CreateBotsApiOptions {
   maxDirectResponseReminders?: number
   /** Optional main-process event bus receiving bot domain facts (`bot.*`, `attachment.added`, `rule.changed`). */
   eventBus?: EventPublisher
+  /** Optional profile-scoped in-memory keyed lock service (falls back to an isolated instance when omitted). */
+  locks?: LockService
   /** Shared durable queues service (`opengit.sqlite`) backing the per-bot `bot.inbox` queue. */
   queues?: QueuesService
   /** Optional routine service accessor for routine API delegation, turn settlement, timezone sync, and cleanup. */
@@ -799,6 +802,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   clearPersistedAiExchanges: (botId?: string) => number
   /** Read-only live-session memory & lifecycle diagnostics (for tests and benchmarks). */
   getLiveSessionStats: () => BotsLiveSessionStats
+  /** Profile-scoped (or fallback) keyed lock service wired into this bots instance. */
+  locks: LockService
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   syncUserContext: (next: UserContextSettings) => Promise<void>
@@ -1079,6 +1084,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   let internalOpengitDb: SharedOpengitDb | null = null
   let internalQueues: QueuesService | null = null
   const ownsInboxQueues = !options.queues
+  const ownsLocks = !options.locks
+  const locks: LockService = options.locks ?? createLockService({ now })
 
   function getInboxQueues(): QueuesService {
     if (options.queues) return options.queues
@@ -12364,6 +12371,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         })),
       }
     },
+    locks,
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return
@@ -12503,6 +12511,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           // Ignore close errors.
         }
         internalOpengitDb = null
+      }
+      if (ownsLocks) {
+        try {
+          locks.dispose()
+        } catch {
+          // Ignore lock service disposal errors.
+        }
       }
       try {
         db?.close()

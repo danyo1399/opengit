@@ -60,6 +60,7 @@ import { recordActivity, recordActivityError, setActivityBroadcaster, setExtende
 import { recordDatabaseAlert, setDatabaseAlertBroadcaster } from './db/alerts'
 import { createSharedOpengitDb } from './db/opengitDb'
 import { attachRendererBridge, createEventBus, type EventBus } from './events'
+import { createLockService, type LockService } from './lockService'
 import { createQueuesService, type QueuesService } from './queues'
 import { createJobsService, NonRetryableJobError, type JobsService } from './jobs'
 import { createWorkflowsService, type WorkflowsService } from './workflows'
@@ -73,9 +74,12 @@ import { createDefaultUpdater, type UpdaterHandle } from './updater'
 import { logger } from './log'
 
 const log = logger('app')
+const lockLog = logger('locks')
 
 export interface ApiHandle {
   repos: RepoManager
+  /** Profile-scoped in-memory keyed lock service for main-process async critical sections. */
+  locks: LockService
   /** Typed main-process publish/subscribe event bus with optional durable topics. */
   events: EventBus
   /** Durable message queues service backed by `opengit.sqlite`. */
@@ -118,8 +122,13 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onAlert: (alert) => recordDatabaseAlert(alert),
   })
 
-  // Initialize the typed main-process event bus and its single explicit renderer bridge
-  // before feature services so every domain fact flows through the bus from startup onward.
+  // Initialize the profile-scoped keyed lock service and typed main-process event bus
+  // before feature services so every service shares one lifecycle and disposal boundary.
+  const locks = createLockService({
+    onLog: (level, message, context) => {
+      lockLog[level](message, context)
+    },
+  })
   const events = createEventBus({ sharedDb: sharedOpengitDb })
   const detachRendererBridge = attachRendererBridge(events, broadcast)
   setActivityBroadcaster((entry) => events.publish('activity.entry', { entry }))
@@ -564,6 +573,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
     initialUserContext: initialSettings.userContext,
+    locks,
     queues,
     mcp,
     getProfileIdentity,
@@ -812,6 +822,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   return {
     repos,
+    locks,
     events,
     queues,
     jobs,
@@ -846,6 +857,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       checkoutCache.clear()
       repos.close()
       detachRendererBridge()
+      locks.dispose()
       events.dispose()
       sharedOpengitDb.close()
     },
