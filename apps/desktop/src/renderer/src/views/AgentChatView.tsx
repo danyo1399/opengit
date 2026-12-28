@@ -60,6 +60,8 @@ import {
 import { ChatSessionsList } from '@renderer/components/chat/ChatSessionsList'
 import { ChatSessionSwitcher } from '@renderer/components/chat/ChatSessionSwitcher'
 import { cx } from '@renderer/util/cx'
+import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
+import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
 import { samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvents,
@@ -749,12 +751,17 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const openFile = useCallback((path: string) => store.getState().openView({ kind: 'file', path }), [store])
 
   const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const linkItems = consumeLinkContextMenuItems(event, createMarkdownLinkActions(openFile))
     const selected = window.getSelection()?.toString() ?? ''
     const messageEl = event.target instanceof Element ? event.target.closest('.og-chat__assistant, .og-chat__user') : null
     const messageText = messageEl instanceof HTMLElement ? messageEl.innerText.trim() : ''
-    if (!selected && !messageText) return
-    const items: MenuItem[] = [{ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) }]
-    if (messageText) items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
+    const messageItems: MenuItem[] = []
+    if (selected || messageText) {
+      messageItems.push({ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) })
+      if (messageText) messageItems.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
+    }
+    const items = combineLinkAndMessageMenuItems(linkItems, messageItems)
+    if (items.length === 0) return
     openContextMenu(event, items)
   }
 

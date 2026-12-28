@@ -45,6 +45,7 @@ import {
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
+import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
@@ -265,7 +266,11 @@ function ParticipantTranscriptDrawer({
                             source={item.text}
                             path=""
                             repoPath={homeDir}
-                            onOpenFile={(rel) => void api.app.openPath(joinPath(homeDir, rel))}
+                            onOpenFile={(rel) =>
+                              void api.app.openPath(joinPath(homeDir, rel)).catch((cause) => {
+                                toast('error', 'Could not open file', errorMessage(cause))
+                              })
+                            }
                             copyCodeBlocks
                           />
                         </div>
@@ -512,7 +517,11 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                   source={projectedText}
                   path=""
                   repoPath={bot.homeDir}
-                  onOpenFile={(rel) => void api.app.openPath(joinPath(bot.homeDir, rel))}
+                  onOpenFile={(rel) =>
+                    void api.app.openPath(joinPath(bot.homeDir, rel)).catch((cause) => {
+                      toast('error', 'Could not open file', errorMessage(cause))
+                    })
+                  }
                   copyCodeBlocks
                 />
               </div>

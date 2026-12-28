@@ -19,12 +19,17 @@ import { MermaidDiagram } from '@renderer/components/code/MermaidDiagram'
 import { api, errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
-import { dirName } from '@renderer/util/format'
 import { extractCodeBlockText, findCodeChild, hastClassName, isFencedCodeBlock, type HastNode } from '@renderer/util/markdownCode'
 import { extractFrontmatter } from '@renderer/util/markdownFrontmatter'
 import { remarkHtmlImages } from '@renderer/util/markdownImages'
+import { createMarkdownLinkActions, openMarkdownLinkContextMenu } from '@renderer/util/markdownLinkActions'
+import {
+  markdownUrlTransform,
+  openMarkdownLink,
+  resolveMarkdownImage,
+  resolveMarkdownLink,
+} from '@renderer/util/markdownLinks'
 import { isMermaidLanguage } from '@renderer/util/mermaidRender'
-import { joinPath, normalisePath } from '@renderer/util/paths'
 import './MarkdownView.css'
 
 /** True for the files that are Markdown, which are shown rendered. */
@@ -237,47 +242,29 @@ interface MarkdownViewProps {
   streaming?: boolean
 }
 
-/** Where a link or an image of the file points: the web, or a file of the repository by its path in it. */
-function targetOf(address: string | undefined, file: string, repoPath: string): { url: string; file: string } | null {
-  if (!address) return null
-  // Without a scheme it is a file: from the folder of the file, or from the root of the repository with a leading slash.
-  if (/^[a-z][a-z0-9+.-]*:/i.test(address) && !/^[a-z]:[\\/]/i.test(address)) return { url: address, file: '' }
-  const clean = address.split(/[?#]/)[0]
-  if (clean === '') return null
-  const folder = dirName(file)
-  const inside = normalisePath(clean.startsWith('/') || clean.startsWith('\\') ? clean.slice(1) : folder === '' ? clean : joinPath(folder, clean))
-  return { url: joinPath(repoPath, inside), file: inside }
-}
-
 /** Inline `<code>` element rendered inside prose paragraphs. */
 function MarkdownInlineCode({ children }: ComponentProps<'code'>) {
   return <code className="og-markdown__inline">{children}</code>
 }
 
-/** Link element opening repository files in-app and web URLs externally. */
+/** Link element opening repository files in-app, `file://` URLs via the OS, and web URLs in the browser. */
 function MarkdownLink({ href, children }: ComponentProps<'a'>) {
   const { path, repoPath, onOpenFile } = useContext(MarkdownEnvContext)
-  const target = targetOf(href, path, repoPath)
+  const target = resolveMarkdownLink(href, path, repoPath)
   if (!target) return <a>{children}</a>
-  // A file of the repository is shown where this one is; the rest goes to the browser.
-  return target.file === '' ? (
+  const actions = createMarkdownLinkActions(onOpenFile)
+  const renderedHref = target.kind === 'repo-file' ? `#${target.file}` : target.url
+  const title = target.kind === 'external' ? target.url : target.kind === 'file-url' ? target.localPath : target.file
+  return (
     <a
-      href={target.url}
-      title={target.url}
+      href={renderedHref}
+      title={title}
       onClick={(event) => {
         event.preventDefault()
-        void api.app.openExternal(target.url)
+        void openMarkdownLink(target, actions)
       }}
-    >
-      {children}
-    </a>
-  ) : (
-    <a
-      href={`#${target.file}`}
-      title={target.file}
-      onClick={(event) => {
-        event.preventDefault()
-        onOpenFile(target.file)
+      onContextMenu={(event) => {
+        openMarkdownLinkContextMenu(event, target, actions)
       }}
     >
       {children}
@@ -288,8 +275,7 @@ function MarkdownLink({ href, children }: ComponentProps<'a'>) {
 /** An image of the file: fetched through the app when it is a file of the repository. */
 function MarkdownImage({ src, alt, title, width }: ComponentProps<'img'>) {
   const { path: file, repoPath } = useContext(MarkdownEnvContext)
-  const target = useMemo(() => targetOf(src, file, repoPath), [src, file, repoPath])
-  const local = target !== null && target.file !== ''
+  const target = useMemo(() => resolveMarkdownImage(src, file, repoPath), [src, file, repoPath])
   const [state, setState] = useState<{ status: 'loading' } | { status: 'missing' } | { status: 'ready'; url: string }>({ status: 'loading' })
 
   useEffect(() => {
@@ -298,11 +284,7 @@ function MarkdownImage({ src, alt, title, width }: ComponentProps<'img'>) {
       setState({ status: 'missing' })
       return
     }
-    if (!local) {
-      if (!/^https?:/i.test(target.url)) {
-        setState({ status: 'missing' })
-        return
-      }
+    if (!target.local) {
       setState({ status: 'ready', url: target.url })
       return
     }
@@ -313,7 +295,7 @@ function MarkdownImage({ src, alt, title, width }: ComponentProps<'img'>) {
     return () => {
       cancelled = true
     }
-  }, [target, local])
+  }, [target])
 
   const name = alt || 'image'
   if (state.status === 'missing') {
@@ -348,7 +330,11 @@ export const MARKDOWN_COMPONENTS: Components = {
 /** Memoized markdown parse boundary keyed strictly on the Markdown body string. */
 const MarkdownBody = memo(function MarkdownBody({ body }: { body: string }) {
   return (
-    <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+    <ReactMarkdown
+      remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
+      urlTransform={markdownUrlTransform}
+    >
       {body}
     </ReactMarkdown>
   )

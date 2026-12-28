@@ -123,6 +123,8 @@ import {
   TranscriptActivity,
 } from '@renderer/components/chat/ChatTranscriptItems'
 import { cx } from '@renderer/util/cx'
+import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
+import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
 import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { BotAttachmentsView } from './BotAttachmentsView'
@@ -2377,16 +2379,21 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const handleOpenBotFile = useCallback(
     (rel: string) => {
-      void api.app.openPath(joinPath(bot.homeDir, rel))
+      void api.app.openPath(joinPath(bot.homeDir, rel)).catch((cause) => {
+        toast('error', 'Could not open file', errorMessage(cause))
+      })
     },
     [bot.homeDir],
   )
 
   const handleOpenAbsolutePath = useCallback((filePath: string) => {
-    void api.app.openPath(filePath)
+    void api.app.openPath(filePath).catch((cause) => {
+      toast('error', 'Could not open file', errorMessage(cause))
+    })
   }, [])
 
   const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const linkItems = consumeLinkContextMenuItems(event, createMarkdownLinkActions(handleOpenBotFile))
     const selected = window.getSelection()?.toString() ?? ''
     const rowEl = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-message-id]') : null
     const messageId = rowEl?.dataset.messageId ?? ''
@@ -2405,43 +2412,47 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         ((isUser && matchedItem.kind === 'user' && matchedItem.origin?.kind !== 'system') ||
           (isBot && matchedItem.kind === 'assistant' && !matchedItem.streaming && (matchedItem.text.trim() || matchedItem.error))),
     )
-    if (!selected && !messageText && !isPinnable) return
-    const items: MenuItem[] = [{ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) }]
-    if (messageText) {
-      items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
-      if ((isUser || isBot) && messageId) {
-        const botOrigin = matchedItem?.kind === 'user' && matchedItem.origin?.kind === 'bot' ? matchedItem.origin : null
-        items.push({
-          label: 'Quote message',
-          icon: <Reply />,
-          onSelect: () =>
-            handleQuote(
-              botOrigin
-                ? {
-                    messageId,
-                    author: 'bot',
-                    authorBotId: botOrigin.botId,
-                    authorBotName: botNameById.get(botOrigin.botId) ?? botOrigin.botName ?? botOrigin.botId,
-                    sourceBotId: bot.id,
-                    excerpt: makeQuoteExcerpt(messageText),
-                  }
-                : {
-                    messageId,
-                    author: isUser ? 'user' : 'bot',
-                    excerpt: makeQuoteExcerpt(messageText),
-                  },
-            ),
+    const messageItems: MenuItem[] = []
+    if (selected || messageText || isPinnable) {
+      messageItems.push({ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) })
+      if (messageText) {
+        messageItems.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
+        if ((isUser || isBot) && messageId) {
+          const botOrigin = matchedItem?.kind === 'user' && matchedItem.origin?.kind === 'bot' ? matchedItem.origin : null
+          messageItems.push({
+            label: 'Quote message',
+            icon: <Reply />,
+            onSelect: () =>
+              handleQuote(
+                botOrigin
+                  ? {
+                      messageId,
+                      author: 'bot',
+                      authorBotId: botOrigin.botId,
+                      authorBotName: botNameById.get(botOrigin.botId) ?? botOrigin.botName ?? botOrigin.botId,
+                      sourceBotId: bot.id,
+                      excerpt: makeQuoteExcerpt(messageText),
+                    }
+                  : {
+                      messageId,
+                      author: isUser ? 'user' : 'bot',
+                      excerpt: makeQuoteExcerpt(messageText),
+                    },
+              ),
+          })
+        }
+      }
+      if (isPinnable && numericId !== null) {
+        const currentlyPinned = pinByMessageId.has(numericId)
+        messageItems.push({
+          label: currentlyPinned ? 'Unpin message' : 'Pin message',
+          icon: currentlyPinned ? <PinOff /> : <Pin />,
+          onSelect: () => handleTogglePin(numericId, !currentlyPinned),
         })
       }
     }
-    if (isPinnable && numericId !== null) {
-      const currentlyPinned = pinByMessageId.has(numericId)
-      items.push({
-        label: currentlyPinned ? 'Unpin message' : 'Pin message',
-        icon: currentlyPinned ? <PinOff /> : <Pin />,
-        onSelect: () => handleTogglePin(numericId, !currentlyPinned),
-      })
-    }
+    const items = combineLinkAndMessageMenuItems(linkItems, messageItems)
+    if (items.length === 0) return
     openContextMenu(event, items)
   }
 

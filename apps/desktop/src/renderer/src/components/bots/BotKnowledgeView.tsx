@@ -42,7 +42,7 @@ import {
 } from '@shared/bots'
 import { api, errorMessage } from '@renderer/api/client'
 import { useBots } from '@renderer/state/botStore'
-import { openDropdown, type MenuItem } from '@renderer/state/uiStore'
+import { openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState } from '@renderer/ui/Misc'
@@ -664,7 +664,9 @@ export function BotKnowledgeView({
 
   const handleOpenBotFile = useCallback(
     (rel: string) => {
-      void api.app.openPath(joinPath(bot.homeDir, rel))
+      void api.app.openPath(joinPath(bot.homeDir, rel)).catch((cause) => {
+        toast('error', 'Could not open file', errorMessage(cause))
+      })
     },
     [bot.homeDir],
   )

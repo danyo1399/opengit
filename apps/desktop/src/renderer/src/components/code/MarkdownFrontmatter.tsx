@@ -3,9 +3,10 @@
  */
 import { useEffect, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react'
-import { api } from '@renderer/api/client'
 import { cx } from '@renderer/util/cx'
 import { isHttpUrl, isPlainRecord, isScalarArray, type ParsedFrontmatter } from '@renderer/util/markdownFrontmatter'
+import { createMarkdownLinkActions, openMarkdownLinkContextMenu } from '@renderer/util/markdownLinkActions'
+import { openMarkdownLink, type MarkdownLinkTarget } from '@renderer/util/markdownLinks'
 
 interface MarkdownFrontmatterProps {
   frontmatter: ParsedFrontmatter
@@ -16,13 +17,18 @@ const MAX_NESTED_DEPTH = 4
 
 function ExternalUrl({ url }: { url: string }) {
   const trimmed = url.trim()
+  const target: MarkdownLinkTarget = { kind: 'external', url: trimmed }
+  const actions = createMarkdownLinkActions()
   return (
     <a
       href={trimmed}
       title={trimmed}
       onClick={(event) => {
         event.preventDefault()
-        void api.app.openExternal(trimmed)
+        void openMarkdownLink(target, actions)
+      }}
+      onContextMenu={(event) => {
+        openMarkdownLinkContextMenu(event, target, actions)
       }}
     >
       {trimmed}

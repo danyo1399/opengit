@@ -101,13 +101,13 @@
   accent-color: var(--accent);
 }
 
-.og-markdown a {
+.og-markdown a[href] {
   color: var(--accent);
   text-decoration: none;
   cursor: pointer;
 }
 
-.og-markdown a:hover {
+.og-markdown a[href]:hover {
   text-decoration: underline;
 }
 
