@@ -1230,9 +1230,11 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
       },
       { timeout: 5_000 },
     )
-    // Manual control is still held because unsubmitted input remains; queued prompt has NOT interleaved!
+    // Manual control is still held because unsubmitted input remains; queued prompt has NOT interleaved
+    // and CLI session status accurately reflects `'manual'` rather than `'working'`.
     const midDetail = await svc.api.open(bot.id)
     expect(midDetail.bot.cliManualControl).toBe(true)
+    expect(midDetail.bot.cliSessionStatus).toBe('manual')
     expect(midDetail.bot.queuedCount).toBe(1)
 
     // Clearing via Ctrl-U + Esc releases manual control and drains the queued prompt!
@@ -1296,5 +1298,100 @@ describe('Persistent interactive CLI-backed bots (Issue #176)', () => {
     } finally {
       db.close()
     }
+  })
+
+  it('keeps terminal data seq strictly monotonically increasing across resetConversation() and model-edit PTY restarts', async () => {
+    const dir = await makeTempDir('opengit-cli-seq-monotonic-')
+    const binDir = await makeTempDir('opengit-fake-agy-seq-')
+    const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+    await fakeCli.setScript({
+      conversationId: 'agy-seq-conv-1',
+      turns: [
+        { response: 'Turn 1 before reset.' },
+        { response: 'Turn 2 after reset.' },
+        { response: 'Turn 3 after model restart.' },
+      ],
+    })
+
+    const receivedSeqs: Array<{ seq: number; data: string }> = []
+    const svc = createBotsApi({
+      backend: createMinimalPiBackend(),
+      dataDir: () => dir,
+      toolCatalog: new BotToolRegistry(),
+      antigravityCliBin: fakeCli.binPath,
+      cliBotTimings: FAST_TIMINGS,
+      emitEvent: () => undefined,
+      emitCliTerminalEvent: (channel, payload) => {
+        if (channel === 'bots:cli-terminal-data') {
+          const ev = payload as { botId: string; data: string; seq: number }
+          receivedSeqs.push({ seq: ev.seq, data: ev.data })
+        }
+      },
+    })
+    closeables.push(() => svc.shutdown())
+
+    const bot = await svc.api.create({
+      name: 'Seq Monotonic Bot',
+      about: '',
+      backend: 'cli-agent',
+      harnessId: 'antigravity',
+      cliModel: 'gemini-2.5-pro',
+    })
+
+    const snap1 = await svc.api.attachCliTerminal(bot.id, { attachmentId: 'seq-win-1' })
+    expect(snap1.scrollbackSeq).toBeGreaterThanOrEqual(0)
+    const seqBeforeTurn1 = snap1.scrollbackSeq
+
+    await svc.api.prompt(bot.id, 'First prompt before reset')
+    await vi.waitFor(
+      async () => {
+        const d = await svc.api.open(bot.id)
+        expect(d.bot.busy).toBe(false)
+        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 1 before reset'))).toBe(
+          true,
+        )
+      },
+      { timeout: 6_000 },
+    )
+    const maxSeqBeforeReset = Math.max(seqBeforeTurn1, ...receivedSeqs.map((e) => e.seq))
+    expect(maxSeqBeforeReset).toBeGreaterThan(0)
+    const countBeforeReset = receivedSeqs.length
+
+    // Reset conversation while terminal remains attached -> spawns a new PTY process;
+    // all new terminal output chunks MUST have strictly increasing seq > maxSeqBeforeReset!
+    await svc.api.resetCliConversation(bot.id)
+    await vi.waitFor(
+      () => {
+        expect(receivedSeqs.length).toBeGreaterThan(countBeforeReset)
+      },
+      { timeout: 5_000 },
+    )
+    const afterResetSeqs = receivedSeqs.slice(countBeforeReset).map((e) => e.seq)
+    expect(afterResetSeqs[0]).toBeGreaterThan(maxSeqBeforeReset)
+    for (let i = 1; i < afterResetSeqs.length; i++) {
+      expect(afterResetSeqs[i]).toBeGreaterThan(afterResetSeqs[i - 1])
+    }
+
+    // Model edit while idle & attached -> restarts PTY cleanly; seq continues strictly increasing!
+    const maxSeqBeforeModelRestart = receivedSeqs[receivedSeqs.length - 1].seq
+    const countBeforeModelRestart = receivedSeqs.length
+    await svc.api.update(bot.id, { cliModel: 'gemini-2.5-flash' })
+    await vi.waitFor(
+      () => {
+        expect(receivedSeqs.length).toBeGreaterThan(countBeforeModelRestart)
+      },
+      { timeout: 5_000 },
+    )
+    const afterModelRestartSeqs = receivedSeqs.slice(countBeforeModelRestart).map((e) => e.seq)
+    expect(afterModelRestartSeqs[0]).toBeGreaterThan(maxSeqBeforeModelRestart)
+    for (let i = 1; i < afterModelRestartSeqs.length; i++) {
+      expect(afterModelRestartSeqs[i]).toBeGreaterThan(afterModelRestartSeqs[i - 1])
+    }
+
+    // Verify full received sequence array is strictly increasing from start to finish.
+    for (let i = 1; i < receivedSeqs.length; i++) {
+      expect(receivedSeqs[i].seq).toBeGreaterThan(receivedSeqs[i - 1].seq)
+    }
+    await svc.api.detachCliTerminal(bot.id, 'seq-win-1')
   })
 })

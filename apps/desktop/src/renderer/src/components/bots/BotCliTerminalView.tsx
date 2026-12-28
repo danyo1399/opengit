@@ -153,6 +153,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
         : `cli-term-${Date.now()}-${Math.random().toString(36).slice(2)}`
     let snapshotApplied = false
     let lastWrittenSeq = 0
+    let activePid: number | null = null
     const pendingChunks: Array<{ seq: number; data: string }> = []
 
     const inputDisposable = terminal.onData((data) => {
@@ -176,6 +177,13 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
 
     const offState = window.opengit.on('bots:cli-terminal-state', (event) => {
       if (event.botId !== bot.id) return
+      if (snapshotApplied && event.live && event.pid !== null && activePid !== null && event.pid !== activePid) {
+        // Defense-in-depth if the underlying session handle is ever replaced with a fresh seq counter.
+        lastWrittenSeq = 0
+      }
+      if (event.pid !== null) {
+        activePid = event.pid
+      }
       setLive(event.live)
       setStatus(event.status)
       setManualControlActive(event.manualControlActive)
@@ -211,6 +219,7 @@ export function BotCliTerminalView({ bot, onBack, onCompact, onResetConversation
         setLogFilePath(snapshot.logFilePath)
         setConversationId(snapshot.conversationId)
         setPid(snapshot.pid)
+        activePid = snapshot.pid
         lastWrittenSeq = snapshot.scrollbackSeq
         let combinedPlain = snapshot.scrollback
         if (snapshot.scrollback) {

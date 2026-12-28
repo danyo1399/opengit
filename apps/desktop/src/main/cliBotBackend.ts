@@ -1144,6 +1144,7 @@ export async function createCliBotSessionHandle(
   const activeAttachmentIds = new Set<string>()
   const cancelledAttachmentIds = new Set<string>()
   let nextAttachmentSeq = 0
+  let terminalDataSeq = 0
   const isTerminalAttached = (): boolean => activeAttachmentIds.size > 0
   let manualControlActive = false
   let manualTurnActive = false
@@ -2075,8 +2076,9 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  function handlePtyChunk(chunk: string, seq: number): void {
+  function handlePtyChunk(chunk: string): void {
     if (disposed) return
+    const seq = ++terminalDataSeq
     if (isTerminalAttached()) {
       options.onTerminalData?.(chunk, seq)
     }
@@ -2383,7 +2385,7 @@ export async function createCliBotSessionHandle(
       }
 
       activePty = pty
-      pty.onData((data, seq) => handlePtyChunk(data, seq))
+      pty.onData((data) => handlePtyChunk(data))
       pty.onExit((info) => handlePtyExit(pty, info))
       emitTerminalState()
 
@@ -2919,6 +2921,8 @@ export async function createCliBotSessionHandle(
               }
             }, slashCommandSettleMs)
             manualSlashSettleTimer.unref?.()
+          } else if (!manualTurnActive && !manualCompactionActive) {
+            setStatus('manual')
           }
         }
         if (!disposed) {
@@ -3066,7 +3070,6 @@ export async function createCliBotSessionHandle(
       if (disposed) throw new Error('CLI bot session has been disposed.')
       const attachmentId = attachOpts?.attachmentId?.trim() || `cli-attach-${++nextAttachmentSeq}`
       if (cancelledAttachmentIds.delete(attachmentId)) {
-        const snap = activePty?.isLive() ? activePty.getScrollbackSnapshot() : { data: '', seq: 0 }
         return {
           botId: options.botId,
           attachmentId,
@@ -3077,8 +3080,8 @@ export async function createCliBotSessionHandle(
           logFilePath,
           conversationId,
           pid: activePty?.isLive() ? activePty.pid : null,
-          scrollback: snap.data,
-          scrollbackSeq: snap.seq,
+          scrollback: activePty?.isLive() ? activePty.getScrollback() : '',
+          scrollbackSeq: terminalDataSeq,
           cols: activePty?.cols ?? ptyCols,
           rows: activePty?.rows ?? ptyRows,
         }
@@ -3089,7 +3092,6 @@ export async function createCliBotSessionHandle(
         if (cancelledAttachmentIds.delete(attachmentId) || !activeAttachmentIds.has(attachmentId) || disposed) {
           activeAttachmentIds.delete(attachmentId)
           emitTerminalState()
-          const snap = pty.getScrollbackSnapshot()
           return {
             botId: options.botId,
             attachmentId,
@@ -3100,13 +3102,12 @@ export async function createCliBotSessionHandle(
             logFilePath,
             conversationId,
             pid: pty.isLive() ? pty.pid : null,
-            scrollback: snap.data,
-            scrollbackSeq: snap.seq,
+            scrollback: pty.getScrollback(),
+            scrollbackSeq: terminalDataSeq,
             cols: pty.cols,
             rows: pty.rows,
           }
         }
-        const snap = pty.getScrollbackSnapshot()
         return {
           botId: options.botId,
           attachmentId,
@@ -3117,8 +3118,8 @@ export async function createCliBotSessionHandle(
           logFilePath,
           conversationId,
           pid: pty.isLive() ? pty.pid : null,
-          scrollback: snap.data,
-          scrollbackSeq: snap.seq,
+          scrollback: pty.getScrollback(),
+          scrollbackSeq: terminalDataSeq,
           cols: pty.cols,
           rows: pty.rows,
         }
