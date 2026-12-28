@@ -1436,7 +1436,21 @@ export function serializeBotSettingsJson(settings: BotSettings): string {
 }
 
 /**
+ * Whether an inbound message or turn origin represents interactive user or bot activity
+ * that should reset a bot's dedicated idle-compaction anchor.
+ *
+ * Automated system-origin wakes (routines, background-job completions, CLI-agent watch
+ * notifications, channel-settle wakes, and other `kind: 'system'` origins) must not
+ * reset the anchor so they cannot starve idle compaction.
+ */
+export function resetsIdleCompactionAnchor(origin?: MessageOrigin | null): boolean {
+  return origin?.kind !== 'system'
+}
+
+/**
  * Evaluate whether an idle bot session should be compacted before resuming (or proactively).
+ * Callers should pass the per-bot dedicated idle-compaction anchor in `lastActivityAt`
+ * rather than UI message activity timestamps.
  * Purely local and deterministic so short-idle cache hits and small transcripts are preserved.
  */
 export function evaluateResumeCompaction(input: ResumeCompactionCheckInput): ResumeCompactionDecision {

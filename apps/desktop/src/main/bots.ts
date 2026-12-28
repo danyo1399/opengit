@@ -118,6 +118,7 @@ import {
   parseMessageOrigin,
   parseMessageQuote,
   pickNextBotAvatarDefaults,
+  resetsIdleCompactionAnchor,
   prependOlderTranscriptItems,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
@@ -372,8 +373,10 @@ interface LiveBotSession {
   rowIdByItem: WeakMap<AgentTranscriptItem, number>
   /** Tools permanently allowed for this bot (hydrated from `bot_tool_approvals` and updated on "always"). */
   alwaysAllowed: Set<string>
-  /** Last activity timestamp (epoch ms) for idle-threshold evaluation. */
+  /** Last activity timestamp (epoch ms) for UI/diagnostics and disposal fallback. */
   lastActivityAt: number | null
+  /** Dedicated per-bot idle-compaction anchor (epoch ms), reset only on user/bot activity and successful compaction. */
+  idleCompactionAnchorAt: number | null
   /** Last access timestamp (epoch ms) for LRU live-session eviction. */
   lastAccessedAt: number
   /** Timestamp (epoch ms) when this live session entered idle state, or `null` while busy/compacting. */
@@ -420,10 +423,8 @@ interface LiveBotSession {
   hasPendingCompactionStart: boolean
   /** True once a terminal compaction notice has been emitted for the current compaction run. */
   compactionTerminalEmitted: boolean
-  /** `lastActivityAt` value for which resume compaction was already attempted (prevents retry loops on failed compaction). */
-  resumeCompactionAttemptedAt: number | null
-  /** `lastActivityAt` value for which proactive idle compaction was already attempted (prevents retry loops / disposal deadlock). */
-  proactiveCompactionAttemptedAt: number | null
+  /** Terminal outcome observed via compaction notices for the current compaction run. */
+  compactionTerminalOutcome: 'none' | 'succeeded' | 'failed' | 'cancelled'
   /** Deferred shell tool update queued while a turn or compaction is active. */
   pendingShellTool: AiWindowsShellTool | null
   /** Deferred MCP extension reload queued while a turn or compaction is active. */
@@ -441,6 +442,7 @@ export interface LiveBotSessionDiagnostic {
   busy: boolean
   compacting: boolean
   lastActivityAt: number | null
+  idleCompactionAnchorAt: number | null
   lastAccessedAt: number
   idleSinceAt: number | null
 }
@@ -687,7 +689,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   let userContext: UserContextSettings = normalizeUserContextSettings(options.initialUserContext)
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
-  const now = options.now ?? Date.now
+  const now = options.now ?? (() => Date.now())
   const dispatchAppEvent: <
     K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
   >(
@@ -789,6 +791,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const approvals = new Map<string, PendingBotApproval>()
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const idleDisposeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Anchor timestamp (epoch ms) for which automatic idle/resume compaction was already attempted per bot. */
+  const compactionAttemptedAnchorByBot = new Map<string, number>()
   const activeExtractions = new Map<string, AbortController>()
   const agentsMdLocks = new Map<string, Promise<void>>()
   const mediaRegistry = new BotMediaRegistry()
@@ -2235,6 +2239,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     clearIdleDisposeTimer(botId)
   }
 
+  function isIdleCompactionAttemptedForAnchor(botId: string, anchorAt: number | null): boolean {
+    if (anchorAt === null || !Number.isFinite(anchorAt)) return false
+    return compactionAttemptedAnchorByBot.get(botId) === anchorAt
+  }
+
+  function markIdleCompactionAttempted(botId: string, anchorAt: number | null): void {
+    if (anchorAt === null || !Number.isFinite(anchorAt)) return
+    compactionAttemptedAnchorByBot.set(botId, anchorAt)
+  }
+
+  function recordIdleCompactionAnchor(session: LiveBotSession, anchorAt: number): void {
+    const normalized = Math.floor(anchorAt)
+    session.idleCompactionAnchorAt = normalized
+    compactionAttemptedAnchorByBot.delete(session.botId)
+    tryEnsureDb()?.setIdleCompactionAnchor(session.botId, normalized)
+  }
+
+  function compactionOutcomeFailedOrCancelled(session: LiveBotSession): boolean {
+    return session.compactionTerminalOutcome === 'failed' || session.compactionTerminalOutcome === 'cancelled'
+  }
+
   function stableItemKey(item: AgentTranscriptItem): string | null {
     switch (item.kind) {
       case 'user':
@@ -2392,16 +2417,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session: LiveBotSession,
   ): boolean {
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return false
-    if (!session.handle.compact || !session.handle.model) return false
-    const lastActivityAt = session.lastActivityAt ?? record?.lastMessageAt ?? null
-    if (lastActivityAt === null) return false
-    if (session.proactiveCompactionAttemptedAt !== null && session.proactiveCompactionAttemptedAt === lastActivityAt) {
+    if (record?.backend === 'cli-agent' || !session.handle.compact || !session.handle.model) return false
+    const anchorAt = session.idleCompactionAnchorAt ?? record?.idleCompactionAnchorAt ?? null
+    if (anchorAt === null) return false
+    if (isIdleCompactionAttemptedForAnchor(session.botId, anchorAt)) {
       return false
     }
     const stats = session.handle.getContextStats?.()
     const decision = evaluateResumeCompaction({
-      now: Math.max(now(), lastActivityAt + botsSettings.resumeCompactIdleMs),
-      lastActivityAt,
+      now: Math.max(now(), anchorAt + botsSettings.resumeCompactIdleMs),
+      lastActivityAt: anchorAt,
       idleThresholdMs: botsSettings.resumeCompactIdleMs,
       estimatedTokens: stats?.estimatedTokens ?? 0,
       minTokens: botsSettings.resumeCompactMinTokens,
@@ -3315,7 +3340,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
-      const failedOrigin = session.activeOrigin
+      const failedOrigin = session.activeOrigin ?? entry.item.origin
       const failedLineage = session.activeLineage
       const errorText = error instanceof Error ? error.message : String(error)
       if (botsSettings.recordAiMetrics && failedLineage) {
@@ -3368,7 +3393,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
       emit(session, { type: 'notice', tone: 'error', text: errorText })
-      emit(session, { type: 'settled', aborted: false })
+      emit(session, { type: 'settled', aborted: false }, { settledOrigin: failedOrigin })
       if (failedOrigin?.kind === 'system' && failedOrigin.source === 'routine' && failedOrigin.runId) {
         options.getRoutineService?.()?.onRoutineTurnSettled(failedOrigin.runId, {
           aborted: false,
@@ -3486,7 +3511,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     blockedBots.delete(botId)
     clearAllIdleTimers(botId)
-    const dbLastMessageAt = record.lastMessageAt
+    const dbIdleCompactionAnchorAt = record.idleCompactionAnchorAt
     let live: LiveBotSession
     try {
       live = await ensureLiveSession(botId)
@@ -3531,14 +3556,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const latestRecord = store.getBot(botId) ?? record
-    const lastActivityAt = live.lastActivityAt ?? dbLastMessageAt
-    const alreadyAttemptedResumeCompact =
-      live.resumeCompactionAttemptedAt !== null &&
-      live.resumeCompactionAttemptedAt === (lastActivityAt ?? -1)
+    const anchorAt = live.idleCompactionAnchorAt ?? latestRecord.idleCompactionAnchorAt ?? dbIdleCompactionAnchorAt
+    const alreadyAttemptedResumeCompact = isIdleCompactionAttemptedForAnchor(botId, anchorAt)
     const stats = live.handle.getContextStats?.()
     const resumeDecision = evaluateResumeCompaction({
       now: now(),
-      lastActivityAt,
+      lastActivityAt: anchorAt,
       idleThresholdMs: botsSettings.resumeCompactIdleMs,
       estimatedTokens: stats?.estimatedTokens ?? 0,
       minTokens: botsSettings.resumeCompactMinTokens,
@@ -3548,12 +3571,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (
       !dispatchOptions?.skipResumeCompaction &&
+      latestRecord.backend !== 'cli-agent' &&
       !alreadyAttemptedResumeCompact &&
       resumeDecision.shouldCompact &&
       live.handle.compact
     ) {
       live.compacting = true
-      live.resumeCompactionAttemptedAt = lastActivityAt ?? -1
+      markIdleCompactionAttempted(botId, anchorAt)
       const scheduledRunToken = live.runToken
       const cleanItem: BotInboxItem = { ...item, steering: false, blockedReason: null }
       releaseClaimWithoutPenalty({ payload: cleanItem })
@@ -5529,6 +5553,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       greeted: false,
       lastMessage: null,
       lastMessageAt: null,
+      idleCompactionAnchorAt: null,
       unread: 0,
       pinned: false,
       avatarKind: 'emoji',
@@ -5787,21 +5812,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   async function runIdleCompaction(session: LiveBotSession, reason: 'resume' | 'proactive'): Promise<void> {
     clearAllIdleTimers(session.botId)
     if (closed || session.disposed || !session.handle.compact) return
+    const record = tryEnsureDb()?.getBot(session.botId) ?? null
+    if (record?.backend === 'cli-agent') return
     const startToken = session.runToken
+    const anchorAt = session.idleCompactionAnchorAt ?? record?.idleCompactionAnchorAt ?? null
     session.compacting = true
     session.idleSinceAt = null
     session.lastAccessedAt = now()
     session.hasPendingCompactionStart = false
     session.compactionTerminalEmitted = false
-    if (reason === 'resume') {
-      session.resumeCompactionAttemptedAt = session.lastActivityAt ?? -1
-    } else if (reason === 'proactive') {
-      session.proactiveCompactionAttemptedAt = session.lastActivityAt ?? -1
-    }
+    session.compactionTerminalOutcome = 'none'
+    markIdleCompactionAttempted(session.botId, anchorAt)
     broadcastList()
     try {
       await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      if (
+        !closed &&
+        !session.disposed &&
+        session.runToken === startToken &&
+        !compactionOutcomeFailedOrCancelled(session)
+      ) {
+        recordIdleCompactionAnchor(session, now())
+      }
     } catch (error: unknown) {
       if (!closed && !session.disposed) {
         if (session.runToken === startToken) {
@@ -5851,12 +5884,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function armIdleTimer(botId: string, record: BotRecord, session: LiveBotSession): void {
     clearIdleTimer(botId)
     if (closed || session.disposed) return
+    if (record.backend === 'cli-agent' || !session.handle.compact) return
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
     if (session.transcript.busy || session.compacting || session.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
-    const lastActivityAt = session.lastActivityAt ?? record.lastMessageAt
-    if (lastActivityAt === null) return
+    const anchorAt = session.idleCompactionAnchorAt ?? record.idleCompactionAnchorAt
+    if (anchorAt === null) return
+    if (isIdleCompactionAttemptedForAnchor(botId, anchorAt)) return
 
-    const remainingMs = Math.max(0, lastActivityAt + botsSettings.resumeCompactIdleMs - now())
+    const remainingMs = Math.max(0, anchorAt + botsSettings.resumeCompactIdleMs - now())
     const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS)
     const timer = setTimeout(() => {
       idleTimers.delete(botId)
@@ -5865,11 +5900,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!live || live !== session || live.disposed) return
       if (live.transcript.busy || live.compacting || live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
       const current = ensureDb().getBot(botId)
-      if (!current || !botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
+      if (
+        !current ||
+        current.backend === 'cli-agent' ||
+        !botsSettings.proactiveIdleCompact ||
+        botsSettings.resumeCompactIdleMs <= 0
+      ) {
+        return
+      }
 
-      const latestActivity = live.lastActivityAt ?? current.lastMessageAt
-      if (latestActivity === null) return
-      const stillRemaining = latestActivity + botsSettings.resumeCompactIdleMs - now()
+      const latestAnchor = live.idleCompactionAnchorAt ?? current.idleCompactionAnchorAt
+      if (latestAnchor === null) return
+      if (isIdleCompactionAttemptedForAnchor(botId, latestAnchor)) {
+        armIdleDisposeTimer(botId, live)
+        return
+      }
+      const stillRemaining = latestAnchor + botsSettings.resumeCompactIdleMs - now()
       if (stillRemaining > 5) {
         armIdleTimer(botId, current, live)
         return
@@ -5877,8 +5923,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!live.handle.compact || !live.handle.model) return
       const stats = live.handle.getContextStats?.()
       const decision = evaluateResumeCompaction({
-        now: Math.max(now(), latestActivity + botsSettings.resumeCompactIdleMs),
-        lastActivityAt: latestActivity,
+        now: Math.max(now(), latestAnchor + botsSettings.resumeCompactIdleMs),
+        lastActivityAt: latestAnchor,
         idleThresholdMs: botsSettings.resumeCompactIdleMs,
         estimatedTokens: stats?.estimatedTokens ?? 0,
         minTokens: botsSettings.resumeCompactMinTokens,
@@ -5927,7 +5973,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function emit(
     session: LiveBotSession,
     event: AgentChatEvent,
-    emitOptions?: { reservedMessageId?: number },
+    emitOptions?: { reservedMessageId?: number; settledOrigin?: MessageOrigin },
   ): string | undefined {
     if (session.disposed || closed) return undefined
     const at = event.at ?? now()
@@ -5967,8 +6013,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.lastActivityAt = at
       session.lastAccessedAt = at
       session.idleSinceAt = null
-      session.resumeCompactionAttemptedAt = null
-      session.proactiveCompactionAttemptedAt = null
+      const shouldResetAnchor = resetsIdleCompactionAnchor(stamped.origin)
+      const shouldSeedAnchor = !shouldResetAnchor && session.idleCompactionAnchorAt === null
+      let nextAnchorAt: number | undefined
+      if (shouldResetAnchor) {
+        session.idleCompactionAnchorAt = at
+        compactionAttemptedAnchorByBot.delete(session.botId)
+        nextAnchorAt = at
+      } else if (shouldSeedAnchor) {
+        session.idleCompactionAnchorAt = at
+        nextAnchorAt = at
+      }
       const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
       const isRoutineTrigger = stamped.origin?.kind === 'system' && stamped.origin.source === 'routine'
       const userTextPreview = stamped.text.trim() || formatAttachmentSummaryPreview(stamped.attachments)
@@ -5982,6 +6037,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       store.updateBot(session.botId, {
         ...(preview ? { lastMessage: preview } : {}),
         ...(isRoutineTrigger ? {} : { lastMessageAt: at }),
+        ...(nextAnchorAt !== undefined ? { idleCompactionAnchorAt: nextAnchorAt } : {}),
         ...(!isExternalOrigin ? { unread: 0 } : {}),
         updatedAt: at,
       })
@@ -6027,18 +6083,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (item.error?.trim()) {
           session.activeTurnError = item.error.trim()
         }
+        const shouldResetAnchor = resetsIdleCompactionAnchor(session.activeOrigin)
         if (preview) {
           store.updateBot(session.botId, {
             lastMessage: preview,
             lastMessageAt: at,
+            ...(shouldResetAnchor ? { idleCompactionAnchorAt: at } : {}),
             updatedAt: at,
           })
+        } else if (shouldResetAnchor) {
+          store.setIdleCompactionAnchor(session.botId, at)
         }
+        if (shouldResetAnchor) {
+          session.idleCompactionAnchorAt = at
+          compactionAttemptedAnchorByBot.delete(session.botId)
+        }
+      } else if (resetsIdleCompactionAnchor(session.activeOrigin)) {
+        session.idleCompactionAnchorAt = at
+        compactionAttemptedAnchorByBot.delete(session.botId)
+        store.setIdleCompactionAnchor(session.botId, at)
       }
       session.lastActivityAt = at
       session.lastAccessedAt = at
-      session.resumeCompactionAttemptedAt = null
-      session.proactiveCompactionAttemptedAt = null
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
         trimLiveTranscriptWindow(session, { allowDuringTurn: true })
@@ -6154,9 +6220,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'notice') {
       if (isCompactionStartNotice(stamped)) {
         session.hasPendingCompactionStart = true
+        session.compactionTerminalOutcome = 'none'
       } else if (isTerminalCompactionNotice(stamped)) {
         session.hasPendingCompactionStart = false
         session.compactionTerminalEmitted = true
+        const trimmed = stamped.text.trim()
+        if (stamped.tone === 'error' || trimmed.startsWith('Compaction failed')) {
+          session.compactionTerminalOutcome = 'failed'
+        } else if (trimmed === 'Compaction cancelled.') {
+          session.compactionTerminalOutcome = 'cancelled'
+        } else {
+          session.compactionTerminalOutcome = 'succeeded'
+          if (!session.compacting) {
+            recordIdleCompactionAnchor(session, at)
+          }
+        }
       }
       if (stamped.tone === 'error' && stamped.text.trim() && !session.activeTurnError) {
         session.activeTurnError = stamped.text.trim()
@@ -6279,14 +6357,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.idleSinceAt = at
       session.activeTurnStartRowId = null
       session.activeTurnUserMessageId = null
-      session.resumeCompactionAttemptedAt = null
-      session.proactiveCompactionAttemptedAt = null
+      const settledOrigin =
+        emitOptions && 'settledOrigin' in emitOptions ? emitOptions.settledOrigin : session.activeOrigin
+      const shouldResetAnchor = resetsIdleCompactionAnchor(settledOrigin)
+      const shouldSeedAnchor = !shouldResetAnchor && session.idleCompactionAnchorAt === null
+      let nextAnchorAt: number | undefined
+      if (shouldResetAnchor) {
+        session.idleCompactionAnchorAt = at
+        compactionAttemptedAnchorByBot.delete(session.botId)
+        nextAnchorAt = at
+      } else if (shouldSeedAnchor) {
+        session.idleCompactionAnchorAt = at
+        nextAnchorAt = at
+      }
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       const preview = latestMessagePreview(session.transcript.items, at)
       const record = store.getBot(session.botId)
       if (record) {
         store.updateBot(session.botId, {
           ...(preview ? { lastMessage: preview.text, lastMessageAt: preview.at } : { lastMessageAt: at }),
+          ...(nextAnchorAt !== undefined ? { idleCompactionAnchorAt: nextAnchorAt } : {}),
           ...(!stamped.aborted ? { unread: record.unread + 1 } : {}),
           updatedAt: at,
         })
@@ -6490,7 +6580,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.pendingImageDescriptions.length = 0
         rollbackStagedAttachments(session)
         clearQueuedPrompts(session.botId, { manualAbort: wasManualAbort, session })
-        emit(session, event)
+        emit(session, event, { settledOrigin })
         notifyRoutineSettled()
         applyPendingMcpReload(session)
         const record = ensureDb().getBot(session.botId)
@@ -6593,7 +6683,29 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       // Check durable `bot.inbox` for the next ready FIFO item for this bot so consecutive turns
       // drain seamlessly without emitting a premature `settled` event in between.
-      if (!dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
+      // When an automated system turn finishes and lazy resume compaction is now due for the
+      // preserved anchor, skip the fast-path shortcut so `settled` emits cleanly and the durable
+      // inbox consumer compacts before dispatching the next queued prompt.
+      const preNextRecord = tryEnsureDb()?.getBot(session.botId) ?? null
+      const preNextAnchorAt = session.idleCompactionAnchorAt ?? preNextRecord?.idleCompactionAnchorAt ?? null
+      const preNextStats = !resetsIdleCompactionAnchor(settledOrigin) ? session.handle.getContextStats?.() : undefined
+      const resumeDueBeforeNextTurn =
+        !resetsIdleCompactionAnchor(settledOrigin) &&
+        preNextRecord !== null &&
+        preNextRecord.backend !== 'cli-agent' &&
+        Boolean(session.handle.compact) &&
+        !isIdleCompactionAttemptedForAnchor(session.botId, preNextAnchorAt) &&
+        evaluateResumeCompaction({
+          now: now(),
+          lastActivityAt: preNextAnchorAt,
+          idleThresholdMs: botsSettings.resumeCompactIdleMs,
+          estimatedTokens: preNextStats?.estimatedTokens ?? 0,
+          minTokens: botsSettings.resumeCompactMinTokens,
+          alreadyCompacted: preNextStats?.alreadyCompacted ?? false,
+          hasHistory: preNextStats?.hasHistory ?? false,
+        }).shouldCompact
+
+      if (!resumeDueBeforeNextTurn && !dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
         const nextClaimed = claimReadyHeadForBot(session.botId, 'bot-next-turn')
         if (nextClaimed && isBotInboxItem(nextClaimed.payload)) {
           notifyRoutineSettled()
@@ -6623,14 +6735,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   }
                   if (isInboxItemAlreadyDispatched(session.botId, nextClaimed.id, store)) {
                     inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
-                    emit(session, event)
+                    emit(session, event, { settledOrigin })
                     return
                   }
                   if (nextClaimed.payload.kind === 'routine' && nextClaimed.payload.routine?.runId) {
                     const run = store.getRoutineRun(nextClaimed.payload.routine.runId)
                     if (!run || run.status !== 'running' || !store.getRoutine(nextClaimed.payload.routine.routineId)) {
                       inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
-                      emit(session, event)
+                      emit(session, event, { settledOrigin })
                       return
                     }
                   }
@@ -6672,7 +6784,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                     // Ignore.
                   }
                   if (!session.disposed && !closed && !deletingBots.has(session.botId)) {
-                    emit(session, event)
+                    emit(session, event, { settledOrigin })
                   }
                 } finally {
                   currentlyDispatchingInboxIds.delete(nextClaimed.id)
@@ -6694,7 +6806,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           )
         }
       }
-      emit(session, event)
+      emit(session, event, { settledOrigin })
       notifyRoutineSettled()
       applyPendingMcpReload(session)
       const record =
@@ -6783,6 +6895,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         armIdleTimer(session.botId, record, session)
       }
       if (!closed && !session.disposed && !deletingBots.has(session.botId)) {
+        if (getDurableQueuedCount(session.botId) > 0) {
+          inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+        }
         armIdleDisposeTimer(session.botId, session)
         evictLruIdleLiveSessions()
       }
@@ -7307,7 +7422,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       rowIdByKey,
       rowIdByItem,
       alwaysAllowed,
-      lastActivityAt: record.lastMessageAt,
+      lastActivityAt: latestRecord.lastMessageAt,
+      idleCompactionAnchorAt: latestRecord.idleCompactionAnchorAt,
       lastAccessedAt: createdAtNow,
       idleSinceAt: createdAtNow,
       activeOrigin: undefined,
@@ -7331,8 +7447,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       compacting: false,
       hasPendingCompactionStart: false,
       compactionTerminalEmitted: false,
-      resumeCompactionAttemptedAt: null,
-      proactiveCompactionAttemptedAt: null,
+      compactionTerminalOutcome: 'none',
       pendingShellTool: null,
       pendingMcpReload: false,
       assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
@@ -8197,6 +8312,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (closed || !db) return
           await fs.rm(homeDir, { recursive: true, force: true })
           if (!closed && db) store.deleteBot(botId)
+          compactionAttemptedAnchorByBot.delete(botId)
         })
 
         // Deleting an individual sub-bot appends `bot.left` to its owner's channel while retaining channel history.
@@ -8667,7 +8783,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             // Best-effort metric persistence.
           }
         }
-        emit(live, { type: 'settled', aborted: true })
+        emit(live, { type: 'settled', aborted: true }, { settledOrigin: activeOrigin })
         if (activeOrigin?.kind === 'system' && activeOrigin.source === 'routine' && activeOrigin.runId) {
           options.getRoutineService?.()?.onRoutineTurnSettled(activeOrigin.runId, {
             aborted: true,
@@ -8728,10 +8844,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       live.lastAccessedAt = now()
       live.hasPendingCompactionStart = false
       live.compactionTerminalEmitted = false
+      live.compactionTerminalOutcome = 'none'
       broadcastList()
       try {
         const result = await live.handle.compact(customInstructions)
         syncPiSessionFile(botId, homeDir, live.handle)
+        if (
+          !closed &&
+          !live.disposed &&
+          live.runToken === startToken &&
+          !compactionOutcomeFailedOrCancelled(live)
+        ) {
+          recordIdleCompactionAnchor(live, now())
+        }
         return result
       } catch (error: unknown) {
         if (!closed && !live.disposed && !live.compactionTerminalEmitted) {
@@ -9842,6 +9967,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           busy: s.transcript.busy,
           compacting: s.compacting,
           lastActivityAt: s.lastActivityAt,
+          idleCompactionAnchorAt: s.idleCompactionAnchorAt,
           lastAccessedAt: s.lastAccessedAt,
           idleSinceAt: s.idleSinceAt,
         })),
@@ -9930,6 +10056,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       idleTimers.clear()
       for (const timer of idleDisposeTimers.values()) clearTimeout(timer)
       idleDisposeTimers.clear()
+      compactionAttemptedAnchorByBot.clear()
       for (const controller of activeExtractions.values()) controller.abort()
       activeExtractions.clear()
       for (const pending of [...approvals.values()]) pending.resolve('deny')

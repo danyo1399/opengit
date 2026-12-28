@@ -163,6 +163,8 @@ export interface BotRecord {
   greeted: boolean
   lastMessage: string | null
   lastMessageAt: number | null
+  /** Dedicated per-bot idle-compaction anchor (epoch ms), reset only on user/bot activity and successful compaction. */
+  idleCompactionAnchorAt: number | null
   unread: number
   pinned: boolean
   avatarKind: BotAvatarKind
@@ -338,7 +340,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 25
+export const BOTS_SCHEMA_VERSION = 26
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -519,6 +521,10 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     greeted: Number(row.greeted ?? 0) !== 0,
     lastMessage: typeof row.last_message === 'string' ? row.last_message : null,
     lastMessageAt: row.last_message_at === null || row.last_message_at === undefined ? null : Number(row.last_message_at),
+    idleCompactionAnchorAt:
+      row.idle_compaction_anchor_at === null || row.idle_compaction_anchor_at === undefined
+        ? null
+        : Number(row.idle_compaction_anchor_at),
     unread: Math.max(0, Number(row.unread ?? 0) || 0),
     pinned: Number(row.pinned ?? 0) !== 0,
     avatarKind: avatar.avatarKind,
@@ -1036,6 +1042,7 @@ export interface BotsDb {
       | 'cliReasoningEffort'
       | 'cliSessionId'
       | 'cliLaunchConfig'
+      | 'idleCompactionAnchorAt'
     > & {
       parentBotId?: string | null
       groupId?: string | null
@@ -1051,6 +1058,7 @@ export interface BotsDb {
       cliReasoningEffort?: string | null
       cliSessionId?: string | null
       cliLaunchConfig?: CliBotLaunchConfigSnapshot | null
+      idleCompactionAnchorAt?: number | null
     },
   ): void
   updateBot(
@@ -1070,6 +1078,7 @@ export interface BotsDb {
       greeted?: boolean
       lastMessage?: string | null
       lastMessageAt?: number | null
+      idleCompactionAnchorAt?: number | null
       unread?: number
       avatarKind?: BotAvatarKind
       avatarColor?: BotAvatarColorId
@@ -1078,6 +1087,8 @@ export interface BotsDb {
       updatedAt: number
     },
   ): BotRecord | null
+  /** Persist only `idle_compaction_anchor_at` without touching UI message timestamps or ordering. */
+  setIdleCompactionAnchor(id: string, anchorAt: number | null): boolean
   setBotPinned(id: string, pinned: boolean, now?: number): BotRecord | null
   listGroups(): BotGroup[]
   getGroup(id: string): BotGroup | null
@@ -2538,6 +2549,18 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       db.exec("UPDATE bots SET backend = 'pi' WHERE backend IS NULL OR backend = '';")
     },
   },
+  {
+    version: 26,
+    description: 'Add persisted idle_compaction_anchor_at column to bots and backfill from last_message_at',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'idle_compaction_anchor_at')) {
+        db.exec('ALTER TABLE bots ADD COLUMN idle_compaction_anchor_at INTEGER;')
+      }
+      db.exec(
+        'UPDATE bots SET idle_compaction_anchor_at = last_message_at WHERE idle_compaction_anchor_at IS NULL AND last_message_at IS NOT NULL;',
+      )
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -2722,9 +2745,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       id, name, parent_bot_id, group_id, created_at, updated_at, about,
       backend, cli_harness_id, cli_model, cli_reasoning_effort, cli_session_id, cli_launch_config,
       model, reasoning_effort,
-      settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
+      settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, idle_compaction_anchor_at, unread, pinned,
       avatar_kind, avatar_color, avatar_emoji, avatar_image_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -2743,6 +2766,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       greeted = ?,
       last_message = ?,
       last_message_at = ?,
+      idle_compaction_anchor_at = ?,
       unread = ?,
       avatar_kind = ?,
       avatar_color = ?,
@@ -2750,6 +2774,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       avatar_image_version = ?
     WHERE id = ?
   `)
+  const stmtSetIdleCompactionAnchor = db.prepare('UPDATE bots SET idle_compaction_anchor_at = ? WHERE id = ?')
   const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
   const stmtSetBotGroup = db.prepare('UPDATE bots SET group_id = ? WHERE id = ?')
   const stmtSetBotGroupAndUnpin = db.prepare('UPDATE bots SET group_id = ?, pinned = 0 WHERE id = ?')
@@ -3386,6 +3411,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             bot.greeted ? 1 : 0,
             bot.lastMessage,
             bot.lastMessageAt,
+            bot.idleCompactionAnchorAt !== undefined ? bot.idleCompactionAnchorAt : bot.lastMessageAt,
             bot.unread,
             bot.pinned ? 1 : 0,
             avatar.avatarKind,
@@ -3459,6 +3485,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
         ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
         ...(patch.lastMessageAt !== undefined ? { lastMessageAt: patch.lastMessageAt } : {}),
+        ...(patch.idleCompactionAnchorAt !== undefined
+          ? { idleCompactionAnchorAt: patch.idleCompactionAnchorAt }
+          : {}),
         ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
         avatarKind: normalizedAvatar.avatarKind,
         avatarColor: normalizedAvatar.avatarColor,
@@ -3486,6 +3515,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         next.greeted ? 1 : 0,
         next.lastMessage,
         next.lastMessageAt,
+        next.idleCompactionAnchorAt,
         next.unread,
         next.avatarKind,
         next.avatarColor,
@@ -3494,6 +3524,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         id,
       )
       return next
+    },
+    setIdleCompactionAnchor(id, anchorAt) {
+      const normalized = anchorAt !== null && Number.isFinite(anchorAt) ? Math.floor(anchorAt) : null
+      const res = stmtSetIdleCompactionAnchor.run(normalized, id)
+      return Number(res.changes ?? 0) > 0
     },
     setBotPinned(id, pinned, _now) {
       const existing = stmtGetBot.get(id)
