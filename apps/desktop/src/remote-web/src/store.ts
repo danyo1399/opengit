@@ -25,6 +25,10 @@ import {
   sortBotSummariesForList,
   transcriptHasMessageId,
   type BotBuiltinGroupCollapseState,
+  type BotChannelDetail,
+  type BotChannelEventFilter,
+  type BotChannelLiveEventPayload,
+  type BotChannelQueryOptions,
   type BotCliHarnessInfo,
   type BotConversationClearedEvent,
   type BotDetailCounts,
@@ -209,6 +213,12 @@ export interface RemoteBotsStore {
   skillInclusionsLoadedByBot: Record<string, boolean>
   skillInclusionsLoadingByBot: Record<string, boolean>
   skillInclusionsErrorByBot: Record<string, string | null>
+  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  channelsById: Record<string, BotChannelDetail>
+  channelLoadingById: Record<string, boolean>
+  channelErrorById: Record<string, string | null>
+  channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
+  channelLastViewedSeqById: Record<string, number>
 
   toasts: RemoteToast[]
 
@@ -226,7 +236,19 @@ export interface RemoteBotsStore {
   dismissToast: (id: number) => void
 
   hydrate: () => Promise<void>
-  openBot: (botId: string, options?: { pushHistory?: boolean }) => Promise<RemoteWebBotDetailResponse | null>
+  openBot: (
+    botId: string,
+    options?: {
+      pushHistory?: boolean
+      subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'
+    },
+  ) => Promise<RemoteWebBotDetailResponse | null>
+  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  loadChannel: (
+    channelId: string,
+    options?: BotChannelQueryOptions & { appendOlder?: boolean },
+  ) => Promise<BotChannelDetail | null>
+  markChannelViewed: (channelId: string, seq?: number) => void
   loadOlderMessages: (botId: string) => Promise<boolean>
   loadMessagesAround: (botId: string, messageId: number) => Promise<boolean>
   loadLatestMessages: (botId: string) => Promise<boolean>
@@ -401,6 +423,12 @@ const INITIAL_DATA_STATE = {
   skillInclusionsLoadedByBot: {} as Record<string, boolean>,
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
   skillInclusionsErrorByBot: {} as Record<string, string | null>,
+  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null,
+  channelsById: {} as Record<string, BotChannelDetail>,
+  channelLoadingById: {} as Record<string, boolean>,
+  channelErrorById: {} as Record<string, string | null>,
+  channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
+  channelLastViewedSeqById: {} as Record<string, number>,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
@@ -751,10 +779,44 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             cliHarnesses?: BotCliHarnessInfo[]
             degraded?: RemoteWebDegradedInfo | null
           }
+          const prevState = get()
+          const prevActiveId = prevState.activeBotId
+          const prevActiveBot = prevActiveId
+            ? (prevState.bots.find((bot) => bot.id === prevActiveId) ?? null)
+            : null
+          let recoveredParentId: string | null = null
+          let recoveryToast: { title: string; detail: string } | null = null
+          let replaceUrlTarget: string | null = null
           set((state) => {
             const nextDegraded = data.degraded === undefined ? state.degraded : data.degraded
             const activeExists =
               !nextDegraded && (!state.activeBotId || data.bots.some((bot) => bot.id === state.activeBotId))
+            let nextActiveBotId: string | null = activeExists ? state.activeBotId : null
+            let nextPendingSubView = state.pendingSubView
+            if (!nextDegraded && state.activeBotId && !activeExists) {
+              if (prevActiveBot?.parentBotId) {
+                const survivingParent = data.bots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
+                if (survivingParent) {
+                  nextActiveBotId = survivingParent.id
+                  nextPendingSubView = 'channel'
+                  recoveredParentId = survivingParent.id
+                  replaceUrlTarget = botUrlPath(survivingParent.id)
+                  recoveryToast = {
+                    title: 'Sub-bot removed',
+                    detail: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
+                  }
+                } else {
+                  nextActiveBotId = null
+                  replaceUrlTarget = '/'
+                  recoveryToast = {
+                    title: 'Sub-bot removed',
+                    detail: `"${prevActiveBot.name}" and its parent bot were deleted.`,
+                  }
+                }
+              } else {
+                replaceUrlTarget = '/'
+              }
+            }
             const nextDefaultModel = data.defaultModel !== undefined ? data.defaultModel : state.defaultModel
             const nextDefaultEffort =
               data.defaultReasoningEffort !== undefined
@@ -853,9 +915,74 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
                     skillInclusionsErrorByBot,
                   }
                 : {}),
-              activeBotId: activeExists ? state.activeBotId : null,
+              activeBotId: nextActiveBotId,
+              pendingSubView: nextPendingSubView,
             }
           })
+          if (replaceUrlTarget && window.location.pathname !== replaceUrlTarget) {
+            window.history.replaceState({ botId: recoveredParentId }, '', replaceUrlTarget)
+          }
+          if (recoveryToast) {
+            const notice = recoveryToast as { title: string; detail: string }
+            get().pushToast('info', notice.title, notice.detail)
+          }
+          if (recoveredParentId) {
+            void get().openBot(recoveredParentId, { pushHistory: false, subView: 'channel' })
+          }
+          return
+        }
+        if (name === 'bots:channel') {
+          const { channelId, event, latestSeq } = payload as BotChannelLiveEventPayload
+          let shouldReloadChannel = false
+          set((state) => {
+            const existing = state.channelsById[channelId]
+            const bots = state.bots.map((bot) => {
+              if (bot.id !== channelId || !bot.channel) return bot
+              return {
+                ...bot,
+                channel: {
+                  ...bot.channel,
+                  latestSeq: Math.max(bot.channel.latestSeq, latestSeq),
+                  latestEventAt: event.at,
+                  latestEventType: event.type,
+                },
+              }
+            })
+            if (!existing) {
+              return { bots }
+            }
+            const activeQuery = state.channelQueryById[channelId] ?? { filter: 'all' as const, query: '' }
+            const matchesFilter =
+              activeQuery.filter === 'all' ||
+              (activeQuery.filter === 'messages' ? event.type === 'message.posted' : event.type !== 'message.posted')
+            const hasSearch = activeQuery.query.length > 0
+            if (event.type === 'bot.joined' || event.type === 'bot.left' || event.type === 'bot.renamed') {
+              shouldReloadChannel = true
+            }
+            const alreadyHas = existing.events.some((e) => e.seq === event.seq)
+            const nextEvents =
+              !alreadyHas && matchesFilter && !hasSearch
+                ? [...existing.events, event].sort((a, b) => a.seq - b.seq)
+                : existing.events
+            return {
+              bots,
+              channelsById: {
+                ...state.channelsById,
+                [channelId]: {
+                  ...existing,
+                  events: nextEvents,
+                  latestSeq: Math.max(existing.latestSeq, latestSeq),
+                  newestSeq: nextEvents.length > 0 ? nextEvents[nextEvents.length - 1].seq : existing.newestSeq,
+                  oldestSeq: nextEvents.length > 0 ? nextEvents[0].seq : existing.oldestSeq,
+                  totalEvents: alreadyHas ? existing.totalEvents : existing.totalEvents + 1,
+                },
+              },
+            }
+          })
+          if (shouldReloadChannel) {
+            const activeQuery = get().channelQueryById[channelId]
+            void get().loadChannel(channelId, activeQuery)
+          }
           return
         }
         if (name === 'bots:event') {
@@ -1047,6 +1174,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         await get().openBot(routeBotId, { pushHistory: false })
       } else {
         window.history.replaceState(null, '', '/')
+        get().pushToast('info', 'Bot unavailable', 'That bot or sub-bot is no longer available.')
       }
     }
   }
@@ -1291,7 +1419,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     openBot: async (botId, opts) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
-      set({ activeBotId: botId, skillLibraryOpen: false, skillLibrarySelectedRef: null, loadingBotId: botId, error: null })
+      const knownTarget = get().bots.find((bot) => bot.id === botId) ?? null
+      set({
+        activeBotId: botId,
+        skillLibraryOpen: false,
+        skillLibrarySelectedRef: null,
+        loadingBotId: botId,
+        error: null,
+        pendingSubView: opts?.subView ?? null,
+      })
       const targetUrl = botUrlPath(botId)
       if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
         window.history.pushState({ botId }, '', targetUrl)
@@ -1302,6 +1438,32 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return detail
       } catch (cause) {
         const message = remoteErrorMessage(cause)
+        const stateAfter = get()
+        const survivingParent =
+          knownTarget?.parentBotId
+            ? (stateAfter.bots.find((b) => b.id === knownTarget.parentBotId) ?? null)
+            : null
+        if (cause instanceof RemoteApiError && cause.status === 404 && stateAfter.activeBotId === botId) {
+          if (survivingParent) {
+            get().pushToast(
+              'info',
+              'Sub-bot unavailable',
+              `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s channel.`,
+            )
+            const parentUrl = botUrlPath(survivingParent.id)
+            if (window.location.pathname !== parentUrl) {
+              window.history.replaceState({ botId: survivingParent.id }, '', parentUrl)
+            }
+            void get().openBot(survivingParent.id, { pushHistory: false, subView: 'channel' })
+            return null
+          }
+          set({ activeBotId: null, loadingBotId: null, error: null })
+          if (window.location.pathname !== '/') {
+            window.history.replaceState(null, '', '/')
+          }
+          get().pushToast('info', 'Bot unavailable', 'That bot or sub-bot is no longer available.')
+          return null
+        }
         set((state) => ({
           loadingBotId: state.loadingBotId === botId ? null : state.loadingBotId,
           error: message,
@@ -1309,6 +1471,79 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         get().pushToast('error', 'Could not open bot', message)
         return null
       }
+    },
+
+    consumePendingSubView: () => {
+      const next = get().pendingSubView
+      if (next !== null) {
+        set({ pendingSubView: null })
+      }
+      return next
+    },
+
+    loadChannel: async (channelId, queryOptions) => {
+      const filter: BotChannelEventFilter = queryOptions?.filter ?? 'all'
+      const query = (queryOptions?.query ?? '').trim()
+      const appendOlder = Boolean(queryOptions?.appendOlder)
+      set((state) => ({
+        channelLoadingById: { ...state.channelLoadingById, [channelId]: true },
+        channelErrorById: { ...state.channelErrorById, [channelId]: null },
+        channelQueryById: { ...state.channelQueryById, [channelId]: { filter, query } },
+      }))
+      try {
+        const detail = await remoteApi.getChannel(channelId, {
+          beforeSeq: queryOptions?.beforeSeq,
+          filter,
+          query: query || undefined,
+          limit: queryOptions?.limit,
+        })
+        set((state) => {
+          const existing = state.channelsById[channelId]
+          let mergedDetail = detail
+          if (appendOlder && existing) {
+            const seenSeq = new Set(existing.events.map((e) => e.seq))
+            const olderUnique = detail.events.filter((e) => !seenSeq.has(e.seq))
+            const combined = [...olderUnique, ...existing.events].sort((a, b) => a.seq - b.seq)
+            mergedDetail = {
+              ...detail,
+              events: combined,
+              oldestSeq: combined.length > 0 ? combined[0].seq : detail.oldestSeq,
+              newestSeq: combined.length > 0 ? combined[combined.length - 1].seq : detail.newestSeq,
+            }
+          }
+          return {
+            channelsById: { ...state.channelsById, [channelId]: mergedDetail },
+            channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
+            channelErrorById: { ...state.channelErrorById, [channelId]: null },
+          }
+        })
+        return detail
+      } catch (cause) {
+        const message = remoteErrorMessage(cause)
+        set((state) => ({
+          channelLoadingById: { ...state.channelLoadingById, [channelId]: false },
+          channelErrorById: { ...state.channelErrorById, [channelId]: message },
+        }))
+        return null
+      }
+    },
+
+    markChannelViewed: (channelId, seq) => {
+      set((state) => {
+        const knownLatest =
+          seq ??
+          state.channelsById[channelId]?.latestSeq ??
+          state.bots.find((b) => b.id === channelId)?.channel?.latestSeq ??
+          0
+        const prev = state.channelLastViewedSeqById[channelId] ?? 0
+        if (knownLatest <= prev) return state
+        return {
+          channelLastViewedSeqById: {
+            ...state.channelLastViewedSeqById,
+            [channelId]: knownLatest,
+          },
+        }
+      })
     },
 
     loadOlderMessages: async (botId) => {
@@ -1759,23 +1994,38 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     },
 
     deleteBot: async (botId) => {
-      await remoteApi.deleteBot(botId)
-      paginationGeneration.delete(botId)
-      inflightAttachments.delete(botId)
-      inflightKnowledge.delete(botId)
-      inflightSkillInclusions.delete(botId)
-      inflightPins.delete(botId)
-      inflightRoutines.delete(botId)
-      inflightWorkflows.delete(botId)
-      pendingWorkflowRefetch.delete(botId)
-      for (const key of [...pendingWorkflowDetailRefetch]) {
-        if (key.startsWith(`${botId}:`)) pendingWorkflowDetailRefetch.delete(key)
-      }
-      for (const key of [...pendingWorkflowRunDetailRefetch]) {
-        if (key.startsWith(`${botId}:`)) pendingWorkflowRunDetailRefetch.delete(key)
-      }
-      eventBatcher.clear(botId)
+      const targetBot = get().bots.find((bot) => bot.id === botId) ?? null
       const wasActive = get().activeBotId === botId
+      const deletedIds = [
+        botId,
+        ...get()
+          .bots.filter((bot) => bot.parentBotId === botId)
+          .map((bot) => bot.id),
+      ]
+      const deletedSet = new Set(deletedIds)
+      await remoteApi.deleteBot(botId)
+      for (const id of deletedIds) {
+        paginationGeneration.delete(id)
+        inflightAttachments.delete(id)
+        inflightKnowledge.delete(id)
+        inflightSkillInclusions.delete(id)
+        inflightPins.delete(id)
+        inflightRoutines.delete(id)
+        inflightWorkflows.delete(id)
+        pendingWorkflowRefetch.delete(id)
+        for (const key of [...pendingWorkflowDetailRefetch]) {
+          if (key.startsWith(`${id}:`)) pendingWorkflowDetailRefetch.delete(key)
+        }
+        for (const key of [...pendingWorkflowRunDetailRefetch]) {
+          if (key.startsWith(`${id}:`)) pendingWorkflowRunDetailRefetch.delete(key)
+        }
+        eventBatcher.clear(id)
+      }
+      const returnParentId =
+        wasActive && targetBot?.parentBotId && !deletedSet.has(targetBot.parentBotId)
+          ? (get().bots.find((b) => b.id === targetBot.parentBotId)?.id ?? null)
+          : null
+      const activeWasDeleted = Boolean(get().activeBotId && deletedSet.has(get().activeBotId!))
       set((state) => {
         const transcripts = { ...state.transcripts }
         const transcriptPagination = { ...state.transcriptPagination }
@@ -1813,44 +2063,56 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
         const conversationClearedAtByBot = { ...state.conversationClearedAtByBot }
-        delete transcripts[botId]
-        delete transcriptPagination[botId]
-        delete botModels[botId]
-        delete botReasoningEfforts[botId]
-        delete pendingQuotes[botId]
-        delete drafts[botId]
-        delete attachmentsByBot[botId]
-        delete attachmentsLoadedByBot[botId]
-        delete attachmentsLoadingByBot[botId]
-        delete attachmentsErrorByBot[botId]
-        delete referencedAttachmentsByBot[botId]
-        delete knowledgeByBot[botId]
-        delete knowledgeLoadedByBot[botId]
-        delete knowledgeLoadingByBot[botId]
-        delete knowledgeErrorByBot[botId]
-        delete skillInclusionsByBot[botId]
-        delete skillInclusionsLoadedByBot[botId]
-        delete skillInclusionsLoadingByBot[botId]
-        delete skillInclusionsErrorByBot[botId]
-        delete pinsByBot[botId]
-        delete pinsLoadedByBot[botId]
-        delete pinsLoadingByBot[botId]
-        delete pinsErrorByBot[botId]
-        delete latestPinByBot[botId]
-        delete referencedPinsByBot[botId]
-        delete routinesByBot[botId]
-        delete routinesLoadedByBot[botId]
-        delete routinesLoadingByBot[botId]
-        delete routinesErrorByBot[botId]
-        delete workflowsByBot[botId]
-        delete workflowsLoadedByBot[botId]
-        delete workflowsLoadingByBot[botId]
-        delete workflowsErrorByBot[botId]
-        delete countsByBot[botId]
-        delete toolOutputsByBot[botId]
-        delete conversationClearedAtByBot[botId]
+        const channelsById = { ...state.channelsById }
+        const channelLoadingById = { ...state.channelLoadingById }
+        const channelErrorById = { ...state.channelErrorById }
+        const channelQueryById = { ...state.channelQueryById }
+        const channelLastViewedSeqById = { ...state.channelLastViewedSeqById }
+        for (const id of deletedIds) {
+          delete transcripts[id]
+          delete transcriptPagination[id]
+          delete botModels[id]
+          delete botReasoningEfforts[id]
+          delete pendingQuotes[id]
+          delete drafts[id]
+          delete attachmentsByBot[id]
+          delete attachmentsLoadedByBot[id]
+          delete attachmentsLoadingByBot[id]
+          delete attachmentsErrorByBot[id]
+          delete referencedAttachmentsByBot[id]
+          delete knowledgeByBot[id]
+          delete knowledgeLoadedByBot[id]
+          delete knowledgeLoadingByBot[id]
+          delete knowledgeErrorByBot[id]
+          delete skillInclusionsByBot[id]
+          delete skillInclusionsLoadedByBot[id]
+          delete skillInclusionsLoadingByBot[id]
+          delete skillInclusionsErrorByBot[id]
+          delete pinsByBot[id]
+          delete pinsLoadedByBot[id]
+          delete pinsLoadingByBot[id]
+          delete pinsErrorByBot[id]
+          delete latestPinByBot[id]
+          delete referencedPinsByBot[id]
+          delete routinesByBot[id]
+          delete routinesLoadedByBot[id]
+          delete routinesLoadingByBot[id]
+          delete routinesErrorByBot[id]
+          delete workflowsByBot[id]
+          delete workflowsLoadedByBot[id]
+          delete workflowsLoadingByBot[id]
+          delete workflowsErrorByBot[id]
+          delete countsByBot[id]
+          delete toolOutputsByBot[id]
+          delete conversationClearedAtByBot[id]
+          delete channelsById[id]
+          delete channelLoadingById[id]
+          delete channelErrorById[id]
+          delete channelQueryById[id]
+          delete channelLastViewedSeqById[id]
+        }
         return {
-          bots: state.bots.filter((bot) => bot.id !== botId),
+          bots: state.bots.filter((bot) => !deletedSet.has(bot.id)),
           transcripts,
           transcriptPagination,
           botModels,
@@ -1887,10 +2149,26 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           countsByBot,
           toolOutputsByBot,
           conversationClearedAtByBot,
-          activeBotId: state.activeBotId === botId ? null : state.activeBotId,
+          channelsById,
+          channelLoadingById,
+          channelErrorById,
+          channelQueryById,
+          channelLastViewedSeqById,
+          activeBotId:
+            state.activeBotId && deletedSet.has(state.activeBotId)
+              ? returnParentId
+              : state.activeBotId,
+          ...(returnParentId ? { pendingSubView: 'channel' as const } : {}),
         }
       })
-      if (wasActive && window.location.pathname !== '/') {
+      if (returnParentId) {
+        const parentUrl = botUrlPath(returnParentId)
+        if (window.location.pathname !== parentUrl) {
+          window.history.replaceState({ botId: returnParentId }, '', parentUrl)
+        }
+        void get().openBot(returnParentId, { pushHistory: false, subView: 'channel' })
+        void get().loadChannel(returnParentId)
+      } else if (activeWasDeleted && window.location.pathname !== '/') {
         window.history.replaceState(null, '', '/')
       }
     },

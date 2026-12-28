@@ -36,6 +36,7 @@ import {
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
+  type BotChannelDetail,
   type BotChannelEvent,
   type BotChannelLiveEventPayload,
   type BotCliHarnessInfo,
@@ -641,22 +642,19 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   }
 }
 
-/** Strip local filesystem paths from a live `bot.channel` / `bots:channel` SSE payload. */
-export function sanitizeBotChannelLiveEventForWeb(
-  payload: BotChannelLiveEventPayload,
-): BotChannelLiveEventPayload {
-  const { event, ...rest } = payload
-  let safeEvent: BotChannelEvent = event
+/** Strip local filesystem paths from a single channel stream event for Remote Web. */
+export function sanitizeBotChannelEventForWeb(event: BotChannelEvent): BotChannelEvent {
   if (event.type === 'message.posted') {
-    safeEvent = {
+    return {
       ...event,
       payload: {
         ...event.payload,
         text: stripLocalPathsFromText(event.payload.text),
       },
     }
-  } else if (event.type === 'bot.turn.settled') {
-    safeEvent = {
+  }
+  if (event.type === 'bot.turn.settled') {
+    return {
       ...event,
       payload: {
         ...event.payload,
@@ -665,9 +663,25 @@ export function sanitizeBotChannelLiveEventForWeb(
       },
     }
   }
+  return event
+}
+
+/** Strip local filesystem paths from a live `bot.channel` / `bots:channel` SSE payload. */
+export function sanitizeBotChannelLiveEventForWeb(
+  payload: BotChannelLiveEventPayload,
+): BotChannelLiveEventPayload {
+  const { event, ...rest } = payload
   return {
     ...rest,
-    event: safeEvent,
+    event: sanitizeBotChannelEventForWeb(event),
+  }
+}
+
+/** Strip local filesystem paths from a `BotChannelDetail` response for Remote Web. */
+export function sanitizeBotChannelDetailForWeb(detail: BotChannelDetail): BotChannelDetail {
+  return {
+    ...detail,
+    events: detail.events.map(sanitizeBotChannelEventForWeb),
   }
 }
 

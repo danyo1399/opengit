@@ -1087,6 +1087,7 @@ export function BotListView({ onClose }: { onClose: () => void }) {
 
 function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void }) {
   const allBots = useBots((state) => state.bots)
+  const groups = useBots((state) => state.groups)
   const degraded = useBots((state) => state.degraded)
   const models = useBots((state) => state.models)
   const defaultModel = useBots((state) => state.defaultModel)
@@ -1118,6 +1119,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const conversationClearedAt = useBots((state) => state.conversationClearedAtByBot[bot.id] ?? null)
   const {
     showList,
+    openBot,
     loadOlderMessages,
     loadMessagesAround,
     loadLatestMessages,
@@ -1933,6 +1935,19 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       : -1
 
   const isRootBot = bot.parentBotId === null
+  const isSubBot = !isRootBot
+  const parentBot = isSubBot ? (allBots.find((b) => b.id === bot.parentBotId) ?? null) : null
+  const inheritedSectionName = useMemo(() => {
+    if (!isSubBot || !parentBot?.groupId) return null
+    return groups.find((g) => g.id === parentBot.groupId)?.name ?? null
+  }, [isSubBot, parentBot?.groupId, groups])
+  const handleBackNavigation = useCallback(() => {
+    if (isSubBot && parentBot) {
+      void openBot(parentBot.id, { subView: 'channel' })
+      return
+    }
+    showList()
+  }, [isSubBot, parentBot, openBot, showList])
   const channelSubBotCount = bot.channel?.subBotCount ?? 0
   const channelActiveSubBotCount = bot.channel?.activeSubBotCount ?? 0
   const channelLatestSeq = bot.channel?.latestSeq ?? 0
@@ -2020,10 +2035,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         disabled: !canStartNewConversation,
         onSelect: () => void confirmNewConversation(bot),
       },
-      { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
+      { label: isSubBot ? 'Edit sub-bot…' : 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
-      { label: 'Delete bot…', icon: <Trash2 />, danger: true, onSelect: () => void confirmDeleteBot(bot) },
+      { label: isSubBot ? 'Delete sub-bot…' : 'Delete bot…', icon: <Trash2 />, danger: true, onSelect: () => void confirmDeleteBot(bot) },
     ]
     openDropdown(event.currentTarget, items)
   }
@@ -2098,10 +2113,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       <header className="og-bots__header">
         <IconButton
           icon={ArrowLeft}
-          label="Back to bots"
-          tip="Back to bots list"
+          label={isSubBot && parentBot ? `Back to ${parentBot.name} channel` : 'Back to bots'}
+          tip={isSubBot && parentBot ? `Back to ${parentBot.name}’s channel` : 'Back to bots list'}
           size="sm"
-          onClick={showList}
+          onClick={handleBackNavigation}
           data-testid="bot-back"
         />
         <BotAvatar bot={bot} size="sm" />
@@ -2211,8 +2226,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           />
           <IconButton
             icon={Pencil}
-            label="Edit bot"
-            tip="Edit bot name, about, or model"
+            label={isSubBot ? 'Edit sub-bot' : 'Edit bot'}
+            tip={isSubBot ? 'Edit sub-bot name, about, or model' : 'Edit bot name, about, or model'}
             size="sm"
             onClick={() => void openEditBotDialog(bot)}
             data-testid="bot-edit"
@@ -2227,8 +2242,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           />
           <IconButton
             icon={Trash2}
-            label="Delete bot"
-            tip="Delete bot"
+            label={isSubBot ? 'Delete sub-bot' : 'Delete bot'}
+            tip={isSubBot ? 'Delete sub-bot' : 'Delete bot'}
             size="sm"
             onClick={() => void confirmDeleteBot(bot)}
             data-testid="bot-delete"
@@ -2236,6 +2251,53 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
         </div>
       </header>
+
+      {isSubBot && (
+        <div
+          className="og-bots__subbot-bar"
+          data-testid="bot-subbot-banner"
+          data-parent-bot-id={bot.parentBotId ?? ''}
+        >
+          <button
+            type="button"
+            className="og-bots__subbot-parent-btn"
+            data-testid="bot-subbot-parent-badge"
+            title={parentBot ? `Back to ${parentBot.name}’s channel` : 'Parent channel'}
+            onClick={handleBackNavigation}
+          >
+            <Radio className="og-bots__subbot-bar-icon" aria-hidden />
+            <span>
+              Sub-bot of <strong>{parentBot?.name ?? bot.parentBotId}</strong>
+            </span>
+          </button>
+          {inheritedSectionName && (
+            <span
+              className="og-bots__subbot-section-pill"
+              data-testid="bot-subbot-section-badge"
+              title="Section inherited from parent bot"
+            >
+              {inheritedSectionName}
+            </span>
+          )}
+          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy) && (
+            <span
+              className={cx(
+                'og-bots__subbot-status-pill',
+                bot.waitingApproval && 'og-bots__subbot-status-pill--waiting',
+              )}
+              data-testid="bot-subbot-status"
+            >
+              {bot.waitingApproval
+                ? 'Waiting approval'
+                : bot.compacting
+                  ? 'Compacting…'
+                  : bot.cliManualControl
+                    ? 'Manual control'
+                    : 'Working…'}
+            </span>
+          )}
+        </div>
+      )}
 
       {isCliBot ? (
         <div

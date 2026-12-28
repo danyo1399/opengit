@@ -31,6 +31,8 @@ export interface BotBackendSectionProps {
   cliHarnesses: readonly BotCliHarnessInfo[]
   mcpServers: readonly McpServerRecord[]
   selectedMcpServers: readonly string[]
+  parentBotName?: string | null
+  inheritedSectionName?: string | null
   onBackendChange?: (next: BotBackendKind) => void
   onCliModelChange: (next: string) => void
   onCliReasoningEffortChange: (next: string) => void
@@ -49,6 +51,8 @@ export function BotBackendSection({
   cliHarnesses,
   mcpServers,
   selectedMcpServers,
+  parentBotName,
+  inheritedSectionName,
   onBackendChange,
   onCliModelChange,
   onCliReasoningEffortChange,
@@ -82,19 +86,41 @@ export function BotBackendSection({
           </select>
         </div>
       ) : (
-        <div className="og-bots__backend-fixed" data-testid="bot-backend-fixed">
-          <span className="og-field__label">Implementation backend</span>
-          <div className="og-bots__backend-fixed-value">
-            {isCli ? (
-              <>
-                <Terminal className="og-bots__cli-icon" aria-hidden />
-                <span>{cliBotHarnessDisplayName(effectiveHarnessId)} (fixed at creation)</span>
-              </>
-            ) : (
-              <span>Pi (Built-in, fixed at creation)</span>
-            )}
+        <>
+          {parentBotName && (
+            <div className="og-bots__subbot-readonly-meta" data-testid="bot-subbot-readonly-meta">
+              <div className="og-bots__backend-fixed">
+                <span className="og-field__label">Parent bot</span>
+                <div className="og-bots__backend-fixed-value" data-testid="bot-edit-parent-readonly">
+                  <span>{parentBotName} (fixed)</span>
+                </div>
+              </div>
+              <div className="og-bots__backend-fixed">
+                <span className="og-field__label">Section</span>
+                <div className="og-bots__backend-fixed-value" data-testid="bot-edit-section-readonly">
+                  <span>
+                    {inheritedSectionName
+                      ? `${inheritedSectionName} (inherited from ${parentBotName})`
+                      : `Ungrouped (inherited from ${parentBotName})`}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="og-bots__backend-fixed" data-testid="bot-backend-fixed">
+            <span className="og-field__label">Implementation backend</span>
+            <div className="og-bots__backend-fixed-value">
+              {isCli ? (
+                <>
+                  <Terminal className="og-bots__cli-icon" aria-hidden />
+                  <span>{cliBotHarnessDisplayName(effectiveHarnessId)} (fixed at creation)</span>
+                </>
+              ) : (
+                <span>Pi (Built-in, fixed at creation)</span>
+              )}
+            </div>
           </div>
-        </div>
+        </>
       )}
 
       {isCli ? (

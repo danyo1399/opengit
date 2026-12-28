@@ -57,6 +57,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -122,6 +123,7 @@ import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/compon
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
+import { ChannelSubView } from './components/ChannelSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
@@ -995,6 +997,8 @@ function BotListPanel({
     const isSubBot = bot.parentBotId !== null
     const isSelected = activeBotId === bot.id
     const queuedCount = bot.queuedCount ?? 0
+    const channelSubBotCount = !isSubBot ? (bot.channel?.subBotCount ?? 0) : 0
+    const channelActiveSubBotCount = !isSubBot ? (bot.channel?.activeSubBotCount ?? 0) : 0
     return (
       <li
         key={bot.id}
@@ -1056,6 +1060,23 @@ function BotListPanel({
                     <span>{bot.cliModel || cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
                   </span>
                 )}
+                {channelSubBotCount > 0 && (
+                  <span
+                    className={cx(
+                      'rw-bot-row__channel-pill',
+                      channelActiveSubBotCount > 0 && 'rw-bot-row__channel-pill--active',
+                    )}
+                    data-testid="bot-row-channel-indicator"
+                    title={
+                      channelActiveSubBotCount > 0
+                        ? `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'} (${channelActiveSubBotCount} active)`
+                        : `${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'}`
+                    }
+                  >
+                    <Radio className="rw-icon-xs" aria-hidden />
+                    <span>{channelSubBotCount}</span>
+                  </span>
+                )}
               </span>
               <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
             </span>
@@ -1102,6 +1123,22 @@ function BotListPanel({
         </button>
         {showRowActions && (
           <div className="rw-bot-row__actions">
+            {!isSubBot && (
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label={`Open channel for ${bot.name}`}
+                title={
+                  channelSubBotCount > 0
+                    ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
+                    : 'Channel & Sub-bots'
+                }
+                data-testid="bot-row-channel-btn"
+                onClick={() => void openBot(bot.id, { subView: 'channel' })}
+              >
+                <Radio className="rw-icon" aria-hidden />
+              </button>
+            )}
             {bot.unread > 0 && (
               <button
                 type="button"
@@ -1542,6 +1579,26 @@ function BotListPanel({
                 <button
                   type="button"
                   className="rw-menu-item"
+                  data-testid="bot-context-channel"
+                  onClick={() => {
+                    const targetId = botMenuTarget.id
+                    setBotMenuTargetId(null)
+                    void openBot(targetId, { subView: 'channel' })
+                  }}
+                >
+                  <Radio className="rw-icon" aria-hidden />
+                  <span>
+                    Channel &amp; Sub-bots
+                    {(botMenuTarget.channel?.subBotCount ?? 0) > 0
+                      ? ` (${botMenuTarget.channel!.subBotCount})`
+                      : ''}
+                  </span>
+                </button>
+              )}
+              {botMenuTarget.parentBotId === null && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
                   disabled={Boolean(degraded)}
                   data-testid="bot-context-pin"
                   onClick={() => {
@@ -1758,11 +1815,16 @@ function BotChatPanel({
   const referencedPins = useRemoteBots((state) => state.referencedPinsByBot[bot.id])
   const toolOutputs = useRemoteBots((state) => state.toolOutputsByBot[bot.id])
   const conversationClearedAt = useRemoteBots((state) => state.conversationClearedAtByBot[bot.id] ?? null)
+  const groups = useRemoteBots((state) => state.groups)
+  const pendingSubView = useRemoteBots((state) => state.pendingSubView)
+  const channelLastViewedSeq = useRemoteBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
   const { canInstall, triggerInstall } = usePwaInstall()
 
   const {
     showList,
+    openBot,
+    consumePendingSubView,
     loadOlderMessages,
     loadMessagesAround,
     loadLatestMessages,
@@ -1786,8 +1848,23 @@ function BotChatPanel({
   } = useRemoteBots.getState()
 
   const isSubBot = bot.parentBotId !== null
+  const isRootBot = !isSubBot
+  const parentBot = isSubBot ? (allBots.find((candidate) => candidate.id === bot.parentBotId) ?? null) : null
+  const inheritedSectionName = useMemo(() => {
+    if (!isSubBot || !parentBot?.groupId) return null
+    return groups.find((group) => group.id === parentBot.groupId)?.name ?? null
+  }, [isSubBot, parentBot?.groupId, groups])
+  const handleBackNavigation = useCallback(() => {
+    if (isSubBot && parentBot) {
+      void openBot(parentBot.id, { subView: 'channel' })
+      return
+    }
+    showList()
+  }, [isSubBot, parentBot, openBot, showList])
 
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
+  const [activeSubView, setActiveSubView] = useState<
+    'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'
+  >('chat')
   const [menuOpen, setMenuOpen] = useState(false)
   const [pinsOpen, setPinsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1854,7 +1931,11 @@ function BotChatPanel({
     savedScrollRef.current = null
     pendingPrependAnchorRef.current = null
     jumpSeqRef.current++
-    setActiveSubView('chat')
+    const requested = consumePendingSubView()
+    const initialView =
+      requested && (requested !== 'channel' || bot.parentBotId === null) ? requested : 'chat'
+    activeSubViewRef.current = initialView
+    setActiveSubView(initialView)
     setPendingJumpId(null)
     setMenuOpen(false)
     setPinsOpen(false)
@@ -1868,7 +1949,21 @@ function BotChatPanel({
       releaseUploadPreviews(prevUploads)
       setPendingUploads([])
     }
-  }, [bot.id])
+  }, [bot.id, bot.parentBotId, consumePendingSubView])
+
+  useEffect(() => {
+    if (!pendingSubView) return
+    const requested = consumePendingSubView()
+    if (requested && (requested !== 'channel' || bot.parentBotId === null)) {
+      if (requested !== 'chat') {
+        setPinsOpen(false)
+        setSearchOpen(false)
+      }
+      setMenuOpen(false)
+      activeSubViewRef.current = requested
+      setActiveSubView(requested)
+    }
+  }, [pendingSubView, bot.parentBotId, consumePendingSubView])
 
   useEffect(() => {
     if (conversationClearedAt === null) return
@@ -1960,7 +2055,7 @@ function BotChatPanel({
   }, [bot.id, searchOpen, searchQuery])
 
   const switchSubView = useCallback(
-    (next: 'chat' | 'attachments' | 'knowledge' | 'routines' | 'workflows') => {
+    (next: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows') => {
       const prev = activeSubViewRef.current
       if (prev === 'chat' && next !== 'chat') {
         const el = scrollerRef.current
@@ -2524,15 +2619,24 @@ function BotChatPanel({
     bot.model && !models.some((m) => m.provider === bot.model!.provider && m.id === bot.model!.id),
   )
 
+  const channelSubBotCount = isRootBot ? (bot.channel?.subBotCount ?? 0) : 0
+  const channelActiveSubBotCount = isRootBot ? (bot.channel?.activeSubBotCount ?? 0) : 0
+  const channelLatestSeq = isRootBot ? (bot.channel?.latestSeq ?? 0) : 0
+  const hasChannelActivity =
+    isRootBot &&
+    activeSubView !== 'channel' &&
+    (channelActiveSubBotCount > 0 || channelLatestSeq > Math.max(2, channelLastViewedSeq))
+
   return (
     <section className="rw-chat" data-testid="remote-bot-chat-view" tabIndex={-1} onKeyDown={handlePanelKeyDown}>
       <header className="rw-topbar rw-topbar--chat">
         <button
           type="button"
-          className="rw-icon-btn rw-mobile-only"
-          aria-label="Back to bots"
+          className={cx('rw-icon-btn', !isSubBot && 'rw-mobile-only')}
+          aria-label={isSubBot && parentBot ? `Back to ${parentBot.name} channel` : 'Back to bots'}
+          title={isSubBot && parentBot ? `Back to ${parentBot.name}’s channel` : 'Back to bots'}
           data-testid="bot-back"
-          onClick={() => showList()}
+          onClick={handleBackNavigation}
         >
           <ArrowLeft className="rw-icon" aria-hidden />
         </button>
@@ -2551,6 +2655,32 @@ function BotChatPanel({
           >
             <Search className="rw-icon" aria-hidden />
           </button>
+          {isRootBot && (channelSubBotCount > 0 || activeSubView === 'channel') && (
+            <span className="rw-topbar__channel-wrap">
+              <button
+                type="button"
+                className={cx('rw-icon-btn', activeSubView === 'channel' && 'rw-icon-btn--active')}
+                aria-label={
+                  channelSubBotCount > 0
+                    ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
+                    : 'Channel & Sub-bots'
+                }
+                aria-pressed={activeSubView === 'channel'}
+                data-testid="bot-channel-toggle"
+                data-channel-activity={hasChannelActivity ? 'true' : 'false'}
+                onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
+              >
+                <Radio className="rw-icon" aria-hidden />
+              </button>
+              {hasChannelActivity && (
+                <span
+                  className="rw-topbar__channel-dot"
+                  data-testid="bot-channel-activity-dot"
+                  aria-hidden
+                />
+              )}
+            </span>
+          )}
           <button
             type="button"
             className={cx('rw-icon-btn', activeSubView === 'attachments' && 'rw-icon-btn--active')}
@@ -2603,6 +2733,48 @@ function BotChatPanel({
           </button>
         </div>
       </header>
+
+      {isSubBot && (
+        <div
+          className="rw-subbot-bar"
+          data-testid="bot-subbot-banner"
+          data-parent-bot-id={bot.parentBotId ?? ''}
+        >
+          <button
+            type="button"
+            className="rw-subbot-bar__parent-btn"
+            data-testid="bot-subbot-parent-badge"
+            onClick={handleBackNavigation}
+          >
+            <Radio className="rw-icon-xs" aria-hidden />
+            <span>
+              Sub-bot of <strong>{parentBot?.name ?? bot.parentBotId}</strong>
+            </span>
+          </button>
+          {inheritedSectionName && (
+            <span className="rw-subbot-bar__section-pill" data-testid="bot-subbot-section-badge">
+              {inheritedSectionName}
+            </span>
+          )}
+          {(bot.waitingApproval || bot.compacting || bot.cliManualControl || bot.busy) && (
+            <span
+              className={cx(
+                'rw-subbot-bar__status-pill',
+                bot.waitingApproval && 'rw-subbot-bar__status-pill--waiting',
+              )}
+              data-testid="bot-subbot-status"
+            >
+              {bot.waitingApproval
+                ? 'Waiting approval'
+                : bot.compacting
+                  ? 'Compacting…'
+                  : bot.cliManualControl
+                    ? 'Manual control'
+                    : 'Working…'}
+            </span>
+          )}
+        </div>
+      )}
 
       {connectionStatus === 'reconnecting' && (
         <div className="rw-banner rw-banner--warn" role="status" data-testid="remote-reconnecting">
@@ -2702,7 +2874,14 @@ function BotChatPanel({
         </div>
       )}
 
-      {activeSubView === 'attachments' ? (
+      {activeSubView === 'channel' && isRootBot ? (
+        <ChannelSubView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onNewConversation={onNewConversation}
+          onDeleteBot={onDeleteBot}
+        />
+      ) : activeSubView === 'attachments' ? (
         <AttachmentsSubView
           bot={bot}
           onBack={() => switchSubView('chat')}
@@ -3415,6 +3594,19 @@ function BotChatPanel({
                 <Pin className="rw-icon" aria-hidden />
                 <span>Pinned messages ({pinnedCount})</span>
               </button>
+              {isRootBot && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  data-testid="bot-menu-channel"
+                  onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
+                >
+                  <Radio className="rw-icon" aria-hidden />
+                  <span>
+                    Channel &amp; Sub-bots{channelSubBotCount > 0 ? ` (${channelSubBotCount})` : ''}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 className="rw-menu-item"
@@ -3580,7 +3772,7 @@ function BotChatPanel({
                 }}
               >
                 <Pencil className="rw-icon" aria-hidden />
-                <span>Edit bot…</span>
+                <span>{isSubBot ? 'Edit sub-bot…' : 'Edit bot…'}</span>
               </button>
               <button
                 type="button"
@@ -3593,7 +3785,7 @@ function BotChatPanel({
                 }}
               >
                 <Trash2 className="rw-icon" aria-hidden />
-                <span>Delete bot…</span>
+                <span>{isSubBot ? 'Delete sub-bot…' : 'Delete bot…'}</span>
               </button>
               <hr className="rw-menu-sep" />
               <button
@@ -3936,10 +4128,20 @@ export function App() {
     : null
 
   const requestDeleteBot = (bot: RemoteWebBotSummary) => {
+    if (bot.parentBotId !== null) {
+      setConfirmState({
+        title: `Delete sub-bot "${bot.name}"?`,
+        description:
+          'Any active session will be stopped and the sub-bot’s home folder, transcript, and channel cursor will be permanently deleted. Channel event history will be retained.',
+        confirmLabel: 'Delete sub-bot',
+        onConfirm: () => deleteBot(bot.id),
+      })
+      return
+    }
     const subBotCount =
       bot.channel?.subBotCount ?? bots.filter((candidate) => candidate.parentBotId === bot.id).length
     const description =
-      bot.parentBotId === null && subBotCount > 0
+      subBotCount > 0
         ? `Any active session will be stopped, all conversation history and attachments will be permanently deleted, and ${subBotCount} ${subBotCount === 1 ? 'sub-bot' : 'sub-bots'} plus the channel history will also be permanently deleted.`
         : 'Any active session will be stopped, and all conversation history and attachments will be permanently deleted.'
     setConfirmState({
@@ -4112,6 +4314,7 @@ export function App() {
         <BotFormDialog
           bot={botDialog.mode === 'edit' ? botDialog.bot : null}
           existingBots={bots}
+          groups={groups}
           models={models}
           defaultModel={defaultModel}
           cliHarnesses={cliHarnesses}

@@ -766,4 +766,80 @@ describe('botStore', () => {
     useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Fresh start', messageId: '11', at: 9100 })
     expect(useBots.getState().conversationClearedAtByBot[bot.id]).toBeUndefined()
   })
+
+  it('recovers to parent channel when deleting an open sub-bot or when removed externally, and resets on parent cascade delete', async () => {
+    const parent = makeBot({ id: 'parent-1', name: 'Parent Bot', parentBotId: null })
+    const sub = makeBot({ id: 'sub-1', name: 'Worker Sub', parentBotId: parent.id })
+
+    botsApiMock.list.mockResolvedValue({
+      bots: [parent, sub],
+      groups: [],
+      builtinGroupCollapsed: defaultBotBuiltinGroupCollapseState(),
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+    })
+    botsApiMock.open.mockImplementation(async (botId) => ({
+      bot: botId === sub.id ? sub : parent,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    }))
+    botsApiMock.getChannel.mockResolvedValue({
+      channelId: parent.id,
+      ownerBotId: parent.id,
+      participants: [],
+      events: [],
+      hasMore: false,
+      oldestSeq: null,
+      newestSeq: null,
+      latestSeq: 2,
+      totalEvents: 2,
+    })
+    botsApiMock.delete.mockResolvedValue(undefined)
+
+    await useBots.getState().hydrate()
+    await useBots.getState().openBot(sub.id)
+    expect(useBots.getState().activeBotId).toBe(sub.id)
+
+    // 1. Deleting the currently open sub-bot navigates back to parent's channel.
+    await useBots.getState().deleteBot(sub.id)
+    expect(useBots.getState().activeBotId).toBe(parent.id)
+    expect(botsApiMock.open).toHaveBeenCalledWith(parent.id)
+    expect(botsApiMock.getChannel).toHaveBeenCalledWith(parent.id, expect.anything())
+
+    // 2. External deletion (syncBots dropping active sub-bot) recovers to parent's channel with notice toast.
+    useBots.getState().syncBots({ bots: [parent, sub] })
+    await useBots.getState().openBot(sub.id)
+    expect(useBots.getState().activeBotId).toBe(sub.id)
+    toastMock.mockClear()
+
+    useBots.getState().syncBots({ bots: [parent] })
+    expect(useBots.getState().activeBotId).toBe(parent.id)
+    expect(toastMock).toHaveBeenCalledWith(
+      'info',
+      'Sub-bot removed',
+      expect.stringContaining('Worker Sub'),
+    )
+
+    // 3. Concurrent parent cascade deletion while sub-bot is open resets activeBotId to null with notice toast.
+    useBots.getState().syncBots({ bots: [parent, sub] })
+    await useBots.getState().openBot(sub.id)
+    toastMock.mockClear()
+
+    useBots.getState().syncBots({ bots: [] })
+    expect(useBots.getState().activeBotId).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith(
+      'info',
+      'Sub-bot removed',
+      expect.stringContaining('parent bot were deleted'),
+    )
+
+    // 4. Deleting parent locally while child sub-bot is open clears activeBotId cleanly.
+    useBots.getState().syncBots({ bots: [parent, sub] })
+    await useBots.getState().openBot(sub.id)
+    await useBots.getState().deleteBot(parent.id)
+    expect(useBots.getState().activeBotId).toBeNull()
+  })
 })

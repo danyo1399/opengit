@@ -601,6 +601,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     openBot: async (botId, openOptions) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
+      const knownTarget = get().bots.find((bot) => bot.id === botId) ?? null
       set({
         paneOpen: true,
         activeBotId: botId,
@@ -616,7 +617,22 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return detail
       } catch (cause) {
         const message = errorMessage(cause)
+        const stateAfter = get()
+        const survivingParent =
+          knownTarget?.parentBotId
+            ? (stateAfter.bots.find((b) => b.id === knownTarget.parentBotId) ?? null)
+            : null
+        if (survivingParent && stateAfter.activeBotId === botId) {
+          toast(
+            'info',
+            'Sub-bot unavailable',
+            `"${knownTarget!.name}" is no longer available. Returned to ${survivingParent.name}’s channel.`,
+          )
+          void get().openBot(survivingParent.id, { subView: 'channel' })
+          return null
+        }
         set((state) => ({
+          activeBotId: state.activeBotId === botId ? null : state.activeBotId,
           loadingBotId: state.loadingBotId === botId ? null : state.loadingBotId,
           error: message,
         }))
@@ -1006,7 +1022,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, cliHarnesses, degraded }) => {
-      const prevBots = get().bots
+      const prevState = get()
+      const prevBots = prevState.bots
+      const prevActiveId = prevState.activeBotId
+      const prevActiveBot = prevActiveId ? (prevBots.find((bot) => bot.id === prevActiveId) ?? null) : null
       const nextBotIds = new Set(bots.map((bot) => bot.id))
       const removedIds: string[] = []
       for (const prev of prevBots) {
@@ -1021,9 +1040,31 @@ export const useBots = create<BotStoreState>()((set, get) => {
         inflightRoutines.delete(removedId)
         eventBatcher.clear(removedId)
       }
+      let recoveredParentId: string | null = null
+      let recoveryToast: { title: string; body: string } | null = null
       set((state) => {
         const nextDegraded = degraded === undefined ? state.degraded : degraded
-        const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
+        const activeStillExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
+        let nextActiveBotId: string | null = activeStillExists ? state.activeBotId : null
+        let nextPendingSubView = state.pendingSubView
+        if (!nextDegraded && state.activeBotId && !activeStillExists && prevActiveBot?.parentBotId) {
+          const survivingParent = bots.find((bot) => bot.id === prevActiveBot.parentBotId) ?? null
+          if (survivingParent) {
+            nextActiveBotId = survivingParent.id
+            nextPendingSubView = 'channel'
+            recoveredParentId = survivingParent.id
+            recoveryToast = {
+              title: 'Sub-bot removed',
+              body: `"${prevActiveBot.name}" was deleted or left the channel. Returned to ${survivingParent.name}’s channel.`,
+            }
+          } else {
+            nextActiveBotId = null
+            recoveryToast = {
+              title: 'Sub-bot removed',
+              body: `"${prevActiveBot.name}" and its parent bot were deleted.`,
+            }
+          }
+        }
         const nextDefaultModel = defaultModel !== undefined ? defaultModel : state.defaultModel
         const nextDefaultEffort = defaultReasoningEffort !== undefined ? defaultReasoningEffort : state.defaultReasoningEffort
         let botModels = state.botModels
@@ -1145,9 +1186,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 skillInclusionsErrorByBot,
               }
             : {}),
-          activeBotId: activeExists ? state.activeBotId : null,
+          activeBotId: nextActiveBotId,
+          pendingSubView: nextPendingSubView,
         }
       })
+      if (recoveryToast) {
+        const notice = recoveryToast as { title: string; body: string }
+        toast('info', notice.title, notice.body)
+      }
+      if (recoveredParentId) {
+        void get().openBot(recoveredParentId, { subView: 'channel' })
+      }
     },
 
     observeEvent: (botId, event) => {
@@ -1410,6 +1459,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     deleteBot: async (botId) => {
+      const targetBot = get().bots.find((bot) => bot.id === botId) ?? null
+      const wasActive = get().activeBotId === botId
       await api.bots.delete(botId)
       const deletedIds = [
         botId,
@@ -1417,14 +1468,20 @@ export const useBots = create<BotStoreState>()((set, get) => {
           .bots.filter((bot) => bot.parentBotId === botId)
           .map((bot) => bot.id),
       ]
+      const deletedSet = new Set(deletedIds)
       for (const id of deletedIds) {
         paginationGeneration.delete(id)
         inflightAttachments.delete(id)
         inflightKnowledge.delete(id)
+        inflightSkillInclusions.delete(id)
         inflightPins.delete(id)
         inflightRoutines.delete(id)
         eventBatcher.clear(id)
       }
+      const returnParentId =
+        wasActive && targetBot?.parentBotId && !deletedSet.has(targetBot.parentBotId)
+          ? (get().bots.find((b) => b.id === targetBot.parentBotId)?.id ?? null)
+          : null
       set((state) => {
         const transcripts = { ...state.transcripts }
         const transcriptPagination = { ...state.transcriptPagination }
@@ -1541,9 +1598,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
           channelQueryById,
           channelLastViewedSeqById,
           conversationClearedAtByBot,
-          activeBotId: state.activeBotId === botId ? null : state.activeBotId,
+          activeBotId:
+            state.activeBotId && deletedSet.has(state.activeBotId)
+              ? returnParentId
+              : state.activeBotId,
+          ...(returnParentId ? { pendingSubView: 'channel' as const } : {}),
         }
       })
+      if (returnParentId) {
+        void get().openBot(returnParentId, { subView: 'channel' })
+        void get().loadChannel(returnParentId)
+      }
     },
 
     sendPrompt: async (botId, text, attachments) => {

@@ -25,6 +25,7 @@ import {
   type BotAvatarKind,
   type BotBackendKind,
   type BotCliHarnessInfo,
+  type BotGroup,
   type CreateBotInput,
   type UpdateBotInput,
 } from '@shared/bots'
@@ -50,6 +51,7 @@ function useEscapeClose(onClose: () => void) {
 export function BotFormDialog({
   bot,
   existingBots,
+  groups = [],
   models,
   defaultModel,
   cliHarnesses = [],
@@ -63,6 +65,7 @@ export function BotFormDialog({
 }: {
   bot: RemoteWebBotSummary | null
   existingBots: readonly RemoteWebBotSummary[]
+  groups?: readonly BotGroup[]
   models: readonly AgentModelInfo[]
   defaultModel: AgentModelInfo | null
   cliHarnesses?: readonly BotCliHarnessInfo[]
@@ -85,6 +88,16 @@ export function BotFormDialog({
   const hadExistingImage = Boolean(bot && bot.avatarKind === 'image' && bot.avatarImageVersion)
   const initialColor: BotAvatarColorId = bot?.avatarColor ?? suggested!.avatarColor
   const initialEmoji: string = bot?.avatarEmoji ?? suggested!.avatarEmoji
+
+  const isSubBot = Boolean(bot && bot.parentBotId !== null)
+  const parentBot = isSubBot
+    ? (existingBots.find((candidate) => candidate.id === bot!.parentBotId) ?? null)
+    : null
+  const parentBotName = isSubBot ? (parentBot?.name ?? bot!.parentBotId) : null
+  const inheritedSectionName =
+    isSubBot && parentBot?.groupId
+      ? (groups.find((group) => group.id === parentBot.groupId)?.name ?? null)
+      : null
 
   const [name, setName] = useState(bot?.name ?? '')
   const [about, setAbout] = useState(bot?.about ?? '')
@@ -303,10 +316,10 @@ export function BotFormDialog({
   )
 
   return (
-    <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label={bot ? 'Edit bot' : 'New bot'} data-testid="bot-form-dialog" onClick={onClose}>
+    <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label={bot ? (isSubBot ? 'Edit sub-bot' : 'Edit bot') : 'New bot'} data-testid="bot-form-dialog" onClick={onClose}>
       <form className="rw-sheet" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void handleSubmit(e)}>
         <div className="rw-sheet__head">
-          <h2>{bot ? 'Edit bot' : 'New bot'}</h2>
+          <h2>{bot ? (isSubBot ? 'Edit sub-bot' : 'Edit bot') : 'New bot'}</h2>
           <button type="button" className="rw-icon-btn" aria-label="Close" onClick={onClose}>
             <X className="rw-icon" aria-hidden />
           </button>
@@ -531,14 +544,34 @@ export function BotFormDialog({
               </select>
             </label>
           ) : (
-            <div className="rw-field" data-testid="bot-backend-fixed">
-              <span className="rw-field__label">Implementation backend</span>
-              <span className="rw-field__hint">
-                {isCli
-                  ? `${cliBotHarnessDisplayName(bot.cliHarnessId)} (fixed at creation)`
-                  : 'Pi (Built-in, fixed at creation)'}
-              </span>
-            </div>
+            <>
+              {isSubBot && parentBotName && (
+                <div className="rw-subbot-readonly-meta" data-testid="bot-subbot-readonly-meta">
+                  <div className="rw-field">
+                    <span className="rw-field__label">Parent bot</span>
+                    <span className="rw-field__hint" data-testid="bot-edit-parent-readonly">
+                      {parentBotName} (fixed)
+                    </span>
+                  </div>
+                  <div className="rw-field">
+                    <span className="rw-field__label">Section</span>
+                    <span className="rw-field__hint" data-testid="bot-edit-section-readonly">
+                      {inheritedSectionName
+                        ? `${inheritedSectionName} (inherited from ${parentBotName})`
+                        : `Ungrouped (inherited from ${parentBotName})`}
+                    </span>
+                  </div>
+                </div>
+              )}
+              <div className="rw-field" data-testid="bot-backend-fixed">
+                <span className="rw-field__label">Implementation backend</span>
+                <span className="rw-field__hint">
+                  {isCli
+                    ? `${cliBotHarnessDisplayName(bot.cliHarnessId)} (fixed at creation)`
+                    : 'Pi (Built-in, fixed at creation)'}
+                </span>
+              </div>
+            </>
           )}
 
           {isCli ? (

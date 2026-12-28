@@ -203,7 +203,15 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
 
 /** Open the "Edit bot" dialog to update name, about, appearance, model/CLI config, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
-  const { models, defaultModel, cliHarnesses, updateBot, setBotAvatarImage, removeBotAvatarImage } = useBots.getState()
+  const { bots, groups, models, defaultModel, cliHarnesses, updateBot, setBotAvatarImage, removeBotAvatarImage } =
+    useBots.getState()
+  const isSubBot = bot.parentBotId !== null
+  const parentBot = isSubBot ? (bots.find((candidate) => candidate.id === bot.parentBotId) ?? null) : null
+  const parentBotName = isSubBot ? (parentBot?.name ?? bot.parentBotId) : null
+  const inheritedSectionName =
+    isSubBot && parentBot?.groupId
+      ? (groups.find((group) => group.id === parentBot.groupId)?.name ?? null)
+      : null
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const initialSelected = [...(bot.mcpServers ?? [])]
@@ -227,7 +235,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
   let appearanceRev = 0
 
   return prompt<BotSummary>({
-    title: 'Edit bot',
+    title: isSubBot ? 'Edit sub-bot' : 'Edit bot',
     description: 'Updates are saved to SQLite and rewrite the bot’s generated AGENTS.md file.',
     icon: BotMessageSquare,
     width: 'md',
@@ -282,6 +290,8 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         cliHarnesses,
         mcpServers: mcpServersList,
         selectedMcpServers: selected,
+        parentBotName,
+        inheritedSectionName,
         onCliModelChange: (next) => form.setValue('cliModel', next),
         onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
         onPiModelChange: (next) => form.setValue('model', next),

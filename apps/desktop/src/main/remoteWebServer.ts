@@ -41,6 +41,7 @@ import {
   validateBotAvatarEmoji,
   validateSkillDescription,
   type BotAttachmentKind,
+  type BotChannelEventFilter,
   type BotKnowledgeListOptions,
   type CreateBotInput,
   type UpdateBotInput,
@@ -61,6 +62,7 @@ import {
   REMOTE_WEB_SSE_HEARTBEAT_MS,
   normalizeRemoteWebPort,
   sanitizeAttachmentForWeb,
+  sanitizeBotChannelDetailForWeb,
   sanitizeBotChannelLiveEventForWeb,
   sanitizeBotSkillInclusionForRemoteWeb,
   sanitizeBotSummaryForWeb,
@@ -481,7 +483,7 @@ function statusCodeForBotError(error: unknown): number {
   if (/no longer exists|not found/i.test(msg)) return 404
   if (/exceeds the 5 MB|size limit/i.test(msg)) return 413
   if (
-    /required|must be|invalid|sub-bots cannot|at most|maximum of|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
+    /required|must be|invalid|sub-bots cannot|only top-level|at most|maximum of|too large|cannot|already exists|duplicate|enter a name|permutation|unknown section|not supported|unsupported|corrupt|truncated|empty|single emoji|upload an avatar|could not decode/i.test(
       msg,
     )
   ) {
@@ -2095,6 +2097,15 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         if (method === 'PATCH') {
           const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
           if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+          if (body.parentBotId !== undefined) {
+            throw new HttpError(400, 'Bot parentage cannot be changed after creation.')
+          }
+          if (body.groupId !== undefined) {
+            throw new HttpError(400, 'Use POST /api/bots/:botId/group to change a top-level bot section.')
+          }
+          if (body.pinned !== undefined) {
+            throw new HttpError(400, 'Use POST /api/bots/:botId/pin to change a top-level bot pin state.')
+          }
           const patch: UpdateBotInput = {}
           if (body.name !== undefined) {
             if (typeof body.name !== 'string') throw new HttpError(400, 'Invalid bot name.')
@@ -2173,6 +2184,53 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       }
 
       const sub = segments[3]
+
+      // Channel & participants: GET /api/bots/:botId/channel
+      if (segments.length === 4 && sub === 'channel') {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        const rawBeforeSeq = searchParams.get('beforeSeq')
+        let beforeSeq: number | undefined
+        if (rawBeforeSeq !== null && rawBeforeSeq !== '') {
+          if (!/^\d+$/.test(rawBeforeSeq)) {
+            throw new HttpError(400, 'beforeSeq must be a positive integer.')
+          }
+          beforeSeq = Number(rawBeforeSeq)
+          if (!Number.isSafeInteger(beforeSeq) || beforeSeq <= 0) {
+            throw new HttpError(400, 'beforeSeq must be a positive integer.')
+          }
+        }
+        const rawFilter = searchParams.get('filter')
+        let filter: BotChannelEventFilter | undefined
+        if (rawFilter !== null && rawFilter !== '') {
+          if (rawFilter !== 'all' && rawFilter !== 'messages' && rawFilter !== 'lifecycle') {
+            throw new HttpError(400, 'filter must be all, messages, or lifecycle.')
+          }
+          filter = rawFilter
+        }
+        const rawLimit = searchParams.get('limit')
+        let limit: number | undefined
+        if (rawLimit !== null && rawLimit !== '') {
+          if (!/^\d+$/.test(rawLimit)) {
+            throw new HttpError(400, 'limit must be a positive integer.')
+          }
+          limit = Number(rawLimit)
+          if (!Number.isSafeInteger(limit) || limit <= 0) {
+            throw new HttpError(400, 'limit must be a positive integer.')
+          }
+        }
+        const rawQuery = searchParams.get('query')?.trim()
+        const detail = await options.bots.getChannel(botId, {
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+          ...(filter !== undefined ? { filter } : {}),
+          ...(rawQuery ? { query: rawQuery } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        sendJson(res, 200, sanitizeBotChannelDetailForWeb(detail), responseHeaders)
+        return
+      }
 
       // Avatar image: GET/HEAD/POST/DELETE /api/bots/:botId/avatar
       if (segments.length === 4 && sub === 'avatar') {

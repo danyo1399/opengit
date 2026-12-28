@@ -10291,8 +10291,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const toParticipant = (record: BotRecord, role: 'owner' | 'sub-bot'): BotChannelParticipant => {
         const live = resolvedLive.get(record.id)
         const activeLive = live && !live.disposed ? live : null
-        const busy = activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false
-        const compacting = activeLive ? activeLive.compacting : false
+        const compacting = activeLive ? (activeLive.compacting || Boolean(activeLive.handle.isCompacting)) : false
+        const busy = activeLive
+          ? (activeLive.transcript.busy ||
+              compacting ||
+              Boolean(activeLive.handle.isStreaming))
+          : false
         const waitingApproval = activeLive ? hasPendingApproval(activeLive.transcript) : false
         const homeDir = botHomeDir(record.id)
         const hasValidAvatarImage =

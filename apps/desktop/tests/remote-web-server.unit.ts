@@ -1840,4 +1840,196 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       await fs.rm(dir, { recursive: true, force: true })
     }
   })
+
+  test('exposes sanitized GET /api/bots/:id/channel, supports sub-bot detail/PATCH/prompt/delete, and rejects top-level-only sub-bot mutations (#185)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-subbot-unit-'))
+    const webDist = path.join(dir, 'dist')
+    await fs.mkdir(webDist, { recursive: true })
+    await fs.writeFile(path.join(webDist, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+    const eventBus = createEventBus()
+
+    const { bots, mcp } = makeMockBots(path.join(dir, 'bots', 'helper'))
+    const subSummary = makeBotSummary({
+      id: 'sub-worker',
+      name: 'Sub Worker',
+      parentBotId: 'helper',
+      homeDir: '/Users/alice/Library/Application Support/opengit/bots/sub-worker',
+      groupId: null,
+      pinned: false,
+    })
+
+    bots.list = vi.fn(async () => ({
+      bots: [makeBotSummary({ homeDir: path.join(dir, 'bots', 'helper') }), subSummary],
+      groups: [],
+      builtinGroupCollapsed: { pinned: false, ungrouped: false },
+      models: [SAMPLE_MODEL],
+      defaultModel: SAMPLE_MODEL,
+      defaultReasoningEffort: 'medium' as const,
+    }))
+    bots.open = vi.fn(async (botId: string): Promise<BotDetail> => ({
+      bot: botId === 'sub-worker' ? subSummary : makeBotSummary({ homeDir: path.join(dir, 'bots', 'helper') }),
+      transcript: EMPTY_TRANSCRIPT,
+      model: SAMPLE_MODEL,
+      reasoningEffort: 'medium',
+      models: [SAMPLE_MODEL],
+    }))
+    bots.update = vi.fn(async (botId, patch) => ({
+      ...(botId === 'sub-worker' ? subSummary : makeBotSummary({ homeDir: path.join(dir, 'bots', 'helper') })),
+      ...(patch.name ? { name: patch.name } : {}),
+      ...(patch.about !== undefined ? { about: patch.about } : {}),
+    }))
+    bots.setPinned = vi.fn(async (botId) => {
+      if (botId === 'sub-worker') throw new Error('Sub-bots cannot be pinned.')
+      return makeBotSummary()
+    })
+    bots.setBotGroup = vi.fn(async (botId) => {
+      if (botId === 'sub-worker') throw new Error('Sub-bots cannot be assigned to sections.')
+      return makeBotSummary()
+    })
+    bots.getChannel = vi.fn(async (botId) => {
+      if (botId === 'sub-worker') throw new Error('Only top-level bots own a channel.')
+      return {
+        channelId: 'helper',
+        ownerBotId: 'helper',
+        participants: [
+          {
+            botId: 'helper',
+            name: 'Helper',
+            role: 'owner' as const,
+            status: 'idle' as const,
+            busy: false,
+            compacting: false,
+            waitingApproval: false,
+            queuedCount: 0,
+            avatarKind: 'emoji' as const,
+            avatarColor: 'blue',
+            avatarEmoji: '🤖',
+            avatarImageVersion: null,
+            highWaterMark: 2,
+            leftAt: null,
+          },
+          {
+            botId: 'sub-worker',
+            name: 'Sub Worker',
+            role: 'sub-bot' as const,
+            status: 'idle' as const,
+            busy: false,
+            compacting: false,
+            waitingApproval: false,
+            queuedCount: 0,
+            avatarKind: 'emoji' as const,
+            avatarColor: 'green',
+            avatarEmoji: '🦊',
+            avatarImageVersion: null,
+            highWaterMark: 2,
+            leftAt: null,
+          },
+        ],
+        events: [
+          {
+            channelId: 'helper',
+            seq: 2,
+            type: 'message.posted' as const,
+            actorBotId: 'helper',
+            at: 1_700_000_005_000,
+            payload: {
+              senderBotId: 'helper',
+              senderNameAtSend: 'Helper',
+              recipientBotId: 'sub-worker',
+              mentions: [{ botId: 'sub-worker', nameAtSend: 'Sub Worker' }],
+              text: 'Check /Users/alice/private/report.md please',
+            },
+          },
+        ],
+        hasMore: false,
+        oldestSeq: 2,
+        newestSeq: 2,
+        latestSeq: 2,
+        totalEvents: 1,
+      }
+    })
+
+    const srv = createRemoteWebServer({
+      dataDir: () => dir,
+      bots,
+      mcp,
+      eventBus,
+      webDistDir: webDist,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+    })
+
+    try {
+      const status = await srv.start()
+      const { apiKey: key } = await srv.api.generateApiKey()
+      const loginRes = await fetch(`${status.url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: key }),
+      })
+      const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]
+      const csrfHeaders = { Cookie: cookie, [REMOTE_WEB_CSRF_HEADER]: '1', 'Content-Type': 'application/json' }
+
+      // GET /api/bots/helper/channel returns sanitized channel detail
+      const chanRes = await fetch(`${status.url}/api/bots/helper/channel?filter=messages&limit=25`, {
+        headers: { Cookie: cookie },
+      })
+      expect(chanRes.status).toBe(200)
+      const chanBody = (await chanRes.json()) as { channelId: string; participants: Array<{ botId: string }>; events: unknown[] }
+      expect(chanBody.channelId).toBe('helper')
+      expect(chanBody.participants.map((p) => p.botId)).toEqual(['helper', 'sub-worker'])
+      expect(JSON.stringify(chanBody)).not.toContain('/Users/alice')
+
+      // Invalid filter / beforeSeq -> 400; non-GET -> 405; sub-bot channel -> 400
+      expect((await fetch(`${status.url}/api/bots/helper/channel?filter=bogus`, { headers: { Cookie: cookie } })).status).toBe(400)
+      expect((await fetch(`${status.url}/api/bots/helper/channel?beforeSeq=0`, { headers: { Cookie: cookie } })).status).toBe(400)
+      expect((await fetch(`${status.url}/api/bots/helper/channel`, { method: 'POST', headers: csrfHeaders, body: '{}' })).status).toBe(405)
+      expect((await fetch(`${status.url}/api/bots/sub-worker/channel`, { headers: { Cookie: cookie } })).status).toBe(400)
+
+      // Sub-bot detail + sanitized DTO
+      const detailRes = await fetch(`${status.url}/api/bots/sub-worker`, { headers: { Cookie: cookie } })
+      expect(detailRes.status).toBe(200)
+      const detailBody = (await detailRes.json()) as { bot: Record<string, unknown> }
+      expect(detailBody.bot.parentBotId).toBe('helper')
+      expect(detailBody.bot.homeDir).toBeUndefined()
+
+      // Sub-bot PATCH succeeds for name/about, rejects parentBotId/groupId/pinned
+      const patchOk = await fetch(`${status.url}/api/bots/sub-worker`, {
+        method: 'PATCH',
+        headers: csrfHeaders,
+        body: JSON.stringify({ name: 'Renamed Sub', about: 'New role' }),
+      })
+      expect(patchOk.status).toBe(200)
+      expect(((await patchOk.json()) as { name: string }).name).toBe('Renamed Sub')
+
+      for (const badPatch of [{ parentBotId: null }, { groupId: 'grp-1' }, { pinned: true }]) {
+        const res = await fetch(`${status.url}/api/bots/sub-worker`, {
+          method: 'PATCH',
+          headers: csrfHeaders,
+          body: JSON.stringify(badPatch),
+        })
+        expect(res.status).toBe(400)
+      }
+
+      // Pin & group endpoints reject sub-bots with 400
+      expect(
+        (await fetch(`${status.url}/api/bots/sub-worker/pin`, { method: 'POST', headers: csrfHeaders, body: JSON.stringify({ pinned: true }) })).status,
+      ).toBe(400)
+      expect(
+        (await fetch(`${status.url}/api/bots/sub-worker/group`, { method: 'POST', headers: csrfHeaders, body: JSON.stringify({ groupId: 'grp-1' }) })).status,
+      ).toBe(400)
+
+      // Direct prompt to sub-bot works
+      const promptRes = await fetch(`${status.url}/api/bots/sub-worker/prompt`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ text: 'Hello sub-bot' }),
+      })
+      expect(promptRes.status).toBe(200)
+    } finally {
+      await srv.close()
+      eventBus.dispose()
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
 })

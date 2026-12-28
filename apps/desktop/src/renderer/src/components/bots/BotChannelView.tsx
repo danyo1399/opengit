@@ -25,6 +25,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowUpRight,
   CheckCircle2,
   FileText,
   Hash,
@@ -36,6 +37,7 @@ import {
   RotateCcw,
   Search,
   Square,
+  Terminal,
   Trash2,
   UserMinus,
   UserPlus,
@@ -48,6 +50,7 @@ import {
   type IncrementalBotTranscriptProjection,
 } from '@shared/transcriptProjection'
 import {
+  cliBotHarnessDisplayName,
   fallbackBotAvatarColor,
   fallbackBotAvatarEmoji,
   formatBotMessageTime,
@@ -138,10 +141,12 @@ function statusLabel(status: BotChannelParticipant['status']): string {
 export function ParticipantTranscriptDrawer({
   participant,
   homeDir,
+  onOpenSubBot,
   onClose,
 }: {
   participant: BotChannelParticipant
   homeDir: string
+  onOpenSubBot?: () => void
   onClose: () => void
 }) {
   const botId = participant.botId
@@ -509,6 +514,16 @@ export function ParticipantTranscriptDrawer({
           </div>
         </div>
         <div className="og-bots__channel-drawer-actions">
+          {participant.role === 'sub-bot' && onOpenSubBot && (
+            <Button
+              size="sm"
+              icon={ArrowUpRight}
+              onClick={onOpenSubBot}
+              data-testid="bot-channel-drawer-open-subbot"
+            >
+              Open sub-bot
+            </Button>
+          )}
           <IconButton
             icon={RefreshCw}
             label="Refresh transcript"
@@ -723,7 +738,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
   const detail = useBots((state) => state.channelsById[bot.id] ?? null)
   const loading = useBots((state) => Boolean(state.channelLoadingById[bot.id]))
   const error = useBots((state) => state.channelErrorById[bot.id] ?? null)
-  const { loadChannel, markChannelViewed, abortBot } = useBots.getState()
+  const { loadChannel, markChannelViewed, abortBot, openBot } = useBots.getState()
 
   const [filter, setFilter] = useState<BotChannelEventFilter>('all')
   const [searchInput, setSearchInput] = useState('')
@@ -741,12 +756,15 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
     void loadChannel(bot.id, { filter, query: debouncedSearch || undefined })
   }, [bot.id, filter, debouncedSearch, loadChannel])
 
-  // Refresh participant status when bot summaries update (busy/idle/name changes).
+  // Refresh participant status when bot summaries update (busy/idle/name/backend/unread changes).
   const subBotsSignature = useMemo(
     () =>
       allBots
         .filter((b) => b.id === bot.id || b.parentBotId === bot.id)
-        .map((b) => `${b.id}:${b.name}:${b.busy ? 1 : 0}:${b.waitingApproval ? 1 : 0}:${b.queuedCount ?? 0}`)
+        .map(
+          (b) =>
+            `${b.id}:${b.name}:${b.busy ? 1 : 0}:${b.compacting ? 1 : 0}:${b.cliManualControl ? 1 : 0}:${b.waitingApproval ? 1 : 0}:${b.queuedCount ?? 0}:${b.unread}:${b.backend ?? 'pi'}:${b.cliModel ?? ''}`,
+        )
         .join('|'),
     [allBots, bot.id],
   )
@@ -1092,12 +1110,15 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
       <section className="og-bots__channel-roster" aria-label="Channel participants" data-testid="bot-channel-participants">
         <div className="og-bots__channel-roster-head">
           <span>Participants ({participants.filter((p) => p.status !== 'left').length})</span>
-          <span className="og-bots__channel-roster-hint">Prompt via {bot.name}’s chat</span>
+          <span className="og-bots__channel-roster-hint">Select to preview · Open for full sub-bot view</span>
         </div>
         <ul className="og-bots__channel-participant-list">
           {participants.map((p) => {
             const isLeft = p.status === 'left'
             const isSelected = drawerBotId === p.botId
+            const summary = botsById.get(p.botId)
+            const isCliParticipant = summary?.backend === 'cli-agent'
+            const unreadCount = summary?.unread ?? 0
             return (
               <li
                 key={p.botId}
@@ -1127,9 +1148,20 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       <span className="og-bots__channel-role-tag">
                         {p.role === 'owner' ? 'Owner' : 'Sub-bot'}
                       </span>
+                      {isCliParticipant && !isLeft && (
+                        <span className="og-bots__channel-cli-tag" title={cliBotHarnessDisplayName(summary?.cliHarnessId)}>
+                          <Terminal className="og-bots__channel-cli-icon" aria-hidden />
+                          {summary?.cliModel || cliBotHarnessDisplayName(summary?.cliHarnessId)}
+                        </span>
+                      )}
                       <span className={cx('og-bots__channel-status', `og-bots__channel-status--${p.status}`)}>
                         {statusLabel(p.status)}
                       </span>
+                      {unreadCount > 0 && !isLeft && (
+                        <span className="og-bots__channel-unread-pill" data-testid="channel-subbot-unread">
+                          {unreadCount > 99 ? '99+' : unreadCount} unread
+                        </span>
+                      )}
                       {p.highWaterMark !== null && (
                         <span className="og-bots__channel-hwm" title={`High-water mark seq #${p.highWaterMark}`}>
                           seq #{p.highWaterMark}
@@ -1141,9 +1173,17 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                 {p.role === 'sub-bot' && !isLeft && (
                   <div className="og-bots__channel-participant-actions">
                     <IconButton
+                      icon={ArrowUpRight}
+                      label={`Open ${p.name}`}
+                      tip={`Open ${p.name} (chat, knowledge, routines, workflows, settings)`}
+                      size="sm"
+                      onClick={() => void openBot(p.botId)}
+                      data-testid="channel-subbot-open"
+                    />
+                    <IconButton
                       icon={FileText}
                       label={`Open transcript for ${p.name}`}
-                      tip="Open transcript"
+                      tip="Preview transcript"
                       size="sm"
                       active={isSelected}
                       onClick={() => setDrawerBotId((cur) => (cur === p.botId ? null : p.botId))}
@@ -1163,7 +1203,7 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
                       label={`New conversation for ${p.name}`}
                       tip="New conversation…"
                       size="sm"
-                      disabled={Boolean(degraded) || p.busy || Boolean(botsById.get(p.botId)?.compacting) || Boolean(botsById.get(p.botId)?.cliManualControl)}
+                      disabled={Boolean(degraded) || p.busy || Boolean(summary?.compacting) || Boolean(summary?.cliManualControl)}
                       onClick={() => void handleNewSubBotConversation(p)}
                       data-testid="channel-subbot-new-conversation"
                     />
@@ -1237,6 +1277,9 @@ export function BotChannelView({ bot, onBack }: { bot: BotSummary; onBack: () =>
           <ParticipantTranscriptDrawer
             participant={drawerParticipant}
             homeDir={botsById.get(drawerParticipant.botId)?.homeDir ?? bot.homeDir}
+            onOpenSubBot={
+              drawerParticipant.role === 'sub-bot' ? () => void openBot(drawerParticipant.botId) : undefined
+            }
             onClose={() => setDrawerBotId(null)}
           />
         ) : (

@@ -15,6 +15,7 @@ import {
   useActivity,
 } from '@renderer/state/activityStore'
 import { useApp, type Tab } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { fullDateTime } from '@renderer/util/format'
@@ -80,18 +81,39 @@ export function ActivityView() {
   // so a restored exchange that was deleted/cleared while away closes gracefully.
   const restoredInspectorIdRef = useRef<string | null>(inspector.exchangeId)
 
+  const bots = useBots((state) => state.bots)
+  const botsLoaded = useBots((state) => state.loaded)
+
+  useEffect(() => {
+    if (scope === 'bot' && !botsLoaded) {
+      void useBots.getState().hydrate()
+    }
+  }, [scope, botsLoaded])
+
   const botOptions = useMemo(() => {
     if (scope !== 'bot') return []
+    const botsById = new Map(bots.map((b) => [b.id, b]))
     const seen = new Map<string, string>()
     for (const entry of entries) {
       if (!entry.botId) continue
       if (!seen.has(entry.botId)) {
-        const prefix = entry.detail.split(' · ')[0]?.trim()
-        seen.set(entry.botId, prefix && entry.aiExchangeId ? prefix : entry.botId)
+        const known = botsById.get(entry.botId)
+        if (known) {
+          const parent = known.parentBotId ? botsById.get(known.parentBotId) : null
+          seen.set(
+            entry.botId,
+            known.parentBotId
+              ? `${known.name} (sub-bot of ${parent?.name ?? known.parentBotId})`
+              : known.name,
+          )
+        } else {
+          const prefix = entry.detail.split(' · ')[0]?.trim()
+          seen.set(entry.botId, prefix && entry.aiExchangeId ? prefix : entry.botId)
+        }
       }
     }
     return [...seen.entries()].map(([id, label]) => ({ id, label }))
-  }, [scope, entries])
+  }, [scope, entries, bots])
 
   useEffect(() => {
     if (scope !== 'bot' && inspector.exchangeId !== null) closeInspector()
