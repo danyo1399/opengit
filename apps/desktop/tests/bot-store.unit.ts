@@ -941,4 +941,134 @@ describe('botStore', () => {
     expect(cancelled.outcome).toBe('cancelled')
     expect(botsApiMock.cancelTask).toHaveBeenCalledWith('bot-sub', 'wait:w1')
   })
+
+  it('triggers a follow-up reload on overlapping bots:tasks invalidations without overwriting fresher counts, and cleans up task state on bot delete', async () => {
+    const bot = makeBot({ id: 'bot-race', name: 'Race Bot' })
+    useBots.setState({ bots: [bot], loaded: true })
+
+    const activeTask = {
+      taskId: 'wait:w-race',
+      kind: 'direct_wait' as const,
+      status: 'waiting' as const,
+      ownerBotId: 'bot-race',
+      title: 'Waiting on worker',
+      target: { kind: 'bot' as const, id: 'bot-worker', name: 'Worker' },
+      createdAt: 1000,
+      updatedAt: 1000,
+      startedAt: 1000,
+      finishedAt: null,
+      cancellable: true,
+      nonCancellableReason: null,
+      outcome: null,
+      error: null,
+      cancelledBy: null,
+      refs: { sourceId: 'w-race', targetBotId: 'bot-worker' },
+    }
+    const completedTask = {
+      ...activeTask,
+      status: 'completed' as const,
+      updatedAt: 1200,
+      finishedAt: 1200,
+      cancellable: false,
+      outcome: 'replied',
+    }
+
+    let resolveFirst!: (val: {
+      botId: string
+      tasks: typeof activeTask[]
+      activeCount: number
+      totalCount: number
+      hasMore: boolean
+      updatedAt: number
+    }) => void
+    const firstPromise = new Promise<{
+      botId: string
+      tasks: typeof activeTask[]
+      activeCount: number
+      totalCount: number
+      hasMore: boolean
+      updatedAt: number
+    }>((resolve) => {
+      resolveFirst = resolve
+    })
+
+    let resolveSecond!: (val: {
+      botId: string
+      tasks: typeof completedTask[]
+      activeCount: number
+      totalCount: number
+      hasMore: boolean
+      updatedAt: number
+    }) => void
+    const secondPromise = new Promise<{
+      botId: string
+      tasks: typeof completedTask[]
+      activeCount: number
+      totalCount: number
+      hasMore: boolean
+      updatedAt: number
+    }>((resolve) => {
+      resolveSecond = resolve
+    })
+
+    let calls = 0
+    botsApiMock.listTasks.mockImplementation(() => {
+      calls += 1
+      return calls === 1 ? firstPromise : secondPromise
+    })
+
+    // Start first fetch (captures stale state where task is still waiting)
+    const inflight = useBots.getState().loadBotTasks('bot-race')
+    expect(calls).toBe(1)
+
+    // While first fetch is in-flight, rapid bots:tasks transition arrives saying task completed (activeCount = 0)
+    useBots.getState().syncBotTasks({
+      botId: 'bot-race',
+      activeSummary: { activeCount: 0, waitingCount: 0, runningCount: 0, topTasks: [] },
+      reason: 'wait_completed',
+      at: 1200,
+    })
+    expect(useBots.getState().countsByBot['bot-race']?.activeTasks).toBe(0)
+
+    // Resolve stale first fetch (activeCount = 1): must NOT overwrite fresher count 0, and MUST trigger follow-up fetch
+    resolveFirst({
+      botId: 'bot-race',
+      tasks: [activeTask],
+      activeCount: 1,
+      totalCount: 1,
+      hasMore: false,
+      updatedAt: 1000,
+    })
+    await inflight
+    // Allow .finally() microtask to launch follow-up fetch
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(useBots.getState().countsByBot['bot-race']?.activeTasks).toBe(0)
+    expect(calls).toBe(2)
+
+    // Resolve follow-up fetch with final completed state
+    resolveSecond({
+      botId: 'bot-race',
+      tasks: [completedTask],
+      activeCount: 0,
+      totalCount: 1,
+      hasMore: false,
+      updatedAt: 1200,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(useBots.getState().tasksByBot['bot-race']).toHaveLength(1)
+    expect(useBots.getState().tasksByBot['bot-race']?.[0]?.status).toBe('completed')
+    expect(useBots.getState().tasksLoadedByBot['bot-race']).toBe(true)
+    expect(useBots.getState().countsByBot['bot-race']?.activeTasks).toBe(0)
+
+    // Deleting the bot clears all task maps cleanly
+    botsApiMock.delete.mockResolvedValueOnce(undefined)
+    await useBots.getState().deleteBot('bot-race')
+    expect(useBots.getState().tasksByBot['bot-race']).toBeUndefined()
+    expect(useBots.getState().tasksLoadedByBot['bot-race']).toBeUndefined()
+    expect(useBots.getState().tasksLoadingByBot['bot-race']).toBeUndefined()
+    expect(useBots.getState().tasksErrorByBot['bot-race']).toBeUndefined()
+  })
 })

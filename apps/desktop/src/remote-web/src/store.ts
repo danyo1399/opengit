@@ -501,6 +501,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
   const inflightTasks = new Map<string, Promise<BotTaskSummary[]>>()
+  const pendingTasksReload = new Set<string>()
+  const tasksGeneration = new Map<string, number>()
   const inflightWorkflows = new Map<string, Promise<RemoteWebWorkflowSummary[]>>()
   const inflightWorkflowDetails = new Map<string, Promise<RemoteWebWorkflowDetailResponse>>()
   const inflightWorkflowRunDetails = new Map<string, Promise<RemoteWebWorkflowRunDetailResponse>>()
@@ -833,6 +835,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             skillLibraryRevision: state.skillLibraryRevision + 1,
             pinsLoadedByBot: {},
             routinesLoadedByBot: {},
+            tasksLoadedByBot: {},
             workflowsLoadedByBot: {},
             workflowDetailsByKey: {},
             workflowRunDetailsByKey: {},
@@ -1213,6 +1216,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         }
         if (name === 'bots:tasks') {
           const data = payload as BotTasksChangedPayload
+          tasksGeneration.set(data.botId, (tasksGeneration.get(data.botId) ?? 0) + 1)
           set((state) => {
             const prevCounts = state.countsByBot[data.botId] ?? EMPTY_COUNTS
             const nextBots = state.bots.map((b) =>
@@ -1242,7 +1246,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               },
             }
           })
-          if (get().tasksLoadedByBot[data.botId]) {
+          if (get().tasksLoadedByBot[data.botId] || inflightTasks.has(data.botId)) {
             void get().loadBotTasks(data.botId, { force: true }).catch(() => undefined)
           }
           return
@@ -1411,6 +1415,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightSkillLibrary = null
       inflightPins.clear()
       inflightRoutines.clear()
+      inflightTasks.clear()
+      pendingTasksReload.clear()
+      tasksGeneration.clear()
       inflightWorkflows.clear()
       inflightWorkflowDetails.clear()
       inflightWorkflowRunDetails.clear()
@@ -1445,6 +1452,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       inflightSkillLibrary = null
       inflightPins.clear()
       inflightRoutines.clear()
+      inflightTasks.clear()
+      pendingTasksReload.clear()
+      tasksGeneration.clear()
       inflightWorkflows.clear()
       inflightWorkflowDetails.clear()
       inflightWorkflowRunDetails.clear()
@@ -2134,6 +2144,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         inflightSkillInclusions.delete(id)
         inflightPins.delete(id)
         inflightRoutines.delete(id)
+        inflightTasks.delete(id)
+        pendingTasksReload.delete(id)
+        tasksGeneration.delete(id)
         inflightWorkflows.delete(id)
         pendingWorkflowRefetch.delete(id)
         for (const key of [...pendingWorkflowDetailRefetch]) {
@@ -2179,6 +2192,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const routinesLoadedByBot = { ...state.routinesLoadedByBot }
         const routinesLoadingByBot = { ...state.routinesLoadingByBot }
         const routinesErrorByBot = { ...state.routinesErrorByBot }
+        const tasksByBot = { ...state.tasksByBot }
+        const tasksLoadedByBot = { ...state.tasksLoadedByBot }
+        const tasksLoadingByBot = { ...state.tasksLoadingByBot }
+        const tasksErrorByBot = { ...state.tasksErrorByBot }
         const workflowsByBot = { ...state.workflowsByBot }
         const workflowsLoadedByBot = { ...state.workflowsLoadedByBot }
         const workflowsLoadingByBot = { ...state.workflowsLoadingByBot }
@@ -2221,6 +2238,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           delete routinesLoadedByBot[id]
           delete routinesLoadingByBot[id]
           delete routinesErrorByBot[id]
+          delete tasksByBot[id]
+          delete tasksLoadedByBot[id]
+          delete tasksLoadingByBot[id]
+          delete tasksErrorByBot[id]
           delete workflowsByBot[id]
           delete workflowsLoadedByBot[id]
           delete workflowsLoadingByBot[id]
@@ -2265,6 +2286,10 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           routinesLoadedByBot,
           routinesLoadingByBot,
           routinesErrorByBot,
+          tasksByBot,
+          tasksLoadedByBot,
+          tasksLoadingByBot,
+          tasksErrorByBot,
           workflowsByBot,
           workflowsLoadedByBot,
           workflowsLoadingByBot,
@@ -3140,7 +3165,16 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return get().tasksByBot[botId] ?? []
       }
       const existing = inflightTasks.get(botId)
-      if (existing) return existing
+      if (existing) {
+        if (opts?.force) {
+          pendingTasksReload.add(botId)
+          tasksGeneration.set(botId, (tasksGeneration.get(botId) ?? 0) + 1)
+        }
+        return existing
+      }
+      const gen = (tasksGeneration.get(botId) ?? 0) + 1
+      tasksGeneration.set(botId, gen)
+      pendingTasksReload.delete(botId)
       set((state) => ({
         tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: true },
         tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
@@ -3148,32 +3182,49 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const promise = remoteApi
         .listTasks(botId, { includeTerminal: true, limit: 100 })
         .then((res) => {
-          set((state) => {
-            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
-            return {
-              tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
-              tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
-              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
-              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
-              countsByBot: {
-                ...state.countsByBot,
-                [botId]: { ...prevCounts, activeTasks: res.activeCount },
-              },
-            }
-          })
+          const stale = tasksGeneration.get(botId) !== gen || pendingTasksReload.has(botId)
+          if (!stale) {
+            set((state) => {
+              const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+              return {
+                tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
+                tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
+                tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+                tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+                countsByBot: {
+                  ...state.countsByBot,
+                  [botId]: { ...prevCounts, activeTasks: res.activeCount },
+                },
+              }
+            })
+          }
           return res.tasks
         })
         .catch((cause) => {
-          const message = remoteErrorMessage(cause)
-          set((state) => ({
-            tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
-            tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
-          }))
+          const stale = tasksGeneration.get(botId) !== gen || pendingTasksReload.has(botId)
+          if (!stale) {
+            const message = remoteErrorMessage(cause)
+            set((state) => ({
+              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
+            }))
+          }
           throw cause
         })
         .finally(() => {
           if (inflightTasks.get(botId) === promise) {
             inflightTasks.delete(botId)
+          }
+          if (pendingTasksReload.delete(botId) && get().authStatus === 'authenticated') {
+            const state = get()
+            const stillPresent =
+              state.bots.some((b) => b.id === botId) ||
+              state.activeBotId === botId ||
+              Boolean(state.tasksLoadedByBot[botId]) ||
+              Object.values(state.channelsById).some((ch) => ch.participants.some((p) => p.botId === botId))
+            if (stillPresent) {
+              void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
+            }
           }
         })
       inflightTasks.set(botId, promise)
@@ -3183,7 +3234,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     cancelBotTask: async (botId, taskId) => {
       try {
         const res = await remoteApi.cancelTask(botId, taskId)
-        if (get().tasksLoadedByBot[botId]) {
+        if (get().tasksLoadedByBot[botId] || inflightTasks.has(botId)) {
           void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
         }
         return res

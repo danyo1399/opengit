@@ -103,7 +103,9 @@ export interface BotTasksService {
   listTasks(botId: string, options?: BotTasksListOptions): Promise<BotTasksListResult>
   /** Fetch one unified sanitized task summary by namespaced `taskId` scoped to `botId`. */
   getTask(botId: string, taskId: string): Promise<BotTaskSummary | null>
-  /** Resolve the owning bot ID for a namespaced `taskId`, or `null` if unknown. */
+  /** Resolve all candidate owning/run-as bot IDs for a namespaced `taskId`. */
+  resolveTaskOwnerBotIds(taskId: string): Promise<string[]>
+  /** Resolve the primary owning bot ID for a namespaced `taskId`, or `null` if unknown. */
   resolveTaskOwnerBotId(taskId: string): Promise<string | null>
   /** Cancel a permitted non-terminal task owned by `botId`, dispatching to its owning primitive. */
   cancelTask(input: {
@@ -783,26 +785,39 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
     }
   }
 
-  async function resolveTaskOwnerBotId(taskId: string): Promise<string | null> {
+  async function resolveTaskOwnerBotIds(taskId: string): Promise<string[]> {
     const parsed = parseBotTaskId(taskId)
-    if (!parsed) return null
+    if (!parsed) return []
     switch (parsed.source) {
-      case 'wait':
-        return options.getBotsDb()?.getWaitTask(parsed.sourceId)?.ownerBotId ?? null
-      case 'watch':
-        return options.cliAgentWatches?.getWatch(parsed.sourceId)?.botId ?? null
+      case 'wait': {
+        const owner = options.getBotsDb()?.getWaitTask(parsed.sourceId)?.ownerBotId ?? null
+        return owner ? [owner] : []
+      }
+      case 'watch': {
+        const owner = options.cliAgentWatches?.getWatch(parsed.sourceId)?.botId ?? null
+        return owner ? [owner] : []
+      }
       case 'job': {
         const job = options.jobs?.getSummary(parsed.sourceId) ?? null
         if (!job || job.internal || job.kind === WORKFLOW_ADVANCE_JOB_KIND || job.kind === ROUTINE_FIRE_JOB_KIND) {
-          return null
+          return []
         }
-        return job.createdBy.kind === 'bot' ? job.createdBy.botId : null
+        return job.createdBy.kind === 'bot' ? [job.createdBy.botId] : []
       }
       case 'workflow-run': {
         const attr = options.workflows?.getRunBotAttributionSync(parsed.sourceId) ?? null
-        return attr?.ownerBotId ?? attr?.runAsBotId ?? null
+        if (!attr) return []
+        const out: string[] = []
+        if (attr.ownerBotId) out.push(attr.ownerBotId)
+        if (attr.runAsBotId && !out.includes(attr.runAsBotId)) out.push(attr.runAsBotId)
+        return out
       }
     }
+  }
+
+  async function resolveTaskOwnerBotId(taskId: string): Promise<string | null> {
+    const owners = await resolveTaskOwnerBotIds(taskId)
+    return owners[0] ?? null
   }
 
   async function cancelTask(input: {
@@ -1244,6 +1259,7 @@ export function createBotTasksService(options: CreateBotTasksServiceOptions): Bo
     shutdown,
     listTasks,
     getTask,
+    resolveTaskOwnerBotIds,
     resolveTaskOwnerBotId,
     cancelTask,
     getActiveTasksSummary,

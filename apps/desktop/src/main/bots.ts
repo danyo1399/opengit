@@ -2684,14 +2684,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
 
       // For channel waits, check if a matching `bot.turn.settled` event was persisted before restart.
-      if (wt.kind === 'channel_wait' && wt.channelId && wt.channelSeq !== null) {
+      // Require an exact persisted `targetTurnId` match so an unstarted wait (`targetTurnId === null`)
+      // is never falsely completed by an unrelated earlier/later settle event on the same target bot.
+      if (wt.kind === 'channel_wait' && wt.channelId && wt.channelSeq !== null && wt.targetTurnId) {
         const eventsPage = store.listChannelEventsPage(wt.channelId, { limit: 200 })
         const matchingSettle = eventsPage.events.find(
           (ev): ev is Extract<BotChannelEvent, { type: 'bot.turn.settled' }> =>
             ev.type === 'bot.turn.settled' &&
             ev.seq > wt.channelSeq! &&
             ev.actorBotId === wt.targetBotId &&
-            (wt.targetTurnId ? ev.payload.sourceTurnId === wt.targetTurnId : true),
+            ev.payload.sourceTurnId === wt.targetTurnId,
         )
         if (matchingSettle) {
           if (matchingSettle.payload.status === 'error') {
@@ -4329,6 +4331,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ? { ...item, steering: false, blockedReason: null }
       : item
 
+    if (cleanItem.waitTaskId) {
+      const waitTask = tryEnsureDb()?.getWaitTask(cleanItem.waitTaskId)
+      if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+        ackClaim()
+        cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(cleanItem), msg.id)
+        broadcastList()
+        return { dispatched: false }
+      }
+    }
+
     const prepared = await prepareInboxItemForDispatch(live, msg.id, cleanItem)
     if (closed) {
       releaseClaimWithoutPenalty()
@@ -4338,6 +4350,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ackClaim()
       cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
       return { dispatched: false }
+    }
+    if (prepared.item.waitTaskId) {
+      const waitTask = tryEnsureDb()?.getWaitTask(prepared.item.waitTaskId)
+      if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+        ackClaim()
+        cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
+        broadcastList()
+        return { dispatched: false }
+      }
     }
     if (isSessionBusyOrManual(live)) {
       releaseClaimWithoutPenalty()
@@ -8036,6 +8057,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   }
                   return
                 }
+                if (firstSteer.item.waitTaskId) {
+                  const waitTask = tryEnsureDb()?.getWaitTask(firstSteer.item.waitTaskId)
+                  if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+                    try {
+                      inboxQueues.ack(firstSteer.inboxId, { claimedBy: firstSteer.claimedBy })
+                    } catch {
+                      // Ignore during shutdown.
+                    }
+                    cleanupUnlinkedAttachments(
+                      session.botId,
+                      firstSteer.newlyCreatedAttachmentIds ?? firstSteer.attachmentIds,
+                      firstSteer.inboxId,
+                    )
+                    emit(session, event, { settledOrigin })
+                    broadcastList()
+                    return
+                  }
+                }
                 dispatchBotPrompt(session, record.name, firstSteer)
                 try {
                   inboxQueues.ack(firstSteer.inboxId, { claimedBy: firstSteer.claimedBy })
@@ -8131,6 +8170,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       return
                     }
                   }
+                  if (nextClaimed.payload.waitTaskId) {
+                    const waitTask = tryEnsureDb()?.getWaitTask(nextClaimed.payload.waitTaskId)
+                    if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+                      try {
+                        inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                      } catch {
+                        // Ignore during shutdown.
+                      }
+                      cleanupUnlinkedAttachments(
+                        session.botId,
+                        newlyCreatedAttachmentIdsOfItem(nextClaimed.payload),
+                        nextClaimed.id,
+                      )
+                      emit(session, event, { settledOrigin })
+                      broadcastList()
+                      return
+                    }
+                  }
                   const cleanItem: BotInboxItem =
                     nextClaimed.payload.blockedReason || nextClaimed.payload.steering
                       ? { ...nextClaimed.payload, steering: false, blockedReason: null }
@@ -8146,6 +8203,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                       // Ignore during shutdown.
                     }
                     return
+                  }
+                  if (prepared.item.waitTaskId) {
+                    const waitTask = tryEnsureDb()?.getWaitTask(prepared.item.waitTaskId)
+                    if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+                      try {
+                        inboxQueues.ack(nextClaimed.id, { claimedBy: nextClaimed.claimedBy ?? undefined })
+                      } catch {
+                        // Ignore during shutdown.
+                      }
+                      cleanupUnlinkedAttachments(
+                        session.botId,
+                        prepared.newlyCreatedAttachmentIds,
+                        nextClaimed.id,
+                      )
+                      emit(session, event, { settledOrigin })
+                      broadcastList()
+                      return
+                    }
                   }
                   dispatchBotPrompt(session, record.name, prepared)
                   try {
@@ -10281,6 +10356,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         const record = ensureDb().getBot(botId)
         if (record) {
+          if (steerEntry.item.waitTaskId) {
+            const waitTask = tryEnsureDb()?.getWaitTask(steerEntry.item.waitTaskId)
+            if (waitTask && isTerminalBotTaskStatus(waitTask.status)) {
+              try {
+                inboxQueues.ack(claimed.id, { claimedBy })
+              } catch {
+                // Ignore during shutdown.
+              }
+              cleanupUnlinkedAttachments(
+                botId,
+                steerEntry.newlyCreatedAttachmentIds ?? steerEntry.attachmentIds,
+                claimed.id,
+              )
+              broadcastList()
+              return
+            }
+          }
           dispatchBotPrompt(live, record.name, steerEntry)
           try {
             inboxQueues.ack(claimed.id, { claimedBy })
@@ -10715,6 +10807,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           liveNow.lastChatExchangeId = null
           liveNow.pendingToolMetrics.clear()
           liveNow.pendingUnlinkedOutgoingByToolName.clear()
+          liveNow.activeWaitTaskIds.clear()
+          liveNow.taskCancelAbortPending = false
           liveNow.compacting = false
           liveNow.hasPendingCompactionStart = false
           liveNow.compactionTerminalEmitted = false
@@ -10871,7 +10965,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             affectedWaitOwners.add(incomingWait.ownerBotId)
           }
         }
-        if (ownedActiveWaits.length > 0) {
+        if (ownedActiveWaits.length > 0 || dbResult.detachedWaitSourceMessageCount > 0) {
           notifyWaitTasksChanged(botId, 'conversation_cleared')
         }
         for (const ownerId of affectedWaitOwners) {

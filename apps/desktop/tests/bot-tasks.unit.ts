@@ -1592,3 +1592,353 @@ describe('Shared helpers, confirmation copy, and Remote Web REST/SSE sanitizatio
     expect(sseChunk).not.toContain('/Users/alice')
   })
 })
+
+describe('Reviewer round 1 regression tests: claim-vs-cancel race, startup channel_wait correlation, detach broadcast, and multi-owner workflow-run tools', () => {
+  it('skips dispatching a direct_wait turn if cancelled while its target bot.inbox item is already claimed', async () => {
+    const dir = await makeTempDir()
+    const opengitDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    opengitDb.get()
+    closeables.push(() => opengitDb.close())
+    const events = createEventBus({ sharedDb: opengitDb })
+    closeables.push(() => events.dispose())
+    const queues = createQueuesService({ sharedDb: opengitDb })
+    closeables.push(() => queues.shutdown())
+    const catalog = new BotToolRegistry()
+
+    let senderId = ''
+    let targetId = ''
+    let targetPrepareEnteredResolve!: () => void
+    const targetPrepareEntered = new Promise<void>((r) => {
+      targetPrepareEnteredResolve = r
+    })
+    let releaseTargetPrepare!: () => void
+    const targetPrepareGate = new Promise<void>((r) => {
+      releaseTargetPrepare = r
+    })
+    const targetPromptCalls: string[] = []
+
+    const sampleFile = path.join(dir, 'pixel.png')
+    await fs.writeFile(
+      sampleFile,
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    )
+
+    const { backend: baseBackend } = createControlledBackend({
+      onPrompt: async ({ botId, message, callTool }) => {
+        if (botId === senderId && message.includes('SEND_CLAIM_RACE')) {
+          const res = await callTool('message_bot', {
+            botId: targetId,
+            text: 'Run work that gets cancelled while claimed',
+            attachments: [{ path: sampleFile, store: true }],
+          })
+          expect(res.isError).toBeFalsy()
+          return
+        }
+        if (botId === targetId) {
+          targetPromptCalls.push(message)
+          await callTool('respond_to_message', { text: 'Should never run!' })
+        }
+      },
+    })
+
+    // Wrap backend.createChatSession to pause target's `prepareAttachments` AFTER inbox claim, BEFORE `dispatchBotPrompt`.
+    const wrappedBackend: AiBackend = {
+      ...baseBackend,
+      async createChatSession(sessionOptions) {
+        const handle = await baseBackend.createChatSession(sessionOptions)
+        if (sessionOptions.sessionId === targetId) {
+          return {
+            ...handle,
+            async prepareAttachments(attachments) {
+              targetPrepareEnteredResolve()
+              await targetPrepareGate
+              return handle.prepareAttachments(attachments)
+            },
+          }
+        }
+        return handle
+      },
+    }
+
+    let tasksSvcRef: ReturnType<typeof createBotTasksService> | null = null
+    const bots = createBotsApi({
+      backend: wrappedBackend,
+      dataDir: () => dir,
+      eventBus: events,
+      queues,
+      toolCatalog: catalog,
+      emitEvent: () => {},
+      emitTasksEvent: () => {},
+      initialSettings: { defaultModel: { provider: TEST_MODEL.provider, id: TEST_MODEL.id } } as never,
+      getTasksService: () => tasksSvcRef,
+    })
+    await bots.ready
+    closeables.push(() => {
+      releaseTargetPrepare()
+      return bots.shutdown()
+    })
+
+    const tasksSvc = createBotTasksService({
+      getBotsDb: () => bots.getDb(),
+      getLiveTargetState: (id) => bots.getLiveTargetState(id),
+      isInboxItemQueued: (id) => bots.isInboxItemQueued(id),
+      cancelWaitTarget: (input) => bots.cancelWaitTarget(input),
+      eventBus: events,
+    })
+    tasksSvcRef = tasksSvc
+    tasksSvc.start()
+    closeables.push(() => tasksSvc.shutdown())
+
+    const sender = await bots.api.create({ name: 'Race Sender', about: 'Sender' })
+    const target = await bots.api.create({ name: 'Race Target', about: 'Target', parentBotId: sender.id })
+    senderId = sender.id
+    targetId = target.id
+
+    // Trigger direct send; target's inbox item gets claimed and pauses inside prepareAttachments
+    await bots.api.prompt(senderId, 'SEND_CLAIM_RACE')
+    await targetPrepareEntered
+
+    const store = bots.getDb()!
+    const waits = store.listWaitTasksForOwner(senderId)
+    expect(waits).toHaveLength(1)
+    const wait = waits[0]!
+    expect(wait.targetInboxId).toBeTruthy()
+    // Confirm inbox message is currently claimed (not queued)
+    const claimedRow = queues.getCore()!.getMessage(wait.targetInboxId!)
+    expect(claimedRow?.state).toBe('claimed')
+
+    // Cancel the wait task while its inbox item is in `claimed` state
+    const cancelRes = await tasksSvc.cancelTask({
+      botId: senderId,
+      taskId: `wait:${wait.id}`,
+      actor: { kind: 'user' },
+    })
+    expect(cancelRes.ok).toBe(true)
+    expect(cancelRes.status).toBe('cancelled')
+
+    // Release prepareAttachments; dispatch must see the wait task is already terminal and skip dispatchBotPrompt!
+    releaseTargetPrepare()
+    await expect.poll(() => queues.getCore()!.getMessage(wait.targetInboxId!)?.state, { timeout: 3000 }).toBe('acked')
+    await new Promise((r) => setTimeout(r, 80))
+
+    expect(targetPromptCalls).toHaveLength(0)
+    expect(store.getWaitTask(wait.id)?.status).toBe('cancelled')
+  })
+
+  it('reconcileWaitTasksOnStartup does not falsely complete an unstarted channel_wait from an unrelated bot.turn.settled event', async () => {
+    const dir = await makeTempDir()
+    const opengitDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    opengitDb.get()
+    closeables.push(() => opengitDb.close())
+    const events = createEventBus({ sharedDb: opengitDb })
+    closeables.push(() => events.dispose())
+    const queues = createQueuesService({ sharedDb: opengitDb, manual: true })
+    closeables.push(() => queues.shutdown())
+    const catalog = new BotToolRegistry()
+
+    const { backend } = createControlledBackend({ onPrompt: async () => {} })
+    const bots = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      eventBus: events,
+      queues,
+      toolCatalog: catalog,
+    })
+    await bots.ready
+    closeables.push(() => bots.shutdown())
+
+    const owner = await bots.api.create({ name: 'Channel Owner', about: 'Owner' })
+    const sub = await bots.api.create({ name: 'Channel Sub', about: 'Sub', parentBotId: owner.id })
+    const store = bots.getDb()!
+
+    // Persist a channel mention event at seq N, then an UNRELATED bot.turn.settled by the same sub-bot at seq N+1
+    const mentionEv = store.appendChannelEvent({
+      channelId: owner.id,
+      type: 'message.posted',
+      actorBotId: owner.id,
+      payload: {
+        senderBotId: owner.id,
+        recipientBotId: sub.id,
+        text: '@Channel Sub task 2',
+        mentions: [{ botId: sub.id, nameAtSend: sub.name }],
+        senderNameAtSend: owner.name,
+      },
+      at: 2_000,
+    })
+    store.appendChannelEvent({
+      channelId: owner.id,
+      type: 'bot.turn.settled',
+      actorBotId: sub.id,
+      payload: {
+        botId: sub.id,
+        parentBotId: owner.id,
+        status: 'completed',
+        summary: 'Finished unrelated earlier turn',
+        sourceTurnId: 'unrelated-turn-99',
+        botNameAtSend: sub.name,
+      },
+      at: 2_100,
+    })
+
+    // Create an unstarted channel_wait (targetTurnId = null) whose inbox item is missing after restart
+    store.createWaitTask({
+      id: 'cw-unstarted-1',
+      ownerBotId: owner.id,
+      kind: 'channel_wait',
+      targetBotId: sub.id,
+      targetBotName: sub.name,
+      channelId: owner.id,
+      channelSeq: mentionEv.seq,
+      targetInboxId: 'missing-inbox-id',
+      targetTurnId: null,
+      summary: 'Waiting on Channel Sub in channel',
+      status: 'queued',
+      createdAt: 2_000,
+    })
+
+    const rec = bots.reconcileWaitTasksOnStartup()
+    expect(rec.failed).toBe(1)
+    expect(rec.completed).toBe(0)
+    const updated = store.getWaitTask('cw-unstarted-1')!
+    expect(updated.status).toBe('failed')
+    expect(updated.outcome).toBe('interrupted')
+  })
+
+  it('broadcasts conversation_cleared when New conversation detaches terminal wait sourceMessageId links, and resolves multi-owner workflow runs in get_task/cancel_task without explicit botId', async () => {
+    const dir = await makeTempDir()
+    const opengitDb = createSharedOpengitDb({ filePath: () => path.join(dir, 'opengit.sqlite') })
+    opengitDb.get()
+    closeables.push(() => opengitDb.close())
+    const events = createEventBus({ sharedDb: opengitDb })
+    closeables.push(() => events.dispose())
+    const queues = createQueuesService({ sharedDb: opengitDb, manual: true })
+    closeables.push(() => queues.shutdown())
+    const jobs = createJobsService({ sharedDb: opengitDb, manual: true })
+    closeables.push(() => jobs.shutdown())
+    const catalog = new BotToolRegistry()
+
+    let tasksSvcRef: ReturnType<typeof createBotTasksService> | null = null
+    const { backend } = createControlledBackend({ onPrompt: async () => {} })
+    const bots = createBotsApi({
+      backend,
+      dataDir: () => dir,
+      eventBus: events,
+      queues,
+      toolCatalog: catalog,
+      getTasksService: () => tasksSvcRef,
+    })
+    await bots.ready
+    closeables.push(() => bots.shutdown())
+
+    const workflows = createWorkflowsService({
+      sharedDb: opengitDb,
+      queues,
+      jobs,
+      events,
+      toolCatalog: catalog,
+      resolveBotContext: (id) => bots.getBotContext(id),
+    })
+    closeables.push(() => workflows.shutdown())
+
+    const tasksSvc = createBotTasksService({
+      getBotsDb: () => bots.getDb(),
+      getLiveTargetState: (id) => bots.getLiveTargetState(id),
+      isInboxItemQueued: (id) => bots.isInboxItemQueued(id),
+      cancelWaitTarget: (input) => bots.cancelWaitTarget(input),
+      jobs,
+      workflows,
+      eventBus: events,
+    })
+    tasksSvcRef = tasksSvc
+    tasksSvc.start()
+    closeables.push(() => tasksSvc.shutdown())
+
+    registerBotTaskTools(catalog, {
+      getService: () => tasksSvc,
+      listBots: () => bots.getDb()?.listBots() ?? [],
+    })
+
+    const botA = await bots.api.create({ name: 'Bot Alpha', about: 'Alpha' })
+    const botB = await bots.api.create({ name: 'Bot Beta', about: 'Beta' })
+    const botC = await bots.api.create({ name: 'Bot Gamma', about: 'Gamma' })
+    const store = bots.getDb()!
+
+    // 1. Terminal wait task with sourceMessageId only (NO active waits) -> New conversation must detach & broadcast!
+    const msgId = store.insertMessage(botA.id, { kind: 'user', text: 'hi' }, 1_000)
+    store.createWaitTask({
+      id: 'w-term-detach',
+      ownerBotId: botA.id,
+      kind: 'direct_wait',
+      targetBotId: botB.id,
+      targetBotName: botB.name,
+      sourceMessageId: String(msgId),
+      summary: 'Old completed wait',
+      status: 'waiting',
+      createdAt: 1_000,
+    })
+    store.completeWaitTask('w-term-detach', { outcome: 'replied', finishedAt: 1_100 })
+
+    const taskBroadcasts: Array<{ botId: string; reason: string }> = []
+    const unsub = events.subscribe('bot.tasks', (ev) => {
+      const p = ev as unknown as { botId: string; reason: string }
+      taskBroadcasts.push({ botId: p.botId, reason: p.reason })
+    })
+    closeables.push(unsub)
+
+    await bots.api.newConversation(botA.id)
+    expect(store.getWaitTask('w-term-detach')?.sourceMessageId).toBeNull()
+    expect(taskBroadcasts.some((b) => b.botId === botA.id && b.reason === 'conversation_cleared')).toBe(true)
+
+    // 2. Historical workflow run where ownerBotId = botA.id and runAsBotId = botB.id (legacy cross-bot attribution):
+    // botB sees the run in its list_tasks AND can inspect/cancel it via get_task/cancel_task WITHOUT explicit botId!
+    const wf = await workflows.api.create({
+      name: 'Legacy Cross-Attributed Flow',
+      description: 'Owned by A, run as B',
+      code: 'await ctx.sleep(60000); return { ok: true }',
+      ownerBotId: botA.id,
+      runAsBotId: botA.id,
+      enabled: true,
+    })
+    const runDetail = await workflows.api.run(wf.id, {}, { runAsBotId: botA.id })
+    // Simulate legacy historical run where run_as_bot_id differs from owner_bot_id
+    opengitDb
+      .get()!
+      .rawDb.prepare('UPDATE workflow_runs SET run_as_bot_id = ? WHERE id = ?')
+      .run(botB.id, runDetail.id)
+
+    const wfTaskId = `workflow-run:${runDetail.id}`
+    const ownerCandidates = await tasksSvc.resolveTaskOwnerBotIds(wfTaskId)
+    expect(ownerCandidates).toEqual([botA.id, botB.id])
+
+    const listB = await tasksSvc.listTasks(botB.id)
+    expect(listB.tasks.some((t) => t.taskId === wfTaskId)).toBe(true)
+
+    const runTool = (callerBotId: string, callerName: string, toolName: string, args: Record<string, unknown>) =>
+      catalog.executeTool(toolName, args, {
+        botId: callerBotId,
+        botName: callerName,
+        homeDir: dir,
+        profileIdentity: { profileId: 'p', profileName: 'P', authorName: 'A', email: 'a@b.c' },
+        emit: () => {},
+      })
+
+    // botB calls get_task without explicit botId -> succeeds!
+    const getByB = await runTool(botB.id, botB.name, 'get_task', { taskId: wfTaskId })
+    expect(getByB.isError).toBeFalsy()
+    expect(getByB.text).toContain('Legacy Cross-Attributed Flow')
+
+    // Unrelated botC calls get_task / cancel_task without explicit botId -> access_denied!
+    const getByC = await runTool(botC.id, botC.name, 'get_task', { taskId: wfTaskId })
+    expect(getByC.isError).toBe(true)
+    expect((getByC.details as { code?: string })?.code).toBe('access_denied')
+
+    const cancelByC = await runTool(botC.id, botC.name, 'cancel_task', { taskId: wfTaskId })
+    expect(cancelByC.isError).toBe(true)
+    expect((cancelByC.details as { code?: string })?.code).toBe('access_denied')
+
+    // botB calls cancel_task without explicit botId -> succeeds!
+    const cancelByB = await runTool(botB.id, botB.name, 'cancel_task', { taskId: wfTaskId })
+    expect(cancelByB.isError).toBeFalsy()
+    expect((cancelByB.details as { ok?: boolean })?.ok).toBe(true)
+  })
+})

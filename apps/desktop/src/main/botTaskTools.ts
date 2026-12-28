@@ -355,19 +355,29 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         }
         resolvedOwnerId = targetAuth.targetBotId
       } else {
-        const ownerId = await service.resolveTaskOwnerBotId(rawTaskId)
-        if (!ownerId) {
+        const candidateOwnerIds = await service.resolveTaskOwnerBotIds(rawTaskId)
+        if (candidateOwnerIds.length === 0) {
           return { text: `Task "${rawTaskId}" was not found.`, isError: true, details: { code: 'not_found' } }
         }
-        const ownerAuth = resolveOwnedTargetBot(ctx.botId, ownerId, bots)
-        if (!ownerAuth.allowed) {
+        const orderedCandidates = candidateOwnerIds.includes(ctx.botId)
+          ? [ctx.botId, ...candidateOwnerIds.filter((id) => id !== ctx.botId)]
+          : candidateOwnerIds
+        let authorizedTargetId: string | null = null
+        for (const candidateId of orderedCandidates) {
+          const ownerAuth = resolveOwnedTargetBot(ctx.botId, candidateId, bots)
+          if (ownerAuth.allowed) {
+            authorizedTargetId = ownerAuth.targetBotId
+            break
+          }
+        }
+        if (!authorizedTargetId) {
           return {
             text: `Access denied: you are not authorized to inspect task "${rawTaskId}".`,
             isError: true,
             details: { code: 'access_denied' },
           }
         }
-        resolvedOwnerId = ownerAuth.targetBotId
+        resolvedOwnerId = authorizedTargetId
       }
 
       const task = await service.getTask(resolvedOwnerId, rawTaskId)
@@ -448,22 +458,32 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         targetIsSelf = targetAuth.isSelf
         targetBotName = targetAuth.target.name || targetAuth.targetBotId
       } else {
-        const ownerId = await service.resolveTaskOwnerBotId(rawTaskId)
-        if (!ownerId) {
+        const candidateOwnerIds = await service.resolveTaskOwnerBotIds(rawTaskId)
+        if (candidateOwnerIds.length === 0) {
           // Delegate to cancelTask with caller's botId so internal-job/not-found errors remain actionable.
           resolvedOwnerId = ctx.botId
         } else {
-          const ownerAuth = resolveOwnedTargetBot(ctx.botId, ownerId, bots)
-          if (!ownerAuth.allowed) {
+          const orderedCandidates = candidateOwnerIds.includes(ctx.botId)
+            ? [ctx.botId, ...candidateOwnerIds.filter((id) => id !== ctx.botId)]
+            : candidateOwnerIds
+          let matchedAuth: Extract<ReturnType<typeof resolveOwnedTargetBot>, { allowed: true }> | null = null
+          for (const candidateId of orderedCandidates) {
+            const ownerAuth = resolveOwnedTargetBot(ctx.botId, candidateId, bots)
+            if (ownerAuth.allowed) {
+              matchedAuth = ownerAuth
+              break
+            }
+          }
+          if (!matchedAuth) {
             return {
               text: `Access denied: you are not authorized to cancel task "${rawTaskId}".`,
               isError: true,
               details: { code: 'access_denied' },
             }
           }
-          resolvedOwnerId = ownerAuth.targetBotId
-          targetIsSelf = ownerAuth.isSelf
-          targetBotName = ownerAuth.target.name || ownerAuth.targetBotId
+          resolvedOwnerId = matchedAuth.targetBotId
+          targetIsSelf = matchedAuth.isSelf
+          targetBotName = matchedAuth.target.name || matchedAuth.targetBotId
         }
       }
 

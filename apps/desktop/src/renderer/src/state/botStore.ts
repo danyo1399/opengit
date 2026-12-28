@@ -388,6 +388,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
   const inflightTasks = new Map<string, Promise<BotTaskSummary[]>>()
+  const pendingTasksReload = new Set<string>()
+  const tasksGeneration = new Map<string, number>()
   const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
@@ -1054,6 +1056,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
         inflightSkillInclusions.delete(removedId)
         inflightPins.delete(removedId)
         inflightRoutines.delete(removedId)
+        inflightTasks.delete(removedId)
+        pendingTasksReload.delete(removedId)
+        tasksGeneration.delete(removedId)
         eventBatcher.clear(removedId)
       }
       let recoveredParentId: string | null = null
@@ -1097,6 +1102,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
         let skillInclusionsLoadedByBot = state.skillInclusionsLoadedByBot
         let skillInclusionsLoadingByBot = state.skillInclusionsLoadingByBot
         let skillInclusionsErrorByBot = state.skillInclusionsErrorByBot
+        let tasksByBot = state.tasksByBot
+        let tasksLoadedByBot = state.tasksLoadedByBot
+        let tasksLoadingByBot = state.tasksLoadingByBot
+        let tasksErrorByBot = state.tasksErrorByBot
         let prunedRemoved = false
         if (removedIds.length > 0) {
           for (const removedId of removedIds) {
@@ -1110,7 +1119,11 @@ export const useBots = create<BotStoreState>()((set, get) => {
               removedId in skillInclusionsByBot ||
               removedId in skillInclusionsLoadedByBot ||
               removedId in skillInclusionsLoadingByBot ||
-              removedId in skillInclusionsErrorByBot
+              removedId in skillInclusionsErrorByBot ||
+              removedId in tasksByBot ||
+              removedId in tasksLoadedByBot ||
+              removedId in tasksLoadingByBot ||
+              removedId in tasksErrorByBot
             ) {
               if (!prunedRemoved) {
                 transcripts = { ...state.transcripts }
@@ -1123,6 +1136,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 skillInclusionsLoadedByBot = { ...state.skillInclusionsLoadedByBot }
                 skillInclusionsLoadingByBot = { ...state.skillInclusionsLoadingByBot }
                 skillInclusionsErrorByBot = { ...state.skillInclusionsErrorByBot }
+                tasksByBot = { ...state.tasksByBot }
+                tasksLoadedByBot = { ...state.tasksLoadedByBot }
+                tasksLoadingByBot = { ...state.tasksLoadingByBot }
+                tasksErrorByBot = { ...state.tasksErrorByBot }
                 prunedRemoved = true
               }
               delete transcripts[removedId]
@@ -1135,6 +1152,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
               delete skillInclusionsLoadedByBot[removedId]
               delete skillInclusionsLoadingByBot[removedId]
               delete skillInclusionsErrorByBot[removedId]
+              delete tasksByBot[removedId]
+              delete tasksLoadedByBot[removedId]
+              delete tasksLoadingByBot[removedId]
+              delete tasksErrorByBot[removedId]
               inflightSkillInclusions.delete(removedId)
             }
           }
@@ -1200,6 +1221,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
                 skillInclusionsLoadedByBot,
                 skillInclusionsLoadingByBot,
                 skillInclusionsErrorByBot,
+                tasksByBot,
+                tasksLoadedByBot,
+                tasksLoadingByBot,
+                tasksErrorByBot,
               }
             : {}),
           activeBotId: nextActiveBotId,
@@ -1492,6 +1517,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
         inflightSkillInclusions.delete(id)
         inflightPins.delete(id)
         inflightRoutines.delete(id)
+        inflightTasks.delete(id)
+        pendingTasksReload.delete(id)
+        tasksGeneration.delete(id)
         eventBatcher.clear(id)
       }
       const returnParentId =
@@ -1528,6 +1556,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const routinesLoadedByBot = { ...state.routinesLoadedByBot }
         const routinesLoadingByBot = { ...state.routinesLoadingByBot }
         const routinesErrorByBot = { ...state.routinesErrorByBot }
+        const tasksByBot = { ...state.tasksByBot }
+        const tasksLoadedByBot = { ...state.tasksLoadedByBot }
+        const tasksLoadingByBot = { ...state.tasksLoadingByBot }
+        const tasksErrorByBot = { ...state.tasksErrorByBot }
         const countsByBot = { ...state.countsByBot }
         const toolOutputsByBot = { ...state.toolOutputsByBot }
         const channelsById = { ...state.channelsById }
@@ -1572,6 +1604,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
           delete routinesLoadedByBot[id]
           delete routinesLoadingByBot[id]
           delete routinesErrorByBot[id]
+          delete tasksByBot[id]
+          delete tasksLoadedByBot[id]
+          delete tasksLoadingByBot[id]
+          delete tasksErrorByBot[id]
           delete countsByBot[id]
           delete toolOutputsByBot[id]
         }
@@ -1606,6 +1642,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
           routinesLoadedByBot,
           routinesLoadingByBot,
           routinesErrorByBot,
+          tasksByBot,
+          tasksLoadedByBot,
+          tasksLoadingByBot,
+          tasksErrorByBot,
           countsByBot,
           toolOutputsByBot,
           channelsById,
@@ -2475,7 +2515,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return get().tasksByBot[botId] ?? []
       }
       const existing = inflightTasks.get(botId)
-      if (existing) return existing
+      if (existing) {
+        if (opts?.force) {
+          pendingTasksReload.add(botId)
+          tasksGeneration.set(botId, (tasksGeneration.get(botId) ?? 0) + 1)
+        }
+        return existing
+      }
+      const gen = (tasksGeneration.get(botId) ?? 0) + 1
+      tasksGeneration.set(botId, gen)
+      pendingTasksReload.delete(botId)
       set((state) => ({
         tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: true },
         tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
@@ -2483,32 +2532,49 @@ export const useBots = create<BotStoreState>()((set, get) => {
       const promise = api.bots
         .listTasks(botId, { includeTerminal: true, limit: 100 })
         .then((res) => {
-          set((state) => {
-            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
-            return {
-              tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
-              tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
-              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
-              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
-              countsByBot: {
-                ...state.countsByBot,
-                [botId]: { ...prevCounts, activeTasks: res.activeCount },
-              },
-            }
-          })
+          const stale = tasksGeneration.get(botId) !== gen || pendingTasksReload.has(botId)
+          if (!stale) {
+            set((state) => {
+              const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+              return {
+                tasksByBot: { ...state.tasksByBot, [botId]: res.tasks },
+                tasksLoadedByBot: { ...state.tasksLoadedByBot, [botId]: true },
+                tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+                tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: null },
+                countsByBot: {
+                  ...state.countsByBot,
+                  [botId]: { ...prevCounts, activeTasks: res.activeCount },
+                },
+              }
+            })
+          }
           return res.tasks
         })
         .catch((cause) => {
-          const message = errorMessage(cause)
-          set((state) => ({
-            tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
-            tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
-          }))
+          const stale = tasksGeneration.get(botId) !== gen || pendingTasksReload.has(botId)
+          if (!stale) {
+            const message = errorMessage(cause)
+            set((state) => ({
+              tasksLoadingByBot: { ...state.tasksLoadingByBot, [botId]: false },
+              tasksErrorByBot: { ...state.tasksErrorByBot, [botId]: message },
+            }))
+          }
           throw cause
         })
         .finally(() => {
           if (inflightTasks.get(botId) === promise) {
             inflightTasks.delete(botId)
+          }
+          if (pendingTasksReload.delete(botId)) {
+            const state = get()
+            const stillPresent =
+              state.bots.some((b) => b.id === botId) ||
+              state.activeBotId === botId ||
+              Boolean(state.tasksLoadedByBot[botId]) ||
+              Object.values(state.channelsById).some((ch) => ch.participants.some((p) => p.botId === botId))
+            if (stillPresent) {
+              void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
+            }
           }
         })
       inflightTasks.set(botId, promise)
@@ -2516,6 +2582,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     },
 
     syncBotTasks: ({ botId, activeSummary }) => {
+      tasksGeneration.set(botId, (tasksGeneration.get(botId) ?? 0) + 1)
       set((state) => {
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
         const nextBots = state.bots.map((b) =>
@@ -2545,7 +2612,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           },
         }
       })
-      if (get().tasksLoadedByBot[botId]) {
+      if (get().tasksLoadedByBot[botId] || inflightTasks.has(botId)) {
         void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
       }
     },
@@ -2553,7 +2620,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     cancelBotTask: async (botId, taskId) => {
       try {
         const res = await api.bots.cancelTask(botId, taskId)
-        if (get().tasksLoadedByBot[botId]) {
+        if (get().tasksLoadedByBot[botId] || inflightTasks.has(botId)) {
           void get().loadBotTasks(botId, { force: true }).catch(() => undefined)
         }
         return res
@@ -2577,6 +2644,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
       inflightPins.clear()
       inflightRoutines.clear()
       inflightTasks.clear()
+      pendingTasksReload.clear()
+      tasksGeneration.clear()
       inflightToolOutputs.clear()
       eventBatcher.clearAll()
       set({ ...INITIAL_STATE })

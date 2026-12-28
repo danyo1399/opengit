@@ -1149,6 +1149,7 @@ export interface ClearBotConversationDbResult {
   deletedPins: number
   removedAttachments: BotAttachmentRecord[]
   knowledgeSourceIdsCleared: number
+  detachedWaitSourceMessageCount: number
   previousPiSessionFile: string | null
   previousCliSessionId: string | null
 }
@@ -4389,7 +4390,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             stmtClearKnowledgeSourceMessagesForBot.run(botId).changes ?? 0,
           )
 
-          stmtDetachWaitTaskSourceMessages.run(botId)
+          const detachedWaitSourceMessageCount = Number(
+            stmtDetachWaitTaskSourceMessages.run(botId).changes ?? 0,
+          )
 
           stmtResetBotConversationState.run(clearedAt, botId)
 
@@ -4401,6 +4404,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             deletedPins,
             removedAttachments,
             knowledgeSourceIdsCleared,
+            detachedWaitSourceMessageCount,
             previousPiSessionFile: existing.piSessionFile,
             previousCliSessionId: existing.cliSessionId,
           }
