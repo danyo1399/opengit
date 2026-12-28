@@ -1,4 +1,4 @@
-import { existsSync, promises as fs } from 'node:fs'
+import { promises as fs } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,6 +14,7 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import { cleanupFixtures, createFixture } from './fixture'
+import { createFakeInteractiveAntigravityBin, type FakeInteractiveAgyScript } from './fakeInteractiveAgy'
 import { AI_KEY, configureAi, launchApp, type LaunchedApp } from './harness'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -45,158 +46,33 @@ interface FakeCliInvocation {
   envHookPresent: boolean
 }
 
-async function createFakeAntigravityBin(dir: string): Promise<{
-  binPath: string
-  logPath: string
-  scriptPath: string
-  setScript: (script: Record<string, unknown>) => Promise<void>
-  readInvocations: () => Promise<FakeCliInvocation[]>
-}> {
-  const binPath = path.join(dir, 'fake-agy-e2e.mjs')
-  const logPath = path.join(dir, 'fake-agy-e2e-invocations.jsonl')
-  const scriptPath = path.join(dir, 'fake-agy-e2e-script.json')
-
-  const code = `#!${process.execPath}
-import fs from 'node:fs'
-import path from 'node:path'
-
-const logPath = ${JSON.stringify(logPath)}
-const scriptPath = ${JSON.stringify(scriptPath)}
-const argv = process.argv.slice(2)
-const cwd = process.cwd()
-
-function flagValue(flag) {
-  const idx = argv.indexOf(flag)
-  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null
-}
-
-const prompt = flagValue('--print') ?? ''
-const conversationArg = flagValue('--conversation')
-const modelArg = flagValue('--model')
-const effortArg = flagValue('--effort')
-
-const pluginMcpPath = path.join(cwd, '.agents', 'plugins', 'opengit-bot', 'mcp_config.json')
-let mcpUrl = null
-let mcpToken = null
-const hasPlugin = fs.existsSync(pluginMcpPath)
-if (hasPlugin) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(pluginMcpPath, 'utf8'))
-    const server = parsed?.mcpServers?.tools
-    mcpUrl = server?.url ?? server?.serverUrl ?? null
-    const auth = server?.headers?.Authorization ?? ''
-    mcpToken = auth.startsWith('Bearer ') ? auth.slice(7) : null
-  } catch {}
-}
-
-fs.appendFileSync(
-  logPath,
-  JSON.stringify({
-    argv,
-    cwd,
-    prompt,
-    conversationArg,
-    modelArg,
-    effortArg,
-    hasPlugin,
-    envHookPresent: 'OPENGIT_AGENT_HOOK' in process.env || 'OPENGIT_AGENT_NOTE' in process.env,
-  }) + '\\n',
-)
-
-let script = {}
-if (fs.existsSync(scriptPath)) {
-  try {
-    script = JSON.parse(fs.readFileSync(scriptPath, 'utf8'))
-  } catch {}
-}
-
-const turnIndex = fs.readFileSync(logPath, 'utf8').trim().split('\\n').length - 1
-const turns = Array.isArray(script.turns) ? script.turns : []
-const turn = turns[turnIndex] ?? script.defaultTurn ?? {}
-
-function emit(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\\n')
-}
-
-async function callMcp(toolName, args) {
-  if (!mcpUrl || !mcpToken) throw new Error('Missing MCP config in bot home')
-  await fetch(mcpUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcpToken },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-  })
-  const res = await fetch(mcpUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcpToken },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
-  })
-  return res.json()
-}
-
-async function main() {
-  const convId = turn.conversationId ?? conversationArg ?? script.conversationId ?? 'agy-e2e-conv-1'
-  emit({ event: 'init', conversation_id: convId })
-
-  if (typeof turn.delayMs === 'number' && turn.delayMs > 0) {
-    await new Promise((r) => setTimeout(r, turn.delayMs))
-  }
-
-  let stepIdx = 1
-  if (Array.isArray(turn.mcpCalls)) {
-    for (const call of turn.mcpCalls) {
-      const params = { ServerName: 'opengit-bot_tools', ToolName: call.name, Arguments: call.args ?? {} }
-      emit({
-        event: 'step_update',
-        step_update: { step_index: stepIdx, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool', parameters: params },
-      })
-      const resp = await callMcp(call.name, call.args ?? {})
-      const text = resp?.result?.content?.[0]?.text ?? JSON.stringify(resp)
-      emit({
-        event: 'step_update',
-        step_update: {
-          step_index: stepIdx,
-          state: 'DONE',
-          step_type: 'tool',
-          tool_name: 'call_mcp_tool',
-          parameters: params,
-          output: text,
-          is_error: Boolean(resp?.result?.isError || resp?.error),
-        },
-      })
-      stepIdx += 1
-    }
-  }
-
-  const responseText = typeof turn.response === 'string' ? turn.response : 'CLI reply: ' + prompt.slice(0, 60)
-  emit({
-    event: 'step_update',
-    step_update: { step_index: stepIdx, state: 'DONE', step_type: 'agent_response', text_delta: responseText },
-  })
-  emit({ event: 'result', result: { conversation_id: convId, status: 'SUCCESS', response: responseText } })
-}
-
-main().catch((err) => {
-  process.stderr.write(String(err?.stack ?? err) + '\\n')
-  process.exit(1)
-})
-`
-  await fs.writeFile(binPath, code, { mode: 0o755 })
-  await fs.writeFile(scriptPath, JSON.stringify({}), 'utf8')
+async function createFakeAntigravityBin(dir: string) {
+  const handle = await createFakeInteractiveAntigravityBin(dir, 'fake-agy-e2e.mjs')
   return {
-    binPath,
-    logPath,
-    scriptPath,
-    async setScript(script) {
-      await fs.writeFile(scriptPath, JSON.stringify(script), 'utf8')
-    },
-    async readInvocations() {
-      if (!existsSync(logPath)) return []
-      const raw = await fs.readFile(logPath, 'utf8')
-      return raw
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .map((l) => JSON.parse(l) as FakeCliInvocation)
+    binPath: handle.binPath,
+    logPath: handle.turnLogPath,
+    scriptPath: handle.scriptPath,
+    setScript: (script: FakeInteractiveAgyScript) => handle.setScript(script),
+    readProcesses: () => handle.readProcesses(),
+    readTurns: () => handle.readTurns(),
+    async readInvocations(): Promise<FakeCliInvocation[]> {
+      const [procs, turns] = await Promise.all([handle.readProcesses(), handle.readTurns()])
+      const byPid = new Map(procs.map((p) => [p.pid, p]))
+      return turns
+        .filter((t) => t.kind === 'prompt')
+        .map((turn) => {
+          const proc = byPid.get(turn.pid) ?? procs.at(-1)
+          return {
+            argv: proc?.argv ?? [],
+            cwd: proc?.cwd ?? turn.cwd,
+            prompt: turn.prompt,
+            conversationArg: proc?.conversationArg ?? null,
+            modelArg: proc?.modelArg ?? turn.modelArg,
+            effortArg: proc?.effortArg ?? turn.effortArg,
+            hasPlugin: proc?.hasPlugin ?? false,
+            envHookPresent: proc?.envHookPresent ?? false,
+          }
+        })
     },
   }
 }
@@ -450,6 +326,57 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(invsAll[1].modelArg).toBe('gemini-2.5-flash')
     expect(invsAll[1].effortArg).toBe('low')
     expect(invsAll[2].conversationArg).toBe('agy-desktop-conv-1')
+
+    // Verify turns 2 & 3 ran in ONE persistent process (only 2 total processes: initial + 1 clean restart after model edit!).
+    const procsBeforeTerminal = await fakeCli.readProcesses()
+    expect(procsBeforeTerminal).toHaveLength(2)
+
+    // 6. Issue #176: Open persistent CLI terminal view -> attaches to EXISTING PTY (no 3rd process!),
+    // shows scrollback + per-bot --log-file diagnostics, starts read-only, toggles to interactive, runs /compact,
+    // closes view leaving bot alive, and triggers Reset conversation preserving history!
+    await page.getByTestId('bot-cli-open-terminal').click()
+    await page.getByTestId('bot-cli-terminal-view').waitFor({ timeout: 10_000 })
+    await expect.poll(() => page.getByTestId('bot-cli-log-file-path').textContent()).toContain('antigravity.log')
+    expect(await page.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe('readonly')
+    await expect
+      .poll(() => page.getByTestId('bot-cli-terminal-text').textContent())
+      .toContain('Third turn queued mid-turn and drained in FIFO order.')
+    // Still 2 processes total (attached to existing PTY, never spawned a duplicate!).
+    expect((await fakeCli.readProcesses())).toHaveLength(2)
+
+    // Toggle to interactive control and invoke native /compact directly through the terminal!
+    await page.getByTestId('bot-cli-terminal-control-toggle').click()
+    expect(await page.getByTestId('bot-cli-terminal-control-toggle').getAttribute('data-control-mode')).toBe(
+      'interactive',
+    )
+    await page.getByTestId('bot-cli-terminal-send-compact').click()
+    await expect
+      .poll(() => page.getByTestId('bot-cli-terminal-text').textContent(), { timeout: 10_000 })
+      .toContain('Conversation compacted')
+
+    // Close terminal view -> returns to chat showing compaction notice, and process stays alive!
+    await page.getByTestId('bot-cli-terminal-back').click()
+    await page
+      .getByTestId('bot-notice')
+      .filter({ hasText: 'Conversation compacted.' })
+      .waitFor({ timeout: 10_000 })
+    expect((await fakeCli.readProcesses())).toHaveLength(2)
+
+    // Trigger Reset conversation from bot menu -> confirm -> notice appears while prior history remains intact!
+    await page.getByTestId('bot-menu').click()
+    await page.getByRole('menuitem', { name: /Reset conversation/i }).click()
+    const confirmDialog = page.getByRole('dialog')
+    await confirmDialog.getByRole('button', { name: 'Reset conversation' }).click()
+    await page
+      .getByTestId('bot-notice')
+      .filter({ hasText: 'Started a new conversation.' })
+      .waitFor({ timeout: 10_000 })
+    expect(
+      await page
+        .getByTestId('bot-message-assistant')
+        .filter({ hasText: 'Inspected clip.mp4: banner flickers at 0:03.' })
+        .count(),
+    ).toBeGreaterThanOrEqual(1)
   })
 
   test('Desktop E2E: parent Pi bot creates Antigravity CLI sub-bot, sends video attachment via message_bot, receives respond_to_message over MCP, and continues same CLI conversation on follow-up', async () => {
@@ -567,15 +494,15 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
       .filter({ hasText: 'FINAL_SUMMARY: Antigravity sub-bot confirmed overlap is narrow-viewport only.' })
       .waitFor({ timeout: 15_000 })
 
-    // Verify sub-bot ran with staged path (NOT raw external path) and reused the EXACT same conversation on follow-up!
+    // Verify sub-bot ran with staged path (NOT raw external path) and ran BOTH turns in ONE persistent process!
     const invs = await fakeCli.readInvocations()
     expect(invs).toHaveLength(2)
     expect(invs[0].prompt).toContain('repro-video.mp4')
     expect(invs[0].prompt).not.toContain(externalVideo)
     expect(invs[0].modelArg).toBe('gemini-2.5-pro')
     expect(invs[0].effortArg).toBe('medium')
-    expect(invs[1].conversationArg).toBe('agy-subbot-e2e-99')
     expect(invs[1].prompt).toContain('wide viewports')
+    expect((await fakeCli.readProcesses())).toHaveLength(1)
 
     // Zero managed CLI Sessions created.
     expect(
@@ -786,5 +713,20 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(invs[1].conversationArg).toBe('agy-rw-conv-1')
     expect(invs[1].modelArg).toBe('gemini-2.5-flash')
     expect(invs[1].effortArg).toBe('medium')
+
+    // Issue #176 Remote Web: trigger Compact conversation & Reset conversation from bot header menu!
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-menu-compact').click()
+    await expect
+      .poll(async () => (await fakeCli.readTurns()).filter((t) => t.kind === 'compact').length, { timeout: 10_000 })
+      .toBe(1)
+
+    await page.getByTestId('bot-menu').click()
+    await page.getByTestId('bot-menu-reset-conversation').click()
+    await page.getByRole('button', { name: 'Reset conversation' }).click()
+    await page
+      .getByText('Started a new conversation.')
+      .first()
+      .waitFor({ timeout: 10_000 })
   })
 })

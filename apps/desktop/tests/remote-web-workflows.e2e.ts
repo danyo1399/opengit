@@ -223,6 +223,13 @@ async function setupRemoteWebWorkflowsHarness() {
     removeQueued: async () => undefined,
     abort: async () => undefined,
     compact: async () => ({ summary: '', tokensBefore: 0 }),
+    attachCliTerminal: async () => {
+      throw new Error('not used')
+    },
+    detachCliTerminal: async () => undefined,
+    writeCliTerminal: async () => undefined,
+    resizeCliTerminal: async () => undefined,
+    resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
     setModel: async (id) => makeDetail(id === 'other' ? otherSummary : opsSummary),
     setReasoningEffort: async (id) => makeDetail(id === 'other' ? otherSummary : opsSummary),
     answer: async () => undefined,

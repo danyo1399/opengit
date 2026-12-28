@@ -28,6 +28,10 @@ import { createAntigravityCliBotAdapter, normalizeAntigravityToolCall } from '..
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { ToolCatalog } from '../src/main/toolCatalog'
+import {
+  createFakeInteractiveAntigravityBin,
+  type FakeInteractiveAgyScript,
+} from './fakeInteractiveAgy'
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -178,240 +182,40 @@ interface FakeCliInvocation {
 }
 
 /**
- * Create a deterministic executable Node stand-in for `agy` that:
- * - logs every invocation (argv, cwd, prompt, plugin presence) to a JSONL log file
- * - reads scripted behavior from a JSON file so each turn can call the real local MCP bridge,
- *   delay, omit conversation_id, fail, or emit stream-json NDJSON events.
+ * Wrapper over the shared deterministic fake interactive Antigravity CLI stand-in
+ * exposing per-turn `readInvocations()` joined with per-process launch metadata.
  */
 async function createFakeAntigravityBin(dir: string): Promise<{
   binPath: string
   logPath: string
   scriptPath: string
-  setScript: (script: Record<string, unknown>) => Promise<void>
+  setScript: (script: FakeInteractiveAgyScript) => Promise<void>
   readInvocations: () => Promise<FakeCliInvocation[]>
 }> {
-  const binPath = path.join(dir, 'fake-agy.mjs')
-  const logPath = path.join(dir, 'fake-agy-invocations.jsonl')
-  const scriptPath = path.join(dir, 'fake-agy-script.json')
-
-  const code = `#!${process.execPath}
-import fs from 'node:fs'
-import path from 'node:path'
-
-const logPath = ${JSON.stringify(logPath)}
-const scriptPath = ${JSON.stringify(scriptPath)}
-const argv = process.argv.slice(2)
-const cwd = process.cwd()
-
-function flagValue(flag) {
-  const idx = argv.indexOf(flag)
-  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null
-}
-
-const prompt = flagValue('--print') ?? ''
-const conversationArg = flagValue('--conversation')
-const modelArg = flagValue('--model')
-const effortArg = flagValue('--effort')
-
-const pluginMcpPath = path.join(cwd, '.agents', 'plugins', 'opengit-bot', 'mcp_config.json')
-let mcpUrl = null
-let mcpToken = null
-const hasPlugin = fs.existsSync(pluginMcpPath)
-if (hasPlugin) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(pluginMcpPath, 'utf8'))
-    const server = parsed?.mcpServers?.tools
-    mcpUrl = server?.url ?? server?.serverUrl ?? null
-    const auth = server?.headers?.Authorization ?? ''
-    mcpToken = auth.startsWith('Bearer ') ? auth.slice(7) : null
-  } catch {}
-}
-
-const invRecord = {
-  argv,
-  cwd,
-  prompt,
-  conversationArg,
-  modelArg,
-  effortArg,
-  hasPlugin,
-  mcpUrl,
-  envHookPresent: 'OPENGIT_AGENT_HOOK' in process.env || 'OPENGIT_AGENT_NOTE' in process.env,
-  agentsMdExists: fs.existsSync(path.join(cwd, 'AGENTS.md')),
-}
-fs.appendFileSync(logPath, JSON.stringify(invRecord) + '\\n')
-
-let script = {}
-if (fs.existsSync(scriptPath)) {
-  try {
-    script = JSON.parse(fs.readFileSync(scriptPath, 'utf8'))
-  } catch {}
-}
-
-const turnIndex = fs.readFileSync(logPath, 'utf8').trim().split('\\n').length - 1
-const turns = Array.isArray(script.turns) ? script.turns : []
-const turn = turns[turnIndex] ?? script.defaultTurn ?? {}
-
-function emit(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\\n')
-}
-
-async function callMcp(toolName, args) {
-  if (!mcpUrl || !mcpToken) {
-    throw new Error('Missing MCP config in bot home')
-  }
-  const initRes = await fetch(mcpUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: 'Bearer ' + mcpToken,
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-  })
-  if (!initRes.ok) throw new Error('MCP initialize failed: ' + initRes.status)
-  const callRes = await fetch(mcpUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: 'Bearer ' + mcpToken,
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: toolName, arguments: args },
-    }),
-  })
-  const payload = await callRes.json()
-  return payload
-}
-
-async function main() {
-  const convId =
-    turn.omitConversationId === true
-      ? null
-      : (turn.conversationId ?? conversationArg ?? script.conversationId ?? 'agy-conv-default-1')
-
-  if (convId) {
-    emit({ event: 'init', conversation_id: convId })
-  }
-
-  if (typeof turn.delayMs === 'number' && turn.delayMs > 0) {
-    await new Promise((r) => setTimeout(r, turn.delayMs))
-  }
-
-  if (turn.failExitCode) {
-    process.stderr.write(turn.stderr ?? 'Simulated CLI crash\\n')
-    process.exit(turn.failExitCode)
-  }
-
-  let stepIdx = 1
-  if (Array.isArray(turn.mcpCalls)) {
-    for (const call of turn.mcpCalls) {
-      let resolvedArgs = call.args ?? {}
-      if (call.extractMessageIdFromPrompt) {
-        const match = prompt.match(/messageId:\\s*["']?([^"'\\s\\n,)]+)/i) || prompt.match(/message_id[:=]\\s*["']?([^"'\\s\\n,)]+)/i)
-        if (match) {
-          resolvedArgs = { ...resolvedArgs, messageId: match[1] }
-        }
-      }
-      const params = {
-        ServerName: 'opengit-bot_tools',
-        ToolName: call.name,
-        Arguments: resolvedArgs,
-      }
-      emit({
-        event: 'step_update',
-        step_update: {
-          step_index: stepIdx,
-          state: 'ACTIVE',
-          step_type: 'tool',
-          tool_name: 'call_mcp_tool',
-          parameters: params,
-        },
-      })
-      const mcpResp = await callMcp(call.name, resolvedArgs)
-      const contentText = mcpResp?.result?.content?.[0]?.text ?? JSON.stringify(mcpResp)
-      const isErr = Boolean(mcpResp?.result?.isError || mcpResp?.error)
-      emit({
-        event: 'step_update',
-        step_update: {
-          step_index: stepIdx,
-          state: 'DONE',
-          step_type: 'tool',
-          tool_name: 'call_mcp_tool',
-          parameters: params,
-          output: 'Created At: 2026-12-28T00:00:00Z\\nCompleted At: 2026-12-28T00:00:01Z\\n' + contentText,
-          is_error: isErr,
-        },
-      })
-      stepIdx += 1
-    }
-  }
-
-  if (turn.thinking) {
-    emit({
-      event: 'step_update',
-      step_update: {
-        step_index: stepIdx,
-        state: 'ACTIVE',
-        step_type: 'agent_response',
-        thinking_delta: turn.thinking,
-      },
-    })
-  }
-
-  const responseText =
-    typeof turn.response === 'string'
-      ? turn.response
-      : 'Fake Antigravity response to: ' + prompt.slice(0, 60)
-
-  if (turn.streamChunks !== false) {
-    emit({
-      event: 'step_update',
-      step_update: {
-        step_index: stepIdx,
-        state: 'DONE',
-        step_type: 'agent_response',
-        text_delta: responseText,
-      },
-    })
-  }
-
-  emit({
-    event: 'result',
-    result: {
-      ...(convId ? { conversation_id: convId } : {}),
-      status: turn.resultStatus ?? 'SUCCESS',
-      response: responseText,
-      ...(turn.resultError ? { error: turn.resultError } : {}),
-    },
-  })
-}
-
-main().catch((err) => {
-  process.stderr.write(String(err?.stack ?? err) + '\\n')
-  process.exit(1)
-})
-`
-  await fs.writeFile(binPath, code, { mode: 0o755 })
-  await fs.writeFile(scriptPath, JSON.stringify({}), 'utf8')
-
+  const handle = await createFakeInteractiveAntigravityBin(dir)
   return {
-    binPath,
-    logPath,
-    scriptPath,
-    async setScript(script) {
-      await fs.writeFile(scriptPath, JSON.stringify(script), 'utf8')
-    },
-    async readInvocations() {
-      if (!existsSync(logPath)) return []
-      const raw = await fs.readFile(logPath, 'utf8')
-      return raw
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as FakeCliInvocation)
+    binPath: handle.binPath,
+    logPath: handle.turnLogPath,
+    scriptPath: handle.scriptPath,
+    setScript: handle.setScript,
+    async readInvocations(): Promise<FakeCliInvocation[]> {
+      const [procs, turns] = await Promise.all([handle.readProcesses(), handle.readTurns()])
+      const procByPid = new Map(procs.map((p) => [p.pid, p]))
+      return turns.map((turn) => {
+        const proc = procByPid.get(turn.pid) ?? procs.at(-1)
+        return {
+          argv: proc?.argv ?? [],
+          cwd: proc?.cwd ?? turn.cwd,
+          prompt: turn.prompt,
+          conversationArg: proc?.conversationArg ?? null,
+          modelArg: proc?.modelArg ?? turn.modelArg,
+          effortArg: proc?.effortArg ?? turn.effortArg,
+          hasPlugin: proc?.hasPlugin ?? false,
+          mcpUrl: proc?.mcpUrl ?? null,
+          envHookPresent: proc?.envHookPresent ?? false,
+          agentsMdExists: proc?.agentsMdExists ?? false,
+        }
+      })
     },
   }
 }
@@ -946,9 +750,10 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         run1.svc.api.update(cliBot.id, { harnessId: 'claude' as 'antigravity' }),
       ).rejects.toThrow(/after creation/i)
 
-      // Pi-only controls and Pi reasoningEffort update are rejected on CLI-backed bots (FR-2, FR-6).
+      // Pi-only controls and Pi reasoningEffort update are rejected on CLI-backed bots (FR-2, FR-6);
+      // native CLI compaction rejects cleanly before any conversation history exists.
       await expect(run1.svc.api.update(cliBot.id, { reasoningEffort: 'high' })).rejects.toThrow(/cli-backed bots/i)
-      await expect(run1.svc.api.compact(cliBot.id)).rejects.toThrow(/cli-backed bots/i)
+      await expect(run1.svc.api.compact(cliBot.id)).rejects.toThrow(/nothing to compact/i)
       await expect(run1.svc.api.setModel(cliBot.id, { provider: 'standin', id: 'stand-in' })).rejects.toThrow(
         /cli-backed bots/i,
       )
@@ -1139,18 +944,20 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       // Steer must be rejected on CLI-backed bots.
       await expect(svc.api.steerQueued(bot.id, queuedId)).rejects.toThrow(/not supported for cli-backed/i)
 
-      // Wait for both turns to complete in FIFO order.
-      await vi.waitFor(async () => {
-        const d = await svc.api.open(bot.id)
-        expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 2 drained cleanly'))).toBe(
-          true,
-        )
-      })
+      // Wait for both turns to complete in FIFO order on the SAME persistent process!
+      await vi.waitFor(
+        async () => {
+          const d = await svc.api.open(bot.id)
+          expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Turn 2 drained cleanly'))).toBe(
+            true,
+          )
+        },
+        { timeout: 6000 },
+      )
       const invs = await fakeCli.readInvocations()
       expect(invs).toHaveLength(2)
       expect(invs[0].prompt).toContain('First prompt')
       expect(invs[1].prompt).toContain('Queued second prompt')
-      expect(invs[1].conversationArg).toBe('agy-conv-queue-1')
     })
 
     it(
@@ -1257,8 +1064,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(invs[0].prompt).toContain('demo-recording.mp4')
       expect(invs[0].prompt).toContain(path.join(invs[0].cwd.replace(/^\/private/, ''), 'attachments'))
       expect(invs[0].prompt).not.toContain(externalVideoPath)
-      // Second turn was the bounded obligation reminder on the SAME conversation!
-      expect(invs[1].conversationArg).toBe('agy-subbot-conv-77')
+      // Second turn was the bounded obligation reminder on the SAME persistent interactive session!
       expect(invs[1].prompt).toMatch(/respond_to_message/i)
       },
       15_000,

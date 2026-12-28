@@ -343,8 +343,11 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
   })
 }
 
-/** Prompt for optional focus instructions and trigger manual compaction on `bot`. */
+/** Prompt for optional focus instructions (Pi bots) or run native `/compact` (CLI-backed bots). */
 export async function openCompactBotDialog(bot: BotSummary): Promise<boolean> {
+  if (bot.backend === 'cli-agent') {
+    return useBots.getState().compactBot(bot.id)
+  }
   const submitted = await prompt<{ instructions: string }>({
     title: 'Compact conversation',
     description: `Summarize older turns in "${bot.name}" into a compact rolling summary. The full transcript in SQLite stays intact and searchable.`,
@@ -366,6 +369,18 @@ export async function openCompactBotDialog(bot: BotSummary): Promise<boolean> {
   if (!submitted) return false
   void useBots.getState().compactBot(bot.id, submitted.instructions || undefined)
   return true
+}
+
+/** Ask for confirmation and reset a CLI-backed bot's underlying harness conversation without deleting history or files. */
+export async function confirmResetCliConversation(bot: Pick<BotSummary, 'id' | 'name'>): Promise<boolean> {
+  const confirmed = await confirm({
+    title: `Reset conversation for "${bot.name}"?`,
+    description:
+      'Starts a fresh Antigravity conversation on the next turn. Your mirrored chat history, attachments, rules, skills, and AGENTS.md will be kept intact.',
+    confirmLabel: 'Reset conversation',
+  })
+  if (!confirmed) return false
+  return useBots.getState().resetCliConversation(bot.id)
 }
 
 /** Ask for confirmation and permanently delete a stored bot attachment. */

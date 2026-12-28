@@ -231,6 +231,7 @@ export interface RemoteBotsStore {
   removeQueuedMessage: (botId: string, queueId: string) => Promise<void>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
+  resetCliConversation: (botId: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
   setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
@@ -1728,6 +1729,17 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         return true
       } catch (cause) {
         get().pushToast('error', 'Could not compact conversation', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    resetCliConversation: async (botId) => {
+      try {
+        await remoteApi.resetCliConversation(botId)
+        get().pushToast('info', 'Started new conversation')
+        return true
+      } catch (cause) {
+        get().pushToast('error', 'Could not reset conversation', remoteErrorMessage(cause))
         return false
       }
     },

@@ -125,16 +125,16 @@ export interface BotStoreState {
   channelQueryById: Record<string, { filter: BotChannelEventFilter; query: string }>
   /** Highest channel `seq` seen by the user in Desktop UI (for activity indicator dots). */
   channelLastViewedSeqById: Record<string, number>
-  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button). */
-  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  /** Optional sub-view to activate immediately upon opening a bot (e.g. from root row Channel button or CLI terminal). */
+  pendingSubView: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
   openBot: (
     botId: string,
-    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' },
+    options?: { subView?: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' },
   ) => Promise<BotDetail | null>
-  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null
+  consumePendingSubView: () => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null
   loadChannel: (
     channelId: string,
     options?: BotChannelQueryOptions & { appendOlder?: boolean },
@@ -189,6 +189,7 @@ export interface BotStoreState {
   loadToolOutput: (botId: string, messageId: number) => Promise<BotToolOutputDetail | null>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
+  resetCliConversation: (botId: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
   setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
@@ -245,7 +246,7 @@ const INITIAL_STATE = {
   channelErrorById: {} as Record<string, string | null>,
   channelQueryById: {} as Record<string, { filter: BotChannelEventFilter; query: string }>,
   channelLastViewedSeqById: {} as Record<string, number>,
-  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | null,
+  pendingSubView: null as 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal' | null,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
@@ -1811,6 +1812,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return true
       } catch (cause) {
         toast('error', 'Could not compact conversation', errorMessage(cause))
+        return false
+      }
+    },
+
+    resetCliConversation: async (botId) => {
+      try {
+        await api.bots.resetCliConversation(botId)
+        toast('info', 'Started new conversation', 'Previous transcript history, attachments, rules, and skills were kept.')
+        return true
+      } catch (cause) {
+        toast('error', 'Could not reset conversation', errorMessage(cause))
         return false
       }
     },

@@ -574,6 +574,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => detail,
         setReasoningEffort: async () => detail,
         answer: async (requestId, answer) => {
@@ -882,6 +889,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => makeDetail(),
         setReasoningEffort: async () => makeDetail(),
         answer: async () => undefined,
@@ -1332,6 +1346,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => makeDetail(),
         setReasoningEffort: async () => makeDetail(),
         answer: async () => undefined,
@@ -1743,6 +1764,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => detail,
         setReasoningEffort: async () => detail,
         answer: async () => undefined,
@@ -2280,6 +2308,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async (id) => makeDetail(botsById.get(id) ?? longBot),
         setReasoningEffort: async (id) => makeDetail(botsById.get(id) ?? longBot),
         answer: async () => undefined,
@@ -2738,6 +2773,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
         setReasoningEffort: async (id) => makeDetail(botsById.get(id) ?? zoomBot),
         answer: async () => undefined,
@@ -3327,6 +3369,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => detail(),
         setReasoningEffort: async () => detail(),
         answer: async (requestId, answer) => {
@@ -4750,6 +4799,13 @@ describe('Remote Access: mobile web interface E2E', () => {
         removeQueued: async () => undefined,
         abort: async () => undefined,
         compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async (botId) => detailFor(botId),
         setReasoningEffort: async (botId) => detailFor(botId),
         answer: async () => undefined,
@@ -5499,6 +5555,13 @@ describe('Remote Access: mobile web interface E2E', () => {
           })
         },
         compact: async () => ({ summary: 'ok', tokensBefore: 10, estimatedTokensAfter: 5 }),
+        attachCliTerminal: async () => {
+          throw new Error('not used')
+        },
+        detachCliTerminal: async () => undefined,
+        writeCliTerminal: async () => undefined,
+        resizeCliTerminal: async () => undefined,
+        resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
         setModel: async () => detailFor(),
         setReasoningEffort: async () => detailFor(),
         answer: async () => undefined,

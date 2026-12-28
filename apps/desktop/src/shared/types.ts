@@ -18,6 +18,7 @@ import type {
   BotMessagePin,
   BotSummary,
   BotsDatabaseDegradedInfo,
+  CliBotTerminalStateEvent,
 } from './bots'
 import type { DatabaseAlert } from './notifications'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
@@ -1219,6 +1220,10 @@ export interface AppEvents {
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
+  /** A CLI-backed bot's hidden interactive terminal emitted output bytes (only for attached diagnostic viewers). */
+  'bots:cli-terminal-data': { botId: string; data: string }
+  /** A CLI-backed bot's persistent interactive terminal state changed. */
+  'bots:cli-terminal-state': CliBotTerminalStateEvent
   /** A top-level bot channel appended a new immutable event. */
   'bots:channel': BotChannelLiveEventPayload
   /** A bot's durable attachment store changed (added, extracted, or deleted). */

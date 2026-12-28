@@ -309,6 +309,13 @@ function makeMockBots(homeDir: string) {
     removeQueued: vi.fn(async () => undefined),
     abort: vi.fn(async () => undefined),
     compact: vi.fn(async () => ({ summary: 'Compacted', tokensBefore: 1000, estimatedTokensAfter: 200 })),
+    attachCliTerminal: vi.fn(async () => {
+      throw new Error('not used')
+    }),
+    detachCliTerminal: vi.fn(async () => undefined),
+    writeCliTerminal: vi.fn(async () => undefined),
+    resizeCliTerminal: vi.fn(async () => undefined),
+    resetCliConversation: vi.fn(async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() })),
     setModel: vi.fn(async () => detail),
     setReasoningEffort: vi.fn(async () => detail),
     answer: vi.fn(async () => undefined),

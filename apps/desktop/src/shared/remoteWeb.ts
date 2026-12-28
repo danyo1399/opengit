@@ -203,7 +203,10 @@ export interface RemoteWebGenerateKeyResult {
 }
 
 /** Sanitized bot summary returned over the remote HTTP/SSE API (no local filesystem paths). */
-export type RemoteWebBotSummary = Omit<BotSummary, 'homeDir' | 'piSessionFile' | 'cliLaunchConfig'> & {
+export type RemoteWebBotSummary = Omit<
+  BotSummary,
+  'homeDir' | 'piSessionFile' | 'cliLaunchConfig' | 'cliLogFilePath'
+> & {
   /** True when the bot has an existing persisted chat session that can be compacted. */
   hasSession: boolean
 }
@@ -473,12 +476,13 @@ export function remoteWebBotAvatarUrl(botId: string, version: string): string {
   return `/api/bots/${encodeURIComponent(botId)}/avatar?v=${encodeURIComponent(version)}`
 }
 
-/** Strip local filesystem paths (`homeDir`, `piSessionFile`, `cliLaunchConfig`) from a `BotSummary` for remote web clients. */
+/** Strip local filesystem paths (`homeDir`, `piSessionFile`, `cliLaunchConfig`, `cliLogFilePath`) from a `BotSummary` for remote web clients. */
 export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   const {
     homeDir: _homeDir,
     piSessionFile,
     cliLaunchConfig: _cliLaunchConfig,
+    cliLogFilePath: _cliLogFilePath,
     cliHarnessUnavailableReason,
     queueBlockedReason,
     channel,
@@ -503,7 +507,10 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
     ...(queueBlockedReason !== undefined
       ? { queueBlockedReason: queueBlockedReason ? stripLocalPathsFromText(queueBlockedReason) : queueBlockedReason }
       : {}),
-    hasSession: bot.backend !== 'cli-agent' && Boolean(piSessionFile),
+    hasSession:
+      bot.backend === 'cli-agent'
+        ? Boolean(bot.cliHasCompactableHistory ?? bot.cliHasConversation ?? bot.lastMessageAt !== null)
+        : Boolean(piSessionFile),
   }
 }
 

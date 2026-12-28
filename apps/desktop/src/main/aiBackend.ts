@@ -178,6 +178,8 @@ export interface AgentCustomTool {
 export interface AgentSessionContextStats {
   /** Estimated active context size in tokens. */
   estimatedTokens: number
+  /** True when no reliable local token estimate is available (e.g. non-text CLI turns), treating non-empty uncompacted history as eligible. */
+  estimatedTokensUnknown?: boolean
   /** True when the latest branch entry is already a compaction entry with no newer turns. */
   alreadyCompacted: boolean
   /** True when the session has enough conversation history to compact. */

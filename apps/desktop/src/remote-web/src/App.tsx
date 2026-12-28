@@ -967,11 +967,13 @@ function BotListPanel({
     const depth = options.depth ?? 0
     const preview = bot.compacting
       ? 'Compacting…'
-      : bot.waitingApproval
-        ? 'Waiting for approval…'
-        : bot.busy
-          ? 'Working…'
-          : bot.lastMessage || 'No messages yet'
+      : bot.cliManualControl
+        ? 'Manual terminal control…'
+        : bot.waitingApproval
+          ? 'Waiting for approval…'
+          : bot.busy
+            ? 'Working…'
+            : bot.lastMessage || 'No messages yet'
     const timestamp = bot.lastMessageAt ?? bot.createdAt
     const parentName =
       options.parentName !== undefined
@@ -1550,6 +1552,7 @@ function BotChatPanel({
   onEditBot,
   onMoveBotToSection,
   onCompactBot,
+  onResetCliConversation,
   onDeleteBot,
   onRequestDeleteAttachment,
   onRequestDeleteKnowledge,
@@ -1560,6 +1563,7 @@ function BotChatPanel({
   onEditBot: (bot: RemoteWebBotSummary) => void
   onMoveBotToSection: (bot: RemoteWebBotSummary) => void
   onCompactBot: (bot: RemoteWebBotSummary) => void
+  onResetCliConversation: (bot: RemoteWebBotSummary) => void
   onDeleteBot: (bot: RemoteWebBotSummary) => void
   onRequestDeleteAttachment: (botId: string, record: RemoteWebAttachmentRecord) => void
   onRequestDeleteKnowledge: (botId: string, item: BotKnowledgeItem) => void
@@ -2187,8 +2191,17 @@ function BotChatPanel({
   })
   const hasPendingImages = pendingUploads.some((item) => item.upload.kind === 'image')
   const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && hasPendingImages)
-  const canCompact = Boolean(
-    !isCliBot && !busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)),
+  const canCompact = isCliBot
+    ? Boolean(
+        !busy &&
+          !bot.cliManualControl &&
+          !cliUnavailable &&
+          (bot.queuedCount ?? 0) === 0 &&
+          Boolean(bot.cliHasCompactableHistory ?? bot.hasSession),
+      )
+    : Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
+  const canResetCliConversation = Boolean(
+    isCliBot && !busy && !bot.cliManualControl && (bot.queuedCount ?? 0) === 0,
   )
 
   const recall = useMessageHistoryRecall({
@@ -2429,6 +2442,11 @@ function BotChatPanel({
           {bot.cliReasoningEffort && (
             <span className="rw-cli-meta" data-testid="bot-cli-effort-display">
               Effort: {bot.cliReasoningEffort}
+            </span>
+          )}
+          {(bot.compacting || bot.cliManualControl) && (
+            <span className="rw-cli-pill" data-testid="bot-cli-session-state-badge">
+              {bot.compacting ? 'Compacting…' : 'Manual control'}
             </span>
           )}
           <button
@@ -3318,19 +3336,32 @@ function BotChatPanel({
                   <span>Move to section…</span>
                 </button>
               )}
-              {!isCliBot && (
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={!canCompact || Boolean(degraded)}
+                data-testid="bot-menu-compact"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onCompactBot(bot)
+                }}
+              >
+                <Minimize2 className="rw-icon" aria-hidden />
+                <span>{isCliBot ? 'Compact conversation' : 'Compact conversation…'}</span>
+              </button>
+              {isCliBot && (
                 <button
                   type="button"
                   className="rw-menu-item"
-                  disabled={!canCompact || Boolean(degraded)}
-                  data-testid="bot-menu-compact"
+                  disabled={!canResetCliConversation || Boolean(degraded)}
+                  data-testid="bot-menu-reset-conversation"
                   onClick={() => {
                     setMenuOpen(false)
-                    onCompactBot(bot)
+                    onResetCliConversation(bot)
                   }}
                 >
-                  <Minimize2 className="rw-icon" aria-hidden />
-                  <span>Compact conversation…</span>
+                  <RefreshCw className="rw-icon" aria-hidden />
+                  <span>Reset conversation…</span>
                 </button>
               )}
               <button
@@ -3498,6 +3529,7 @@ export function App() {
     deleteBot,
     deleteGroup,
     compactBot,
+    resetCliConversation,
     deleteBotAttachment,
     deleteBotKnowledge,
     pushToast,
@@ -3815,7 +3847,24 @@ export function App() {
                 onOpenPush={() => setPushSheetOpen(true)}
                 onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
                 onMoveBotToSection={(bot) => setMoveBotTargetId(bot.id)}
-                onCompactBot={(bot) => setCompactTarget(bot)}
+                onCompactBot={(bot) => {
+                  if (bot.backend === 'cli-agent') {
+                    void compactBot(bot.id)
+                  } else {
+                    setCompactTarget(bot)
+                  }
+                }}
+                onResetCliConversation={(bot) =>
+                  setConfirmState({
+                    title: `Reset conversation for "${bot.name}"?`,
+                    description:
+                      'Starts a fresh Antigravity conversation on the next turn. Your mirrored chat history, attachments, rules, skills, and AGENTS.md will be kept intact.',
+                    confirmLabel: 'Reset conversation',
+                    onConfirm: async () => {
+                      await resetCliConversation(bot.id)
+                    },
+                  })
+                }
                 onDeleteBot={requestDeleteBot}
                 onRequestDeleteAttachment={requestDeleteAttachment}
                 onRequestDeleteKnowledge={requestDeleteKnowledge}

@@ -204,6 +204,8 @@ import type {
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
+  CliBotResetConversationResult,
+  CliBotTerminalSnapshot,
   CreateBotInput,
   SaveBotAttachmentThumbnailInput,
   SaveBotSkillInput,
@@ -1108,8 +1110,18 @@ export interface BotsApi {
   removeQueued(botId: string, queueId: string): Promise<void>
   /** Abort an active bot run. */
   abort(botId: string): Promise<void>
-  /** Manually compact a bot's active pi session context, with optional focus instructions. */
+  /** Manually compact a bot's active session context (Pi compaction or native CLI `/compact`), with optional focus instructions for Pi bots. */
   compact(botId: string, customInstructions?: string): Promise<BotCompactionResult>
+  /** Attach to a CLI-backed bot's existing persistent interactive PTY (or start it lazily if idle/stopped) and return scrollback + diagnostics. */
+  attachCliTerminal(botId: string, options?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot>
+  /** Detach the UI terminal viewer from a CLI-backed bot without terminating its persistent CLI process. */
+  detachCliTerminal(botId: string): Promise<void>
+  /** Forward raw interactive keyboard input to an attached CLI-backed bot's persistent PTY (pauses automatic inbox dispatch & compaction until settled). */
+  writeCliTerminal(botId: string, data: string): Promise<void>
+  /** Resize a CLI-backed bot's persistent interactive PTY. */
+  resizeCliTerminal(botId: string, cols: number, rows: number): Promise<void>
+  /** Start a fresh CLI harness conversation on the next turn without deleting `bot_messages`, rules, skills, attachments, or `AGENTS.md`. */
+  resetCliConversation(botId: string): Promise<CliBotResetConversationResult>
   /** Set or clear a bot's model override (rewrites `AGENTS.md` first). */
   setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
   /** Set or clear a bot's reasoning effort override. */

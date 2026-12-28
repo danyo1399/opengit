@@ -121,7 +121,47 @@ export const ANTIGRAVITY_CLI_REASONING_EFFORT_LABELS: Readonly<Record<Antigravit
 }
 
 /** Normalized lifecycle status for a CLI-backed bot session. */
-export type CliBotSessionStatus = 'starting' | 'working' | 'idle' | 'ended' | 'error'
+export type CliBotSessionStatus = 'starting' | 'working' | 'idle' | 'compacting' | 'manual' | 'ended' | 'error'
+
+/** Control mode for an attached CLI bot diagnostic terminal view. */
+export type CliBotTerminalControlMode = 'readonly' | 'interactive'
+
+/** Snapshot returned when attaching to a CLI-backed bot's hidden interactive terminal. */
+export interface CliBotTerminalSnapshot {
+  botId: string
+  attached: boolean
+  live: boolean
+  status: CliBotSessionStatus
+  manualControlActive: boolean
+  logFilePath: string
+  conversationId: string | null
+  pid: number | null
+  scrollback: string
+  cols: number
+  rows: number
+}
+
+/** Live state event pushed to attached CLI bot terminal viewers. */
+export interface CliBotTerminalStateEvent {
+  botId: string
+  live: boolean
+  status: CliBotSessionStatus
+  manualControlActive: boolean
+  conversationId: string | null
+  logFilePath: string
+  pid: number | null
+  exitCode?: number | null
+}
+
+/** Result returned when resetting a CLI-backed bot's Antigravity conversation. */
+export interface CliBotResetConversationResult {
+  botId: string
+  previousConversationId: string | null
+  resetAt: number
+}
+
+/** Notice text recorded when a CLI-backed bot starts a fresh conversation via Reset conversation. */
+export const CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX = 'Started a new conversation.'
 
 /** Metadata about an available CLI harness for CLI-backed bots. */
 export interface BotCliHarnessInfo {
@@ -134,7 +174,7 @@ export interface BotCliHarnessInfo {
   reasoningEfforts: readonly string[]
 }
 
-/** Bounded, secret-redacted launch configuration snapshot persisted for a CLI-backed bot turn. */
+/** Bounded, secret-redacted launch configuration snapshot persisted for a CLI-backed bot session. */
 export interface CliBotLaunchConfigSnapshot {
   harnessId: BotCliHarnessId
   command: string
@@ -144,6 +184,10 @@ export interface CliBotLaunchConfigSnapshot {
   effectiveReasoningEffort: string | null
   resumed: boolean
   conversationId: string | null
+  /** Per-bot diagnostic log file path configured via `--log-file` (omitted in Remote Web). */
+  logFilePath?: string | null
+  /** Launch mode (`'interactive'` persistent PTY session). */
+  mode?: 'interactive' | 'print'
   launchedAt: number
 }
 
@@ -1129,6 +1173,8 @@ export interface ResumeCompactionCheckInput {
   lastActivityAt: number | null
   idleThresholdMs: number
   estimatedTokens: number
+  /** When true (no reliable local token estimate available), treat non-empty uncompacted history as eligible. */
+  estimatedTokensUnknown?: boolean
   minTokens: number
   alreadyCompacted?: boolean
   hasHistory?: boolean
@@ -1472,6 +1518,9 @@ export function evaluateResumeCompaction(input: ResumeCompactionCheckInput): Res
   }
   const tokens = Number.isFinite(input.estimatedTokens) ? Math.max(0, input.estimatedTokens) : 0
   const floor = Number.isFinite(input.minTokens) ? Math.max(0, input.minTokens) : 0
+  if (input.estimatedTokensUnknown) {
+    return { shouldCompact: true, reason: 'compact', idleMs }
+  }
   if (tokens <= 0 || tokens < floor) {
     return { shouldCompact: false, reason: 'below_token_floor', idleMs }
   }
@@ -1495,8 +1544,18 @@ export interface BotSummary {
   cliModel?: string | null
   /** Optional CLI reasoning effort override passed to the harness (`--effort`), or `null` when omitted. */
   cliReasoningEffort?: string | null
-  /** Current normalized CLI session status for CLI-backed bots (`'starting' | 'working' | 'idle' | 'ended' | 'error'`). */
+  /** Current normalized CLI session status for CLI-backed bots. */
   cliSessionStatus?: CliBotSessionStatus | null
+  /** True when the user has taken manual interactive control of the CLI bot's terminal. */
+  cliManualControl?: boolean
+  /** True when at least one UI terminal viewer is currently attached to this CLI bot's PTY. */
+  cliTerminalAttached?: boolean
+  /** Per-bot Antigravity diagnostic log file path (desktop/main only; stripped in Remote Web). */
+  cliLogFilePath?: string | null
+  /** True when this CLI-backed bot has an active or persisted conversation/history eligible for reset or compaction. */
+  cliHasConversation?: boolean
+  /** True when this CLI-backed bot has uncompacted history eligible for manual `/compact`. */
+  cliHasCompactableHistory?: boolean
   /** Whether the configured CLI harness executable is currently installed/available. */
   cliHarnessAvailable?: boolean
   /** Clear unavailability reason when `cliHarnessAvailable === false`. */

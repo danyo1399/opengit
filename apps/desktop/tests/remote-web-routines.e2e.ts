@@ -188,6 +188,13 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
       removeQueued: async () => undefined,
       abort: async () => undefined,
       compact: async () => ({ summary: '', tokensBefore: 0 }),
+      attachCliTerminal: async () => {
+        throw new Error('not used')
+      },
+      detachCliTerminal: async () => undefined,
+      writeCliTerminal: async () => undefined,
+      resizeCliTerminal: async () => undefined,
+      resetCliConversation: async (botId: string) => ({ botId, previousConversationId: null, resetAt: Date.now() }),
       setModel: async () => makeDetail(),
       setReasoningEffort: async () => makeDetail(),
       answer: async () => undefined,

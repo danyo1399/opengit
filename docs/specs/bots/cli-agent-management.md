@@ -29,7 +29,7 @@ This spec defines a shared main-process CLI agent lifecycle runtime used by both
 - Per-call `model` or `allowAllTools` overrides in v1 (sessions inherit user Preferences only).
 - Persistent/multi-fire watch subscriptions or cross-bot watch cancellation (watches are strictly one-shot and scoped to the owning bot).
 - Managing remote/cloud agent services, installing missing CLI harnesses, or adding remote Web UI CLI agent controls.
-- Backing bots or sub-bots themselves with a CLI harness (see `docs/specs/bots/cli-agent-backed-bots.md`): CLI-agent-backed bots run directly in their own bot home folder with no Git worktree or branch and must never be registered or displayed as managed CLI agent sessions in the Agents panel, CLI Sessions view, or Running Agents indicator.
+- Backing bots or sub-bots themselves with a CLI harness (see `docs/specs/bots/cli-agent-backed-bots.md`): CLI-agent-backed bots run directly in their own bot home folder inside an internal hidden persistent PTY (attachable on demand from the Bots UI only) with no Git worktree or branch and must never be registered or displayed as managed CLI agent sessions in the Agents panel, CLI Sessions view, or Running Agents indicator.
 
 ## Functional requirements
 

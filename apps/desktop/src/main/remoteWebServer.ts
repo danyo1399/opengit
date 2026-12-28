@@ -214,7 +214,11 @@ export interface RemoteWebRateLimitOptions {
 
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
-  bots: BotsApi
+  bots: Omit<
+    BotsApi,
+    'attachCliTerminal' | 'detachCliTerminal' | 'writeCliTerminal' | 'resizeCliTerminal' | 'resetCliConversation'
+  > &
+    Partial<Pick<BotsApi, 'resetCliConversation'>>
   getBotHomeDir?: (botId: string) => string | null
   getTimezone?: () => string
   mcp?: Pick<McpApi, 'list'>
@@ -1877,6 +1881,20 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
             ? body.customInstructions.trim()
             : undefined
         const result = await options.bots.compact(botId, customInstructions)
+        sendJson(res, 200, result, responseHeaders)
+        return
+      }
+
+      // POST /api/bots/:botId/reset-conversation
+      if (segments.length === 4 && sub === 'reset-conversation') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        if (!options.bots.resetCliConversation) {
+          throw new HttpError(501, 'Conversation reset is not available.')
+        }
+        const result = await options.bots.resetCliConversation(botId)
         sendJson(res, 200, result, responseHeaders)
         return
       }

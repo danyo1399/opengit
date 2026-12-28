@@ -1088,8 +1088,8 @@ describe('Dedicated idle-compaction anchor (issue #174)', () => {
     await flushFakeTime(0)
     expect(fake.compactCalls).toHaveLength(1)
 
-    // 3. CLI-backed bots remain unaffected: manual compaction is rejected and Pi compaction never runs.
-    await expect(manager.api.compact(cliBot.id)).rejects.toThrow(/not supported for CLI-backed bots/i)
+    // 3. CLI-backed bots never invoke Pi compaction APIs; empty CLI bots reject manual compaction cleanly.
+    await expect(manager.api.compact(cliBot.id)).rejects.toThrow(/nothing to compact/i)
     manager.syncBotsSettings({
       ...DEFAULT_BOTS_SETTINGS,
       resumeCompactIdleMs: HOUR,

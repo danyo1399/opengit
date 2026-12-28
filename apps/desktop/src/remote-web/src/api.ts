@@ -15,6 +15,7 @@ import type {
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
+  CliBotResetConversationResult,
   CreateBotInput,
   UpdateBotInput,
 } from '@shared/bots'
@@ -345,6 +346,13 @@ export const remoteApi = {
       method: 'POST',
       body: customInstructions ? { customInstructions } : {},
     })
+  },
+
+  resetCliConversation(botId: string): Promise<CliBotResetConversationResult> {
+    return requestJson<CliBotResetConversationResult>(
+      `/api/bots/${encodeURIComponent(botId)}/reset-conversation`,
+      { method: 'POST', body: {} },
+    )
   },
 
   setModel(botId: string, model: AiModelRef | null): Promise<RemoteWebBotDetailResponse> {

@@ -77,6 +77,7 @@ import {
   BOT_LIVE_TRANSCRIPT_WINDOW_LIMIT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
+  CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX,
   botAttachmentMediaUrl,
   botInboxPartitionKey,
   botMessagePreview,
@@ -299,11 +300,14 @@ import { broadcast } from './rpc'
 import type { DispatchPushNotificationInput } from './webPush'
 import { createBotMcpBridgeServer, type BotMcpBridgeServer } from './botMcpBridge'
 import {
+  cliBotLogFilePath,
   createCliBotBackendRegistry,
   createCliBotSessionHandle,
   type CliBotBackendRegistry,
   type CliBotSessionHandle,
+  type CliBotTimingOptions,
 } from './cliBotBackend'
+import type { CreateHiddenPtyOptions, HiddenPtySession } from './terminal'
 
 const log = logger('bots')
 const ABORT_TIMEOUT_MS = 5_000
@@ -512,6 +516,11 @@ export interface CreateBotsApiOptions {
     event: K,
     payload: AppEvents[K],
   ) => void
+  /** Optional broadcaster override for hidden CLI bot terminal events in unit tests. */
+  emitCliTerminalEvent?: <K extends 'bots:cli-terminal-data' | 'bots:cli-terminal-state'>(
+    event: K,
+    payload: AppEvents[K],
+  ) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -550,6 +559,10 @@ export interface CreateBotsApiOptions {
   cliBotBackendRegistry?: CliBotBackendRegistry
   /** Optional Antigravity CLI executable override for deterministic unit/E2E testing (`null` simulates unavailable). */
   antigravityCliBin?: string | null | (() => Promise<string | null> | string | null)
+  /** Optional timing overrides for persistent interactive CLI bot sessions (used in tests). */
+  cliBotTimings?: CliBotTimingOptions
+  /** Optional hidden PTY factory override for CLI bot tests. */
+  createCliPty?: (options: CreateHiddenPtyOptions) => HiddenPtySession
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -691,7 +704,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? (() => Date.now())
   const dispatchAppEvent: <
-    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+    K extends
+      | 'bots:event'
+      | 'bots:cli-terminal-data'
+      | 'bots:cli-terminal-state'
+      | 'bots:channel'
+      | 'bots:list'
+      | 'bots:attachments'
+      | 'bots:knowledge'
+      | 'bots:pins'
+      | 'bots:metrics',
   >(
     event: K,
     payload: AppEvents[K],
@@ -699,6 +721,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (options.eventBus) {
       if (event === 'bots:event') {
         options.eventBus.publish('bot.event', payload as AppEvents['bots:event'])
+      } else if (event === 'bots:cli-terminal-data') {
+        options.eventBus.publish('bot.cliTerminalData', payload as AppEvents['bots:cli-terminal-data'])
+      } else if (event === 'bots:cli-terminal-state') {
+        options.eventBus.publish('bot.cliTerminalState', payload as AppEvents['bots:cli-terminal-state'])
       } else if (event === 'bots:channel') {
         options.eventBus.publish('bot.channel', payload as AppEvents['bots:channel'])
       } else if (event === 'bots:list') {
@@ -713,8 +739,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.metrics', payload as AppEvents['bots:metrics'])
       }
     }
+    if (event === 'bots:cli-terminal-data' || event === 'bots:cli-terminal-state') {
+      if (options.emitCliTerminalEvent) {
+        options.emitCliTerminalEvent(event, payload as never)
+      } else if (!options.eventBus && !options.emitEvent) {
+        broadcast(event, payload)
+      }
+      return
+    }
     if (options.emitEvent) {
-      options.emitEvent(event, payload)
+      options.emitEvent(event, payload as never)
     } else if (!options.eventBus) {
       broadcast(event, payload)
     }
@@ -723,7 +757,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     dispatchAppEvent('bots:event', { botId, event })
   })
   const emitAppEvent: <
-    K extends 'bots:event' | 'bots:channel' | 'bots:list' | 'bots:attachments' | 'bots:knowledge' | 'bots:pins' | 'bots:metrics',
+    K extends
+      | 'bots:event'
+      | 'bots:cli-terminal-data'
+      | 'bots:cli-terminal-state'
+      | 'bots:channel'
+      | 'bots:list'
+      | 'bots:attachments'
+      | 'bots:knowledge'
+      | 'bots:pins'
+      | 'bots:metrics',
   >(
     event: K,
     payload: AppEvents[K],
@@ -777,6 +820,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function isCliSessionHandle(handle: AgentChatSessionHandle): handle is CliBotSessionHandle {
     return (handle as Partial<CliBotSessionHandle>).isCliBackend === true
+  }
+
+  function isSessionBusyOrManual(session: LiveBotSession): boolean {
+    return Boolean(
+      session.transcript.busy ||
+        session.compacting ||
+        session.handle.isStreaming ||
+        session.handle.isCompacting ||
+        (isCliSessionHandle(session.handle) && session.handle.manualControlActive),
+    )
+  }
+
+  function isSessionBusyForManualCompact(session: LiveBotSession): boolean {
+    return Boolean(
+      session.transcript.busy ||
+        session.compacting ||
+        session.handle.isCompacting ||
+        (isCliSessionHandle(session.handle) &&
+          (session.handle.isStreaming || session.handle.manualControlActive)),
+    )
   }
 
   let db: BotsDb | null = null
@@ -1083,7 +1146,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     for (const live of resolvedLive.values()) {
       if (live.disposed) continue
-      if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+      if (isSessionBusyOrManual(live)) {
         excluded.add(botInboxPartitionKey(live.botId))
       }
     }
@@ -2056,11 +2119,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
     const isCliBot = record.backend === 'cli-agent'
     const cliAvail = isCliBot ? resolveCliHarnessInfoForRecord(record, cliHarnesses) : null
+    const activeCliHandle = activeLive && isCliSessionHandle(activeLive.handle) ? activeLive.handle : null
     const cliSessionStatus: CliBotSessionStatus | null = isCliBot
-      ? activeLive && isCliSessionHandle(activeLive.handle)
-        ? activeLive.handle.cliSessionStatus
+      ? activeCliHandle
+        ? activeCliHandle.cliSessionStatus
         : (cliSessionStatuses.get(record.id) ?? (cliAvail?.available ? 'idle' : 'error'))
       : null
+    const cliManualControl = Boolean(activeCliHandle?.manualControlActive)
+    const cliTerminalAttached = Boolean(activeCliHandle?.terminalAttached)
+    const cliLogFilePath = isCliBot
+      ? (activeCliHandle?.logFilePath ?? cliBotLogFilePath(homeDir, record.cliHarnessId ?? 'antigravity'))
+      : null
+    const cliCompactionStats = isCliBot ? (tryEnsureDb()?.getCliCompactionContextStats(record.id) ?? null) : null
+    const cliHasConversation = isCliBot
+      ? Boolean(record.cliSessionId || activeCliHandle?.conversationId || cliCompactionStats?.hasHistory || record.lastMessageAt !== null)
+      : false
+    const cliHasCompactableHistory = isCliBot
+      ? Boolean(cliCompactionStats?.hasHistory)
+      : false
     const queuedCount = queuedCounts ? (queuedCounts.get(record.id) ?? 0) : getDurableQueuedCount(record.id)
     const unavailableFallbackReason = isCliBot
       ? (cliAvail?.reason ?? 'Antigravity CLI is unavailable.')
@@ -2088,6 +2164,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(isCliBot
         ? {
             cliSessionStatus,
+            cliManualControl,
+            cliTerminalAttached,
+            cliLogFilePath,
+            cliHasConversation,
+            cliHasCompactableHistory,
             cliHarnessAvailable: Boolean(cliAvail?.available),
             cliHarnessUnavailableReason: cliAvail?.reason ?? null,
             cliLaunchConfig: record.cliLaunchConfig ?? null,
@@ -2109,8 +2190,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       avatarColor: record.avatarColor,
       avatarEmoji: record.avatarEmoji,
       avatarImageVersion: hasValidAvatarImage ? record.avatarImageVersion : null,
-      busy: activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false,
-      compacting: activeLive ? activeLive.compacting : false,
+      busy: activeLive
+        ? (activeLive.transcript.busy ||
+            activeLive.compacting ||
+            Boolean(activeLive.handle.isCompacting) ||
+            Boolean(activeLive.handle.isStreaming))
+        : false,
+      compacting: activeLive ? (activeLive.compacting || Boolean(activeLive.handle.isCompacting)) : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
       queuedCount,
       ...(queueBlockedReason ? { queueBlockedReason } : {}),
@@ -2388,6 +2474,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.transcript.busy ||
       session.handle.isStreaming ||
       session.compacting ||
+      session.handle.isCompacting ||
       session.hasPendingCompactionStart
     ) {
       return false
@@ -2404,7 +2491,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return false
     }
     if (dispatchingBots.has(session.botId)) return false
-    if (isCliSessionHandle(session.handle) && !session.handle.canResumeOnIdle) return false
+    if (
+      isCliSessionHandle(session.handle) &&
+      (!session.handle.canResumeOnIdle || session.handle.terminalAttached || session.handle.manualControlActive)
+    ) {
+      return false
+    }
     if (getDurableQueuedCount(session.botId) > 0) return false
     if (options.hasPendingWork?.(session.botId)) return false
     const store = tryEnsureDb()
@@ -2417,7 +2509,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session: LiveBotSession,
   ): boolean {
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return false
-    if (record?.backend === 'cli-agent' || !session.handle.compact || !session.handle.model) return false
+    if (!session.handle.compact || !session.handle.model) return false
+    if (isCliSessionHandle(session.handle) && session.handle.manualControlActive) return false
     const anchorAt = session.idleCompactionAnchorAt ?? record?.idleCompactionAnchorAt ?? null
     if (anchorAt === null) return false
     if (isIdleCompactionAttemptedForAnchor(session.botId, anchorAt)) {
@@ -2429,6 +2522,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastActivityAt: anchorAt,
       idleThresholdMs: botsSettings.resumeCompactIdleMs,
       estimatedTokens: stats?.estimatedTokens ?? 0,
+      estimatedTokensUnknown: stats?.estimatedTokensUnknown,
       minTokens: botsSettings.resumeCompactMinTokens,
       alreadyCompacted: stats?.alreadyCompacted ?? false,
       hasHistory: stats?.hasHistory ?? false,
@@ -3470,11 +3564,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const existingLive = resolvedLive.get(botId)
-    if (
-      existingLive &&
-      !existingLive.disposed &&
-      (existingLive.transcript.busy || existingLive.compacting || existingLive.handle.isStreaming)
-    ) {
+    if (existingLive && !existingLive.disposed && isSessionBusyOrManual(existingLive)) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
@@ -3550,7 +3640,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       broadcastList()
       return { dispatched: false, blocked: true }
     }
-    if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+    if (isSessionBusyOrManual(live)) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
@@ -3564,6 +3654,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastActivityAt: anchorAt,
       idleThresholdMs: botsSettings.resumeCompactIdleMs,
       estimatedTokens: stats?.estimatedTokens ?? 0,
+      estimatedTokensUnknown: stats?.estimatedTokensUnknown,
       minTokens: botsSettings.resumeCompactMinTokens,
       alreadyCompacted: stats?.alreadyCompacted ?? false,
       hasHistory: stats?.hasHistory ?? false,
@@ -3571,7 +3662,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (
       !dispatchOptions?.skipResumeCompaction &&
-      latestRecord.backend !== 'cli-agent' &&
       !alreadyAttemptedResumeCompact &&
       resumeDecision.shouldCompact &&
       live.handle.compact
@@ -3611,7 +3701,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cleanupUnlinkedAttachments(botId, prepared.newlyCreatedAttachmentIds, msg.id)
       return { dispatched: false }
     }
-    if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+    if (isSessionBusyOrManual(live)) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
     }
@@ -3698,7 +3788,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const canAttemptImmediate =
       !dispatchingBots.has(botId) &&
       !blockedBots.has(botId) &&
-      (!activeLive || (!activeLive.transcript.busy && !activeLive.compacting && !activeLive.handle.isStreaming))
+      (!activeLive || !isSessionBusyOrManual(activeLive))
 
     if (canAttemptImmediate) {
       dispatchingBots.add(botId)
@@ -5753,7 +5843,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
     if (closed || session.disposed || session.runToken !== expectedRunToken) return false
-    if (session.compacting || session.transcript.busy || session.handle.isStreaming) return false
+    if (isSessionBusyOrManual(session)) return false
     if (dispatchingBots.has(session.botId) || blockedBots.has(session.botId)) return false
     const claimed = claimReadyHeadForBot(session.botId, 'bot-post-compact')
     if (!claimed || !isBotInboxItem(claimed.payload)) return false
@@ -5812,8 +5902,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   async function runIdleCompaction(session: LiveBotSession, reason: 'resume' | 'proactive'): Promise<void> {
     clearAllIdleTimers(session.botId)
     if (closed || session.disposed || !session.handle.compact) return
+    if (isCliSessionHandle(session.handle) && session.handle.manualControlActive) return
     const record = tryEnsureDb()?.getBot(session.botId) ?? null
-    if (record?.backend === 'cli-agent') return
+    const isCliBot = record?.backend === 'cli-agent' || isCliSessionHandle(session.handle)
     const startToken = session.runToken
     const anchorAt = session.idleCompactionAnchorAt ?? record?.idleCompactionAnchorAt ?? null
     session.compacting = true
@@ -5825,8 +5916,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     markIdleCompactionAttempted(session.botId, anchorAt)
     broadcastList()
     try {
-      await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
-      syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      if (isCliBot) {
+        await session.handle.compact()
+      } else {
+        await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
+        syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      }
       if (
         !closed &&
         !session.disposed &&
@@ -5884,9 +5979,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function armIdleTimer(botId: string, record: BotRecord, session: LiveBotSession): void {
     clearIdleTimer(botId)
     if (closed || session.disposed) return
-    if (record.backend === 'cli-agent' || !session.handle.compact) return
+    if (!session.handle.compact) return
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
-    if (session.transcript.busy || session.compacting || session.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
+    const isBusyForIdleTimer = (s: LiveBotSession): boolean =>
+      Boolean(
+        s.transcript.busy ||
+          s.compacting ||
+          s.handle.isCompacting ||
+          (isCliSessionHandle(s.handle) && s.handle.manualControlActive),
+      )
+    if (isBusyForIdleTimer(session) || session.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
     const anchorAt = session.idleCompactionAnchorAt ?? record.idleCompactionAnchorAt
     if (anchorAt === null) return
     if (isIdleCompactionAttemptedForAnchor(botId, anchorAt)) return
@@ -5898,11 +6000,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed || session.disposed) return
       const live = resolvedLive.get(botId)
       if (!live || live !== session || live.disposed) return
-      if (live.transcript.busy || live.compacting || live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
+      if (isBusyForIdleTimer(live) || live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0) return
       const current = ensureDb().getBot(botId)
       if (
         !current ||
-        current.backend === 'cli-agent' ||
         !botsSettings.proactiveIdleCompact ||
         botsSettings.resumeCompactIdleMs <= 0
       ) {
@@ -5927,6 +6028,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         lastActivityAt: latestAnchor,
         idleThresholdMs: botsSettings.resumeCompactIdleMs,
         estimatedTokens: stats?.estimatedTokens ?? 0,
+        estimatedTokensUnknown: stats?.estimatedTokensUnknown,
         minTokens: botsSettings.resumeCompactMinTokens,
         alreadyCompacted: stats?.alreadyCompacted ?? false,
         hasHistory: stats?.hasHistory ?? false,
@@ -6689,10 +6791,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const preNextRecord = tryEnsureDb()?.getBot(session.botId) ?? null
       const preNextAnchorAt = session.idleCompactionAnchorAt ?? preNextRecord?.idleCompactionAnchorAt ?? null
       const preNextStats = !resetsIdleCompactionAnchor(settledOrigin) ? session.handle.getContextStats?.() : undefined
+      const manualPausedNow = isCliSessionHandle(session.handle) && session.handle.manualControlActive
       const resumeDueBeforeNextTurn =
         !resetsIdleCompactionAnchor(settledOrigin) &&
         preNextRecord !== null &&
-        preNextRecord.backend !== 'cli-agent' &&
+        !manualPausedNow &&
         Boolean(session.handle.compact) &&
         !isIdleCompactionAttemptedForAnchor(session.botId, preNextAnchorAt) &&
         evaluateResumeCompaction({
@@ -6700,12 +6803,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           lastActivityAt: preNextAnchorAt,
           idleThresholdMs: botsSettings.resumeCompactIdleMs,
           estimatedTokens: preNextStats?.estimatedTokens ?? 0,
+          estimatedTokensUnknown: preNextStats?.estimatedTokensUnknown,
           minTokens: botsSettings.resumeCompactMinTokens,
           alreadyCompacted: preNextStats?.alreadyCompacted ?? false,
           hasHistory: preNextStats?.hasHistory ?? false,
         }).shouldCompact
 
-      if (!resumeDueBeforeNextTurn && !dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
+      if (!resumeDueBeforeNextTurn && !manualPausedNow && !dispatchingBots.has(session.botId) && !blockedBots.has(session.botId)) {
         const nextClaimed = claimReadyHeadForBot(session.botId, 'bot-next-turn')
         if (nextClaimed && isBotInboxItem(nextClaimed.payload)) {
           notifyRoutineSettled()
@@ -7306,6 +7410,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         initialReasoningEffort: latestRecord.cliReasoningEffort,
         initialConversationId: latestRecord.cliSessionId,
         initialPersonaPrompt: personaPrompt,
+        getLocalContextStats: () =>
+          tryEnsureDb()?.getCliCompactionContextStats(record.id) ?? {
+            estimatedTokens: 0,
+            estimatedTokensUnknown: false,
+            alreadyCompacted: false,
+            hasHistory: false,
+          },
+        createPty: options.createCliPty,
+        timings: options.cliBotTimings,
         beforeToolCall: beforeToolCallHook,
         beforeSettle: beforeSettleHook,
         onToolExecuted: (exec) => {
@@ -7343,6 +7456,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (closed || !db || deletingBots.has(record.id)) return
           try {
             db.updateBot(record.id, { cliSessionId: convId, updatedAt: now() })
+            broadcastList()
           } catch (error) {
             log.warn('failed to persist CLI bot conversation ID', { botId: record.id, error })
           }
@@ -7359,6 +7473,53 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (closed) return
           cliSessionStatuses.set(record.id, status)
           broadcastList()
+        },
+        onTerminalData: (data) => {
+          if (closed) return
+          emitAppEvent('bots:cli-terminal-data', { botId: record.id, data })
+        },
+        onTerminalState: (state) => {
+          if (closed) return
+          emitAppEvent('bots:cli-terminal-state', state)
+        },
+        onManualControlChange: (active) => {
+          if (closed) return
+          if (active) {
+            clearAllIdleTimers(record.id)
+            broadcastList()
+            return
+          }
+          broadcastList()
+          if (getDurableQueuedCount(record.id) > 0) {
+            inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+          } else if (session && !session.disposed) {
+            const current = tryEnsureDb()?.getBot(record.id)
+            if (current) armIdleTimer(record.id, current, session)
+            armIdleDisposeTimer(record.id, session)
+          }
+        },
+        onManualUserMessage: (text, at) => {
+          if (closed || !session || session.disposed) return
+          // Manual user-origin prompts must not create bot-to-bot response obligations (FR-7).
+          session.pendingResponseObligation = null
+          session.activeOrigin = undefined
+          session.activeChain = undefined
+          session.activeTurnPromptText = text
+          session.activeTurnReplyText = ''
+          session.activeTurnError = null
+          clearAllIdleTimers(record.id)
+          emit(session, { type: 'user', text, at })
+          broadcastList()
+        },
+        onManualCompactionFinished: (outcome, at) => {
+          if (closed || !session || session.disposed) return
+          if (outcome === 'succeeded') {
+            recordIdleCompactionAnchor(session, at)
+          }
+          broadcastList()
+          if (getDurableQueuedCount(record.id) > 0) {
+            inboxQueues.notify(BOT_INBOX_QUEUE_NAME)
+          }
         },
         now,
         platform: runtimePlatform,
@@ -8757,7 +8918,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const hadQueued = live.pendingSteers.length > 0 || getDurableQueuedCount(botId) > 0
       clearQueuedPrompts(botId, { manualAbort: true, session: live })
       denyPendingForBot(botId)
-      if (live.handle.isStreaming || live.compacting) {
+      if (
+        live.handle.isStreaming ||
+        live.compacting ||
+        live.handle.isCompacting ||
+        (isCliSessionHandle(live.handle) && live.handle.manualControlActive)
+      ) {
         await abortHandle(live.handle)
       } else if (live.transcript.busy || hadQueued) {
         const activeOrigin = live.activeOrigin
@@ -8798,34 +8964,35 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
-      if (record.backend === 'cli-agent') {
-        throw new Error('Context compaction is not supported for CLI-backed bots.')
-      }
 
       const existingLive = resolvedLive.get(botId)
       if (
         getDurableQueuedCount(botId) > 0 ||
         (existingLive &&
           !existingLive.disposed &&
-          (existingLive.transcript.busy ||
-            existingLive.compacting ||
-            existingLive.pendingSteers.length > 0))
+          (isSessionBusyForManualCompact(existingLive) || existingLive.pendingSteers.length > 0))
       ) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
       }
 
       const homeDir = botHomeDir(botId)
       const layout = await ensureBotHomeLayout(record)
-      const hasSessionOnDisk = existsSync(layout.sessionFile)
-      if ((!existingLive || existingLive.disposed) && !hasSessionOnDisk) {
-        throw new Error('Nothing to compact yet. Send a message first.')
+      if (record.backend === 'cli-agent') {
+        const stats = store.getCliCompactionContextStats(botId)
+        if (!stats.hasHistory) {
+          throw new Error('Nothing to compact yet. Send a message first.')
+        }
+      } else {
+        const hasSessionOnDisk = existsSync(layout.sessionFile)
+        if ((!existingLive || existingLive.disposed) && !hasSessionOnDisk) {
+          throw new Error('Nothing to compact yet. Send a message first.')
+        }
       }
 
       clearAllIdleTimers(botId)
       const live = await ensureLiveSession(botId)
       if (
-        live.transcript.busy ||
-        live.compacting ||
+        isSessionBusyForManualCompact(live) ||
         live.pendingSteers.length > 0 ||
         getDurableQueuedCount(botId) > 0
       ) {
@@ -8835,9 +9002,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw new Error('Compaction is not supported by the active AI backend.')
       }
       if (!live.handle.model) {
-        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+        throw new Error(
+          record.backend === 'cli-agent'
+            ? `${cliBotHarnessDisplayName(record.cliHarnessId)} is not installed or unavailable.`
+            : 'No AI model is configured. Add a provider and model in Preferences › AI.',
+        )
       }
 
+      const isCliBot = record.backend === 'cli-agent' || isCliSessionHandle(live.handle)
       const startToken = live.runToken
       live.compacting = true
       live.idleSinceAt = null
@@ -8847,8 +9019,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       live.compactionTerminalOutcome = 'none'
       broadcastList()
       try {
-        const result = await live.handle.compact(customInstructions)
-        syncPiSessionFile(botId, homeDir, live.handle)
+        const result = isCliBot ? await live.handle.compact() : await live.handle.compact(customInstructions)
+        if (!isCliBot) {
+          syncPiSessionFile(botId, homeDir, live.handle)
+        }
         if (
           !closed &&
           !live.disposed &&
@@ -8892,6 +9066,107 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             evictLruIdleLiveSessions()
           }
         }
+      }
+    },
+
+    async attachCliTerminal(botId: string, attachOpts?: { cols?: number; rows?: number }) {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+      if (record.backend !== 'cli-agent') {
+        throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
+      }
+      clearIdleDisposeTimer(botId)
+      const live = await ensureLiveSession(botId)
+      if (!isCliSessionHandle(live.handle)) {
+        throw new Error('Interactive CLI terminal is only available for CLI-backed bots.')
+      }
+      const snapshot = await live.handle.attachTerminal(attachOpts)
+      broadcastList()
+      return snapshot
+    },
+
+    async detachCliTerminal(botId: string) {
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed || !isCliSessionHandle(live.handle)) return
+      live.handle.detachTerminal()
+      const record = tryEnsureDb()?.getBot(botId)
+      if (record && !isSessionBusyOrManual(live)) {
+        armIdleTimer(botId, record, live)
+        armIdleDisposeTimer(botId, live)
+      }
+      broadcastList()
+    },
+
+    async writeCliTerminal(botId: string, data: string) {
+      if (typeof data !== 'string' || !data) return
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed || !isCliSessionHandle(live.handle)) {
+        throw new Error('CLI bot terminal session is not active.')
+      }
+      clearAllIdleTimers(botId)
+      live.handle.writeTerminal(data)
+    },
+
+    async resizeCliTerminal(botId: string, cols: number, rows: number) {
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed || !isCliSessionHandle(live.handle)) return
+      live.handle.resizeTerminal(cols, rows)
+    },
+
+    async resetCliConversation(botId: string) {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+      if (record.backend !== 'cli-agent') {
+        throw new Error('Reset conversation is only available for CLI-backed bots.')
+      }
+      const existingLive = resolvedLive.get(botId)
+      if (
+        getDurableQueuedCount(botId) > 0 ||
+        (existingLive &&
+          !existingLive.disposed &&
+          (isSessionBusyOrManual(existingLive) || existingLive.pendingSteers.length > 0))
+      ) {
+        throw new Error('Wait for the bot to become idle or stop it before resetting the conversation.')
+      }
+
+      clearAllIdleTimers(botId)
+      const resetAt = now()
+      let previousConversationId = record.cliSessionId
+      if (existingLive && !existingLive.disposed && isCliSessionHandle(existingLive.handle)) {
+        const res = await existingLive.handle.resetConversation()
+        previousConversationId = res.previousConversationId ?? previousConversationId
+      } else {
+        await fs.rm(path.join(botHomeDir(botId), '.agents', 'cli-sync-state.json'), { force: true }).catch(() => undefined)
+      }
+
+      store.updateBot(botId, {
+        cliSessionId: null,
+        updatedAt: resetAt,
+      })
+      compactionAttemptedAnchorByBot.delete(botId)
+
+      const noticeText = `${CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX} Previous transcript history remains searchable.`
+      if (existingLive && !existingLive.disposed) {
+        existingLive.idleSinceAt = resetAt
+        emit(existingLive, { type: 'notice', tone: 'info', text: noticeText, at: resetAt })
+        armIdleDisposeTimer(botId, existingLive)
+      } else {
+        const item: AgentTranscriptItem = { kind: 'notice', tone: 'info', text: noticeText, at: resetAt }
+        const rowId = store.insertMessage(botId, item, resetAt)
+        const stampedItem: AgentTranscriptItem = { ...item, id: String(rowId), at: resetAt }
+        store.updateMessage(rowId, stampedItem, resetAt)
+        emitAppEvent('bots:event', {
+          botId,
+          event: { type: 'notice', tone: 'info', text: noticeText, messageId: String(rowId), at: resetAt },
+        })
+      }
+      broadcastList()
+      return {
+        botId,
+        previousConversationId,
+        resetAt,
       }
     },
 
@@ -10004,9 +10279,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       for (const live of resolvedLive.values()) {
         if (live.disposed) continue
         if (
-          live.transcript.busy ||
-          live.compacting ||
-          live.handle.isStreaming ||
+          isSessionBusyOrManual(live) ||
           live.pendingSteers.length > 0 ||
           getDurableQueuedCount(live.botId) > 0
         ) {

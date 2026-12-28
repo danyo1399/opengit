@@ -46,6 +46,7 @@ import {
   Plus,
   Radio,
   Reply,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -136,10 +137,12 @@ import { BotWorkflowsView } from './BotWorkflowsView'
 import {
   confirmDeleteBot,
   confirmDeleteBotGroup,
+  confirmResetCliConversation,
   openCompactBotDialog,
   openCreateBotDialog,
   openEditBotDialog,
 } from './botDialogs'
+import { BotCliTerminalView } from './BotCliTerminalView'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
 
@@ -1134,16 +1137,47 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             },
           ]
         : []),
-      ...(bot.backend !== 'cli-agent'
+      ...(bot.backend === 'cli-agent'
         ? [
+            {
+              label: 'Open terminal',
+              icon: <Terminal />,
+              disabled: Boolean(degraded) || bot.cliHarnessAvailable === false,
+              onSelect: () => void openBot(bot.id, { subView: 'terminal' }),
+            },
+            {
+              label: 'Compact conversation',
+              icon: <Minimize2 />,
+              disabled:
+                Boolean(degraded) ||
+                bot.cliHarnessAvailable === false ||
+                bot.busy ||
+                bot.compacting ||
+                Boolean(bot.cliManualControl) ||
+                (bot.queuedCount ?? 0) > 0 ||
+                !bot.cliHasCompactableHistory,
+              onSelect: () => void openCompactBotDialog(bot),
+            },
+            {
+              label: 'Reset conversation…',
+              icon: <RotateCcw />,
+              disabled:
+                Boolean(degraded) ||
+                bot.busy ||
+                bot.compacting ||
+                Boolean(bot.cliManualControl) ||
+                (bot.queuedCount ?? 0) > 0,
+              onSelect: () => void confirmResetCliConversation(bot),
+            },
+          ]
+        : [
             {
               label: 'Compact now…',
               icon: <Minimize2 />,
               disabled: Boolean(degraded) || bot.busy || bot.compacting || !bot.piSessionFile,
               onSelect: () => void openCompactBotDialog(bot),
             },
-          ]
-        : []),
+          ]),
       { label: 'Edit bot…', icon: <Pencil />, disabled: Boolean(degraded), onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -1162,11 +1196,13 @@ export function BotListView({ onClose }: { onClose: () => void }) {
     const depth = options.depth ?? 0
     const preview = bot.compacting
       ? 'Compacting…'
-      : bot.waitingApproval
-        ? 'Waiting for approval…'
-        : bot.busy
-          ? 'Working…'
-          : bot.lastMessage || 'No messages yet'
+      : bot.cliManualControl
+        ? 'Manual terminal control…'
+        : bot.waitingApproval
+          ? 'Waiting for approval…'
+          : bot.busy
+            ? 'Working…'
+            : bot.lastMessage || 'No messages yet'
     const timestamp = bot.lastMessageAt ?? bot.createdAt
     const parentName =
       options.parentName !== undefined
@@ -1723,7 +1759,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
   const channelLastViewedSeq = useBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const pendingSubView = useBots((state) => state.pendingSubView)
   const { consumePendingSubView } = useBots.getState()
@@ -1758,9 +1794,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     scrollHeightBefore: number
     scrollTopBefore: number
   } | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
+  const activeSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
   activeSubViewRef.current = activeSubView
-  const prevSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'>('chat')
+  const prevSubViewRef = useRef<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -1786,9 +1822,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         | 'knowledge'
         | 'routines'
         | 'workflows'
+        | 'terminal'
         | ((
-            prev: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows',
-          ) => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows'),
+            prev: 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal',
+          ) => 'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'terminal'),
     ) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
@@ -1874,7 +1911,12 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     pendingPrependAnchorRef.current = null
     jumpSeqRef.current++
     const requested = consumePendingSubView()
-    const initialView = requested && (requested !== 'channel' || bot.parentBotId === null) ? requested : 'chat'
+    const initialView =
+      requested &&
+      (requested !== 'channel' || bot.parentBotId === null) &&
+      (requested !== 'terminal' || bot.backend === 'cli-agent')
+        ? requested
+        : 'chat'
     activeSubViewRef.current = initialView
     setActiveSubView(initialView)
     setImagePreview(null)
@@ -1892,7 +1934,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   useEffect(() => {
     if (!pendingSubView) return
     const requested = consumePendingSubView()
-    if (requested && (requested !== 'channel' || bot.parentBotId === null)) {
+    if (
+      requested &&
+      (requested !== 'channel' || bot.parentBotId === null) &&
+      (requested !== 'terminal' || bot.backend === 'cli-agent')
+    ) {
       switchSubView(requested)
     }
   }, [pendingSubView, bot.parentBotId, consumePendingSubView, switchSubView])
@@ -2483,8 +2529,17 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const canSend = Boolean(
     effectiveModel && !cliUnavailable && !recall.isActive && (draft.trim() || attached.length > 0) && !imagesUnsupported,
   )
-  const canCompact = Boolean(
-    !isCliBot && !busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)),
+  const canCompact = isCliBot
+    ? Boolean(
+        !busy &&
+          !bot.cliManualControl &&
+          !cliUnavailable &&
+          (bot.queuedCount ?? 0) === 0 &&
+          bot.cliHasCompactableHistory,
+      )
+    : Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
+  const canResetCliConversation = Boolean(
+    isCliBot && !busy && !bot.cliManualControl && (bot.queuedCount ?? 0) === 0,
   )
   const paste = fileAttachments.createPasteHandler(inputRef)
   const activePendingPreviewIndex =
@@ -2549,16 +2604,36 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools),
       },
       { type: 'separator' },
-      ...(!isCliBot
+      ...(isCliBot
         ? [
+            {
+              label: 'Open terminal',
+              icon: <Terminal />,
+              checked: activeSubView === 'terminal',
+              disabled: cliUnavailable,
+              onSelect: () => switchSubView((prev) => (prev === 'terminal' ? 'chat' : 'terminal')),
+            },
+            {
+              label: 'Compact conversation',
+              icon: <Minimize2 />,
+              disabled: !canCompact,
+              onSelect: () => void openCompactBotDialog(bot),
+            },
+            {
+              label: 'Reset conversation…',
+              icon: <RotateCcw />,
+              disabled: !canResetCliConversation,
+              onSelect: () => void confirmResetCliConversation(bot),
+            },
+          ]
+        : [
             {
               label: 'Compact now…',
               icon: <Minimize2 />,
               disabled: !canCompact,
               onSelect: () => void openCompactBotDialog(bot),
             },
-          ]
-        : []),
+          ]),
       { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -2794,14 +2869,37 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               Effort: {bot.cliReasoningEffort}
             </span>
           )}
-          <button
-            type="button"
-            className="og-bots__cli-edit-btn"
-            onClick={() => void openEditBotDialog(bot)}
-            data-testid="bot-cli-configure"
-          >
-            Configure…
-          </button>
+          {(bot.compacting || bot.cliManualControl) && (
+            <span
+              className={cx(
+                'og-bots__cli-status-pill',
+                bot.compacting ? 'og-bots__cli-status-pill--compacting' : 'og-bots__cli-status-pill--manual',
+              )}
+              data-testid="bot-cli-session-state-badge"
+            >
+              {bot.compacting ? 'Compacting…' : 'Manual control'}
+            </span>
+          )}
+          <div className="og-bots__cli-controls-actions">
+            <button
+              type="button"
+              className={cx('og-bots__cli-edit-btn', activeSubView === 'terminal' && 'og-bots__cli-edit-btn--active')}
+              disabled={cliUnavailable}
+              onClick={() => switchSubView((prev) => (prev === 'terminal' ? 'chat' : 'terminal'))}
+              data-testid="bot-cli-open-terminal"
+            >
+              <Terminal className="og-bots__cli-badge-icon" aria-hidden />
+              <span>{activeSubView === 'terminal' ? 'Back to chat' : 'Open terminal'}</span>
+            </button>
+            <button
+              type="button"
+              className="og-bots__cli-edit-btn"
+              onClick={() => void openEditBotDialog(bot)}
+              data-testid="bot-cli-configure"
+            >
+              Configure…
+            </button>
+          </div>
         </div>
       ) : (
         <div className="og-chat__controls">
@@ -2865,7 +2963,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         </div>
       )}
 
-      {activeSubView === 'channel' && isRootBot ? (
+      {activeSubView === 'terminal' && isCliBot ? (
+        <BotCliTerminalView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onCompact={() => void openCompactBotDialog(bot)}
+          onResetConversation={() => void confirmResetCliConversation(bot)}
+        />
+      ) : activeSubView === 'channel' && isRootBot ? (
         <BotChannelView bot={bot} onBack={() => switchSubView('chat')} />
       ) : activeSubView === 'attachments' ? (
         <BotAttachmentsView

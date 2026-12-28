@@ -20,6 +20,246 @@ const log = logger('terminal')
 export const DEFAULT_RUN_WHEN_READY_FALLBACK_MS = 3_000
 export const DEFAULT_RUN_WHEN_READY_SETTLE_MS = 150
 export const DEFAULT_PROMPT_SUBMIT_DELAY_MS = 40
+export const DEFAULT_HIDDEN_PTY_SCROLLBACK_BYTES = 512 * 1024
+export const DEFAULT_HIDDEN_PTY_KILL_ESCALATION_MS = 3_000
+
+/**
+ * Hidden PTY session owned internally by a subsystem (e.g. persistent CLI-backed bots)
+ * without registering as a repository terminal tab or managed CLI agent session.
+ */
+export interface HiddenPtySession {
+  readonly pid: number
+  readonly cols: number
+  readonly rows: number
+  isLive(): boolean
+  write(data: string): void
+  writePrompt(text: string, options?: { submitDelayMs?: number }): Promise<boolean>
+  resize(cols: number, rows: number): void
+  getScrollback(): string
+  onData(listener: (data: string) => void): () => void
+  onExit(listener: (info: SessionExitInfo) => void): () => void
+  kill(options?: { force?: boolean; escalationMs?: number }): Promise<void>
+}
+
+export interface CreateHiddenPtyOptions {
+  command: string
+  args: readonly string[]
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  cols?: number
+  rows?: number
+  scrollbackBytes?: number
+  /** Optional filter/redactor applied before buffering and emitting PTY output. */
+  sanitizeOutput?: (chunk: string) => string
+}
+
+/**
+ * Spawn an isolated, hidden PTY session reusing OpenGit's shared `node-pty` helper,
+ * environment preparation, bracketed-paste prompt writer, scrollback ring buffer,
+ * and process-group termination — without registering in repository terminals,
+ * `agentStatus`, or managed `cliAgents`.
+ */
+export function createHiddenPtySession(options: CreateHiddenPtyOptions): HiddenPtySession {
+  if (!statSync(options.cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Cannot start CLI terminal: "${options.cwd}" is not a folder.`)
+  }
+  ensureHelperExecutable()
+  let cols = Math.max(20, Math.trunc(options.cols ?? 120))
+  let rows = Math.max(8, Math.trunc(options.rows ?? 36))
+  const maxScrollbackBytes = Math.max(16 * 1024, options.scrollbackBytes ?? DEFAULT_HIDDEN_PTY_SCROLLBACK_BYTES)
+
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(options.env ?? process.env)) {
+    if (value !== undefined) env[key] = value
+  }
+  if (!env.TERM) env.TERM = 'xterm-256color'
+  if (!env.COLORTERM) env.COLORTERM = 'truecolor'
+
+  const pty = spawnPty(options.command, [...options.args], {
+    name: 'xterm-256color',
+    cols,
+    rows,
+    cwd: options.cwd,
+    env,
+  })
+
+  let live = true
+  let scrollbackChunks: string[] = []
+  let scrollbackSize = 0
+  const dataListeners = new Set<(data: string) => void>()
+  const exitListeners = new Set<(info: SessionExitInfo) => void>()
+  const cleanupTimers = new Set<NodeJS.Timeout>()
+
+  const appendScrollback = (chunk: string): void => {
+    if (!chunk) return
+    scrollbackChunks.push(chunk)
+    scrollbackSize += chunk.length
+    if (scrollbackSize > maxScrollbackBytes) {
+      const joined = scrollbackChunks.join('')
+      const trimmed = joined.slice(joined.length - maxScrollbackBytes)
+      scrollbackChunks = [trimmed]
+      scrollbackSize = trimmed.length
+    }
+  }
+
+  pty.onData((raw) => {
+    const chunk = options.sanitizeOutput ? options.sanitizeOutput(raw) : raw
+    appendScrollback(chunk)
+    for (const listener of [...dataListeners]) {
+      try {
+        listener(chunk)
+      } catch {
+        // Ignore listener errors.
+      }
+    }
+  })
+
+  pty.onExit(({ exitCode, signal }) => {
+    if (!live) return
+    live = false
+    for (const timer of cleanupTimers) clearTimeout(timer)
+    cleanupTimers.clear()
+    const info: SessionExitInfo = { exitCode: exitCode ?? null, signal }
+    for (const listener of [...exitListeners]) {
+      try {
+        listener(info)
+      } catch {
+        // Ignore listener errors.
+      }
+    }
+  })
+
+  const kill = (killOpts?: { force?: boolean; escalationMs?: number }): Promise<void> => {
+    if (!live) return Promise.resolve()
+    const force = Boolean(killOpts?.force)
+    const escalationMs = Math.max(50, killOpts?.escalationMs ?? DEFAULT_HIDDEN_PTY_KILL_ESCALATION_MS)
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(escalationTimer)
+        cleanupTimers.delete(escalationTimer)
+        unsub()
+        resolve()
+      }
+      const unsub = () => {
+        exitListeners.delete(onExited)
+      }
+      const onExited = () => finish()
+      exitListeners.add(onExited)
+
+      const escalationTimer = setTimeout(() => {
+        if (live) {
+          if (process.platform !== 'win32' && pty.pid > 0) {
+            try {
+              process.kill(-pty.pid, 'SIGKILL')
+            } catch {
+              // Ignore already-exited process group.
+            }
+          }
+          try {
+            pty.kill('SIGKILL')
+          } catch {
+            // Ignore already-exited PTY.
+          }
+        }
+        finish()
+      }, escalationMs)
+      escalationTimer.unref?.()
+      cleanupTimers.add(escalationTimer)
+
+      if (process.platform !== 'win32' && pty.pid > 0) {
+        try {
+          process.kill(-pty.pid, force ? 'SIGKILL' : 'SIGTERM')
+        } catch {
+          // Process group may already be gone.
+        }
+      }
+      try {
+        pty.kill(force ? 'SIGKILL' : undefined)
+      } catch {
+        finish()
+      }
+    })
+  }
+
+  return {
+    get pid() {
+      return pty.pid
+    },
+    get cols() {
+      return cols
+    },
+    get rows() {
+      return rows
+    },
+    isLive() {
+      return live
+    },
+    write(data: string) {
+      if (!live) return
+      try {
+        pty.write(data)
+      } catch {
+        // Ignore writes to an already-exited PTY.
+      }
+    },
+    async writePrompt(text: string, promptOpts?: { submitDelayMs?: number }): Promise<boolean> {
+      if (!live) return false
+      const { payload, normalized } = formatPtyPromptPayload(text)
+      if (!normalized.trim()) return false
+      try {
+        pty.write(payload)
+      } catch {
+        return false
+      }
+      const delayMs = Math.max(0, promptOpts?.submitDelayMs ?? DEFAULT_PROMPT_SUBMIT_DELAY_MS)
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            cleanupTimers.delete(timer)
+            resolve()
+          }, delayMs)
+          cleanupTimers.add(timer)
+        })
+      }
+      if (!live) return false
+      try {
+        pty.write('\r')
+      } catch {
+        return false
+      }
+      return true
+    },
+    resize(nextCols: number, nextRows: number) {
+      cols = Math.max(20, Math.trunc(nextCols))
+      rows = Math.max(8, Math.trunc(nextRows))
+      if (!live) return
+      try {
+        pty.resize(cols, rows)
+      } catch {
+        // Ignore resize on exited PTY.
+      }
+    },
+    getScrollback() {
+      return scrollbackChunks.join('')
+    },
+    onData(listener) {
+      dataListeners.add(listener)
+      return () => {
+        dataListeners.delete(listener)
+      }
+    },
+    onExit(listener) {
+      exitListeners.add(listener)
+      return () => {
+        exitListeners.delete(listener)
+      }
+    },
+    kill,
+  }
+}
 
 /**
  * The shells of the built-in terminal panel. Each one is a pseudo-terminal

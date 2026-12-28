@@ -39,6 +39,7 @@ import {
 import {
   BOT_AVATAR_EMOJIS,
   BOT_RULE_MAX_PER_BOT,
+  CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX,
   botGroupNameError,
   botMessagePreview,
   clampChannelReadLimit,
@@ -1116,6 +1117,17 @@ export interface BotsDb {
   getMessagePin(botId: string, messageId: number): BotMessagePin | null
   getBotDetailCounts(botId: string): BotDetailCounts
   getLatestMessageId(botId: string): number | null
+  /**
+   * Compute local compaction eligibility and approximate token size for a CLI-backed bot
+   * strictly from persisted `bot_messages` since the latest successful compaction or reset notice.
+   * Never makes provider calls.
+   */
+  getCliCompactionContextStats(botId: string): {
+    estimatedTokens: number
+    estimatedTokensUnknown: boolean
+    alreadyCompacted: boolean
+    hasHistory: boolean
+  }
   getPersistedMessageItem(
     botId: string,
     messageId: number,
@@ -4239,6 +4251,63 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       if (!row || row.id === null || row.id === undefined) return null
       const id = Number(row.id)
       return Number.isInteger(id) && id > 0 ? id : null
+    },
+    getCliCompactionContextStats(botId) {
+      const rows = stmtListMessages.all(botId)
+      let boundaryIndex = -1
+      let totalConversational = 0
+      for (let i = 0; i < rows.length; i++) {
+        const msgRow = rowToMessageRow(rows[i])
+        if (msgRow.kind === 'notice') {
+          const parsed = parsePersistedItem(msgRow)
+          if (parsed?.kind === 'notice') {
+            const trimmed = parsed.text.trim()
+            const isResetNotice = trimmed.startsWith(CLI_BOT_CONVERSATION_RESET_NOTICE_PREFIX)
+            const isSuccessfulCompaction =
+              isTerminalCompactionNotice({ tone: parsed.tone, text: parsed.text }) &&
+              parsed.tone !== 'error' &&
+              !trimmed.startsWith('Compaction failed') &&
+              trimmed !== 'Compaction cancelled.' &&
+              trimmed !== COMPACTION_INTERRUPTED_NOTICE_TEXT
+            if (isResetNotice || isSuccessfulCompaction) {
+              boundaryIndex = i
+            }
+          }
+          continue
+        }
+        if (msgRow.kind === 'text' || msgRow.kind === 'tool' || msgRow.kind === 'thinking') {
+          totalConversational++
+        }
+      }
+
+      let uncompactedCount = 0
+      let totalChars = 0
+      for (let i = boundaryIndex + 1; i < rows.length; i++) {
+        const msgRow = rowToMessageRow(rows[i])
+        if (msgRow.kind !== 'text' && msgRow.kind !== 'tool' && msgRow.kind !== 'thinking') continue
+        uncompactedCount++
+        const parsed = parsePersistedItem(msgRow)
+        if (!parsed) continue
+        if (parsed.kind === 'user') {
+          totalChars += parsed.text.length
+        } else if (parsed.kind === 'assistant') {
+          totalChars += parsed.text.length + (parsed.thinking?.length ?? 0)
+        } else if (parsed.kind === 'tool') {
+          totalChars +=
+            parsed.name.length +
+            parsed.summary.length +
+            (parsed.input?.length ?? 0) +
+            parsed.output.length
+        }
+      }
+
+      const estimatedTokens = totalChars > 0 ? Math.ceil(totalChars / 4) : 0
+      return {
+        estimatedTokens,
+        estimatedTokensUnknown: uncompactedCount > 0 && totalChars === 0,
+        alreadyCompacted: uncompactedCount === 0 && totalConversational > 0,
+        hasHistory: uncompactedCount > 0,
+      }
     },
     getPersistedMessageItem(botId, messageId) {
       const id = Number.isFinite(messageId) ? Math.floor(messageId) : 0

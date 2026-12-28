@@ -379,6 +379,62 @@ export function agentResumeCommand(
   ].join(' ')
 }
 
+export interface AntigravityBotInteractiveArgsOptions {
+  /** Optional Antigravity conversation ID to resume via `--conversation`. */
+  conversationId?: string | null
+  /** Optional CLI model identifier passed via `--model`. */
+  model?: string | null
+  /** Optional CLI reasoning effort passed via `--effort` (omitted when blank). */
+  reasoningEffort?: string | null
+  /** Per-bot Antigravity CLI log file path passed via `--log-file`. */
+  logFilePath?: string | null
+  /** Bot home folder to pre-trust via `--settings` (omitted on Windows or when blank). */
+  trustWorkspacePath?: string | null
+  /** Optional extra directories to expose via `--add-dir`. */
+  addDirs?: readonly string[]
+  /** Override platform for cross-platform testing. */
+  platform?: string
+}
+
+/**
+ * Build the exact argv array used to launch or resume a persistent interactive
+ * Antigravity CLI-backed bot session (no `--print` and no `--disable-slash-commands`,
+ * so native slash commands like `/compact` and TUI diagnostics work directly).
+ */
+export function buildAntigravityBotInteractiveArgs(options: AntigravityBotInteractiveArgsOptions): string[] {
+  const agent = findAgentById('antigravity')!
+  const args: string[] = []
+  if (agent.allowAllToolsArgs?.length) {
+    args.push(...agent.allowAllToolsArgs)
+  }
+  const conversationId = options.conversationId?.trim() ?? ''
+  if (conversationId) {
+    args.push(...agent.resumeArgs, conversationId)
+  }
+  const model = options.model?.trim() ?? ''
+  if (model && agent.modelFlag) {
+    args.push(agent.modelFlag, model)
+  }
+  const effort = options.reasoningEffort?.trim() ?? ''
+  if (effort && agent.reasoningEffortFlag) {
+    args.push(agent.reasoningEffortFlag, effort)
+  }
+  const logFile = options.logFilePath?.trim() ?? ''
+  if (logFile) {
+    args.push('--log-file', logFile)
+  }
+  const trustPath = options.trustWorkspacePath?.trim() ?? ''
+  if (trustPath && options.platform !== 'win32') {
+    args.push('--settings', JSON.stringify({ trustedWorkspaces: [trustPath] }))
+  }
+  if (options.addDirs?.length && agent.addDirFlag) {
+    for (const dir of [...new Set(options.addDirs.map((d) => d.trim()).filter(Boolean))]) {
+      args.push(agent.addDirFlag, dir)
+    }
+  }
+  return args
+}
+
 export interface AntigravityBotTurnArgsOptions {
   /** Prompt text passed via `--print`. */
   prompt: string

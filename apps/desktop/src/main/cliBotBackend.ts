@@ -1,21 +1,33 @@
 /**
- * CLI-agent bot backend abstraction and Antigravity CLI (`agy`) harness adapter.
+ * Persistent interactive CLI-agent bot backend and Antigravity CLI (`agy`)
+ * harness adapter.
  *
- * Implements `AgentChatSessionHandle` for CLI-agent-backed bots so `bots.ts`
- * reuses its existing durable inbox (`bot.inbox`), serialization, transcript
- * persistence, unread/notification handling, channels, routines, rules/skills,
- * attachments, communication guards, and Desktop/Remote Web live events
- * without duplication.
+ * Runs ONE long-lived interactive CLI process per live CLI-backed bot inside
+ * the bot's home directory (`bots/<botId>`), owned via OpenGit's hidden PTY
+ * layer (`createHiddenPtySession`) and isolated per-bot workspace MCP + hook
+ * plugin (`<botHome>/.agents/plugins/opengit-bot/`).
  *
- * CLI-backed bots run directly in their bot home folder (`bots/<botId>`) with
- * NO repository, git worktree, branch, or managed CLI agent registration
- * (they never appear in the Agents panel, CLI Sessions view, or Running Agents).
+ * - Never registers as a managed CLI agent (hidden from Agents, CLI Sessions,
+ *   and Running Agents).
+ * - Never uses `--print` for ordinary turns, eliminating per-turn cold starts
+ *   and fake "stopped due to server restart" notices.
+ * - Supports live diagnostic terminal attach/detach with preserved scrollback,
+ *   manual interactive control with automatic inbox/compaction pause & resume,
+ *   native `/compact` (proactive, lazy, manual, cancel), conversation reset,
+ *   interactive `Esc` cancellation, per-bot `--log-file`, and incremental
+ *   hook + transcript JSONL reconciliation without duplicates.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
-import { promises as fs, rmSync } from 'node:fs'
+import { existsSync, promises as fs, rmSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import path from 'node:path'
-import { toolSummary, type AgentAttachment, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
 import {
+  COMPACTION_START_NOTICE_TEXT,
+  toolSummary,
+  type AgentAttachment,
+  type AgentChatEvent,
+  type AgentModelInfo,
+} from '../shared/agentChat'
+import {
+  buildAntigravityBotInteractiveArgs,
   buildAntigravityBotTurnArgs,
   findAgentById,
   redactCliBotLaunchCommand,
@@ -25,20 +37,37 @@ import {
   cliBotHarnessDisplayName,
   type BotCliHarnessId,
   type BotCliHarnessInfo,
+  type BotCompactionResult,
   type CliBotLaunchConfigSnapshot,
   type CliBotSessionStatus,
+  type CliBotTerminalSnapshot,
+  type CliBotTerminalStateEvent,
 } from '../shared/bots'
 import type { AiReasoningEffort } from '../shared/types'
 import type {
   AgentBeforeSettleHook,
   AgentChatSessionEvent,
   AgentChatSessionHandle,
+  AgentSessionContextStats,
   AgentToolApprovalHook,
   PreparedAttachments,
 } from './aiBackend'
 import type { BotMcpBridgeServer, BotMcpBridgeToolCallEvent, BotMcpSessionBinding } from './botMcpBridge'
 import type { BotProfileIdentity, BotToolRegistry } from './botToolRegistry'
+import {
+  extractTranscriptPathFromHook,
+  getTranscriptAdapter,
+  readTranscriptIncremental,
+  type CanonicalTimelineItem,
+  type PendingTranscriptToolCall,
+} from './cliAgentTranscript'
 import { logger } from './log'
+import {
+  createHiddenPtySession,
+  type CreateHiddenPtyOptions,
+  type HiddenPtySession,
+  type SessionExitInfo,
+} from './terminal'
 import { findExecutable } from './tooling'
 
 const log = logger('cli-bot-backend')
@@ -55,8 +84,18 @@ const OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
   'opengit-bot-tools',
 ])
 
-const PROCESS_KILL_ESCALATION_MS = 3_000
 const EXECUTABLE_CACHE_TTL_MS = 10_000
+const DEFAULT_READY_FALLBACK_MS = 2_500
+const DEFAULT_READY_AFTER_OUTPUT_MS = 450
+const DEFAULT_CANCEL_GRACE_MS = 2_500
+const DEFAULT_COMPACTION_TIMEOUT_MS = 120_000
+const DEFAULT_SLASH_COMMAND_SETTLE_MS = 800
+const DEFAULT_ACTIVE_SYNC_POLL_MS = 250
+const DEFAULT_SUBMIT_DELAY_MS = 40
+const MAX_RECONCILED_KEYS = 2_000
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
 
 const executableProbeCache = new Map<string, { value: string | null; expiresAt: number }>()
 
@@ -73,10 +112,46 @@ async function findAntigravityExecutableCached(command: string, platform: NodeJS
   return value
 }
 
+export function stripAnsiSequences(raw: string): string {
+  return raw.replace(ANSI_ESCAPE_RE, '')
+}
+
+/** Canonical per-bot diagnostic log file path under `<botHome>/logs/`. */
+export function cliBotLogFilePath(homeDir: string, harnessId: BotCliHarnessId = 'antigravity'): string {
+  return path.join(homeDir, 'logs', `${harnessId}.log`)
+}
+
+/** Per-bot persisted transcript sync state path (survives idle disposal & app restart). */
+function cliSyncStatePath(homeDir: string): string {
+  return path.join(homeDir, '.agents', 'cli-sync-state.json')
+}
+
+interface PersistedCliSyncState {
+  conversationId: string
+  transcriptPath: string | null
+  byteOffset: number
+  lineCount: number
+  lastTurnId: string | null
+  pendingToolCalls: PendingTranscriptToolCall[]
+  reconciledKeys: string[]
+}
+
 export interface CliBotHarnessAvailability {
   available: boolean
   commandPath?: string
   reason?: string
+}
+
+export interface CliBotInteractiveLaunchSpec {
+  command: string
+  args: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  effectiveModel: string | null
+  effectiveReasoningEffort: string | null
+  resumed: boolean
+  conversationId: string | null
+  logFilePath: string
 }
 
 export interface CliBotTurnLaunchSpec {
@@ -88,6 +163,7 @@ export interface CliBotTurnLaunchSpec {
   effectiveReasoningEffort: string | null
   resumed: boolean
   conversationId: string | null
+  logFilePath?: string | null
 }
 
 export interface CliBotParsedStreamEvent {
@@ -118,6 +194,37 @@ export interface CliBotStreamParserState {
   emittedText: boolean
 }
 
+export interface CliBotHookEvent {
+  eventName: string
+  conversationId?: string
+  transcriptPath?: string
+  lastUserInput?: string
+  invocationNum?: number
+  toolCallId?: string
+  toolName?: string
+  toolInput?: unknown
+  isOpengitMcpTool?: boolean
+  toolError?: string
+  terminationReason?: string
+  error?: string
+  fullyIdle?: boolean
+  lastAssistantMessage?: string
+  compactionPhase?: 'start' | 'succeeded' | 'failed' | 'cancelled'
+  compactionSummary?: string
+  raw: Record<string, unknown>
+}
+
+export interface CliBotPtySignal {
+  type:
+    | 'ready'
+    | 'compaction_start'
+    | 'compaction_succeeded'
+    | 'compaction_failed'
+    | 'compaction_cancelled'
+    | 'server_restart_notice'
+  detail?: string
+}
+
 export interface CliBotHarnessAdapter {
   readonly id: BotCliHarnessId
   readonly name: string
@@ -125,8 +232,24 @@ export interface CliBotHarnessAdapter {
   readonly modelPlaceholder: string
   readonly reasoningEfforts: readonly string[]
   checkAvailability(): Promise<CliBotHarnessAvailability>
-  prepareWorkspaceMcp(options: { homeDir: string; binding: BotMcpSessionBinding }): Promise<void>
+  getLogFilePath(homeDir: string): string
+  prepareWorkspaceMcp(options: {
+    homeDir: string
+    binding: BotMcpSessionBinding
+    spoolPath?: string
+  }): Promise<{ spoolPath: string }>
   cleanupWorkspaceMcp(homeDir: string): Promise<void>
+  buildInteractiveLaunch(options: {
+    commandPath: string
+    homeDir: string
+    conversationId: string | null
+    model: string | null
+    reasoningEffort: string | null
+    logFilePath: string
+    spoolPath: string
+    botId: string
+    platform?: string
+  }): CliBotInteractiveLaunchSpec
   buildTurnLaunch(options: {
     commandPath: string
     homeDir: string
@@ -136,7 +259,12 @@ export interface CliBotHarnessAdapter {
     reasoningEffort: string | null
     platform?: string
   }): CliBotTurnLaunchSpec
-  buildRedactedLaunchSnapshot(spec: CliBotTurnLaunchSpec, launchedAt: number): CliBotLaunchConfigSnapshot
+  buildRedactedLaunchSnapshot(
+    spec: CliBotInteractiveLaunchSpec | CliBotTurnLaunchSpec,
+    launchedAt: number,
+  ): CliBotLaunchConfigSnapshot
+  parseHookLine(line: string): CliBotHookEvent | null
+  detectPtySignals(ansiStrippedChunk: string): CliBotPtySignal[]
   createStreamParserState(): CliBotStreamParserState
   parseStreamLine(line: string, state: CliBotStreamParserState, nowMs: number): CliBotParsedStreamEvent[]
 }
@@ -158,9 +286,9 @@ function asNonEmptyString(value: unknown): string | null {
 }
 
 /**
- * Normalize an Antigravity `call_mcp_tool` step so opengit bot tools surface under
- * their canonical tool name (e.g. `respond_to_message`) with unwrapped `Arguments`,
- * and other MCP tools surface as `<ServerName>/<ToolName>`.
+ * Normalize an Antigravity `call_mcp_tool` step or `mcp:<server>/<tool>` transcript tool name
+ * so opengit bot tools surface under their canonical tool name (e.g. `respond_to_message`)
+ * with unwrapped `Arguments`, and other MCP tools surface as `<ServerName>/<ToolName>`.
  */
 export function normalizeAntigravityToolCall(
   rawToolName: string,
@@ -192,6 +320,21 @@ export function normalizeAntigravityToolCall(
       return { toolName: normalizedName, input: mcpArgs, isOpengitMcpTool }
     }
   }
+  if (rawToolName.startsWith('mcp:')) {
+    const rest = rawToolName.slice(4)
+    const slash = rest.indexOf('/')
+    if (slash > 0) {
+      const serverName = rest.slice(0, slash)
+      const toolName = rest.slice(slash + 1)
+      const isOpengitMcpTool = OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES.has(serverName)
+      return {
+        toolName: isOpengitMcpTool ? toolName : `${serverName}/${toolName}`,
+        input: rawParameters ?? {},
+        isOpengitMcpTool,
+      }
+    }
+    return { toolName: rest || 'tool', input: rawParameters ?? {}, isOpengitMcpTool: true }
+  }
   return { toolName: rawToolName || 'tool', input: rawParameters ?? {}, isOpengitMcpTool: false }
 }
 
@@ -215,14 +358,52 @@ export function cleanAntigravityToolOutput(raw: unknown): string {
   return text.replace(/^Created At: [^\n]+\nCompleted At: [^\n]+\n/, '')
 }
 
-/** Write the isolated per-bot Antigravity workspace MCP plugin into `<homeDir>/.agents/plugins/opengit-bot/`. */
+const POSIX_BOT_HOOK_RELAY_SCRIPT = `#!/bin/sh
+# opengit CLI bot isolated hook relay (writes only to OPENGIT_CLI_BOT_SPOOL, never managed CLI agent hooks)
+spool="\${OPENGIT_CLI_BOT_SPOOL:-}"
+reply="\${1:-{}}"
+if [ -n "$spool" ]; then
+  payload=$(cat)
+  if [ -n "$payload" ]; then
+    one_line=$(printf '%s' "$payload" | tr '\\r\\n' '  ')
+    printf '%s\\n' "$one_line" >> "$spool" 2>/dev/null || true
+  fi
+fi
+printf '%s\\n' "$reply"
+exit 0
+`
+
+const WIN_BOT_HOOK_RELAY_SCRIPT = `@echo off
+setlocal
+set "reply=%~1"
+if "%reply%"=="" set "reply={}"
+if defined OPENGIT_CLI_BOT_SPOOL (
+  node -e "const fs=require('fs');const d=fs.readFileSync(0,'utf8').replace(/[\\r\\n]+/g,' ').trim();if(d)fs.appendFileSync(process.env.OPENGIT_CLI_BOT_SPOOL,d+'\\n');" 2>nul
+)
+echo %reply%
+exit /b 0
+`
+
+/**
+ * Write the isolated per-bot Antigravity workspace plugin into
+ * `<homeDir>/.agents/plugins/opengit-bot/`:
+ * - `plugin.json`
+ * - `mcp_config.json` (mode `0o600`, per-session scoped bearer token)
+ * - `hooks.json` (mode `0o600`, bot-private hook relay using `OPENGIT_CLI_BOT_SPOOL`,
+ *   completely isolated from managed CLI agent `OPENGIT_AGENT_HOOK` / `~/.gemini/config/hooks.json`)
+ */
 export async function writeAntigravityBotMcpPlugin(
   homeDir: string,
   binding: Pick<BotMcpSessionBinding, 'endpointUrl' | 'token'>,
-): Promise<{ pluginDir: string; mcpConfigPath: string }> {
+  options?: { spoolPath?: string; platform?: NodeJS.Platform },
+): Promise<{ pluginDir: string; mcpConfigPath: string; hooksPath: string; spoolPath: string }> {
+  const platform = options?.platform ?? process.platform
   const pluginDir = path.join(homeDir, '.agents', 'plugins', OPENGIT_CLI_BOT_PLUGIN_NAME)
   const pluginManifestPath = path.join(pluginDir, 'plugin.json')
   const mcpConfigPath = path.join(pluginDir, 'mcp_config.json')
+  const hooksPath = path.join(pluginDir, 'hooks.json')
+  const spoolPath = options?.spoolPath ?? path.join(pluginDir, 'hooks.spool.jsonl')
+
   await fs.mkdir(pluginDir, { recursive: true })
   await fs.writeFile(
     pluginManifestPath,
@@ -243,10 +424,56 @@ export async function writeAntigravityBotMcpPlugin(
     encoding: 'utf8',
     mode: 0o600,
   })
-  return { pluginDir, mcpConfigPath }
+  await fs.chmod(mcpConfigPath, 0o600).catch(() => undefined)
+
+  // Write bot-private hook relay script + workspace hooks.json.
+  const isWin = platform === 'win32'
+  const relayFileName = isWin ? 'hook-relay.cmd' : 'hook-relay.sh'
+  const relayPath = path.join(pluginDir, relayFileName)
+  await fs.writeFile(relayPath, isWin ? WIN_BOT_HOOK_RELAY_SCRIPT : POSIX_BOT_HOOK_RELAY_SCRIPT, {
+    encoding: 'utf8',
+    mode: isWin ? 0o600 : 0o700,
+  })
+  if (!isWin) {
+    await fs.chmod(relayPath, 0o700).catch(() => undefined)
+  }
+
+  const hookCmd = (reply: string): string =>
+    isWin ? `.\\${relayFileName} "${reply.replaceAll('"', '\\"')}"` : `./${relayFileName} '${reply}'`
+
+  const hooksConfig = {
+    'opengit-bot': {
+      SessionStart: [{ type: 'command', command: hookCmd('{}'), timeout: 10 }],
+      PreInvocation: [{ type: 'command', command: hookCmd('{}'), timeout: 10 }],
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [{ type: 'command', command: hookCmd('{"decision":"allow"}'), timeout: 10 }],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: '*',
+          hooks: [{ type: 'command', command: hookCmd('{}'), timeout: 10 }],
+        },
+      ],
+      Stop: [{ type: 'command', command: hookCmd('{}'), timeout: 10 }],
+    },
+  }
+  await fs.writeFile(hooksPath, `${JSON.stringify(hooksConfig, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  await fs.chmod(hooksPath, 0o600).catch(() => undefined)
+
+  // Ensure the spool file exists with owner-only permissions.
+  await fs.writeFile(spoolPath, '', { encoding: 'utf8', mode: 0o600 })
+  await fs.chmod(spoolPath, 0o600).catch(() => undefined)
+
+  return { pluginDir, mcpConfigPath, hooksPath, spoolPath }
 }
 
-/** Remove the ephemeral per-bot Antigravity workspace MCP plugin directory from `<homeDir>`. */
+/** Remove the ephemeral per-bot Antigravity workspace MCP & hooks plugin directory from `<homeDir>`. */
 export async function cleanupAntigravityBotMcpPlugin(homeDir: string): Promise<void> {
   const pluginDir = path.join(homeDir, '.agents', 'plugins', OPENGIT_CLI_BOT_PLUGIN_NAME)
   await fs.rm(pluginDir, { recursive: true, force: true }).catch(() => undefined)
@@ -259,6 +486,146 @@ export function cleanupAntigravityBotMcpPluginSync(homeDir: string): void {
   } catch {
     // Ignore cleanup errors.
   }
+}
+
+/** Parse one Antigravity hook JSON line into a normalized `CliBotHookEvent`. */
+export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | null {
+  const trimmed = line.trim()
+  if (!trimmed || !trimmed.startsWith('{')) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  const obj = asRecord(parsed)
+  if (!obj) return null
+
+  const eventName =
+    asNonEmptyString(obj.hookEventName) ??
+    asNonEmptyString(obj.hook_event_name) ??
+    ('terminationReason' in obj || 'fullyIdle' in obj
+      ? 'Stop'
+      : asRecord(obj.toolCall)
+        ? 'error' in obj
+          ? 'PostToolUse'
+          : 'PreToolUse'
+        : typeof obj.invocationNum === 'number'
+          ? 'PreInvocation'
+          : typeof obj.conversationId === 'string'
+            ? 'SessionStart'
+            : '')
+
+  if (!eventName) return null
+
+  const conversationId =
+    asNonEmptyString(obj.conversationId) ??
+    asNonEmptyString(obj.conversation_id) ??
+    asNonEmptyString(obj.sessionId) ??
+    asNonEmptyString(obj.session_id) ??
+    undefined
+  const transcriptPath = extractTranscriptPathFromHook(obj, 'antigravity') ?? undefined
+  const lastUserInput = asNonEmptyString(obj.lastUserInput) ?? asNonEmptyString(obj.prompt) ?? undefined
+  const invocationNum = typeof obj.invocationNum === 'number' ? obj.invocationNum : undefined
+  const terminationReason = asNonEmptyString(obj.terminationReason) ?? undefined
+  const error = asNonEmptyString(obj.error) ?? undefined
+  const fullyIdle = typeof obj.fullyIdle === 'boolean' ? obj.fullyIdle : undefined
+  const lastAssistantMessage =
+    asNonEmptyString(obj.lastAssistantMessage) ?? asNonEmptyString(obj.last_assistant_message) ?? undefined
+
+  let toolCallId: string | undefined
+  let toolName: string | undefined
+  let toolInput: unknown
+  let isOpengitMcpTool: boolean | undefined
+  const toolCall = asRecord(obj.toolCall)
+  if (toolCall) {
+    toolCallId = asNonEmptyString(toolCall.id) ?? asNonEmptyString(obj.toolCallId) ?? undefined
+    const rawName = asNonEmptyString(toolCall.name) ?? asNonEmptyString(toolCall.toolName) ?? 'tool'
+    const rawArgs = toolCall.args ?? toolCall.arguments ?? toolCall.input ?? {}
+    const normalized = normalizeAntigravityToolCall(rawName, rawArgs)
+    toolName = normalized.toolName
+    toolInput = normalized.input
+    isOpengitMcpTool = normalized.isOpengitMcpTool
+  }
+
+  let compactionPhase: CliBotHookEvent['compactionPhase']
+  let compactionSummary: string | undefined
+  const lowerEvent = eventName.toLowerCase()
+  if (lowerEvent === 'compactionstart' || lowerEvent === 'precompact' || obj.compacting === true) {
+    compactionPhase = 'start'
+  } else if (
+    lowerEvent === 'compactionend' ||
+    lowerEvent === 'postcompact' ||
+    (eventName === 'SessionStart' && obj.source === 'compact') ||
+    typeof obj.compactionStatus === 'string'
+  ) {
+    const st = asNonEmptyString(obj.compactionStatus)?.toLowerCase() ?? asNonEmptyString(obj.status)?.toLowerCase() ?? ''
+    if (st === 'cancelled' || st === 'canceled' || st === 'aborted' || terminationReason === 'USER_CANCELED') {
+      compactionPhase = 'cancelled'
+    } else if (st === 'failed' || st === 'error' || error) {
+      compactionPhase = 'failed'
+    } else {
+      compactionPhase = 'succeeded'
+      compactionSummary = asNonEmptyString(obj.summary) ?? undefined
+    }
+  }
+
+  return {
+    eventName,
+    ...(conversationId ? { conversationId } : {}),
+    ...(transcriptPath ? { transcriptPath } : {}),
+    ...(lastUserInput ? { lastUserInput } : {}),
+    ...(invocationNum !== undefined ? { invocationNum } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(toolInput !== undefined ? { toolInput } : {}),
+    ...(isOpengitMcpTool !== undefined ? { isOpengitMcpTool } : {}),
+    ...(eventName === 'PostToolUse' && error ? { toolError: error } : {}),
+    ...(terminationReason ? { terminationReason } : {}),
+    ...(error ? { error } : {}),
+    ...(fullyIdle !== undefined ? { fullyIdle } : {}),
+    ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
+    ...(compactionPhase ? { compactionPhase } : {}),
+    ...(compactionSummary ? { compactionSummary } : {}),
+    raw: obj,
+  }
+}
+
+/** Detect interactive TUI readiness, compaction progress/outcomes, and restart notices in ANSI-stripped PTY output. */
+export function detectAntigravityPtySignals(ansiStrippedChunk: string): CliBotPtySignal[] {
+  const signals: CliBotPtySignal[] = []
+  if (!ansiStrippedChunk) return signals
+  const text = ansiStrippedChunk.replace(/\r/g, '\n')
+
+  if (/(?:^|\n)\s*compacting\s+(?:the\s+)?(?:conversation|context)\b/i.test(text)) {
+    signals.push({ type: 'compaction_start' })
+  }
+  if (
+    /(?:^|\n)\s*(?:conversation|context)\s+compacted\b/i.test(text) ||
+    /(?:^|\n)\s*compacted\s+(?:the\s+)?(?:conversation|context)\b/i.test(text) ||
+    /(?:^|\n)\s*compaction\s+complet(?:ed|e)\b/i.test(text)
+  ) {
+    signals.push({ type: 'compaction_succeeded' })
+  }
+  if (
+    /(?:^|\n)\s*compaction\s+cancell?ed\b/i.test(text) ||
+    /(?:^|\n)\s*cancell?ed\s+compaction\b/i.test(text)
+  ) {
+    signals.push({ type: 'compaction_cancelled' })
+  }
+  const failMatch = text.match(
+    /(?:^|\n)\s*(compaction\s+failed(?::\s*[^\n]+)?|failed\s+to\s+compact(?::\s*[^\n]+)?|nothing\s+to\s+compact[^\n]*|cannot\s+compact[^\n]*|error\s+compacting[^\n]*)/i,
+  )
+  if (failMatch) {
+    signals.push({ type: 'compaction_failed', detail: (failMatch[1] ?? failMatch[0]).trim() })
+  }
+  if (/stopped\s+due\s+to\s+(?:a\s+)?server\s+restart/i.test(text)) {
+    signals.push({ type: 'server_restart_notice', detail: 'Stopped due to server restart' })
+  }
+  if (/(?:^|\n)\s*[❯>›]\s*$/.test(text) || /\bAntigravity\b.*\bready\b/i.test(text)) {
+    signals.push({ type: 'ready' })
+  }
+  return signals
 }
 
 export function createAntigravityCliBotAdapter(
@@ -302,11 +669,56 @@ export function createAntigravityCliBotAdapter(
       }
       return { available: true, commandPath }
     },
-    async prepareWorkspaceMcp({ homeDir, binding }) {
-      await writeAntigravityBotMcpPlugin(homeDir, binding)
+    getLogFilePath(homeDir: string): string {
+      return cliBotLogFilePath(homeDir, 'antigravity')
+    },
+    async prepareWorkspaceMcp({ homeDir, binding, spoolPath }) {
+      const res = await writeAntigravityBotMcpPlugin(homeDir, binding, { spoolPath, platform })
+      return { spoolPath: res.spoolPath }
     },
     async cleanupWorkspaceMcp(homeDir) {
       await cleanupAntigravityBotMcpPlugin(homeDir)
+    },
+    buildInteractiveLaunch({
+      commandPath,
+      homeDir,
+      conversationId,
+      model,
+      reasoningEffort,
+      logFilePath,
+      spoolPath,
+      botId,
+      platform: optPlatform,
+    }) {
+      const effectiveModel = model?.trim() || null
+      const effectiveReasoningEffort = reasoningEffort?.trim() || null
+      const trimmedConv = conversationId?.trim() || null
+      const args = buildAntigravityBotInteractiveArgs({
+        conversationId: trimmedConv,
+        model: effectiveModel,
+        reasoningEffort: effectiveReasoningEffort,
+        logFilePath,
+        trustWorkspacePath: homeDir,
+        platform: optPlatform ?? platform,
+      })
+      // Strip managed-CLI-agent hook env vars so CLI-backed bots never emit status hooks into managed CLI Agents UI.
+      const env: NodeJS.ProcessEnv = { ...process.env }
+      delete env.OPENGIT_AGENT_HOOK
+      delete env.OPENGIT_AGENT_NOTE
+      delete env.OPENGIT_AGENT_SPOOL
+      env.OPENGIT_CLI_BOT_SPOOL = spoolPath
+      env.OPENGIT_CLI_BOT_ID = botId
+      return {
+        command: commandPath,
+        args,
+        cwd: homeDir,
+        env,
+        effectiveModel,
+        effectiveReasoningEffort,
+        resumed: Boolean(trimmedConv),
+        conversationId: trimmedConv,
+        logFilePath,
+      }
     },
     buildTurnLaunch({ commandPath, homeDir, prompt, conversationId, model, reasoningEffort, platform: optPlatform }) {
       const effectiveModel = model?.trim() || null
@@ -320,10 +732,10 @@ export function createAntigravityCliBotAdapter(
         trustWorkspacePath: homeDir,
         platform: optPlatform ?? platform,
       })
-      // Strip managed-CLI-agent hook env vars so bot turns never emit status hooks into managed CLI Agents UI.
       const env: NodeJS.ProcessEnv = { ...process.env }
       delete env.OPENGIT_AGENT_HOOK
       delete env.OPENGIT_AGENT_NOTE
+      delete env.OPENGIT_AGENT_SPOOL
       return {
         command: commandPath,
         args,
@@ -337,6 +749,7 @@ export function createAntigravityCliBotAdapter(
     },
     buildRedactedLaunchSnapshot(spec, launchedAt): CliBotLaunchConfigSnapshot {
       const redacted = redactCliBotLaunchCommand(spec.command, spec.args)
+      const isInteractive = !spec.args.includes('--print') && !spec.args.includes('-p')
       return {
         harnessId: 'antigravity',
         command: redacted.command,
@@ -346,9 +759,13 @@ export function createAntigravityCliBotAdapter(
         effectiveReasoningEffort: spec.effectiveReasoningEffort,
         resumed: spec.resumed,
         conversationId: spec.conversationId,
+        ...(spec.logFilePath ? { logFilePath: spec.logFilePath } : {}),
+        mode: isInteractive ? 'interactive' : 'print',
         launchedAt,
       }
     },
+    parseHookLine: parseAntigravityBotHookLine,
+    detectPtySignals: detectAntigravityPtySignals,
     createStreamParserState(): CliBotStreamParserState {
       return {
         conversationId: null,
@@ -578,6 +995,16 @@ export function createCliBotBackendRegistry(options: CliBotAdapterResolverOption
   }
 }
 
+export interface CliBotTimingOptions {
+  readyFallbackMs?: number
+  readyAfterOutputMs?: number
+  cancelGraceMs?: number
+  compactionTimeoutMs?: number
+  slashCommandSettleMs?: number
+  activeSyncPollMs?: number
+  submitDelayMs?: number
+}
+
 export interface CreateCliBotSessionHandleOptions {
   botId: string
   getBotName: () => string
@@ -591,13 +1018,25 @@ export interface CreateCliBotSessionHandleOptions {
   initialReasoningEffort: string | null
   initialConversationId: string | null
   initialPersonaPrompt?: string
+  /** Local SQLite-derived context stats for CLI compaction eligibility (never calls a provider). */
+  getLocalContextStats?: () => AgentSessionContextStats
+  /** Injectable hidden PTY factory for tests; defaults to `createHiddenPtySession`. */
+  createPty?: (options: CreateHiddenPtyOptions) => HiddenPtySession
+  timings?: CliBotTimingOptions
   beforeToolCall?: AgentToolApprovalHook
   beforeSettle?: AgentBeforeSettleHook
   onToolExecuted?: (execution: BotMcpBridgeToolCallEvent) => void
   emitToolEvent?: (event: AgentChatEvent) => void
-  onConversationId?: (conversationId: string) => void
+  onConversationId?: (conversationId: string | null) => void
   onLaunchConfig?: (snapshot: CliBotLaunchConfigSnapshot) => void
   onStatusChange?: (status: CliBotSessionStatus) => void
+  onTerminalData?: (data: string) => void
+  onTerminalState?: (state: CliBotTerminalStateEvent) => void
+  onManualControlChange?: (active: boolean) => void
+  /** Invoked when a manual user-origin prompt typed into the attached terminal is reconciled. */
+  onManualUserMessage?: (text: string, at: number) => void
+  /** Invoked when a manual `/compact` typed in the terminal finishes so the idle-compaction anchor updates on success. */
+  onManualCompactionFinished?: (outcome: 'succeeded' | 'failed' | 'cancelled', at: number) => void
   now?: () => number
   platform?: NodeJS.Platform
 }
@@ -607,12 +1046,27 @@ export interface CliBotSessionHandle extends AgentChatSessionHandle {
   readonly harnessId: BotCliHarnessId
   readonly cliSessionStatus: CliBotSessionStatus
   readonly conversationId: string | null
+  readonly logFilePath: string
+  readonly pid: number | null
+  readonly isLiveProcess: boolean
+  readonly manualControlActive: boolean
+  readonly terminalAttached: boolean
   /** True when the session can be safely disposed while idle and resumed later. */
   readonly canResumeOnIdle: boolean
-  /** True when `toolCallId` belongs to a stream step whose metrics are already recorded via the MCP bridge. */
+  /** True when `toolCallId` belongs to a step whose metrics are already recorded via the MCP bridge. */
   isMcpBridgeManagedToolCall(toolCallId: string): boolean
-  /** Update the CLI model and/or reasoning effort; applies on the next launched/resumed turn. */
+  /** Update CLI model and/or reasoning effort; restarts/resumes cleanly when idle or after the current turn settles. */
   updateCliConfig(next: { model?: string | null; reasoningEffort?: string | null }): void
+  /** Attach a UI diagnostic terminal viewer to the existing (or lazily started) persistent PTY. */
+  attachTerminal(options?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot>
+  /** Detach the UI terminal viewer without killing the persistent CLI process. */
+  detachTerminal(): void
+  /** Forward interactive keyboard input into the persistent PTY (pauses automatic inbox & compaction until settled). */
+  writeTerminal(data: string): void
+  /** Resize the persistent PTY. */
+  resizeTerminal(cols: number, rows: number): void
+  /** Reset the underlying harness conversation (clears conversationId & restarts fresh without deleting bot history/files). */
+  resetConversation(): Promise<{ previousConversationId: string | null }>
 }
 
 function buildSyntheticCliModelInfo(
@@ -632,13 +1086,37 @@ function buildSyntheticCliModelInfo(
   }
 }
 
+function formatToolInputJson(input: unknown): string | undefined {
+  if (input === undefined) return undefined
+  if (typeof input === 'string') return input
+  try {
+    return JSON.stringify(input, null, 2)
+  } catch {
+    return String(input)
+  }
+}
+
 export async function createCliBotSessionHandle(
   options: CreateCliBotSessionHandleOptions,
 ): Promise<CliBotSessionHandle> {
   const now = options.now ?? Date.now
+  const createPty = options.createPty ?? createHiddenPtySession
+  const readyFallbackMs = Math.max(50, options.timings?.readyFallbackMs ?? DEFAULT_READY_FALLBACK_MS)
+  const readyAfterOutputMs = Math.max(20, options.timings?.readyAfterOutputMs ?? DEFAULT_READY_AFTER_OUTPUT_MS)
+  const cancelGraceMs = Math.max(50, options.timings?.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS)
+  const compactionTimeoutMs = Math.max(200, options.timings?.compactionTimeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS)
+  const slashCommandSettleMs = Math.max(50, options.timings?.slashCommandSettleMs ?? DEFAULT_SLASH_COMMAND_SETTLE_MS)
+  const activeSyncPollMs = Math.max(40, options.timings?.activeSyncPollMs ?? DEFAULT_ACTIVE_SYNC_POLL_MS)
+  const submitDelayMs = Math.max(0, options.timings?.submitDelayMs ?? DEFAULT_SUBMIT_DELAY_MS)
+
   const availability = await options.adapter.checkAvailability()
+  const logFilePath = options.adapter.getLogFilePath(options.homeDir)
   let cliModel: string | null = options.initialModel?.trim() || null
   let cliReasoningEffort: string | null = options.initialReasoningEffort?.trim() || null
+  let launchedModel: string | null = null
+  let launchedReasoningEffort: string | null = null
+  let pendingConfigRestart = false
+
   let conversationId: string | null = options.initialConversationId?.trim() || null
   let personaPrompt = options.initialPersonaPrompt?.trim() || ''
   let currentModel: AgentModelInfo | null = buildSyntheticCliModelInfo(
@@ -646,22 +1124,120 @@ export async function createCliBotSessionHandle(
     cliModel,
     availability.available,
   )
+
   let streaming = false
+  let compacting = false
   let disposed = false
   let sessionStatus: CliBotSessionStatus = availability.available ? 'idle' : 'error'
-  let activeChild: ChildProcess | null = null
+
+  let activePty: HiddenPtySession | null = null
+  let launchPromise: Promise<HiddenPtySession> | null = null
+  let restartPromise: Promise<void> | null = null
+  let ptyReady = false
+  let ptyCols = 120
+  let ptyRows = 36
+  let intentionalKillInProgress = false
+  let lastInterruptWasUserInitiated = false
+
+  let terminalAttached = false
+  let manualControlActive = false
+  let manualTurnActive = false
+  let manualCompactionActive = false
+  let manualInterventionActive = false
+  let manualInputBuffer = ''
+  let manualSlashSettleTimer: NodeJS.Timeout | null = null
+  let manualIdleCancelTimer: NodeJS.Timeout | null = null
+
   let activeTurnAbortController: AbortController | null = null
   let abortRequested = false
+  let compactionAbortRequested = false
   let hasCompletedUnresumableTurn = false
+
   let mcpBinding: BotMcpSessionBinding | null = null
+  let spoolPath: string | null = null
+  let spoolOffset = 0
+  let spoolRemainder = ''
+  let spoolDraining = false
+  let spoolDrainQueued = false
+  let spoolWatcher: FSWatcher | null = null
+
+  // Transcript sync state
+  let transcriptPath: string | null = null
+  let transcriptByteOffset = 0
+  let transcriptLineCount = 0
+  let transcriptLastTurnId: string | null = null
+  let transcriptPendingToolCalls: PendingTranscriptToolCall[] = []
+  let transcriptWatcher: FSWatcher | null = null
+  let transcriptSyncInFlight: Promise<void> | null = null
+  let transcriptResyncQueued = false
+  let activeSyncPollTimer: NodeJS.Timeout | null = null
+  let loadedSyncStateConversationId: string | null = null
+  let ptySignalWindow = ''
+  const reconciledKeys = new Set<string>()
+
+  // Active turn & tool deduplication state
+  const activeTools = new Map<string, { id: string; name: string; startedAt: number; isOpengitMcpTool: boolean }>()
+  const completedToolCallIds = new Set<string>()
   const mcpBridgeManagedStepIds = new Set<string>()
+  let suppressNextUserInputCount = 0
+  let currentTurnEmittedAssistant = false
+  let currentTurnEmittedThinking = false
+  let currentTurnEmittedUserManual = false
+  let currentTurnToolCount = 0
+  let currentTurnLastEventKind: 'none' | 'text' | 'thinking' | 'tool' = 'none'
+
+  // Pending resolvers for readiness, active turn, and compaction
+  let readyResolve: (() => void) | null = null
+  let readyReject: ((err: Error) => void) | null = null
+  let readyOutputTimer: NodeJS.Timeout | null = null
+  let readyFallbackTimer: NodeJS.Timeout | null = null
+
+  interface ActiveTurnWaiter {
+    resolve: (result: { aborted: boolean; error: string | null; fallbackText?: string }) => void
+  }
+  let activeTurnWaiter: ActiveTurnWaiter | null = null
+
+  interface ActiveCompactionWaiter {
+    resolve: (result: { outcome: 'succeeded' | 'failed' | 'cancelled'; summary?: string; error?: string }) => void
+    timer: NodeJS.Timeout
+    sawProgress: boolean
+  }
+  let activeCompactionWaiter: ActiveCompactionWaiter | null = null
 
   const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+
+  function emitTerminalState(exitCode?: number | null): void {
+    if (disposed) return
+    options.onTerminalState?.({
+      botId: options.botId,
+      live: Boolean(activePty?.isLive()),
+      status: sessionStatus,
+      manualControlActive,
+      conversationId,
+      logFilePath,
+      pid: activePty?.isLive() ? activePty.pid : null,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+    })
+  }
 
   function setStatus(next: CliBotSessionStatus): void {
     if (sessionStatus === next) return
     sessionStatus = next
     options.onStatusChange?.(next)
+    emitTerminalState()
+  }
+
+  function setManualControl(next: boolean): void {
+    if (manualControlActive === next) return
+    manualControlActive = next
+    options.onManualControlChange?.(next)
+    if (next && !streaming && !compacting) {
+      setStatus('manual')
+    } else if (!next && !streaming && !compacting && !disposed) {
+      setStatus(activePty?.isLive() || currentModel ? 'idle' : 'error')
+    } else {
+      emitTerminalState()
+    }
   }
 
   function emitEvent(event: AgentChatSessionEvent): void {
@@ -675,287 +1251,1112 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  async function ensureMcpWired(): Promise<BotMcpSessionBinding> {
-    if (mcpBinding && options.mcpBridge.hasActiveSession(mcpBinding.sessionId)) {
-      return mcpBinding
+  function clearReadyTimers(): void {
+    if (readyOutputTimer) {
+      clearTimeout(readyOutputTimer)
+      readyOutputTimer = null
     }
-    mcpBinding = await options.mcpBridge.registerSession({
-      botId: options.botId,
-      getBotName: options.getBotName,
-      homeDir: options.homeDir,
-      registry: options.registry,
-      getProfileIdentity: options.getProfileIdentity,
-      emit: (event) => {
-        options.emitToolEvent?.(event)
-      },
-      beforeToolCall: options.beforeToolCall,
-      onToolExecuted: options.onToolExecuted,
-      getTurnSignal: () => activeTurnAbortController?.signal,
-    })
-    await options.adapter.prepareWorkspaceMcp({
-      homeDir: options.homeDir,
-      binding: mcpBinding,
-    })
-    return mcpBinding
+    if (readyFallbackTimer) {
+      clearTimeout(readyFallbackTimer)
+      readyFallbackTimer = null
+    }
   }
 
-  function killActiveChild(): Promise<void> {
-    const child = activeChild
-    if (!child || child.exitCode !== null || child.killed) {
-      return Promise.resolve()
+  function markPtyReady(): void {
+    if (ptyReady) return
+    ptyReady = true
+    clearReadyTimers()
+    const resolve = readyResolve
+    readyResolve = null
+    readyReject = null
+    resolve?.()
+  }
+
+  function failPtyReady(err: Error): void {
+    clearReadyTimers()
+    const reject = readyReject
+    readyResolve = null
+    readyReject = null
+    reject?.(err)
+  }
+
+  function clearManualTimers(): void {
+    if (manualSlashSettleTimer) {
+      clearTimeout(manualSlashSettleTimer)
+      manualSlashSettleTimer = null
     }
-    return new Promise<void>((resolve) => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(escalationTimer)
-        resolve()
+    if (manualIdleCancelTimer) {
+      clearTimeout(manualIdleCancelTimer)
+      manualIdleCancelTimer = null
+    }
+  }
+
+  function startActiveSyncPolling(): void {
+    if (activeSyncPollTimer) return
+    activeSyncPollTimer = setInterval(() => {
+      if (disposed) {
+        stopActiveSyncPolling()
+        return
       }
-      child.once('close', finish)
-      child.once('exit', finish)
-      const escalationTimer = setTimeout(() => {
-        if (!settled && child.exitCode === null) {
-          try {
-            child.kill('SIGKILL')
-          } catch {
-            // Ignore already-exited process.
-          }
-        }
-        finish()
-      }, PROCESS_KILL_ESCALATION_MS)
-      escalationTimer.unref?.()
+      void drainSpool()
+      if (transcriptPath) {
+        void syncTranscript(false)
+      }
+    }, activeSyncPollMs)
+    activeSyncPollTimer.unref?.()
+  }
+
+  function stopActiveSyncPolling(): void {
+    if (activeSyncPollTimer) {
+      clearInterval(activeSyncPollTimer)
+      activeSyncPollTimer = null
+    }
+  }
+
+  function stopSpoolWatcher(): void {
+    if (spoolWatcher) {
       try {
-        child.kill('SIGTERM')
+        spoolWatcher.close()
       } catch {
-        finish()
+        // Ignore close errors.
       }
-    })
+      spoolWatcher = null
+    }
   }
 
-  async function runSingleCliInvocation(promptText: string): Promise<{
-    aborted: boolean
-    error: string | null
-    receivedConversationId: string | null
-    emittedAnyAssistantOutput: boolean
-  }> {
-    const avail = await options.adapter.checkAvailability()
-    if (!avail.available || !avail.commandPath) {
-      const reason =
-        avail.reason ?? `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
-      currentModel = null
-      setStatus('error')
-      emitEvent({ type: 'message_end', error: reason, at: now() })
-      return { aborted: false, error: reason, receivedConversationId: null, emittedAnyAssistantOutput: false }
+  function stopTranscriptWatcher(): void {
+    if (transcriptWatcher) {
+      try {
+        transcriptWatcher.close()
+      } catch {
+        // Ignore close errors.
+      }
+      transcriptWatcher = null
     }
-    currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
-    await ensureMcpWired()
-    if (disposed || abortRequested) {
-      return { aborted: true, error: null, receivedConversationId: null, emittedAnyAssistantOutput: false }
+  }
+
+  function recordReconciledKey(key: string): void {
+    reconciledKeys.add(key)
+    if (reconciledKeys.size > MAX_RECONCILED_KEYS) {
+      const oldest = reconciledKeys.values().next().value
+      if (oldest !== undefined) reconciledKeys.delete(oldest)
     }
+  }
 
-    setStatus('starting')
-    const spec = options.adapter.buildTurnLaunch({
-      commandPath: avail.commandPath,
-      homeDir: options.homeDir,
-      prompt: promptText,
-      conversationId,
-      model: cliModel,
-      reasoningEffort: cliReasoningEffort,
-      platform: options.platform,
-    })
-    const snapshot = options.adapter.buildRedactedLaunchSnapshot(spec, now())
-    options.onLaunchConfig?.(snapshot)
-
-    const parserState = options.adapter.createStreamParserState()
-    let stderrBuf = ''
-    let stdoutRemainder = ''
-    let turnError: string | null = null
-    let resultReceived = false
-    let emittedAssistantText = false
-    let emittedThinking = false
-
-    const handleParsedEvents = (events: CliBotParsedStreamEvent[]) => {
-      for (const ev of events) {
-        if (disposed) return
-        if (ev.conversationId && ev.conversationId !== conversationId) {
-          conversationId = ev.conversationId
-          options.onConversationId?.(conversationId)
+  async function loadPersistedSyncState(expectedConversationId: string): Promise<boolean> {
+    if (loadedSyncStateConversationId === expectedConversationId) return true
+    try {
+      const raw = await fs.readFile(cliSyncStatePath(options.homeDir), 'utf8')
+      const parsed = JSON.parse(raw) as Partial<PersistedCliSyncState>
+      if (parsed.conversationId !== expectedConversationId) return false
+      loadedSyncStateConversationId = expectedConversationId
+      transcriptPath = typeof parsed.transcriptPath === 'string' && parsed.transcriptPath ? parsed.transcriptPath : null
+      transcriptByteOffset =
+        typeof parsed.byteOffset === 'number' && Number.isFinite(parsed.byteOffset) && parsed.byteOffset >= 0
+          ? Math.floor(parsed.byteOffset)
+          : 0
+      transcriptLineCount =
+        typeof parsed.lineCount === 'number' && Number.isFinite(parsed.lineCount) && parsed.lineCount >= 0
+          ? Math.floor(parsed.lineCount)
+          : 0
+      transcriptLastTurnId = typeof parsed.lastTurnId === 'string' ? parsed.lastTurnId : null
+      transcriptPendingToolCalls = Array.isArray(parsed.pendingToolCalls) ? parsed.pendingToolCalls : []
+      reconciledKeys.clear()
+      if (Array.isArray(parsed.reconciledKeys)) {
+        for (const key of parsed.reconciledKeys.slice(-MAX_RECONCILED_KEYS)) {
+          if (typeof key === 'string') reconciledKeys.add(key)
         }
-        if (ev.type === 'init') {
-          setStatus('working')
-        } else if (ev.type === 'thinking_delta' && ev.text) {
-          setStatus('working')
-          emittedThinking = true
-          emitEvent({ type: 'thinking', delta: ev.text, at: now() })
-        } else if (ev.type === 'text_delta' && ev.text) {
-          setStatus('working')
-          emittedAssistantText = true
-          emitEvent({ type: 'text', delta: ev.text, at: now() })
-        } else if (ev.type === 'tool_start' && ev.toolCallId && ev.toolName) {
-          setStatus('working')
-          if (ev.isOpengitMcpTool) {
-            mcpBridgeManagedStepIds.add(ev.toolCallId)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function savePersistedSyncState(): Promise<void> {
+    if (!conversationId || disposed) return
+    const payload: PersistedCliSyncState = {
+      conversationId,
+      transcriptPath,
+      byteOffset: transcriptByteOffset,
+      lineCount: transcriptLineCount,
+      lastTurnId: transcriptLastTurnId,
+      pendingToolCalls: transcriptPendingToolCalls,
+      reconciledKeys: [...reconciledKeys].slice(-MAX_RECONCILED_KEYS),
+    }
+    const target = cliSyncStatePath(options.homeDir)
+    const tmp = `${target}.${process.pid}.tmp`
+    try {
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      await fs.rename(tmp, target)
+    } catch {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+    }
+  }
+
+  async function clearPersistedSyncState(): Promise<void> {
+    loadedSyncStateConversationId = null
+    transcriptPath = null
+    transcriptByteOffset = 0
+    transcriptLineCount = 0
+    transcriptLastTurnId = null
+    transcriptPendingToolCalls = []
+    reconciledKeys.clear()
+    stopTranscriptWatcher()
+    await fs.rm(cliSyncStatePath(options.homeDir), { force: true }).catch(() => undefined)
+  }
+
+  async function attachTranscriptPath(reportedPath: string, opts: { fastForwardIfResumed?: boolean } = {}): Promise<void> {
+    const adapter = getTranscriptAdapter(options.harnessId)
+    const resolved = adapter.resolveTranscriptPath ? adapter.resolveTranscriptPath(reportedPath) : reportedPath
+    if (transcriptPath === resolved && transcriptWatcher) return
+
+    const switchingToNewPath = transcriptPath !== resolved
+    transcriptPath = resolved
+    if (switchingToNewPath && opts.fastForwardIfResumed) {
+      // When resuming a conversation that has no saved sync watermark yet (e.g. upgraded from #173),
+      // fast-forward to EOF so prior turns already mirrored in `bots.sqlite` are never duplicated.
+      try {
+        const st = await fs.stat(resolved)
+        if (st.isFile() && st.size > 0) {
+          const content = await fs.readFile(resolved, 'utf8')
+          const lines = content.split(/\r?\n/)
+          if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+          transcriptByteOffset = st.size
+          transcriptLineCount = lines.length
+        }
+      } catch {
+        // File may not exist yet.
+      }
+    }
+
+    stopTranscriptWatcher()
+    try {
+      const watchTarget = existsSync(resolved) ? resolved : path.dirname(resolved)
+      if (existsSync(watchTarget)) {
+        transcriptWatcher = watchFs(watchTarget, () => {
+          if (!disposed && transcriptPath) {
+            void syncTranscript(false)
           }
-          const summary =
-            options.registry.summarizeTool(ev.toolName, ev.toolInput) ||
-            toolSummary(ev.toolName, ev.toolInput)
-          const formattedInput =
-            ev.toolInput !== undefined
-              ? typeof ev.toolInput === 'string'
-                ? ev.toolInput
-                : (() => {
-                    try {
-                      return JSON.stringify(ev.toolInput, null, 2)
-                    } catch {
-                      return String(ev.toolInput)
-                    }
-                  })()
-              : undefined
-          emitEvent({
-            type: 'tool_start',
-            id: ev.toolCallId,
-            name: ev.toolName,
-            summary,
-            ...(formattedInput ? { input: formattedInput } : {}),
-            at: now(),
-          })
-        } else if (ev.type === 'tool_end' && ev.toolCallId) {
-          if (ev.isOpengitMcpTool) {
-            mcpBridgeManagedStepIds.add(ev.toolCallId)
+        })
+        transcriptWatcher.on('error', () => {
+          stopTranscriptWatcher()
+        })
+      }
+    } catch {
+      // Polling + hook flush still keep transcript reconciled.
+    }
+  }
+
+  function closeDanglingTools(reasonText: string): void {
+    for (const active of activeTools.values()) {
+      completedToolCallIds.add(active.id)
+      emitEvent({
+        type: 'tool_end',
+        id: active.id,
+        output: reasonText,
+        isError: true,
+        durationMs: Math.max(0, now() - active.startedAt),
+        at: now(),
+      })
+      mcpBridgeManagedStepIds.delete(active.id)
+    }
+    activeTools.clear()
+  }
+
+  function applyCanonicalTranscriptItem(item: CanonicalTimelineItem): void {
+    if (disposed) return
+    if (reconciledKeys.has(item.sourceKey)) return
+    recordReconciledKey(item.sourceKey)
+
+    if (item.kind === 'user_message') {
+      if (suppressNextUserInputCount > 0) {
+        suppressNextUserInputCount--
+        return
+      }
+      const trimmed = item.text.trim()
+      if (!trimmed) return
+      // Skip mirroring `/compact` as a regular user chat message; compaction notices surface it cleanly.
+      if (/^\/compact(?:\s|$)/i.test(trimmed)) return
+      if (!currentTurnEmittedUserManual) {
+        currentTurnEmittedUserManual = true
+        options.onManualUserMessage?.(trimmed, item.at)
+      }
+      return
+    }
+
+    if (item.kind === 'thinking') {
+      if (!item.text) return
+      currentTurnEmittedThinking = true
+      currentTurnLastEventKind = 'thinking'
+      emitEvent({ type: 'thinking', delta: item.text, at: item.at })
+      return
+    }
+
+    if (item.kind === 'assistant_message') {
+      if (!item.text) return
+      const needsSeparator = currentTurnLastEventKind === 'text' && currentTurnEmittedAssistant
+      currentTurnEmittedAssistant = true
+      currentTurnLastEventKind = 'text'
+      emitEvent({ type: 'text', delta: needsSeparator ? `\n\n${item.text}` : item.text, at: item.at })
+      return
+    }
+
+    if (item.kind === 'tool_call') {
+      const normalized = normalizeAntigravityToolCall(item.toolName, (() => {
+        try {
+          return JSON.parse(item.input)
+        } catch {
+          return item.input
+        }
+      })())
+      const toolCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
+      if (activeTools.has(toolCallId) || completedToolCallIds.has(toolCallId)) {
+        return
+      }
+      activeTools.set(toolCallId, {
+        id: toolCallId,
+        name: normalized.toolName,
+        startedAt: item.at,
+        isOpengitMcpTool: normalized.isOpengitMcpTool,
+      })
+      if (normalized.isOpengitMcpTool) {
+        mcpBridgeManagedStepIds.add(toolCallId)
+      }
+      currentTurnToolCount++
+      currentTurnLastEventKind = 'tool'
+      const summary =
+        options.registry.summarizeTool(normalized.toolName, normalized.input) ||
+        toolSummary(normalized.toolName, normalized.input)
+      const formattedInput = formatToolInputJson(normalized.input)
+      emitEvent({
+        type: 'tool_start',
+        id: toolCallId,
+        name: normalized.toolName,
+        summary,
+        ...(formattedInput ? { input: formattedInput } : {}),
+        at: item.at,
+      })
+      return
+    }
+
+    if (item.kind === 'tool_result') {
+      let toolCallId = item.toolCallId || null
+      if (!toolCallId || (!activeTools.has(toolCallId) && !completedToolCallIds.has(toolCallId))) {
+        // Pair with the oldest still-open tool call if explicit ID wasn't echoed.
+        const firstActive = activeTools.keys().next().value
+        if (firstActive && (!toolCallId || !activeTools.has(toolCallId))) {
+          toolCallId = firstActive
+        }
+      }
+      if (!toolCallId) return
+      if (completedToolCallIds.has(toolCallId)) return
+      completedToolCallIds.add(toolCallId)
+      const active = activeTools.get(toolCallId)
+      if (active) activeTools.delete(toolCallId)
+      const rawOutput = item.output || item.error || ''
+      emitEvent({
+        type: 'tool_end',
+        id: toolCallId,
+        output: cleanAntigravityToolOutput(rawOutput),
+        isError: Boolean(item.isError),
+        ...(active ? { durationMs: Math.max(0, item.at - active.startedAt) } : {}),
+        at: item.at,
+      })
+      mcpBridgeManagedStepIds.delete(toolCallId)
+      return
+    }
+
+    if (item.kind === 'turn_completed') {
+      if (activeTurnWaiter) {
+        const waiter = activeTurnWaiter
+        activeTurnWaiter = null
+        waiter.resolve({
+          aborted: item.status === 'aborted',
+          error: item.status === 'failed' ? (item.error || 'Antigravity turn failed.') : null,
+        })
+      } else if (manualTurnActive) {
+        void finishManualTurn({
+          aborted: item.status === 'aborted',
+          error: item.status === 'failed' ? (item.error || 'Antigravity turn failed.') : null,
+        })
+      }
+    }
+  }
+
+  /** Inspect newly appended raw transcript lines for compaction markers (not emitted as prose). */
+  async function scanRawTranscriptForCompaction(filePath: string, startOffset: number, endOffset: number): Promise<void> {
+    if (endOffset <= startOffset) return
+    try {
+      const length = endOffset - startOffset
+      const handle = await fs.open(filePath, 'r')
+      let text = ''
+      try {
+        const buf = Buffer.allocUnsafe(length)
+        let total = 0
+        while (total < length) {
+          const { bytesRead } = await handle.read(buf, total, length - total, startOffset + total)
+          if (bytesRead <= 0) break
+          total += bytesRead
+        }
+        text = buf.subarray(0, total).toString('utf8')
+      } finally {
+        await handle.close()
+      }
+      for (const rawLine of text.split(/\r?\n/)) {
+        const trimmed = rawLine.trim()
+        if (!trimmed || !trimmed.startsWith('{')) continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(trimmed)
+        } catch {
+          continue
+        }
+        const rec = asRecord(parsed)
+        if (!rec) continue
+        const rawType = (asNonEmptyString(rec.type) ?? asNonEmptyString(rec.kind) ?? '').toUpperCase()
+        if (rawType === 'COMPACTION' || rawType === 'CONTEXT_COMPACTION' || rawType === 'COMPACTION_END') {
+          const status = (asNonEmptyString(rec.status) ?? 'SUCCESS').toUpperCase()
+          const summary = asNonEmptyString(rec.summary) ?? asNonEmptyString(rec.content) ?? undefined
+          const err = asNonEmptyString(rec.error) ?? undefined
+          if (status === 'CANCELLED' || status === 'CANCELED' || status === 'ABORTED') {
+            resolveCompactionOutcome({ outcome: 'cancelled' })
+          } else if (status === 'ERROR' || status === 'FAILED' || err) {
+            resolveCompactionOutcome({ outcome: 'failed', error: err ?? 'Compaction failed.' })
+          } else {
+            resolveCompactionOutcome({ outcome: 'succeeded', summary })
           }
+        } else if (rawType === 'COMPACTION_START') {
+          if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
+        }
+      }
+    } catch {
+      // Best-effort scan.
+    }
+  }
+
+  async function syncTranscript(isFinal: boolean): Promise<void> {
+    if (disposed || !transcriptPath) return
+    if (transcriptSyncInFlight) {
+      transcriptResyncQueued = true
+      await transcriptSyncInFlight
+      return
+    }
+    const run = async () => {
+      do {
+        transcriptResyncQueued = false
+        if (disposed || !transcriptPath) break
+        const prevOffset = transcriptByteOffset
+        const chunk = await readTranscriptIncremental(
+          options.harnessId,
+          transcriptPath,
+          {
+            byteOffset: transcriptByteOffset,
+            lineCount: transcriptLineCount,
+            lastTurnId: transcriptLastTurnId,
+            pendingToolCalls: transcriptPendingToolCalls,
+          },
+          { isFinal, now },
+        )
+        if (chunk.status === 'ok') {
+          const nextOffset = chunk.nextByteOffset
+          const resolvedPath = chunk.resolvedPath
+          transcriptByteOffset = nextOffset
+          transcriptLineCount = chunk.nextLineCount
+          transcriptLastTurnId = chunk.nextTurnId
+          if (chunk.nextPendingToolCalls !== undefined) {
+            transcriptPendingToolCalls = chunk.nextPendingToolCalls
+          }
+          for (const item of chunk.items) {
+            applyCanonicalTranscriptItem(item)
+          }
+          await scanRawTranscriptForCompaction(resolvedPath, prevOffset, nextOffset)
+          await savePersistedSyncState()
+        }
+      } while (transcriptResyncQueued && !disposed)
+    }
+    transcriptSyncInFlight = run().finally(() => {
+      transcriptSyncInFlight = null
+    })
+    await transcriptSyncInFlight
+  }
+
+  function resolveCompactionOutcome(res: {
+    outcome: 'succeeded' | 'failed' | 'cancelled'
+    summary?: string
+    error?: string
+  }): void {
+    if (activeCompactionWaiter) {
+      const waiter = activeCompactionWaiter
+      activeCompactionWaiter = null
+      clearTimeout(waiter.timer)
+      waiter.resolve(res)
+      return
+    }
+    if (manualCompactionActive) {
+      void finishManualCompaction(res)
+    }
+  }
+
+  async function finishManualCompaction(res: {
+    outcome: 'succeeded' | 'failed' | 'cancelled'
+    summary?: string
+    error?: string
+  }): Promise<void> {
+    if (!manualCompactionActive) return
+    manualCompactionActive = false
+    compacting = false
+    compactionAbortRequested = false
+    clearManualTimers()
+    stopActiveSyncPolling()
+    await syncTranscript(true)
+    const finishedAt = now()
+    if (res.outcome === 'succeeded') {
+      emitEvent({ type: 'notice', tone: 'info', text: 'Conversation compacted.', at: finishedAt })
+    } else if (res.outcome === 'cancelled') {
+      emitEvent({ type: 'notice', tone: 'info', text: 'Compaction cancelled.', at: finishedAt })
+    } else {
+      const msg = res.error?.trim() ? `Compaction failed: ${res.error.trim()}` : 'Compaction failed.'
+      emitEvent({ type: 'notice', tone: 'error', text: msg, at: finishedAt })
+    }
+    options.onManualCompactionFinished?.(res.outcome, finishedAt)
+    setManualControl(false)
+    if (!disposed) {
+      await maybeApplyPendingConfigRestart()
+    }
+  }
+
+  async function finishManualTurn(res: { aborted: boolean; error: string | null; fallbackText?: string }): Promise<void> {
+    if (!manualTurnActive) return
+    manualTurnActive = false
+    clearManualTimers()
+    stopActiveSyncPolling()
+    await syncTranscript(true)
+    if (!res.aborted && !currentTurnEmittedAssistant && res.fallbackText?.trim()) {
+      currentTurnEmittedAssistant = true
+      emitEvent({ type: 'text', delta: res.fallbackText.trim(), at: now() })
+    }
+    closeDanglingTools(res.aborted ? 'Stopped.' : res.error ?? 'Interrupted.')
+    if (currentTurnEmittedAssistant || currentTurnEmittedThinking || res.error) {
+      emitEvent({
+        type: 'message_end',
+        ...(res.error ? { error: res.error } : {}),
+        at: now(),
+      })
+    }
+    resetPerTurnTracking()
+    emitEvent({ type: 'settled', aborted: res.aborted, at: now() })
+    setManualControl(false)
+    if (!disposed) {
+      await maybeApplyPendingConfigRestart()
+    }
+  }
+
+  function resetPerTurnTracking(): void {
+    currentTurnEmittedAssistant = false
+    currentTurnEmittedThinking = false
+    currentTurnEmittedUserManual = false
+    currentTurnToolCount = 0
+    currentTurnLastEventKind = 'none'
+    completedToolCallIds.clear()
+    activeTools.clear()
+    mcpBridgeManagedStepIds.clear()
+  }
+
+  async function handleHookEvent(ev: CliBotHookEvent): Promise<void> {
+    if (disposed) return
+
+    if (ev.conversationId && ev.conversationId !== conversationId) {
+      const wasNull = conversationId === null
+      conversationId = ev.conversationId
+      hasCompletedUnresumableTurn = false
+      options.onConversationId?.(conversationId)
+      if (wasNull) {
+        await loadPersistedSyncState(conversationId)
+      }
+      emitTerminalState()
+    }
+
+    if (ev.transcriptPath) {
+      const hadSaved = conversationId ? await loadPersistedSyncState(conversationId) : false
+      await attachTranscriptPath(ev.transcriptPath, {
+        fastForwardIfResumed:
+          ev.eventName === 'SessionStart' &&
+          !hadSaved &&
+          Boolean(conversationId) &&
+          conversationId === options.initialConversationId,
+      })
+      if (conversationId) loadedSyncStateConversationId = conversationId
+    }
+
+    if (ev.compactionPhase === 'start') {
+      if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
+      if (!compacting && !manualCompactionActive && manualControlActive) {
+        manualCompactionActive = true
+        compacting = true
+        setStatus('compacting')
+        emitEvent({ type: 'notice', tone: 'info', text: COMPACTION_START_NOTICE_TEXT, transient: true, at: now() })
+        startActiveSyncPolling()
+      }
+      return
+    }
+
+    if (ev.compactionPhase === 'succeeded' || ev.compactionPhase === 'failed' || ev.compactionPhase === 'cancelled') {
+      resolveCompactionOutcome({
+        outcome: ev.compactionPhase,
+        ...(ev.compactionSummary ? { summary: ev.compactionSummary } : {}),
+        ...(ev.error ? { error: ev.error } : {}),
+      })
+      return
+    }
+
+    if (ev.eventName === 'SessionStart') {
+      markPtyReady()
+      return
+    }
+
+    if (ev.eventName === 'PreInvocation') {
+      markPtyReady()
+      clearManualTimers()
+      // If a turn started while not dispatched by `prompt()`, it's a manual user turn from the interactive terminal!
+      if (!streaming && !compacting && !manualCompactionActive) {
+        if (!manualTurnActive) {
+          resetPerTurnTracking()
+          manualTurnActive = true
+          setManualControl(true)
+          setStatus('manual')
+          startActiveSyncPolling()
+        }
+        if (ev.lastUserInput && !currentTurnEmittedUserManual && !/^\/compact(?:\s|$)/i.test(ev.lastUserInput)) {
+          // Wait for transcript sync first if available; if transcript hasn't written the user prompt yet, emit once and suppress duplicate.
+          await syncTranscript(false)
+          if (!currentTurnEmittedUserManual) {
+            currentTurnEmittedUserManual = true
+            suppressNextUserInputCount++
+            options.onManualUserMessage?.(ev.lastUserInput, now())
+          }
+        }
+      } else if (streaming) {
+        setStatus('working')
+      }
+      return
+    }
+
+    if (ev.eventName === 'PreToolUse' && ev.toolName) {
+      const toolCallId = ev.toolCallId || `agy_hook_tc_${now()}_${ev.toolName}`
+      if (!activeTools.has(toolCallId) && !completedToolCallIds.has(toolCallId)) {
+        activeTools.set(toolCallId, {
+          id: toolCallId,
+          name: ev.toolName,
+          startedAt: now(),
+          isOpengitMcpTool: Boolean(ev.isOpengitMcpTool),
+        })
+        if (ev.isOpengitMcpTool) {
+          mcpBridgeManagedStepIds.add(toolCallId)
+        }
+        currentTurnToolCount++
+        currentTurnLastEventKind = 'tool'
+        const summary =
+          options.registry.summarizeTool(ev.toolName, ev.toolInput) ||
+          toolSummary(ev.toolName, ev.toolInput)
+        const formattedInput = formatToolInputJson(ev.toolInput)
+        emitEvent({
+          type: 'tool_start',
+          id: toolCallId,
+          name: ev.toolName,
+          summary,
+          ...(formattedInput ? { input: formattedInput } : {}),
+          at: now(),
+        })
+      }
+      return
+    }
+
+    if (ev.eventName === 'PostToolUse') {
+      await syncTranscript(false)
+      if (ev.toolCallId && activeTools.has(ev.toolCallId) && !completedToolCallIds.has(ev.toolCallId)) {
+        // If transcript didn't yet record the result, wait until next sync or Stop (unless error was reported directly).
+        if (ev.toolError) {
+          const active = activeTools.get(ev.toolCallId)!
+          activeTools.delete(ev.toolCallId)
+          completedToolCallIds.add(ev.toolCallId)
           emitEvent({
             type: 'tool_end',
             id: ev.toolCallId,
-            output: ev.toolOutput ?? '',
-            isError: Boolean(ev.isError),
-            ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+            output: ev.toolError,
+            isError: true,
+            durationMs: Math.max(0, now() - active.startedAt),
             at: now(),
           })
           mcpBridgeManagedStepIds.delete(ev.toolCallId)
-        } else if (ev.type === 'result') {
-          resultReceived = true
-          if (ev.status && ev.status !== 'SUCCESS' && ev.status !== 'OK') {
-            turnError = ev.error || `Antigravity turn ended with status: ${ev.status}`
-          } else if (ev.text && !emittedAssistantText) {
-            emittedAssistantText = true
-            emitEvent({ type: 'text', delta: ev.text, at: now() })
-          }
-        } else if (ev.type === 'error' && ev.error) {
-          turnError = ev.error
         }
       }
+      return
     }
 
-    const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; spawnError?: Error }>(
-      (resolve) => {
-        let child: ChildProcess
-        try {
-          child = spawn(spec.command, spec.args, {
-            cwd: spec.cwd,
-            env: spec.env,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-        } catch (err) {
-          resolve({ code: null, signal: null, spawnError: err instanceof Error ? err : new Error(String(err)) })
-          return
-        }
-        activeChild = child
-        setStatus('working')
+    if (ev.eventName === 'Stop') {
+      if (ev.fullyIdle === false) return
+      await syncTranscript(true)
+      const isCancelled =
+        ev.terminationReason === 'USER_CANCELED' ||
+        ev.terminationReason === 'ABORTED' ||
+        abortRequested
+      const turnError =
+        !isCancelled && (ev.terminationReason === 'ERROR' || Boolean(ev.error))
+          ? (ev.error || 'Antigravity turn failed.')
+          : null
 
-        child.stdout?.on('data', (chunk: Buffer | string) => {
-          const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-          stdoutRemainder += text
-          const lines = stdoutRemainder.split(/\r?\n/)
-          stdoutRemainder = lines.pop() ?? ''
+      if (activeCompactionWaiter || manualCompactionActive) {
+        if (isCancelled || compactionAbortRequested) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+        } else if (turnError) {
+          resolveCompactionOutcome({ outcome: 'failed', error: turnError })
+        } else {
+          resolveCompactionOutcome({ outcome: 'succeeded' })
+        }
+        return
+      }
+
+      if (activeTurnWaiter) {
+        const waiter = activeTurnWaiter
+        activeTurnWaiter = null
+        waiter.resolve({
+          aborted: isCancelled,
+          error: turnError,
+          ...(ev.lastAssistantMessage ? { fallbackText: ev.lastAssistantMessage } : {}),
+        })
+        return
+      }
+
+      if (manualTurnActive) {
+        await finishManualTurn({
+          aborted: isCancelled,
+          error: turnError,
+          ...(ev.lastAssistantMessage ? { fallbackText: ev.lastAssistantMessage } : {}),
+        })
+      }
+    }
+  }
+
+  async function drainSpool(): Promise<void> {
+    if (disposed || !spoolPath) return
+    if (spoolDraining) {
+      spoolDrainQueued = true
+      return
+    }
+    spoolDraining = true
+    try {
+      do {
+        spoolDrainQueued = false
+        if (disposed || !spoolPath) break
+        let size = 0
+        try {
+          size = (await fs.stat(spoolPath)).size
+        } catch {
+          break
+        }
+        if (size < spoolOffset) {
+          spoolOffset = 0
+          spoolRemainder = ''
+        }
+        if (size > spoolOffset) {
+          const length = size - spoolOffset
+          const handle = await fs.open(spoolPath, 'r')
+          let chunk = ''
+          try {
+            const buf = Buffer.allocUnsafe(length)
+            let total = 0
+            while (total < length) {
+              const { bytesRead } = await handle.read(buf, total, length - total, spoolOffset + total)
+              if (bytesRead <= 0) break
+              total += bytesRead
+            }
+            spoolOffset += total
+            chunk = buf.subarray(0, total).toString('utf8')
+          } finally {
+            await handle.close()
+          }
+          const combined = spoolRemainder + chunk
+          const lines = combined.split('\n')
+          spoolRemainder = lines.pop() ?? ''
           for (const line of lines) {
             if (!line.trim()) continue
-            handleParsedEvents(options.adapter.parseStreamLine(line, parserState, now()))
+            const parsed = options.adapter.parseHookLine(line)
+            if (parsed) {
+              await handleHookEvent(parsed)
+            }
           }
-        })
-
-        child.stderr?.on('data', (chunk: Buffer | string) => {
-          const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-          if (stderrBuf.length < 16_000) {
-            stderrBuf += text.slice(0, 16_000 - stderrBuf.length)
-          }
-        })
-
-        child.once('error', (err) => {
-          if (activeChild === child) activeChild = null
-          resolve({ code: null, signal: null, spawnError: err })
-        })
-
-        child.once('close', (code, signal) => {
-          if (activeChild === child) activeChild = null
-          if (stdoutRemainder.trim()) {
-            handleParsedEvents(options.adapter.parseStreamLine(stdoutRemainder, parserState, now()))
-            stdoutRemainder = ''
-          }
-          resolve({ code, signal })
-        })
-      },
-    )
-
-    // Close any tools that were still marked ACTIVE if process exited unexpectedly.
-    for (const activeTool of parserState.activeTools.values()) {
-      emitEvent({
-        type: 'tool_end',
-        id: activeTool.id,
-        output: abortRequested ? 'Stopped.' : turnError ?? 'Interrupted.',
-        isError: true,
-        durationMs: Math.max(0, now() - activeTool.startedAt),
-        at: now(),
-      })
-      mcpBridgeManagedStepIds.delete(activeTool.id)
+        }
+      } while (spoolDrainQueued && !disposed)
+    } catch {
+      // Spool may be cleaned up during teardown.
+    } finally {
+      spoolDraining = false
     }
-    parserState.activeTools.clear()
+  }
 
-    if (abortRequested || disposed) {
-      return {
-        aborted: true,
-        error: null,
-        receivedConversationId: parserState.conversationId,
-        emittedAnyAssistantOutput: emittedAssistantText || emittedThinking,
+  function startSpoolWatcher(targetSpool: string): void {
+    stopSpoolWatcher()
+    try {
+      spoolWatcher = watchFs(targetSpool, () => {
+        if (!disposed) void drainSpool()
+      })
+      spoolWatcher.on('error', () => {
+        stopSpoolWatcher()
+      })
+    } catch {
+      // Active polling & explicit drains remain active.
+    }
+  }
+
+  function handlePtyChunk(chunk: string): void {
+    if (disposed) return
+    if (terminalAttached) {
+      options.onTerminalData?.(chunk)
+    }
+    const stripped = stripAnsiSequences(chunk)
+    ptySignalWindow = `${ptySignalWindow}${stripped}`.slice(-512)
+    const signals = options.adapter.detectPtySignals(ptySignalWindow)
+
+    if (!ptyReady && chunk.trim().length > 0) {
+      if (signals.some((s) => s.type === 'ready')) {
+        markPtyReady()
+      } else if (!readyOutputTimer) {
+        readyOutputTimer = setTimeout(() => {
+          readyOutputTimer = null
+          markPtyReady()
+        }, readyAfterOutputMs)
+        readyOutputTimer.unref?.()
       }
     }
 
-    if (exitResult.spawnError) {
-      const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${exitResult.spawnError.message}`
-      emitEvent({ type: 'message_end', error: msg, at: now() })
-      return {
-        aborted: false,
-        error: msg,
-        receivedConversationId: parserState.conversationId,
-        emittedAnyAssistantOutput: emittedAssistantText || emittedThinking,
+    let consumedCompactionSignal = false
+    for (const signal of signals) {
+      if (signal.type === 'compaction_start') {
+        if (activeCompactionWaiter) activeCompactionWaiter.sawProgress = true
+        if (!compacting && !manualCompactionActive && manualControlActive) {
+          manualCompactionActive = true
+          compacting = true
+          setStatus('compacting')
+          emitEvent({ type: 'notice', tone: 'info', text: COMPACTION_START_NOTICE_TEXT, transient: true, at: now() })
+          startActiveSyncPolling()
+        }
+        consumedCompactionSignal = true
+      } else if (signal.type === 'compaction_succeeded') {
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'succeeded' })
+          consumedCompactionSignal = true
+        }
+      } else if (signal.type === 'compaction_cancelled') {
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+          consumedCompactionSignal = true
+        }
+      } else if (signal.type === 'compaction_failed') {
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'failed', error: signal.detail || 'Compaction failed.' })
+          consumedCompactionSignal = true
+        }
+      } else if (signal.type === 'ready') {
+        // If compaction cancellation was requested and TUI returned to idle prompt, confirm cancel cleanly.
+        if (compactionAbortRequested && (activeCompactionWaiter || manualCompactionActive)) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+          consumedCompactionSignal = true
+        }
+      } else if (signal.type === 'server_restart_notice') {
+        // FR-12: If the previous termination was user-initiated, suppress blaming a server restart.
+        if (lastInterruptWasUserInitiated) {
+          lastInterruptWasUserInitiated = false
+        }
+      }
+    }
+    if (consumedCompactionSignal) {
+      ptySignalWindow = ''
+    }
+  }
+
+  function handlePtyExit(pty: HiddenPtySession, info: SessionExitInfo): void {
+    if (activePty !== pty) return
+    activePty = null
+    ptyReady = false
+    clearReadyTimers()
+    stopActiveSyncPolling()
+
+    const wasIntentional = intentionalKillInProgress || disposed
+    const exitDetail =
+      info.exitCode !== null && info.exitCode !== undefined
+        ? `exit code ${info.exitCode}`
+        : info.signal !== undefined
+          ? `signal ${info.signal}`
+          : 'process exited'
+
+    if (readyReject) {
+      failPtyReady(
+        new Error(
+          `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: process exited before becoming ready (${exitDetail}).`,
+        ),
+      )
+    }
+
+    // Drain any final hook events before settling waiters.
+    void drainSpool().then(async () => {
+      if (disposed) return
+      await syncTranscript(true)
+
+      if (activeCompactionWaiter || manualCompactionActive) {
+        if (compactionAbortRequested || abortRequested) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+        } else {
+          resolveCompactionOutcome({
+            outcome: 'failed',
+            error: `${cliBotHarnessDisplayName(options.harnessId)} exited during compaction (${exitDetail}).`,
+          })
+        }
+      }
+
+      if (activeTurnWaiter) {
+        const waiter = activeTurnWaiter
+        activeTurnWaiter = null
+        waiter.resolve({
+          aborted: abortRequested,
+          error: abortRequested
+            ? null
+            : `${cliBotHarnessDisplayName(options.harnessId)} exited unexpectedly (${exitDetail}).`,
+        })
+      } else if (manualTurnActive) {
+        await finishManualTurn({
+          aborted: abortRequested,
+          error: abortRequested
+            ? null
+            : `${cliBotHarnessDisplayName(options.harnessId)} exited unexpectedly (${exitDetail}).`,
+        })
+      } else if (!wasIntentional) {
+        // Genuine unexpected exit while idle: surface transparently and allow clean resume on next turn.
+        setManualControl(false)
+        if (info.exitCode !== 0 && info.exitCode !== null && info.exitCode !== undefined) {
+          emitEvent({
+            type: 'notice',
+            tone: 'info',
+            text: `${cliBotHarnessDisplayName(options.harnessId)} process stopped (${exitDetail}). It will resume automatically on the next turn.`,
+            at: now(),
+          })
+        }
+        setStatus(currentModel ? 'idle' : 'error')
+      }
+
+      emitTerminalState(info.exitCode ?? null)
+    })
+  }
+
+  async function ensureMcpAndHooksWired(): Promise<{ binding: BotMcpSessionBinding; spoolPath: string }> {
+    if (mcpBinding && spoolPath && options.mcpBridge.hasActiveSession(mcpBinding.sessionId) && existsSync(spoolPath)) {
+      return { binding: mcpBinding, spoolPath }
+    }
+    if (!mcpBinding || !options.mcpBridge.hasActiveSession(mcpBinding.sessionId)) {
+      mcpBinding = await options.mcpBridge.registerSession({
+        botId: options.botId,
+        getBotName: options.getBotName,
+        homeDir: options.homeDir,
+        registry: options.registry,
+        getProfileIdentity: options.getProfileIdentity,
+        emit: (event) => {
+          options.emitToolEvent?.(event)
+        },
+        beforeToolCall: options.beforeToolCall,
+        onToolExecuted: options.onToolExecuted,
+        getTurnSignal: () => activeTurnAbortController?.signal,
+      })
+    }
+    spoolOffset = 0
+    spoolRemainder = ''
+    const prepared = await options.adapter.prepareWorkspaceMcp({
+      homeDir: options.homeDir,
+      binding: mcpBinding,
+    })
+    spoolPath = prepared.spoolPath
+    startSpoolWatcher(spoolPath)
+    return { binding: mcpBinding, spoolPath }
+  }
+
+  async function stopLivePty(opts?: { force?: boolean; userInitiated?: boolean }): Promise<void> {
+    const pty = activePty
+    if (!pty) return
+    // Detach immediately so concurrent callers never write to a terminating PTY.
+    activePty = null
+    ptyReady = false
+    clearReadyTimers()
+    intentionalKillInProgress = true
+    if (opts?.userInitiated) {
+      lastInterruptWasUserInitiated = true
+    }
+    try {
+      await pty.kill({ force: opts?.force })
+    } finally {
+      intentionalKillInProgress = false
+    }
+  }
+
+  async function ensureProcessRunning(
+    size?: { cols?: number; rows?: number },
+    opts?: { skipRestartWait?: boolean },
+  ): Promise<HiddenPtySession> {
+    if (disposed) throw new Error('CLI bot session has been disposed.')
+    if (size?.cols) ptyCols = Math.max(20, Math.trunc(size.cols))
+    if (size?.rows) ptyRows = Math.max(8, Math.trunc(size.rows))
+
+    if (!opts?.skipRestartWait && restartPromise) {
+      await restartPromise
+      if (disposed) throw new Error('CLI bot session has been disposed.')
+    }
+
+    if (activePty?.isLive()) {
+      if (pendingConfigRestart && !streaming && !compacting && !manualControlActive) {
+        await restartProcessCleanly()
+      }
+      if (activePty?.isLive()) {
+        if (size?.cols && size?.rows && (activePty.cols !== ptyCols || activePty.rows !== ptyRows)) {
+          activePty.resize(ptyCols, ptyRows)
+        }
+        return activePty
       }
     }
 
-    if (exitResult.code !== 0 && !turnError) {
-      const detail = stderrBuf.trim()
-      turnError = detail
-        ? `${cliBotHarnessDisplayName(options.harnessId)} exited with code ${exitResult.code}: ${detail}`
-        : `${cliBotHarnessDisplayName(options.harnessId)} exited with code ${exitResult.code ?? 'unknown'}.`
+    if (launchPromise) {
+      return launchPromise
     }
 
-    if (!turnError && !resultReceived && !emittedAssistantText && stderrBuf.trim()) {
-      turnError = stderrBuf.trim()
-    }
+    launchPromise = (async () => {
+      const avail = await options.adapter.checkAvailability()
+      if (!avail.available || !avail.commandPath) {
+        const reason =
+          avail.reason ?? `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
+        currentModel = null
+        setStatus('error')
+        throw new Error(reason)
+      }
+      if (path.isAbsolute(avail.commandPath) && !existsSync(avail.commandPath)) {
+        const reason = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: executable not found at ${avail.commandPath}`
+        setStatus('error')
+        throw new Error(reason)
+      }
+      currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
+      await fs.mkdir(path.dirname(logFilePath), { recursive: true })
+      const wired = await ensureMcpAndHooksWired()
+      if (disposed) throw new Error('CLI bot session has been disposed.')
 
-    if (emittedAssistantText || emittedThinking || turnError) {
-      emitEvent({
-        type: 'message_end',
-        ...(turnError ? { error: turnError } : {}),
-        at: now(),
+      if (conversationId) {
+        await loadPersistedSyncState(conversationId)
+      }
+
+      setStatus('starting')
+      const spec = options.adapter.buildInteractiveLaunch({
+        commandPath: avail.commandPath,
+        homeDir: options.homeDir,
+        conversationId,
+        model: cliModel,
+        reasoningEffort: cliReasoningEffort,
+        logFilePath,
+        spoolPath: wired.spoolPath,
+        botId: options.botId,
+        platform: options.platform,
       })
-    }
+      launchedModel = spec.effectiveModel
+      launchedReasoningEffort = spec.effectiveReasoningEffort
+      pendingConfigRestart = false
 
-    return {
-      aborted: false,
-      error: turnError,
-      receivedConversationId: parserState.conversationId,
-      emittedAnyAssistantOutput: emittedAssistantText || emittedThinking,
+      const snapshot = options.adapter.buildRedactedLaunchSnapshot(spec, now())
+      options.onLaunchConfig?.(snapshot)
+
+      const activeToken = wired.binding.token
+      const sanitizeOutput = (chunk: string): string => {
+        if (!activeToken || !chunk.includes(activeToken)) return chunk
+        return chunk.replaceAll(activeToken, '[REDACTED]')
+      }
+
+      ptyReady = false
+      const readyPromise = new Promise<void>((resolve, reject) => {
+        readyResolve = resolve
+        readyReject = reject
+      })
+      readyFallbackTimer = setTimeout(() => {
+        readyFallbackTimer = null
+        markPtyReady()
+      }, readyFallbackMs)
+      readyFallbackTimer.unref?.()
+
+      let pty: HiddenPtySession
+      try {
+        pty = createPty({
+          command: spec.command,
+          args: spec.args,
+          cwd: spec.cwd,
+          env: spec.env,
+          cols: ptyCols,
+          rows: ptyRows,
+          sanitizeOutput,
+        })
+      } catch (err) {
+        failPtyReady(err instanceof Error ? err : new Error(String(err)))
+        setStatus('error')
+        throw new Error(
+          `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+
+      activePty = pty
+      pty.onData((data) => handlePtyChunk(data))
+      pty.onExit((info) => handlePtyExit(pty, info))
+      emitTerminalState()
+
+      // Poll spool briefly during startup so SessionStart is picked up immediately even if fs.watch lags.
+      const startupPoll = setInterval(() => {
+        void drainSpool()
+      }, 50)
+      startupPoll.unref?.()
+      try {
+        await readyPromise
+        await drainSpool()
+      } finally {
+        clearInterval(startupPoll)
+      }
+
+      if (!streaming && !compacting && !manualControlActive && !disposed) {
+        setStatus('idle')
+      }
+      return pty
+    })().finally(() => {
+      launchPromise = null
+    })
+
+    return launchPromise
+  }
+
+  async function restartProcessCleanly(): Promise<void> {
+    if (disposed || streaming || compacting || manualControlActive) return
+    if (restartPromise) return restartPromise
+    pendingConfigRestart = false
+    restartPromise = (async () => {
+      if (activePty?.isLive()) {
+        await stopLivePty({ force: false, userInitiated: false })
+      }
+      if (!disposed && (terminalAttached || currentModel)) {
+        await ensureProcessRunning(undefined, { skipRestartWait: true }).catch((error) => {
+          log.warn('CLI bot restart after config update failed', { botId: options.botId, error })
+        })
+      }
+    })().finally(() => {
+      restartPromise = null
+    })
+    return restartPromise
+  }
+
+  async function maybeApplyPendingConfigRestart(): Promise<void> {
+    if (!pendingConfigRestart || disposed || streaming || compacting || manualControlActive) return
+    if (activePty?.isLive()) {
+      await restartProcessCleanly()
+    } else {
+      pendingConfigRestart = false
     }
   }
 
@@ -963,6 +2364,275 @@ export async function createCliBotSessionHandle(
     const guidance = personaPrompt.trim()
     if (!guidance) return message
     return `[Bot turn instructions]\n${guidance}\n\n${message}`
+  }
+
+  async function runSingleInteractiveTurn(promptText: string): Promise<{
+    aborted: boolean
+    error: string | null
+    receivedConversationId: string | null
+    emittedAnyAssistantOutput: boolean
+  }> {
+    let pty: HiddenPtySession
+    try {
+      pty = await ensureProcessRunning()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      emitEvent({ type: 'message_end', error: msg, at: now() })
+      return {
+        aborted: false,
+        error: msg,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+      }
+    }
+
+    if (disposed || abortRequested) {
+      return {
+        aborted: true,
+        error: null,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+      }
+    }
+
+    resetPerTurnTracking()
+    suppressNextUserInputCount++
+    setStatus('working')
+    startActiveSyncPolling()
+
+    const turnDone = new Promise<{ aborted: boolean; error: string | null; fallbackText?: string }>((resolve) => {
+      activeTurnWaiter = { resolve }
+    })
+
+    const written = await pty.writePrompt(promptText, { submitDelayMs })
+    if (!written) {
+      activeTurnWaiter = null
+      stopActiveSyncPolling()
+      const msg = `${cliBotHarnessDisplayName(options.harnessId)} terminal is no longer running.`
+      emitEvent({ type: 'message_end', error: msg, at: now() })
+      return {
+        aborted: abortRequested,
+        error: abortRequested ? null : msg,
+        receivedConversationId: conversationId,
+        emittedAnyAssistantOutput: false,
+      }
+    }
+
+    const result = await turnDone
+    stopActiveSyncPolling()
+    await drainSpool()
+    await syncTranscript(true)
+
+    if (!result.aborted && !currentTurnEmittedAssistant && result.fallbackText?.trim()) {
+      currentTurnEmittedAssistant = true
+      emitEvent({ type: 'text', delta: result.fallbackText.trim(), at: now() })
+    }
+
+    closeDanglingTools(result.aborted ? 'Stopped.' : result.error ?? 'Interrupted.')
+
+    if (!result.aborted && (currentTurnEmittedAssistant || currentTurnEmittedThinking || result.error)) {
+      emitEvent({
+        type: 'message_end',
+        ...(result.error ? { error: result.error } : {}),
+        at: now(),
+      })
+    }
+
+    return {
+      aborted: result.aborted || abortRequested || disposed,
+      error: result.error,
+      receivedConversationId: conversationId,
+      emittedAnyAssistantOutput: currentTurnEmittedAssistant || currentTurnEmittedThinking,
+    }
+  }
+
+  async function runNativeCompaction(): Promise<BotCompactionResult> {
+    if (disposed) throw new Error('CLI bot session has been disposed.')
+    if (streaming || compacting || manualControlActive) {
+      throw new Error('Wait for the current turn or manual session activity to finish before compacting.')
+    }
+
+    const preCompactTokens = options.getLocalContextStats?.().estimatedTokens ?? 0
+    const pty = await ensureProcessRunning()
+    if (disposed) throw new Error('CLI bot session has been disposed.')
+
+    ptySignalWindow = ''
+    compacting = true
+    compactionAbortRequested = false
+    setStatus('compacting')
+    emitEvent({
+      type: 'notice',
+      tone: 'info',
+      text: COMPACTION_START_NOTICE_TEXT,
+      transient: true,
+      at: now(),
+    })
+    startActiveSyncPolling()
+
+    const outcomePromise = new Promise<{
+      outcome: 'succeeded' | 'failed' | 'cancelled'
+      summary?: string
+      error?: string
+    }>((resolve) => {
+      const timer = setTimeout(() => {
+        if (activeCompactionWaiter) {
+          activeCompactionWaiter = null
+          resolve({ outcome: 'failed', error: 'Compaction timed out waiting for Antigravity CLI.' })
+        }
+      }, compactionTimeoutMs)
+      timer.unref?.()
+      activeCompactionWaiter = { resolve, timer, sawProgress: false }
+    })
+
+    try {
+      const sent = await pty.writePrompt('/compact', { submitDelayMs })
+      if (!sent) {
+        resolveCompactionOutcome({
+          outcome: 'failed',
+          error: `${cliBotHarnessDisplayName(options.harnessId)} terminal exited before /compact could be sent.`,
+        })
+      }
+      const res = await outcomePromise
+      await drainSpool()
+      await syncTranscript(true)
+
+      if (res.outcome === 'succeeded') {
+        const noticeText = 'Conversation compacted.'
+        emitEvent({ type: 'notice', tone: 'info', text: noticeText, at: now() })
+        return { summary: res.summary ?? noticeText, tokensBefore: preCompactTokens }
+      }
+      if (res.outcome === 'cancelled') {
+        emitEvent({ type: 'notice', tone: 'info', text: 'Compaction cancelled.', at: now() })
+        throw new Error('Compaction cancelled.')
+      }
+      const detail = res.error?.trim() || 'Compaction failed.'
+      const noticeText = /^compaction failed\b/i.test(detail) ? detail : `Compaction failed: ${detail}`
+      emitEvent({ type: 'notice', tone: 'error', text: noticeText, at: now() })
+      throw new Error(detail)
+    } finally {
+      if (activeCompactionWaiter) {
+        clearTimeout(activeCompactionWaiter.timer)
+        activeCompactionWaiter = null
+      }
+      compacting = false
+      compactionAbortRequested = false
+      stopActiveSyncPolling()
+      if (!disposed) {
+        setStatus(activePty?.isLive() || currentModel ? 'idle' : 'error')
+        await maybeApplyPendingConfigRestart()
+      }
+    }
+  }
+
+  function handleManualInputWhenIdle(data: string): void {
+    clearManualTimers()
+    setManualControl(true)
+
+    for (let i = 0; i < data.length; i++) {
+      const ch = data[i]
+      if (ch === '\x1b') {
+        const next = data[i + 1]
+        if (!next) {
+          manualInputBuffer = ''
+          if (manualTurnActive) {
+            abortRequested = true
+          } else if (!manualCompactionActive) {
+            manualIdleCancelTimer = setTimeout(() => {
+              manualIdleCancelTimer = null
+              if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+                setManualControl(false)
+              }
+            }, 120)
+            manualIdleCancelTimer.unref?.()
+          }
+        } else if (next === '[') {
+          // Skip CSI escape sequence (arrows, bracketed paste markers `\x1b[200~` / `\x1b[201~`, etc.).
+          let j = i + 2
+          while (j < data.length && !(data.charCodeAt(j) >= 0x40 && data.charCodeAt(j) <= 0x7e)) {
+            j++
+          }
+          i = j
+        }
+        continue
+      }
+      if (ch === '\x03') {
+        // Ctrl-C while idle cancels typed line.
+        manualInputBuffer = ''
+        if (!manualTurnActive && !manualCompactionActive) {
+          manualIdleCancelTimer = setTimeout(() => {
+            manualIdleCancelTimer = null
+            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+              setManualControl(false)
+            }
+          }, 120)
+          manualIdleCancelTimer.unref?.()
+        }
+        continue
+      }
+      if (ch === '\x15') {
+        // Ctrl-U clears current line.
+        manualInputBuffer = ''
+        continue
+      }
+      if (ch === '\x7f' || ch === '\b') {
+        manualInputBuffer = manualInputBuffer.slice(0, -1)
+        continue
+      }
+      if (ch === '\r' || ch === '\n') {
+        const submitted = manualInputBuffer.trim()
+        manualInputBuffer = ''
+        if (!submitted) {
+          if (!manualTurnActive && !manualCompactionActive) {
+            manualIdleCancelTimer = setTimeout(() => {
+              manualIdleCancelTimer = null
+              if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+                setManualControl(false)
+              }
+            }, 150)
+            manualIdleCancelTimer.unref?.()
+          }
+          continue
+        }
+        if (/^\/compact(?:\s|$)/i.test(submitted)) {
+          ptySignalWindow = ''
+          manualCompactionActive = true
+          compacting = true
+          compactionAbortRequested = false
+          setStatus('compacting')
+          emitEvent({
+            type: 'notice',
+            tone: 'info',
+            text: COMPACTION_START_NOTICE_TEXT,
+            transient: true,
+            at: now(),
+          })
+          startActiveSyncPolling()
+          continue
+        }
+        if (submitted.startsWith('/')) {
+          // Local slash command (e.g. /help, /status, /model) may not trigger PreInvocation/Stop hooks;
+          // settle manual control cleanly if no turn or compaction starts within `slashCommandSettleMs`.
+          manualSlashSettleTimer = setTimeout(() => {
+            manualSlashSettleTimer = null
+            if (!manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+              setManualControl(false)
+            }
+          }, slashCommandSettleMs)
+          manualSlashSettleTimer.unref?.()
+          continue
+        }
+        // Regular manual prompt: mark manual turn active and reconcile via hooks + transcript.
+        abortRequested = false
+        resetPerTurnTracking()
+        manualTurnActive = true
+        setStatus('manual')
+        startActiveSyncPolling()
+        continue
+      }
+      if (ch >= ' ') {
+        manualInputBuffer += ch
+      }
+    }
   }
 
   return {
@@ -974,7 +2644,23 @@ export async function createCliBotSessionHandle(
     get conversationId(): string | null {
       return conversationId
     },
+    get logFilePath(): string {
+      return logFilePath
+    },
+    get pid(): number | null {
+      return activePty?.isLive() ? activePty.pid : null
+    },
+    get isLiveProcess(): boolean {
+      return Boolean(activePty?.isLive())
+    },
+    get manualControlActive(): boolean {
+      return manualControlActive
+    },
+    get terminalAttached(): boolean {
+      return terminalAttached
+    },
     get canResumeOnIdle(): boolean {
+      if (terminalAttached || manualControlActive) return false
       return Boolean(conversationId) || !hasCompletedUnresumableTurn
     },
     isMcpBridgeManagedToolCall(toolCallId: string): boolean {
@@ -987,13 +2673,24 @@ export async function createCliBotSessionHandle(
       return undefined
     },
     get isStreaming(): boolean {
-      return streaming
+      return streaming || manualTurnActive
     },
     get isCompacting(): boolean {
-      return false
+      return compacting
     },
     get sessionFile(): string | undefined {
       return undefined
+    },
+    getContextStats(): AgentSessionContextStats {
+      if (options.getLocalContextStats) {
+        return options.getLocalContextStats()
+      }
+      return {
+        estimatedTokens: 0,
+        estimatedTokensUnknown: Boolean(conversationId),
+        alreadyCompacted: false,
+        hasHistory: Boolean(conversationId),
+      }
     },
     subscribe(listener) {
       listeners.add(listener)
@@ -1007,20 +2704,29 @@ export async function createCliBotSessionHandle(
     },
     async prompt(message: string): Promise<void> {
       if (disposed) throw new Error('CLI bot session has been disposed.')
-      if (streaming) {
+      if (streaming || manualTurnActive) {
         throw new Error('CLI bot session is already running a turn.')
       }
+      if (compacting) {
+        throw new Error('CLI bot session is currently compacting.')
+      }
+      if (manualControlActive) {
+        throw new Error('Manual terminal control is active for this CLI bot.')
+      }
+
       streaming = true
       abortRequested = false
+      manualInterventionActive = false
       activeTurnAbortController = new AbortController()
       let aborted = false
       let finalError: string | null = null
 
       try {
         let nextPrompt = composeTurnPrompt(message)
-        // Bounded loop for direct response-obligation reminders via `beforeSettle` (FR-10).
+        // Bounded loop for direct response-obligation reminders via `beforeSettle` (FR-10),
+        // sent on the SAME persistent interactive process!
         for (let attempt = 0; attempt < 8; attempt++) {
-          const turnRes = await runSingleCliInvocation(nextPrompt)
+          const turnRes = await runSingleInteractiveTurn(nextPrompt)
           if (turnRes.aborted || abortRequested || disposed) {
             aborted = true
             await options.beforeSettle?.({ outcome: 'aborted' })
@@ -1046,11 +2752,19 @@ export async function createCliBotSessionHandle(
       } finally {
         streaming = false
         activeTurnAbortController = null
+        if (manualInterventionActive) {
+          manualInterventionActive = false
+          setManualControl(false)
+        }
         if (!disposed) {
-          setStatus(finalError ? 'error' : 'idle')
+          setStatus(finalError && !activePty?.isLive() ? 'error' : 'idle')
           emitEvent({ type: 'settled', aborted, at: now() })
+          await maybeApplyPendingConfigRestart()
         }
       }
+    },
+    async compact(): Promise<BotCompactionResult> {
+      return runNativeCompaction()
     },
     async steer(): Promise<void> {
       throw new Error(
@@ -1059,8 +2773,68 @@ export async function createCliBotSessionHandle(
     },
     async abort(): Promise<void> {
       abortRequested = true
+      if (compacting || manualCompactionActive) {
+        compactionAbortRequested = true
+      }
       activeTurnAbortController?.abort()
-      await killActiveChild()
+
+      const pty = activePty
+      if (!pty || !pty.isLive()) {
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+        }
+        if (activeTurnWaiter) {
+          const waiter = activeTurnWaiter
+          activeTurnWaiter = null
+          waiter.resolve({ aborted: true, error: null })
+        }
+        return
+      }
+
+      const wasRunningSomething = streaming || compacting || manualTurnActive || manualCompactionActive
+      if (!wasRunningSomething) {
+        return
+      }
+
+      // FR-12: Prefer Antigravity's interactive cancellation (`Esc`) so the persistent process stays coherent.
+      pty.write('\x1b')
+
+      const settledInGrace = await new Promise<boolean>((resolve) => {
+        const deadline = Date.now() + cancelGraceMs
+        const check = setInterval(() => {
+          void drainSpool()
+          if (
+            disposed ||
+            !pty.isLive() ||
+            (!activeTurnWaiter && !activeCompactionWaiter && !manualTurnActive && !manualCompactionActive)
+          ) {
+            clearInterval(check)
+            resolve(true)
+            return
+          }
+          if (Date.now() >= deadline) {
+            clearInterval(check)
+            resolve(false)
+          }
+        }, 40)
+        check.unref?.()
+      })
+
+      if (!settledInGrace && !disposed && pty.isLive()) {
+        // Fallback: force-terminate the hung process and record user-initiated interrupt so
+        // the next resumed turn does not blame a server restart (FR-12).
+        await stopLivePty({ force: false, userInitiated: true })
+        if (activeCompactionWaiter || manualCompactionActive) {
+          resolveCompactionOutcome({ outcome: 'cancelled' })
+        }
+        if (activeTurnWaiter) {
+          const waiter = activeTurnWaiter
+          activeTurnWaiter = null
+          waiter.resolve({ aborted: true, error: null })
+        } else if (manualTurnActive) {
+          await finishManualTurn({ aborted: true, error: null })
+        }
+      }
     },
     async setModel(): Promise<AgentModelInfo> {
       throw new Error('Pi model switching is not supported for CLI-backed bots. Update the bot CLI model instead.')
@@ -1068,7 +2842,7 @@ export async function createCliBotSessionHandle(
     async syncModel(): Promise<void> {
       const avail = await options.adapter.checkAvailability()
       currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, avail.available)
-      if (!streaming && !disposed) {
+      if (!streaming && !compacting && !manualControlActive && !disposed) {
         setStatus(avail.available ? 'idle' : 'error')
       }
     },
@@ -1079,22 +2853,133 @@ export async function createCliBotSessionHandle(
       // Antigravity reads `<botHome>/AGENTS.md` automatically on each turn from `cwd = homeDir`.
     },
     updateCliConfig(next: { model?: string | null; reasoningEffort?: string | null }): void {
-      if (next.model !== undefined) {
-        cliModel = next.model?.trim() || null
-      }
-      if (next.reasoningEffort !== undefined) {
-        cliReasoningEffort = next.reasoningEffort?.trim() || null
-      }
+      const nextModel = next.model !== undefined ? (next.model?.trim() || null) : cliModel
+      const nextEffort = next.reasoningEffort !== undefined ? (next.reasoningEffort?.trim() || null) : cliReasoningEffort
+      const changed = nextModel !== cliModel || nextEffort !== cliReasoningEffort
+      cliModel = nextModel
+      cliReasoningEffort = nextEffort
       if (currentModel) {
         currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
       }
+      if (changed && activePty?.isLive()) {
+        const differsFromLaunched = cliModel !== launchedModel || cliReasoningEffort !== launchedReasoningEffort
+        if (differsFromLaunched) {
+          pendingConfigRestart = true
+          // FR-13: Restart/resume cleanly when idle; never change flags mid-turn.
+          if (!streaming && !compacting && !manualControlActive) {
+            void restartProcessCleanly()
+          }
+        }
+      }
+    },
+    async attachTerminal(attachOpts?: { cols?: number; rows?: number }): Promise<CliBotTerminalSnapshot> {
+      if (disposed) throw new Error('CLI bot session has been disposed.')
+      terminalAttached = true
+      try {
+        const pty = await ensureProcessRunning(attachOpts)
+        return {
+          botId: options.botId,
+          attached: true,
+          live: pty.isLive(),
+          status: sessionStatus,
+          manualControlActive,
+          logFilePath,
+          conversationId,
+          pid: pty.isLive() ? pty.pid : null,
+          scrollback: pty.getScrollback(),
+          cols: pty.cols,
+          rows: pty.rows,
+        }
+      } catch (err) {
+        emitTerminalState()
+        throw err
+      }
+    },
+    detachTerminal(): void {
+      terminalAttached = false
+      // Closing the terminal view must NEVER kill the persistent CLI process (FR-3).
+      // If manual control was only holding an unsubmitted input buffer (no active manual turn/compaction),
+      // release manual control so durable inbox draining & idle compaction resume cleanly.
+      if (manualControlActive && !manualTurnActive && !manualCompactionActive && !streaming && !compacting) {
+        manualInputBuffer = ''
+        clearManualTimers()
+        setManualControl(false)
+      } else {
+        emitTerminalState()
+      }
+    },
+    writeTerminal(data: string): void {
+      if (disposed || !data) return
+      if (!activePty?.isLive()) {
+        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} terminal process is not running.`)
+      }
+      if (streaming) {
+        // FR-6: While actively working, forward input following Antigravity's interactive semantics
+        // and record manual intervention so turn completion/abort reconciles from hooks/transcript.
+        manualInterventionActive = true
+        setManualControl(true)
+        if (data.includes('\x1b') && data.length === 1) {
+          abortRequested = true
+        }
+        activePty.write(data)
+        return
+      }
+      if (compacting || manualCompactionActive) {
+        setManualControl(true)
+        if (data === '\x1b' || data.includes('\x03')) {
+          compactionAbortRequested = true
+        }
+        activePty.write(data)
+        return
+      }
+      // Bot is idle: manual input pauses automatic inbox dispatch & idle compaction until settled.
+      handleManualInputWhenIdle(data)
+      activePty.write(data)
+    },
+    resizeTerminal(cols: number, rows: number): void {
+      ptyCols = Math.max(20, Math.trunc(cols))
+      ptyRows = Math.max(8, Math.trunc(rows))
+      activePty?.resize(ptyCols, ptyRows)
+    },
+    async resetConversation(): Promise<{ previousConversationId: string | null }> {
+      if (disposed) throw new Error('CLI bot session has been disposed.')
+      if (streaming || compacting || manualControlActive || manualTurnActive || manualCompactionActive) {
+        throw new Error('Wait for the bot to become idle before resetting the conversation.')
+      }
+      const previousConversationId = conversationId
+      conversationId = null
+      hasCompletedUnresumableTurn = false
+      options.onConversationId?.(null)
+      await clearPersistedSyncState()
+      if (activePty?.isLive()) {
+        await stopLivePty({ force: false, userInitiated: false })
+      }
+      if (terminalAttached && !disposed) {
+        await ensureProcessRunning().catch((error) => {
+          log.warn('failed to restart CLI bot terminal after conversation reset', { botId: options.botId, error })
+        })
+      } else if (!disposed) {
+        setStatus(currentModel ? 'idle' : 'error')
+      }
+      return { previousConversationId }
     },
     dispose(): void {
       if (disposed) return
       disposed = true
       abortRequested = true
+      compactionAbortRequested = true
       activeTurnAbortController?.abort()
-      void killActiveChild()
+      clearReadyTimers()
+      clearManualTimers()
+      stopActiveSyncPolling()
+      stopSpoolWatcher()
+      stopTranscriptWatcher()
+      if (activeCompactionWaiter) {
+        clearTimeout(activeCompactionWaiter.timer)
+        activeCompactionWaiter = null
+      }
+      activeTurnWaiter = null
+      void stopLivePty({ force: false, userInitiated: false })
       if (mcpBinding) {
         mcpBinding.revoke()
         mcpBinding = null
@@ -1105,6 +2990,8 @@ export async function createCliBotSessionHandle(
         void options.adapter.cleanupWorkspaceMcp(options.homeDir)
       }
       mcpBridgeManagedStepIds.clear()
+      activeTools.clear()
+      completedToolCallIds.clear()
       setStatus('ended')
       listeners.clear()
     },
