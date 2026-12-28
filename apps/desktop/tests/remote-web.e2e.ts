@@ -350,7 +350,9 @@ describe('Remote Access: mobile web interface E2E', () => {
       await webPage.getByTestId('bot-send').click()
       await expect.poll(() => webPage.getByTestId('chat-message-image-preview').count()).toBeGreaterThan(0)
 
-      await webPage.getByTestId('bot-attachments-toggle').click()
+      await webPage.getByTestId('bot-menu').click()
+      await expect.poll(() => webPage.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+      await webPage.getByTestId('bot-menu-attachments').click()
       await expect.poll(() => webPage.getByTestId('bot-attachment-item').count()).toBe(1)
       const downloadHref = await webPage.getByTestId('bot-attachment-download').getAttribute('href')
       expect(downloadHref).toContain('/attachments/')
@@ -371,7 +373,9 @@ describe('Remote Access: mobile web interface E2E', () => {
       await webPage.getByTestId('bot-attachments-back').click()
 
       // Knowledge subview: verify 200-char counter/validation, create skill with uploaded attachment, search, and delete
-      await webPage.getByTestId('bot-knowledge-toggle').click()
+      await webPage.getByTestId('bot-menu').click()
+      await expect.poll(() => webPage.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+      await webPage.getByTestId('bot-menu-knowledge').click()
       await webPage.getByTestId('bot-knowledge-new-skill').click()
       await webPage.getByTestId('bot-skill-name').fill('deploy-guide')
       await webPage.getByTestId('bot-skill-description').fill('x'.repeat(205))
@@ -2165,20 +2169,25 @@ describe('Remote Access: mobile web interface E2E', () => {
           })
           await page.getByTestId('bot-search-close').click()
 
-          // 8. Knowledge search + skill editor
-          await page.getByTestId('bot-knowledge-toggle').click()
+          // 8. Knowledge search + skill editor (inline sub-view icon collapsed on mobile/narrow chat pane; model/reasoning hidden off Chat)
+          const knowledgeInlineVisible = await page.getByTestId('bot-knowledge-toggle').isVisible()
+          if (knowledgeInlineVisible) {
+            await page.getByTestId('bot-knowledge-toggle').click()
+          } else {
+            await page.getByTestId('bot-menu').click()
+            await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+            await page.getByTestId('bot-menu-knowledge').click()
+          }
           await expect.poll(() => page.getByTestId('bot-knowledge-search').isVisible()).toBe(true)
+          expect(await page.getByTestId('bot-model').count(), `${scenario.label}: model bar hidden on Knowledge`).toBe(0)
+          expect(await page.getByTestId('bot-reasoning').count(), `${scenario.label}: reasoning bar hidden on Knowledge`).toBe(0)
           await auditControls('knowledge-search', {
-            'bot-model': 13,
-            'bot-reasoning': 13,
             'bot-knowledge-search': 14,
           })
 
           await page.getByTestId('bot-knowledge-new-skill').click()
           await expect.poll(() => page.getByTestId('bot-skill-name').isVisible()).toBe(true)
           await auditControls('skill-editor', {
-            'bot-model': 13,
-            'bot-reasoning': 13,
             'bot-skill-name': 14,
             'bot-skill-description': 14,
             'bot-skill-content': 14,
@@ -2733,6 +2742,15 @@ describe('Remote Access: mobile web interface E2E', () => {
         attachments: [],
         knowledge: [],
         pins,
+        counts: {
+          attachments: 0,
+          knowledge: 0,
+          pins: pins.length,
+          routines: 0,
+          workflows: 0,
+          activeTasks: 0,
+        },
+        latestPin: pins[0] ?? null,
       })
 
       const stubBots: CreateRemoteWebServerOptions['bots'] = {

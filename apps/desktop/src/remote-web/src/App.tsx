@@ -26,32 +26,25 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Bell,
-  BellRing,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
   Camera,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronRight,
   Clock,
   CornerDownRight,
-  Download,
   Ellipsis,
   EllipsisVertical,
   Eye,
   EyeOff,
   FileText,
-  FolderInput,
   GripVertical,
   Hourglass,
   KeyRound,
   ListTodo,
   LoaderCircle,
-  LogOut,
-  Minimize2,
   Paperclip,
   Pencil,
   Pin,
@@ -59,7 +52,6 @@ import {
   Plus,
   Radio,
   RefreshCw,
-  RotateCcw,
   Search,
   Send,
   Square,
@@ -108,7 +100,6 @@ import type {
   RemoteWebUploadedAttachment,
 } from '@shared/remoteWeb'
 import {
-  AI_REASONING_EFFORT_LABELS,
   clampReasoningEffort,
   modelReasoningLevels,
   modelRefKey,
@@ -122,10 +113,10 @@ import { useTranscriptVirtualizer, VirtualTranscriptRow } from '@renderer/compon
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from './api'
 import { AttachmentsSubView } from './components/AttachmentsSubView'
+import { BotOverflowSheet } from './components/BotOverflowSheet'
 import { BotRowActionMenu } from './components/BotRowActionMenu'
 import { ChannelSubView } from './components/ChannelSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
-import { DisplayZoomControl } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
 import { SkillLibrarySubView } from './components/SkillLibrarySubView'
 import { PushNotificationSheet } from './components/PushNotificationSheet'
@@ -145,6 +136,12 @@ import {
 } from './components/TranscriptView'
 import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
 import { isDefaultZoom, zoomPercentToFactor } from './displayZoom'
+import {
+  formatReasoningOptionLabel,
+  isChatHeaderCollapsed,
+  resolveBotHeaderActivity,
+  type RemoteBotSubView,
+} from './chatHeader'
 import { formatBotRowFullTimestamp, formatCompactRelativeTime } from './sidebarTime'
 import {
   applyKeyboardViewportState,
@@ -1690,6 +1687,9 @@ function BotChatPanel({
   const pendingSubView = useRemoteBots((state) => state.pendingSubView)
   const channelLastViewedSeq = useRemoteBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const connectionStatus = useRemoteBots((state) => state.connectionStatus)
+  const zoomPercent = useRemoteBots((state) => state.zoomPercent)
+  const themePreference = useRemoteBots((state) => state.themePreference)
+  const serverTheme = useRemoteBots((state) => state.serverTheme)
   const { canInstall, triggerInstall } = usePwaInstall()
 
   const {
@@ -1708,6 +1708,7 @@ function BotChatPanel({
     setBotModel,
     setBotReasoningEffort,
     setBotShowThinkingAndTools,
+    setThemePreference,
     answerApproval,
     setPendingQuote,
     setDraft,
@@ -1717,6 +1718,11 @@ function BotChatPanel({
     pushToast,
     logout,
   } = useRemoteBots.getState()
+
+  const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
+  const toggleTheme = useCallback(() => {
+    setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
+  }, [effectiveTheme, setThemePreference])
 
   const isSubBot = bot.parentBotId !== null
   const isRootBot = !isSubBot
@@ -1733,10 +1739,11 @@ function BotChatPanel({
     showList()
   }, [isSubBot, parentBot, openBot, showList])
 
-  const [activeSubView, setActiveSubView] = useState<
-    'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks'
-  >('chat')
+  const [activeSubView, setActiveSubView] = useState<RemoteBotSubView>('chat')
   const [menuOpen, setMenuOpen] = useState(false)
+  const [isHeaderCollapsed, setIsHeaderCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? isChatHeaderCollapsed(window.innerWidth, null) : false,
+  )
   const [pinsOpen, setPinsOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -1752,6 +1759,8 @@ function BotChatPanel({
   const [dropping, setDropping] = useState(false)
   const [imagePreview, setImagePreview] = useState<{ items: RemoteImagePreviewItem[]; index: number } | null>(null)
 
+  const chatSectionRef = useRef<HTMLElement>(null)
+  const menuTriggerRef = useRef<HTMLButtonElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const isComposingRef = useRef(false)
@@ -2442,6 +2451,32 @@ function BotChatPanel({
     })
   }
 
+  const closeBotMenu = useCallback((options?: { restoreFocus?: boolean }) => {
+    setMenuOpen(false)
+    if (options?.restoreFocus) {
+      requestAnimationFrame(() => {
+        menuTriggerRef.current?.focus()
+      })
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const el = chatSectionRef.current
+    const sync = () => {
+      const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const paneWidth = el && el.clientWidth > 0 ? el.clientWidth : null
+      setIsHeaderCollapsed(isChatHeaderCollapsed(viewportWidth, paneWidth))
+    }
+    sync()
+    const observer = typeof ResizeObserver !== 'undefined' && el ? new ResizeObserver(sync) : null
+    if (observer && el) observer.observe(el)
+    window.addEventListener('resize', sync)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', sync)
+    }
+  }, [zoomPercent, bot.id])
+
   const openSearch = useCallback(() => {
     switchSubView('chat')
     setPinsOpen(false)
@@ -2475,7 +2510,7 @@ function BotChatPanel({
         setPinsOpen(false)
       } else if (menuOpen) {
         event.preventDefault()
-        setMenuOpen(false)
+        closeBotMenu({ restoreFocus: true })
       }
     }
   }
@@ -2498,9 +2533,22 @@ function BotChatPanel({
     isRootBot &&
     activeSubView !== 'channel' &&
     (channelActiveSubBotCount > 0 || channelLatestSeq > Math.max(2, channelLastViewedSeq))
+  const headerActivity = resolveBotHeaderActivity({
+    activeSubView,
+    activeTasksCount,
+    hasChannelActivity,
+    headerCollapsed: isHeaderCollapsed,
+  })
 
   return (
-    <section className="rw-chat" data-testid="remote-bot-chat-view" tabIndex={-1} onKeyDown={handlePanelKeyDown}>
+    <section
+      ref={chatSectionRef}
+      className="rw-chat"
+      data-testid="remote-bot-chat-view"
+      data-header-collapsed={isHeaderCollapsed ? 'true' : 'false'}
+      tabIndex={-1}
+      onKeyDown={handlePanelKeyDown}
+    >
       <header className="rw-topbar rw-topbar--chat">
         <button
           type="button"
@@ -2513,7 +2561,7 @@ function BotChatPanel({
           <ArrowLeft className="rw-icon" aria-hidden />
         </button>
         <BotAvatar bot={bot} size="sm" />
-        <span className="rw-topbar__title" data-testid="bot-chat-title">
+        <span className="rw-topbar__title" title={bot.name} data-testid="bot-chat-title">
           {bot.name}
         </span>
         <div className="rw-topbar__actions">
@@ -2527,107 +2575,127 @@ function BotChatPanel({
           >
             <Search className="rw-icon" aria-hidden />
           </button>
-          {isRootBot && (channelSubBotCount > 0 || activeSubView === 'channel') && (
-            <span className="rw-topbar__channel-wrap">
+          <div className="rw-topbar__inline-subviews" data-testid="bot-header-inline-subviews">
+            {isRootBot && (channelSubBotCount > 0 || activeSubView === 'channel') && (
+              <span className="rw-topbar__channel-wrap">
+                <button
+                  type="button"
+                  className={cx('rw-icon-btn', activeSubView === 'channel' && 'rw-icon-btn--active')}
+                  aria-label={
+                    channelSubBotCount > 0
+                      ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
+                      : 'Channel & Sub-bots'
+                  }
+                  aria-pressed={activeSubView === 'channel'}
+                  data-testid="bot-channel-toggle"
+                  data-channel-activity={hasChannelActivity ? 'true' : 'false'}
+                  onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
+                >
+                  <Radio className="rw-icon" aria-hidden />
+                </button>
+                {hasChannelActivity && (
+                  <span
+                    className="rw-topbar__channel-dot"
+                    data-testid="bot-channel-activity-dot"
+                    aria-hidden
+                  />
+                )}
+              </span>
+            )}
+            <button
+              type="button"
+              className={cx('rw-icon-btn', activeSubView === 'attachments' && 'rw-icon-btn--active')}
+              aria-label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
+              aria-pressed={activeSubView === 'attachments'}
+              data-testid="bot-attachments-toggle"
+              onClick={() => switchSubView(activeSubView === 'attachments' ? 'chat' : 'attachments')}
+            >
+              <Paperclip className="rw-icon" aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={cx('rw-icon-btn', activeSubView === 'knowledge' && 'rw-icon-btn--active')}
+              aria-label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
+              aria-pressed={activeSubView === 'knowledge'}
+              data-testid="bot-knowledge-toggle"
+              onClick={() => switchSubView(activeSubView === 'knowledge' ? 'chat' : 'knowledge')}
+            >
+              <BookOpen className="rw-icon" aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={cx('rw-icon-btn', activeSubView === 'routines' && 'rw-icon-btn--active')}
+              aria-label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
+              aria-pressed={activeSubView === 'routines'}
+              data-testid="bot-routines-toggle"
+              onClick={() => switchSubView(activeSubView === 'routines' ? 'chat' : 'routines')}
+            >
+              <CalendarClock className="rw-icon" aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={cx('rw-icon-btn', activeSubView === 'workflows' && 'rw-icon-btn--active')}
+              aria-label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
+              aria-pressed={activeSubView === 'workflows'}
+              data-testid="bot-workflows-toggle"
+              onClick={() => switchSubView(activeSubView === 'workflows' ? 'chat' : 'workflows')}
+            >
+              <Workflow className="rw-icon" aria-hidden />
+            </button>
+            <span className="rw-topbar__tasks-wrap">
               <button
                 type="button"
-                className={cx('rw-icon-btn', activeSubView === 'channel' && 'rw-icon-btn--active')}
-                aria-label={
-                  channelSubBotCount > 0
-                    ? `Channel (${channelSubBotCount} ${channelSubBotCount === 1 ? 'sub-bot' : 'sub-bots'})`
-                    : 'Channel & Sub-bots'
+                className={cx('rw-icon-btn', activeSubView === 'tasks' && 'rw-icon-btn--active')}
+                aria-label={activeTasksCount > 0 ? `Tasks (${activeTasksCount} active)` : 'Tasks'}
+                title={
+                  activeTasksCount > 0
+                    ? formatBotActiveTasksTooltip(bot.activeTasks) || `Tasks (${activeTasksCount} active)`
+                    : 'Tasks'
                 }
-                aria-pressed={activeSubView === 'channel'}
-                data-testid="bot-channel-toggle"
-                data-channel-activity={hasChannelActivity ? 'true' : 'false'}
-                onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
+                aria-pressed={activeSubView === 'tasks'}
+                data-testid="bot-tasks-toggle"
+                data-active-tasks={String(activeTasksCount)}
+                onClick={() => switchSubView(activeSubView === 'tasks' ? 'chat' : 'tasks')}
               >
-                <Radio className="rw-icon" aria-hidden />
+                <ListTodo className="rw-icon" aria-hidden />
               </button>
-              {hasChannelActivity && (
+              {activeTasksCount > 0 && (
                 <span
-                  className="rw-topbar__channel-dot"
-                  data-testid="bot-channel-activity-dot"
+                  className="rw-topbar__tasks-dot"
+                  data-testid="bot-tasks-active-dot"
                   aria-hidden
                 />
               )}
             </span>
-          )}
-          <button
-            type="button"
-            className={cx('rw-icon-btn', activeSubView === 'attachments' && 'rw-icon-btn--active')}
-            aria-label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
-            aria-pressed={activeSubView === 'attachments'}
-            data-testid="bot-attachments-toggle"
-            onClick={() => switchSubView(activeSubView === 'attachments' ? 'chat' : 'attachments')}
-          >
-            <Paperclip className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className={cx('rw-icon-btn', activeSubView === 'knowledge' && 'rw-icon-btn--active')}
-            aria-label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
-            aria-pressed={activeSubView === 'knowledge'}
-            data-testid="bot-knowledge-toggle"
-            onClick={() => switchSubView(activeSubView === 'knowledge' ? 'chat' : 'knowledge')}
-          >
-            <BookOpen className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className={cx('rw-icon-btn', activeSubView === 'routines' && 'rw-icon-btn--active')}
-            aria-label={storedRoutinesCount > 0 ? `Routines (${storedRoutinesCount})` : 'Routines'}
-            aria-pressed={activeSubView === 'routines'}
-            data-testid="bot-routines-toggle"
-            onClick={() => switchSubView(activeSubView === 'routines' ? 'chat' : 'routines')}
-          >
-            <CalendarClock className="rw-icon" aria-hidden />
-          </button>
-          <button
-            type="button"
-            className={cx('rw-icon-btn', activeSubView === 'workflows' && 'rw-icon-btn--active')}
-            aria-label={storedWorkflowsCount > 0 ? `Workflows (${storedWorkflowsCount})` : 'Workflows'}
-            aria-pressed={activeSubView === 'workflows'}
-            data-testid="bot-workflows-toggle"
-            onClick={() => switchSubView(activeSubView === 'workflows' ? 'chat' : 'workflows')}
-          >
-            <Workflow className="rw-icon" aria-hidden />
-          </button>
-          <span className="rw-topbar__tasks-wrap">
+          </div>
+          <span className="rw-topbar__menu-wrap">
             <button
+              ref={menuTriggerRef}
               type="button"
-              className={cx('rw-icon-btn', activeSubView === 'tasks' && 'rw-icon-btn--active')}
-              aria-label={activeTasksCount > 0 ? `Tasks (${activeTasksCount} active)` : 'Tasks'}
-              title={
-                activeTasksCount > 0
-                  ? formatBotActiveTasksTooltip(bot.activeTasks) || `Tasks (${activeTasksCount} active)`
-                  : 'Tasks'
-              }
-              aria-pressed={activeSubView === 'tasks'}
-              data-testid="bot-tasks-toggle"
-              data-active-tasks={String(activeTasksCount)}
-              onClick={() => switchSubView(activeSubView === 'tasks' ? 'chat' : 'tasks')}
+              className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
+              aria-label={headerActivity.ariaLabel}
+              aria-expanded={menuOpen}
+              aria-haspopup="dialog"
+              data-testid="bot-menu"
+              data-activity-tone={headerActivity.tone ?? 'none'}
+              onClick={() => setMenuOpen((prev) => !prev)}
             >
-              <ListTodo className="rw-icon" aria-hidden />
+              <EllipsisVertical className="rw-icon" aria-hidden />
             </button>
-            {activeTasksCount > 0 && (
+            {headerActivity.tone && (
               <span
-                className="rw-topbar__tasks-dot"
-                data-testid="bot-tasks-active-dot"
+                className={cx(
+                  'rw-topbar__menu-activity-dot',
+                  headerActivity.tone === 'amber'
+                    ? 'rw-topbar__menu-activity-dot--amber'
+                    : 'rw-topbar__menu-activity-dot--blue',
+                )}
+                data-testid="bot-menu-activity-dot"
+                data-tone={headerActivity.tone}
                 aria-hidden
               />
             )}
           </span>
-          <button
-            type="button"
-            className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
-            aria-label="Bot menu"
-            aria-expanded={menuOpen}
-            data-testid="bot-menu"
-            onClick={() => setMenuOpen((prev) => !prev)}
-          >
-            <EllipsisVertical className="rw-icon" aria-hidden />
-          </button>
         </div>
       </header>
 
@@ -2683,89 +2751,100 @@ function BotChatPanel({
         </div>
       )}
 
-      {isCliBot ? (
-        <div
-          className="rw-controls-bar rw-cli-controls"
-          data-testid="bot-cli-controls"
-          data-cli-harness={bot.cliHarnessId ?? ''}
-        >
-          <span className="rw-cli-pill" data-testid="bot-cli-header-badge">
-            <Terminal className="rw-icon-xs" aria-hidden />
-            <span>{cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
-          </span>
-          <span className="rw-cli-meta" data-testid="bot-cli-model-display">
-            Model: {bot.cliModel || 'Default'}
-          </span>
-          {bot.cliReasoningEffort && (
-            <span className="rw-cli-meta" data-testid="bot-cli-effort-display">
-              Effort: {bot.cliReasoningEffort}
-            </span>
-          )}
-          {(bot.compacting || bot.cliManualControl) && (
-            <span className="rw-cli-pill" data-testid="bot-cli-session-state-badge">
-              {bot.compacting ? 'Compacting…' : 'Manual control'}
-            </span>
-          )}
-          <button
-            type="button"
-            className="rw-btn rw-btn--sm"
-            data-testid="bot-cli-configure"
-            onClick={() => onEditBot(bot)}
+      {activeSubView === 'chat' &&
+        (isCliBot ? (
+          <div
+            className="rw-controls-bar rw-cli-controls"
+            data-testid="bot-cli-controls"
+            data-cli-harness={bot.cliHarnessId ?? ''}
           >
-            Configure…
-          </button>
-        </div>
-      ) : (
-        <div className="rw-controls-bar">
-          <select
-            className="rw-select rw-select--compact"
-            aria-label="Bot model"
-            data-testid="bot-model"
-            value={selectedModelValue}
-            disabled={busy || models.length === 0}
-            onChange={(event) => {
-              const raw = event.target.value
-              void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
-            }}
-          >
-            <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}</option>
-            {overrideMissing && bot.model && (
-              <option value={modelRefKey(bot.model)}>
-                {bot.model.provider}/{bot.model.id} (unavailable)
-              </option>
-            )}
-            {[...providers].map(([providerId, group]) => (
-              <optgroup key={providerId} label={group.label}>
-                {group.models.map((model) => (
-                  <option key={modelRefKey(model)} value={modelRefKey(model)}>
-                    {model.name}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
-
-          {effectiveModel?.reasoning && (
+            <div className="rw-cli-controls__info">
+              <span className="rw-cli-pill" data-testid="bot-cli-header-badge">
+                <Terminal className="rw-icon-xs" aria-hidden />
+                <span>{cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
+              </span>
+              <span
+                className="rw-cli-meta rw-cli-meta--model"
+                title={`Model: ${bot.cliModel || 'Default'}`}
+                data-testid="bot-cli-model-display"
+              >
+                Model: {bot.cliModel || 'Default'}
+              </span>
+              {bot.cliReasoningEffort && (
+                <span
+                  className="rw-cli-meta rw-cli-meta--effort"
+                  title={`Effort: ${bot.cliReasoningEffort}`}
+                  data-testid="bot-cli-effort-display"
+                >
+                  Effort: {bot.cliReasoningEffort}
+                </span>
+              )}
+              {(bot.compacting || bot.cliManualControl) && (
+                <span className="rw-cli-pill rw-cli-pill--state" data-testid="bot-cli-session-state-badge">
+                  {bot.compacting ? 'Compacting…' : 'Manual control'}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm rw-cli-controls__configure"
+              data-testid="bot-cli-configure"
+              onClick={() => onEditBot(bot)}
+            >
+              Configure…
+            </button>
+          </div>
+        ) : (
+          <div className="rw-controls-bar" data-testid="bot-controls-bar">
             <select
-              className="rw-select rw-select--compact rw-select--reasoning"
-              aria-label="Bot reasoning effort"
-              data-testid="bot-reasoning"
-              value={activeReasoning}
-              disabled={busy || supportedEfforts.length <= 1}
+              className="rw-select rw-select--compact rw-select--model"
+              aria-label="Bot model"
+              data-testid="bot-model"
+              value={selectedModelValue}
+              disabled={busy || models.length === 0}
               onChange={(event) => {
-                const next = validReasoningEffort(event.target.value)
-                if (next) void setBotReasoningEffort(bot.id, next)
+                const raw = event.target.value
+                void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
               }}
             >
-              {supportedEfforts.map((level) => (
-                <option key={level} value={level}>
-                  Reasoning: {AI_REASONING_EFFORT_LABELS[level]}
+              <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}</option>
+              {overrideMissing && bot.model && (
+                <option value={modelRefKey(bot.model)}>
+                  {bot.model.provider}/{bot.model.id} (unavailable)
                 </option>
+              )}
+              {[...providers].map(([providerId, group]) => (
+                <optgroup key={providerId} label={group.label}>
+                  {group.models.map((model) => (
+                    <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                      {model.name}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
-          )}
-        </div>
-      )}
+
+            {effectiveModel?.reasoning && (
+              <select
+                className="rw-select rw-select--compact rw-select--reasoning"
+                aria-label="Bot reasoning effort"
+                data-testid="bot-reasoning"
+                value={activeReasoning}
+                disabled={busy || supportedEfforts.length <= 1}
+                onChange={(event) => {
+                  const next = validReasoningEffort(event.target.value)
+                  if (next) void setBotReasoningEffort(bot.id, next)
+                }}
+              >
+                {supportedEfforts.map((level) => (
+                  <option key={level} value={level}>
+                    {formatReasoningOptionLabel(level, isHeaderCollapsed)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        ))}
 
       {cliUnavailable && (
         <div className="rw-banner rw-banner--error" role="alert" data-testid="bot-cli-unavailable-banner">
@@ -3474,245 +3553,47 @@ function BotChatPanel({
       )}
 
       {menuOpen && (
-        <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label="Bot menu" data-testid="bot-overflow-sheet" onClick={() => setMenuOpen(false)}>
-          <div className="rw-sheet rw-sheet--menu" onClick={(e) => e.stopPropagation()}>
-            <div className="rw-sheet__head">
-              <h2>{bot.name}</h2>
-              <button type="button" className="rw-icon-btn" aria-label="Close menu" onClick={() => setMenuOpen(false)}>
-                <X className="rw-icon" aria-hidden />
-              </button>
-            </div>
-            <div className="rw-menu-list">
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-pins"
-                onClick={() => {
-                  setMenuOpen(false)
-                  switchSubView('chat')
-                  setPinsOpen(true)
-                }}
-              >
-                <Pin className="rw-icon" aria-hidden />
-                <span>Pinned messages ({pinnedCount})</span>
-              </button>
-              {isRootBot && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  data-testid="bot-menu-channel"
-                  onClick={() => switchSubView(activeSubView === 'channel' ? 'chat' : 'channel')}
-                >
-                  <Radio className="rw-icon" aria-hidden />
-                  <span>
-                    Channel &amp; Sub-bots{channelSubBotCount > 0 ? ` (${channelSubBotCount})` : ''}
-                  </span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-attachments"
-                onClick={() => switchSubView(activeSubView === 'attachments' ? 'chat' : 'attachments')}
-              >
-                <Paperclip className="rw-icon" aria-hidden />
-                <span>Attachments{storedAttachmentCount > 0 ? ` (${storedAttachmentCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-knowledge"
-                onClick={() => switchSubView(activeSubView === 'knowledge' ? 'chat' : 'knowledge')}
-              >
-                <BookOpen className="rw-icon" aria-hidden />
-                <span>Knowledge{storedKnowledgeCount > 0 ? ` (${storedKnowledgeCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-routines"
-                onClick={() => switchSubView(activeSubView === 'routines' ? 'chat' : 'routines')}
-              >
-                <CalendarClock className="rw-icon" aria-hidden />
-                <span>Routines{storedRoutinesCount > 0 ? ` (${storedRoutinesCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-workflows"
-                onClick={() => switchSubView(activeSubView === 'workflows' ? 'chat' : 'workflows')}
-              >
-                <Workflow className="rw-icon" aria-hidden />
-                <span>Workflows{storedWorkflowsCount > 0 ? ` (${storedWorkflowsCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-tasks"
-                onClick={() => switchSubView(activeSubView === 'tasks' ? 'chat' : 'tasks')}
-              >
-                <ListTodo className="rw-icon" aria-hidden />
-                <span>Tasks{activeTasksCount > 0 ? ` (${activeTasksCount} active)` : ''}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-toggle-traces"
-                onClick={() => {
-                  setMenuOpen(false)
-                  void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)
-                }}
-              >
-                {showThinkingAndTools ? <Eye className="rw-icon" aria-hidden /> : <EyeOff className="rw-icon" aria-hidden />}
-                <span>
-                  {showThinkingAndTools
-                    ? 'Hide thinking & tool calls'
-                    : hiddenCount > 0
-                      ? `Show thinking & tool calls (${hiddenCount})`
-                      : 'Show thinking & tool calls'}
-                </span>
-              </button>
-              <hr className="rw-menu-sep" />
-              <DisplayZoomControl variant="menu" />
-              <button
-                type="button"
-                className="rw-menu-item"
-                data-testid="bot-menu-push"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onOpenPush()
-                }}
-              >
-                {pushDeviceActive ? <BellRing className="rw-icon" aria-hidden /> : <Bell className="rw-icon" aria-hidden />}
-                <span>{pushDeviceActive ? 'Notifications on this device (On)' : 'Notifications on this device'}</span>
-              </button>
-              {canInstall && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  data-testid="bot-menu-install"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    void triggerInstall()
-                  }}
-                >
-                  <Download className="rw-icon" aria-hidden />
-                  <span>Install app</span>
-                </button>
-              )}
-              <hr className="rw-menu-sep" />
-              {bot.unread > 0 && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={Boolean(degraded)}
-                  data-testid="bot-menu-mark-read"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    void markRead(bot.id)
-                  }}
-                >
-                  <CheckCheck className="rw-icon" aria-hidden />
-                  <span>Mark as read</span>
-                </button>
-              )}
-              {!isSubBot && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={Boolean(degraded)}
-                  data-testid="bot-menu-pin"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    void setBotPinned(bot.id, !bot.pinned)
-                  }}
-                >
-                  {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
-                  <span>{bot.pinned ? 'Unpin from top' : 'Pin to top'}</span>
-                </button>
-              )}
-              {!isSubBot && (
-                <button
-                  type="button"
-                  className="rw-menu-item"
-                  disabled={Boolean(degraded)}
-                  data-testid="bot-menu-move-section"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onMoveBotToSection(bot)
-                  }}
-                >
-                  <FolderInput className="rw-icon" aria-hidden />
-                  <span>Move to section…</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="rw-menu-item"
-                disabled={!canCompact || Boolean(degraded)}
-                data-testid="bot-menu-compact"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onCompactBot(bot)
-                }}
-              >
-                <Minimize2 className="rw-icon" aria-hidden />
-                <span>{isCliBot ? 'Compact conversation' : 'Compact conversation…'}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item rw-menu-item--danger"
-                disabled={!canStartNewConversation || Boolean(degraded)}
-                data-testid="bot-menu-new-conversation"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onNewConversation(bot)
-                }}
-              >
-                <RotateCcw className="rw-icon" aria-hidden />
-                <span>New conversation…</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item"
-                disabled={Boolean(degraded)}
-                data-testid="bot-edit"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onEditBot(bot)
-                }}
-              >
-                <Pencil className="rw-icon" aria-hidden />
-                <span>{isSubBot ? 'Edit sub-bot…' : 'Edit bot…'}</span>
-              </button>
-              <button
-                type="button"
-                className="rw-menu-item rw-menu-item--danger"
-                disabled={Boolean(degraded)}
-                data-testid="bot-delete"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onDeleteBot(bot)
-                }}
-              >
-                <Trash2 className="rw-icon" aria-hidden />
-                <span>{isSubBot ? 'Delete sub-bot…' : 'Delete bot…'}</span>
-              </button>
-              <hr className="rw-menu-sep" />
-              <button
-                type="button"
-                className="rw-menu-item"
-                onClick={() => {
-                  setMenuOpen(false)
-                  void logout()
-                }}
-              >
-                <LogOut className="rw-icon" aria-hidden />
-                <span>Sign out</span>
-              </button>
-            </div>
-          </div>
-        </div>
+        <BotOverflowSheet
+          bot={bot}
+          isSubBot={isSubBot}
+          isCliBot={isCliBot}
+          degraded={Boolean(degraded)}
+          activeSubView={activeSubView}
+          channelSubBotCount={channelSubBotCount}
+          channelActiveSubBotCount={channelActiveSubBotCount}
+          hasChannelActivity={hasChannelActivity}
+          activeTasksCount={activeTasksCount}
+          storedAttachmentCount={storedAttachmentCount}
+          storedKnowledgeCount={storedKnowledgeCount}
+          storedRoutinesCount={storedRoutinesCount}
+          storedWorkflowsCount={storedWorkflowsCount}
+          pinnedCount={pinnedCount}
+          showThinkingAndTools={showThinkingAndTools}
+          hiddenCount={hiddenCount}
+          canCompact={canCompact}
+          canStartNewConversation={canStartNewConversation}
+          pushDeviceActive={pushDeviceActive}
+          effectiveTheme={effectiveTheme}
+          canInstall={canInstall}
+          onSelectSubView={(view) => switchSubView(view)}
+          onOpenPinnedMessages={() => {
+            switchSubView('chat')
+            setPinsOpen(true)
+          }}
+          onToggleTraces={() => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)}
+          onMarkRead={() => void markRead(bot.id)}
+          onTogglePin={() => void setBotPinned(bot.id, !bot.pinned)}
+          onMoveToSection={() => onMoveBotToSection(bot)}
+          onCompact={() => onCompactBot(bot)}
+          onEdit={() => onEditBot(bot)}
+          onNewConversation={() => onNewConversation(bot)}
+          onDelete={() => onDeleteBot(bot)}
+          onOpenPush={onOpenPush}
+          onToggleTheme={toggleTheme}
+          onInstall={() => void triggerInstall()}
+          onLogout={() => void logout()}
+          onClose={closeBotMenu}
+        />
       )}
 
       {pinsOpen && (

@@ -349,13 +349,24 @@ describe('Remote Web read-only bot Workflows E2E (issue #148)', () => {
         await page.getByTestId('remote-login-key').fill(apiKey)
         await page.getByTestId('remote-login-submit').click()
         await page.locator('[data-testid="bot-row"][data-bot-id="ops"] .rw-bot-row__btn').click()
-        await page.getByTestId('bot-workflows-toggle').waitFor()
+        await page.getByTestId('bot-chat-title').waitFor()
+        if (viewport.width >= 768) {
+          await page.getByTestId('bot-workflows-toggle').waitFor()
+        } else {
+          expect(await page.getByTestId('bot-workflows-toggle').isVisible()).toBe(false)
+        }
 
         // Lazy load check: no /workflows API call before opening Workflows sub-view
         expect(workflowRequests.length).toBe(0)
 
-        // 2. Open Workflows sub-view
-        await page.getByTestId('bot-workflows-toggle').click()
+        // 2. Open Workflows sub-view (inline header button on wide desktop, overflow sheet Views grid on mobile)
+        if (viewport.width >= 768) {
+          await page.getByTestId('bot-workflows-toggle').click()
+        } else {
+          await page.getByTestId('bot-menu').click()
+          await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+          await page.getByTestId('bot-menu-workflows').click()
+        }
         await page.getByTestId('bot-workflows-view').waitFor()
         await page.getByTestId('bot-workflows-list').waitFor()
 

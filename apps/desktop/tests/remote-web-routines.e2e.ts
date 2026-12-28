@@ -354,8 +354,10 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     expect(detailsText).toContain('rtn-daily')
     expect(detailsText).toContain('Europe/London')
 
-    // 3. Open Routines sub-view
-    await page.getByTestId('bot-routines-toggle').click()
+    // 3. Open Routines sub-view via mobile overflow sheet (inline sub-view icons collapsed on 390px mobile)
+    await page.getByTestId('bot-menu').click()
+    await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+    await page.getByTestId('bot-menu-routines').click()
     await page.getByTestId('bot-routines-view').waitFor()
     await expect.poll(() => page.getByTestId('bot-routines-timezone').innerText()).toBe('Europe/London')
     const row = page.getByTestId('bot-routine-row').first()
@@ -375,7 +377,9 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
     await page.reload()
     await sseReady
     await page.getByTestId('remote-bot-chat-view').waitFor()
-    await page.getByTestId('bot-routines-toggle').click()
+    await page.getByTestId('bot-menu').click()
+    await expect.poll(() => page.getByTestId('bot-overflow-sheet').isVisible()).toBe(true)
+    await page.getByTestId('bot-menu-routines').click()
     await expect
       .poll(() => page.getByTestId('bot-routine-row').first().getByTestId('bot-routine-toggle').getAttribute('aria-checked'))
       .toBe('false')
