@@ -9,9 +9,8 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 import { createEventBus } from '../src/main/events'
-import { createRemoteWebServer } from '../src/main/remoteWebServer'
+import { createRemoteWebServer, type CreateRemoteWebServerOptions } from '../src/main/remoteWebServer'
 import type { AiBackend } from '../src/main/aiBackend'
-import type { BotsApi } from '../src/shared/api'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo, type AgentTranscriptItem } from '../src/shared/agentChat'
 import { defaultBotBuiltinGroupCollapseState, defaultBotSettings, type BotDetail, type BotSummary } from '../src/shared/bots'
 import { effectivePiShellTool } from '../src/shared/settings'
@@ -530,7 +529,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       }
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [bot],
           defaultModel: model,
@@ -846,7 +845,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       })
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [{ ...bot, settings: { ...bot.settings } }],
           defaultModel: model,
@@ -1303,7 +1302,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       })
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [{ ...bot, settings: { ...bot.settings } }],
           defaultModel: model,
@@ -1726,7 +1725,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       }
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [bot],
           defaultModel: primaryModel,
@@ -2267,7 +2266,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       })
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [longBot, secondBot],
           defaultModel: model,
@@ -2732,7 +2731,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins,
       })
 
-      const stubBots: BotsApi = {
+      const stubBots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [zoomBot, secondaryBot],
           defaultModel: model,
@@ -3294,7 +3293,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       })
 
-      const bots: BotsApi = {
+      const bots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [pwaBot],
           defaultModel: model,
@@ -4741,7 +4740,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         }
       }
 
-      const bots: BotsApi = {
+      const bots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [composerBot, noModelBot],
           defaultModel: null,
@@ -5465,7 +5464,7 @@ describe('Remote Access: mobile web interface E2E', () => {
         pins: [],
       })
 
-      const bots: BotsApi = {
+      const bots: CreateRemoteWebServerOptions['bots'] = {
         list: async () => ({
           bots: [{ ...composerBot }],
           defaultModel: null,

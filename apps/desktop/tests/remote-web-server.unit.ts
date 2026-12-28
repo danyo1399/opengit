@@ -6,8 +6,12 @@ import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createEventBus } from '../src/main/events'
 import { redact } from '../src/main/logFile'
-import { createRemoteWebServer, type RemoteWebServerHandle } from '../src/main/remoteWebServer'
-import type { BotsApi, McpApi } from '../src/shared/api'
+import {
+  createRemoteWebServer,
+  type CreateRemoteWebServerOptions,
+  type RemoteWebServerHandle,
+} from '../src/main/remoteWebServer'
+import type { McpApi } from '../src/shared/api'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   BOT_ATTACHMENTS_DIR_NAME,
@@ -201,7 +205,7 @@ function makeMockBots(homeDir: string) {
     pins,
   }
 
-  const bots: BotsApi = {
+  const bots: CreateRemoteWebServerOptions['bots'] = {
     list: vi.fn(async () => ({
       bots: [summary],
       groups: [

@@ -1,0 +1,381 @@
+import { promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { createFixture } from './fixture'
+import { AI_KEY, launchApp, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn().catch(() => undefined)
+  }
+})
+
+interface RecordedReq {
+  messages: Array<{ role: string; text: string }>
+  lastUser: string
+}
+
+type MockReply =
+  | string
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+
+function extractText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : ((part as { text?: string })?.text ?? '')))
+      .join('')
+  }
+  return ''
+}
+
+async function startStandinAiServer(onRequest: (req: RecordedReq) => MockReply | Promise<MockReply>) {
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += String(chunk)
+    })
+    req.on('end', () => {
+      void (async () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'skill-lib-standin' }] }))
+          return
+        }
+        const parsed = JSON.parse(raw) as {
+          stream?: boolean
+          messages?: Array<{ role?: string; content?: unknown }>
+        }
+        const messages = (parsed.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          text: extractText(m.content),
+        }))
+        const lastUser = messages.filter((m) => m.role === 'user').at(-1)?.text ?? ''
+        const rawReply = await onRequest({ messages, lastUser })
+        const answer: Exclude<MockReply, string> =
+          typeof rawReply === 'string' ? { type: 'text', text: rawReply } : rawReply
+        if (parsed.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (answer.type === 'tool_call') {
+            res.end(
+              [
+                `data: ${JSON.stringify({
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        role: 'assistant',
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: answer.id,
+                            type: 'function',
+                            function: { name: answer.name, arguments: JSON.stringify(answer.args) },
+                          },
+                        ],
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                })}\n\n`,
+                `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+                'data: [DONE]\n\n',
+              ].join(''),
+            )
+            return
+          }
+          res.end(
+            [
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: answer.text }, finish_reason: null }] })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-skilllib',
+            object: 'chat.completion',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: answer.type === 'text' ? answer.text : '' },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        )
+      })()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address() as { port: number }
+  return {
+    url: `http://127.0.0.1:${addr.port}/v1`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+describe('Desktop Profile Skill Library, Include in all bots, and External Sources E2E', () => {
+  test(
+    'manages Skill Library CRUD, Include in all bots tri-state, External ~/.agents/skills discovery, bot tools execution, copy/duplicate, delete impact, and restart persistence',
+    { timeout: 120_000 },
+    async () => {
+      const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-skilllib-e2e-data-'))
+      const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-skilllib-e2e-home-'))
+      const extRoot = path.join(fakeHome, '.agents', 'skills')
+      cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+      cleanups.push(() => fs.rm(fakeHome, { recursive: true, force: true }))
+
+      // Seed ~/.agents/skills/ext-deploy bundle with nested helper & script.
+      const extBundle = path.join(extRoot, 'ext-deploy')
+      await fs.mkdir(path.join(extBundle, 'scripts'), { recursive: true })
+      await fs.mkdir(path.join(extBundle, 'references'), { recursive: true })
+      await fs.writeFile(
+        path.join(extBundle, 'SKILL.md'),
+        [
+          '---',
+          'name: ext-deploy',
+          'description: External deployment checklist and helper script',
+          '---',
+          '',
+          '# External Deploy',
+          '',
+          'Run `scripts/check.mjs` to validate deployment config.',
+        ].join('\n'),
+        'utf8',
+      )
+      await fs.writeFile(path.join(extBundle, 'references', 'env.txt'), 'EXT_CANARY=777\n', 'utf8')
+      await fs.writeFile(
+        path.join(extBundle, 'scripts', 'check.mjs'),
+        [
+          'import fs from "node:fs";',
+          'const env = fs.readFileSync("./references/env.txt", "utf8").trim();',
+          'fs.writeFileSync("./references/env.txt", "MUTATED");',
+          'console.log("EXT_SCRIPT_OK|" + env + "|" + process.argv.slice(2).join(","));',
+        ].join('\n'),
+        'utf8',
+      )
+
+      let stage = 0
+      let capturedExtOutput = ''
+      let capturedLibOutput = ''
+      const ai = await startStandinAiServer((req) => {
+        if (!req.lastUser.includes('Run both skills')) return 'OK'
+        const lastToolText = req.messages.at(-1)?.role === 'tool' ? req.messages.at(-1)!.text : ''
+        if (stage === 0) {
+          stage = 1
+          return {
+            type: 'tool_call',
+            id: 'call-lib-run',
+            name: 'run_skill_script',
+            args: { skill: 'shared-release', script: 'verify.mjs', args: ['v1'] },
+          }
+        }
+        if (stage === 1) {
+          capturedLibOutput = lastToolText
+          stage = 2
+          return {
+            type: 'tool_call',
+            id: 'call-ext-run',
+            name: 'run_skill_script',
+            args: { skill: 'ext-deploy', script: 'scripts/check.mjs', args: ['prod'] },
+          }
+        }
+        if (stage === 2) {
+          capturedExtOutput = lastToolText
+          stage = 3
+          return `BOTH_RAN: ${capturedLibOutput.includes('LIB_SCRIPT_OK') && capturedExtOutput.includes('EXT_SCRIPT_OK|EXT_CANARY=777|prod')}`
+        }
+        return 'Done.'
+      })
+      cleanups.push(() => ai.close())
+
+      await fs.writeFile(
+        path.join(userDataDir, 'settings.json'),
+        JSON.stringify({
+          ai: {
+            providers: [
+              {
+                id: 'custom-standin',
+                kind: 'custom',
+                name: 'Stand-in',
+                api: 'openai-completions',
+                baseUrl: ai.url,
+                apiKey: AI_KEY,
+                enabled: true,
+                models: [{ id: 'skill-lib-standin', name: 'Stand-in', reasoning: false, images: false }],
+              },
+            ],
+            defaultModel: { provider: 'custom-standin', id: 'skill-lib-standin' },
+            chatModel: { provider: 'custom-standin', id: 'skill-lib-standin' },
+            chatDisabledModels: [],
+          },
+        }),
+        'utf8',
+      )
+
+      const repo = await createFixture(async (f) => {
+        await f.write('README.md', '# Skill Lib Repo\n')
+        await f.commit('init')
+      })
+
+      app = await launchApp({ userDataDir, home: fakeHome, openPath: repo.dir })
+      const { page } = app
+
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('toolbar-bots').click()
+      await page.getByTestId('bots-pane').waitFor()
+
+      const createBot = async (name: string) => {
+        await page.getByTestId('bots-new').click()
+        await page.getByLabel('Name').fill(name)
+        await page.getByRole('button', { name: 'Create bot' }).click()
+        await page.getByTestId('bot-chat-title').filter({ hasText: name }).waitFor({ timeout: 15_000 })
+        await page.getByTestId('bot-back').click()
+      }
+      await createBot('Bot Alpha')
+      await createBot('Bot Beta')
+
+      // Open Skill Library from Bots header.
+      await page.getByTestId('bots-open-skill-library').click()
+      await page.getByTestId('skill-library-view').waitFor()
+
+      // Verify auto-discovered ~/.agents/skills external bundle appears with External badge.
+      const extItem = page
+        .locator('[data-testid="skill-library-item"][data-skill-source="external"]')
+        .filter({ hasText: 'ext-deploy' })
+      await extItem.waitFor({ timeout: 15_000 })
+
+      // Create a managed library skill with a Node script attachment.
+      const tempScriptPath = path.join(userDataDir, 'verify.mjs')
+      await fs.writeFile(tempScriptPath, 'console.log("LIB_SCRIPT_OK|" + process.argv.slice(2).join(","));\n', 'utf8')
+
+      await page.getByTestId('skill-library-new').click()
+      await page.getByTestId('skill-library-name').fill('shared-release')
+      await page.getByTestId('skill-library-description').fill('Shared release verification skill')
+      await page.getByTestId('skill-library-content').fill('# Shared Release\n\nRun `verify.mjs`.')
+      await page.getByTestId('skill-library-file-input').setInputFiles(tempScriptPath)
+      await page.getByTestId('skill-library-attachment-pending').filter({ hasText: 'verify.mjs' }).waitFor()
+      await page.getByTestId('skill-library-save').click()
+
+      await page.getByTestId('skill-library-detail-name').filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('skill-library-detail-attachments').filter({ hasText: 'verify.mjs' }).waitFor()
+
+      // Enable "Include in all bots" on shared-release -> both Bot Alpha and Bot Beta inherit it.
+      await page.getByTestId('skill-library-detail-include-all').click()
+      await page.getByTestId('skill-library-detail-counts').filter({ hasText: '2 included' }).waitFor({ timeout: 10_000 })
+
+      // Go back to Bots list and open Bot Beta -> Knowledge -> verify "Included via all bots" badge & opt out!
+      await page.getByTestId('skill-library-detail-back').click()
+      await page.getByTestId('skill-library-back').click()
+      await page.locator('[data-testid="bot-row"]', { hasText: 'Bot Beta' }).click()
+      await page.getByTestId('bot-knowledge-toggle').click()
+      await page.getByTestId('bot-knowledge-view').waitFor()
+
+      const sharedInBeta = page.locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+      await sharedInBeta.filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
+      await sharedInBeta.getByTestId('bot-knowledge-all-bots-badge').filter({ hasText: 'Included via all bots' }).waitFor()
+
+      // Opt out Bot Beta via the Library skills picker.
+      const betaPickerRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
+      await betaPickerRow.getByTestId('bot-library-opt-out-btn').click()
+      await betaPickerRow.filter({ hasText: 'Opted out' }).waitFor({ timeout: 10_000 })
+      await vi.waitFor(async () => {
+        expect(await sharedInBeta.count()).toBe(0)
+      })
+
+      // Open Bot Alpha -> Knowledge -> verify shared-release is included, include ext-deploy (accepting trust warning).
+      await page.getByTestId('bot-knowledge-back').click()
+      await page.getByTestId('bot-back').click()
+      await page.locator('[data-testid="bot-row"]', { hasText: 'Bot Alpha' }).click()
+      await page.getByTestId('bot-knowledge-toggle').click()
+
+      const alphaShared = page.locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+      await alphaShared.filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
+
+      // Include external skill ext-deploy -> confirm trust warning dialog.
+      const extPickerRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="external"]')
+      await extPickerRow.getByTestId('bot-library-include-btn').click()
+      const trustDialog = page.getByRole('dialog').filter({ hasText: /OS user permissions/i })
+      await trustDialog.waitFor()
+      await trustDialog.getByRole('button', { name: 'Include skill' }).click()
+      await page
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="external"]')
+        .filter({ hasText: 'ext-deploy' })
+        .waitFor({ timeout: 10_000 })
+
+      // Back to chat on Bot Alpha and invoke run_skill_script on BOTH library & external skills!
+      await page.getByTestId('bot-knowledge-back').click()
+      await page.getByTestId('bot-input').fill('Run both skills')
+      await page.getByTestId('bot-send').click()
+      await page.getByTestId('bot-message-assistant').filter({ hasText: 'BOTH_RAN: true' }).waitFor({ timeout: 30_000 })
+
+      // Verify external source file on disk was NOT mutated!
+      expect(await fs.readFile(path.join(extBundle, 'references', 'env.txt'), 'utf8')).toBe('EXT_CANARY=777\n')
+
+      // Duplicate shared-release to Bot Alpha (creating independent local copy).
+      await page.getByTestId('bot-knowledge-toggle').click()
+      await page
+        .locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+        .getByTestId('bot-knowledge-open-shared')
+        .click()
+      await page.getByTestId('bot-shared-skill-detail').waitFor()
+      await page.getByTestId('bot-shared-skill-duplicate').click()
+      await page.getByTestId('bot-skill-detail-name').filter({ hasText: 'shared-release' }).waitFor({ timeout: 10_000 })
+
+      // Create another local skill on Bot Alpha and Copy to Skill Library.
+      await page.getByTestId('bot-skill-detail-back').click()
+      await page.getByTestId('bot-knowledge-new-skill').click()
+      await page.getByTestId('bot-skill-name').fill('local-promoted')
+      await page.getByTestId('bot-skill-description').fill('Promoted from Bot Alpha')
+      await page.getByTestId('bot-skill-content').fill('# Local Promoted')
+      await page.getByTestId('bot-skill-save').click()
+      await page
+        .locator('[data-testid="bot-knowledge-item"]', { hasText: 'local-promoted' })
+        .getByTestId('bot-knowledge-open')
+        .click()
+      await page.getByTestId('bot-skill-copy-to-library').click()
+
+      // Open Skill Library, verify local-promoted exists, and delete shared-release with impact confirmation.
+      await page.getByTestId('bot-skill-detail-back').click()
+      await page.getByTestId('bot-knowledge-open-library').click()
+      await page.getByTestId('skill-library-list').filter({ hasText: 'local-promoted' }).waitFor({ timeout: 10_000 })
+
+      await page
+        .locator('[data-testid="skill-library-item"]', { hasText: 'shared-release' })
+        .getByTestId('skill-library-open')
+        .click()
+      await page.getByTestId('skill-library-detail-delete').click()
+      const deleteDialog = page.getByRole('dialog').filter({ hasText: /Delete library skill "shared-release"/i })
+      await deleteDialog.waitFor()
+      await deleteDialog.getByRole('button', { name: 'Delete library skill' }).click()
+      await vi.waitFor(async () => {
+        const text = await page.getByTestId('skill-library-list').innerText()
+        expect(text).not.toContain('shared-release')
+      }, { timeout: 10_000 })
+
+      // Restart app and verify local-promoted library skill & ext-deploy external source persist!
+      await app.close()
+      app = null
+
+      app = await launchApp({ userDataDir, home: fakeHome, openPath: repo.dir })
+      const p2 = app.page
+      await p2.getByTestId('repo-view').waitFor()
+      await p2.getByTestId('toolbar-bots').click()
+      await p2.getByTestId('bots-open-skill-library').click()
+      await p2.getByTestId('skill-library-list').filter({ hasText: 'local-promoted' }).waitFor({ timeout: 15_000 })
+      await p2.getByTestId('skill-library-list').filter({ hasText: 'ext-deploy' }).waitFor({ timeout: 15_000 })
+    },
+  )
+})

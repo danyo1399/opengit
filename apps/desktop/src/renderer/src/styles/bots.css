@@ -2441,6 +2441,263 @@
   gap: 8px;
 }
 
+/* Profile Skill Library & per-bot inclusion picker */
+.og-bots__knowledge-badge--library {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.og-bots__knowledge-badge--external {
+  background: color-mix(in srgb, #0ea5e9 16%, transparent);
+  color: #0284c7;
+}
+
+.og-bots__knowledge-badge--all-bots {
+  background: color-mix(in srgb, var(--success, #16a34a) 16%, transparent);
+  color: var(--success, #16a34a);
+}
+
+.og-bots__knowledge-badge--warn {
+  background: color-mix(in srgb, var(--warning, #d97706) 18%, transparent);
+  color: var(--warning, #d97706);
+}
+
+.og-bots__knowledge-badge--danger {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.og-bots__skill-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--font-size-xs);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.og-bots__skill-toggle-row input[type='checkbox'] {
+  margin-top: 2px;
+}
+
+.og-bots__skill-detail-meta-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__skill-detail-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  color: var(--text-muted);
+}
+
+.og-bots__skill-conflict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__skill-conflict-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.og-bots__skill-trust-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 40%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning, #d97706) 8%, transparent);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
+.og-bots__skill-source-select {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-xs);
+}
+
+.og-bots__skill-source-add {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+
+.og-bots__skill-source-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-bots__skill-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.og-bots__skill-source-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+
+.og-bots__skill-source-item--disabled {
+  opacity: 0.7;
+}
+
+.og-bots__skill-source-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.og-bots__skill-source-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-bots__skill-source-label {
+  font-size: var(--font-size-sm);
+  color: var(--text-strong);
+}
+
+.og-bots__skill-source-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.og-bots__skill-source-err {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--danger);
+}
+
+.og-bots__skill-source-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.og-bots__library-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-bots__library-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-bots__library-picker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-strong);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.og-bots__library-picker-empty {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-bots__library-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.og-bots__library-picker-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+
+.og-bots__library-picker-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.og-bots__library-picker-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.og-bots__library-picker-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
 /* Pinned messages bar & popover */
 .og-bots__pinned-anchor {
   position: relative;

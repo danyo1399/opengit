@@ -66,6 +66,9 @@ import {
   sanitizeChatEventForWeb,
   sanitizeDegradedInfoForWeb,
   sanitizeErrorForWeb,
+  sanitizeExternalSkillForRemoteWeb,
+  sanitizeExternalSourceForRemoteWeb,
+  sanitizeLibraryAttachmentForRemoteWeb,
   sanitizeMcpServersForWeb,
   sanitizeTranscriptForWeb,
   sanitizeTranscriptPageForWeb,
@@ -80,10 +83,18 @@ import {
   type RemoteWebPushDevicesListResult,
   type RemoteWebSessionResponse,
   type RemoteWebSettings,
+  type RemoteWebSkillLibraryDetailResponse,
+  type RemoteWebSkillLibraryListResponse,
   type RemoteWebSseEventMap,
   type RemoteWebStatus,
   type RemoteWebUploadedAttachment,
 } from '../shared/remoteWeb'
+import {
+  isValidBotSkillInclusionMode,
+  isValidSharedSkillSourceKind,
+  type SharedSkillSourceKind,
+} from '../shared/skillLibrary'
+import { profileSkillAttachmentsDir } from './profileSkillAttachmentStore'
 import { validReasoningEffort } from '../shared/settings'
 import { safeRoutineTimezone } from '../shared/routines'
 import { DEFAULT_USER_CONTEXT_TIMEZONE } from '../shared/userContext'
@@ -212,13 +223,32 @@ export interface RemoteWebRateLimitOptions {
   maxGlobalFailures?: number
 }
 
+type OptionalRemoteBotsApiMethods =
+  | 'attachCliTerminal'
+  | 'detachCliTerminal'
+  | 'writeCliTerminal'
+  | 'resizeCliTerminal'
+  | 'newConversation'
+  | 'listSkillLibrary'
+  | 'getLibrarySkillDetail'
+  | 'saveLibrarySkill'
+  | 'setLibrarySkillIncludeInAllBots'
+  | 'getLibrarySkillDeleteImpact'
+  | 'deleteLibrarySkill'
+  | 'listBotSkillInclusions'
+  | 'setBotSkillInclusion'
+  | 'copyBotSkillToLibrary'
+  | 'duplicateLibrarySkillToBot'
+  | 'listExternalSkillSources'
+  | 'addExternalSkillSource'
+  | 'setExternalSkillSourceEnabled'
+  | 'removeExternalSkillSource'
+  | 'rescanExternalSkillSources'
+  | 'pickExternalSkillSourceFolder'
+
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
-  bots: Omit<
-    BotsApi,
-    'attachCliTerminal' | 'detachCliTerminal' | 'writeCliTerminal' | 'resizeCliTerminal' | 'newConversation'
-  > &
-    Partial<Pick<BotsApi, 'newConversation'>>
+  bots: Omit<BotsApi, OptionalRemoteBotsApiMethods> & Partial<Pick<BotsApi, OptionalRemoteBotsApiMethods>>
   getBotHomeDir?: (botId: string) => string | null
   getTimezone?: () => string
   mcp?: Pick<McpApi, 'list'>
@@ -754,6 +784,9 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           botId: payload.botId,
           items: payload.items,
         })
+      }),
+      options.eventBus.subscribe('bot.skillLibrary', (payload) => {
+        broadcastSse('bots:skill-library', payload)
       }),
       options.eventBus.subscribe('bot.pins', (payload) => {
         broadcastSse('bots:pins', {
@@ -1557,6 +1590,427 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
       }
       sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH, DELETE' })
       return
+    }
+
+    // 5b. Profile Skill Library & External Sources: /api/skill-library[/...]
+    const allSegments = pathname.split('/').filter(Boolean)
+    if (allSegments[0] === 'api' && allSegments[1] === 'skill-library') {
+      const SKILL_LIB_UPLOAD_SCOPE = '__skill_library__'
+
+      // GET /api/skill-library
+      if (allSegments.length === 2) {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        if (!options.bots.listSkillLibrary) {
+          throw new HttpError(501, 'Skill Library is unavailable.')
+        }
+        const rawKind = searchParams.get('kind')
+        const kind =
+          rawKind === 'managed' || rawKind === 'external' || rawKind === 'all' ? rawKind : undefined
+        const query = searchParams.get('query') ?? undefined
+        const sourceId = searchParams.get('sourceId') ?? undefined
+        const raw = await options.bots.listSkillLibrary({
+          ...(kind ? { kind } : {}),
+          ...(query?.trim() ? { query } : {}),
+          ...(sourceId?.trim() ? { sourceId } : {}),
+        })
+        const sanitized: RemoteWebSkillLibraryListResponse = {
+          managed: raw.managed,
+          external: raw.external.map(sanitizeExternalSkillForRemoteWeb),
+          sources: raw.sources.map(sanitizeExternalSourceForRemoteWeb),
+          ...(raw.degraded ? { degraded: true, degradedMessage: raw.degradedMessage ?? null } : {}),
+        }
+        sendJson(res, 200, sanitized, responseHeaders)
+        return
+      }
+
+      // POST /api/skill-library/uploads
+      if (allSegments.length === 3 && allSegments[2] === 'uploads') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        pruneExpiredUploads()
+        let sessionUploadCount = 0
+        for (const entry of stagedUploads.values()) {
+          if (entry.sessionId === session.id) sessionUploadCount++
+        }
+        if (sessionUploadCount >= MAX_STAGED_UPLOADS_PER_SESSION) {
+          throw new HttpError(429, 'Too many pending uploaded files. Save or remove pending files first.')
+        }
+        const rawFilenameHeader = firstHeaderValue(req.headers['x-filename']) || searchParams.get('filename') || 'file'
+        let decodedFilename = rawFilenameHeader
+        try {
+          decodedFilename = decodeURIComponent(rawFilenameHeader)
+        } catch {
+          decodedFilename = rawFilenameHeader
+        }
+        const safeFilename = sanitizeAttachmentFilename(decodedFilename)
+        const declaredContentType = firstHeaderValue(req.headers['content-type']).split(';')[0]?.trim() ?? ''
+        const mimeType =
+          declaredContentType && declaredContentType !== 'application/octet-stream'
+            ? declaredContentType
+            : inferMimeTypeFromName(safeFilename)
+        const kind = classifyAttachmentKind(mimeType, safeFilename)
+        const contentLengthHeader = firstHeaderValue(req.headers['content-length'])
+        if (contentLengthHeader) {
+          const declared = Number(contentLengthHeader)
+          if (Number.isFinite(declared) && declared > REMOTE_WEB_MAX_UPLOAD_BYTES) {
+            throw new HttpError(413, 'Uploaded file exceeds the 50 MB size limit.')
+          }
+        }
+        const uploadId = randomUUID()
+        const dirPath = path.join(stagingRootDir(), uploadId)
+        const filePath = path.join(dirPath, safeFilename)
+        await fs.mkdir(dirPath, { recursive: true, mode: 0o700 })
+        let sizeBytes = 0
+        const writeStream = createWriteStream(filePath, { mode: 0o600 })
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false
+            const fail = (err: Error) => {
+              if (settled) return
+              settled = true
+              writeStream.destroy()
+              reject(err)
+            }
+            writeStream.on('error', fail)
+            writeStream.on('finish', () => {
+              if (!settled) {
+                settled = true
+                resolve()
+              }
+            })
+            req.on('aborted', () => fail(new HttpError(400, 'Upload aborted.')))
+            req.on('error', fail)
+            req.on('data', (chunk: Buffer | string) => {
+              const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+              sizeBytes += buf.byteLength
+              if (sizeBytes > REMOTE_WEB_MAX_UPLOAD_BYTES) {
+                fail(new HttpError(413, 'Uploaded file exceeds the 50 MB size limit.'))
+                return
+              }
+              if (!writeStream.write(buf)) {
+                req.pause()
+                writeStream.once('drain', () => req.resume())
+              }
+            })
+            req.on('end', () => {
+              if (!settled) writeStream.end()
+            })
+          })
+        } catch (error) {
+          await fs.rm(dirPath, { recursive: true, force: true }).catch(() => undefined)
+          throw error
+        }
+        stagedUploads.set(uploadId, {
+          uploadId,
+          sessionId: session.id,
+          botId: SKILL_LIB_UPLOAD_SCOPE,
+          name: safeFilename,
+          mimeType,
+          sizeBytes,
+          kind,
+          dirPath,
+          filePath,
+          createdAt: now(),
+        })
+        const payload: RemoteWebUploadedAttachment = {
+          uploadId,
+          name: safeFilename,
+          mimeType,
+          sizeBytes,
+          kind,
+        }
+        sendJson(res, 201, payload, responseHeaders)
+        return
+      }
+
+      // DELETE /api/skill-library/uploads/:uploadId
+      if (allSegments.length === 4 && allSegments[2] === 'uploads') {
+        if (method !== 'DELETE') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+          return
+        }
+        const uploadId = allSegments[3]
+        const entry = stagedUploads.get(uploadId)
+        if (entry && entry.sessionId === session.id && entry.botId === SKILL_LIB_UPLOAD_SCOPE) {
+          await removeStagedUpload(uploadId)
+        }
+        sendJson(res, 200, { ok: true }, responseHeaders)
+        return
+      }
+
+      // POST /api/skill-library/skills
+      if (allSegments.length === 3 && allSegments[2] === 'skills') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        if (!options.bots.saveLibrarySkill) throw new HttpError(501, 'Skill Library is unavailable.')
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+        const id =
+          body.id !== undefined && body.id !== null
+            ? Number.isInteger(body.id) && (body.id as number) > 0
+              ? (body.id as number)
+              : (() => {
+                  throw new HttpError(400, 'Invalid skill ID.')
+                })()
+            : undefined
+        const name = typeof body.name === 'string' ? body.name : ''
+        const rawDescription = typeof body.description === 'string' ? body.description : ''
+        const content = typeof body.content === 'string' ? body.content : ''
+        const descResult = validateSkillDescription(rawDescription)
+        const validationErr =
+          skillNameError(name) ?? (descResult.ok ? undefined : descResult.error) ?? skillContentError(content)
+        if (validationErr || !descResult.ok) {
+          throw new HttpError(400, validationErr ?? 'Skill description is required.')
+        }
+        const includeInAllBots =
+          typeof body.includeInAllBots === 'boolean' ? body.includeInAllBots : undefined
+        const addUploadIds = Array.isArray(body.addUploadIds)
+          ? body.addUploadIds.filter((item): item is string => typeof item === 'string')
+          : []
+        const removeAttachmentIds = Array.isArray(body.removeAttachmentIds)
+          ? body.removeAttachmentIds.filter((item): item is string => typeof item === 'string')
+          : []
+        const staged =
+          addUploadIds.length > 0 ? consumeStagedUploads(session.id, SKILL_LIB_UPLOAD_SCOPE, addUploadIds) : null
+        try {
+          const result = await options.bots.saveLibrarySkill({
+            ...(id !== undefined ? { id } : {}),
+            name: name.trim(),
+            description: descResult.description,
+            content: content.trim(),
+            ...(includeInAllBots !== undefined ? { includeInAllBots } : {}),
+            ...(staged ? { addAttachments: staged.attachments } : {}),
+            ...(removeAttachmentIds.length > 0 ? { removeAttachmentIds } : {}),
+          })
+          sendJson(res, 200, result, responseHeaders)
+        } finally {
+          await staged?.cleanup()
+        }
+        return
+      }
+
+      // GET /api/skill-library/skills/:id/delete-impact
+      if (allSegments.length === 5 && allSegments[2] === 'skills' && allSegments[4] === 'delete-impact') {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        if (!options.bots.getLibrarySkillDeleteImpact) throw new HttpError(501, 'Skill Library is unavailable.')
+        const skillId = Number(allSegments[3])
+        if (!Number.isInteger(skillId) || skillId <= 0) throw new HttpError(400, 'Invalid library skill ID.')
+        const impact = await options.bots.getLibrarySkillDeleteImpact(skillId)
+        if (!impact) throw new HttpError(404, 'Library skill not found.')
+        sendJson(res, 200, impact, responseHeaders)
+        return
+      }
+
+      // DELETE /api/skill-library/skills/:id
+      if (allSegments.length === 4 && allSegments[2] === 'skills') {
+        if (method !== 'DELETE') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+          return
+        }
+        if (!options.bots.deleteLibrarySkill) throw new HttpError(501, 'Skill Library is unavailable.')
+        const skillId = Number(allSegments[3])
+        if (!Number.isInteger(skillId) || skillId <= 0) throw new HttpError(400, 'Invalid library skill ID.')
+        const deleted = await options.bots.deleteLibrarySkill(skillId)
+        sendJson(res, 200, deleted, responseHeaders)
+        return
+      }
+
+      // GET /api/skill-library/skills/:source/:id
+      if (allSegments.length === 5 && allSegments[2] === 'skills') {
+        if (method !== 'GET') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+          return
+        }
+        if (!options.bots.getLibrarySkillDetail) throw new HttpError(501, 'Skill Library is unavailable.')
+        const src = allSegments[3]
+        if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
+        const skillId = decodeURIComponent(allSegments[4])
+        const detail = await options.bots.getLibrarySkillDetail({ source: src, id: skillId })
+        if (!detail) throw new HttpError(404, 'Skill not found.')
+        const sanitized: RemoteWebSkillLibraryDetailResponse =
+          detail.source === 'library'
+            ? {
+                source: 'library',
+                skill: detail.skill,
+                attachments: detail.attachments.map(sanitizeLibraryAttachmentForRemoteWeb),
+                bots: detail.bots,
+              }
+            : {
+                source: 'external',
+                skill: sanitizeExternalSkillForRemoteWeb(detail.skill),
+                content: detail.content,
+                files: detail.files,
+                scripts: detail.scripts,
+                sourceInfo: sanitizeExternalSourceForRemoteWeb(detail.sourceInfo),
+                bots: detail.bots,
+              }
+        sendJson(res, 200, sanitized, responseHeaders)
+        return
+      }
+
+      // POST /api/skill-library/skills/:source/:id/include-all
+      if (allSegments.length === 6 && allSegments[2] === 'skills' && allSegments[5] === 'include-all') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        if (!options.bots.setLibrarySkillIncludeInAllBots) throw new HttpError(501, 'Skill Library is unavailable.')
+        const src = allSegments[3]
+        if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
+        const skillId = decodeURIComponent(allSegments[4])
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+        if (!isPlainObject(body) || typeof body.includeInAllBots !== 'boolean') {
+          throw new HttpError(400, 'includeInAllBots (boolean) is required.')
+        }
+        const resInclude = await options.bots.setLibrarySkillIncludeInAllBots(
+          { source: src, id: skillId },
+          body.includeInAllBots,
+        )
+        sendJson(res, 200, resInclude, responseHeaders)
+        return
+      }
+
+      // GET /api/skill-library/attachments/:attachmentId/content
+      if (allSegments.length === 5 && allSegments[2] === 'attachments' && allSegments[4] === 'content') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD' })
+          return
+        }
+        if (!options.bots.listSkillLibrary || !options.bots.getLibrarySkillDetail) {
+          throw new HttpError(501, 'Skill Library is unavailable.')
+        }
+        const attachmentId = decodeURIComponent(allSegments[3])
+        if (!attachmentId || attachmentId.includes('/') || attachmentId.includes('\\') || attachmentId.includes('..')) {
+          throw new HttpError(400, 'Invalid attachment ID.')
+        }
+        const libList = await options.bots.listSkillLibrary({ kind: 'managed' })
+        let foundAtt:
+          | {
+              id: string
+              storedPath: string
+              thumbnailPath?: string | null
+              originalName: string
+              mimeType: string
+              kind: string
+            }
+          | null = null
+        for (const m of libList.managed) {
+          const det = await options.bots.getLibrarySkillDetail({ source: 'library', id: String(m.id) })
+          if (det && det.source === 'library') {
+            const hit = det.attachments.find((a) => a.id === attachmentId)
+            if (hit) {
+              foundAtt = hit
+              break
+            }
+          }
+        }
+        if (!foundAtt) throw new HttpError(404, 'Library attachment not found.')
+        const expectedDir = await fs.realpath(profileSkillAttachmentsDir(options.dataDir())).catch(() => null)
+        const wantThumb = searchParams.get('thumbnail') === '1' || searchParams.get('thumbnail') === 'true'
+        const candidatePath = wantThumb && foundAtt.thumbnailPath ? foundAtt.thumbnailPath : foundAtt.storedPath
+        const realTarget = await fs.realpath(candidatePath).catch(() => null)
+        if (!realTarget || !expectedDir || !isInsideRealDir(expectedDir, realTarget)) {
+          throw new HttpError(403, 'Attachment path is not permitted.')
+        }
+        const stat = await fs.stat(realTarget).catch(() => null)
+        if (!stat || !stat.isFile()) throw new HttpError(404, 'Attachment file not found.')
+        const forceDownload = searchParams.get('download') === '1' || searchParams.get('download') === 'true'
+        const normalizedMime = (foundAtt.mimeType || inferMimeTypeFromName(foundAtt.originalName))
+          .trim()
+          .toLowerCase()
+          .split(';')[0] ?? 'application/octet-stream'
+        const canInline = !forceDownload && SAFE_INLINE_IMAGE_MIMES.has(normalizedMime)
+        const safeContentType = canInline
+          ? normalizedMime
+          : DANGEROUS_DOWNLOAD_MIMES.has(normalizedMime)
+            ? 'application/octet-stream'
+            : normalizedMime || 'application/octet-stream'
+        const downloadHeaders: Record<string, string | string[]> = {
+          ...responseHeaders,
+          'Content-Type': safeContentType,
+          'Content-Length': String(stat.size),
+          'Content-Disposition': formatContentDisposition(canInline ? 'inline' : 'attachment', foundAtt.originalName),
+          'Cache-Control': 'private, no-store',
+          'Content-Security-Policy': 'sandbox',
+        }
+        res.writeHead(200, securityHeaders(downloadHeaders))
+        if (method === 'HEAD') {
+          res.end()
+          return
+        }
+        const stream = createReadStream(realTarget)
+        stream.on('error', () => {
+          if (!res.headersSent) sendText(res, 500, 'Failed to read attachment.')
+          else res.destroy()
+        })
+        stream.pipe(res)
+        return
+      }
+
+      // External skill sources: /api/skill-library/sources[/rescan | /:sourceId | /:sourceId/enabled]
+      if (allSegments[2] === 'sources') {
+        if (allSegments.length === 3) {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          if (!options.bots.listExternalSkillSources) throw new HttpError(501, 'Skill Library is unavailable.')
+          const sources = await options.bots.listExternalSkillSources()
+          sendJson(res, 200, { sources: sources.map(sanitizeExternalSourceForRemoteWeb) }, responseHeaders)
+          return
+        }
+        if (allSegments.length === 4 && allSegments[3] === 'rescan') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.rescanExternalSkillSources) throw new HttpError(501, 'Skill Library is unavailable.')
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES).catch(() => ({}))
+          const sourceId =
+            isPlainObject(body) && typeof body.sourceId === 'string' && body.sourceId.trim()
+              ? body.sourceId.trim()
+              : undefined
+          const resScan = await options.bots.rescanExternalSkillSources(sourceId)
+          sendJson(res, 200, resScan, responseHeaders)
+          return
+        }
+        if (allSegments.length === 5 && allSegments[4] === 'enabled') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.setExternalSkillSourceEnabled) throw new HttpError(501, 'Skill Library is unavailable.')
+          const sourceId = decodeURIComponent(allSegments[3])
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+          if (!isPlainObject(body) || typeof body.enabled !== 'boolean') {
+            throw new HttpError(400, 'enabled (boolean) is required.')
+          }
+          const updated = await options.bots.setExternalSkillSourceEnabled(sourceId, body.enabled)
+          sendJson(res, 200, { source: sanitizeExternalSourceForRemoteWeb(updated) }, responseHeaders)
+          return
+        }
+        if (allSegments.length === 4) {
+          if (method !== 'DELETE') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+            return
+          }
+          if (!options.bots.removeExternalSkillSource) throw new HttpError(501, 'Skill Library is unavailable.')
+          const sourceId = decodeURIComponent(allSegments[3])
+          const removed = await options.bots.removeExternalSkillSource(sourceId)
+          sendJson(res, 200, { removed }, responseHeaders)
+          return
+        }
+      }
     }
 
     // 6. Per-bot routes: /api/bots/:botId[/...]
@@ -2405,6 +2859,90 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           sendJson(res, 200, { deleted }, responseHeaders)
           return
         }
+
+        // POST /api/bots/:botId/knowledge/:knowledgeId/copy-to-library
+        if (segments.length === 6 && segments[5] === 'copy-to-library') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.copyBotSkillToLibrary) throw new HttpError(501, 'Skill Library is unavailable.')
+          const knowledgeId = Number(segments[4])
+          if (!Number.isInteger(knowledgeId) || knowledgeId <= 0) {
+            throw new HttpError(400, 'Invalid knowledge ID.')
+          }
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES).catch(() => ({}))
+          const customName =
+            isPlainObject(body) && typeof body.name === 'string' && body.name.trim()
+              ? body.name.trim()
+              : undefined
+          const copied = await options.bots.copyBotSkillToLibrary(
+            botId,
+            knowledgeId,
+            customName ? { name: customName } : undefined,
+          )
+          sendJson(res, 200, copied, responseHeaders)
+          return
+        }
+      }
+
+      // Per-bot Skill Library inclusions: /api/bots/:botId/skill-inclusions[/:source/:id]
+      if (sub === 'skill-inclusions') {
+        if (segments.length === 4) {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' })
+            return
+          }
+          if (!options.bots.listBotSkillInclusions) throw new HttpError(501, 'Skill Library is unavailable.')
+          const items = await options.bots.listBotSkillInclusions(botId)
+          sendJson(res, 200, { items }, responseHeaders)
+          return
+        }
+        if (segments.length === 6) {
+          if (method !== 'PUT') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PUT' })
+            return
+          }
+          if (!options.bots.setBotSkillInclusion) throw new HttpError(501, 'Skill Library is unavailable.')
+          const src = segments[4]
+          if (!isValidSharedSkillSourceKind(src)) throw new HttpError(400, 'Invalid skill source.')
+          const refId = decodeURIComponent(segments[5])
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+          if (!isPlainObject(body) || !isValidBotSkillInclusionMode(body.mode)) {
+            throw new HttpError(400, 'mode must be "inherit", "include", or "exclude".')
+          }
+          const items = await options.bots.setBotSkillInclusion(
+            botId,
+            { source: src as SharedSkillSourceKind, id: refId },
+            body.mode,
+          )
+          sendJson(res, 200, { items }, responseHeaders)
+          return
+        }
+      }
+
+      // POST /api/bots/:botId/skill-library/:librarySkillId/duplicate
+      if (sub === 'skill-library' && segments.length === 6 && segments[5] === 'duplicate') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+          return
+        }
+        if (!options.bots.duplicateLibrarySkillToBot) throw new HttpError(501, 'Skill Library is unavailable.')
+        const librarySkillId = Number(segments[4])
+        if (!Number.isInteger(librarySkillId) || librarySkillId <= 0) {
+          throw new HttpError(400, 'Invalid library skill ID.')
+        }
+        const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES).catch(() => ({}))
+        const name =
+          isPlainObject(body) && typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined
+        const unlinkLibrary =
+          isPlainObject(body) && typeof body.unlinkLibrary === 'boolean' ? body.unlinkLibrary : undefined
+        const duplicated = await options.bots.duplicateLibrarySkillToBot(botId, librarySkillId, {
+          ...(name ? { name } : {}),
+          ...(unlinkLibrary !== undefined ? { unlinkLibrary } : {}),
+        })
+        sendJson(res, 200, duplicated, responseHeaders)
+        return
       }
 
       // Pins: /api/bots/:botId/pins

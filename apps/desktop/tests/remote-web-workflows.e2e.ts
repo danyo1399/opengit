@@ -8,11 +8,10 @@ import { openOpengitDb } from '../src/main/db/opengitDb'
 import { createEventBus } from '../src/main/events'
 import { createJobsService } from '../src/main/jobs'
 import { createQueuesService } from '../src/main/queues'
-import { createRemoteWebServer } from '../src/main/remoteWebServer'
+import { createRemoteWebServer, type CreateRemoteWebServerOptions } from '../src/main/remoteWebServer'
 import { createAssignIssueToAgentSeed } from '../src/main/systemWorkflows'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { createWorkflowsService } from '../src/main/workflows'
-import type { BotsApi } from '../src/shared/api'
 import type { AgentModelInfo, AgentTranscript } from '../src/shared/agentChat'
 import type { BotDetail, BotSummary } from '../src/shared/bots'
 
@@ -186,7 +185,7 @@ async function setupRemoteWebWorkflowsHarness() {
     },
   })
 
-  const stubBots: BotsApi = {
+  const stubBots: CreateRemoteWebServerOptions['bots'] = {
     list: async () => ({
       bots: [opsSummary, otherSummary],
       groups: [],

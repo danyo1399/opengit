@@ -260,6 +260,12 @@ import {
   type BotToolPolicyBlock,
 } from './botToolRegistry'
 import { registerRetrievalBotTools } from './botTools'
+import {
+  checkBotLocalSkillNameCollision,
+  listEffectiveSkillsForAgentsMd,
+  resolveEffectiveSkillsForBot,
+} from './effectiveSkills'
+import { createSkillLibraryService, type SkillLibraryService } from './skillLibraryService'
 import { registerSkillScriptBotTools } from './botSkillScripts'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
 import {
@@ -531,6 +537,14 @@ export interface CreateBotsApiOptions {
     event: K,
     payload: AppEvents[K],
   ) => void
+  /** Optional broadcaster override for `bots:skill-library` events in unit tests outside Electron. */
+  emitSkillLibraryEvent?: (payload: AppEvents['bots:skill-library']) => void
+  /** Optional override for the default `~/.agents/skills` external skill source folder (used in tests). */
+  defaultExternalSkillsDir?: string | null
+  /** Optional toggle for external skill source filesystem watching (defaults to true). */
+  enableExternalSkillWatching?: boolean
+  /** Optional debounce delay in ms for external skill source filesystem watching. */
+  externalSkillWatcherDebounceMs?: number
   /** Optional broadcaster override for hidden CLI bot terminal events in unit tests. */
   emitCliTerminalEvent?: <K extends 'bots:cli-terminal-data' | 'bots:cli-terminal-state'>(
     event: K,
@@ -736,6 +750,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:list'
       | 'bots:attachments'
       | 'bots:knowledge'
+      | 'bots:skill-library'
       | 'bots:pins'
       | 'bots:metrics',
   >(
@@ -759,11 +774,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         options.eventBus.publish('bot.attachments', payload as AppEvents['bots:attachments'])
       } else if (event === 'bots:knowledge') {
         options.eventBus.publish('bot.knowledge', payload as AppEvents['bots:knowledge'])
+      } else if (event === 'bots:skill-library') {
+        options.eventBus.publish('bot.skillLibrary', payload as AppEvents['bots:skill-library'])
       } else if (event === 'bots:pins') {
         options.eventBus.publish('bot.pins', payload as AppEvents['bots:pins'])
       } else if (event === 'bots:metrics') {
         options.eventBus.publish('bot.metrics', payload as AppEvents['bots:metrics'])
       }
+    }
+    if (event === 'bots:skill-library') {
+      if (options.emitSkillLibraryEvent) {
+        options.emitSkillLibraryEvent(payload as AppEvents['bots:skill-library'])
+      } else if (!options.eventBus && !options.emitEvent) {
+        broadcast(event, payload)
+      }
+      return
     }
     if (event === 'bots:cli-terminal-data' || event === 'bots:cli-terminal-state') {
       if (options.emitCliTerminalEvent) {
@@ -792,6 +817,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       | 'bots:list'
       | 'bots:attachments'
       | 'bots:knowledge'
+      | 'bots:skill-library'
       | 'bots:pins'
       | 'bots:metrics',
   >(
@@ -1476,6 +1502,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             botId,
             botName,
             action: extracted.action,
+            skillSource: extracted.skillSource,
+            skillRefId: extracted.skillRefId,
+            sourceId: extracted.sourceId,
+            sourceLabel: extracted.sourceLabel,
+            relativePath: extracted.relativePath,
+            inclusionOrigin: extracted.inclusionOrigin,
             skillId: extracted.skillId,
             skillName: extracted.skillName,
             targetKey: extracted.targetKey,
@@ -1812,7 +1844,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
     const section = resolveBotSectionName(record, store)
     const rules = store.listKnowledgeForAgentsMd(record.id)
-    const skills = store.listSkillsForAgentsMd(record.id)
+    const skills = listEffectiveSkillsForAgentsMd(store, record.id)
     return renderBotAgentsMd({
       id: record.id,
       name: overrides?.name ?? record.name,
@@ -8150,10 +8182,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const rawEffort = activeLive?.handle.reasoningEffort ?? record.reasoningEffort ?? defaultReasoningEffort()
     const reasoningEffort = clampReasoningEffort(rawEffort, modelReasoningLevels(model))
     const rawCounts = store.getBotDetailCounts(botId)
+    const includedSharedSkillCount = resolveEffectiveSkillsForBot(store, botId).effective.filter(
+      (s) => s.source !== 'local',
+    ).length
     const workflowsSvc = options.getWorkflowsService?.()
-    const counts = workflowsSvc
-      ? { ...rawCounts, workflows: workflowsSvc.countByOwner(botId) }
-      : rawCounts
+    const counts = {
+      ...rawCounts,
+      knowledge: rawCounts.knowledge + includedSharedSkillCount,
+      ...(workflowsSvc ? { workflows: workflowsSvc.countByOwner(botId) } : {}),
+    }
     const latestPin = counts.pins > 0 ? (store.listPinnedMessages(botId, { limit: 1 })[0] ?? null) : null
     const { referencedAttachments, referencedPins } = resolvePageReferences(
       botId,
@@ -9978,6 +10015,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const botRecord = store.getBot(botId)
       if (!botRecord) throw new Error('That bot no longer exists.')
+      const collision = checkBotLocalSkillNameCollision(store, botId, input.name)
+      if (!collision.ok) {
+        throw new Error(collision.error)
+      }
       const startedAt = now()
       const isEdit = input.id !== undefined
       const result = store.upsertSkillWithAttachments(botId, {
@@ -10129,6 +10170,27 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       await syncBotAgentsMd(botRecord, store)
       return true
     },
+
+    listSkillLibrary: (opts) => skillLibraryService.listSkillLibrary(opts),
+    getLibrarySkillDetail: (ref) => skillLibraryService.getLibrarySkillDetail(ref),
+    saveLibrarySkill: (input) => skillLibraryService.saveLibrarySkill(input),
+    setLibrarySkillIncludeInAllBots: (ref, includeInAllBots) =>
+      skillLibraryService.setLibrarySkillIncludeInAllBots(ref, includeInAllBots),
+    getLibrarySkillDeleteImpact: (skillId) => skillLibraryService.getLibrarySkillDeleteImpact(skillId),
+    deleteLibrarySkill: (skillId) => skillLibraryService.deleteLibrarySkill(skillId),
+    listBotSkillInclusions: (botId) => skillLibraryService.listBotSkillInclusions(botId),
+    setBotSkillInclusion: (botId, ref, mode) => skillLibraryService.setBotSkillInclusion(botId, ref, mode),
+    copyBotSkillToLibrary: (botId, knowledgeId, opts) =>
+      skillLibraryService.copyBotSkillToLibrary(botId, knowledgeId, opts),
+    duplicateLibrarySkillToBot: (botId, librarySkillId, opts) =>
+      skillLibraryService.duplicateLibrarySkillToBot(botId, librarySkillId, opts),
+    listExternalSkillSources: () => skillLibraryService.listExternalSkillSources(),
+    addExternalSkillSource: (input) => skillLibraryService.addExternalSkillSource(input),
+    setExternalSkillSourceEnabled: (sourceId, enabled) =>
+      skillLibraryService.setExternalSkillSourceEnabled(sourceId, enabled),
+    removeExternalSkillSource: (sourceId) => skillLibraryService.removeExternalSkillSource(sourceId),
+    rescanExternalSkillSources: (sourceId) => skillLibraryService.rescanExternalSkillSources(sourceId),
+    pickExternalSkillSourceFolder: () => skillLibraryService.pickExternalSkillSourceFolder(),
 
     async listPinnedMessages(botId: string) {
       const store = ensureDb()
@@ -10766,9 +10828,61 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     inboxQueues.start()
   }
 
-  const startupRefresh = refreshAllAgentsMd().catch((error: unknown) => {
-    log.warn('startup AGENTS.md refresh failed', { error })
+  const skillLibraryService: SkillLibraryService = createSkillLibraryService({
+    dataDir: options.dataDir,
+    botHomeDir,
+    ensureDb,
+    tryEnsureDb,
+    getDegradedInfo: () => (degradedState ? degradedInfoOf(degradedState) : null),
+    now,
+    platform: runtimePlatform,
+    defaultExternalSkillsDir: options.defaultExternalSkillsDir,
+    enableWatching: options.enableExternalSkillWatching,
+    watcherDebounceMs: options.externalSkillWatcherDebounceMs,
+    extractorBinary: options.extractorBinary,
+    extractorTimeoutMs: options.extractorTimeoutMs,
+    thumbnailGenerator: options.thumbnailGenerator,
+    refreshBotsAgentsMd: async (botIds) => {
+      if (closed || !db || botIds.length === 0) return
+      const store = db
+      for (const botId of botIds) {
+        if (closed || !db || deletingBots.has(botId)) continue
+        const rec = store.getBot(botId)
+        if (rec) await syncBotAgentsMd(rec, store)
+      }
+    },
+    broadcastKnowledge,
+    broadcastAttachments,
+    broadcastSkillLibrary: (event) => {
+      if (closed) return
+      emitAppEvent('bots:skill-library', event)
+    },
+    recordActivity,
+    trackBackgroundTask: (promise, scopeKey) => {
+      trackBackgroundTask(promise, scopeKey)
+    },
+    onBotAttachmentAdded: (botId, attRecord) => {
+      if (attRecord.kind === 'image') {
+        const target = resolvedLive.get(botId)
+        const prepareImage = target?.handle.prepareImageForModel
+          ? (filePath: string) => target.handle.prepareImageForModel!(filePath)
+          : undefined
+        runBackgroundImageDescriptions(botId, [attRecord.id], target?.handle.model ?? null, prepareImage)
+      } else {
+        runBackgroundExtraction(botId, attRecord)
+      }
+    },
   })
+
+  const startupRefresh = skillLibraryService
+    .startupInit()
+    .catch((error: unknown) => {
+      log.warn('startup skill library init failed', { error })
+    })
+    .then(() => refreshAllAgentsMd())
+    .catch((error: unknown) => {
+      log.warn('startup AGENTS.md refresh failed', { error })
+    })
 
   return {
     api,
@@ -10806,6 +10920,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return handleBotMediaRequest(request, {
         getDb: () => tryEnsureDb(),
         getHomeDir: (botId) => botHomeDir(botId),
+        getDataDir: () => options.dataDir(),
         mediaRegistry,
         thumbnailGenerator: options.thumbnailGenerator,
         onThumbnailGenerated: (botId) => broadcastAttachments(botId),
@@ -10917,6 +11032,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botEventCoalescer.flush()
       botEventCoalescer.clearAll()
       closed = true
+      skillLibraryService.close()
       if (metricsPruneTimer !== null) {
         clearInterval(metricsPruneTimer)
         metricsPruneTimer = null

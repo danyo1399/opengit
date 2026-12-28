@@ -435,7 +435,29 @@ export function BotsDashboardSkillsTab({
                           {row.skillId !== null ? ` (#${row.skillId})` : ''}
                         </span>
                         <div className="og-bdash__badge-row">
+                          {row.skillSource === 'library' ? (
+                            <span className="og-bdash__badge og-bdash__badge--info" data-testid="skill-badge-source-library">
+                              Library
+                            </span>
+                          ) : row.skillSource === 'external' ? (
+                            <span
+                              className="og-bdash__badge og-bdash__badge--info"
+                              data-testid="skill-badge-source-external"
+                              title={row.relativePath ? `${row.sourceLabel ?? 'External'}/${row.relativePath}` : undefined}
+                            >
+                              External{row.sourceLabel ? ` · ${row.sourceLabel}` : ''}
+                            </span>
+                          ) : (
+                            <span className="og-bdash__badge" data-testid="skill-badge-source-local">
+                              Local
+                            </span>
+                          )}
                           {row.botName && <span className="og-bdash__badge">{row.botName}</span>}
+                          {row.missing && (
+                            <span className="og-bdash__badge og-bdash__badge--warn" data-testid="skill-badge-missing">
+                              Missing
+                            </span>
+                          )}
                           {row.deleted && (
                             <span className="og-bdash__badge og-bdash__badge--warn" data-testid="skill-badge-deleted">
                               Deleted
@@ -548,7 +570,19 @@ export function BotsDashboardSkillsTab({
                     data-target-key={row.targetKey}
                     data-testid="bots-dashboard-unresolved-skill-row"
                   >
-                    <td className="mono">{row.targetLabel}</td>
+                    <td className="mono">
+                      <span>{row.targetLabel}</span>
+                      {row.skillSource === 'library' && (
+                        <span className="og-bdash__badge og-bdash__badge--info" data-testid="unresolved-badge-library">
+                          {' '}Library
+                        </span>
+                      )}
+                      {row.skillSource === 'external' && (
+                        <span className="og-bdash__badge og-bdash__badge--info" data-testid="unresolved-badge-external">
+                          {' '}External
+                        </span>
+                      )}
+                    </td>
                     <td className="og-bdash__num">{row.missCount}</td>
                     <td className="og-bdash__num">{row.uniqueBots}</td>
                     <td title={fullDateTime(row.lastMissedAt)}>{relativeTime(row.lastMissedAt)}</td>

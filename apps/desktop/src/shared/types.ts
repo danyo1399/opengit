@@ -52,6 +52,7 @@ import type {
 } from './remoteWeb'
 import type { BotRoutineFailureNotification, BotRoutinesChangedPayload } from './routines'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
+import type { SkillLibraryChangedEvent } from './skillLibrary'
 
 export type {
   RemoteWebPushDevicesListResult,
@@ -1233,6 +1234,8 @@ export interface AppEvents {
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
   /** A bot's saved knowledge entries (rules or skills) changed (added, updated, pruned, or removed). */
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
+  /** Profile Skill Library, inclusions, or external skill sources changed. */
+  'bots:skill-library': SkillLibraryChangedEvent
   /** A bot's pinned chat messages changed (pinned or unpinned by user or bot). */
   'bots:pins': { botId: string; pins: BotMessagePin[] }
   /** A bot's scheduled routines list or run state changed. */

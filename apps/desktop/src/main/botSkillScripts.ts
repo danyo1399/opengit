@@ -22,14 +22,28 @@ import {
   BOT_SKILL_SCRIPT_MAX_OUTPUT_BYTES,
   BOT_SKILL_SCRIPT_MAX_TIMEOUT_MS,
   BOT_SKILL_SCRIPT_MIN_TIMEOUT_MS,
+  EXTERNAL_SKILL_IGNORED_DIR_NAMES,
+  EXTERNAL_SKILL_MAX_DEPTH,
+  EXTERNAL_SKILL_MAX_FILES,
+  EXTERNAL_SKILL_MAX_STAGE_TOTAL_BYTES,
   detectSkillScriptRuntime,
-  type BotAttachmentRecord,
-  type BotKnowledgeItem,
+  formatLibraryAttachmentHandle,
+  normalizeExternalRelativePath,
+  parseExternalFileHandle,
+  parseLibraryAttachmentHandle,
   type BotSkillScriptRuntime,
+  type ExternalSkillRuntimeKind,
 } from '../shared/bots'
 import { killBackgroundProcessTree, sanitizeCommandOutput } from './botBackgroundJobs'
 import type { BotsDb } from './botsDb'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
+import { resolveSingleEffectiveSkill } from './effectiveSkills'
+import {
+  extractShebangLine,
+  inspectBinaryMagic,
+  isRealPathInsideRoot,
+  resolveContainedExternalFile,
+} from './externalSkillSources'
 import { redact } from './logFile'
 
 export const BOT_SKILL_SCRIPT_TOOL_NAMES = ['run_skill_script'] as const
@@ -455,80 +469,46 @@ function asRecord(args: unknown): Record<string, unknown> {
   return args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
 }
 
-function resolveSkillLookup(
-  db: BotsDb,
-  botId: string,
-  rawSkill: unknown,
-): { ok: true; skill: BotKnowledgeItem } | { ok: false; error: string; ambiguous?: boolean } {
-  if (typeof rawSkill === 'number') {
-    if (!Number.isInteger(rawSkill) || rawSkill <= 0) {
-      return { ok: false, error: 'Invalid skill: provide a valid skill slug name or positive integer id.' }
-    }
-    const byId = db.getKnowledge(botId, { id: rawSkill, kind: 'skill', touch: true })
-    if (!byId) {
-      return { ok: false, error: `Skill #${rawSkill} was not found for this bot.` }
-    }
-    return { ok: true, skill: byId }
-  }
-
-  if (typeof rawSkill !== 'string' || !rawSkill.trim()) {
-    return { ok: false, error: 'Provide a skill slug name or numeric skill id.' }
-  }
-
-  const trimmed = rawSkill.trim()
-  const byName = db.getKnowledge(botId, { name: trimmed, kind: 'skill', touch: false })
-  const numericId = /^\d+$/.test(trimmed) ? Number(trimmed) : null
-  const byId =
-    numericId !== null && Number.isSafeInteger(numericId) && numericId > 0
-      ? db.getKnowledge(botId, { id: numericId, kind: 'skill', touch: false })
-      : null
-
-  if (byName && byId && byName.id !== byId.id) {
-    return {
-      ok: false,
-      ambiguous: true,
-      error: `Ambiguous skill lookup "${trimmed}": matches both skill #${byId.id} ("${byId.name}") and skill "${byName.name}" (#${byName.id}).`,
-    }
-  }
-
-  const matched = byName ?? byId
-  if (!matched) {
-    return { ok: false, error: `Skill "${trimmed}" was not found for this bot.` }
-  }
-  const touched = db.getKnowledge(botId, { id: matched.id, kind: 'skill', touch: true }) ?? matched
-  return { ok: true, skill: touched }
+interface StageableAttachment {
+  id: string
+  /** Optional display/handle id (e.g. `libatt:<id>` for managed library attachments). */
+  handle: string
+  originalName: string
+  storedPath: string
 }
 
-function formatAvailableScriptsHint(attachments: readonly BotAttachmentRecord[]): string {
+function formatAvailableScriptsHint(attachments: readonly StageableAttachment[]): string {
   const scripts = attachments
     .map((att) => ({ att, runtime: detectSkillScriptRuntime(att.originalName) }))
-    .filter((entry): entry is { att: BotAttachmentRecord; runtime: BotSkillScriptRuntime } => entry.runtime !== null)
+    .filter((entry): entry is { att: StageableAttachment; runtime: BotSkillScriptRuntime } => entry.runtime !== null)
   if (scripts.length === 0) {
     return 'This skill has no runnable script attachments.'
   }
   return `Available scripts: ${scripts
-    .map((s) => `${s.att.originalName} (id: ${s.att.id}, runtime: ${s.runtime})`)
+    .map((s) => `${s.att.originalName} (id: ${s.att.handle}, runtime: ${s.runtime})`)
     .join(', ')}.`
 }
 
 function resolveScriptAttachment(
-  skill: BotKnowledgeItem,
-  attachments: readonly BotAttachmentRecord[],
+  skillLabel: string,
+  attachments: readonly StageableAttachment[],
   rawScript: string,
 ):
-  | { ok: true; attachment: BotAttachmentRecord; runtime: BotSkillScriptRuntime }
+  | { ok: true; attachment: StageableAttachment; runtime: BotSkillScriptRuntime }
   | { ok: false; error: string; ambiguous?: boolean } {
   const availableHint = formatAvailableScriptsHint(attachments)
-  const skillLabel = skill.name ? `"${skill.name}" (#${skill.id})` : `#${skill.id}`
+  const parsedLibAttId = parseLibraryAttachmentHandle(rawScript)
 
-  // 1. Exact attachment ID match.
-  const byId = attachments.find((att) => att.id === rawScript)
+  // 1. Exact attachment ID or handle match.
+  const byId = attachments.find(
+    (att) => att.id === rawScript || att.handle === rawScript || (parsedLibAttId !== null && att.id === parsedLibAttId),
+  )
   if (byId) {
     const runtime = detectSkillScriptRuntime(byId.originalName)
     if (!runtime) {
       return {
         ok: false,
-        error: `Attachment "${byId.originalName}" (id: ${byId.id}) in skill ${skillLabel} is not a supported script type. Supported extensions: ${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}. ${availableHint}`,
+        error: `Attachment "${byId.originalName}" (id: ${byId.handle}) in skill ${skillLabel} is not a supported script type. Supported extensions: ${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}. ${availableHint}`,
       }
     }
     return { ok: true, attachment: byId, runtime }
@@ -552,7 +532,7 @@ function resolveScriptAttachment(
       ok: false,
       ambiguous: true,
       error: `Ambiguous script name "${rawScript}" in skill ${skillLabel}: matches ${matches.length} attachments (${matches
-        .map((a) => `${a.originalName} [id: ${a.id}]`)
+        .map((a) => `${a.originalName} [id: ${a.handle}]`)
         .join(', ')}). Specify the attachment id instead. ${availableHint}`,
     }
   }
@@ -562,10 +542,174 @@ function resolveScriptAttachment(
   if (!runtime) {
     return {
       ok: false,
-      error: `Attachment "${chosen.originalName}" (id: ${chosen.id}) in skill ${skillLabel} is not a supported script type. Supported extensions: ${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}. ${availableHint}`,
+      error: `Attachment "${chosen.originalName}" (id: ${chosen.handle}) in skill ${skillLabel} is not a supported script type. Supported extensions: ${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}. ${availableHint}`,
     }
   }
   return { ok: true, attachment: chosen, runtime }
+}
+
+/**
+ * Parse a shebang line (`#!/usr/bin/env <cmd> [arg]` or `#!/path/to/<interp> [arg]`)
+ * and resolve its executable without invoking a shell.
+ */
+export function resolveShebangRuntime(
+  shebangLine: string,
+  options: { platform: NodeJS.Platform; env: Record<string, string | undefined>; findExecutable?: (name: string) => string | null },
+): { ok: true; executable: string; prefixArgs: string[]; runtime: ExternalSkillRuntimeKind } | { ok: false; error: string } {
+  const body = shebangLine.replace(/^#!/, '').trim()
+  if (!body) return { ok: false, error: 'runtime unavailable: empty shebang line.' }
+  const parts = body.split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return { ok: false, error: 'runtime unavailable: invalid shebang line.' }
+
+  const findExec =
+    options.findExecutable ?? ((name: string) => searchExecutableOnPath(name, options.env, options.platform))
+
+  const head = parts[0]
+  const baseHead = path.posix.basename(head.replace(/\\/g, '/'))
+  if (baseHead === 'env') {
+    const rest = parts.slice(1)
+    // Skip optional `-S` flag if present
+    const filtered = rest[0] === '-S' ? rest.slice(1) : rest
+    const cmd = filtered[0]
+    if (!cmd) return { ok: false, error: 'runtime unavailable: shebang env missing interpreter name.' }
+    const exe = findExec(cmd)
+    if (!exe) {
+      return {
+        ok: false,
+        error: `runtime unavailable: interpreter "${cmd}" from shebang "${shebangLine}" was not found on PATH.`,
+      }
+    }
+    return { ok: true, executable: exe, prefixArgs: filtered.slice(1), runtime: 'shebang' }
+  }
+
+  if (fileIsExecutable(head, options.platform)) {
+    return { ok: true, executable: head, prefixArgs: parts.slice(1), runtime: 'shebang' }
+  }
+  const onPath = findExec(baseHead)
+  if (onPath) {
+    return { ok: true, executable: onPath, prefixArgs: parts.slice(1), runtime: 'shebang' }
+  }
+  return {
+    ok: false,
+    error: `runtime unavailable: interpreter "${head}" from shebang "${shebangLine}" was not found or is not executable.`,
+  }
+}
+
+/**
+ * Stage an entire external skill folder into `workspaceDir`, preserving nested
+ * directory structure, file contents, and executable modes while rejecting
+ * escaping symlinks, symlink loops, VCS dirs, case-insensitive duplicate paths,
+ * and exceeding bounded count/depth/total-size limits (FR-21, TR-12).
+ */
+async function stageExternalSkillFolder(
+  sourceFolder: string,
+  workspaceDir: string,
+  platform: NodeJS.Platform,
+): Promise<{ ok: true; fileCount: number; totalBytes: number } | { ok: false; error: string }> {
+  let rootReal: string
+  try {
+    rootReal = await fs.realpath(sourceFolder)
+  } catch {
+    return { ok: false, error: 'External skill folder is no longer accessible on disk.' }
+  }
+
+  let fileCount = 0
+  let totalBytes = 0
+  const visitedDirs = new Set<string>([rootReal])
+
+  async function copyDir(srcDir: string, destDir: string, depth: number): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (depth > EXTERNAL_SKILL_MAX_DEPTH) {
+      return {
+        ok: false,
+        error: `Cannot stage external skill folder: directory depth exceeds maximum (${EXTERNAL_SKILL_MAX_DEPTH}).`,
+      }
+    }
+    const entries = await fs.readdir(srcDir, { withFileTypes: true })
+    const seenLower = new Map<string, string>()
+
+    for (const entry of entries) {
+      if (EXTERNAL_SKILL_IGNORED_DIR_NAMES.has(entry.name)) continue
+      const lowerKey = entry.name.toLowerCase()
+      const existing = seenLower.get(lowerKey)
+      if (existing) {
+        return {
+          ok: false,
+          error: `Cannot stage external skill folder: duplicate case-insensitive path "${entry.name}" conflicts with "${existing}".`,
+        }
+      }
+      seenLower.set(lowerKey, entry.name)
+
+      const srcPath = path.join(srcDir, entry.name)
+      const destPath = path.join(destDir, entry.name)
+      if (!isRealPathInsideRoot(workspaceDir, destPath, false)) {
+        return { ok: false, error: `Cannot stage path "${entry.name}": escapes temporary workspace.` }
+      }
+
+      let realPath: string
+      let lstat
+      let targetStat
+      try {
+        lstat = await fs.lstat(srcPath)
+        realPath = await fs.realpath(srcPath)
+        if (!isRealPathInsideRoot(rootReal, realPath, false)) {
+          return {
+            ok: false,
+            error: `Cannot stage external skill folder: symlink "${entry.name}" resolves outside the skill folder and is blocked.`,
+          }
+        }
+        targetStat = await fs.stat(realPath)
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Cannot stage external skill entry "${entry.name}": ${err instanceof Error ? err.message : String(err)}`,
+        }
+      }
+
+      if (targetStat.isDirectory()) {
+        if (visitedDirs.has(realPath)) {
+          return {
+            ok: false,
+            error: `Cannot stage external skill folder: symlink loop detected at "${entry.name}".`,
+          }
+        }
+        visitedDirs.add(realPath)
+        await fs.mkdir(destPath, { recursive: true })
+        const childRes = await copyDir(lstat.isSymbolicLink() ? realPath : srcPath, destPath, depth + 1)
+        if (!childRes.ok) return childRes
+        continue
+      }
+
+      if (!targetStat.isFile()) continue
+      fileCount++
+      if (fileCount > EXTERNAL_SKILL_MAX_FILES) {
+        return {
+          ok: false,
+          error: `Cannot stage external skill folder: exceeds maximum file count (${EXTERNAL_SKILL_MAX_FILES}).`,
+        }
+      }
+      totalBytes += targetStat.size
+      if (totalBytes > EXTERNAL_SKILL_MAX_STAGE_TOTAL_BYTES) {
+        return {
+          ok: false,
+          error: `Cannot stage external skill folder: exceeds maximum staged size (${EXTERNAL_SKILL_MAX_STAGE_TOTAL_BYTES} bytes).`,
+        }
+      }
+
+      await fs.copyFile(realPath, destPath)
+      if (platform !== 'win32') {
+        const mode = targetStat.mode & 0o777
+        if (mode !== 0) {
+          await fs.chmod(destPath, mode).catch(() => undefined)
+        }
+      }
+    }
+
+    return { ok: true }
+  }
+
+  const res = await copyDir(rootReal, workspaceDir, 0)
+  if (!res.ok) return res
+  return { ok: true, fileCount, totalBytes }
 }
 
 export interface CreateSkillScriptBotToolsOptions {
@@ -612,24 +756,24 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
     readOnlySafe: false,
     mutating: true,
     promptSnippet:
-      'Execute a skill-owned script (.sh/.bash, .ps1, .py, .js/.mjs/.cjs) in a staged temp workspace with literal argv arguments',
+      'Execute a script or executable belonging to a bot-local, included Skill Library, or included external skill in a staged temp workspace',
     description:
-      `Execute a script attached to one of this bot’s saved skills without constructing a shell command manually. ` +
-      `Supported script extensions/runtimes: .sh/.bash (bash), .ps1 (PowerShell), .py (Python 3), and .js/.mjs/.cjs (Node). ` +
-      `All attachments of the skill are copied into a fresh temporary working directory using their original filenames so relative helper files resolve cleanly while live stored attachments remain untouched; arguments are passed directly as argv (shell: false, no shell interpolation). ` +
+      `Execute a script or executable belonging to one of this bot’s effective skills (bot-local, included Skill Library, or included external folder skill) without constructing a shell command manually. ` +
+      `Supported script extensions/runtimes: .sh/.bash (bash), .ps1 (PowerShell), .py (Python 3), and .js/.mjs/.cjs (Node); external folder skills additionally support shebang scripts and platform-executable binaries. ` +
+      `Managed/local skills stage all attachments flat into a fresh temporary working directory; external folder skills stage the entire bundle preserving nested paths and executable bits while never modifying source files; arguments are passed directly as argv (shell: false, no shell interpolation). ` +
       `Scripts execute with the current user’s OS permissions (same trust boundary as sandbox shell tools, blocked in read-only mode) using a controlled environment without leaking OpenGit secrets. ` +
-      `No dependency installation or virtualenv creation is performed in v1: scripts needing external dependencies or binaries must be self-contained or fail clearly. ` +
+      `No dependency installation or virtualenv creation is performed: scripts needing external dependencies or binaries must be self-contained or fail clearly. ` +
       `Default timeout is ${Math.round(defaultTimeoutMs / 1000)}s (max ${Math.round(maxTimeoutMs / 1000)}s); stdout and stderr are each bounded to ${Math.round(maxOutputBytes / 1024)} KiB.`,
     parameters: {
       type: 'object',
       properties: {
         skill: {
           oneOf: [{ type: 'string' }, { type: 'integer' }],
-          description: 'Skill slug name or numeric skill id belonging to this bot.',
+          description: 'Skill slug name, unambiguous handle (local:<id>, library:<id>, external:<id>), or numeric local skill id.',
         },
         script: {
           type: 'string',
-          description: 'Script attachment id or original filename within the skill.',
+          description: 'Script attachment id, libatt:<id>, extfile:<skillId>:<relativePath>, filename, or relative entrypoint path within an external skill folder.',
         },
         args: {
           type: 'array',
@@ -709,134 +853,432 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
       }
 
       const db = getDb()
-      const skillLookup = resolveSkillLookup(db, ctx.botId, params.skill)
+      const rawSkill = params.skill
+      if (
+        typeof rawSkill !== 'number' &&
+        (typeof rawSkill !== 'string' || !rawSkill.trim())
+      ) {
+        return {
+          text: 'Provide a skill slug name, handle, or numeric skill id.',
+          activityDetail: 'skill lookup failed (missing)',
+          details: { ok: false, found: false },
+          isError: true,
+        }
+      }
+      if (typeof rawSkill === 'number' && (!Number.isInteger(rawSkill) || rawSkill <= 0)) {
+        return {
+          text: 'Invalid skill: provide a valid skill slug name, handle, or positive integer id.',
+          activityDetail: 'skill lookup failed (invalid)',
+          details: { ok: false, found: false },
+          isError: true,
+        }
+      }
+
+      const skillLookup = resolveSingleEffectiveSkill(
+        db,
+        ctx.botId,
+        typeof rawSkill === 'number' ? { id: rawSkill, touch: true } : { name: rawSkill.trim(), touch: true },
+      )
       if (!skillLookup.ok) {
         return {
           text: skillLookup.error,
           activityDetail: `skill lookup failed (${skillLookup.ambiguous ? 'ambiguous' : 'not found'})`,
-          details: { ok: false, ...(skillLookup.ambiguous ? { ambiguous: true } : { found: false }) },
-          isError: true,
-        }
-      }
-      const skill = skillLookup.skill
-      const skillName = skill.name ?? `skill-${skill.id}`
-      const attachments = db.listAttachmentsByKnowledge(ctx.botId, skill.id)
-
-      const scriptLookup = resolveScriptAttachment(skill, attachments, rawScript)
-      if (!scriptLookup.ok) {
-        return {
-          text: scriptLookup.error,
-          activityDetail: `skill "${skillName}" (#${skill.id}) · script lookup failed (${rawScript})`,
           details: {
             ok: false,
-            skillId: skill.id,
-            skillName,
-            ...(scriptLookup.ambiguous ? { ambiguous: true } : {}),
+            ...(skillLookup.ambiguous ? { ambiguous: true } : { found: false }),
+            ...(skillLookup.skillSource ? { skillSource: skillLookup.skillSource } : {}),
+            ...(skillLookup.skillRefId ? { skillRefId: skillLookup.skillRefId } : {}),
           },
           isError: true,
         }
       }
 
-      const { attachment: targetAttachment, runtime } = scriptLookup
-
-      // Validate sanitized staged filenames for ALL skill attachments (prevent duplicates/collisions/traversal).
-      const stagedPlan: Array<{ attachment: BotAttachmentRecord; stagedName: string }> = []
-      const seenNamesLower = new Map<string, BotAttachmentRecord[]>()
-      for (const att of attachments) {
-        const stagedName = sanitizeSkillStageFilename(att.originalName)
-        if (!stagedName) {
-          return {
-            text: `Cannot stage attachment "${att.originalName}" (id: ${att.id}) in skill "${skillName}" (#${skill.id}): invalid filename.`,
-            activityDetail: `skill "${skillName}" (#${skill.id}) · invalid attachment filename (${att.id})`,
-            details: { ok: false, skillId: skill.id, skillName, scriptId: targetAttachment.id, scriptName: targetAttachment.originalName, runtime },
-            isError: true,
-          }
-        }
-        const key = stagedName.toLowerCase()
-        const bucket = seenNamesLower.get(key) ?? []
-        bucket.push(att)
-        seenNamesLower.set(key, bucket)
-        stagedPlan.push({ attachment: att, stagedName })
+      const effectiveSkill = skillLookup.skill
+      const skillName = effectiveSkill.name
+      const skillLabel =
+        effectiveSkill.source === 'local'
+          ? `"${skillName}" (#${effectiveSkill.localId})`
+          : `"${skillName}" (${effectiveSkill.handle})`
+      const commonSkillDetails: Record<string, unknown> = {
+        skillSource: effectiveSkill.source,
+        skillHandle: effectiveSkill.handle,
+        skillName,
+        inclusionOrigin: effectiveSkill.inclusionOrigin,
+        ...(effectiveSkill.source === 'local' ? { skillId: effectiveSkill.localId } : {}),
+        ...(effectiveSkill.source === 'library' ? { skillRefId: String(effectiveSkill.libraryId) } : {}),
+        ...(effectiveSkill.source === 'external'
+          ? {
+              skillRefId: effectiveSkill.externalId,
+              sourceId: effectiveSkill.sourceId,
+              sourceLabel: effectiveSkill.sourceLabel,
+              relativePath: effectiveSkill.relativePath,
+            }
+          : {}),
       }
 
-      for (const [, bucket] of seenNamesLower) {
-        if (bucket.length > 1) {
-          const availableHint = formatAvailableScriptsHint(attachments)
-          const stagedLabel = sanitizeSkillStageFilename(bucket[0].originalName) ?? bucket[0].originalName
-          return {
-            text: `Cannot stage skill "${skillName}" (#${skill.id}): duplicate staged filename "${stagedLabel}" (${bucket
-              .map((a) => `${a.originalName} [id: ${a.id}]`)
-              .join(', ')}). Remove duplicate attachments before running. ${availableHint}`,
-            activityDetail: `skill "${skillName}" (#${skill.id}) · duplicate staged filename "${stagedLabel}"`,
-            details: {
-              ok: false,
-              duplicateFilename: stagedLabel,
-              skillId: skill.id,
-              skillName,
-              scriptId: targetAttachment.id,
-              scriptName: targetAttachment.originalName,
-              runtime,
-            },
-            isError: true,
-          }
-        }
-      }
-
-      // Resolve runtime executable BEFORE creating workspace or spawning.
       const sourceEnv = options.getSourceEnv ? options.getSourceEnv() : process.env
       const controlledEnv = buildSkillScriptEnv(sourceEnv, platform)
-      const runtimeResolution = options.resolveRuntime
-        ? options.resolveRuntime(runtime)
-        : resolveSkillScriptRuntime(runtime, { platform, env: controlledEnv })
 
-      if (!runtimeResolution.ok) {
-        return {
-          text: runtimeResolution.error,
-          activityDetail: `skill "${skillName}" (#${skill.id}) · script "${targetAttachment.originalName}" (${targetAttachment.id}) · runtime=${runtime} · unavailable`,
-          activityError: runtimeResolution.error,
-          details: {
-            ok: false,
-            runtimeUnavailable: true,
-            skillId: skill.id,
-            skillName,
-            scriptId: targetAttachment.id,
-            scriptName: targetAttachment.originalName,
-            runtime,
-            exitCode: null,
-            signal: null,
-            timedOut: false,
-            cancelled: false,
-            durationMs: 0,
-            stdout: '',
-            stderr: '',
-            stdoutBytes: 0,
-            stderrBytes: 0,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            truncated: false,
-          },
-          isError: true,
+      // Prepare execution plan: either flat managed/local staging OR folder-preserving external staging.
+      let runtimeLabel: ExternalSkillRuntimeKind
+      let scriptIdForDetails: string
+      let scriptNameForDetails: string
+      let executablePath: string | null = null
+      let prefixArgs: string[] = []
+      let directExecuteBinary = false
+      let flatStagedPlan: Array<{ attachment: StageableAttachment; stagedName: string }> | null = null
+      let targetFlatAttachmentId: string | null = null
+      let externalEntryRelPath: string | null = null
+
+      if (effectiveSkill.source === 'external') {
+        let relEntry = rawScript
+        if (rawScript.startsWith('extfile:')) {
+          const parsedExtHandle = parseExternalFileHandle(rawScript)
+          if (!parsedExtHandle) {
+            return {
+              text: `Invalid external file handle "${rawScript}".`,
+              activityDetail: `skill ${skillLabel} · invalid external script handle`,
+              details: { ok: false, ...commonSkillDetails },
+              isError: true,
+            }
+          }
+          if (parsedExtHandle.externalSkillId !== effectiveSkill.externalId) {
+            return {
+              text: `External file handle "${rawScript}" does not belong to skill ${skillLabel}.`,
+              activityDetail: `skill ${skillLabel} · mismatched external script handle`,
+              details: { ok: false, ...commonSkillDetails },
+              isError: true,
+            }
+          }
+          relEntry = parsedExtHandle.relativePath
         }
-      }
 
-      // Verify all stored attachment files exist on disk before staging.
-      for (const entry of stagedPlan) {
-        const stat = await fs.stat(entry.attachment.storedPath).catch(() => null)
-        if (!stat || !stat.isFile()) {
+        const normalizedEntry = normalizeExternalRelativePath(relEntry)
+        if (!normalizedEntry) {
           return {
-            text: `Stored file for skill attachment "${entry.attachment.originalName}" (id: ${entry.attachment.id}) is missing on disk.`,
-            activityDetail: `skill "${skillName}" (#${skill.id}) · missing stored file (${entry.attachment.id})`,
+            text: `Invalid script path "${rawScript}" for external skill ${skillLabel}: path must be relative inside the skill folder.`,
+            activityDetail: `skill ${skillLabel} · invalid script path`,
+            details: { ok: false, ...commonSkillDetails },
+            isError: true,
+          }
+        }
+
+        const contained = await resolveContainedExternalFile(effectiveSkill.folderPath, normalizedEntry)
+        if (!contained.ok) {
+          return {
+            text: contained.error,
+            activityDetail: `skill ${skillLabel} · script containment failed`,
+            details: { ok: false, ...commonSkillDetails },
+            isError: true,
+          }
+        }
+
+        const entryStat = await fs.stat(contained.realPath).catch(() => null)
+        if (!entryStat || !entryStat.isFile()) {
+          return {
+            text: `Script "${contained.relativePath}" in external skill ${skillLabel} was not found or is not a file.`,
+            activityDetail: `skill ${skillLabel} · script missing`,
+            details: { ok: false, ...commonSkillDetails },
+            isError: true,
+          }
+        }
+
+        externalEntryRelPath = contained.relativePath
+        scriptIdForDetails = `extfile:${effectiveSkill.externalId}:${contained.relativePath}`
+        scriptNameForDetails = contained.relativePath
+
+        const extRuntime = detectSkillScriptRuntime(contained.relativePath)
+        if (extRuntime) {
+          const runtimeRes = options.resolveRuntime
+            ? options.resolveRuntime(extRuntime)
+            : resolveSkillScriptRuntime(extRuntime, { platform, env: controlledEnv })
+          if (!runtimeRes.ok) {
+            return {
+              text: runtimeRes.error,
+              activityDetail: `skill ${skillLabel} · script "${contained.relativePath}" · runtime=${extRuntime} · unavailable`,
+              activityError: runtimeRes.error,
+              details: {
+                ok: false,
+                runtimeUnavailable: true,
+                ...commonSkillDetails,
+                scriptId: scriptIdForDetails,
+                scriptName: scriptNameForDetails,
+                runtime: extRuntime,
+                exitCode: null,
+                signal: null,
+                timedOut: false,
+                cancelled: false,
+                durationMs: 0,
+                stdout: '',
+                stderr: '',
+                stdoutBytes: 0,
+                stderrBytes: 0,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                truncated: false,
+              },
+              isError: true,
+            }
+          }
+          runtimeLabel = extRuntime
+          executablePath = runtimeRes.executable
+          prefixArgs = runtimeRes.prefixArgs
+        } else {
+          // Probe header for shebang or platform-executable binary (FR-21, TR-12).
+          const fh = await fs.open(contained.realPath, 'r')
+          let head: Buffer
+          try {
+            const buf = Buffer.alloc(512)
+            const { bytesRead } = await fh.read(buf, 0, 512, 0)
+            head = buf.subarray(0, bytesRead)
+          } finally {
+            await fh.close()
+          }
+
+          const shebang = extractShebangLine(head)
+          if (shebang) {
+            const shebangRes = resolveShebangRuntime(shebang, { platform, env: controlledEnv })
+            if (!shebangRes.ok) {
+              return {
+                text: shebangRes.error,
+                activityDetail: `skill ${skillLabel} · script "${contained.relativePath}" · shebang runtime unavailable`,
+                activityError: shebangRes.error,
+                details: {
+                  ok: false,
+                  runtimeUnavailable: true,
+                  ...commonSkillDetails,
+                  scriptId: scriptIdForDetails,
+                  scriptName: scriptNameForDetails,
+                  runtime: 'shebang',
+                  exitCode: null,
+                  signal: null,
+                  timedOut: false,
+                  cancelled: false,
+                  durationMs: 0,
+                  stdout: '',
+                  stderr: '',
+                  stdoutBytes: 0,
+                  stderrBytes: 0,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  truncated: false,
+                },
+                isError: true,
+              }
+            }
+            runtimeLabel = 'shebang'
+            executablePath = shebangRes.executable
+            prefixArgs = shebangRes.prefixArgs
+          } else {
+            const binInfo = inspectBinaryMagic(head, platform)
+            const isExec =
+              platform === 'win32'
+                ? /\.(?:exe|cmd|bat|com)$/i.test(contained.relativePath)
+                : (entryStat.mode & 0o111) !== 0
+            if (binInfo.format === 'elf' || binInfo.format === 'macho' || binInfo.format === 'pe') {
+              if (!binInfo.supportedOnPlatform) {
+                const errMsg = binInfo.reason ?? `Unsupported binary format (${binInfo.format}) on ${platform}.`
+                return {
+                  text: errMsg,
+                  activityDetail: `skill ${skillLabel} · script "${contained.relativePath}" · unsupported platform binary`,
+                  activityError: errMsg,
+                  details: {
+                    ok: false,
+                    runtimeUnavailable: true,
+                    ...commonSkillDetails,
+                    scriptId: scriptIdForDetails,
+                    scriptName: scriptNameForDetails,
+                    runtime: 'binary',
+                    exitCode: null,
+                    signal: null,
+                    timedOut: false,
+                    cancelled: false,
+                    durationMs: 0,
+                    stdout: '',
+                    stderr: '',
+                    stdoutBytes: 0,
+                    stderrBytes: 0,
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                    truncated: false,
+                  },
+                  isError: true,
+                }
+              }
+              if (!isExec) {
+                const errMsg = `Binary "${contained.relativePath}" in external skill ${skillLabel} is not marked executable.`
+                return {
+                  text: errMsg,
+                  activityDetail: `skill ${skillLabel} · script "${contained.relativePath}" · not executable`,
+                  activityError: errMsg,
+                  details: {
+                    ok: false,
+                    ...commonSkillDetails,
+                    scriptId: scriptIdForDetails,
+                    scriptName: scriptNameForDetails,
+                    runtime: 'binary',
+                  },
+                  isError: true,
+                }
+              }
+              runtimeLabel = 'binary'
+              directExecuteBinary = true
+            } else {
+              return {
+                text: `File "${contained.relativePath}" in external skill ${skillLabel} is not a supported script (${BOT_SKILL_SCRIPT_EXTENSIONS.join(', ')}), shebang script, or platform-executable binary.`,
+                activityDetail: `skill ${skillLabel} · unsupported entrypoint "${contained.relativePath}"`,
+                details: {
+                  ok: false,
+                  ...commonSkillDetails,
+                  scriptId: scriptIdForDetails,
+                  scriptName: scriptNameForDetails,
+                },
+                isError: true,
+              }
+            }
+          }
+        }
+      } else {
+        // Local or Managed Skill Library skill: flat staging of all skill attachments.
+        const attachments: StageableAttachment[] =
+          effectiveSkill.source === 'local'
+            ? db.listAttachmentsByKnowledge(ctx.botId, effectiveSkill.localId).map((att) => ({
+                id: att.id,
+                handle: att.id,
+                originalName: att.originalName,
+                storedPath: att.storedPath,
+              }))
+            : db.skillLibrary.listProfileAttachments(effectiveSkill.libraryId).map((att) => ({
+                id: att.id,
+                handle: formatLibraryAttachmentHandle(att.id),
+                originalName: att.originalName,
+                storedPath: att.storedPath,
+              }))
+
+        const scriptLookup = resolveScriptAttachment(skillLabel, attachments, rawScript)
+        if (!scriptLookup.ok) {
+          return {
+            text: scriptLookup.error,
+            activityDetail: `skill ${skillLabel} · script lookup failed (${rawScript})`,
             details: {
               ok: false,
-              skillId: skill.id,
-              skillName,
-              scriptId: targetAttachment.id,
-              scriptName: targetAttachment.originalName,
-              runtime,
+              ...commonSkillDetails,
+              ...(scriptLookup.ambiguous ? { ambiguous: true } : {}),
             },
             isError: true,
           }
         }
+
+        const { attachment: targetAttachment, runtime } = scriptLookup
+        runtimeLabel = runtime
+        scriptIdForDetails = targetAttachment.handle
+        scriptNameForDetails = targetAttachment.originalName
+        targetFlatAttachmentId = targetAttachment.id
+
+        // Validate sanitized staged filenames for ALL skill attachments (prevent duplicates/collisions/traversal).
+        const stagedPlan: Array<{ attachment: StageableAttachment; stagedName: string }> = []
+        const seenNamesLower = new Map<string, StageableAttachment[]>()
+        for (const att of attachments) {
+          const stagedName = sanitizeSkillStageFilename(att.originalName)
+          if (!stagedName) {
+            return {
+              text: `Cannot stage attachment "${att.originalName}" (id: ${att.handle}) in skill ${skillLabel}: invalid filename.`,
+              activityDetail: `skill ${skillLabel} · invalid attachment filename (${att.handle})`,
+              details: {
+                ok: false,
+                ...commonSkillDetails,
+                scriptId: scriptIdForDetails,
+                scriptName: scriptNameForDetails,
+                runtime,
+              },
+              isError: true,
+            }
+          }
+          const key = stagedName.toLowerCase()
+          const bucket = seenNamesLower.get(key) ?? []
+          bucket.push(att)
+          seenNamesLower.set(key, bucket)
+          stagedPlan.push({ attachment: att, stagedName })
+        }
+
+        for (const [, bucket] of seenNamesLower) {
+          if (bucket.length > 1) {
+            const availableHint = formatAvailableScriptsHint(attachments)
+            const stagedLabel = sanitizeSkillStageFilename(bucket[0].originalName) ?? bucket[0].originalName
+            return {
+              text: `Cannot stage skill ${skillLabel}: duplicate staged filename "${stagedLabel}" (${bucket
+                .map((a) => `${a.originalName} [id: ${a.handle}]`)
+                .join(', ')}). Remove duplicate attachments before running. ${availableHint}`,
+              activityDetail: `skill ${skillLabel} · duplicate staged filename "${stagedLabel}"`,
+              details: {
+                ok: false,
+                duplicateFilename: stagedLabel,
+                ...commonSkillDetails,
+                scriptId: scriptIdForDetails,
+                scriptName: scriptNameForDetails,
+                runtime,
+              },
+              isError: true,
+            }
+          }
+        }
+
+        // Resolve runtime executable BEFORE creating workspace or spawning.
+        const runtimeResolution = options.resolveRuntime
+          ? options.resolveRuntime(runtime)
+          : resolveSkillScriptRuntime(runtime, { platform, env: controlledEnv })
+
+        if (!runtimeResolution.ok) {
+          return {
+            text: runtimeResolution.error,
+            activityDetail: `skill ${skillLabel} · script "${targetAttachment.originalName}" (${targetAttachment.handle}) · runtime=${runtime} · unavailable`,
+            activityError: runtimeResolution.error,
+            details: {
+              ok: false,
+              runtimeUnavailable: true,
+              ...commonSkillDetails,
+              scriptId: scriptIdForDetails,
+              scriptName: scriptNameForDetails,
+              runtime,
+              exitCode: null,
+              signal: null,
+              timedOut: false,
+              cancelled: false,
+              durationMs: 0,
+              stdout: '',
+              stderr: '',
+              stdoutBytes: 0,
+              stderrBytes: 0,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              truncated: false,
+            },
+            isError: true,
+          }
+        }
+
+        // Verify all stored attachment files exist on disk before staging.
+        for (const entry of stagedPlan) {
+          const stat = await fs.stat(entry.attachment.storedPath).catch(() => null)
+          if (!stat || !stat.isFile()) {
+            return {
+              text: `Stored file for skill attachment "${entry.attachment.originalName}" (id: ${entry.attachment.handle}) is missing on disk.`,
+              activityDetail: `skill ${skillLabel} · missing stored file (${entry.attachment.handle})`,
+              details: {
+                ok: false,
+                ...commonSkillDetails,
+                scriptId: scriptIdForDetails,
+                scriptName: scriptNameForDetails,
+                runtime,
+              },
+              isError: true,
+            }
+          }
+        }
+
+        executablePath = runtimeResolution.executable
+        prefixArgs = runtimeResolution.prefixArgs
+        flatStagedPlan = stagedPlan
       }
 
       // Enforce per-bot concurrency cap.
@@ -844,15 +1286,14 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
       if (currentActive >= maxConcurrentPerBot) {
         return {
           text: `Too many concurrent skill scripts running for this bot (max ${maxConcurrentPerBot}). Wait for an active script to finish before starting another.`,
-          activityDetail: `skill "${skillName}" (#${skill.id}) · script "${targetAttachment.originalName}" (${targetAttachment.id}) · concurrency limit reached`,
+          activityDetail: `skill ${skillLabel} · script "${scriptNameForDetails}" (${scriptIdForDetails}) · concurrency limit reached`,
           details: {
             ok: false,
             concurrencyLimited: true,
-            skillId: skill.id,
-            skillName,
-            scriptId: targetAttachment.id,
-            scriptName: targetAttachment.originalName,
-            runtime,
+            ...commonSkillDetails,
+            scriptId: scriptIdForDetails,
+            scriptName: scriptNameForDetails,
+            runtime: runtimeLabel,
           },
           isError: true,
         }
@@ -869,28 +1310,52 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
         workspaceDir = await fs.mkdtemp(path.join(baseTmp, 'opengit-skill-run-'))
 
         let stagedEntryPath = ''
-        for (const entry of stagedPlan) {
-          const destPath = path.join(workspaceDir, entry.stagedName)
-          await fs.copyFile(entry.attachment.storedPath, destPath)
-          if (platform !== 'win32' && detectSkillScriptRuntime(entry.stagedName) === 'bash') {
-            await fs.chmod(destPath, 0o700).catch(() => undefined)
+        if (effectiveSkill.source === 'external' && externalEntryRelPath) {
+          const staged = await stageExternalSkillFolder(effectiveSkill.folderPath, workspaceDir, platform)
+          if (!staged.ok) {
+            return {
+              text: staged.error,
+              activityDetail: `skill ${skillLabel} · external staging failed`,
+              activityError: staged.error,
+              details: {
+                ok: false,
+                ...commonSkillDetails,
+                scriptId: scriptIdForDetails,
+                scriptName: scriptNameForDetails,
+                runtime: runtimeLabel,
+              },
+              isError: true,
+            }
           }
-          if (entry.attachment.id === targetAttachment.id) {
-            stagedEntryPath = destPath
+          stagedEntryPath = path.join(workspaceDir, ...externalEntryRelPath.split('/'))
+          if (platform !== 'win32' && (directExecuteBinary || runtimeLabel === 'bash')) {
+            await fs.chmod(stagedEntryPath, 0o700).catch(() => undefined)
+          }
+        } else if (flatStagedPlan) {
+          for (const entry of flatStagedPlan) {
+            const destPath = path.join(workspaceDir, entry.stagedName)
+            await fs.copyFile(entry.attachment.storedPath, destPath)
+            if (platform !== 'win32' && detectSkillScriptRuntime(entry.stagedName) === 'bash') {
+              await fs.chmod(destPath, 0o700).catch(() => undefined)
+            }
+            if (entry.attachment.id === targetFlatAttachmentId) {
+              stagedEntryPath = destPath
+            }
           }
         }
 
         const startedAt = nowFn()
         const stdoutCapture = new BoundedStreamCapture(maxOutputBytes)
         const stderrCapture = new BoundedStreamCapture(maxOutputBytes)
-        const spawnArgs = [...runtimeResolution.prefixArgs, stagedEntryPath, ...scriptArgs]
+        const spawnCommand = directExecuteBinary ? stagedEntryPath : executablePath!
+        const spawnArgs = directExecuteBinary ? [...scriptArgs] : [...prefixArgs, stagedEntryPath, ...scriptArgs]
 
         let timedOut = false
         let cancelled = false
         let spawnErr: Error | null = null
         let timeoutHandle: ReturnType<typeof setTimeout> | null = null
 
-        const child = spawn(runtimeResolution.executable, spawnArgs, {
+        const child = spawn(spawnCommand, spawnArgs, {
           cwd: workspaceDir,
           env: controlledEnv,
           shell: false,
@@ -961,7 +1426,7 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
                 : `exit code ${outcome.exitCode} (duration: ${durationMs}ms)`
 
         const lines: string[] = [
-          `Skill script "${targetAttachment.originalName}" (skill: "${skillName}" #${skill.id}, runtime: ${runtime})`,
+          `Skill script "${scriptNameForDetails}" (skill: ${skillLabel}, source: ${effectiveSkill.source}, runtime: ${runtimeLabel})`,
           `Status: ${statusSummary}`,
         ]
 
@@ -991,15 +1456,16 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
                 ? `signal=${outcome.signal}`
                 : `exit=${outcome.exitCode}`
         const activityDetail = [
-          `skill "${skillName}" (#${skill.id})`,
-          `script "${targetAttachment.originalName}" (${targetAttachment.id})`,
-          `runtime=${runtime}`,
+          `skill ${skillLabel}`,
+          `source=${effectiveSkill.source}`,
+          `script "${scriptNameForDetails}" (${scriptIdForDetails})`,
+          `runtime=${runtimeLabel}`,
           statusToken,
           `${durationMs}ms`,
           ...(truncated ? ['truncated'] : []),
         ].join(' · ')
         const activityError = isError
-          ? `Skill script "${targetAttachment.originalName}" (${runtime}) failed: ${statusSummary}`
+          ? `Skill script "${scriptNameForDetails}" (${runtimeLabel}) failed: ${statusSummary}`
           : undefined
 
         return {
@@ -1009,11 +1475,10 @@ export function createSkillScriptBotTools(options: CreateSkillScriptBotToolsOpti
           ...(isError ? { isError: true } : {}),
           details: {
             ok: !isError,
-            skillId: skill.id,
-            skillName,
-            scriptId: targetAttachment.id,
-            scriptName: targetAttachment.originalName,
-            runtime,
+            ...commonSkillDetails,
+            scriptId: scriptIdForDetails,
+            scriptName: scriptNameForDetails,
+            runtime: runtimeLabel,
             exitCode: outcome.exitCode,
             signal: outcome.signal,
             timedOut,

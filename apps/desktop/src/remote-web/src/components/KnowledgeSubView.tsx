@@ -7,21 +7,28 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   ArrowLeft,
+  BookMarked,
   BookOpen,
+  Copy,
+  Download,
+  Globe,
   MessageSquare,
   Paperclip,
   Pencil,
   Plus,
   ScrollText,
   Search,
+  ShieldAlert,
   Sparkles,
   Terminal,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react'
 import {
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_SCRIPT_EXTENSIONS,
+  EXTERNAL_SKILL_TRUST_WARNING,
   detectSkillScriptRuntime,
   formatAttachmentBytes,
   normalizeSkillDescription,
@@ -31,20 +38,27 @@ import {
   validateSkillDescription,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
+  type BotSkillInclusionItem,
+  type BotSkillInclusionMode,
+  type SharedSkillSourceKind,
 } from '@shared/bots'
 import type {
   RemoteWebAttachmentRecord,
   RemoteWebBotSummary,
+  RemoteWebSkillLibraryDetailResponse,
   RemoteWebUploadedAttachment,
 } from '@shared/remoteWeb'
 import { cx } from '@renderer/util/cx'
 import { remoteApi, remoteErrorMessage } from '../api'
 import { useRemoteBots } from '../store'
+import { ConfirmDialog } from './Dialogs'
+import { MarkdownContent } from './MarkdownContent'
 
 const INITIAL_VISIBLE_ITEMS = 5
 const SEARCH_DEBOUNCE_MS = 180
 const EMPTY_KNOWLEDGE: BotKnowledgeItem[] = []
 const EMPTY_ATTACHMENTS: RemoteWebAttachmentRecord[] = []
+const EMPTY_INCLUSIONS: BotSkillInclusionItem[] = []
 
 type KnowledgeFilter = 'all' | BotKnowledgeKind
 
@@ -343,16 +357,26 @@ function SkillEditorForm({
   )
 }
 
+interface LocalConfirm {
+  title: string
+  description: string
+  confirmLabel: string
+  danger?: boolean
+  onConfirm: () => Promise<void> | void
+}
+
 export function KnowledgeSubView({
   bot,
   onBack,
   onJumpToMessage,
   onRequestDelete,
+  onOpenSkillLibrary,
 }: {
   bot: RemoteWebBotSummary
   onBack: () => void
   onJumpToMessage: (messageId: number) => void
   onRequestDelete: (item: BotKnowledgeItem) => void
+  onOpenSkillLibrary?: (ref?: { source: SharedSkillSourceKind; id: string } | null) => void
 }) {
   const allItems = useRemoteBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
   const loaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
@@ -362,8 +386,17 @@ export function KnowledgeSubView({
   const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const attachmentsLoading = useRemoteBots((state) => Boolean(state.attachmentsLoadingByBot[bot.id]))
   const attachmentsError = useRemoteBots((state) => state.attachmentsErrorByBot[bot.id] ?? null)
+  const skillInclusions = useRemoteBots((state) => state.skillInclusionsByBot[bot.id] ?? EMPTY_INCLUSIONS)
+  const inclusionsLoaded = useRemoteBots((state) => Boolean(state.skillInclusionsLoadedByBot[bot.id]))
+  const skillLibraryRevision = useRemoteBots((state) => state.skillLibraryRevision)
+  const degraded = useRemoteBots((state) => Boolean(state.degraded))
   const loadBotKnowledge = useRemoteBots((state) => state.loadBotKnowledge)
   const loadBotAttachments = useRemoteBots((state) => state.loadBotAttachments)
+  const loadBotSkillInclusions = useRemoteBots((state) => state.loadBotSkillInclusions)
+  const setBotSkillInclusion = useRemoteBots((state) => state.setBotSkillInclusion)
+  const copyBotSkillToLibrary = useRemoteBots((state) => state.copyBotSkillToLibrary)
+  const duplicateLibrarySkillToBot = useRemoteBots((state) => state.duplicateLibrarySkillToBot)
+  const pushToast = useRemoteBots((state) => state.pushToast)
 
   const [filter, setFilter] = useState<KnowledgeFilter>('all')
   const [searchText, setSearchText] = useState('')
@@ -371,6 +404,13 @@ export function KnowledgeSubView({
   const [searching, setSearching] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [editing, setEditing] = useState<{ mode: 'new' } | { mode: 'edit'; skill: BotKnowledgeItem } | null>(null)
+  const [selectedLocalSkillId, setSelectedLocalSkillId] = useState<number | null>(null)
+  const [selectedSharedRef, setSelectedSharedRef] = useState<{ source: SharedSkillSourceKind; id: string } | null>(null)
+  const [sharedDetail, setSharedDetail] = useState<RemoteWebSkillLibraryDetailResponse | null>(null)
+  const [sharedDetailLoading, setSharedDetailLoading] = useState(false)
+  const [inclusionError, setInclusionError] = useState<string | null>(null)
+  const [inclusionBusyKey, setInclusionBusyKey] = useState<string | null>(null)
+  const [confirmState, setConfirmState] = useState<LocalConfirm | null>(null)
 
   useEffect(() => {
     setExpanded(false)
@@ -378,13 +418,52 @@ export function KnowledgeSubView({
     setSearchText('')
     setSearchResults(null)
     setEditing(null)
-  }, [bot.id])
+    setSelectedLocalSkillId(null)
+    setSelectedSharedRef(null)
+    setSharedDetail(null)
+    setInclusionError(null)
+    void loadBotSkillInclusions(bot.id, { force: true })
+  }, [bot.id, loadBotSkillInclusions])
 
   useEffect(() => {
     if (!loaded && !loading && !loadError) {
       void loadBotKnowledge(bot.id)
     }
   }, [bot.id, loaded, loading, loadError, loadBotKnowledge])
+
+  useEffect(() => {
+    if (!selectedSharedRef) {
+      setSharedDetail(null)
+      return
+    }
+    const stillIncluded = skillInclusions.some(
+      (entry) =>
+        entry.source === selectedSharedRef.source &&
+        entry.id === selectedSharedRef.id &&
+        entry.effective,
+    )
+    if (inclusionsLoaded && !stillIncluded) {
+      setSelectedSharedRef(null)
+      setSharedDetail(null)
+      return
+    }
+    let cancelled = false
+    setSharedDetailLoading(true)
+    void remoteApi
+      .getLibrarySkillDetail(selectedSharedRef)
+      .then((res) => {
+        if (!cancelled) setSharedDetail(res)
+      })
+      .catch(() => {
+        if (!cancelled) setSharedDetail(null)
+      })
+      .finally(() => {
+        if (!cancelled) setSharedDetailLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedSharedRef, skillInclusions, inclusionsLoaded, skillLibraryRevision])
 
   const needsSkillAttachments = editing !== null || allItems.some((item) => item.kind === 'skill')
   useEffect(() => {
@@ -428,6 +507,21 @@ export function KnowledgeSubView({
     }
   }, [bot.id, filter, trimmedQuery, allItems])
 
+  const includedSharedSkills = useMemo(
+    () => skillInclusions.filter((entry) => entry.effective),
+    [skillInclusions],
+  )
+
+  const filteredIncludedSharedSkills = useMemo(() => {
+    if (filter === 'rule') return []
+    if (!trimmedQuery) return includedSharedSkills
+    const needle = trimmedQuery.toLowerCase()
+    return includedSharedSkills.filter((entry) => {
+      const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''}`.toLowerCase()
+      return hay.includes(needle)
+    })
+  }, [includedSharedSkills, filter, trimmedQuery])
+
   const counts = useMemo(() => {
     let rules = 0
     let skills = 0
@@ -435,8 +529,9 @@ export function KnowledgeSubView({
       if (item.kind === 'skill') skills++
       else rules++
     }
-    return { all: allItems.length, rule: rules, skill: skills }
-  }, [allItems])
+    const shared = includedSharedSkills.length
+    return { all: allItems.length + shared, rule: rules, skill: skills + shared }
+  }, [allItems, includedSharedSkills])
 
   const attachmentsByKnowledgeId = useMemo(() => {
     const map = new Map<number, RemoteWebAttachmentRecord[]>()
@@ -459,6 +554,370 @@ export function KnowledgeSubView({
   const visibleItems = expanded || !hasOverflow ? displayedItems : displayedItems.slice(0, INITIAL_VISIBLE_ITEMS)
   const hiddenCount = Math.max(0, displayedItems.length - INITIAL_VISIBLE_ITEMS)
   const editingSkill = editing?.mode === 'edit' ? editing.skill : null
+  const selectedLocalSkill = useMemo(
+    () =>
+      selectedLocalSkillId !== null
+        ? (allItems.find((item) => item.id === selectedLocalSkillId && item.kind === 'skill') ?? null)
+        : null,
+    [selectedLocalSkillId, allItems],
+  )
+  const selectedSharedEntry = useMemo(
+    () =>
+      selectedSharedRef
+        ? (skillInclusions.find(
+            (entry) => entry.source === selectedSharedRef.source && entry.id === selectedSharedRef.id,
+          ) ?? null)
+        : null,
+    [selectedSharedRef, skillInclusions],
+  )
+
+  const handleCopyToLibrary = async (skill: BotKnowledgeItem) => {
+    try {
+      const res = await copyBotSkillToLibrary(bot.id, skill.id)
+      pushToast(
+        'info',
+        `Copied "${res.skill.name}" to Skill Library`,
+        'This bot’s local skill remains independent and editable.',
+      )
+    } catch (cause) {
+      pushToast('error', 'Could not copy to Skill Library', remoteErrorMessage(cause))
+    }
+  }
+
+  const handleDuplicateToBot = async (entry: BotSkillInclusionItem) => {
+    if (entry.source !== 'library') return
+    try {
+      const res = await duplicateLibrarySkillToBot(bot.id, Number(entry.id))
+      setSelectedSharedRef(null)
+      setSelectedLocalSkillId(res.skill.id)
+      pushToast(
+        'info',
+        `Duplicated "${res.skill.name}" to ${bot.name}`,
+        'This bot now owns an independent local copy.',
+      )
+    } catch (cause) {
+      pushToast('error', 'Could not duplicate to bot', remoteErrorMessage(cause))
+    }
+  }
+
+  const executeSetInclusion = async (entry: BotSkillInclusionItem, nextMode: BotSkillInclusionMode) => {
+    const key = `${entry.source}:${entry.id}`
+    setInclusionError(null)
+    setInclusionBusyKey(key)
+    try {
+      await setBotSkillInclusion(bot.id, { source: entry.source, id: entry.id }, nextMode)
+      if (
+        selectedSharedRef &&
+        selectedSharedRef.source === entry.source &&
+        selectedSharedRef.id === entry.id &&
+        (nextMode === 'exclude' || (nextMode === 'inherit' && !entry.includeInAllBots))
+      ) {
+        setSelectedSharedRef(null)
+      }
+    } catch (cause) {
+      const msg = remoteErrorMessage(cause)
+      setInclusionError(msg)
+      pushToast('error', 'Could not update skill inclusion', msg)
+    } finally {
+      setInclusionBusyKey(null)
+    }
+  }
+
+  const handleSetInclusion = (entry: BotSkillInclusionItem, nextMode: BotSkillInclusionMode) => {
+    const enablingExternal =
+      entry.source === 'external' &&
+      !entry.effective &&
+      (nextMode === 'include' || (nextMode === 'inherit' && entry.includeInAllBots))
+    if (enablingExternal) {
+      setConfirmState({
+        title: `Include external skill "${entry.name ?? entry.relativePath}"?`,
+        description: EXTERNAL_SKILL_TRUST_WARNING,
+        confirmLabel: 'Include skill',
+        onConfirm: async () => {
+          await executeSetInclusion(entry, nextMode)
+        },
+      })
+      return
+    }
+    void executeSetInclusion(entry, nextMode)
+  }
+
+  const requestRemoveSharedFromBot = (entry: BotSkillInclusionItem) => {
+    const isInherited = entry.includedViaAllBots
+    const nextMode: BotSkillInclusionMode = isInherited ? 'exclude' : 'inherit'
+    setConfirmState({
+      title: isInherited
+        ? `Opt out of "${entry.name ?? entry.relativePath}" for ${bot.name}?`
+        : `Remove "${entry.name ?? entry.relativePath}" from ${bot.name}?`,
+      description: isInherited
+        ? 'This opts out only this bot from the "Include in all bots" skill. The library skill itself is NOT deleted and remains available to other bots.'
+        : 'This unlinks the skill from this bot only. The skill remains in the profile Skill Library and is NOT deleted.',
+      confirmLabel: isInherited ? 'Opt out' : 'Remove from bot',
+      danger: true,
+      onConfirm: async () => {
+        await executeSetInclusion(entry, nextMode)
+      },
+    })
+  }
+
+  if (selectedSharedEntry) {
+    const isExternal = selectedSharedEntry.source === 'external'
+    const managedDetail = sharedDetail?.source === 'library' ? sharedDetail : null
+    const externalDetail = sharedDetail?.source === 'external' ? sharedDetail : null
+    return (
+      <div className="rw-subview" data-testid="bot-knowledge-view">
+        <div className="rw-subview__head" data-testid="bot-shared-skill-detail-header">
+          <button
+            type="button"
+            className="rw-btn rw-btn--ghost rw-btn--sm"
+            data-testid="bot-skill-detail-back"
+            onClick={() => setSelectedSharedRef(null)}
+          >
+            <ArrowLeft className="rw-icon" aria-hidden />
+            <span>Knowledge</span>
+          </button>
+          <div className="rw-subview__meta">
+            <span
+              className={cx('rw-pill', isExternal ? 'rw-pill--external' : 'rw-pill--library')}
+              data-testid="bot-shared-skill-source-badge"
+            >
+              {isExternal ? 'External' : 'Library'}
+            </span>
+            {selectedSharedEntry.includedViaAllBots && (
+              <span className="rw-pill rw-pill--all-bots" data-testid="bot-shared-skill-all-bots-badge">
+                Included via all bots
+              </span>
+            )}
+            <span className="rw-knowledge-item__name" data-testid="bot-skill-detail-name">
+              {selectedSharedEntry.name ?? selectedSharedEntry.relativePath}
+            </span>
+          </div>
+          <div className="rw-knowledge-item__actions">
+            {!isExternal && (
+              <button
+                type="button"
+                className="rw-btn rw-btn--sm"
+                disabled={degraded}
+                data-testid="bot-shared-skill-duplicate"
+                onClick={() => void handleDuplicateToBot(selectedSharedEntry)}
+              >
+                <Copy className="rw-icon" aria-hidden />
+                <span>Duplicate</span>
+              </button>
+            )}
+            {onOpenSkillLibrary && (
+              <button
+                type="button"
+                className="rw-btn rw-btn--sm"
+                data-testid="bot-shared-skill-open-library"
+                onClick={() => onOpenSkillLibrary({ source: selectedSharedEntry.source, id: selectedSharedEntry.id })}
+              >
+                <BookMarked className="rw-icon" aria-hidden />
+                <span>Library</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="rw-btn rw-btn--danger rw-btn--sm"
+              disabled={degraded}
+              data-testid="bot-shared-skill-remove"
+              onClick={() => requestRemoveSharedFromBot(selectedSharedEntry)}
+            >
+              <Unlink className="rw-icon" aria-hidden />
+              <span>{selectedSharedEntry.includedViaAllBots ? 'Opt out' : 'Remove'}</span>
+            </button>
+          </div>
+        </div>
+        <div className="rw-subview__body rw-skill-detail" data-testid="bot-shared-skill-detail">
+          {sharedDetailLoading && !sharedDetail ? (
+            <div className="rw-empty">Loading skill…</div>
+          ) : (
+            <>
+              {selectedSharedEntry.description && (
+                <p className="rw-skill-detail__desc selectable" data-testid="bot-skill-detail-description">
+                  {selectedSharedEntry.description}
+                </p>
+              )}
+              {isExternal && (
+                <div className="rw-skill-detail__card">
+                  <div className="rw-skill-detail__counts">
+                    <span>Source: {selectedSharedEntry.sourceLabel}</span>
+                    {selectedSharedEntry.relativePath && <span>Folder: {selectedSharedEntry.relativePath}</span>}
+                    <span>Read-only reference</span>
+                  </div>
+                </div>
+              )}
+              {managedDetail && managedDetail.attachments.length > 0 && (
+                <section className="rw-skill-detail__section" data-testid="bot-shared-skill-attachments">
+                  <div className="rw-field__label">Library attachments ({managedDetail.attachments.length})</div>
+                  <ul className="rw-skill-att-list">
+                    {managedDetail.attachments.map((att) => {
+                      const scriptRuntime = detectSkillScriptRuntime(att.originalName)
+                      return (
+                        <li key={att.id} className="rw-chip" data-testid="bot-skill-detail-attachment">
+                          {scriptRuntime ? (
+                            <Terminal className="rw-icon" aria-hidden />
+                          ) : (
+                            <Paperclip className="rw-icon" aria-hidden />
+                          )}
+                          <span className="rw-chip__name">{att.originalName}</span>
+                          {scriptRuntime && (
+                            <span className="rw-pill rw-pill--skill">
+                              Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                            </span>
+                          )}
+                          <span className="rw-chip__meta">{formatAttachmentBytes(att.sizeBytes)}</span>
+                          <a
+                            className="rw-icon-btn"
+                            href={`/api/skill-library/attachments/${encodeURIComponent(att.id)}/content?download=1`}
+                            download={att.originalName}
+                            aria-label={`Download ${att.originalName}`}
+                          >
+                            <Download className="rw-icon-xs" aria-hidden />
+                          </a>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </section>
+              )}
+              {externalDetail && externalDetail.files.length > 0 && (
+                <section className="rw-skill-detail__section" data-testid="bot-shared-skill-files">
+                  <div className="rw-field__label">
+                    Bundle files ({externalDetail.files.length}
+                    {externalDetail.skill.manifestTruncated ? ', truncated' : ''})
+                  </div>
+                  <ul className="rw-skill-att-list">
+                    {externalDetail.files.map((file) => (
+                      <li key={file.relativePath} className="rw-chip" data-testid="bot-shared-skill-file">
+                        {file.runtime || file.executable ? (
+                          <Terminal className="rw-icon" aria-hidden />
+                        ) : (
+                          <Paperclip className="rw-icon" aria-hidden />
+                        )}
+                        <span className="rw-chip__name">{file.relativePath}</span>
+                        {file.runtime && <span className="rw-pill rw-pill--skill">{file.runtime}</span>}
+                        {!file.runtime && file.executable && <span className="rw-pill rw-pill--skill">Executable</span>}
+                        <span className="rw-chip__meta">{formatAttachmentBytes(file.sizeBytes)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {(managedDetail?.skill.content || externalDetail?.content) && (
+                <div className="rw-skill-detail__content" data-testid="bot-skill-detail-content">
+                  <MarkdownContent
+                    source={managedDetail ? managedDetail.skill.content : (externalDetail?.content ?? '')}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        {confirmState && (
+          <ConfirmDialog
+            title={confirmState.title}
+            description={confirmState.description}
+            confirmLabel={confirmState.confirmLabel}
+            danger={confirmState.danger}
+            onClose={() => setConfirmState(null)}
+            onConfirm={confirmState.onConfirm}
+          />
+        )}
+      </div>
+    )
+  }
+
+  if (selectedLocalSkill && !editing) {
+    const linkedAtts = attachmentsByKnowledgeId.get(selectedLocalSkill.id) ?? EMPTY_ATTACHMENTS
+    return (
+      <div className="rw-subview" data-testid="bot-knowledge-view">
+        <div className="rw-subview__head" data-testid="bot-skill-detail-header">
+          <button
+            type="button"
+            className="rw-btn rw-btn--ghost rw-btn--sm"
+            data-testid="bot-skill-detail-back"
+            onClick={() => setSelectedLocalSkillId(null)}
+          >
+            <ArrowLeft className="rw-icon" aria-hidden />
+            <span>Knowledge</span>
+          </button>
+          <div className="rw-subview__meta">
+            <span className="rw-pill rw-pill--skill">Skill</span>
+            <span className="rw-knowledge-item__name" data-testid="bot-skill-detail-name">
+              {selectedLocalSkill.name ?? `Skill #${selectedLocalSkill.id}`}
+            </span>
+          </div>
+          <div className="rw-knowledge-item__actions">
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              disabled={degraded}
+              data-testid="bot-skill-copy-to-library"
+              onClick={() => void handleCopyToLibrary(selectedLocalSkill)}
+            >
+              <BookMarked className="rw-icon" aria-hidden />
+              <span>Copy to Library</span>
+            </button>
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              data-testid="bot-skill-detail-edit"
+              onClick={() => setEditing({ mode: 'edit', skill: selectedLocalSkill })}
+            >
+              <Pencil className="rw-icon" aria-hidden />
+              <span>Edit</span>
+            </button>
+            <button
+              type="button"
+              className="rw-icon-btn rw-icon-btn--danger"
+              aria-label="Remove skill"
+              data-testid="bot-skill-detail-remove"
+              onClick={() => onRequestDelete(selectedLocalSkill)}
+            >
+              <Trash2 className="rw-icon" aria-hidden />
+            </button>
+          </div>
+        </div>
+        <div className="rw-subview__body rw-skill-detail" data-testid="bot-skill-detail">
+          {selectedLocalSkill.description && (
+            <p className="rw-skill-detail__desc selectable" data-testid="bot-skill-detail-description">
+              {selectedLocalSkill.description}
+            </p>
+          )}
+          {linkedAtts.length > 0 && (
+            <section className="rw-skill-detail__section" data-testid="bot-skill-detail-attachments">
+              <div className="rw-field__label">Attachments ({linkedAtts.length})</div>
+              <ul className="rw-skill-att-list">
+                {linkedAtts.map((att) => {
+                  const scriptRuntime = detectSkillScriptRuntime(att.originalName)
+                  return (
+                    <li key={att.id} className="rw-chip" data-testid="bot-skill-detail-attachment">
+                      {scriptRuntime ? (
+                        <Terminal className="rw-icon" aria-hidden />
+                      ) : (
+                        <Paperclip className="rw-icon" aria-hidden />
+                      )}
+                      <span className="rw-chip__name">{att.originalName}</span>
+                      {scriptRuntime && (
+                        <span className="rw-pill rw-pill--skill">
+                          Script · {skillScriptRuntimeLabel(scriptRuntime)}
+                        </span>
+                      )}
+                      <span className="rw-chip__meta">{formatAttachmentBytes(att.sizeBytes)}</span>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
+          <div className="rw-skill-detail__content" data-testid="bot-skill-detail-content">
+            <MarkdownContent source={selectedLocalSkill.content} />
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="rw-subview" data-testid="bot-knowledge-view">
@@ -579,59 +1038,160 @@ export function KnowledgeSubView({
               </div>
             ) : searching && searchResults === null ? (
               <div className="rw-empty">Searching…</div>
-            ) : displayedItems.length === 0 ? (
+            ) : displayedItems.length === 0 && filteredIncludedSharedSkills.length === 0 ? (
               <div className="rw-empty">
                 <strong>{trimmedQuery ? 'No matching knowledge' : 'No knowledge saved yet'}</strong>
                 <p>
                   {trimmedQuery
                     ? `No entries matched “${trimmedQuery}”.`
-                    : 'Create a skill with New skill or let the bot save rules and skills during conversation.'}
+                    : 'Create a skill with New skill, include one from the Skill Library below, or let the bot save rules and skills during conversation.'}
                 </p>
               </div>
             ) : (
               <>
                 <ul className="rw-knowledge-list" data-testid="bot-knowledge-list">
+                  {filteredIncludedSharedSkills.map((entry) => {
+                    const isExternal = entry.source === 'external'
+                    const isAllBots = entry.includedViaAllBots
+                    return (
+                      <li
+                        key={`shared-${entry.source}-${entry.id}`}
+                        className="rw-knowledge-item rw-knowledge-item--clickable"
+                        data-testid="bot-knowledge-item"
+                        data-knowledge-kind="skill"
+                        data-skill-source={entry.source}
+                        data-skill-id={entry.id}
+                      >
+                        <button
+                          type="button"
+                          className="rw-knowledge-item__trigger"
+                          data-testid="bot-knowledge-open-shared"
+                          onClick={() => setSelectedSharedRef({ source: entry.source, id: entry.id })}
+                        >
+                          <span className="rw-knowledge-item__icon" aria-hidden>
+                            {isExternal ? <Globe className="rw-icon" /> : <BookMarked className="rw-icon" />}
+                          </span>
+                          <span className="rw-knowledge-item__main">
+                            <span className="rw-knowledge-item__meta">
+                              <span
+                                className={cx('rw-pill', isExternal ? 'rw-pill--external' : 'rw-pill--library')}
+                                data-testid="bot-knowledge-source-badge"
+                              >
+                                {isExternal ? 'External' : 'Library'}
+                              </span>
+                              {isAllBots && (
+                                <span className="rw-pill rw-pill--all-bots" data-testid="bot-knowledge-all-bots-badge">
+                                  Included via all bots
+                                </span>
+                              )}
+                              <span className="rw-knowledge-item__name" data-testid="bot-knowledge-skill-name">
+                                {entry.name ?? entry.relativePath}
+                              </span>
+                              {entry.attachmentCount > 0 && (
+                                <span className="rw-pill">
+                                  <Paperclip className="rw-icon-xs" aria-hidden />
+                                  {entry.attachmentCount}
+                                </span>
+                              )}
+                            </span>
+                            <span className="rw-knowledge-item__content" data-testid="bot-knowledge-description">
+                              {entry.description || entry.relativePath || ''}
+                            </span>
+                          </span>
+                        </button>
+                        <div className="rw-knowledge-item__actions">
+                          {!isExternal && (
+                            <button
+                              type="button"
+                              className="rw-icon-btn"
+                              aria-label={`Duplicate ${entry.name ?? 'skill'} to bot`}
+                              title="Duplicate to bot"
+                              disabled={degraded}
+                              data-testid="bot-knowledge-shared-duplicate"
+                              onClick={() => void handleDuplicateToBot(entry)}
+                            >
+                              <Copy className="rw-icon" aria-hidden />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="rw-icon-btn rw-icon-btn--danger"
+                            aria-label={isAllBots ? 'Opt out for this bot' : 'Remove from bot'}
+                            title={isAllBots ? 'Opt out for this bot' : 'Remove from bot'}
+                            disabled={degraded}
+                            data-testid="bot-knowledge-shared-remove"
+                            onClick={() => requestRemoveSharedFromBot(entry)}
+                          >
+                            <Unlink className="rw-icon" aria-hidden />
+                          </button>
+                        </div>
+                      </li>
+                    )
+                  })}
                   {visibleItems.map((item) => {
                     const isSkill = item.kind === 'skill'
                     const linkedAtts = attachmentsByKnowledgeId.get(item.id) ?? EMPTY_ATTACHMENTS
                     return (
                       <li
                         key={item.id}
-                        className="rw-knowledge-item"
+                        className={cx('rw-knowledge-item', isSkill && 'rw-knowledge-item--clickable')}
                         data-testid="bot-knowledge-item"
                         data-knowledge-id={item.id}
                         data-knowledge-kind={item.kind}
                       >
-                        <span className="rw-knowledge-item__icon" aria-hidden>
-                          {isSkill ? <Sparkles className="rw-icon" /> : <ScrollText className="rw-icon" />}
-                        </span>
-                        <div className="rw-knowledge-item__main">
-                          <div className="rw-knowledge-item__meta">
-                            <span
-                              className={cx('rw-pill', isSkill ? 'rw-pill--skill' : 'rw-pill--rule')}
-                              data-testid="bot-knowledge-kind-badge"
-                            >
-                              {isSkill ? 'Skill' : 'Rule'}
-                            </span>
-                            {isSkill && item.name && (
-                              <span className="rw-knowledge-item__name" data-testid="bot-knowledge-skill-name">
-                                {item.name}
-                              </span>
-                            )}
-                            {linkedAtts.length > 0 && (
-                              <span className="rw-pill" data-testid="bot-knowledge-att-count">
-                                <Paperclip className="rw-icon-xs" aria-hidden />
-                                {linkedAtts.length}
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            className="rw-knowledge-item__content selectable"
-                            data-testid={isSkill ? 'bot-knowledge-description' : 'bot-knowledge-content'}
+                        {isSkill ? (
+                          <button
+                            type="button"
+                            className="rw-knowledge-item__trigger"
+                            data-testid="bot-knowledge-open"
+                            aria-label={`View skill ${item.name ?? `#${item.id}`}`}
+                            onClick={() => setSelectedLocalSkillId(item.id)}
                           >
-                            {isSkill ? item.description || item.content : item.content}
-                          </div>
-                        </div>
+                            <span className="rw-knowledge-item__icon" aria-hidden>
+                              <Sparkles className="rw-icon" />
+                            </span>
+                            <span className="rw-knowledge-item__main">
+                              <span className="rw-knowledge-item__meta">
+                                <span className="rw-pill rw-pill--skill" data-testid="bot-knowledge-kind-badge">
+                                  Skill
+                                </span>
+                                {item.name && (
+                                  <span className="rw-knowledge-item__name" data-testid="bot-knowledge-skill-name">
+                                    {item.name}
+                                  </span>
+                                )}
+                                {linkedAtts.length > 0 && (
+                                  <span className="rw-pill" data-testid="bot-knowledge-att-count">
+                                    <Paperclip className="rw-icon-xs" aria-hidden />
+                                    {linkedAtts.length}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="rw-knowledge-item__content" data-testid="bot-knowledge-description">
+                                {item.description || item.content}
+                              </span>
+                            </span>
+                          </button>
+                        ) : (
+                          <>
+                            <span className="rw-knowledge-item__icon" aria-hidden>
+                              <ScrollText className="rw-icon" />
+                            </span>
+                            <div className="rw-knowledge-item__main">
+                              <div className="rw-knowledge-item__meta">
+                                <span className="rw-pill rw-pill--rule" data-testid="bot-knowledge-kind-badge">
+                                  Rule
+                                </span>
+                              </div>
+                              <div
+                                className="rw-knowledge-item__content selectable"
+                                data-testid="bot-knowledge-content"
+                              >
+                                {item.content}
+                              </div>
+                            </div>
+                          </>
+                        )}
                         <div className="rw-knowledge-item__actions">
                           {item.sourceMessageId !== null && (
                             <button
@@ -645,15 +1205,28 @@ export function KnowledgeSubView({
                             </button>
                           )}
                           {isSkill && (
-                            <button
-                              type="button"
-                              className="rw-icon-btn"
-                              aria-label={`Edit ${item.name ?? 'skill'}`}
-                              data-testid="bot-knowledge-edit"
-                              onClick={() => setEditing({ mode: 'edit', skill: item })}
-                            >
-                              <Pencil className="rw-icon" aria-hidden />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="rw-icon-btn"
+                                aria-label={`Copy ${item.name ?? 'skill'} to Skill Library`}
+                                title="Copy to Skill Library"
+                                disabled={degraded}
+                                data-testid="bot-knowledge-copy-to-library"
+                                onClick={() => void handleCopyToLibrary(item)}
+                              >
+                                <BookMarked className="rw-icon" aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className="rw-icon-btn"
+                                aria-label={`Edit ${item.name ?? 'skill'}`}
+                                data-testid="bot-knowledge-edit"
+                                onClick={() => setEditing({ mode: 'edit', skill: item })}
+                              >
+                                <Pencil className="rw-icon" aria-hidden />
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -681,8 +1254,156 @@ export function KnowledgeSubView({
                 )}
               </>
             )}
+
+            {filter !== 'rule' && (
+              <section
+                className="rw-library-picker"
+                aria-label="Library skills"
+                data-testid="bot-library-skills-section"
+              >
+                <div className="rw-library-picker__head">
+                  <span className="rw-library-picker__title">
+                    <BookMarked className="rw-icon" aria-hidden />
+                    <span>Library skills</span>
+                    <span className="rw-pill">
+                      {includedSharedSkills.length} / {skillInclusions.length}
+                    </span>
+                  </span>
+                  {onOpenSkillLibrary && (
+                    <button
+                      type="button"
+                      className="rw-btn rw-btn--sm"
+                      data-testid="bot-knowledge-open-library"
+                      onClick={() => onOpenSkillLibrary(null)}
+                    >
+                      <BookMarked className="rw-icon" aria-hidden />
+                      <span>Manage Library</span>
+                    </button>
+                  )}
+                </div>
+
+                {inclusionError && (
+                  <div className="rw-form-error" role="alert" data-testid="bot-library-inclusion-error">
+                    {inclusionError}
+                  </div>
+                )}
+
+                {skillInclusions.length === 0 ? (
+                  <p className="rw-field__hint">No skills in the profile Skill Library yet.</p>
+                ) : (
+                  <ul className="rw-knowledge-list" data-testid="bot-library-skills-list">
+                    {skillInclusions.map((entry) => {
+                      const key = `${entry.source}:${entry.id}`
+                      const busy = inclusionBusyKey === key
+                      const isExternal = entry.source === 'external'
+                      const unavailable = Boolean(entry.status && entry.status !== 'valid')
+                      const hasConflict = Boolean(entry.conflictReason)
+                      return (
+                        <li
+                          key={key}
+                          className="rw-knowledge-item"
+                          data-testid="bot-library-picker-item"
+                          data-skill-source={entry.source}
+                          data-skill-id={entry.id}
+                          data-included={entry.effective ? 'true' : 'false'}
+                          data-mode={entry.mode}
+                        >
+                          <div className="rw-knowledge-item__main">
+                            <div className="rw-knowledge-item__meta">
+                              <span className={cx('rw-pill', isExternal ? 'rw-pill--external' : 'rw-pill--library')}>
+                                {isExternal ? 'External' : 'Library'}
+                              </span>
+                              <span className="rw-knowledge-item__name">{entry.name ?? entry.relativePath}</span>
+                              {entry.includedViaAllBots && (
+                                <span className="rw-pill rw-pill--all-bots">Included via all bots</span>
+                              )}
+                              {entry.mode === 'exclude' && <span className="rw-pill rw-pill--warn">Opted out</span>}
+                              {unavailable && <span className="rw-pill rw-pill--failed">{entry.status}</span>}
+                              {hasConflict && <span className="rw-pill rw-pill--warn">Conflict</span>}
+                            </div>
+                            {entry.description && <div className="rw-knowledge-item__content">{entry.description}</div>}
+                            {entry.conflictReason && (
+                              <div className="rw-form-error" data-testid="bot-library-picker-conflict">
+                                <ShieldAlert className="rw-icon-xs" aria-hidden /> {entry.conflictReason}
+                              </div>
+                            )}
+                          </div>
+                          <div className="rw-knowledge-item__actions">
+                            {entry.includeInAllBots ? (
+                              entry.mode === 'exclude' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="rw-btn rw-btn--sm"
+                                    disabled={busy || degraded || unavailable}
+                                    data-testid="bot-library-reset-inherit"
+                                    onClick={() => handleSetInclusion(entry, 'inherit')}
+                                  >
+                                    Inherit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rw-btn rw-btn--primary rw-btn--sm"
+                                    disabled={busy || degraded || unavailable}
+                                    data-testid="bot-library-include-btn"
+                                    onClick={() => handleSetInclusion(entry, 'include')}
+                                  >
+                                    Include
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="rw-btn rw-btn--sm"
+                                  disabled={busy || degraded}
+                                  data-testid="bot-library-opt-out-btn"
+                                  onClick={() => handleSetInclusion(entry, 'exclude')}
+                                >
+                                  Opt out
+                                </button>
+                              )
+                            ) : entry.effective ? (
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--sm"
+                                disabled={busy || degraded}
+                                data-testid="bot-library-remove-btn"
+                                onClick={() => requestRemoveSharedFromBot(entry)}
+                              >
+                                Remove
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="rw-btn rw-btn--primary rw-btn--sm"
+                                disabled={busy || degraded || unavailable}
+                                data-testid="bot-library-include-btn"
+                                onClick={() => handleSetInclusion(entry, 'include')}
+                              >
+                                Include
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
           </div>
         </>
+      )}
+
+      {confirmState && (
+        <ConfirmDialog
+          title={confirmState.title}
+          description={confirmState.description}
+          confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger}
+          onClose={() => setConfirmState(null)}
+          onConfirm={confirmState.onConfirm}
+        />
       )}
     </div>
   )

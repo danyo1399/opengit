@@ -15,16 +15,22 @@
  *   message history.
  */
 import { promises as fs } from 'node:fs'
-import { toolSummary, type AgentAttachmentInfo } from '../shared/agentChat'
+import { looksBinary, toolSummary, type AgentAttachmentInfo } from '../shared/agentChat'
 import {
   BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS,
+  EXTERNAL_SKILL_MAX_INLINE_TEXT_BYTES,
+  classifyAttachmentKind,
   formatAttachmentBytes,
   formatMediaDuration,
+  inferMimeTypeFromName,
+  parseExternalFileHandle,
+  parseLibraryAttachmentHandle,
   type BotAttachmentRecord,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { BotsDb } from './botsDb'
 import {
+  MAX_IMAGE_BYTES,
   buildAttachmentInfoForRecord,
   buildPathOnlyAttachmentInfo,
   hardDeleteBotAttachment,
@@ -33,6 +39,8 @@ import {
 } from './botAttachmentStore'
 import { ensureImageThumbnail, type ImageThumbnailGenerator } from './botMedia'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
+import { resolveEffectiveSkillsForBot } from './effectiveSkills'
+import { resolveContainedExternalFile } from './externalSkillSources'
 
 export const BOT_ATTACHMENT_TOOL_NAMES: readonly string[] = [
   'bot_read_attachment',
@@ -120,13 +128,14 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: false,
     promptSnippet: 'Read metadata, extracted Markdown text, image description, or image bytes for a stored attachment',
     description:
-      'Retrieve a stored attachment by its attachmentId (from the prompt manifest or bot_search_history). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand.',
+      'Retrieve a stored attachment by its attachmentId (from the prompt manifest, bot_search_history, or get_skill). Also resolves included Skill Library attachment handles (libatt:<id>) and included external skill bundle file handles (extfile:<skillId>:<relativePath>). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand.',
     parameters: {
       type: 'object',
       properties: {
         attachmentId: {
           type: 'string',
-          description: 'The UUID attachmentId from the <attachments-manifest> block or bot_search_history.',
+          description:
+            'Attachment UUID from <attachments-manifest> / bot_search_history, library attachment handle (libatt:<id>), or external skill file handle (extfile:<skillId>:<relativePath>) from get_skill.',
         },
         includeImage: {
           type: 'boolean',
@@ -153,18 +162,247 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
       if (!attachmentId) {
         return { text: 'Provide a non-empty attachmentId.', details: { found: false }, isError: true }
       }
-      const record = getDb().getAttachment(ctx.botId, attachmentId)
-      if (!record) {
+      const rawMaxChars = optionalPositiveInt(params.maxChars) ?? BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS
+      const maxChars = Math.max(100, Math.min(200_000, rawMaxChars))
+      const includeImage = params.includeImage !== false
+      const store = getDb()
+
+      // 1. External skill bundle file handle: extfile:<externalSkillId>:<relativePath> (FR-20)
+      if (attachmentId.startsWith('extfile:')) {
+        const parsedExt = parseExternalFileHandle(attachmentId)
+        if (!parsedExt) {
+          return {
+            text: `Invalid external skill file handle "${attachmentId}": path traversal, absolute paths, and VCS paths are forbidden.`,
+            details: { found: false, source: 'external', error: 'invalid-handle' },
+            isError: true,
+          }
+        }
+        const { effective } = resolveEffectiveSkillsForBot(store, ctx.botId)
+        const extSkill = effective.find(
+          (entry) => entry.source === 'external' && entry.externalId === parsedExt.externalSkillId,
+        )
+        if (!extSkill || extSkill.source !== 'external') {
+          return {
+            text: `External skill "${parsedExt.externalSkillId}" is not included for this bot; cannot read "${parsedExt.relativePath}".`,
+            details: { found: false, source: 'external', error: 'not-included' },
+            isError: true,
+          }
+        }
+        const contained = await resolveContainedExternalFile(extSkill.folderPath, parsedExt.relativePath)
+        if (!contained.ok) {
+          return {
+            text: contained.error,
+            details: { found: false, source: 'external', error: 'path-containment' },
+            isError: true,
+          }
+        }
+        const stat = await fs.stat(contained.realPath).catch(() => null)
+        if (!stat || !stat.isFile()) {
+          return {
+            text: `File "${contained.relativePath}" in external skill "${extSkill.name}" does not exist or is not a regular file.`,
+            details: { found: false, source: 'external' },
+            isError: true,
+          }
+        }
+        const mimeType = inferMimeTypeFromName(contained.relativePath)
+        const kind = classifyAttachmentKind(mimeType, contained.relativePath)
+        const lines: string[] = [
+          `External skill file ${attachmentId}`,
+          `Skill: ${extSkill.name} (${extSkill.handle}, source: ${extSkill.sourceLabel})`,
+          `Relative path: ${contained.relativePath}`,
+          `Path: ${contained.realPath}`,
+          `Kind: ${kind}`,
+          `MIME type: ${mimeType}`,
+          `Size: ${formatAttachmentBytes(stat.size)} (${stat.size} bytes)`,
+        ]
+        const sections: string[] = [lines.join('\n')]
+        let images: Array<{ type: 'image'; data: string; mimeType: string }> | undefined
+        let extractedTruncated = false
+
+        if (kind === 'image' && includeImage) {
+          if (stat.size > MAX_IMAGE_BYTES) {
+            sections.push(`Note: Image exceeds ${formatAttachmentBytes(MAX_IMAGE_BYTES)} inline limit; inspect at ${contained.realPath}.`)
+          } else if (!activeModelSupportsImages(ctx.botId)) {
+            sections.push('Note: Active model does not support image inputs; raw image omitted.')
+          } else {
+            let payload: { data: string; mimeType: string } | null = null
+            const resizer = getPrepareImageForModel ? getPrepareImageForModel(ctx.botId) : prepareImageForModel
+            if (resizer) {
+              payload = await resizer(contained.realPath).catch(() => null)
+            } else if (STANDARD_IMAGE_MIMES.has(mimeType.toLowerCase())) {
+              const bytes = await fs.readFile(contained.realPath).catch(() => null)
+              if (bytes) payload = { data: bytes.toString('base64'), mimeType: mimeType.toLowerCase() }
+            }
+            if (payload) images = [{ type: 'image', data: payload.data, mimeType: payload.mimeType }]
+          }
+        } else if (kind === 'video' || kind === 'audio') {
+          sections.push(`Note: Binary ${kind} file is metadata-only and not inlined; path: ${contained.realPath}.`)
+        } else if (stat.size > EXTERNAL_SKILL_MAX_INLINE_TEXT_BYTES) {
+          sections.push(
+            `Note: File is ${formatAttachmentBytes(stat.size)} (exceeds ${formatAttachmentBytes(EXTERNAL_SKILL_MAX_INLINE_TEXT_BYTES)} inline limit). Do not inline large/binary files; run scripts/binaries via run_skill_script or inspect directly at ${contained.realPath}.`,
+          )
+        } else {
+          const bytes = await fs.readFile(contained.realPath).catch(() => null)
+          if (bytes) {
+            let decodedText: string | null = null
+            if (!looksBinary(bytes)) {
+              try {
+                decodedText = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+              } catch {
+                decodedText = null
+              }
+            }
+            if (decodedText === null) {
+              sections.push(
+                `Note: Binary file content is not inlined. If this is an executable/tool, run it via run_skill_script(skill="${extSkill.name}", script="${contained.relativePath}") or inspect at ${contained.realPath}.`,
+              )
+            } else {
+              extractedTruncated = decodedText.length > maxChars
+              const body = extractedTruncated
+                ? `${decodedText.slice(0, maxChars)}\n… (truncated; ${decodedText.length - maxChars} more characters)`
+                : decodedText
+              sections.push(`File contents:\n${body}`)
+            }
+          }
+        }
+
         return {
-          text: `Attachment "${attachmentId}" was not found in this bot’s attachment store (it may have been deleted).`,
+          text: sections.join('\n\n'),
+          ...(images ? { images } : {}),
+          details: {
+            found: true,
+            source: 'external',
+            skillHandle: extSkill.handle,
+            attachment: {
+              id: attachmentId,
+              originalName: contained.relativePath,
+              relativePath: contained.relativePath,
+              storedPath: contained.realPath,
+              kind,
+              mimeType,
+              sizeBytes: stat.size,
+              extractedTruncated,
+              imageIncluded: Boolean(images?.length),
+            },
+          },
+        }
+      }
+
+      // 2. Profile Skill Library attachment handle: libatt:<id> (or bare UUID if not found locally)
+      const explicitLibAttId = parseLibraryAttachmentHandle(attachmentId)
+      const localRecord = explicitLibAttId ? null : store.getAttachment(ctx.botId, attachmentId)
+
+      if (!localRecord) {
+        const candidateLibId = explicitLibAttId ?? attachmentId
+        const libAtt = store.skillLibrary.getProfileAttachment(candidateLibId)
+        if (libAtt) {
+          const { effective } = resolveEffectiveSkillsForBot(store, ctx.botId)
+          const includedLib = effective.find(
+            (entry) => entry.source === 'library' && entry.libraryId === libAtt.skillId,
+          )
+          if (!includedLib || includedLib.source !== 'library') {
+            return {
+              text: `Library attachment "${attachmentId}" belongs to a Skill Library skill that is not included for this bot.`,
+              details: { found: false, source: 'library', error: 'not-included' },
+              isError: true,
+            }
+          }
+
+          const durationLabel = formatMediaDuration(libAtt.mediaDurationMs)
+          const lines: string[] = [
+            `Library attachment ${libAtt.handle}`,
+            `Skill: ${includedLib.name} (${includedLib.handle}, source: Skill Library)`,
+            `Name: ${libAtt.originalName}`,
+            `Stored name: ${libAtt.storedName}`,
+            `Stored path: ${libAtt.storedPath}`,
+            `Kind: ${libAtt.kind}`,
+            `MIME type: ${libAtt.mimeType}`,
+            `Size: ${formatAttachmentBytes(libAtt.sizeBytes)} (${libAtt.sizeBytes} bytes)`,
+            ...(durationLabel ? [`Duration: ${durationLabel}`] : []),
+            ...(libAtt.mediaWidth != null && libAtt.mediaHeight != null
+              ? [`Dimensions: ${libAtt.mediaWidth}×${libAtt.mediaHeight}`]
+              : []),
+            `Added: ${new Date(libAtt.createdAt).toISOString()}`,
+            `Extraction status: ${libAtt.extractionStatus}`,
+            ...(libAtt.extractionError ? [`Extraction note: ${libAtt.extractionError}`] : []),
+          ]
+          const sections: string[] = [lines.join('\n')]
+          if (libAtt.imageDescription.trim()) {
+            sections.push(`Image description:\n${libAtt.imageDescription.trim()}`)
+          }
+          let extractedTruncated = false
+          if (libAtt.extractedText.trim()) {
+            const raw = libAtt.extractedText
+            extractedTruncated = raw.length > maxChars
+            const body = extractedTruncated
+              ? `${raw.slice(0, maxChars)}\n… (truncated; ${raw.length - maxChars} more characters)`
+              : raw
+            sections.push(`Extracted text:\n${body}`)
+          } else if (libAtt.kind === 'text' && libAtt.sizeBytes <= EXTERNAL_SKILL_MAX_INLINE_TEXT_BYTES) {
+            const bytes = await fs.readFile(libAtt.storedPath).catch(() => null)
+            if (bytes && !looksBinary(bytes)) {
+              const raw = bytes.toString('utf8')
+              extractedTruncated = raw.length > maxChars
+              const body = extractedTruncated
+                ? `${raw.slice(0, maxChars)}\n… (truncated; ${raw.length - maxChars} more characters)`
+                : raw
+              sections.push(`Extracted text:\n${body}`)
+            }
+          }
+
+          let images: Array<{ type: 'image'; data: string; mimeType: string }> | undefined
+          if (libAtt.kind === 'image' && includeImage) {
+            if (!activeModelSupportsImages(ctx.botId)) {
+              sections.push('Note: Active model does not support image inputs; raw image omitted.')
+            } else {
+              let payload: { data: string; mimeType: string } | null = null
+              const resizer = getPrepareImageForModel ? getPrepareImageForModel(ctx.botId) : prepareImageForModel
+              if (resizer) {
+                payload = await resizer(libAtt.storedPath).catch(() => null)
+              } else if (STANDARD_IMAGE_MIMES.has(libAtt.mimeType.toLowerCase())) {
+                const bytes = await fs.readFile(libAtt.storedPath).catch(() => null)
+                if (bytes) payload = { data: bytes.toString('base64'), mimeType: libAtt.mimeType.toLowerCase() }
+              }
+              if (payload) images = [{ type: 'image', data: payload.data, mimeType: payload.mimeType }]
+            }
+          }
+
+          return {
+            text: sections.join('\n\n'),
+            ...(images ? { images } : {}),
+            details: {
+              found: true,
+              source: 'library',
+              skillHandle: includedLib.handle,
+              attachment: {
+                id: libAtt.handle,
+                rawId: libAtt.id,
+                originalName: libAtt.originalName,
+                storedName: libAtt.storedName,
+                storedPath: libAtt.storedPath,
+                kind: libAtt.kind,
+                mimeType: libAtt.mimeType,
+                sizeBytes: libAtt.sizeBytes,
+                extractionStatus: libAtt.extractionStatus,
+                extractionError: libAtt.extractionError,
+                extractedTruncated,
+                hasImageDescription: Boolean(libAtt.imageDescription.trim()),
+                hasExtractedText: Boolean(libAtt.extractedText.trim()),
+                imageIncluded: Boolean(images?.length),
+                createdAt: libAtt.createdAt,
+              },
+            },
+          }
+        }
+
+        return {
+          text: `Attachment "${attachmentId}" was not found in this bot’s attachment store (it may have been deleted or not included).`,
           details: { found: false },
           isError: true,
         }
       }
 
-      const rawMaxChars = optionalPositiveInt(params.maxChars) ?? BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS
-      const maxChars = Math.max(100, Math.min(200_000, rawMaxChars))
-      const includeImage = params.includeImage !== false
+      const record = localRecord
       const durationLabel = formatMediaDuration(record.mediaDurationMs)
       const msgIds = record.messageIds?.length
         ? record.messageIds

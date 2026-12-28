@@ -495,6 +495,7 @@ function App() {
   useAppEvent('bots:channel', (payload) => useBots.getState().observeChannelEvent(payload))
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:knowledge', (payload) => useBots.getState().syncBotKnowledge(payload))
+  useAppEvent('bots:skill-library', (payload) => useBots.getState().observeSkillLibraryChanged(payload))
   useAppEvent('bots:pins', (payload) => useBots.getState().syncBotPins(payload))
   useAppEvent('bots:routines', (payload) => useBots.getState().syncBotRoutines(payload))
   useAppEvent('bots:routine-failed', (payload) => notifyBotRoutineFailure(payload))

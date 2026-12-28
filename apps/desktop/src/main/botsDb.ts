@@ -123,6 +123,7 @@ import { parseBotQueuedLineage, type BotQueuedLineage } from '../shared/botMetri
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
+import { createSkillLibraryDb, type SkillLibraryDb } from './skillLibraryDb'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
 import {
   configureSqliteConnection,
@@ -353,7 +354,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 26
+export const BOTS_SCHEMA_VERSION = 27
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -1103,6 +1104,7 @@ export interface ClearBotConversationDbResult {
 export interface BotsDb {
   readonly filePath: string
   readonly metrics: BotMetricsStore
+  readonly skillLibrary: SkillLibraryDb
   getJournalMode(): string
   getSchemaVersion(): number
   listBots(): BotRecord[]
@@ -2658,6 +2660,179 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       )
     },
   },
+  {
+    version: 27,
+    description:
+      'Add profile Skill Library, profile skill attachments, external skill sources, per-bot tri-state skill inclusions, and source-aware skill analytics columns',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS profile_skills (
+          id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+          name                TEXT NOT NULL,
+          name_key            TEXT NOT NULL UNIQUE,
+          description         TEXT NOT NULL,
+          content             TEXT NOT NULL,
+          include_in_all_bots INTEGER NOT NULL DEFAULT 0,
+          created_at          INTEGER NOT NULL,
+          updated_at          INTEGER NOT NULL,
+          last_used_at        INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_profile_skills_updated
+          ON profile_skills(updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_profile_skills_include_all
+          ON profile_skills(include_in_all_bots) WHERE include_in_all_bots = 1;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS profile_skills_fts USING fts5(
+          content,
+          name,
+          description,
+          content='profile_skills',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+
+        CREATE TABLE IF NOT EXISTS profile_skill_attachments (
+          seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+          id                 TEXT NOT NULL UNIQUE,
+          skill_id           INTEGER NOT NULL REFERENCES profile_skills(id) ON DELETE CASCADE,
+          stored_name        TEXT NOT NULL,
+          stored_path        TEXT NOT NULL,
+          original_path      TEXT,
+          original_name      TEXT NOT NULL,
+          mime_type          TEXT NOT NULL,
+          size_bytes         INTEGER NOT NULL,
+          kind               TEXT NOT NULL,
+          extraction_status  TEXT NOT NULL DEFAULT 'pending',
+          extraction_error   TEXT,
+          extracted_text     TEXT NOT NULL DEFAULT '',
+          image_description  TEXT NOT NULL DEFAULT '',
+          content_hash       TEXT,
+          thumbnail_path     TEXT,
+          media_duration_ms  INTEGER,
+          media_width        INTEGER,
+          media_height       INTEGER,
+          created_at         INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_profile_skill_attachments_skill
+          ON profile_skill_attachments(skill_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_profile_skill_attachments_hash
+          ON profile_skill_attachments(content_hash) WHERE content_hash IS NOT NULL;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS profile_skill_attachments_fts USING fts5(
+          original_name,
+          extracted_text,
+          image_description,
+          content='profile_skill_attachments',
+          content_rowid='seq',
+          tokenize='unicode61'
+        );
+
+        CREATE TABLE IF NOT EXISTS profile_skill_sources (
+          id               TEXT PRIMARY KEY,
+          root_path        TEXT NOT NULL UNIQUE,
+          label            TEXT NOT NULL,
+          is_default       INTEGER NOT NULL DEFAULT 0,
+          enabled          INTEGER NOT NULL DEFAULT 1,
+          last_scanned_at  INTEGER,
+          last_error       TEXT,
+          created_at       INTEGER NOT NULL,
+          updated_at       INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS profile_external_skills (
+          seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+          id                  TEXT NOT NULL UNIQUE,
+          source_id           TEXT NOT NULL REFERENCES profile_skill_sources(id) ON DELETE CASCADE,
+          relative_path       TEXT NOT NULL,
+          folder_path         TEXT NOT NULL,
+          skill_md_path       TEXT NOT NULL,
+          name                TEXT,
+          name_key            TEXT,
+          description         TEXT,
+          content             TEXT NOT NULL DEFAULT '',
+          status              TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'invalid', 'missing')),
+          validation_error    TEXT,
+          content_hash        TEXT,
+          manifest_json       TEXT NOT NULL DEFAULT '[]',
+          file_count          INTEGER NOT NULL DEFAULT 0,
+          script_count        INTEGER NOT NULL DEFAULT 0,
+          manifest_truncated  INTEGER NOT NULL DEFAULT 0,
+          include_in_all_bots INTEGER NOT NULL DEFAULT 0,
+          discovered_at       INTEGER NOT NULL,
+          updated_at          INTEGER NOT NULL,
+          last_seen_at        INTEGER,
+          UNIQUE(source_id, relative_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_profile_external_skills_source
+          ON profile_external_skills(source_id);
+        CREATE INDEX IF NOT EXISTS idx_profile_external_skills_name_key
+          ON profile_external_skills(name_key) WHERE name_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_profile_external_skills_include_all
+          ON profile_external_skills(include_in_all_bots) WHERE include_in_all_bots = 1;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS profile_external_skills_fts USING fts5(
+          content,
+          name,
+          description,
+          relative_path,
+          content='profile_external_skills',
+          content_rowid='seq',
+          tokenize='unicode61'
+        );
+
+        CREATE TABLE IF NOT EXISTS bot_skill_inclusions (
+          bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          skill_source  TEXT NOT NULL CHECK (skill_source IN ('library', 'external')),
+          skill_ref_id  TEXT NOT NULL,
+          mode          TEXT NOT NULL DEFAULT 'inherit' CHECK (mode IN ('inherit', 'include', 'exclude')),
+          included_at   INTEGER,
+          updated_at    INTEGER NOT NULL,
+          last_used_at  INTEGER,
+          PRIMARY KEY (bot_id, skill_source, skill_ref_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_inclusions_skill
+          ON bot_skill_inclusions(skill_source, skill_ref_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_skill_inclusions_bot
+          ON bot_skill_inclusions(bot_id, mode);
+      `)
+
+      // Source-aware skill analytics columns (preserving all existing v23-v26 rows as local)
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'skill_source')) {
+        db.exec("ALTER TABLE bot_skill_usage_metrics ADD COLUMN skill_source TEXT NOT NULL DEFAULT 'local';")
+      }
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'skill_ref_id')) {
+        db.exec('ALTER TABLE bot_skill_usage_metrics ADD COLUMN skill_ref_id TEXT;')
+      }
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'source_id')) {
+        db.exec('ALTER TABLE bot_skill_usage_metrics ADD COLUMN source_id TEXT;')
+      }
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'source_label')) {
+        db.exec('ALTER TABLE bot_skill_usage_metrics ADD COLUMN source_label TEXT;')
+      }
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'relative_path')) {
+        db.exec('ALTER TABLE bot_skill_usage_metrics ADD COLUMN relative_path TEXT;')
+      }
+      if (!hasColumn(db, 'bot_skill_usage_metrics', 'inclusion_origin')) {
+        db.exec('ALTER TABLE bot_skill_usage_metrics ADD COLUMN inclusion_origin TEXT;')
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_bot_skill_usage_source_created ON bot_skill_usage_metrics(skill_source, created_at DESC);',
+      )
+
+      if (!hasColumn(db, 'bot_skill_metrics_rollups', 'skill_source')) {
+        db.exec("ALTER TABLE bot_skill_metrics_rollups ADD COLUMN skill_source TEXT NOT NULL DEFAULT 'local';")
+      }
+      if (!hasColumn(db, 'bot_skill_metrics_rollups', 'skill_ref_id')) {
+        db.exec("ALTER TABLE bot_skill_metrics_rollups ADD COLUMN skill_ref_id TEXT NOT NULL DEFAULT '';")
+      }
+      if (!hasColumn(db, 'bot_skill_metrics_rollups', 'source_label')) {
+        db.exec("ALTER TABLE bot_skill_metrics_rollups ADD COLUMN source_label TEXT NOT NULL DEFAULT '';")
+      }
+      if (!hasColumn(db, 'bot_skill_metrics_rollups', 'relative_path')) {
+        db.exec("ALTER TABLE bot_skill_metrics_rollups ADD COLUMN relative_path TEXT NOT NULL DEFAULT '';")
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -2689,6 +2864,24 @@ export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   if (hasAttachmentsFts) {
     db.exec("INSERT INTO bot_attachments_fts(bot_attachments_fts) VALUES('integrity-check');")
   }
+  const hasProfileSkillsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_skills_fts'")
+    .get()
+  if (hasProfileSkillsFts) {
+    db.exec("INSERT INTO profile_skills_fts(profile_skills_fts) VALUES('integrity-check');")
+  }
+  const hasProfileAttsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_skill_attachments_fts'")
+    .get()
+  if (hasProfileAttsFts) {
+    db.exec("INSERT INTO profile_skill_attachments_fts(profile_skill_attachments_fts) VALUES('integrity-check');")
+  }
+  const hasExternalSkillsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_external_skills_fts'")
+    .get()
+  if (hasExternalSkillsFts) {
+    db.exec("INSERT INTO profile_external_skills_fts(profile_external_skills_fts) VALUES('integrity-check');")
+  }
 }
 
 export interface OpenBotsDbOptions {
@@ -2705,6 +2898,7 @@ export interface OpenBotsDbOptions {
 /** Wrap an already configured and migrated `SqliteDatabase` into a `BotsDb` handle. */
 export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb {
   const metrics = createBotMetricsStore(db)
+  const skillLibrary = createSkillLibraryDb(db)
 
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
@@ -3480,6 +3674,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   return {
     filePath,
     metrics,
+    skillLibrary,
     getJournalMode() {
       const row = db.prepare('PRAGMA journal_mode').get()
       return String(row?.journal_mode ?? '').toLowerCase()

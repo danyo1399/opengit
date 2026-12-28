@@ -28,6 +28,7 @@ import {
   ArrowUp,
   Bell,
   BellRing,
+  BookMarked,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -124,6 +125,7 @@ import { AttachmentsSubView } from './components/AttachmentsSubView'
 import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
 import { DisplayZoomControl, DisplayZoomSheet } from './components/DisplayZoomControl'
 import { KnowledgeSubView } from './components/KnowledgeSubView'
+import { SkillLibrarySubView } from './components/SkillLibrarySubView'
 import { PushNotificationSheet } from './components/PushNotificationSheet'
 import { RoutinesSubView } from './components/RoutinesSubView'
 import { WorkflowsSubView } from './components/WorkflowsSubView'
@@ -715,6 +717,7 @@ function BotListPanel({
   const groups = useRemoteBots((state) => state.groups)
   const builtinGroupCollapsed = useRemoteBots((state) => state.builtinGroupCollapsed)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
+  const skillLibraryOpen = useRemoteBots((state) => state.skillLibraryOpen)
   const loaded = useRemoteBots((state) => state.loaded)
   const error = useRemoteBots((state) => state.error)
   const degraded = useRemoteBots((state) => state.degraded)
@@ -1195,6 +1198,17 @@ function BotListPanel({
           </span>
         </div>
         <div className="rw-topbar__actions">
+          <button
+            type="button"
+            className={cx('rw-icon-btn', skillLibraryOpen && 'rw-icon-btn--active')}
+            aria-label="Skill Library"
+            aria-pressed={skillLibraryOpen}
+            title="Skill Library"
+            data-testid="bots-open-skill-library"
+            onClick={() => useRemoteBots.getState().openSkillLibrary(null)}
+          >
+            <BookMarked className="rw-icon" aria-hidden />
+          </button>
           <button
             type="button"
             className="rw-icon-btn"
@@ -1728,6 +1742,8 @@ function BotChatPanel({
   const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const knowledgeLoaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
   const storedKnowledge = useRemoteBots((state) => state.knowledgeByBot[bot.id])
+  const skillInclusionsLoaded = useRemoteBots((state) => Boolean(state.skillInclusionsLoadedByBot[bot.id]))
+  const storedSkillInclusions = useRemoteBots((state) => state.skillInclusionsByBot[bot.id])
   const routinesLoaded = useRemoteBots((state) => Boolean(state.routinesLoadedByBot[bot.id]))
   const storedRoutines = useRemoteBots((state) => state.routinesByBot[bot.id])
   const workflowsLoaded = useRemoteBots((state) => Boolean(state.workflowsLoadedByBot[bot.id]))
@@ -2330,7 +2346,8 @@ function BotChatPanel({
     ? (storedAttachments?.length ?? 0)
     : (botCounts?.attachments ?? 0)
   const storedKnowledgeCount = knowledgeLoaded
-    ? (storedKnowledge?.length ?? 0)
+    ? (storedKnowledge?.length ?? 0) +
+      (skillInclusionsLoaded ? (storedSkillInclusions ?? []).filter((e) => e.effective).length : 0)
     : (botCounts?.knowledge ?? 0)
   const storedRoutinesCount = routinesLoaded
     ? (storedRoutines?.length ?? 0)
@@ -2699,6 +2716,7 @@ function BotChatPanel({
           onBack={() => switchSubView('chat')}
           onJumpToMessage={jumpFromOverlay}
           onRequestDelete={(item) => onRequestDeleteKnowledge(bot.id, item)}
+          onOpenSkillLibrary={(ref) => useRemoteBots.getState().openSkillLibrary(ref ?? null)}
         />
       ) : activeSubView === 'routines' ? (
         <RoutinesSubView bot={bot} onBack={() => switchSubView('chat')} />
@@ -3695,6 +3713,7 @@ export function App() {
   const groups = useRemoteBots((state) => state.groups)
   const degraded = useRemoteBots((state) => state.degraded)
   const activeBotId = useRemoteBots((state) => state.activeBotId)
+  const skillLibraryOpen = useRemoteBots((state) => state.skillLibraryOpen)
   const models = useRemoteBots((state) => state.models)
   const defaultModel = useRemoteBots((state) => state.defaultModel)
   const cliHarnesses = useRemoteBots((state) => state.cliHarnesses)
@@ -4016,7 +4035,7 @@ export function App() {
         <div
           className={cx(
             'rw-shell',
-            activeBot ? 'rw-shell--chat-open' : 'rw-shell--list-open',
+            activeBot || skillLibraryOpen ? 'rw-shell--chat-open' : 'rw-shell--list-open',
             isResizingSidebar && 'rw-shell--resizing',
           )}
           data-testid="remote-app-shell"
@@ -4057,7 +4076,9 @@ export function App() {
             onKeyDown={handleSidebarResizeKeyDown}
           />
           <main className="rw-main">
-            {activeBot ? (
+            {skillLibraryOpen ? (
+              <SkillLibrarySubView onBack={() => useRemoteBots.getState().closeSkillLibrary()} />
+            ) : activeBot ? (
               <BotChatPanel
                 bot={activeBot}
                 pushDeviceActive={pushDeviceActive}

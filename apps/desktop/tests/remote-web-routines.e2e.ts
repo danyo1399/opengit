@@ -5,8 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium, type Browser } from 'playwright-core'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createEventBus } from '../src/main/events'
-import { createRemoteWebServer } from '../src/main/remoteWebServer'
-import type { BotsApi } from '../src/shared/api'
+import { createRemoteWebServer, type CreateRemoteWebServerOptions } from '../src/main/remoteWebServer'
 import type { AgentModelInfo, AgentTranscript } from '../src/shared/agentChat'
 import type { BotDetail, BotSummary } from '../src/shared/bots'
 import type { BotRoutine } from '../src/shared/routines'
@@ -147,7 +146,7 @@ describe('Remote Web scheduled routines E2E (issue #139)', () => {
       routines: [...routines],
     })
 
-    const stubBots: BotsApi = {
+    const stubBots: CreateRemoteWebServerOptions['bots'] = {
       list: async () => ({
         bots: [makeBotSummary()],
         groups: [],

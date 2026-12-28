@@ -123,6 +123,7 @@ export interface EventMap {
   'bot.list': AppEvents['bots:list']
   'bot.attachments': AppEvents['bots:attachments']
   'bot.knowledge': AppEvents['bots:knowledge']
+  'bot.skillLibrary': AppEvents['bots:skill-library']
   'bot.pins': AppEvents['bots:pins']
   'bot.routines': AppEvents['bots:routines']
   'bot.routineFailure': AppEvents['bots:routine-failed']

@@ -78,13 +78,42 @@ export function getUserVersion(db: SqliteDatabase): number {
   return Number(row?.user_version ?? 0)
 }
 
+const activeTxDepth = new WeakMap<SqliteDatabase, number>()
+let savepointSeq = 0
+
 /**
  * Execute `fn` inside a SQLite transaction, committing on success and rolling
- * back on error. Use `'IMMEDIATE'` for migrations/writes that need to acquire
- * the write lock up front so `busy_timeout` is respected in WAL mode.
+ * back on error. Nested calls on the same connection automatically use SQLite
+ * `SAVEPOINT`s so outer transactions remain atomic without throwing
+ * `cannot start a transaction within a transaction`.
+ * Use `'IMMEDIATE'` for migrations/writes that need to acquire the write lock
+ * up front so `busy_timeout` is respected in WAL mode.
  */
 export function withTransaction<T>(db: SqliteDatabase, fn: () => T, mode: TransactionMode = 'DEFERRED'): T {
+  const depth = activeTxDepth.get(db) ?? 0
+  if (depth > 0) {
+    const sp = `sp_og_${++savepointSeq}`
+    db.exec(`SAVEPOINT ${sp};`)
+    activeTxDepth.set(db, depth + 1)
+    try {
+      const result = fn()
+      db.exec(`RELEASE SAVEPOINT ${sp};`)
+      return result
+    } catch (error) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp};`)
+        db.exec(`RELEASE SAVEPOINT ${sp};`)
+      } catch {
+        // Ignore rollback failures if the outer transaction was already closed.
+      }
+      throw error
+    } finally {
+      activeTxDepth.set(db, depth)
+    }
+  }
+
   db.exec(mode === 'IMMEDIATE' ? 'BEGIN IMMEDIATE;' : 'BEGIN;')
+  activeTxDepth.set(db, 1)
   try {
     const result = fn()
     db.exec('COMMIT;')
@@ -96,6 +125,8 @@ export function withTransaction<T>(db: SqliteDatabase, fn: () => T, mode: Transa
       // Ignore rollback failures if the transaction was already closed.
     }
     throw error
+  } finally {
+    activeTxDepth.delete(db)
   }
 }
 

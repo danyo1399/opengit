@@ -14,6 +14,7 @@ import {
   floorToHourBucket,
   floorToTimeBucket,
   formatMetricToolDisplayName,
+  isBotSkillMetricSource,
   isBotSkillUsageAction,
   isBotSkillUsageOutcome,
   isBotToolCallStatus,
@@ -27,6 +28,8 @@ import {
   type BotMetricsFilterOptions,
   type BotMetricsResolvedTimeBucket,
   type BotRootTriggerKind,
+  type BotSkillInclusionOrigin,
+  type BotSkillMetricSource,
   type BotSkillSeriesGroupBy,
   type BotSkillsMetricsComparison,
   type BotSkillsMetricsDashboardData,
@@ -119,6 +122,12 @@ export interface RecordBotSkillUsageMetricInput {
   botId: string
   botName: string
   action: BotSkillUsageAction
+  skillSource?: BotSkillMetricSource | null
+  skillRefId?: string | null
+  sourceId?: string | null
+  sourceLabel?: string | null
+  relativePath?: string | null
+  inclusionOrigin?: BotSkillInclusionOrigin | null
   skillId?: number | null
   skillName?: string | null
   targetKey?: string | null
@@ -313,22 +322,25 @@ export function createBotToolSkillMetricsSubStore(
   const stmtInsertSkillUsageIgnore = db.prepare(`
     INSERT OR IGNORE INTO bot_skill_usage_metrics (
       event_id, call_id, exchange_id, turn_id, trace_id, bot_id, bot_name,
-      action, skill_id, skill_name, target_key, resolved, query_filtered,
+      action, skill_source, skill_ref_id, source_id, source_label, relative_path, inclusion_origin,
+      skill_id, skill_name, target_key, resolved, query_filtered,
       script_name, script_runtime, outcome, duration_ms,
       provider, model, api, reasoning_level, cause_kind, trigger_kind,
       delegation_depth, parent_bot_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
 
   const stmtUpsertSkillRollup = db.prepare(`
     INSERT INTO bot_skill_metrics_rollups (
       granularity, bucket_start, bot_id, bot_name, action, target_key,
+      skill_source, skill_ref_id, source_label, relative_path,
       skill_id, skill_name, resolved, script_name, outcome, query_filtered,
       provider, model, api, reasoning_level, trigger_kind, cause_kind,
       delegation_depth, parent_bot_id,
       event_count, duration_ms_sum, last_used_at, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
       ?, ?,
@@ -340,6 +352,10 @@ export function createBotToolSkillMetricsSubStore(
       reasoning_level, trigger_kind, cause_kind, delegation_depth, parent_bot_id
     ) DO UPDATE SET
       bot_name = CASE WHEN excluded.bot_name != '' THEN excluded.bot_name ELSE bot_skill_metrics_rollups.bot_name END,
+      skill_source = CASE WHEN excluded.skill_source != '' THEN excluded.skill_source ELSE bot_skill_metrics_rollups.skill_source END,
+      skill_ref_id = CASE WHEN excluded.skill_ref_id != '' THEN excluded.skill_ref_id ELSE bot_skill_metrics_rollups.skill_ref_id END,
+      source_label = CASE WHEN excluded.source_label != '' THEN excluded.source_label ELSE bot_skill_metrics_rollups.source_label END,
+      relative_path = CASE WHEN excluded.relative_path != '' THEN excluded.relative_path ELSE bot_skill_metrics_rollups.relative_path END,
       skill_id = CASE WHEN excluded.skill_id > 0 THEN excluded.skill_id ELSE bot_skill_metrics_rollups.skill_id END,
       skill_name = CASE WHEN excluded.skill_name != '' THEN excluded.skill_name ELSE bot_skill_metrics_rollups.skill_name END,
       event_count = bot_skill_metrics_rollups.event_count + 1,
@@ -1204,23 +1220,31 @@ export function createBotToolSkillMetricsSubStore(
   // ==========================================================================
 
   interface SavedSkillInfo {
-    id: number
+    targetKey: string
+    skillSource: BotSkillMetricSource
+    skillRefId: string | null
+    sourceLabel: string | null
+    relativePath: string | null
+    id: number | null
     name: string
-    botId: string
-    botName: string
+    botId: string | null
+    botName: string | null
+    missing: boolean
   }
 
-  function loadCurrentSavedSkills(botIds?: readonly string[]): Map<number, SavedSkillInfo> {
+  function loadCurrentSavedSkills(botIds?: readonly string[]): Map<string, SavedSkillInfo> {
+    const map = new Map<string, SavedSkillInfo>()
+
+    // 1. Bot-local skills
     const conds = ["k.kind = 'skill'"]
     const params: Array<string | number> = []
-    if (botIds && botIds.length > 0) {
-      const cleanIds = [...new Set(botIds.map((id) => id.trim()).filter(Boolean))]
-      if (cleanIds.length > 0) {
-        conds.push(`k.bot_id IN (${cleanIds.map(() => '?').join(', ')})`)
-        params.push(...cleanIds)
-      }
+    const cleanBotIds =
+      botIds && botIds.length > 0 ? [...new Set(botIds.map((id) => id.trim()).filter(Boolean))] : []
+    if (cleanBotIds.length > 0) {
+      conds.push(`k.bot_id IN (${cleanBotIds.map(() => '?').join(', ')})`)
+      params.push(...cleanBotIds)
     }
-    const rows = db
+    const localRows = db
       .prepare(
         `SELECT k.id, k.name, k.bot_id, COALESCE(NULLIF(b.name, ''), k.bot_id) AS bot_name
          FROM bot_knowledge k
@@ -1230,17 +1254,115 @@ export function createBotToolSkillMetricsSubStore(
       )
       .all(...params)
 
-    const map = new Map<number, SavedSkillInfo>()
-    for (const row of rows) {
+    for (const row of localRows) {
       const id = num(row.id)
       if (id <= 0) continue
-      map.set(id, {
+      const targetKey = `id:${id}`
+      map.set(targetKey, {
+        targetKey,
+        skillSource: 'local',
+        skillRefId: null,
+        sourceLabel: null,
+        relativePath: null,
         id,
         name: cleanStr(row.name) || `skill-${id}`,
         botId: cleanStr(row.bot_id),
         botName: cleanStr(row.bot_name) || cleanStr(row.bot_id),
+        missing: false,
       })
     }
+
+    // 2. Profile Skill Library managed skills (included in filtered bots, or all profile library skills when unfiltered)
+    const hasProfileSkills = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_skills'").get(),
+    )
+    if (hasProfileSkills) {
+      const libRows = db.prepare('SELECT id, name, include_in_all_bots FROM profile_skills ORDER BY updated_at DESC, id DESC').all()
+      let includedLibIds: Set<string> | null = null
+      if (cleanBotIds.length > 0) {
+        includedLibIds = new Set<string>()
+        const incRows = db
+          .prepare(
+            `SELECT bot_id, skill_ref_id, mode FROM bot_skill_inclusions
+             WHERE skill_source = 'library' AND bot_id IN (${cleanBotIds.map(() => '?').join(', ')})`,
+          )
+          .all(...cleanBotIds)
+        const modeBySkillAndBot = new Map<string, string>()
+        for (const r of incRows) modeBySkillAndBot.set(`${String(r.skill_ref_id)}:${String(r.bot_id)}`, String(r.mode))
+        for (const lib of libRows) {
+          const refId = String(lib.id)
+          const incAll = num(lib.include_in_all_bots) === 1
+          const effectiveForAny = cleanBotIds.some((bid) => {
+            const m = modeBySkillAndBot.get(`${refId}:${bid}`) ?? 'inherit'
+            return m === 'include' || (m === 'inherit' && incAll)
+          })
+          if (effectiveForAny) includedLibIds.add(refId)
+        }
+      }
+      for (const lib of libRows) {
+        const refId = String(lib.id)
+        if (includedLibIds && !includedLibIds.has(refId)) continue
+        const targetKey = `library:${refId}`
+        map.set(targetKey, {
+          targetKey,
+          skillSource: 'library',
+          skillRefId: refId,
+          sourceLabel: 'Skill Library',
+          relativePath: null,
+          id: null,
+          name: cleanStr(lib.name) || `library:${refId}`,
+          botId: null,
+          botName: null,
+          missing: false,
+        })
+      }
+
+      // 3. External folder skills (only those effectively included in at least one bot, or matching filtered bots)
+      const extRows = db
+        .prepare(
+          `SELECT e.id, e.name, e.relative_path, e.status, e.include_in_all_bots,
+                  COALESCE(NULLIF(s.label, ''), e.source_id) AS source_label,
+                  s.enabled AS source_enabled
+           FROM profile_external_skills e
+           LEFT JOIN profile_skill_sources s ON s.id = e.source_id`,
+        )
+        .all()
+      if (extRows.length > 0) {
+        const botIdsToCheck =
+          cleanBotIds.length > 0
+            ? cleanBotIds
+            : (db.prepare('SELECT id FROM bots').all().map((r) => cleanStr(r.id)).filter(Boolean))
+        const incRows = db
+          .prepare("SELECT bot_id, skill_ref_id, mode FROM bot_skill_inclusions WHERE skill_source = 'external'")
+          .all()
+        const modeBySkillAndBot = new Map<string, string>()
+        for (const r of incRows) modeBySkillAndBot.set(`${String(r.skill_ref_id)}:${String(r.bot_id)}`, String(r.mode))
+        for (const ext of extRows) {
+          const refId = cleanStr(ext.id)
+          if (!refId) continue
+          const incAll = num(ext.include_in_all_bots) === 1
+          const effectiveForAny = botIdsToCheck.some((bid) => {
+            const m = modeBySkillAndBot.get(`${refId}:${bid}`) ?? 'inherit'
+            return m === 'include' || (m === 'inherit' && incAll)
+          })
+          if (!effectiveForAny) continue
+          const targetKey = `external:${refId}`
+          map.set(targetKey, {
+            targetKey,
+            skillSource: 'external',
+            skillRefId: refId,
+            sourceLabel: cleanStr(ext.source_label) || 'External',
+            relativePath: nullableStr(ext.relative_path),
+            id: null,
+            name: cleanStr(ext.name) || cleanStr(ext.relative_path) || refId,
+            botId: null,
+            botName: null,
+            missing: cleanStr(ext.status) === 'missing',
+          })
+        }
+      }
+    }
+
     return map
   }
 
@@ -1271,12 +1393,17 @@ export function createBotToolSkillMetricsSubStore(
 
     interface SkillAcc {
       targetKey: string
+      skillSource: BotSkillMetricSource
+      skillRefId: string | null
+      sourceLabel: string | null
+      relativePath: string | null
       skillId: number | null
       skillName: string
       skillNameUpdatedAt: number
       botId: string | null
       botName: string | null
       deleted: boolean
+      missing: boolean
       lookups: number
       bots: Set<string>
       lastLookedUpAt: number | null
@@ -1298,6 +1425,7 @@ export function createBotToolSkillMetricsSubStore(
       string,
       {
         targetKey: string
+        skillSource: BotSkillMetricSource
         skillId: number | null
         skillName: string | null
         missCount: number
@@ -1306,17 +1434,21 @@ export function createBotToolSkillMetricsSubStore(
       }
     >()
 
-    // Seed all current saved skills so never-looked-up skills are always represented!
+    // Seed all current saved skills (local + included library + included external) so never-looked-up skills are represented!
     for (const saved of savedSkills.values()) {
-      const targetKey = `id:${saved.id}`
-      bySkill.set(targetKey, {
-        targetKey,
+      bySkill.set(saved.targetKey, {
+        targetKey: saved.targetKey,
+        skillSource: saved.skillSource,
+        skillRefId: saved.skillRefId,
+        sourceLabel: saved.sourceLabel,
+        relativePath: saved.relativePath,
         skillId: saved.id,
         skillName: saved.name,
         skillNameUpdatedAt: Number.MAX_SAFE_INTEGER,
         botId: saved.botId,
         botName: saved.botName,
         deleted: false,
+        missing: saved.missing,
         lookups: 0,
         bots: new Set(),
         lastLookedUpAt: null,
@@ -1334,26 +1466,58 @@ export function createBotToolSkillMetricsSubStore(
       })
     }
 
+    const canonicalSkillKey = (
+      targetKey: string,
+      skillSource: BotSkillMetricSource,
+      skillRefId: string | null,
+      skillId: number | null,
+    ): string => {
+      if (targetKey.startsWith('library:') || targetKey.startsWith('external:') || targetKey.startsWith('id:')) {
+        return targetKey
+      }
+      if (skillSource === 'library' && skillRefId) return `library:${skillRefId}`
+      if (skillSource === 'external' && skillRefId) return `external:${skillRefId}`
+      if (skillId && skillId > 0) return `id:${skillId}`
+      return targetKey
+    }
+
     const ensureResolvedSkill = (
       targetKey: string,
+      skillSource: BotSkillMetricSource,
+      skillRefId: string | null,
+      sourceLabel: string | null,
+      relativePath: string | null,
       skillId: number | null,
       snapshotName: string | null,
       botId: string | null,
       botName: string | null,
       sampleAt: number,
     ): SkillAcc => {
-      const canonicalKey = skillId && skillId > 0 ? `id:${skillId}` : targetKey
+      const canonicalKey = canonicalSkillKey(targetKey, skillSource, skillRefId, skillId)
+      const inferredSource: BotSkillMetricSource =
+        canonicalKey.startsWith('library:')
+          ? 'library'
+          : canonicalKey.startsWith('external:')
+            ? 'external'
+            : isBotSkillMetricSource(skillSource)
+              ? skillSource
+              : 'local'
       let acc = bySkill.get(canonicalKey)
       if (!acc) {
-        const current = skillId ? savedSkills.get(skillId) : undefined
+        const current = savedSkills.get(canonicalKey)
         acc = {
           targetKey: canonicalKey,
-          skillId: skillId && skillId > 0 ? skillId : null,
-          skillName: current?.name || snapshotName || (skillId ? `skill-${skillId}` : targetKey),
+          skillSource: current?.skillSource ?? inferredSource,
+          skillRefId: current?.skillRefId ?? skillRefId,
+          sourceLabel: current?.sourceLabel ?? sourceLabel,
+          relativePath: current?.relativePath ?? relativePath,
+          skillId: current?.id ?? (inferredSource === 'local' && skillId && skillId > 0 ? skillId : null),
+          skillName: current?.name || snapshotName || (skillId ? `skill-${skillId}` : canonicalKey),
           skillNameUpdatedAt: current ? Number.MAX_SAFE_INTEGER : snapshotName ? sampleAt : -1,
-          botId: current?.botId ?? botId,
-          botName: current?.botName ?? botName,
+          botId: current?.botId ?? (inferredSource === 'local' ? botId : null),
+          botName: current?.botName ?? (inferredSource === 'local' ? botName : null),
           deleted: !current,
+          missing: current?.missing ?? false,
           lookups: 0,
           bots: new Set(),
           lastLookedUpAt: null,
@@ -1370,10 +1534,11 @@ export function createBotToolSkillMetricsSubStore(
           scripts: new Map(),
         }
         bySkill.set(canonicalKey, acc)
-      } else if (!savedSkills.has(acc.skillId ?? -1) && snapshotName && sampleAt >= acc.skillNameUpdatedAt) {
-        // Keep latest historical snapshot name for deleted skills deterministically regardless of query order
+      } else if (!savedSkills.has(canonicalKey) && snapshotName && sampleAt >= acc.skillNameUpdatedAt) {
         acc.skillName = snapshotName
         acc.skillNameUpdatedAt = sampleAt
+        if (!acc.sourceLabel && sourceLabel) acc.sourceLabel = sourceLabel
+        if (!acc.relativePath && relativePath) acc.relativePath = relativePath
       }
       return acc
     }
@@ -1398,6 +1563,10 @@ export function createBotToolSkillMetricsSubStore(
     const applyUsageSample = (sample: {
       action: string
       targetKey: string
+      skillSource: BotSkillMetricSource
+      skillRefId: string | null
+      sourceLabel: string | null
+      relativePath: string | null
       skillId: number | null
       skillName: string | null
       resolved: boolean
@@ -1434,6 +1603,10 @@ export function createBotToolSkillMetricsSubStore(
           lookupHitCount += sample.count
           const acc = ensureResolvedSkill(
             sample.targetKey,
+            sample.skillSource,
+            sample.skillRefId,
+            sample.sourceLabel,
+            sample.relativePath,
             sample.skillId,
             sample.skillName,
             sample.botId || null,
@@ -1452,6 +1625,7 @@ export function createBotToolSkillMetricsSubStore(
           if (!u) {
             u = {
               targetKey: key,
+              skillSource: sample.skillSource,
               skillId: sample.skillId,
               skillName: sample.skillName,
               missCount: 0,
@@ -1478,9 +1652,14 @@ export function createBotToolSkillMetricsSubStore(
         else if (sample.outcome === 'aborted') scriptAbortedCount += sample.count
         else scriptErrorCount += sample.count
 
-        if (sample.resolved && sample.skillId) {
+        const hasIdentity = Boolean(sample.skillId || sample.skillRefId || sample.targetKey.startsWith('library:') || sample.targetKey.startsWith('external:'))
+        if (sample.resolved && hasIdentity) {
           const acc = ensureResolvedSkill(
             sample.targetKey,
+            sample.skillSource,
+            sample.skillRefId,
+            sample.sourceLabel,
+            sample.relativePath,
             sample.skillId,
             sample.skillName,
             sample.botId || null,
@@ -1530,7 +1709,8 @@ export function createBotToolSkillMetricsSubStore(
       const rows = db
         .prepare(
           `SELECT
-             s.action, s.target_key, s.skill_id, s.skill_name, s.resolved,
+             s.action, s.target_key, s.skill_source, s.skill_ref_id, s.source_label, s.relative_path,
+             s.skill_id, s.skill_name, s.resolved,
              s.query_filtered, s.script_name, s.outcome, s.duration_ms,
              s.bot_id, COALESCE(NULLIF(b.name, ''), NULLIF(s.bot_name, ''), s.bot_id) AS resolved_bot_name,
              s.created_at
@@ -1542,9 +1722,14 @@ export function createBotToolSkillMetricsSubStore(
         .all(...params)
 
       for (const row of rows) {
+        const rawSrc = cleanStr(row.skill_source)
         applyUsageSample({
           action: cleanStr(row.action),
           targetKey: cleanStr(row.target_key),
+          skillSource: isBotSkillMetricSource(rawSrc) ? rawSrc : 'local',
+          skillRefId: nullableStr(row.skill_ref_id),
+          sourceLabel: nullableStr(row.source_label),
+          relativePath: nullableStr(row.relative_path),
           skillId: nullableNum(row.skill_id),
           skillName: nullableStr(row.skill_name),
           resolved: num(row.resolved) !== 0,
@@ -1569,7 +1754,8 @@ export function createBotToolSkillMetricsSubStore(
       const rows = db
         .prepare(
           `SELECT
-             r.action, r.target_key, r.skill_id, r.skill_name, r.resolved,
+             r.action, r.target_key, r.skill_source, r.skill_ref_id, r.source_label, r.relative_path,
+             r.skill_id, r.skill_name, r.resolved,
              r.query_filtered, r.script_name, r.outcome,
              r.bot_id, COALESCE(NULLIF(b.name, ''), NULLIF(r.bot_name, ''), r.bot_id) AS resolved_bot_name,
              SUM(r.event_count) AS event_count,
@@ -1578,7 +1764,7 @@ export function createBotToolSkillMetricsSubStore(
            FROM bot_skill_metrics_rollups r
            LEFT JOIN bots b ON b.id = r.bot_id
            WHERE r.granularity = ? AND ${clause}
-           GROUP BY r.action, r.target_key, r.skill_id, r.skill_name, r.resolved, r.query_filtered, r.script_name, r.outcome, r.bot_id
+           GROUP BY r.action, r.target_key, r.skill_source, r.skill_ref_id, r.source_label, r.relative_path, r.skill_id, r.skill_name, r.resolved, r.query_filtered, r.script_name, r.outcome, r.bot_id
            ORDER BY last_used_at ASC`,
         )
         .all(rollupGran, ...params)
@@ -1589,9 +1775,14 @@ export function createBotToolSkillMetricsSubStore(
         usedRollups = true
         const sid = num(row.skill_id)
         const qf = num(row.query_filtered)
+        const rawSrc = cleanStr(row.skill_source)
         applyUsageSample({
           action: cleanStr(row.action),
           targetKey: cleanStr(row.target_key),
+          skillSource: isBotSkillMetricSource(rawSrc) ? rawSrc : 'local',
+          skillRefId: nullableStr(row.skill_ref_id),
+          sourceLabel: nullableStr(row.source_label),
+          relativePath: nullableStr(row.relative_path),
           skillId: sid > 0 ? sid : null,
           skillName: nullableStr(row.skill_name),
           resolved: num(row.resolved) !== 0,
@@ -1633,8 +1824,13 @@ export function createBotToolSkillMetricsSubStore(
       .all(...botParams)
 
     for (const row of allTimeRollupLookups) {
+      const tk = cleanStr(row.target_key)
       const sid = num(row.skill_id)
-      const key = sid > 0 ? `id:${sid}` : cleanStr(row.target_key)
+      const key = tk.startsWith('library:') || tk.startsWith('external:') || tk.startsWith('id:')
+        ? tk
+        : sid > 0
+          ? `id:${sid}`
+          : tk
       const existing = bySkill.get(key)
       if (existing) {
         const cnt = num(row.total_lookups)
@@ -1659,8 +1855,13 @@ export function createBotToolSkillMetricsSubStore(
       .all(...botParams)
 
     for (const row of allTimeRawLookups) {
+      const tk = cleanStr(row.target_key)
       const sid = nullableNum(row.skill_id)
-      const key = sid && sid > 0 ? `id:${sid}` : cleanStr(row.target_key)
+      const key = tk.startsWith('library:') || tk.startsWith('external:') || tk.startsWith('id:')
+        ? tk
+        : sid && sid > 0
+          ? `id:${sid}`
+          : tk
       const existing = bySkill.get(key)
       if (existing) {
         const cnt = num(row.total_lookups)
@@ -1707,11 +1908,16 @@ export function createBotToolSkillMetricsSubStore(
 
       skillRows.push({
         targetKey: acc.targetKey,
+        skillSource: acc.skillSource,
+        skillRefId: acc.skillRefId,
+        sourceLabel: acc.sourceLabel,
+        relativePath: acc.relativePath,
         skillId: acc.skillId,
         skillName: acc.skillName,
         botId: acc.botId,
         botName: acc.botName,
         deleted: acc.deleted,
+        ...(acc.missing ? { missing: true } : {}),
         lookups: acc.lookups,
         uniqueBots: acc.bots.size,
         lastLookedUpAt: acc.lastLookedUpAt,
@@ -1741,6 +1947,7 @@ export function createBotToolSkillMetricsSubStore(
     const unresolvedTargets: BotSkillsUnresolvedTargetRow[] = [...unresolvedByKey.values()]
       .map((u) => ({
         targetKey: u.targetKey,
+        skillSource: u.skillSource,
         targetLabel: u.skillName || (u.skillId !== null ? `#${u.skillId}` : u.targetKey),
         skillId: u.skillId,
         skillName: u.skillName,
@@ -1857,9 +2064,15 @@ export function createBotToolSkillMetricsSubStore(
       let segKey: string
       let segLabel: string
       if (groupBy === 'skill') {
-        if (sample.skillId && savedSkills.has(sample.skillId)) {
-          segKey = `id:${sample.skillId}`
-          segLabel = savedSkills.get(sample.skillId)!.name
+        const lookupKey =
+          sample.targetKey.startsWith('library:') || sample.targetKey.startsWith('external:') || sample.targetKey.startsWith('id:')
+            ? sample.targetKey
+            : sample.skillId
+              ? `id:${sample.skillId}`
+              : sample.targetKey
+        if (lookupKey && savedSkills.has(lookupKey)) {
+          segKey = lookupKey
+          segLabel = savedSkills.get(lookupKey)!.name
         } else {
           segKey = sample.targetKey || 'unknown'
           segLabel = sample.skillName || (sample.skillId ? `#${sample.skillId}` : 'Unresolved')
@@ -2173,6 +2386,19 @@ export function createBotToolSkillMetricsSubStore(
       }
       const outcome: BotSkillUsageOutcome = isBotSkillUsageOutcome(input.outcome) ? input.outcome : 'error'
       const botName = cleanStr(input.botName) || botId
+      const skillSource: BotSkillMetricSource = isBotSkillMetricSource(input.skillSource)
+        ? input.skillSource
+        : 'local'
+      const skillRefId = nullableStr(input.skillRefId)
+      const sourceId = nullableStr(input.sourceId)
+      const sourceLabel = nullableStr(input.sourceLabel)
+      const relativePath = nullableStr(input.relativePath)
+      const inclusionOrigin =
+        input.inclusionOrigin === 'local' ||
+        input.inclusionOrigin === 'explicit' ||
+        input.inclusionOrigin === 'inherited'
+          ? input.inclusionOrigin
+          : null
       const skillId =
         typeof input.skillId === 'number' && Number.isInteger(input.skillId) && input.skillId > 0
           ? input.skillId
@@ -2181,15 +2407,19 @@ export function createBotToolSkillMetricsSubStore(
       const resolved = input.resolved === true ? 1 : 0
       const targetKey =
         cleanStr(input.targetKey) ||
-        (resolved && skillId
-          ? `id:${skillId}`
-          : input.action === 'list_skills'
-            ? 'catalog'
-            : skillName
-              ? `miss:name:${skillName.toLowerCase()}`
-              : skillId
-                ? `miss:id:${skillId}`
-                : 'unknown')
+        (resolved && skillSource === 'library' && skillRefId
+          ? `library:${skillRefId}`
+          : resolved && skillSource === 'external' && skillRefId
+            ? `external:${skillRefId}`
+            : resolved && skillId
+              ? `id:${skillId}`
+              : input.action === 'list_skills'
+                ? 'catalog'
+                : skillName
+                  ? `miss:name:${skillName.toLowerCase()}`
+                  : skillId
+                    ? `miss:id:${skillId}`
+                    : 'unknown')
       const queryFilteredInt = input.queryFiltered === true ? 1 : input.queryFiltered === false ? 0 : null
       const queryFilteredRollup = queryFilteredInt === null ? -1 : queryFilteredInt
       const scriptName = sanitizeSkillScriptFilename(input.scriptName)
@@ -2217,6 +2447,12 @@ export function createBotToolSkillMetricsSubStore(
           botId,
           botName,
           input.action,
+          skillSource,
+          skillRefId,
+          sourceId,
+          sourceLabel,
+          relativePath,
+          inclusionOrigin,
           skillId,
           skillName,
           targetKey,
@@ -2250,6 +2486,10 @@ export function createBotToolSkillMetricsSubStore(
             botName,
             input.action,
             targetKey,
+            skillSource,
+            skillRefId ?? '',
+            sourceLabel ?? '',
+            relativePath ?? '',
             skillId ?? 0,
             skillName ?? '',
             resolved,

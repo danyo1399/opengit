@@ -50,6 +50,16 @@ import {
   type BotsDatabaseDegradedInfo,
 } from './bots'
 import type { McpServerRecord } from './mcp'
+import type {
+  BotSkillInclusionItem,
+  ExternalSkillFileEntry,
+  ExternalSkillSourceRecord,
+  ExternalSkillSummary,
+  ProfileSkillAttachmentRecord,
+  ProfileSkillBotRef,
+  ProfileSkillSummary,
+  SkillLibraryChangedEvent,
+} from './skillLibrary'
 import type { AiReasoningEffort, ThemeId } from './types'
 
 /** Loopback bind address enforced for the remote web server in v1. */
@@ -374,6 +384,76 @@ export interface RemoteWebBotDetailResponse {
   timezone?: string
 }
 
+/** Sanitized profile Skill Library attachment DTO exposed over Remote Web (local paths stripped). */
+export interface RemoteWebLibraryAttachmentRecord
+  extends Omit<ProfileSkillAttachmentRecord, 'storedPath' | 'originalPath' | 'thumbnailPath'> {
+  hasThumbnail?: boolean
+}
+
+/** Sanitized external skill source DTO exposed over Remote Web (raw local rootPath stripped). */
+export interface RemoteWebExternalSkillSourceRecord extends Omit<ExternalSkillSourceRecord, 'rootPath'> {
+  /** Safe display location (never an absolute local path). */
+  displayLocation: string
+}
+
+/** Sanitized external skill summary DTO exposed over Remote Web (raw local folder/SKILL.md paths stripped). */
+export interface RemoteWebExternalSkillSummary
+  extends Omit<ExternalSkillSummary, 'folderPath' | 'skillMdPath'> {}
+
+export interface RemoteWebSkillLibraryListResponse {
+  managed: ProfileSkillSummary[]
+  external: RemoteWebExternalSkillSummary[]
+  sources: RemoteWebExternalSkillSourceRecord[]
+  degraded?: boolean
+  degradedMessage?: string | null
+}
+
+export type RemoteWebSkillLibraryDetailResponse =
+  | {
+      source: 'library'
+      skill: ProfileSkillSummary
+      attachments: RemoteWebLibraryAttachmentRecord[]
+      bots: ProfileSkillBotRef[]
+    }
+  | {
+      source: 'external'
+      skill: RemoteWebExternalSkillSummary
+      content: string
+      files: ExternalSkillFileEntry[]
+      scripts: ExternalSkillFileEntry[]
+      sourceInfo: RemoteWebExternalSkillSourceRecord
+      bots: ProfileSkillBotRef[]
+    }
+
+export type RemoteWebBotSkillInclusionItem = BotSkillInclusionItem
+
+export function sanitizeLibraryAttachmentForRemoteWeb(
+  att: ProfileSkillAttachmentRecord,
+): RemoteWebLibraryAttachmentRecord {
+  const { storedPath: _storedPath, originalPath: _originalPath, thumbnailPath, ...rest } = att
+  return {
+    ...rest,
+    ...(thumbnailPath ? { hasThumbnail: true } : {}),
+  }
+}
+
+export function sanitizeExternalSourceForRemoteWeb(
+  source: ExternalSkillSourceRecord,
+): RemoteWebExternalSkillSourceRecord {
+  const { rootPath: _rootPath, ...rest } = source
+  return {
+    ...rest,
+    displayLocation: source.isDefault ? '~/.agents/skills' : source.label,
+  }
+}
+
+export function sanitizeExternalSkillForRemoteWeb(
+  skill: ExternalSkillSummary,
+): RemoteWebExternalSkillSummary {
+  const { folderPath: _folderPath, skillMdPath: _skillMdPath, ...rest } = skill
+  return rest
+}
+
 /** Response for `POST /api/bots/:id/attachments/upload`. */
 export interface RemoteWebUploadedAttachment {
   uploadId: string
@@ -400,6 +480,7 @@ export interface RemoteWebSseEventMap {
   'bots:channel': BotChannelLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
   'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
+  'bots:skill-library': SkillLibraryChangedEvent
   'bots:pins': { botId: string; pins: BotMessagePin[] }
   'bots:routines': BotRoutinesChangedPayload
   'bots:workflows': RemoteWebWorkflowsChangedEvent

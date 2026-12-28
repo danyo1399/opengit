@@ -19,6 +19,7 @@ import {
   ArrowLeft,
   ArrowUp,
   BarChart3,
+  BookMarked,
   BookOpen,
   BotMessageSquare,
   CalendarClock,
@@ -116,6 +117,7 @@ import { BotAttachmentsView } from './BotAttachmentsView'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
 import { BotChannelView } from './BotChannelView'
 import { BotKnowledgeView } from './BotKnowledgeView'
+import { SkillLibraryView } from './SkillLibraryView'
 import { BotRoutinesView } from './BotRoutinesView'
 import {
   BotBubbleItem,
@@ -778,6 +780,14 @@ export function BotListView({ onClose }: { onClose: () => void }) {
         </span>
         <div className="og-bots__header-actions">
           <IconButton
+            icon={BookMarked}
+            label="Skill Library"
+            tip="Skill Library"
+            size="sm"
+            onClick={() => useBots.getState().openSkillLibrary(null)}
+            data-testid="bots-open-skill-library"
+          />
+          <IconButton
             icon={BarChart3}
             label="Bots Dashboard"
             tip="Bots Dashboard"
@@ -1245,8 +1255,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedAttachmentCount = attachmentsLoaded
     ? (storedAttachments?.length ?? 0)
     : (botCounts?.attachments ?? 0)
+  const storedSkillInclusions = useBots((state) => state.skillInclusionsByBot[bot.id])
+  const skillInclusionsLoaded = useBots((state) => Boolean(state.skillInclusionsLoadedByBot[bot.id]))
   const storedKnowledgeCount = knowledgeLoaded
-    ? (storedKnowledge?.length ?? 0)
+    ? (storedKnowledge?.length ?? 0) +
+      (skillInclusionsLoaded ? (storedSkillInclusions ?? []).filter((e) => e.effective).length : 0)
     : (botCounts?.knowledge ?? 0)
   const storedRoutinesCount = routinesLoaded
     ? (storedRoutines?.length ?? 0)
@@ -2358,6 +2371,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           onBack={() => switchSubView('chat')}
           onJumpToMessage={(messageId) => jumpToMessageFromOverlay(messageId)}
           onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
+          onOpenSkillLibrary={(ref) => useBots.getState().openSkillLibrary(ref ?? null)}
         />
       ) : activeSubView === 'routines' ? (
         <BotRoutinesView bot={bot} onBack={() => switchSubView('chat')} />
@@ -3155,17 +3169,37 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   )
 }
 
-/** Right-side Bots pane, showing either the bot list or the active bot's chat conversation. */
+/** Right-side Bots pane, showing either the bot list, the profile Skill Library, or the active bot's chat conversation. */
 export function BotsPane({ onClose }: { onClose: () => void }) {
   const bots = useBots((state) => state.bots)
   const activeBotId = useBots((state) => state.activeBotId)
+  const skillLibraryOpen = useBots((state) => state.skillLibraryOpen)
   const loaded = useBots((state) => state.loaded)
+  const [libraryImagePreview, setLibraryImagePreview] = useState<ImagePreviewItem | null>(null)
 
   useEffect(() => {
     if (!loaded) void useBots.getState().hydrate()
   }, [loaded])
 
   const activeBot = activeBotId ? bots.find((bot) => bot.id === activeBotId) ?? null : null
+  if (skillLibraryOpen) {
+    return (
+      <div className="og-side og-side--right og-bots" data-testid="bots-pane">
+        <SkillLibraryView
+          onBack={() => useBots.getState().closeSkillLibrary()}
+          onPreviewImage={(item) => setLibraryImagePreview(item)}
+        />
+        {libraryImagePreview && (
+          <ImagePreviewModal
+            items={[libraryImagePreview]}
+            activeIndex={0}
+            onSelect={() => {}}
+            onClose={() => setLibraryImagePreview(null)}
+          />
+        )}
+      </div>
+    )
+  }
   if (activeBot) return <BotChatView bot={activeBot} onClose={onClose} />
   return <BotListView onClose={onClose} />
 }

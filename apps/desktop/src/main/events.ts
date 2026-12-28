@@ -1536,6 +1536,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'bot.list': 'bots:list',
   'bot.attachments': 'bots:attachments',
   'bot.knowledge': 'bots:knowledge',
+  'bot.skillLibrary': 'bots:skill-library',
   'bot.pins': 'bots:pins',
   'bot.routines': 'bots:routines',
   'bot.routineFailure': 'bots:routine-failed',

@@ -12,11 +12,22 @@ import type {
   BotMessageSearchHit,
   BotNewConversationResult,
   BotSettingsPatch,
+  BotSkillInclusionItem,
+  BotSkillInclusionMode,
   BotToolOutputDetail,
   BotTranscriptAroundOptions,
   BotTranscriptPageOptions,
   BotTranscriptPageResult,
+  CopyBotSkillToLibraryResult,
   CreateBotInput,
+  DeleteLibrarySkillResult,
+  DuplicateLibrarySkillToBotResult,
+  ExternalSkillSourceRescanResult,
+  LibrarySkillDeleteImpact,
+  SaveLibrarySkillResult,
+  SetSkillIncludeAllResult,
+  SharedSkillSourceKind,
+  SkillLibraryListOptions,
   UpdateBotInput,
 } from '@shared/bots'
 import type { BotRoutine, BotRoutineRun } from '@shared/routines'
@@ -26,10 +37,13 @@ import {
   type RemoteWebBotDetailResponse,
   type RemoteWebBotListResponse,
   type RemoteWebBotSummary,
+  type RemoteWebExternalSkillSourceRecord,
   type RemoteWebPushDeviceStateResponse,
   type RemoteWebPushDeviceSummary,
   type RemoteWebPushSubscriptionInput,
   type RemoteWebSessionResponse,
+  type RemoteWebSkillLibraryDetailResponse,
+  type RemoteWebSkillLibraryListResponse,
   type RemoteWebSseEventMap,
   type RemoteWebUploadedAttachment,
   type RemoteWebWorkflowDetailResponse,
@@ -110,7 +124,7 @@ async function parseErrorResponse(res: Response): Promise<RemoteApiError> {
 async function requestJson<T>(
   url: string,
   options: {
-    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
     body?: unknown
     notifyUnauthorized?: boolean
   } = {},
@@ -486,6 +500,173 @@ export const remoteApi = {
     )
   },
 
+  copyBotSkillToLibrary(
+    botId: string,
+    knowledgeId: number,
+    options?: { name?: string },
+  ): Promise<CopyBotSkillToLibraryResult> {
+    return requestJson<CopyBotSkillToLibraryResult>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/${encodeURIComponent(String(knowledgeId))}/copy-to-library`,
+      { method: 'POST', body: options ?? {} },
+    )
+  },
+
+  async listBotSkillInclusions(botId: string): Promise<BotSkillInclusionItem[]> {
+    const res = await requestJson<{ items: BotSkillInclusionItem[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/skill-inclusions`,
+    )
+    return res.items
+  },
+
+  async setBotSkillInclusion(
+    botId: string,
+    ref: { source: SharedSkillSourceKind; id: string },
+    mode: BotSkillInclusionMode,
+  ): Promise<BotSkillInclusionItem[]> {
+    const res = await requestJson<{ items: BotSkillInclusionItem[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/skill-inclusions/${encodeURIComponent(ref.source)}/${encodeURIComponent(ref.id)}`,
+      { method: 'PUT', body: { mode } },
+    )
+    return res.items
+  },
+
+  duplicateLibrarySkillToBot(
+    botId: string,
+    librarySkillId: number,
+    options?: { name?: string; unlinkLibrary?: boolean },
+  ): Promise<DuplicateLibrarySkillToBotResult> {
+    return requestJson<DuplicateLibrarySkillToBotResult>(
+      `/api/bots/${encodeURIComponent(botId)}/skill-library/${encodeURIComponent(String(librarySkillId))}/duplicate`,
+      { method: 'POST', body: options ?? {} },
+    )
+  },
+
+  listSkillLibrary(options?: SkillLibraryListOptions): Promise<RemoteWebSkillLibraryListResponse> {
+    const params = new URLSearchParams()
+    if (options?.query?.trim()) params.set('query', options.query.trim())
+    if (options?.kind && options.kind !== 'all') params.set('kind', options.kind)
+    if (options?.sourceId) params.set('sourceId', options.sourceId)
+    const qs = params.toString()
+    return requestJson<RemoteWebSkillLibraryListResponse>(`/api/skill-library${qs ? `?${qs}` : ''}`)
+  },
+
+  getLibrarySkillDetail(ref: {
+    source: SharedSkillSourceKind
+    id: string
+  }): Promise<RemoteWebSkillLibraryDetailResponse> {
+    return requestJson<RemoteWebSkillLibraryDetailResponse>(
+      `/api/skill-library/skills/${encodeURIComponent(ref.source)}/${encodeURIComponent(ref.id)}`,
+    )
+  },
+
+  async uploadLibrarySkillAttachment(file: File): Promise<RemoteWebUploadedAttachment> {
+    let res: Response
+    try {
+      res = await fetch('/api/skill-library/uploads', {
+        method: 'POST',
+        headers: {
+          [REMOTE_WEB_CSRF_HEADER]: '1',
+          'X-Filename': encodeURIComponent(file.name || 'file'),
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
+    if (!res.ok) {
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (res.status === 502 || res.status === 504 || (res.status === 503 && !contentType.includes('application/json'))) {
+        throw new RemoteNetworkError("Can't reach OpenGit desktop.", { status: res.status })
+      }
+      const err = await parseErrorResponse(res)
+      if (res.status === 401) unauthorizedHandler?.()
+      throw err
+    }
+    try {
+      return (await res.json()) as RemoteWebUploadedAttachment
+    } catch (cause) {
+      throw new RemoteNetworkError("Can't reach OpenGit desktop.", { cause })
+    }
+  },
+
+  deleteUploadedLibrarySkillAttachment(uploadId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/skill-library/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  saveLibrarySkill(input: {
+    id?: number
+    name: string
+    description: string
+    content: string
+    includeInAllBots?: boolean
+    addUploadIds?: string[]
+    removeAttachmentIds?: string[]
+  }): Promise<SaveLibrarySkillResult> {
+    return requestJson<SaveLibrarySkillResult>('/api/skill-library/skills', {
+      method: 'POST',
+      body: input,
+    })
+  },
+
+  getLibrarySkillDeleteImpact(skillId: number): Promise<LibrarySkillDeleteImpact> {
+    return requestJson<LibrarySkillDeleteImpact>(
+      `/api/skill-library/skills/${encodeURIComponent(String(skillId))}/delete-impact`,
+    )
+  },
+
+  deleteLibrarySkill(skillId: number): Promise<DeleteLibrarySkillResult> {
+    return requestJson<DeleteLibrarySkillResult>(
+      `/api/skill-library/skills/${encodeURIComponent(String(skillId))}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  setLibrarySkillIncludeInAllBots(
+    ref: { source: SharedSkillSourceKind; id: string },
+    includeInAllBots: boolean,
+  ): Promise<SetSkillIncludeAllResult> {
+    return requestJson<SetSkillIncludeAllResult>(
+      `/api/skill-library/skills/${encodeURIComponent(ref.source)}/${encodeURIComponent(ref.id)}/include-all`,
+      { method: 'POST', body: { includeInAllBots } },
+    )
+  },
+
+  async listExternalSkillSources(): Promise<RemoteWebExternalSkillSourceRecord[]> {
+    const res = await requestJson<{ sources: RemoteWebExternalSkillSourceRecord[] }>('/api/skill-library/sources')
+    return res.sources
+  },
+
+  async setExternalSkillSourceEnabled(
+    sourceId: string,
+    enabled: boolean,
+  ): Promise<RemoteWebExternalSkillSourceRecord> {
+    const res = await requestJson<{ source: RemoteWebExternalSkillSourceRecord }>(
+      `/api/skill-library/sources/${encodeURIComponent(sourceId)}/enabled`,
+      { method: 'POST', body: { enabled } },
+    )
+    return res.source
+  },
+
+  async removeExternalSkillSource(sourceId: string): Promise<boolean> {
+    const res = await requestJson<{ removed: boolean }>(
+      `/api/skill-library/sources/${encodeURIComponent(sourceId)}`,
+      { method: 'DELETE' },
+    )
+    return Boolean(res.removed)
+  },
+
+  rescanExternalSkillSources(sourceId?: string): Promise<ExternalSkillSourceRescanResult> {
+    return requestJson<ExternalSkillSourceRescanResult>('/api/skill-library/sources/rescan', {
+      method: 'POST',
+      body: sourceId ? { sourceId } : {},
+    })
+  },
+
   async listPinnedMessages(botId: string): Promise<BotMessagePin[]> {
     const res = await requestJson<{ pins: BotMessagePin[] }>(`/api/bots/${encodeURIComponent(botId)}/pins`)
     return res.pins
@@ -623,6 +804,7 @@ const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
   'bots:conversation-cleared',
   'bots:attachments',
   'bots:knowledge',
+  'bots:skill-library',
   'bots:pins',
   'bots:routines',
   'bots:workflows',

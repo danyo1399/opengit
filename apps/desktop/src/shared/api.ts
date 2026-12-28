@@ -3,6 +3,23 @@
  * is invoked over IPC; arguments and results must be JSON-serializable.
  */
 import type {
+  BotSkillInclusionItem,
+  BotSkillInclusionMode,
+  CopyBotSkillToLibraryResult,
+  DeleteLibrarySkillResult,
+  DuplicateLibrarySkillToBotResult,
+  ExternalSkillSourceRecord,
+  ExternalSkillSourceRescanResult,
+  LibrarySkillDeleteImpact,
+  SaveLibrarySkillInput,
+  SaveLibrarySkillResult,
+  SetSkillIncludeAllResult,
+  SharedSkillSourceKind,
+  SkillLibraryDetailResult,
+  SkillLibraryListOptions,
+  SkillLibraryListResult,
+} from './skillLibrary'
+import type {
   BotRoutine,
   BotRoutineRun,
   CreateRoutineInput,
@@ -1159,6 +1176,53 @@ export interface BotsApi {
   listRules(botId: string): Promise<BotRuleItem[]>
   /** Permanently delete a saved rule for a bot (thin compatibility wrapper over `deleteKnowledge`). */
   deleteRule(botId: string, ruleId: number): Promise<boolean>
+  /** List profile-level Skill Library managed skills, external discovered skills, and external sources. */
+  listSkillLibrary(options?: SkillLibraryListOptions): Promise<SkillLibraryListResult>
+  /** Fetch full detail (instructions, attachments/files, scripts, bot inclusions) for one managed or external library skill. */
+  getLibrarySkillDetail(ref: { source: SharedSkillSourceKind; id: string }): Promise<SkillLibraryDetailResult | null>
+  /** Create or update a managed profile Skill Library skill and its attachments, refreshing affected bots. */
+  saveLibrarySkill(input: SaveLibrarySkillInput): Promise<SaveLibrarySkillResult>
+  /** Toggle profile-wide Include in all bots flag for a managed or external skill (validating collisions across non-opted-out bots). */
+  setLibrarySkillIncludeInAllBots(
+    ref: { source: SharedSkillSourceKind; id: string },
+    includeInAllBots: boolean,
+  ): Promise<SetSkillIncludeAllResult>
+  /** Compute deletion impact (effectively included bots + attachments) for a managed Skill Library skill. */
+  getLibrarySkillDeleteImpact(skillId: number): Promise<LibrarySkillDeleteImpact | null>
+  /** Delete a managed Skill Library skill, cascade its attachments, detach all including bots, and refresh AGENTS.md. */
+  deleteLibrarySkill(skillId: number): Promise<DeleteLibrarySkillResult>
+  /** List all profile library & external skills along with this bot's tri-state inclusion/effective/conflict status. */
+  listBotSkillInclusions(botId: string): Promise<BotSkillInclusionItem[]>
+  /** Set a bot's tri-state inclusion override (`inherit` | `include` | `exclude`) for a library or external skill. */
+  setBotSkillInclusion(
+    botId: string,
+    ref: { source: SharedSkillSourceKind; id: string },
+    mode: BotSkillInclusionMode,
+  ): Promise<BotSkillInclusionItem[]>
+  /** One-way copy of a bot-local skill (and its attachments) into the profile Skill Library. */
+  copyBotSkillToLibrary(
+    botId: string,
+    knowledgeId: number,
+    options?: { name?: string },
+  ): Promise<CopyBotSkillToLibraryResult>
+  /** Copy a managed Skill Library skill (and its attachments) into an independent bot-local skill. */
+  duplicateLibrarySkillToBot(
+    botId: string,
+    librarySkillId: number,
+    options?: { name?: string; unlinkLibrary?: boolean },
+  ): Promise<DuplicateLibrarySkillToBotResult>
+  /** List configured external skill source folders for the active profile. */
+  listExternalSkillSources(): Promise<ExternalSkillSourceRecord[]>
+  /** Register a read-only external skill source folder (validates directory and scans immediately). */
+  addExternalSkillSource(input: { rootPath: string; label?: string }): Promise<ExternalSkillSourceRecord>
+  /** Enable or disable a registered external skill source folder without modifying files on disk. */
+  setExternalSkillSourceEnabled(sourceId: string, enabled: boolean): Promise<ExternalSkillSourceRecord>
+  /** Remove a registered external skill source folder without deleting or modifying files on disk. */
+  removeExternalSkillSource(sourceId: string): Promise<boolean>
+  /** Manually rescan one or all enabled external skill source folders and refresh affected bots. */
+  rescanExternalSkillSources(sourceId?: string): Promise<ExternalSkillSourceRescanResult>
+  /** Open a native folder picker on Desktop to choose an external skill source directory. */
+  pickExternalSkillSourceFolder(): Promise<string | null>
   /** List pinned chat messages for a bot ordered newest-pinned first. */
   listPinnedMessages(botId: string): Promise<BotMessagePin[]>
   /** Pin or unpin a persisted user/assistant text message in a bot's chat (UI user action; unpin always allowed). */

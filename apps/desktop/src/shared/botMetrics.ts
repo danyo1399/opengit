@@ -1106,6 +1106,11 @@ export type BotToolMetricSource = (typeof BOT_TOOL_METRIC_SOURCES)[number]
 export const BOT_TOOL_SERIES_GROUP_BY_OPTIONS = ['tool', 'category', 'bot', 'outcome'] as const
 export type BotToolSeriesGroupBy = (typeof BOT_TOOL_SERIES_GROUP_BY_OPTIONS)[number]
 
+export const BOT_SKILL_METRIC_SOURCES = ['local', 'library', 'external', 'unknown'] as const
+export type BotSkillMetricSource = (typeof BOT_SKILL_METRIC_SOURCES)[number]
+
+export type BotSkillInclusionOrigin = 'local' | 'explicit' | 'inherited'
+
 export const BOT_SKILL_USAGE_ACTIONS = [
   'list_skills',
   'get_skill',
@@ -1137,6 +1142,11 @@ const VALID_TOOL_STATUS_SET: ReadonlySet<string> = new Set(BOT_TOOL_CALL_STATUSE
 const VALID_TOOL_SOURCE_SET: ReadonlySet<string> = new Set(BOT_TOOL_METRIC_SOURCES)
 const VALID_SKILL_ACTION_SET: ReadonlySet<string> = new Set(BOT_SKILL_USAGE_ACTIONS)
 const VALID_SKILL_OUTCOME_SET: ReadonlySet<string> = new Set(BOT_SKILL_USAGE_OUTCOMES)
+const VALID_SKILL_SOURCE_SET: ReadonlySet<string> = new Set(BOT_SKILL_METRIC_SOURCES)
+
+export function isBotSkillMetricSource(value: unknown): value is BotSkillMetricSource {
+  return typeof value === 'string' && VALID_SKILL_SOURCE_SET.has(value)
+}
 
 export function isBotToolCallStatus(value: unknown): value is BotToolCallStatus {
   return typeof value === 'string' && VALID_TOOL_STATUS_SET.has(value)
@@ -1307,8 +1317,59 @@ export interface ParsedSkillToolCallInput {
   requestedSkillId?: number | null
   /** Requested bounded skill slug/name when parseable. */
   requestedSkillName?: string | null
+  /** Requested prefixed skill source when caller passed `library:<id>` or `external:<id>`. */
+  requestedSkillSource?: BotSkillMetricSource | null
+  /** Requested library/external ref id when parseable. */
+  requestedSkillRefId?: string | null
   /** Requested bounded script filename/id (for `run_skill_script` only; never argv/content). */
   requestedScriptName?: string | null
+}
+
+function parsePrefixedSkillTarget(raw: unknown): {
+  source: BotSkillMetricSource | null
+  refId: string | null
+  numericId: number | null
+  name: string | null
+} {
+  if (typeof raw === 'number') {
+    return { source: null, refId: null, numericId: parsePositiveSkillInt(raw), name: null }
+  }
+  if (typeof raw !== 'string') {
+    return { source: null, refId: null, numericId: null, name: null }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return { source: null, refId: null, numericId: null, name: null }
+  if (trimmed.startsWith('library:')) {
+    const ref = trimmed.slice('library:'.length).trim()
+    return {
+      source: 'library',
+      refId: ref || null,
+      numericId: parsePositiveSkillInt(ref),
+      name: null,
+    }
+  }
+  if (trimmed.startsWith('external:')) {
+    const ref = trimmed.slice('external:'.length).trim()
+    return {
+      source: 'external',
+      refId: ref || null,
+      numericId: null,
+      name: null,
+    }
+  }
+  if (trimmed.startsWith('local:')) {
+    const ref = trimmed.slice('local:'.length).trim()
+    return {
+      source: 'local',
+      refId: ref || null,
+      numericId: parsePositiveSkillInt(ref),
+      name: null,
+    }
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return { source: null, refId: null, numericId: parsePositiveSkillInt(trimmed), name: null }
+  }
+  return { source: null, refId: null, numericId: null, name: sanitizeSkillMetricName(trimmed) }
 }
 
 /**
@@ -1325,12 +1386,18 @@ export function parseSkillToolCallInput(toolName: string, args: unknown): Parsed
     }
     case 'get_skill':
     case 'remove_skill': {
-      const requestedSkillId = parsePositiveSkillInt(rec.id)
-      const requestedSkillName = sanitizeSkillMetricName(rec.name)
+      const fromId = parsePrefixedSkillTarget(rec.id)
+      const fromName = parsePrefixedSkillTarget(rec.name)
+      const requestedSkillId = fromId.numericId ?? fromName.numericId
+      const requestedSkillName = fromName.name ?? fromId.name
+      const requestedSkillSource = fromId.source ?? fromName.source
+      const requestedSkillRefId = fromId.refId ?? fromName.refId
       return {
         action: toolName,
         requestedSkillId,
         requestedSkillName,
+        ...(requestedSkillSource ? { requestedSkillSource } : {}),
+        ...(requestedSkillRefId ? { requestedSkillRefId } : {}),
       }
     }
     case 'add_skill': {
@@ -1341,21 +1408,14 @@ export function parseSkillToolCallInput(toolName: string, args: unknown): Parsed
       }
     }
     case 'run_skill_script': {
-      const requestedSkillId =
-        typeof rec.skill === 'number'
-          ? parsePositiveSkillInt(rec.skill)
-          : typeof rec.skill === 'string' && /^\d+$/.test(rec.skill.trim())
-            ? parsePositiveSkillInt(rec.skill)
-            : null
-      const requestedSkillName =
-        typeof rec.skill === 'string' && !/^\d+$/.test(rec.skill.trim())
-          ? sanitizeSkillMetricName(rec.skill)
-          : null
+      const parsedSkill = parsePrefixedSkillTarget(rec.skill)
       const requestedScriptName = sanitizeSkillScriptFilename(rec.script)
       return {
         action: 'run_skill_script',
-        requestedSkillId,
-        requestedSkillName,
+        requestedSkillId: parsedSkill.numericId,
+        requestedSkillName: parsedSkill.name,
+        ...(parsedSkill.source ? { requestedSkillSource: parsedSkill.source } : {}),
+        ...(parsedSkill.refId ? { requestedSkillRefId: parsedSkill.refId } : {}),
         requestedScriptName,
       }
     }
@@ -1364,6 +1424,12 @@ export function parseSkillToolCallInput(toolName: string, args: unknown): Parsed
 
 export interface ExtractedSkillUsageMetrics {
   action: BotSkillUsageAction
+  skillSource: BotSkillMetricSource
+  skillRefId: string | null
+  sourceId: string | null
+  sourceLabel: string | null
+  relativePath: string | null
+  inclusionOrigin: BotSkillInclusionOrigin | null
   skillId: number | null
   skillName: string | null
   targetKey: string
@@ -1375,7 +1441,79 @@ export interface ExtractedSkillUsageMetrics {
   durationMs: number
 }
 
-const VALID_SCRIPT_RUNTIMES: ReadonlySet<string> = new Set(['bash', 'powershell', 'python', 'node'])
+const VALID_SCRIPT_RUNTIMES: ReadonlySet<string> = new Set([
+  'bash',
+  'powershell',
+  'python',
+  'node',
+  'shebang',
+  'binary',
+])
+
+function resolveSkillSourceFromDetails(det: Record<string, unknown> | null, fallback: BotSkillMetricSource = 'local'): BotSkillMetricSource {
+  const raw = det?.skillSource ?? det?.source
+  if (isBotSkillMetricSource(raw)) return raw
+  const skillObj =
+    det?.skill && typeof det.skill === 'object' && !Array.isArray(det.skill)
+      ? (det.skill as Record<string, unknown>)
+      : null
+  if (isBotSkillMetricSource(skillObj?.source)) return skillObj.source
+  return fallback
+}
+
+function sanitizeShortMetricMeta(raw: unknown, maxLen = 120): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return null
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned
+}
+
+function buildUnresolvedSkillTargetKey(parsed: ParsedSkillToolCallInput | null): {
+  skillSource: BotSkillMetricSource
+  skillRefId: string | null
+  skillId: number | null
+  skillName: string | null
+  targetKey: string
+} {
+  const reqSource = parsed?.requestedSkillSource ?? 'unknown'
+  const reqRef = parsed?.requestedSkillRefId ?? null
+  const reqId = parsed?.requestedSkillId ?? null
+  const reqName = parsed?.requestedSkillName ?? null
+  if (reqSource === 'library' && reqRef) {
+    return {
+      skillSource: 'library',
+      skillRefId: reqRef,
+      skillId: null,
+      skillName: reqName ?? `library:${reqRef}`,
+      targetKey: `miss:library:${reqRef}`,
+    }
+  }
+  if (reqSource === 'external' && reqRef) {
+    return {
+      skillSource: 'external',
+      skillRefId: reqRef,
+      skillId: null,
+      skillName: reqName ?? `external:${reqRef}`,
+      targetKey: `miss:external:${reqRef}`,
+    }
+  }
+  const normalizedReqKey = reqName ? reqName.toLowerCase() : null
+  return {
+    skillSource: reqSource === 'local' ? 'local' : 'unknown',
+    skillRefId: reqRef,
+    skillId: reqId,
+    skillName: reqName ?? (reqId !== null ? `#${reqId}` : null),
+    targetKey: normalizedReqKey
+      ? `miss:name:${normalizedReqKey}`
+      : reqId !== null
+        ? `miss:id:${reqId}`
+        : 'unknown',
+  }
+}
+
+function parseInclusionOrigin(raw: unknown): BotSkillInclusionOrigin | null {
+  return raw === 'local' || raw === 'explicit' || raw === 'inherited' ? raw : null
+}
 
 /**
  * Derive privacy-safe, allowlisted skill usage metrics from a completed skill tool call.
@@ -1405,6 +1543,12 @@ export function extractSkillUsageMetrics(input: {
           : 'error'
     return {
       action,
+      skillSource: 'unknown',
+      skillRefId: null,
+      sourceId: null,
+      sourceLabel: null,
+      relativePath: null,
+      inclusionOrigin: null,
       skillId: null,
       skillName: null,
       targetKey: 'catalog',
@@ -1422,33 +1566,105 @@ export function extractSkillUsageMetrics(input: {
       det?.skill && typeof det.skill === 'object' && !Array.isArray(det.skill)
         ? (det.skill as Record<string, unknown>)
         : null
-    const resolvedId = parsePositiveSkillInt(skillObj?.id)
-    const resolvedName = sanitizeSkillMetricName(skillObj?.name)
-    if (input.toolStatus === 'ok' && det?.found === true && resolvedId !== null) {
-      return {
-        action,
-        skillId: resolvedId,
-        skillName: resolvedName ?? `skill-${resolvedId}`,
-        targetKey: `id:${resolvedId}`,
-        resolved: true,
-        queryFiltered: null,
-        scriptName: null,
-        scriptRuntime: null,
-        outcome: 'found',
-        durationMs,
+    const source = resolveSkillSourceFromDetails(det, 'local')
+    const inclusionOrigin = parseInclusionOrigin(det?.inclusionOrigin ?? skillObj?.inclusionOrigin)
+    const sourceId = sanitizeShortMetricMeta(det?.sourceId ?? skillObj?.sourceId, 80)
+    const sourceLabel = sanitizeShortMetricMeta(det?.sourceLabel ?? skillObj?.sourceLabel, 120)
+    const relativePath = sanitizeShortMetricMeta(det?.relativePath ?? skillObj?.relativePath, 160)
+    const resolvedName = sanitizeSkillMetricName(skillObj?.name ?? det?.skillName)
+
+    if (input.toolStatus === 'ok' && det?.found === true) {
+      if (source === 'library') {
+        const refId = sanitizeShortMetricMeta(
+          det?.skillRefId ?? (skillObj?.id !== undefined ? String(skillObj.id) : null),
+          64,
+        )
+        if (refId) {
+          return {
+            action,
+            skillSource: 'library',
+            skillRefId: refId,
+            sourceId: null,
+            sourceLabel: 'Skill Library',
+            relativePath: null,
+            inclusionOrigin: inclusionOrigin ?? 'explicit',
+            skillId: null,
+            skillName: resolvedName ?? `library:${refId}`,
+            targetKey: `library:${refId}`,
+            resolved: true,
+            queryFiltered: null,
+            scriptName: null,
+            scriptRuntime: null,
+            outcome: 'found',
+            durationMs,
+          }
+        }
+      } else if (source === 'external') {
+        const refId = sanitizeShortMetricMeta(
+          det?.skillRefId ?? (typeof skillObj?.id === 'string' ? skillObj.id : null),
+          80,
+        )
+        if (refId) {
+          return {
+            action,
+            skillSource: 'external',
+            skillRefId: refId,
+            sourceId,
+            sourceLabel,
+            relativePath,
+            inclusionOrigin: inclusionOrigin ?? 'explicit',
+            skillId: null,
+            skillName: resolvedName ?? relativePath ?? refId,
+            targetKey: `external:${refId}`,
+            resolved: true,
+            queryFiltered: null,
+            scriptName: null,
+            scriptRuntime: null,
+            outcome: 'found',
+            durationMs,
+          }
+        }
+      } else {
+        const resolvedId = parsePositiveSkillInt(skillObj?.id)
+        if (resolvedId !== null) {
+          return {
+            action,
+            skillSource: 'local',
+            skillRefId: null,
+            sourceId: null,
+            sourceLabel: null,
+            relativePath: null,
+            inclusionOrigin: 'local',
+            skillId: resolvedId,
+            skillName: resolvedName ?? `skill-${resolvedId}`,
+            targetKey: `id:${resolvedId}`,
+            resolved: true,
+            queryFiltered: null,
+            scriptName: null,
+            scriptRuntime: null,
+            outcome: 'found',
+            durationMs,
+          }
+        }
       }
     }
 
-    const reqId = parsed?.requestedSkillId ?? null
-    const reqName = parsed?.requestedSkillName ?? null
-    const normalizedReqKey = reqName ? reqName.toLowerCase() : null
+    const unresolved = buildUnresolvedSkillTargetKey(parsed)
+    const detSource = resolveSkillSourceFromDetails(det, unresolved.skillSource)
+    const detRefId = sanitizeShortMetricMeta(det?.skillRefId, 80) ?? unresolved.skillRefId
 
     if (input.toolStatus === 'blocked' || input.toolStatus === 'denied' || input.toolStatus === 'aborted') {
       return {
         action,
-        skillId: reqId,
-        skillName: reqName ?? (reqId !== null ? `#${reqId}` : null),
-        targetKey: normalizedReqKey ? `miss:name:${normalizedReqKey}` : reqId !== null ? `miss:id:${reqId}` : 'unknown',
+        skillSource: detSource,
+        skillRefId: detRefId,
+        sourceId,
+        sourceLabel,
+        relativePath,
+        inclusionOrigin,
+        skillId: unresolved.skillId,
+        skillName: unresolved.skillName,
+        targetKey: unresolved.targetKey,
         resolved: false,
         queryFiltered: null,
         scriptName: null,
@@ -1458,17 +1674,20 @@ export function extractSkillUsageMetrics(input: {
       }
     }
 
-    const isNotFound = det?.found === false && det?.ambiguous !== true && (reqName !== null || reqId !== null)
+    const hasRequested = unresolved.skillName !== null || unresolved.skillId !== null || detRefId !== null
+    const isNotFound = det?.found === false && det?.ambiguous !== true && hasRequested
     const outcome: BotSkillUsageOutcome = isNotFound ? 'not_found' : 'error'
-    const targetKey = normalizedReqKey
-      ? `miss:name:${normalizedReqKey}`
-      : reqId !== null
-        ? `miss:id:${reqId}`
-        : 'invalid'
+    const targetKey = hasRequested ? unresolved.targetKey : 'invalid'
     return {
       action,
-      skillId: reqId,
-      skillName: reqName ?? (reqId !== null ? `#${reqId}` : null),
+      skillSource: detSource,
+      skillRefId: detRefId,
+      sourceId,
+      sourceLabel,
+      relativePath,
+      inclusionOrigin,
+      skillId: unresolved.skillId,
+      skillName: unresolved.skillName,
       targetKey,
       resolved: false,
       queryFiltered: null,
@@ -1480,20 +1699,12 @@ export function extractSkillUsageMetrics(input: {
   }
 
   if (action === 'run_skill_script') {
-    const resolvedId = parsePositiveSkillInt(det?.skillId)
+    const detSource = resolveSkillSourceFromDetails(det, parsed?.requestedSkillSource ?? 'local')
+    const sourceId = sanitizeShortMetricMeta(det?.sourceId, 80)
+    const sourceLabel = sanitizeShortMetricMeta(det?.sourceLabel, 120)
+    const relativePath = sanitizeShortMetricMeta(det?.relativePath, 160)
+    const inclusionOrigin = parseInclusionOrigin(det?.inclusionOrigin)
     const resolvedName = sanitizeSkillMetricName(det?.skillName)
-    const reqId = parsed?.requestedSkillId ?? null
-    const reqName = parsed?.requestedSkillName ?? null
-    const skillId = resolvedId ?? reqId
-    const skillName = resolvedName ?? reqName ?? (skillId !== null ? `#${skillId}` : null)
-    const resolved = resolvedId !== null
-    const targetKey = resolved
-      ? `id:${resolvedId}`
-      : skillName
-        ? `miss:name:${skillName.toLowerCase()}`
-        : skillId !== null
-          ? `miss:id:${skillId}`
-          : 'unknown'
     const scriptName = sanitizeSkillScriptFilename(det?.scriptName) ?? parsed?.requestedScriptName ?? null
     const scriptRuntime =
       typeof det?.runtime === 'string' && VALID_SCRIPT_RUNTIMES.has(det.runtime) ? det.runtime : null
@@ -1521,12 +1732,84 @@ export function extractSkillUsageMetrics(input: {
       outcome = 'error'
     }
 
+    if (detSource === 'library' && det?.skillRefId) {
+      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 64)!
+      return {
+        action,
+        skillSource: 'library',
+        skillRefId: refId,
+        sourceId: null,
+        sourceLabel: 'Skill Library',
+        relativePath: null,
+        inclusionOrigin: inclusionOrigin ?? 'explicit',
+        skillId: null,
+        skillName: resolvedName ?? `library:${refId}`,
+        targetKey: `library:${refId}`,
+        resolved: true,
+        queryFiltered: null,
+        scriptName,
+        scriptRuntime,
+        outcome,
+        durationMs: detailDuration,
+      }
+    }
+    if (detSource === 'external' && det?.skillRefId) {
+      const refId = sanitizeShortMetricMeta(String(det.skillRefId), 80)!
+      return {
+        action,
+        skillSource: 'external',
+        skillRefId: refId,
+        sourceId,
+        sourceLabel,
+        relativePath,
+        inclusionOrigin: inclusionOrigin ?? 'explicit',
+        skillId: null,
+        skillName: resolvedName ?? relativePath ?? refId,
+        targetKey: `external:${refId}`,
+        resolved: true,
+        queryFiltered: null,
+        scriptName,
+        scriptRuntime,
+        outcome,
+        durationMs: detailDuration,
+      }
+    }
+
+    const resolvedId = parsePositiveSkillInt(det?.skillId)
+    if (resolvedId !== null) {
+      return {
+        action,
+        skillSource: 'local',
+        skillRefId: null,
+        sourceId: null,
+        sourceLabel: null,
+        relativePath: null,
+        inclusionOrigin: 'local',
+        skillId: resolvedId,
+        skillName: resolvedName ?? `skill-${resolvedId}`,
+        targetKey: `id:${resolvedId}`,
+        resolved: true,
+        queryFiltered: null,
+        scriptName,
+        scriptRuntime,
+        outcome,
+        durationMs: detailDuration,
+      }
+    }
+
+    const unresolved = buildUnresolvedSkillTargetKey(parsed)
     return {
       action,
-      skillId,
-      skillName,
-      targetKey,
-      resolved,
+      skillSource: unresolved.skillSource,
+      skillRefId: unresolved.skillRefId,
+      sourceId,
+      sourceLabel,
+      relativePath,
+      inclusionOrigin,
+      skillId: unresolved.skillId,
+      skillName: resolvedName ?? unresolved.skillName,
+      targetKey: unresolved.targetKey,
+      resolved: false,
       queryFiltered: null,
       scriptName,
       scriptRuntime,
@@ -1565,6 +1848,12 @@ export function extractSkillUsageMetrics(input: {
 
   return {
     action,
+    skillSource: resolveSkillSourceFromDetails(det, 'local'),
+    skillRefId: null,
+    sourceId: null,
+    sourceLabel: null,
+    relativePath: null,
+    inclusionOrigin: 'local',
     skillId,
     skillName,
     targetKey,
@@ -1882,12 +2171,18 @@ export interface BotSkillsScriptBreakdownRow {
 
 export interface BotSkillsMetricsSkillRow {
   targetKey: string
+  skillSource: BotSkillMetricSource
+  skillRefId: string | null
+  sourceLabel: string | null
+  relativePath: string | null
   skillId: number | null
   skillName: string
   botId: string | null
   botName: string | null
-  /** True when the skill no longer exists in `bot_knowledge` (historical snapshot). */
+  /** True when the skill no longer exists in its backing table (historical snapshot). */
   deleted: boolean
+  /** True when an external skill folder is currently missing on disk. */
+  missing?: boolean
   lookups: number
   uniqueBots: number
   lastLookedUpAt: number | null
@@ -1910,6 +2205,7 @@ export interface BotSkillsMetricsSkillRow {
 
 export interface BotSkillsUnresolvedTargetRow {
   targetKey: string
+  skillSource?: BotSkillMetricSource
   targetLabel: string
   skillId: number | null
   skillName: string | null

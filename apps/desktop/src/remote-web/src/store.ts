@@ -31,10 +31,20 @@ import {
   type BotGroup,
   type BotKnowledgeItem,
   type BotMessagePin,
+  type BotSkillInclusionItem,
+  type BotSkillInclusionMode,
   type BotToolOutputDetail,
   type BotTranscriptPaginationState,
+  type CopyBotSkillToLibraryResult,
   type CreateBotInput,
+  type DeleteLibrarySkillResult,
+  type DuplicateLibrarySkillToBotResult,
+  type ExternalSkillSourceRescanResult,
   type MessageQuote,
+  type SaveLibrarySkillResult,
+  type SetSkillIncludeAllResult,
+  type SharedSkillSourceKind,
+  type SkillLibraryChangedEvent,
   type UpdateBotInput,
 } from '@shared/bots'
 import type {
@@ -42,7 +52,9 @@ import type {
   RemoteWebBotDetailResponse,
   RemoteWebBotSummary,
   RemoteWebDegradedInfo,
+  RemoteWebExternalSkillSourceRecord,
   RemoteWebMcpServerSummary,
+  RemoteWebSkillLibraryListResponse,
   RemoteWebWorkflowDetailResponse,
   RemoteWebWorkflowRunDetailResponse,
   RemoteWebWorkflowSummary,
@@ -186,6 +198,17 @@ export interface RemoteBotsStore {
   toolOutputsByBot: Record<string, Record<number, BotToolOutputDetail>>
   conversationClearedAtByBot: Record<string, number>
   profileTimezone: string | null
+  skillLibraryOpen: boolean
+  skillLibrarySelectedRef: { source: SharedSkillSourceKind; id: string } | null
+  skillLibrary: RemoteWebSkillLibraryListResponse | null
+  skillLibraryLoaded: boolean
+  skillLibraryLoading: boolean
+  skillLibraryError: string | null
+  skillLibraryRevision: number
+  skillInclusionsByBot: Record<string, BotSkillInclusionItem[]>
+  skillInclusionsLoadedByBot: Record<string, boolean>
+  skillInclusionsLoadingByBot: Record<string, boolean>
+  skillInclusionsErrorByBot: Record<string, string | null>
 
   toasts: RemoteToast[]
 
@@ -256,6 +279,42 @@ export interface RemoteBotsStore {
     },
   ) => Promise<BotKnowledgeItem>
   deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
+  openSkillLibrary: (ref?: { source: SharedSkillSourceKind; id: string } | null) => void
+  closeSkillLibrary: () => void
+  loadSkillLibrary: (options?: { force?: boolean }) => Promise<RemoteWebSkillLibraryListResponse | null>
+  loadBotSkillInclusions: (botId: string, options?: { force?: boolean }) => Promise<BotSkillInclusionItem[]>
+  setBotSkillInclusion: (
+    botId: string,
+    ref: { source: SharedSkillSourceKind; id: string },
+    mode: BotSkillInclusionMode,
+  ) => Promise<BotSkillInclusionItem[]>
+  saveLibrarySkill: (input: {
+    id?: number
+    name: string
+    description: string
+    content: string
+    includeInAllBots?: boolean
+    addUploadIds?: string[]
+    removeAttachmentIds?: string[]
+  }) => Promise<SaveLibrarySkillResult>
+  setLibrarySkillIncludeInAllBots: (
+    ref: { source: SharedSkillSourceKind; id: string },
+    includeInAllBots: boolean,
+  ) => Promise<SetSkillIncludeAllResult>
+  deleteLibrarySkill: (id: number) => Promise<DeleteLibrarySkillResult>
+  copyBotSkillToLibrary: (
+    botId: string,
+    knowledgeId: number,
+    options?: { name?: string },
+  ) => Promise<CopyBotSkillToLibraryResult>
+  duplicateLibrarySkillToBot: (
+    botId: string,
+    librarySkillId: number,
+    options?: { name?: string; unlinkLibrary?: boolean },
+  ) => Promise<DuplicateLibrarySkillToBotResult>
+  setExternalSkillSourceEnabled: (sourceId: string, enabled: boolean) => Promise<RemoteWebExternalSkillSourceRecord>
+  removeExternalSkillSource: (sourceId: string) => Promise<boolean>
+  rescanExternalSkillSources: (sourceId?: string) => Promise<ExternalSkillSourceRescanResult>
   loadBotPins: (botId: string, options?: { force?: boolean }) => Promise<BotMessagePin[]>
   setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
   loadBotRoutines: (botId: string, options?: { force?: boolean }) => Promise<BotRoutine[]>
@@ -331,6 +390,17 @@ const INITIAL_DATA_STATE = {
   toolOutputsByBot: {} as Record<string, Record<number, BotToolOutputDetail>>,
   conversationClearedAtByBot: {} as Record<string, number>,
   profileTimezone: null as string | null,
+  skillLibraryOpen: false,
+  skillLibrarySelectedRef: null as { source: SharedSkillSourceKind; id: string } | null,
+  skillLibrary: null as RemoteWebSkillLibraryListResponse | null,
+  skillLibraryLoaded: false,
+  skillLibraryLoading: false,
+  skillLibraryError: null as string | null,
+  skillLibraryRevision: 0,
+  skillInclusionsByBot: {} as Record<string, BotSkillInclusionItem[]>,
+  skillInclusionsLoadedByBot: {} as Record<string, boolean>,
+  skillInclusionsLoadingByBot: {} as Record<string, boolean>,
+  skillInclusionsErrorByBot: {} as Record<string, string | null>,
 }
 
 const EMPTY_COUNTS: BotDetailCounts = { attachments: 0, knowledge: 0, pins: 0, routines: 0, workflows: 0 }
@@ -385,6 +455,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   const paginationGeneration = new Map<string, number>()
   const inflightAttachments = new Map<string, Promise<RemoteWebAttachmentRecord[]>>()
   const inflightKnowledge = new Map<string, Promise<BotKnowledgeItem[]>>()
+  const inflightSkillInclusions = new Map<string, Promise<BotSkillInclusionItem[]>>()
+  let inflightSkillLibrary: Promise<RemoteWebSkillLibraryListResponse | null> | null = null
   const inflightPins = new Map<string, Promise<BotMessagePin[]>>()
   const inflightRoutines = new Map<string, Promise<BotRoutine[]>>()
   const inflightWorkflows = new Map<string, Promise<RemoteWebWorkflowSummary[]>>()
@@ -628,6 +700,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           set({
             attachmentsLoadedByBot: {},
             knowledgeLoadedByBot: {},
+            skillInclusionsLoadedByBot: {},
+            skillLibraryLoaded: false,
             pinsLoadedByBot: {},
             routinesLoadedByBot: {},
             workflowsLoadedByBot: {},
@@ -809,6 +883,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           const data = payload as { botId: string; items: BotKnowledgeItem[] }
           set((state) => {
             const prevCounts = state.countsByBot[data.botId] ?? EMPTY_COUNTS
+            const sharedCount = state.skillInclusionsLoadedByBot[data.botId]
+              ? (state.skillInclusionsByBot[data.botId] ?? []).filter((e) => e.effective).length
+              : 0
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [data.botId]: data.items },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [data.botId]: true },
@@ -816,10 +893,34 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [data.botId]: null },
               countsByBot: {
                 ...state.countsByBot,
-                [data.botId]: { ...prevCounts, knowledge: data.items.length },
+                [data.botId]: { ...prevCounts, knowledge: data.items.length + sharedCount },
               },
             }
           })
+          return
+        }
+        if (name === 'bots:skill-library') {
+          const data = payload as SkillLibraryChangedEvent
+          set((state) => ({ skillLibraryRevision: state.skillLibraryRevision + 1 }))
+          const state = get()
+          if (state.skillLibraryOpen || state.skillLibraryLoaded) {
+            void state.loadSkillLibrary({ force: true })
+          }
+          const affected = new Set(data.affectedBotIds ?? [])
+          const loadedBots = Object.keys(state.skillInclusionsLoadedByBot).filter(
+            (id) => state.skillInclusionsLoadedByBot[id],
+          )
+          const botsToRefresh = affected.size > 0 ? loadedBots.filter((id) => affected.has(id)) : loadedBots
+          if (
+            state.activeBotId &&
+            !botsToRefresh.includes(state.activeBotId) &&
+            state.skillInclusionsLoadedByBot[state.activeBotId]
+          ) {
+            botsToRefresh.push(state.activeBotId)
+          }
+          for (const botId of botsToRefresh) {
+            void state.loadBotSkillInclusions(botId, { force: true })
+          }
           return
         }
         if (name === 'bots:pins') {
@@ -1020,6 +1121,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       paginationGeneration.clear()
       inflightAttachments.clear()
       inflightKnowledge.clear()
+      inflightSkillInclusions.clear()
+      inflightSkillLibrary = null
       inflightPins.clear()
       inflightRoutines.clear()
       inflightWorkflows.clear()
@@ -1052,6 +1155,8 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       paginationGeneration.clear()
       inflightAttachments.clear()
       inflightKnowledge.clear()
+      inflightSkillInclusions.clear()
+      inflightSkillLibrary = null
       inflightPins.clear()
       inflightRoutines.clear()
       inflightWorkflows.clear()
@@ -1141,7 +1246,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     openBot: async (botId, opts) => {
       const prevActive = get().activeBotId
       if (prevActive && prevActive !== botId) eventBatcher.flush(prevActive)
-      set({ activeBotId: botId, loadingBotId: botId, error: null })
+      set({ activeBotId: botId, skillLibraryOpen: false, skillLibrarySelectedRef: null, loadingBotId: botId, error: null })
       const targetUrl = botUrlPath(botId)
       if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
         window.history.pushState({ botId }, '', targetUrl)
@@ -1971,6 +2076,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         .then((items) => {
           set((state) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const sharedCount = state.skillInclusionsLoadedByBot[botId]
+              ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
+              : 0
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
@@ -1978,7 +2086,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: items.length },
+                [botId]: { ...prevCounts, knowledge: items.length + sharedCount },
               },
             }
           })
@@ -2007,12 +2115,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const rest = existing.filter((item) => item.id !== saved.id)
         const nextList = [saved, ...rest]
         const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const sharedCount = state.skillInclusionsLoadedByBot[botId]
+          ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
+          : 0
         return {
           knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
           knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
           countsByBot: {
             ...state.countsByBot,
-            [botId]: { ...prevCounts, knowledge: nextList.length },
+            [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount },
           },
         }
       })
@@ -2026,11 +2137,14 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           set((state) => {
             const nextList = (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id)
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const sharedCount = state.skillInclusionsLoadedByBot[botId]
+              ? (state.skillInclusionsByBot[botId] ?? []).filter((e) => e.effective).length
+              : 0
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: nextList },
               countsByBot: {
                 ...state.countsByBot,
-                [botId]: { ...prevCounts, knowledge: nextList.length },
+                [botId]: { ...prevCounts, knowledge: nextList.length + sharedCount },
               },
             }
           })
@@ -2040,6 +2154,186 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         get().pushToast('error', 'Could not remove knowledge item', remoteErrorMessage(cause))
         return false
       }
+    },
+
+    openSkillLibrary: (ref = null) => {
+      const prevActive = get().activeBotId
+      if (prevActive) eventBatcher.flush(prevActive)
+      set({
+        activeBotId: null,
+        skillLibraryOpen: true,
+        skillLibrarySelectedRef: ref,
+        error: null,
+      })
+      if (window.location.pathname !== '/') {
+        window.history.pushState(null, '', '/')
+      }
+      void get().loadSkillLibrary({ force: true })
+    },
+
+    closeSkillLibrary: () => {
+      set({ skillLibraryOpen: false, skillLibrarySelectedRef: null })
+    },
+
+    loadSkillLibrary: async (opts) => {
+      if (!opts?.force && get().skillLibraryLoaded && get().skillLibrary) {
+        return get().skillLibrary
+      }
+      if (!opts?.force && inflightSkillLibrary) return inflightSkillLibrary
+      set({ skillLibraryLoading: true, skillLibraryError: null })
+      const promise = remoteApi
+        .listSkillLibrary()
+        .then((res) => {
+          set({
+            skillLibrary: res,
+            skillLibraryLoaded: true,
+            skillLibraryLoading: false,
+            skillLibraryError: null,
+          })
+          return res
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set({ skillLibraryLoading: false, skillLibraryError: message })
+          return get().skillLibrary
+        })
+        .finally(() => {
+          if (inflightSkillLibrary === promise) inflightSkillLibrary = null
+        })
+      inflightSkillLibrary = promise
+      return promise
+    },
+
+    loadBotSkillInclusions: async (botId, opts) => {
+      if (!opts?.force && get().skillInclusionsLoadedByBot[botId]) {
+        return get().skillInclusionsByBot[botId] ?? []
+      }
+      const existing = inflightSkillInclusions.get(botId)
+      if (!opts?.force && existing) return existing
+      set((state) => ({
+        skillInclusionsLoadingByBot: { ...state.skillInclusionsLoadingByBot, [botId]: true },
+        skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
+      }))
+      const promise = remoteApi
+        .listBotSkillInclusions(botId)
+        .then((items) => {
+          set((state) => {
+            const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+            const localCount = state.knowledgeLoadedByBot[botId]
+              ? (state.knowledgeByBot[botId] ?? []).length
+              : null
+            const sharedCount = items.filter((e) => e.effective).length
+            return {
+              skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: items },
+              skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
+              skillInclusionsLoadingByBot: { ...state.skillInclusionsLoadingByBot, [botId]: false },
+              skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
+              ...(localCount !== null
+                ? {
+                    countsByBot: {
+                      ...state.countsByBot,
+                      [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
+                    },
+                  }
+                : {}),
+            }
+          })
+          return items
+        })
+        .catch((cause) => {
+          const message = remoteErrorMessage(cause)
+          set((state) => ({
+            skillInclusionsLoadingByBot: { ...state.skillInclusionsLoadingByBot, [botId]: false },
+            skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: message },
+          }))
+          return get().skillInclusionsByBot[botId] ?? []
+        })
+        .finally(() => {
+          if (inflightSkillInclusions.get(botId) === promise) {
+            inflightSkillInclusions.delete(botId)
+          }
+        })
+      inflightSkillInclusions.set(botId, promise)
+      return promise
+    },
+
+    setBotSkillInclusion: async (botId, ref, mode) => {
+      const items = await remoteApi.setBotSkillInclusion(botId, ref, mode)
+      set((state) => {
+        const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
+        const localCount = state.knowledgeLoadedByBot[botId]
+          ? (state.knowledgeByBot[botId] ?? []).length
+          : null
+        const sharedCount = items.filter((e) => e.effective).length
+        return {
+          skillInclusionsByBot: { ...state.skillInclusionsByBot, [botId]: items },
+          skillInclusionsLoadedByBot: { ...state.skillInclusionsLoadedByBot, [botId]: true },
+          skillInclusionsErrorByBot: { ...state.skillInclusionsErrorByBot, [botId]: null },
+          ...(localCount !== null
+            ? {
+                countsByBot: {
+                  ...state.countsByBot,
+                  [botId]: { ...prevCounts, knowledge: localCount + sharedCount },
+                },
+              }
+            : {}),
+        }
+      })
+      if (get().skillLibraryLoaded) {
+        void get().loadSkillLibrary({ force: true })
+      }
+      return items
+    },
+
+    saveLibrarySkill: async (input) => {
+      const result = await remoteApi.saveLibrarySkill(input)
+      void get().loadSkillLibrary({ force: true })
+      return result
+    },
+
+    setLibrarySkillIncludeInAllBots: async (ref, includeInAllBots) => {
+      const result = await remoteApi.setLibrarySkillIncludeInAllBots(ref, includeInAllBots)
+      void get().loadSkillLibrary({ force: true })
+      return result
+    },
+
+    deleteLibrarySkill: async (id) => {
+      const result = await remoteApi.deleteLibrarySkill(id)
+      void get().loadSkillLibrary({ force: true })
+      return result
+    },
+
+    copyBotSkillToLibrary: async (botId, knowledgeId, options) => {
+      const result = await remoteApi.copyBotSkillToLibrary(botId, knowledgeId, options)
+      void get().loadSkillLibrary({ force: true })
+      void get().loadBotSkillInclusions(botId, { force: true })
+      return result
+    },
+
+    duplicateLibrarySkillToBot: async (botId, librarySkillId, options) => {
+      const result = await remoteApi.duplicateLibrarySkillToBot(botId, librarySkillId, options)
+      void get().loadBotKnowledge(botId, { force: true })
+      void get().loadBotAttachments(botId, { force: true })
+      void get().loadBotSkillInclusions(botId, { force: true })
+      return result
+    },
+
+    setExternalSkillSourceEnabled: async (sourceId, enabled) => {
+      const source = await remoteApi.setExternalSkillSourceEnabled(sourceId, enabled)
+      void get().loadSkillLibrary({ force: true })
+      return source
+    },
+
+    removeExternalSkillSource: async (sourceId) => {
+      const removed = await remoteApi.removeExternalSkillSource(sourceId)
+      void get().loadSkillLibrary({ force: true })
+      return removed
+    },
+
+    rescanExternalSkillSources: async (sourceId) => {
+      const res = await remoteApi.rescanExternalSkillSources(sourceId)
+      void get().loadSkillLibrary({ force: true })
+      return res
     },
 
     loadBotPins: async (botId, opts) => {

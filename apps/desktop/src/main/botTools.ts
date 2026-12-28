@@ -15,9 +15,13 @@
  */
 import { formatBotSearchHistorySummary, toolSummary } from '../shared/agentChat'
 import {
+  EXTERNAL_FILE_HANDLE_PREFIX,
+  LIBRARY_ATTACHMENT_HANDLE_PREFIX,
   detectSkillScriptRuntime,
   extractSkillScriptManifest,
   formatAttachmentBytes,
+  formatLibraryAttachmentHandle,
+  parseSkillHandle,
   skillContentError,
   skillNameError,
   validateSkillDescription,
@@ -29,6 +33,12 @@ import type { AgentCustomTool } from './aiBackend'
 import { hardDeleteBotKnowledge, removeAttachmentFilesFromDisk } from './botAttachmentStore'
 import type { BotMessageRole, BotMessageSearchKind, BotsDb } from './botsDb'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
+import {
+  checkBotLocalSkillNameCollision,
+  resolveSingleEffectiveSkill,
+  searchEffectiveSkillsForBot,
+} from './effectiveSkills'
+import { scanExternalSkillBundle } from './externalSkillSources'
 
 export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'bot_search_history',
@@ -897,9 +907,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search or list saved skills (name, description, and id) for this bot',
+    promptSnippet: 'Search or list effective skills (bot-local and included Skill Library/external) for this bot',
     description:
-      'Search this bot’s saved skills by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries (- <name>: <description> (id: <id>)); call get_skill to load full instructions and any attached files.',
+      'Search this bot’s effective skills (bot-local skills plus included profile Skill Library and external folder skills) by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries with unambiguous skill handles; call get_skill to load full instructions, scripts, and attached files.',
     parameters: {
       type: 'object',
       properties: {
@@ -925,8 +935,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const params = asRecord(args)
       const query = typeof params.query === 'string' ? params.query.trim() : undefined
       const limit = optionalInt(params.limit)
-      const skills = getDb().searchKnowledge(ctx.botId, {
-        kind: 'skill',
+      const skills = searchEffectiveSkillsForBot(getDb(), ctx.botId, {
         query: query || undefined,
         limit,
         touch: true,
@@ -940,18 +949,30 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       }
 
       const lines = skills.map((skill) => {
-        const name = skill.name ?? `skill-${skill.id}`
         const desc = (skill.description ?? '').replace(/\s+/g, ' ').trim()
-        return `- ${name}: ${desc} (id: ${skill.id})`
+        if (skill.source === 'local') {
+          return `- ${skill.name}: ${desc} (id: ${skill.localId})`
+        }
+        if (skill.source === 'library') {
+          return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: library)`
+        }
+        return `- ${skill.name}: ${desc} (id: ${skill.handle}, source: external, origin: ${skill.sourceLabel}/${skill.relativePath})`
       })
       return {
         text: `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}:\n${lines.join('\n')}`,
         details: {
           count: skills.length,
           skills: skills.map((skill) => ({
-            id: skill.id,
+            id: skill.source === 'local' ? skill.localId : skill.handle,
+            handle: skill.handle,
+            source: skill.source,
+            readOnly: skill.readOnly,
+            inclusionOrigin: skill.inclusionOrigin,
             name: skill.name,
             description: skill.description,
+            ...(skill.source === 'external'
+              ? { sourceId: skill.sourceId, sourceLabel: skill.sourceLabel, relativePath: skill.relativePath }
+              : {}),
             updatedAt: skill.updatedAt,
             lastUsedAt: skill.lastUsedAt,
           })),
@@ -967,19 +988,19 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Load a saved skill’s full Markdown instructions, scripts, and attachment manifest by name or id',
+    promptSnippet: 'Load an effective skill’s full Markdown instructions, scripts, and file/attachment manifest by name, handle, or id',
     description:
-      'Load one saved skill belonging to this bot by its slug name or numeric id. Returns the full Markdown instructions, any runnable skill scripts (execute with run_skill_script — never construct shell commands manually), and the full attachment manifest (use bot_read_attachment(attachmentId) for extracted text/reference files).',
+      'Load one effective skill available to this bot (bot-local, included Skill Library, or included external skill) by its slug name, unambiguous handle (local:<id>, library:<id>, external:<id>), or numeric local id. Returns the full Markdown instructions, source metadata, any runnable scripts/executables (execute with run_skill_script — never construct shell commands manually), and the full attachment/file manifest (use bot_read_attachment(attachmentId) for text/reference files).',
     parameters: {
       type: 'object',
       properties: {
         name: {
           type: 'string',
-          description: 'Slug name of the skill to load (e.g. from list_skills).',
+          description: 'Slug name or handle (e.g. "release-checklist", "library:4", "external:ext-...") of the skill to load.',
         },
         id: {
-          type: 'integer',
-          description: 'Numeric id of the skill to load (e.g. from list_skills).',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+          description: 'Numeric local id or skill handle (e.g. 4, "library:4", "external:ext-...") from list_skills.',
         },
       },
       additionalProperties: false,
@@ -994,86 +1015,288 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const params = asRecord(args)
       const rawName = typeof params.name === 'string' ? params.name.trim() : ''
       const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
-      const id = hasIdArg ? optionalInt(params.id) : undefined
+      let idArg: number | string | undefined
+      if (hasIdArg) {
+        if (typeof params.id === 'string') {
+          const trimmedId = params.id.trim()
+          if (parseSkillHandle(trimmedId)) {
+            idArg = trimmedId
+          } else {
+            const parsedNum = optionalInt(trimmedId)
+            if (parsedNum === undefined || parsedNum <= 0) {
+              return { text: 'Provide a valid positive numeric skill id or skill handle.', details: { found: false }, isError: true }
+            }
+            idArg = parsedNum
+          }
+        } else {
+          const parsedNum = optionalInt(params.id)
+          if (parsedNum === undefined || parsedNum <= 0) {
+            return { text: 'Provide a valid positive numeric skill id or skill handle.', details: { found: false }, isError: true }
+          }
+          idArg = parsedNum
+        }
+      }
 
       if (!rawName && !hasIdArg) {
-        return { text: 'Provide either a skill name or numeric id.', details: { found: false }, isError: true }
-      }
-      if (hasIdArg && (id === undefined || id <= 0)) {
-        return { text: 'Provide a valid positive numeric skill id.', details: { found: false }, isError: true }
+        return { text: 'Provide either a skill name, handle, or numeric id.', details: { found: false }, isError: true }
       }
 
       const db = getDb()
-      let skill = null
-      if (id !== undefined && rawName) {
-        const byId = db.getKnowledge(ctx.botId, { id, kind: 'skill', touch: false })
-        const byName = db.getKnowledge(ctx.botId, { name: rawName, kind: 'skill', touch: false })
-        if (!byId && !byName) {
-          return {
-            text: `Skill "${rawName}" (#${id}) was not found for this bot.`,
-            details: { found: false },
-            isError: true,
-          }
+      const resolved = resolveSingleEffectiveSkill(db, ctx.botId, {
+        ...(idArg !== undefined ? { id: idArg } : {}),
+        ...(rawName ? { name: rawName } : {}),
+        touch: true,
+      })
+
+      if (!resolved.ok) {
+        return {
+          text: resolved.error,
+          details: {
+            found: false,
+            ...(resolved.ambiguous ? { ambiguous: true } : {}),
+            ...(resolved.skillSource ? { skillSource: resolved.skillSource } : {}),
+            ...(resolved.skillRefId ? { skillRefId: resolved.skillRefId } : {}),
+          },
+          isError: true,
         }
-        if (!byId || !byName || byId.id !== byName.id) {
-          return {
-            text: `Ambiguous skill lookup: id #${id} and name "${rawName}" do not refer to the same skill.`,
-            details: { found: false, ambiguous: true },
-            isError: true,
-          }
-        }
-        skill = db.getKnowledge(ctx.botId, { id: byId.id, kind: 'skill', touch: true })
-      } else {
-        skill = db.getKnowledge(ctx.botId, {
-          ...(id !== undefined ? { id } : { name: rawName }),
-          kind: 'skill',
-          touch: true,
-        })
       }
 
-      if (!skill) {
-        const label = rawName ? `"${rawName}"` : `#${id}`
-        return { text: `Skill ${label} was not found for this bot.`, details: { found: false }, isError: true }
+      const effective = resolved.skill
+
+      if (effective.source === 'local') {
+        const skill = effective.knowledgeItem
+        const attachments = db.listAttachmentsByKnowledge(ctx.botId, skill.id)
+        const sections: string[] = [
+          `Skill "${skill.name}" (id: ${skill.id})`,
+          ...(skill.description ? [`Description: ${skill.description}`] : []),
+          skill.content,
+        ]
+        const manifest = attachments.map((att) => ({
+          id: att.id,
+          originalName: att.originalName,
+          storedPath: att.storedPath,
+          mimeType: att.mimeType,
+          size: att.sizeBytes,
+        }))
+        const scripts = extractSkillScriptManifest(attachments)
+        if (scripts.length > 0) {
+          const scriptLines = scripts.map(
+            (script) =>
+              `- ${script.originalName} (id: ${script.id}, runtime: ${script.runtime}, mimeType: ${script.mimeType}, size: ${formatAttachmentBytes(script.size)} [${script.size} bytes], storedPath: ${script.storedPath})`,
+          )
+          sections.push(
+            `Scripts (execute with run_skill_script(skill="${skill.name ?? skill.id}", script="<filename or id>", args=[...]) — do not construct shell commands manually):\n${scriptLines.join('\n')}`,
+          )
+        }
+        if (manifest.length > 0) {
+          const attLines = manifest.map(
+            (att) =>
+              `- ${att.originalName} (id: ${att.id}, mimeType: ${att.mimeType}, size: ${formatAttachmentBytes(att.size)} [${att.size} bytes], storedPath: ${att.storedPath})`,
+          )
+          const attHeader =
+            scripts.length > 0
+              ? 'Attachments (use bot_read_attachment(attachmentId) to read text/reference files; execute scripts with run_skill_script):'
+              : 'Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions):'
+          sections.push(`${attHeader}\n${attLines.join('\n')}`)
+        }
+        return {
+          text: sections.join('\n\n'),
+          details: {
+            found: true,
+            source: 'local',
+            skillSource: 'local',
+            handle: effective.handle,
+            readOnly: false,
+            inclusionOrigin: 'local',
+            skill,
+            scripts,
+            attachments: manifest,
+          },
+        }
       }
 
-      const attachments = db.listAttachmentsByKnowledge(ctx.botId, skill.id)
+      if (effective.source === 'library') {
+        const lib = effective.profileSkill
+        const attachments = db.skillLibrary.listProfileAttachments(lib.id)
+        const sections: string[] = [
+          `Skill "${lib.name}" (handle: ${effective.handle}, source: Skill Library [read-only])`,
+          ...(lib.description ? [`Description: ${lib.description}`] : []),
+          lib.content,
+        ]
+        const manifest = attachments.map((att) => ({
+          id: formatLibraryAttachmentHandle(att.id),
+          rawAttachmentId: att.id,
+          originalName: att.originalName,
+          storedPath: att.storedPath,
+          mimeType: att.mimeType,
+          size: att.sizeBytes,
+          source: 'library' as const,
+        }))
+        const scripts = extractSkillScriptManifest(
+          attachments.map((att) => ({
+            id: formatLibraryAttachmentHandle(att.id),
+            originalName: att.originalName,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            storedPath: att.storedPath,
+          })),
+        )
+        if (scripts.length > 0) {
+          const scriptLines = scripts.map(
+            (script) =>
+              `- ${script.originalName} (id: ${script.id}, runtime: ${script.runtime}, mimeType: ${script.mimeType}, size: ${formatAttachmentBytes(script.size)} [${script.size} bytes])`,
+          )
+          sections.push(
+            `Scripts (execute with run_skill_script(skill="${lib.name}", script="<filename or id>", args=[...]) — do not construct shell commands manually):\n${scriptLines.join('\n')}`,
+          )
+        }
+        if (manifest.length > 0) {
+          const attLines = manifest.map(
+            (att) =>
+              `- ${att.originalName} (id: ${att.id}, mimeType: ${att.mimeType}, size: ${formatAttachmentBytes(att.size)} [${att.size} bytes])`,
+          )
+          const attHeader =
+            scripts.length > 0
+              ? 'Attachments (use bot_read_attachment(attachmentId) to read text/reference files; execute scripts with run_skill_script):'
+              : 'Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions):'
+          sections.push(`${attHeader}\n${attLines.join('\n')}`)
+        }
+        return {
+          text: sections.join('\n\n'),
+          details: {
+            found: true,
+            source: 'library',
+            skillSource: 'library',
+            skillRefId: String(lib.id),
+            handle: effective.handle,
+            readOnly: true,
+            inclusionOrigin: effective.inclusionOrigin,
+            skill: {
+              id: lib.id,
+              handle: effective.handle,
+              source: 'library',
+              name: lib.name,
+              description: lib.description,
+              content: lib.content,
+              readOnly: true,
+              updatedAt: lib.updatedAt,
+            },
+            scripts,
+            attachments: manifest,
+          },
+        }
+      }
+
+      // External read-only folder skill: resolve fresh files from disk on every get_skill call (FR-20).
+      const sourceRec = db.skillLibrary.getSource(effective.sourceId)
+      const freshBundle = await scanExternalSkillBundle({
+        sourceId: effective.sourceId,
+        sourceRootReal: sourceRec?.rootPath ?? effective.folderPath,
+        relativePath: effective.relativePath,
+        folderPath: effective.folderPath,
+      })
+
+      if (freshBundle.status !== 'valid') {
+        return {
+          text: `External skill "${effective.name}" (${effective.handle}) is currently invalid or unavailable on disk: ${freshBundle.validationError ?? 'unreadable SKILL.md'}.`,
+          details: {
+            found: false,
+            source: 'external',
+            skillSource: 'external',
+            skillRefId: effective.externalId,
+            sourceId: effective.sourceId,
+            sourceLabel: effective.sourceLabel,
+            relativePath: effective.relativePath,
+            validationError: freshBundle.validationError,
+          },
+          isError: true,
+        }
+      }
+
+      const freshName = freshBundle.name ?? effective.name
+      const freshDesc = freshBundle.description ?? effective.description
+      const freshContent = freshBundle.content
+      const freshFiles = freshBundle.manifest
+      const freshScripts = freshFiles.filter((f) => f.isScript)
+
       const sections: string[] = [
-        `Skill "${skill.name}" (id: ${skill.id})`,
-        ...(skill.description ? [`Description: ${skill.description}`] : []),
-        skill.content,
+        `Skill "${freshName}" (handle: ${effective.handle}, source: External [${effective.sourceLabel}/${effective.relativePath}], read-only)`,
+        `Source folder: ${effective.folderPath}`,
+        ...(freshDesc ? [`Description: ${freshDesc}`] : []),
+        freshContent,
       ]
-      const manifest = attachments.map((att) => ({
-        id: att.id,
-        originalName: att.originalName,
-        storedPath: att.storedPath,
-        mimeType: att.mimeType,
-        size: att.sizeBytes,
-      }))
-      const scripts = extractSkillScriptManifest(attachments)
-      if (scripts.length > 0) {
-        const scriptLines = scripts.map(
-          (script) =>
-            `- ${script.originalName} (id: ${script.id}, runtime: ${script.runtime}, mimeType: ${script.mimeType}, size: ${formatAttachmentBytes(script.size)} [${script.size} bytes], storedPath: ${script.storedPath})`,
+
+      if (freshScripts.length > 0) {
+        const scriptLines = freshScripts.map(
+          (s) =>
+            `- ${s.relativePath} (id: ${s.handle}, runtime: ${s.runtime ?? 'unknown'}, executable: ${s.executable ? 'yes' : 'no'}, size: ${formatAttachmentBytes(s.sizeBytes)} [${s.sizeBytes} bytes]${s.shebang ? `, shebang: ${s.shebang}` : ''})`,
         )
         sections.push(
-          `Scripts (execute with run_skill_script(skill="${skill.name ?? skill.id}", script="<filename or id>", args=[...]) — do not construct shell commands manually):\n${scriptLines.join('\n')}`,
+          `Scripts & Executables (execute with run_skill_script(skill="${freshName}", script="<relativePath or id>", args=[...]) — stages the full skill folder preserving nested paths):\n${scriptLines.join('\n')}`,
         )
       }
-      if (manifest.length > 0) {
-        const attLines = manifest.map(
-          (att) =>
-            `- ${att.originalName} (id: ${att.id}, mimeType: ${att.mimeType}, size: ${formatAttachmentBytes(att.size)} [${att.size} bytes], storedPath: ${att.storedPath})`,
+
+      if (freshFiles.length > 0) {
+        const fileLines = freshFiles.map(
+          (f) =>
+            `- ${f.relativePath} (id: ${f.handle}, kind: ${f.kind}, mimeType: ${f.mimeType}, size: ${formatAttachmentBytes(f.sizeBytes)} [${f.sizeBytes} bytes]${f.executable ? ', executable' : ''}${f.runtime ? `, runtime: ${f.runtime}` : ''})`,
         )
-        const attHeader =
-          scripts.length > 0
-            ? 'Attachments (use bot_read_attachment(attachmentId) to read text/reference files; execute scripts with run_skill_script):'
-            : 'Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions):'
-        sections.push(`${attHeader}\n${attLines.join('\n')}`)
+        const truncatedNote = freshBundle.manifestTruncated
+          ? '\n(manifest truncated at bounded file/depth limit)'
+          : ''
+        sections.push(
+          `Bundle files (use bot_read_attachment(attachmentId) to read text/reference files; execute scripts/binaries with run_skill_script):\n${fileLines.join('\n')}${truncatedNote}`,
+        )
       }
 
       return {
         text: sections.join('\n\n'),
-        details: { found: true, skill, scripts, attachments: manifest },
+        details: {
+          found: true,
+          source: 'external',
+          skillSource: 'external',
+          skillRefId: effective.externalId,
+          sourceId: effective.sourceId,
+          sourceLabel: effective.sourceLabel,
+          relativePath: effective.relativePath,
+          handle: effective.handle,
+          readOnly: true,
+          inclusionOrigin: effective.inclusionOrigin,
+          skill: {
+            id: effective.externalId,
+            handle: effective.handle,
+            source: 'external',
+            sourceId: effective.sourceId,
+            sourceLabel: effective.sourceLabel,
+            relativePath: effective.relativePath,
+            folderPath: effective.folderPath,
+            name: freshName,
+            description: freshDesc,
+            content: freshContent,
+            readOnly: true,
+            updatedAt: effective.updatedAt,
+          },
+          scripts: freshScripts.map((s) => ({
+            id: s.handle,
+            originalName: s.relativePath,
+            relativePath: s.relativePath,
+            runtime: s.runtime,
+            executable: s.executable,
+            shebang: s.shebang ?? null,
+            mimeType: s.mimeType,
+            size: s.sizeBytes,
+          })),
+          attachments: freshFiles.map((f) => ({
+            id: f.handle,
+            originalName: f.relativePath,
+            relativePath: f.relativePath,
+            kind: f.kind,
+            mimeType: f.mimeType,
+            size: f.sizeBytes,
+            executable: f.executable,
+            runtime: f.runtime,
+          })),
+        },
       }
     },
   }
@@ -1149,9 +1372,30 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         return { text: parsedRemoveIds.error, details: { saved: false }, isError: true }
       }
 
+      // FR-9: reject Skill Library or external attachment handles in bot-local add_skill.
+      for (const attId of [...(parsedLinkIds.ids ?? []), ...(parsedRemoveIds.ids ?? [])]) {
+        if (attId.startsWith(LIBRARY_ATTACHMENT_HANDLE_PREFIX) || attId.startsWith(EXTERNAL_FILE_HANDLE_PREFIX)) {
+          return {
+            text: `Attachment "${attId}" belongs to the profile Skill Library or an external skill and cannot be linked to or removed from a bot-local skill.`,
+            details: { saved: false, error: 'library-attachment-forbidden' },
+            isError: true,
+          }
+        }
+      }
+
       const explicitSource = optionalInt(params.sourceMessageId)
       const sourceMessageId = explicitSource ?? getLatestMessageId?.(ctx.botId) ?? null
       const db = getDb()
+
+      // FR-8: block bot-local skill creation/update when name collides with an included library or external skill.
+      const collision = checkBotLocalSkillNameCollision(db, ctx.botId, name)
+      if (!collision.ok) {
+        return {
+          text: collision.error,
+          details: { saved: false, error: 'effective-name-collision', conflictingSource: collision.conflictingSource },
+          isError: true,
+        }
+      }
 
       let result
       try {
@@ -1261,7 +1505,23 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const params = asRecord(args)
       const rawName = typeof params.name === 'string' ? params.name.trim() : ''
       const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
-      const id = hasIdArg ? optionalInt(params.id) : undefined
+
+      // FR-8 / FR-9 / FR-20: reject Skill Library and External skill handles immediately.
+      const rawIdStr = typeof params.id === 'string' ? params.id.trim() : ''
+      const parsedIdHandle = rawIdStr ? parseSkillHandle(rawIdStr) : null
+      const parsedNameHandle = rawName ? parseSkillHandle(rawName) : null
+      if (
+        (parsedIdHandle && parsedIdHandle.source !== 'local') ||
+        (parsedNameHandle && parsedNameHandle.source !== 'local')
+      ) {
+        return {
+          text: 'Skill Library and External skills are user-managed and cannot be modified or removed by bot tools. Manage library inclusions in the Knowledge panel or Skill Library UI.',
+          details: { removed: false, error: 'library-skill-readonly' },
+          isError: true,
+        }
+      }
+
+      const id = hasIdArg ? optionalInt(parsedIdHandle ? parsedIdHandle.id : params.id) : undefined
 
       if (!rawName && !hasIdArg) {
         return { text: 'Provide either a skill id or name to remove.', details: { removed: false }, isError: true }
@@ -1276,6 +1536,14 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         const byId = db.getKnowledge(ctx.botId, { id, kind: 'skill', touch: false })
         const byName = db.getKnowledge(ctx.botId, { name: rawName, kind: 'skill', touch: false })
         if (!byId && !byName) {
+          const eff = resolveSingleEffectiveSkill(db, ctx.botId, { name: rawName, touch: false })
+          if (eff.ok && eff.skill.source !== 'local') {
+            return {
+              text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
+              details: { removed: false, error: 'library-skill-readonly', skillSource: eff.skill.source },
+              isError: true,
+            }
+          }
           return {
             text: `Skill "${rawName}" (#${id}) was not found for this bot.`,
             details: { removed: false },
@@ -1299,6 +1567,16 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       }
 
       if (!target) {
+        if (rawName) {
+          const eff = resolveSingleEffectiveSkill(db, ctx.botId, { name: rawName, touch: false })
+          if (eff.ok && eff.skill.source !== 'local') {
+            return {
+              text: `Skill "${rawName}" (${eff.skill.handle}) is a user-managed ${eff.skill.source === 'library' ? 'Skill Library' : 'External'} skill and cannot be removed with remove_skill.`,
+              details: { removed: false, error: 'library-skill-readonly', skillSource: eff.skill.source },
+              isError: true,
+            }
+          }
+        }
         const label = rawName ? `"${rawName}"` : `#${id}`
         return { text: `Skill ${label} was not found for this bot.`, details: { removed: false }, isError: true }
       }

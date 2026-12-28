@@ -1,0 +1,212 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium, type Browser } from 'playwright-core'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { createBotsApi } from '../src/main/bots'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { createEventBus } from '../src/main/events'
+import type { AiBackend } from '../src/main/aiBackend'
+import { createRemoteWebServer } from '../src/main/remoteWebServer'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const webDistDir = path.resolve(__dirname, '../out/remote-web')
+
+const cleanups: Array<() => Promise<void>> = []
+let browser: Browser | null = null
+
+afterEach(async () => {
+  await browser?.close()
+  browser = null
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn().catch(() => undefined)
+  }
+})
+
+function createMinimalBackend(): AiBackend {
+  return {
+    async listCatalogProviders() {
+      return []
+    },
+    async listAvailableModels() {
+      return []
+    },
+    async listChatModels() {
+      return []
+    },
+    async resolveModel() {
+      return null
+    },
+    async runReadOnlyTask() {
+      return { text: '', model: { provider: 'openai', id: 'gpt-4o', name: 'GPT-4o', reasoning: false, images: false } }
+    },
+    async syncSettings() {},
+    shutdown() {},
+    async complete() {
+      return { text: '', model: { provider: 'openai', id: 'gpt-4o', name: 'GPT-4o', reasoning: false, images: false } }
+    },
+    async createChatSession() {
+      throw new Error('not used')
+    },
+  } as unknown as AiBackend
+}
+
+describe('Remote Web Skill Library, Include in all bots, and External Sources E2E', () => {
+  test(
+    'supports Skill Library CRUD, Include in all bots, sanitized External sources, per-bot Knowledge inclusion/opt-out/copy/duplicate, SSE live updates, and zero CSP violations',
+    { timeout: 90_000 },
+    async () => {
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-skilllib-e2e-'))
+      const extRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-rw-extskills-e2e-'))
+      cleanups.push(() => fs.rm(dataDir, { recursive: true, force: true }))
+      cleanups.push(() => fs.rm(extRoot, { recursive: true, force: true }))
+
+      // Seed an external skill bundle in extRoot.
+      const bundleDir = path.join(extRoot, 'rw-ext-bundle')
+      await fs.mkdir(path.join(bundleDir, 'scripts'), { recursive: true })
+      await fs.writeFile(
+        path.join(bundleDir, 'SKILL.md'),
+        '---\nname: rw-ext-bundle\ndescription: Remote Web external bundle\n---\n\n# Remote External\n\nSafe instructions.',
+        'utf8',
+      )
+      await fs.writeFile(path.join(bundleDir, 'scripts', 'helper.mjs'), 'console.log("ok")\n', 'utf8')
+
+      const eventBus = createEventBus()
+      cleanups.push(async () => eventBus.dispose())
+
+      const botsSvc = createBotsApi({
+        backend: createMinimalBackend(),
+        dataDir: () => dataDir,
+        toolCatalog: new BotToolRegistry(),
+        eventBus,
+        defaultExternalSkillsDir: extRoot,
+      })
+      cleanups.push(() => botsSvc.shutdown())
+
+      const botAlpha = await botsSvc.api.create({ name: 'RW Alpha', about: '' })
+      await botsSvc.api.create({ name: 'RW Beta', about: '' })
+      await botsSvc.api.saveSkill(botAlpha.id, {
+        name: 'alpha-local',
+        description: 'Local skill on RW Alpha',
+        content: '# Alpha Local',
+      })
+
+      const server = createRemoteWebServer({
+        dataDir: () => dataDir,
+        bots: botsSvc.api,
+        eventBus,
+        webDistDir,
+        initialSettings: { enabled: true, port: 0 },
+        allowEphemeralPort: true,
+        getTheme: () => 'dark',
+        getProfileName: () => 'Remote Test',
+      })
+      const { apiKey } = await server.api.generateApiKey()
+      const status = await server.start()
+      cleanups.push(() => server.close())
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+      const page = await context.newPage()
+
+      const cspViolations: string[] = []
+      const pageErrors: string[] = []
+      page.on('pageerror', (err) => pageErrors.push(err.message))
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' && /Content Security Policy|CSP/i.test(msg.text())) {
+          cspViolations.push(msg.text())
+        }
+      })
+
+      await page.goto(status.url!, { waitUntil: 'networkidle' })
+      await page.getByTestId('remote-login-key').fill(apiKey)
+      await page.getByTestId('remote-login-submit').click()
+      await page.getByTestId('remote-app-shell').waitFor({ timeout: 15_000 })
+
+      // Open Skill Library from top bar.
+      await page.getByTestId('bots-open-skill-library').click()
+      await page.getByTestId('skill-library-view').waitFor()
+
+      // External bundle appears with External badge and NEVER leaks raw local OS paths into the DOM!
+      await page.getByTestId('skill-library-list').filter({ hasText: 'rw-ext-bundle' }).waitFor({ timeout: 10_000 })
+      const bodyText = await page.locator('body').innerText()
+      expect(bodyText).not.toContain(extRoot)
+      expect(bodyText).not.toContain(dataDir)
+
+      // Open external skill detail & verify manifest + trust warning + no raw local paths.
+      await page
+        .locator('[data-testid="skill-library-item"][data-skill-source="external"]')
+        .getByTestId('skill-library-open')
+        .click()
+      await page.getByTestId('skill-library-external-trust-warning').waitFor()
+      await page.getByTestId('skill-library-external-files').filter({ hasText: 'scripts/helper.mjs' }).waitFor()
+      expect(await page.locator('body').innerText()).not.toContain(extRoot)
+      await page.getByTestId('skill-library-detail-back').click()
+
+      // Create a managed library skill with uploaded script attachment and Include in all bots enabled.
+      await page.getByTestId('skill-library-new').click()
+      await page.getByTestId('skill-library-name').fill('rw-checklist')
+      await page.getByTestId('skill-library-description').fill('Remote Web shared checklist')
+      await page.getByTestId('skill-library-include-all-checkbox').check()
+      await page.getByTestId('skill-library-content').fill('# RW Checklist\n\n- Step 1\n- Step 2')
+      await page.getByTestId('skill-library-file-input').setInputFiles({
+        name: 'run.mjs',
+        mimeType: 'text/javascript',
+        buffer: Buffer.from('console.log("rw-ok");\n'),
+      })
+      await page.getByTestId('skill-library-attachment-pending').filter({ hasText: 'run.mjs' }).waitFor()
+      await page.getByTestId('skill-library-save').click()
+
+      await page.getByTestId('skill-library-detail-name').filter({ hasText: 'rw-checklist' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('skill-library-detail-counts').filter({ hasText: 'Included in 2 bots' }).waitFor()
+
+      // Open RW Alpha -> Knowledge -> verify rw-checklist inherited via all bots, opt out, and Copy alpha-local to Library!
+      await page.locator('[data-testid="bot-row"]', { hasText: 'RW Alpha' }).locator('.rw-bot-row__btn').click()
+      await page.getByTestId('bot-chat-title').filter({ hasText: 'RW Alpha' }).waitFor({ timeout: 10_000 })
+      await page.getByTestId('bot-knowledge-toggle').click()
+      await page.getByTestId('bot-knowledge-view').waitFor()
+
+      const inheritedRow = page.locator('[data-testid="bot-knowledge-item"][data-skill-source="library"]')
+      await inheritedRow.filter({ hasText: 'rw-checklist' }).waitFor({ timeout: 10_000 })
+      await inheritedRow.getByTestId('bot-knowledge-all-bots-badge').filter({ hasText: 'Included via all bots' }).waitFor()
+
+      // Opt out RW Alpha.
+      const pickerLibRow = page.locator('[data-testid="bot-library-picker-item"][data-skill-source="library"]')
+      await pickerLibRow.getByTestId('bot-library-opt-out-btn').click()
+      await pickerLibRow.filter({ hasText: 'Opted out' }).waitFor({ timeout: 10_000 })
+      await vi.waitFor(async () => {
+        expect(await inheritedRow.count()).toBe(0)
+      })
+
+      // Copy local skill alpha-local to Skill Library.
+      await page
+        .locator('[data-testid="bot-knowledge-item"]', { hasText: 'alpha-local' })
+        .getByTestId('bot-knowledge-copy-to-library')
+        .click()
+
+      // Open Skill Library via Manage Library button and verify alpha-local is listed & delete rw-checklist with impact count.
+      await page.getByTestId('bot-knowledge-open-library').click()
+      await page.getByTestId('skill-library-list').filter({ hasText: 'alpha-local' }).waitFor({ timeout: 10_000 })
+
+      await page
+        .locator('[data-testid="skill-library-item"]', { hasText: 'rw-checklist' })
+        .getByTestId('skill-library-open')
+        .click()
+      await page.getByTestId('skill-library-detail-delete').click()
+      await page.getByRole('dialog').filter({ hasText: /1 bot/i }).waitFor()
+      await page.getByRole('dialog').getByRole('button', { name: /Delete library skill/i }).click()
+      await vi.waitFor(async () => {
+        const text = await page.getByTestId('skill-library-list').innerText()
+        expect(text).not.toContain('rw-checklist')
+      }, { timeout: 10_000 })
+
+      // Verify mobile viewport renders Skill Library cleanly without errors.
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.getByTestId('skill-library-view').waitFor()
+
+      expect(cspViolations).toEqual([])
+      expect(pageErrors).toEqual([])
+    },
+  )
+})

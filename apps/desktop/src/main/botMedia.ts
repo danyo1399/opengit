@@ -22,6 +22,7 @@ import {
 } from '../shared/bots'
 import { resolveBotAvatarImageFile } from './botAvatar'
 import type { BotsDb } from './botsDb'
+import { profileSkillAttachmentsDir, profileSkillLibraryDir } from './profileSkillAttachmentStore'
 
 export const BOT_THUMBNAIL_MAX_DIMENSION = 320
 export const BOT_THUMBNAIL_MAX_BYTES = 512 * 1024
@@ -562,6 +563,7 @@ async function streamFileResponse(
 export interface BotMediaRequestDeps {
   getDb: () => BotsDb | null
   getHomeDir: (botId: string) => string
+  getDataDir?: () => string
   mediaRegistry: BotMediaRegistry
   thumbnailGenerator?: ImageThumbnailGenerator
   onThumbnailGenerated?: (botId: string) => void
@@ -649,6 +651,52 @@ export async function handleBotMediaRequest(
     const entry = deps.mediaRegistry.resolveToken(segments[0])
     if (!entry) return new Response('Not Found', { status: 404 })
     return streamFileResponse(entry.filePath, entry.mimeType, method, rangeHeader)
+  }
+
+  if (route === 'library-attachment' || route === 'library-thumbnail') {
+    if (segments.length !== 1 || !segments[0]) return new Response('Not Found', { status: 404 })
+    const attachmentId = segments[0]
+    if (attachmentId.includes('/') || attachmentId.includes('\\') || attachmentId.includes('..')) {
+      return new Response('Bad Request', { status: 400 })
+    }
+    const store = deps.getDb()
+    const dataDir = deps.getDataDir?.()
+    if (!store || !dataDir) return new Response('Service Unavailable', { status: 503 })
+    const libAtt = store.skillLibrary.getProfileAttachment(attachmentId)
+    if (!libAtt) return new Response('Not Found', { status: 404 })
+    const libAttsDir = profileSkillAttachmentsDir(dataDir)
+    if (route === 'library-attachment') {
+      if (!libAtt.storedPath || !isPathInsideDir(libAttsDir, libAtt.storedPath)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      return streamFileResponse(libAtt.storedPath, libAtt.mimeType, method, rangeHeader)
+    }
+    // library-thumbnail
+    let thumbPath = libAtt.thumbnailPath
+    if ((!thumbPath || !existsSync(thumbPath)) && libAtt.kind === 'image' && libAtt.storedPath && existsSync(libAtt.storedPath)) {
+      const created = await generateAndSaveImageThumbnail({
+        homeDir: profileSkillLibraryDir(dataDir),
+        attachmentId: libAtt.id,
+        sourcePath: libAtt.storedPath,
+        generator: deps.thumbnailGenerator,
+      })
+      if (created) {
+        store.skillLibrary.updateProfileAttachmentThumbnailAndMedia(libAtt.id, {
+          thumbnailPath: created.thumbnailPath,
+          mediaWidth: created.width,
+          mediaHeight: created.height,
+        })
+        thumbPath = created.thumbnailPath
+      }
+    }
+    if (thumbPath && isPathInsideDir(libAttsDir, thumbPath) && existsSync(thumbPath)) {
+      const thumbMime = inferMimeTypeFromName(thumbPath, 'image/jpeg')
+      return streamFileResponse(thumbPath, thumbMime, method, rangeHeader)
+    }
+    if (libAtt.kind === 'image' && libAtt.storedPath && isPathInsideDir(libAttsDir, libAtt.storedPath)) {
+      return streamFileResponse(libAtt.storedPath, libAtt.mimeType, method, rangeHeader)
+    }
+    return new Response('Not Found', { status: 404 })
   }
 
   if (route !== 'attachment' && route !== 'thumbnail') {
