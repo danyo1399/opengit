@@ -40,6 +40,7 @@ export interface BotMcpBridgeToolCallEvent {
   durationMs: number
   isError: boolean
   output: string
+  resultDetails?: unknown
   blockedReason?: string
 }
 
@@ -355,6 +356,7 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
           durationMs: Math.max(0, completedAt - startedAt),
           isError: Boolean(result.isError),
           output: text,
+          ...(result.details !== undefined ? { resultDetails: result.details } : {}),
         })
 
         const content: Array<Record<string, unknown>> = [{ type: 'text', text }]
@@ -417,14 +419,20 @@ export function createBotMcpBridgeServer(): BotMcpBridgeServer {
     const method = (req.method ?? 'GET').toUpperCase()
     const mcpHeaders = { 'Mcp-Session-Id': session.mcpSessionId }
 
-    if (method === 'GET' || method === 'DELETE') {
+    if (method === 'DELETE') {
       res.writeHead(200, { 'Cache-Control': 'no-store', ...mcpHeaders })
       res.end()
       return
     }
 
+    if (method === 'GET') {
+      // Per MCP Streamable HTTP 2025-03-26, return 405 when no server-initiated SSE stream is offered.
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST, DELETE', ...mcpHeaders })
+      return
+    }
+
     if (method !== 'POST') {
-      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST, DELETE' })
+      sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST, DELETE' })
       return
     }
 

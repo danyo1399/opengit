@@ -24,7 +24,7 @@ import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
-import { normalizeAntigravityToolCall } from '../src/main/cliBotBackend'
+import { createAntigravityCliBotAdapter, normalizeAntigravityToolCall } from '../src/main/cliBotBackend'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { ToolCatalog } from '../src/main/toolCatalog'
@@ -586,6 +586,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(freshArgs).toContain('--output-format')
       expect(freshArgs[freshArgs.indexOf('--output-format') + 1]).toBe('stream-json')
       expect(freshArgs).toContain('--dangerously-skip-permissions')
+      expect(freshArgs).toContain('--disable-slash-commands')
       expect(freshArgs).toContain('--model')
       expect(freshArgs[freshArgs.indexOf('--model') + 1]).toBe('gemini-2.5-pro')
       expect(freshArgs).toContain('--effort')
@@ -646,6 +647,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       ).toEqual({
         toolName: 'respond_to_message',
         input: { messageId: 'm1', text: 'Done' },
+        isOpengitMcpTool: true,
       })
 
       expect(
@@ -657,6 +659,7 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       ).toEqual({
         toolName: 'external_mcp/fetch_url',
         input: { url: 'https://example.com' },
+        isOpengitMcpTool: false,
       })
     })
 
@@ -857,6 +860,15 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(auditEntries.length).toBeGreaterThanOrEqual(1)
       expect(auditEntries[0].botId).toBe('bot-a')
 
+      // 6b. GET without SSE stream returns 405 Method Not Allowed with Allow: POST, DELETE (MCP Streamable HTTP 2025-03-26).
+      const getRes = await fetch(bindingA.endpointUrl, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${bindingA.token}` },
+      })
+      expect(getRes.status).toBe(405)
+      expect(getRes.headers.get('allow')).toContain('POST')
+      expect(getRes.headers.get('allow')).toContain('DELETE')
+
       // 7. Revoking session immediately invalidates its token -> 401.
       bindingA.revoke()
       const afterRevoke = await fetch(bindingA.endpointUrl, {
@@ -934,7 +946,8 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         run1.svc.api.update(cliBot.id, { harnessId: 'claude' as 'antigravity' }),
       ).rejects.toThrow(/after creation/i)
 
-      // Pi-only controls are rejected on CLI-backed bots (FR-2, FR-6).
+      // Pi-only controls and Pi reasoningEffort update are rejected on CLI-backed bots (FR-2, FR-6).
+      await expect(run1.svc.api.update(cliBot.id, { reasoningEffort: 'high' })).rejects.toThrow(/cli-backed bots/i)
       await expect(run1.svc.api.compact(cliBot.id)).rejects.toThrow(/cli-backed bots/i)
       await expect(run1.svc.api.setModel(cliBot.id, { provider: 'standin', id: 'stand-in' })).rejects.toThrow(
         /cli-backed bots/i,
@@ -1326,6 +1339,254 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         const d = await svc2.api.open(piBot.id)
         expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Pi reply'))).toBe(true)
       })
+    })
+
+    it('records accurate MCP tool & skill metrics with zero bogus failure entries, strips synthetic cli:* model on image attachment descriptions, rejects IDE-only antigravity fallback, surfaces spawn/availability errors in transcript & turn metrics, and safely stages in-home symlinks escaping bot home', async () => {
+      // 1. Availability check strictly probes `agy`, never falling back to the `antigravity` IDE GUI binary.
+      const probedCommands: string[] = []
+      const prevOverride = process.env.OPENGIT_ANTIGRAVITY_CLI_BIN
+      try {
+        delete process.env.OPENGIT_ANTIGRAVITY_CLI_BIN
+        const adapter = createAntigravityCliBotAdapter({
+          findExecutable: async (cmd) => {
+            probedCommands.push(cmd)
+            // Simulate a host where Antigravity IDE (`antigravity`) is installed, but CLI (`agy`) is NOT.
+            return cmd === 'antigravity' ? '/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity' : null
+          },
+        })
+        const avail = await adapter.checkAvailability()
+        expect(avail.available).toBe(false)
+        expect(probedCommands).toEqual(['agy'])
+      } finally {
+        if (prevOverride !== undefined) process.env.OPENGIT_ANTIGRAVITY_CLI_BIN = prevOverride
+        else delete process.env.OPENGIT_ANTIGRAVITY_CLI_BIN
+      }
+
+      // 2. MCP tool & skill metrics (zero bogus "Tool did not complete" rows) + image attachment description safety.
+      const dir = await makeTempDir()
+      const binDir = await makeTempDir('opengit-metrics-agy-')
+      const fakeCli = await createFakeAntigravityBin(binDir)
+      const piCompleteModels: string[] = []
+      const noVisionPiModel: AgentModelInfo = {
+        ...TEST_PI_MODEL,
+        images: false,
+      }
+      const piWithSpy: AiBackend = {
+        ...createFakePiBackend().backend,
+        async listAvailableModels() {
+          return [noVisionPiModel]
+        },
+        async listChatModels() {
+          return [noVisionPiModel]
+        },
+        async resolveModel() {
+          return noVisionPiModel
+        },
+        async complete(req) {
+          piCompleteModels.push(`${req.model?.provider ?? 'none'}:${req.model?.id ?? 'none'}`)
+          return { text: 'Should not be called with cli:*', model: noVisionPiModel }
+        },
+      }
+
+      const svc = createBotsApi({
+        backend: piWithSpy,
+        dataDir: () => dir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli.binPath,
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svc.shutdown())
+
+      const bot = await svc.api.create({
+        name: 'Metrics CLI Bot',
+        about: 'Tests MCP tool & skill metrics.',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+      await svc.api.saveSkill(bot.id, {
+        name: 'clip-review',
+        description: 'Inspect clips thoroughly.',
+        content: 'Check frame-by-frame timing.',
+      })
+
+      await fakeCli.setScript({
+        conversationId: 'agy-metrics-conv-1',
+        turns: [
+          {
+            mcpCalls: [
+              { name: 'get_skill', args: { name: 'clip-review' } },
+              { name: 'notify_user', args: { title: 'Checked', message: 'All good.' } },
+            ],
+            response: 'Loaded skill and notified user.',
+          },
+        ],
+      })
+
+      // Attach a 1x1 PNG image to verify background image description strips synthetic `cli:antigravity` model.
+      const tinyPngBase64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+      await svc.api.prompt(bot.id, 'Use clip-review on this screenshot.', {
+        attachments: [{ name: 'frame.png', mimeType: 'image/png', data: tinyPngBase64 }],
+      })
+
+      await vi.waitFor(
+        async () => {
+          const d = await svc.api.open(bot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Loaded skill'))).toBe(true)
+        },
+        { timeout: 5_000 },
+      )
+      // Wait for background image description task to settle cleanly as `'skipped'` (NOT `'failed'`).
+      await vi.waitFor(async () => {
+        const list = await svc.api.listAttachments(bot.id)
+        expect(list.attachments).toHaveLength(1)
+        expect(list.attachments[0].extractionStatus).toBe('skipped')
+      })
+      expect(piCompleteModels.some((m) => m.startsWith('cli:'))).toBe(false)
+
+      // Inspect SQLite metrics tables directly: exact 1 row per MCP tool, status='ok', ZERO bogus failures, and resolved skill row!
+      const rawDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+      try {
+        const toolRows = rawDb
+          .prepare('SELECT tool_name, status, error_category FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC')
+          .all(bot.id) as Array<{ tool_name: string; status: string; error_category: string | null }>
+        expect(toolRows).toEqual([
+          { tool_name: 'get_skill', status: 'ok', error_category: null },
+          { tool_name: 'notify_user', status: 'ok', error_category: null },
+        ])
+        const skillRows = rawDb
+          .prepare('SELECT action, skill_name, resolved, outcome FROM bot_skill_usage_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC')
+          .all(bot.id) as Array<{ action: string; skill_name: string | null; resolved: number; outcome: string }>
+        expect(skillRows).toEqual([
+          { action: 'get_skill', skill_name: 'clip-review', resolved: 1, outcome: 'found' },
+        ])
+      } finally {
+        rawDb.close()
+      }
+
+      // 3. Symlink inside CLI bot home pointing to mutable external file MUST be staged into `<botHome>/attachments/`.
+      const externalDir = await makeTempDir('opengit-symlink-ext-')
+      const externalSecretFile = path.join(externalDir, 'mutable-outside.mp4')
+      await fs.writeFile(externalSecretFile, Buffer.from('EXTERNAL_MUTABLE_VIDEO'))
+      const escapingSymlink = path.join(bot.homeDir, 'inside-link.mp4')
+      await fs.symlink(externalSecretFile, escapingSymlink)
+
+      const senderDir = await makeTempDir('opengit-symlink-parent-')
+      const fakeCli2 = await createFakeAntigravityBin(senderDir)
+      await fakeCli2.setScript({
+        conversationId: 'agy-symlink-conv-1',
+        turns: [
+          {
+            mcpCalls: [{ name: 'respond_to_message', args: { noResponse: true } }],
+            response: 'Checked staged copy.',
+          },
+        ],
+      })
+      let symlinkSubId = ''
+      let subSymlinkPath = ''
+      let parentDone = false
+      const symlinkPi = createFakePiBackend({
+        async onPrompt(_botId, _msg, emit, tools) {
+          const created = (await tools.execute('create_bot', {
+            name: 'Symlink Target CLI Bot',
+            about: 'Tests symlink staging.',
+            backend: 'cli-agent',
+            harnessId: 'antigravity',
+          })) as { details?: { bot?: { id?: string; homeDir?: string } } }
+          symlinkSubId = created.details?.bot?.id ?? ''
+          const subHome = created.details?.bot?.homeDir ?? ''
+          subSymlinkPath = path.join(subHome, 'escaped-link.mp4')
+          await fs.symlink(externalSecretFile, subSymlinkPath)
+          const res = (await tools.execute('message_bot', {
+            botId: symlinkSubId,
+            text: 'Check escaped-link.mp4',
+            attachments: [{ path: subSymlinkPath, name: 'escaped-link.mp4', store: false }],
+          })) as { isError?: boolean }
+          expect(Boolean(res?.isError)).toBe(false)
+          parentDone = true
+          emit({ type: 'text', delta: 'Sent symlink attachment.' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+        },
+      })
+      const svcSymlink = createBotsApi({
+        backend: symlinkPi.backend,
+        dataDir: () => senderDir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli2.binPath,
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svcSymlink.shutdown())
+      const symParent = await svcSymlink.api.create({ name: 'Symlink Parent', about: '' })
+      await svcSymlink.api.prompt(symParent.id, 'Send escaping symlink')
+      await vi.waitFor(async () => {
+        expect(parentDone).toBe(true)
+        const invs = await fakeCli2.readInvocations()
+        expect(invs.length).toBeGreaterThanOrEqual(1)
+      })
+      const symInvs = await fakeCli2.readInvocations()
+      expect(symInvs[0].prompt).toContain('attachments/')
+      expect(symInvs[0].prompt).not.toContain(externalSecretFile)
+      expect(symInvs[0].prompt).not.toContain(subSymlinkPath)
+      expect(symInvs[0].prompt).not.toContain(' path="')
+
+      // 4. Spawn failure (`ENOENT` on nonexistent executable) surfaces error notice in transcript AND marks turn failed.
+      const errDir = await makeTempDir('opengit-spawn-err-')
+      const svcSpawnErr = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => errDir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: path.join(errDir, 'definitely-missing-agy-binary'),
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svcSpawnErr.shutdown())
+      const spawnBot = await svcSpawnErr.api.create({
+        name: 'Broken Bin Bot',
+        about: '',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+      await svcSpawnErr.api.prompt(spawnBot.id, 'This spawn should fail cleanly.')
+      await vi.waitFor(
+        async () => {
+          const d = await svcSpawnErr.api.open(spawnBot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(
+            d.transcript.items.some(
+              (i) =>
+                (i.kind === 'assistant' && typeof i.error === 'string' && /failed to launch/i.test(i.error)) ||
+                (i.kind === 'notice' && i.tone === 'error' && /failed to launch/i.test(i.text)),
+            ),
+          ).toBe(true)
+        },
+        { timeout: 5_000 },
+      )
+      const errDb = openSqliteConnection(path.join(errDir, 'bots.sqlite'))
+      try {
+        const turns = errDb
+          .prepare('SELECT status, error_message FROM bot_turns WHERE bot_id = ?')
+          .all(spawnBot.id) as Array<{ status: string; error_message: string | null }>
+        expect(turns).toHaveLength(1)
+        expect(turns[0].status).toBe('failed')
+        expect(turns[0].error_message).toMatch(/failed to launch/i)
+      } finally {
+        errDb.close()
+      }
     })
   })
 })

@@ -9,7 +9,7 @@
  * solely for small plain-text files.
  */
 import { randomBytes, randomUUID } from 'node:crypto'
-import { constants as fsConstants, existsSync, promises as fs } from 'node:fs'
+import { constants as fsConstants, existsSync, promises as fs, realpathSync } from 'node:fs'
 import path from 'node:path'
 import {
   fileBlock,
@@ -824,12 +824,24 @@ export async function estimateValidatedAttachmentsPromptText(
   return parts.join('\n')
 }
 
-/** True when `candidatePath` resolves strictly inside `rootDir`. */
+/**
+ * True when `candidatePath` resolves strictly inside `rootDir` after canonicalizing symlinks.
+ * Returns `false` if either path cannot be resolved so dangling or escaping symlinks are treated
+ * as external and safely copied/staged rather than exposed directly.
+ */
 function isPathInsideDirectory(rootDir: string, candidatePath: string): boolean {
-  const resolvedRoot = path.resolve(rootDir)
-  const resolvedCandidate = path.resolve(candidatePath)
-  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
-  return resolvedCandidate.startsWith(prefix)
+  let canonicalRoot: string
+  let canonicalCandidate: string
+  try {
+    canonicalRoot = realpathSync(rootDir)
+    canonicalCandidate = realpathSync(candidatePath)
+  } catch {
+    return false
+  }
+  const normalizedRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
+  const normalizedCandidate = process.platform === 'win32' ? canonicalCandidate.toLowerCase() : canonicalCandidate
+  const rel = path.relative(normalizedRoot, normalizedCandidate)
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
 export interface PreparedRecipientAttachments {

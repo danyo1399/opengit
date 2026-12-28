@@ -36,7 +36,7 @@ import type {
   AgentToolApprovalHook,
   PreparedAttachments,
 } from './aiBackend'
-import type { BotMcpBridgeServer, BotMcpSessionBinding } from './botMcpBridge'
+import type { BotMcpBridgeServer, BotMcpBridgeToolCallEvent, BotMcpSessionBinding } from './botMcpBridge'
 import type { BotProfileIdentity, BotToolRegistry } from './botToolRegistry'
 import { logger } from './log'
 import { findExecutable } from './tooling'
@@ -67,7 +67,8 @@ async function findAntigravityExecutableCached(command: string, platform: NodeJS
   if (cached && cached.expiresAt > nowMs) {
     return cached.value
   }
-  const value = (await findExecutable(command)) ?? (await findExecutable('antigravity'))
+  // Probe strictly the Antigravity CLI binary (`agy`), never the Antigravity IDE GUI launcher (`antigravity`).
+  const value = await findExecutable(command)
   executableProbeCache.set(key, { value, expiresAt: nowMs + EXECUTABLE_CACHE_TTL_MS })
   return value
 }
@@ -104,6 +105,7 @@ export interface CliBotParsedStreamEvent {
   toolName?: string
   toolInput?: unknown
   toolOutput?: string
+  isOpengitMcpTool?: boolean
   durationMs?: number
   isError?: boolean
   status?: string
@@ -112,7 +114,7 @@ export interface CliBotParsedStreamEvent {
 
 export interface CliBotStreamParserState {
   conversationId: string | null
-  activeTools: Map<number, { id: string; name: string; input: unknown; startedAt: number }>
+  activeTools: Map<number, { id: string; name: string; input: unknown; startedAt: number; isOpengitMcpTool?: boolean }>
   emittedText: boolean
 }
 
@@ -142,6 +144,8 @@ export interface CliBotHarnessAdapter {
 export interface CliBotAdapterResolverOptions {
   /** Optional executable override for deterministic unit/E2E testing (`null` simulates unavailable CLI). */
   antigravityBin?: string | null | (() => Promise<string | null> | string | null)
+  /** Optional executable finder override for deterministic testing. */
+  findExecutable?: (command: string) => Promise<string | null>
   platform?: NodeJS.Platform
 }
 
@@ -161,7 +165,7 @@ function asNonEmptyString(value: unknown): string | null {
 export function normalizeAntigravityToolCall(
   rawToolName: string,
   rawParameters: unknown,
-): { toolName: string; input: unknown } {
+): { toolName: string; input: unknown; isOpengitMcpTool: boolean } {
   const params = asRecord(rawParameters)
   if (rawToolName === 'call_mcp_tool' && params) {
     const serverName =
@@ -183,14 +187,12 @@ export function normalizeAntigravityToolCall(
             ? params.args
             : {}
     if (mcpToolName) {
-      const normalizedName =
-        !serverName || OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES.has(serverName)
-          ? mcpToolName
-          : `${serverName}/${mcpToolName}`
-      return { toolName: normalizedName, input: mcpArgs }
+      const isOpengitMcpTool = !serverName || OPENGIT_ANTIGRAVITY_MCP_SERVER_NAMES.has(serverName)
+      const normalizedName = isOpengitMcpTool ? mcpToolName : `${serverName}/${mcpToolName}`
+      return { toolName: normalizedName, input: mcpArgs, isOpengitMcpTool }
     }
   }
-  return { toolName: rawToolName || 'tool', input: rawParameters ?? {} }
+  return { toolName: rawToolName || 'tool', input: rawParameters ?? {}, isOpengitMcpTool: false }
 }
 
 /**
@@ -277,6 +279,9 @@ export function createAntigravityCliBotAdapter(
     if (envOverride) {
       if (envOverride === '__UNAVAILABLE__') return null
       return envOverride
+    }
+    if (options.findExecutable) {
+      return options.findExecutable(agentDef.command)
     }
     return findAntigravityExecutableCached(agentDef.command, platform)
   }
@@ -410,6 +415,7 @@ export function createAntigravityCliBotAdapter(
                 name: normalized.toolName,
                 input: normalized.input,
                 startedAt: nowMs,
+                isOpengitMcpTool: normalized.isOpengitMcpTool,
               }
               if (stepIndex >= 0) state.activeTools.set(stepIndex, tracked)
               out.push({
@@ -417,15 +423,18 @@ export function createAntigravityCliBotAdapter(
                 toolCallId,
                 toolName: normalized.toolName,
                 toolInput: normalized.input,
+                ...(normalized.isOpengitMcpTool ? { isOpengitMcpTool: true } : {}),
               })
             }
           } else if (stepState === 'DONE' || stepState === 'ERROR' || stepState === 'FAILED' || stepState === 'CANCELLED') {
+            const isOpengitMcpTool = existing?.isOpengitMcpTool ?? normalized.isOpengitMcpTool
             if (!existing) {
               out.push({
                 type: 'tool_start',
                 toolCallId,
                 toolName: normalized.toolName,
                 toolInput: normalized.input,
+                ...(isOpengitMcpTool ? { isOpengitMcpTool: true } : {}),
               })
             } else if (stepIndex >= 0) {
               state.activeTools.delete(stepIndex)
@@ -454,6 +463,7 @@ export function createAntigravityCliBotAdapter(
               toolName: existing?.name ?? normalized.toolName,
               toolOutput: cleanAntigravityToolOutput(rawOutput || errMsg || ''),
               isError,
+              ...(isOpengitMcpTool ? { isOpengitMcpTool: true } : {}),
               ...(durationMs !== undefined ? { durationMs } : {}),
             })
           }
@@ -583,6 +593,7 @@ export interface CreateCliBotSessionHandleOptions {
   initialPersonaPrompt?: string
   beforeToolCall?: AgentToolApprovalHook
   beforeSettle?: AgentBeforeSettleHook
+  onToolExecuted?: (execution: BotMcpBridgeToolCallEvent) => void
   emitToolEvent?: (event: AgentChatEvent) => void
   onConversationId?: (conversationId: string) => void
   onLaunchConfig?: (snapshot: CliBotLaunchConfigSnapshot) => void
@@ -598,6 +609,8 @@ export interface CliBotSessionHandle extends AgentChatSessionHandle {
   readonly conversationId: string | null
   /** True when the session can be safely disposed while idle and resumed later. */
   readonly canResumeOnIdle: boolean
+  /** True when `toolCallId` belongs to a stream step whose metrics are already recorded via the MCP bridge. */
+  isMcpBridgeManagedToolCall(toolCallId: string): boolean
   /** Update the CLI model and/or reasoning effort; applies on the next launched/resumed turn. */
   updateCliConfig(next: { model?: string | null; reasoningEffort?: string | null }): void
 }
@@ -641,6 +654,7 @@ export async function createCliBotSessionHandle(
   let abortRequested = false
   let hasCompletedUnresumableTurn = false
   let mcpBinding: BotMcpSessionBinding | null = null
+  const mcpBridgeManagedStepIds = new Set<string>()
 
   const listeners = new Set<(event: AgentChatSessionEvent) => void>()
 
@@ -675,6 +689,7 @@ export async function createCliBotSessionHandle(
         options.emitToolEvent?.(event)
       },
       beforeToolCall: options.beforeToolCall,
+      onToolExecuted: options.onToolExecuted,
       getTurnSignal: () => activeTurnAbortController?.signal,
     })
     await options.adapter.prepareWorkspaceMcp({
@@ -730,6 +745,7 @@ export async function createCliBotSessionHandle(
         avail.reason ?? `${cliBotHarnessDisplayName(options.harnessId)} is not installed or unavailable.`
       currentModel = null
       setStatus('error')
+      emitEvent({ type: 'message_end', error: reason, at: now() })
       return { aborted: false, error: reason, receivedConversationId: null, emittedAnyAssistantOutput: false }
     }
     currentModel = buildSyntheticCliModelInfo(options.harnessId, cliModel, true)
@@ -778,6 +794,9 @@ export async function createCliBotSessionHandle(
           emitEvent({ type: 'text', delta: ev.text, at: now() })
         } else if (ev.type === 'tool_start' && ev.toolCallId && ev.toolName) {
           setStatus('working')
+          if (ev.isOpengitMcpTool) {
+            mcpBridgeManagedStepIds.add(ev.toolCallId)
+          }
           const summary =
             options.registry.summarizeTool(ev.toolName, ev.toolInput) ||
             toolSummary(ev.toolName, ev.toolInput)
@@ -802,6 +821,9 @@ export async function createCliBotSessionHandle(
             at: now(),
           })
         } else if (ev.type === 'tool_end' && ev.toolCallId) {
+          if (ev.isOpengitMcpTool) {
+            mcpBridgeManagedStepIds.add(ev.toolCallId)
+          }
           emitEvent({
             type: 'tool_end',
             id: ev.toolCallId,
@@ -810,6 +832,7 @@ export async function createCliBotSessionHandle(
             ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
             at: now(),
           })
+          mcpBridgeManagedStepIds.delete(ev.toolCallId)
         } else if (ev.type === 'result') {
           resultReceived = true
           if (ev.status && ev.status !== 'SUCCESS' && ev.status !== 'OK') {
@@ -885,6 +908,7 @@ export async function createCliBotSessionHandle(
         durationMs: Math.max(0, now() - activeTool.startedAt),
         at: now(),
       })
+      mcpBridgeManagedStepIds.delete(activeTool.id)
     }
     parserState.activeTools.clear()
 
@@ -899,6 +923,7 @@ export async function createCliBotSessionHandle(
 
     if (exitResult.spawnError) {
       const msg = `Failed to launch ${cliBotHarnessDisplayName(options.harnessId)}: ${exitResult.spawnError.message}`
+      emitEvent({ type: 'message_end', error: msg, at: now() })
       return {
         aborted: false,
         error: msg,
@@ -951,6 +976,9 @@ export async function createCliBotSessionHandle(
     },
     get canResumeOnIdle(): boolean {
       return Boolean(conversationId) || !hasCompletedUnresumableTurn
+    },
+    isMcpBridgeManagedToolCall(toolCallId: string): boolean {
+      return mcpBridgeManagedStepIds.has(toolCallId)
     },
     get model(): AgentModelInfo | null {
       return currentModel
@@ -1076,6 +1104,7 @@ export async function createCliBotSessionHandle(
       } else {
         void options.adapter.cleanupWorkspaceMcp(options.homeDir)
       }
+      mcpBridgeManagedStepIds.clear()
       setStatus('ended')
       listeners.clear()
     },

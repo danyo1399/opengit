@@ -2793,6 +2793,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     turnLineage?: BotTurnLineage | null,
   ): void {
     if (closed || attachmentIds.length === 0) return
+    // Synthetic CLI models (`cli:<harness>`) are not executable via the Pi SDK completion backend;
+    // pass `null` so `describeImageAttachment` falls back to a configured Pi vision model or `'skipped'`.
+    const effectivePreferredModel = preferredModel?.provider.startsWith('cli:') ? null : preferredModel
     const uniqueIds = [...new Set(attachmentIds)]
     for (const attachmentId of uniqueIds) {
       if (closed || !db) return
@@ -2805,7 +2808,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       broadcastAttachments(botId)
       void describeImageAttachment(record, {
         backend: options.backend,
-        preferredModel,
+        preferredModel: effectivePreferredModel,
         prepareImageForModel,
         traceSink: createBotTraceSink(
           botId,
@@ -6055,17 +6058,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_start') {
       const idx = items.length - 1
       persistItemAt(session, idx, at)
-      if (!session.pendingToolMetrics.has(stamped.id)) {
-        session.pendingToolMetrics.set(stamped.id, {
-          toolName: stamped.name,
-          startedAt: at,
-        })
-      }
-      if (botsSettings.recordAiMetrics && session.activeLineage) {
-        try {
-          tryEnsureDb()?.metrics.incrementTurnToolCalls(session.activeLineage.turnId, 1, at)
-        } catch {
-          // Best-effort metric persistence.
+      const mcpBridgeManaged =
+        isCliSessionHandle(session.handle) && session.handle.isMcpBridgeManagedToolCall(stamped.id)
+      if (!mcpBridgeManaged) {
+        if (!session.pendingToolMetrics.has(stamped.id)) {
+          session.pendingToolMetrics.set(stamped.id, {
+            toolName: stamped.name,
+            startedAt: at,
+          })
+        }
+        if (botsSettings.recordAiMetrics && session.activeLineage) {
+          try {
+            tryEnsureDb()?.metrics.incrementTurnToolCalls(session.activeLineage.turnId, 1, at)
+          } catch {
+            // Best-effort metric persistence.
+          }
         }
       }
       emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
@@ -6075,7 +6082,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_end') {
       const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
       if (idx >= 0) persistItemAt(session, idx, at)
-      const pendingMetric = session.pendingToolMetrics.get(stamped.id)
+      const mcpBridgeManaged =
+        isCliSessionHandle(session.handle) && session.handle.isMcpBridgeManagedToolCall(stamped.id)
+      const pendingMetric = mcpBridgeManaged ? undefined : session.pendingToolMetrics.get(stamped.id)
       if (pendingMetric && !pendingMetric.recorded) {
         const toolItem = idx >= 0 ? items[idx] : undefined
         const resolvedToolName =
@@ -7184,6 +7193,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         initialPersonaPrompt: personaPrompt,
         beforeToolCall: beforeToolCallHook,
         beforeSettle: beforeSettleHook,
+        onToolExecuted: (exec) => {
+          const currentSession = session
+          if (!currentSession || currentSession.disposed || closed) return
+          const pending = currentSession.pendingToolMetrics.get(exec.toolCallId)
+          if (botsSettings.recordAiMetrics && currentSession.activeLineage) {
+            try {
+              tryEnsureDb()?.metrics.incrementTurnToolCalls(currentSession.activeLineage.turnId, 1, exec.completedAt)
+            } catch {
+              // Best-effort metric persistence.
+            }
+          }
+          recordToolCallMetricForSession(currentSession.botId, () => currentSession.botName, currentSession, {
+            toolCallId: exec.toolCallId,
+            toolName: exec.toolName,
+            startedAt: pending?.startedAt ?? exec.startedAt,
+            completedAt: exec.completedAt,
+            durationMs: exec.durationMs,
+            isError: exec.isError,
+            aborted: Boolean(
+              exec.isError &&
+                typeof exec.output === 'string' &&
+                /^operation aborted\b/i.test(exec.output.trim()),
+            ),
+            errorText: exec.isError ? (exec.blockedReason ?? exec.output) : null,
+            resultDetails: exec.resultDetails,
+            activeLineage: currentSession.activeLineage ?? null,
+          })
+        },
         emitToolEvent: (event) => {
           if (session && !session.disposed) emit(session, event)
         },
@@ -7624,6 +7661,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (initial.backend === 'cli-agent') {
         if (patch.model !== undefined && patch.model !== null) {
           throw new Error('Pi model override is not valid for CLI-backed bots; update cliModel instead.')
+        }
+        if (patch.reasoningEffort !== undefined && patch.reasoningEffort !== null) {
+          throw new Error(
+            'Pi reasoningEffort is not valid for CLI-backed bots; update cliReasoningEffort instead.',
+          )
         }
         if (patch.cliModel !== undefined) {
           const check = validateCliBotModel(patch.cliModel)

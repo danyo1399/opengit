@@ -1807,10 +1807,15 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [isPinned],
   )
 
-  const effectiveModel = botModel ?? defaultModel
+  const isCliBot = bot.backend === 'cli-agent'
+  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
+  const cliUnavailableReason =
+    bot.cliHarnessUnavailableReason ||
+    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
+  const effectiveModel = isCliBot ? botModel : (botModel ?? defaultModel)
   const fileAttachments = useFileAttachments({
     scopeKey: bot.id,
-    disabled: !effectiveModel,
+    disabled: !effectiveModel || cliUnavailable,
     onDetach: (removedKey, replacementPreviewKey) => {
       setImagePreview((prev) => {
         if (prev?.kind !== 'pending' || prev.key !== removedKey) return prev
@@ -2451,7 +2456,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     value: draft,
     onAccept: (text) => setDraft(bot.id, text),
     textareaRef: inputRef,
-    disabled: !effectiveModel,
+    disabled: !effectiveModel || cliUnavailable,
     includeQueued: false,
   })
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
@@ -2463,11 +2468,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const activity = activeTranscriptStatusFromProjection(transcript, projection, {
     hideThinkingAndTools: !showThinkingAndTools,
   })
-  const isCliBot = bot.backend === 'cli-agent'
-  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
-  const cliUnavailableReason =
-    bot.cliHarnessUnavailableReason ||
-    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
   const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && fileAttachments.hasImages)
   const canSend = Boolean(
     effectiveModel && !cliUnavailable && !recall.isActive && (draft.trim() || attached.length > 0) && !imagesUnsupported,
@@ -3591,7 +3591,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 label="Attach files"
                 tip="Attach images, videos, or documents"
                 size="sm"
-                disabled={!effectiveModel}
+                disabled={!effectiveModel || cliUnavailable}
                 onClick={fileAttachments.openPicker}
                 data-testid="bot-attach"
               />

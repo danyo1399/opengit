@@ -2169,7 +2169,12 @@ function BotChatPanel({
   const pinnedCount = pinsLoaded ? pinnedMessages.length : (botCounts?.pins ?? 0)
   const topPin = pinsLoaded ? (pinnedMessages[0] ?? null) : latestPin
 
-  const effectiveModel = botModel ?? defaultModel
+  const isCliBot = bot.backend === 'cli-agent'
+  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
+  const cliUnavailableReason =
+    bot.cliHarnessUnavailableReason ||
+    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
+  const effectiveModel = isCliBot ? botModel : (botModel ?? defaultModel)
   const supportedEfforts = modelReasoningLevels(effectiveModel)
   const activeReasoning = clampReasoningEffort(
     botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
@@ -2180,11 +2185,6 @@ function BotChatPanel({
   const activity = activeTranscriptStatusFromProjection(transcript, projection, {
     hideThinkingAndTools: !showThinkingAndTools,
   })
-  const isCliBot = bot.backend === 'cli-agent'
-  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
-  const cliUnavailableReason =
-    bot.cliHarnessUnavailableReason ||
-    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
   const hasPendingImages = pendingUploads.some((item) => item.upload.kind === 'image')
   const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && hasPendingImages)
   const canCompact = Boolean(
@@ -2211,7 +2211,7 @@ function BotChatPanel({
   )
 
   const handleFilesSelected = async (files: File[]) => {
-    if (files.length === 0 || !effectiveModel) return
+    if (files.length === 0 || !effectiveModel || cliUnavailable) return
     setUploadingFiles(true)
     try {
       const added: PendingUpload[] = []

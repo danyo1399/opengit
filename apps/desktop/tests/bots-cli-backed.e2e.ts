@@ -587,16 +587,21 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     ).toBe(0)
   })
 
-  test('Desktop E2E: surfaces clear unavailable error when Antigravity CLI is not installed', async () => {
+  test('Desktop E2E: surfaces clear unavailable error when Antigravity CLI is not installed and disables composer/attachments even when a Pi default model is configured', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# cli unavailable e2e\n')
       f.commit('Initial', '2026-12-28T10:00:00Z')
     })
+    const aiEndpoint = await startMultiTurnAi(() => 'Pi reply')
+    cleanups.push(() => aiEndpoint.close())
     app = await launchApp({
       openPath: fixture.dir,
       env: { OPENGIT_ANTIGRAVITY_CLI_BIN: '__UNAVAILABLE__' },
     })
     const { page } = app
+
+    // Configure a Pi defaultModel to ensure unavailable CLI bots NEVER fall back to Pi's defaultModel (FR-2).
+    await configureAi(page, aiEndpoint.url, 'stand-in', 'openai', AI_KEY)
 
     await page.getByTestId('toolbar-bots').click()
     await page.getByTestId('bots-new').click()
@@ -608,6 +613,8 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
 
     await page.getByTestId('bot-cli-unavailable-banner').waitFor()
     expect(await page.getByTestId('bot-cli-unavailable-banner').textContent()).toMatch(/antigravity cli/i)
+    expect(await page.getByTestId('bot-attach').isDisabled()).toBe(true)
+    expect(await page.getByTestId('bot-send').isDisabled()).toBe(true)
   })
 
   test('Remote Web E2E: creates, views, chats with, and edits an Antigravity CLI-backed bot with Pi-only controls hidden', async () => {

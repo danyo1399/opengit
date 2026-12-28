@@ -402,7 +402,7 @@ export interface AntigravityBotTurnArgsOptions {
  */
 export function buildAntigravityBotTurnArgs(options: AntigravityBotTurnArgsOptions): string[] {
   const agent = findAgentById('antigravity')!
-  const args: string[] = ['--output-format', 'stream-json']
+  const args: string[] = ['--output-format', 'stream-json', '--disable-slash-commands']
   if (agent.allowAllToolsArgs?.length) {
     args.push(...agent.allowAllToolsArgs)
   }
