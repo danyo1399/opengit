@@ -107,10 +107,15 @@ describe('parseFileUrl', () => {
     expect(parseFileUrl('file:')).toBeNull()
     expect(parseFileUrl('file:relative/path.txt')).toBeNull()
     expect(parseFileUrl('file://attacker.example/share/file.html')).toBeNull()
+    expect(parseFileUrl('file:////attacker.example/share/evil.exe')).toBeNull()
+    expect(parseFileUrl('file://localhost//attacker.example/share/evil.exe')).toBeNull()
+    expect(parseFileUrl('file:///\\\\attacker.example\\share\\evil.exe')).toBeNull()
+    expect(parseFileUrl('file:///%5C%5Cattacker.example%5Cshare%5Cevil.exe')).toBeNull()
     expect(parseFileUrl('file://localhost:8080/Users/alice/index.html')).toBeNull()
     expect(parseFileUrl('file:///tmp/bad%E0%A4%A.txt')).toBeNull()
     expect(parseFileUrl('file:///tmp/nul%00byte.txt')).toBeNull()
     expect(parseFileUrl('file:///tmp/a%2Fb.txt')).toBeNull()
+    expect(parseFileUrl('file:///tmp/a%5Cb.txt')).toBeNull()
   })
 })
 
@@ -146,6 +151,10 @@ describe('markdownUrlTransform', () => {
       'file://',
       'file:relative.txt',
       'file://evil.example/share/doc.html',
+      'file:////attacker.example/share/evil.exe',
+      'file://localhost//attacker.example/share/evil.exe',
+      'file:///\\\\attacker.example\\share\\evil.exe',
+      'file:///%5C%5Cattacker.example%5Cshare%5Cevil.exe',
       'file:///tmp/bad%E0%A4%A.txt',
     ]
     for (const url of unsafe) {

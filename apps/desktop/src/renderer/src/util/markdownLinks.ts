@@ -45,8 +45,9 @@ interface ElementLike {
  * Decode a local `file://` URL into an OS filesystem path, stripping any query
  * string or fragment (such as `#L42` or `#L10-L20`).
  *
- * Returns `null` for non-`file://` URLs, non-local hosts, empty paths,
- * malformed percent-encoding, encoded slashes (`%2F`), or NUL bytes.
+ * Returns `null` for non-`file://` URLs, non-local hosts, leading double-slash
+ * UNC/SMB paths, empty paths, malformed percent-encoding, encoded path
+ * separators (`%2F`, `%5C`), or NUL bytes.
  */
 export function parseFileUrl(url: string): string | null {
   const trimmed = url.trim()
@@ -60,7 +61,10 @@ export function parseFileUrl(url: string): string | null {
   }
   if (parsed.protocol !== 'file:') return null
   if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') return null
-  if (/%2f/i.test(parsed.pathname)) return null
+  // Reject leading double slashes (e.g. `file:////host/share`, `file:///\\host\share`),
+  // which resolve to remote UNC/SMB paths on Windows, and encoded path separators.
+  if (parsed.pathname.startsWith('//')) return null
+  if (/%2f|%5c/i.test(parsed.pathname)) return null
 
   let decoded: string
   try {
@@ -68,7 +72,7 @@ export function parseFileUrl(url: string): string | null {
   } catch {
     return null
   }
-  if (!decoded || decoded.includes('\0')) return null
+  if (!decoded || decoded.startsWith('//') || decoded.includes('\0')) return null
 
   // Windows drive-letter paths: `file:///C:/Users/...` or `file:///C%3A/Users/...`.
   if (/^\/[A-Za-z]:(?:\/|$)/.test(decoded)) {

@@ -45,7 +45,7 @@ This spec defines safe `file://` link support, consistent link error reporting, 
 ## Technical requirements
 
 - **TR-1** — URL sanitization must restrict `file:` acceptance to link `href` attributes only; image sources must continue permitting only `http:`, `https:`, and repository-relative paths.
-- **TR-2** — `file://` path decoding must reject non-local hostnames (anything other than empty host or `localhost`), relative `file:` forms without `//`, empty paths, malformed percent-encoding, encoded forward slashes (`%2F`), and NUL bytes (`%00`), returning `null` without throwing.
+- **TR-2** — `file://` path decoding must reject non-local hostnames (anything other than empty host or `localhost`), leading double-slash paths (including backslash forms that normalize to leading double slashes and would target remote UNC/SMB shares on Windows), relative `file:` forms without `//`, empty paths, malformed percent-encoding, encoded path separators (`%2F`, `%5C`), and NUL bytes (`%00`), returning `null` without throwing.
 - **TR-3** — The external-URL IPC boundary must continue rejecting non-`http(s):` protocols; local `file://` links must be opened exclusively via the OS path-opening IPC after local path decoding.
 - **TR-4** — Markdown URL sanitization and component renderers must retain stable identity across renders so memoized transcript Markdown rendering is not invalidated.
 - **TR-5** — Automated unit and component tests must cover `file://` URL parsing (POSIX, `localhost`, Windows drive letters, percent-encoded characters, `#L...` fragments, and rejected malformed/remote inputs), safe and unsafe scheme filtering (for both links and images), left-click opening and error-toast reporting, link context menu actions and transcript menu composition, and link styling scoped to anchors with `href`.
@@ -68,7 +68,7 @@ This spec defines safe `file://` link support, consistent link error reporting, 
 | --- | --- |
 | FR-1, TR-1, C-2 | Unit and component rendering tests verify safe protocols and local `file://` links are preserved while `javascript:`, `data:`, `vbscript:`, remote `file://` hosts, and `file://` image sources are stripped. |
 | FR-2, FR-4, TR-3 | Unit and component interaction tests verify `http(s)://` links invoke the external-browser opener and repository-relative links invoke the host file-open callback. |
-| FR-3, TR-2, C-1, C-4 | Unit and component interaction tests verify POSIX, `localhost`, percent-encoded, `#L...` fragment, and Windows drive-letter `file://` URLs decode to local OS paths and open via the OS path opener, while invalid/remote/encoded-slash/NUL inputs are rejected. |
+| FR-3, TR-2, C-1, C-4 | Unit and component interaction tests verify POSIX, `localhost`, percent-encoded, `#L...` fragment, and Windows drive-letter `file://` URLs decode to local OS paths and open via the OS path opener, while invalid, remote, UNC/leading-double-slash, encoded-separator (`%2F`/`%5C`), and NUL inputs are rejected. |
 | FR-5 | Unit and component interaction tests verify rejected external open, local path open, and reveal calls trigger error toasts. |
 | FR-6, FR-7, FR-8, FR-10, C-3 | Unit and component interaction tests verify context menus for external, `file://`, and repository-relative links expose the specified actions and invoke the corresponding open, reveal, and clipboard operations. |
 | FR-9 | Unit tests verify link context menu items compose above a separator ahead of existing chat transcript message actions without dropping message actions or altering non-link clicks. |
