@@ -80,6 +80,7 @@ function createFakeBotBackend(options: {
   const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string; isContinuation?: boolean }> = []
   const steerCalls: Array<{ sessionId: string; message: string }> = []
   const emittersBySession = new Map<string, (event: AgentChatSessionEvent) => void>()
+  const personaBySession = new Map<string, string>()
   let activeToolCallSeq = 0
 
   const backend: AiBackend = {
@@ -256,6 +257,7 @@ function createFakeBotBackend(options: {
         async syncModel() {},
         setPersonaPrompt(next) {
           currentPersona = next
+          personaBySession.set(sessionId, next)
         },
         dispose() {},
       }
@@ -264,7 +266,7 @@ function createFakeBotBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, promptCalls, steerCalls, emittersBySession }
+  return { backend, createdSessions, promptCalls, steerCalls, emittersBySession, personaBySession }
 }
 
 async function waitFor<T>(fn: () => T | Promise<T>, predicate: (value: T) => boolean, timeoutMs = 4_000): Promise<T> {
@@ -2082,4 +2084,91 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     // Zero automatic system settle messages in parent transcript!
     expect(db.listMessages(parent.id).some((m) => m.role === 'system')).toBe(false)
   }, 15_000)
+
+  it('clears pending response obligation and updates persona prompt when steering a channel or system message over an active direct bot-origin turn', async () => {
+    const dataDir = await makeTempDir('opengit-steer-clear-obl-')
+    let ownerId = ''
+    let subId = ''
+    let releaseSubTurn!: () => void
+    const subTurnGate = new Promise<void>((resolve) => {
+      releaseSubTurn = resolve
+    })
+    let subStartedDirect = false
+    const subSteps: Array<{ stepIndex: number; isContinuation: boolean; message: string }> = []
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool, stepIndex, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === ownerId) {
+          if (message === 'SEND_DIRECT') {
+            await callTool('message_bot', { botId: subId, text: 'DIRECT_HELD_TASK' })
+            emit({ type: 'text', delta: 'Sent direct task.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message === 'SEND_CHANNEL') {
+            await callTool('post_channel_message', { mention: '@Sub Steer', text: 'CHANNEL_STEER_MSG' })
+            emit({ type: 'text', delta: 'Sent channel message.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId) {
+          subSteps.push({ stepIndex, isContinuation, message })
+          if (message.includes('DIRECT_HELD_TASK')) {
+            subStartedDirect = true
+            await subTurnGate
+          }
+          emit({ type: 'text', delta: 'Handled steered channel message without respond_to_message.' })
+          emit({ type: 'message_end' })
+          return 'completed'
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const owner = await manager.api.create({ name: 'Owner Steer', about: '' })
+    const sub = await manager.api.create({ name: 'Sub Steer', about: '', parentBotId: owner.id })
+    ownerId = owner.id
+    subId = sub.id
+
+    // 1. Start a direct bot-origin turn on Sub (creates a pending response obligation + direct persona prompt).
+    await manager.api.prompt(owner.id, 'SEND_DIRECT')
+    await waitFor(() => subStartedDirect, Boolean)
+    expect(fake.personaBySession.get(sub.id)).toContain('respond_to_message')
+
+    // 2. While Sub is busy on that direct turn, enqueue a channel message and steer it onto Sub.
+    await manager.api.prompt(owner.id, 'SEND_CHANNEL')
+    await waitFor(
+      async () => ((await manager.api.open(sub.id)).transcript.queued ?? []).some((q) => q.text === 'CHANNEL_STEER_MSG'),
+      Boolean,
+    )
+    const queuedChannel = ((await manager.api.open(sub.id)).transcript.queued ?? []).find(
+      (q) => q.text === 'CHANNEL_STEER_MSG',
+    )!
+    await manager.api.steerQueued(sub.id, queuedChannel.id)
+    fake.emittersBySession.get(sub.id)!({ type: 'steer_delivered' })
+
+    // Persona prompt must immediately switch to channel-turn guidance (no stale respond_to_message obligation).
+    expect(fake.personaBySession.get(sub.id)).toContain('read_channel')
+    expect(fake.personaBySession.get(sub.id)).not.toContain('respond_to_message')
+
+    // 3. Release the held turn without calling respond_to_message -> must settle cleanly with ZERO reminder continuations!
+    releaseSubTurn()
+    await waitFor(
+      async () => (await manager.api.open(sub.id)).transcript.busy,
+      (busy) => !busy,
+    )
+    expect(subSteps).toHaveLength(1)
+    expect(subSteps[0].isContinuation).toBe(false)
+  })
 })

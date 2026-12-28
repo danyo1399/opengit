@@ -6145,6 +6145,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.handle.setPersonaPrompt?.(
           buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
         )
+      } else if (deliveredExternal) {
+        session.pendingResponseObligation = null
+        session.handle.setPersonaPrompt?.(
+          buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
+        )
       } else if (currentExternal && !deliveredExternal) {
         session.pendingResponseObligation = null
         session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord())
