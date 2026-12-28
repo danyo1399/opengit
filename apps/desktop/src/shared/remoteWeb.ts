@@ -38,6 +38,7 @@ import {
   type BotBuiltinGroupCollapseState,
   type BotChannelEvent,
   type BotChannelLiveEventPayload,
+  type BotCliHarnessInfo,
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
@@ -202,7 +203,7 @@ export interface RemoteWebGenerateKeyResult {
 }
 
 /** Sanitized bot summary returned over the remote HTTP/SSE API (no local filesystem paths). */
-export type RemoteWebBotSummary = Omit<BotSummary, 'homeDir' | 'piSessionFile'> & {
+export type RemoteWebBotSummary = Omit<BotSummary, 'homeDir' | 'piSessionFile' | 'cliLaunchConfig'> & {
   /** True when the bot has an existing persisted chat session that can be compacted. */
   hasSession: boolean
 }
@@ -345,6 +346,7 @@ export interface RemoteWebBotListResponse {
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
+  cliHarnesses?: BotCliHarnessInfo[]
   mcpServers: RemoteWebMcpServerSummary[]
   degraded?: RemoteWebDegradedInfo | null
 }
@@ -386,6 +388,7 @@ export interface RemoteWebSseEventMap {
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
+    cliHarnesses?: BotCliHarnessInfo[]
     degraded?: RemoteWebDegradedInfo | null
   }
   'bots:event': { botId: string; event: AgentChatEvent }
@@ -470,9 +473,17 @@ export function remoteWebBotAvatarUrl(botId: string, version: string): string {
   return `/api/bots/${encodeURIComponent(botId)}/avatar?v=${encodeURIComponent(version)}`
 }
 
-/** Strip local filesystem paths (`homeDir`, `piSessionFile`) from a `BotSummary` for remote web clients. */
+/** Strip local filesystem paths (`homeDir`, `piSessionFile`, `cliLaunchConfig`) from a `BotSummary` for remote web clients. */
 export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
-  const { homeDir: _homeDir, piSessionFile, queueBlockedReason, channel, ...rest } = bot
+  const {
+    homeDir: _homeDir,
+    piSessionFile,
+    cliLaunchConfig: _cliLaunchConfig,
+    cliHarnessUnavailableReason,
+    queueBlockedReason,
+    channel,
+    ...rest
+  } = bot
   const safeChannel = channel
     ? {
         ...channel,
@@ -482,10 +493,17 @@ export function sanitizeBotSummaryForWeb(bot: BotSummary): RemoteWebBotSummary {
   return {
     ...rest,
     ...(safeChannel !== undefined ? { channel: safeChannel } : {}),
+    ...(cliHarnessUnavailableReason !== undefined
+      ? {
+          cliHarnessUnavailableReason: cliHarnessUnavailableReason
+            ? stripLocalPathsFromText(cliHarnessUnavailableReason)
+            : cliHarnessUnavailableReason,
+        }
+      : {}),
     ...(queueBlockedReason !== undefined
       ? { queueBlockedReason: queueBlockedReason ? stripLocalPathsFromText(queueBlockedReason) : queueBlockedReason }
       : {}),
-    hasSession: Boolean(piSessionFile),
+    hasSession: bot.backend !== 'cli-agent' && Boolean(piSessionFile),
   }
 }
 

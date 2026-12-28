@@ -6,18 +6,25 @@
  * - Full-screen Image Preview lightbox with download link
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Check, ChevronLeft, ChevronRight, Download, Image as ImageIcon, Smile, Trash2, Upload, X } from 'lucide-react'
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, Download, Image as ImageIcon, Smile, Terminal, Trash2, Upload, X } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
+  ANTIGRAVITY_CLI_REASONING_EFFORTS,
+  ANTIGRAVITY_CLI_REASONING_EFFORT_LABELS,
   BOT_AVATAR_ACCEPT_ATTR,
   BOT_AVATAR_COLORS,
   BOT_AVATAR_EMOJIS,
   botNameError,
+  cliBotHarnessDisplayName,
   pickNextBotAvatarDefaults,
   validateBotAvatarEmoji,
   validateBotAvatarImageFile,
+  validateCliBotModel,
+  validateCliBotReasoningEffort,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotBackendKind,
+  type BotCliHarnessInfo,
   type CreateBotInput,
   type UpdateBotInput,
 } from '@shared/bots'
@@ -45,6 +52,7 @@ export function BotFormDialog({
   existingBots,
   models,
   defaultModel,
+  cliHarnesses = [],
   mcpServers,
   onClose,
   onCreate,
@@ -57,6 +65,7 @@ export function BotFormDialog({
   existingBots: readonly RemoteWebBotSummary[]
   models: readonly AgentModelInfo[]
   defaultModel: AgentModelInfo | null
+  cliHarnesses?: readonly BotCliHarnessInfo[]
   mcpServers: readonly RemoteWebMcpServerSummary[]
   onClose: () => void
   onCreate: (data: CreateBotInput) => Promise<RemoteWebBotSummary>
@@ -79,8 +88,14 @@ export function BotFormDialog({
 
   const [name, setName] = useState(bot?.name ?? '')
   const [about, setAbout] = useState(bot?.about ?? '')
+  const [backend, setBackend] = useState<BotBackendKind>(bot?.backend ?? 'pi')
+  const [cliModel, setCliModel] = useState(bot?.cliModel ?? '')
+  const [cliReasoningEffort, setCliReasoningEffort] = useState(bot?.cliReasoningEffort ?? '')
   const [modelValue, setModelValue] = useState(bot?.model ? modelRefKey(bot.model) : '')
   const [selectedMcp, setSelectedMcp] = useState<string[]>(initialSelectedMcp)
+  const isCli = backend === 'cli-agent'
+  const antigravityInfo = cliHarnesses.find((h) => h.id === (bot?.cliHarnessId ?? 'antigravity'))
+  const harnessUnavailable = isCli && antigravityInfo && !antigravityInfo.available
 
   const [avatarMode, setAvatarMode] = useState<BotAvatarKind>(hadExistingImage ? 'image' : 'emoji')
   const [avatarColor, setAvatarColor] = useState<BotAvatarColorId>(initialColor)
@@ -210,6 +225,18 @@ export function BotFormDialog({
       setError(imageError)
       return
     }
+    if (isCli) {
+      const modelCheck = validateCliBotModel(cliModel)
+      if (!modelCheck.ok) {
+        setError(modelCheck.error)
+        return
+      }
+      const effortCheck = validateCliBotReasoningEffort(cliReasoningEffort, 'antigravity')
+      if (!effortCheck.ok) {
+        setError(effortCheck.error)
+        return
+      }
+    }
     setSaving(true)
     setError(null)
     try {
@@ -217,8 +244,17 @@ export function BotFormDialog({
         const created = await onCreate({
           name: name.trim(),
           about,
-          model: modelValue ? parseModelRefKey(modelValue) : null,
-          mcpServers: selectedMcp,
+          backend,
+          ...(isCli
+            ? {
+                harnessId: 'antigravity',
+                cliModel: cliModel.trim() || null,
+                cliReasoningEffort: cliReasoningEffort.trim() || null,
+              }
+            : {
+                model: modelValue ? parseModelRefKey(modelValue) : null,
+                mcpServers: selectedMcp,
+              }),
           avatarColor,
           avatarEmoji,
         })
@@ -234,8 +270,15 @@ export function BotFormDialog({
         await onUpdate(bot.id, {
           name: name.trim(),
           about,
-          model: modelValue ? parseModelRefKey(modelValue) : null,
-          mcpServers: selectedMcp,
+          ...(isCli
+            ? {
+                cliModel: cliModel.trim() || null,
+                cliReasoningEffort: cliReasoningEffort.trim() || null,
+              }
+            : {
+                model: modelValue ? parseModelRefKey(modelValue) : null,
+                mcpServers: selectedMcp,
+              }),
           avatarColor,
           avatarEmoji,
         })
@@ -473,63 +516,140 @@ export function BotFormDialog({
             />
           </label>
 
-          <label className="rw-field">
-            <span className="rw-field__label">Model</span>
-            <select
-              className="rw-select"
-              data-testid="bot-dialog-model"
-              value={modelValue}
-              onChange={(e) => setModelValue(e.target.value)}
-              disabled={saving}
-            >
-              <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'App default'}</option>
-              {overrideMissing && bot?.model && (
-                <option value={modelRefKey(bot.model)}>
-                  {bot.model.provider}/{bot.model.id} (unavailable)
-                </option>
-              )}
-              {models.map((model) => {
-                const key = modelRefKey(model)
-                return (
-                  <option key={key} value={key}>
-                    {model.providerName || model.provider} — {model.name}
-                  </option>
-                )
-              })}
-            </select>
-          </label>
-
-          {(enabledServers.length > 0 || extraAssigned.length > 0) && (
-            <div className="rw-field" data-testid="bot-mcp-servers-section">
-              <span className="rw-field__label">MCP servers</span>
-              <div className="rw-checklist">
-                {enabledServers.map((server) => (
-                  <label key={server.name} className="rw-check-row">
-                    <input
-                      type="checkbox"
-                      checked={selectedMcp.includes(server.name)}
-                      data-testid={`bot-mcp-server-${server.name}`}
-                      onChange={(e) => toggleMcp(server.name, e.target.checked)}
-                    />
-                    <span className="rw-check-row__text">
-                      <span>{server.name}</span>
-                      {server.description && <span className="rw-field__hint">{server.description}</span>}
-                    </span>
-                  </label>
-                ))}
-                {extraAssigned.map((serverName) => (
-                  <label key={serverName} className="rw-check-row">
-                    <input
-                      type="checkbox"
-                      checked={selectedMcp.includes(serverName)}
-                      data-testid={`bot-mcp-server-${serverName}`}
-                      onChange={(e) => toggleMcp(serverName, e.target.checked)}
-                    />
-                    <span>{serverName} (disabled or removed)</span>
-                  </label>
-                ))}
-              </div>
+          {!bot ? (
+            <label className="rw-field">
+              <span className="rw-field__label">Implementation backend</span>
+              <select
+                className="rw-select"
+                data-testid="bot-backend-select"
+                value={backend}
+                onChange={(e) => setBackend(e.target.value === 'cli-agent' ? 'cli-agent' : 'pi')}
+                disabled={saving}
+              >
+                <option value="pi">Pi (Built-in AI backend)</option>
+                <option value="cli-agent">CLI Agent — Antigravity CLI (agy)</option>
+              </select>
+            </label>
+          ) : (
+            <div className="rw-field" data-testid="bot-backend-fixed">
+              <span className="rw-field__label">Implementation backend</span>
+              <span className="rw-field__hint">
+                {isCli
+                  ? `${cliBotHarnessDisplayName(bot.cliHarnessId)} (fixed at creation)`
+                  : 'Pi (Built-in, fixed at creation)'}
+              </span>
             </div>
+          )}
+
+          {isCli ? (
+            <div className="rw-cli-fields" data-testid="bot-cli-fields">
+              <div className="rw-cli-identity" data-testid="bot-cli-harness-identity">
+                <Terminal className="rw-icon-xs" aria-hidden />
+                <span>
+                  Harness: <strong>{antigravityInfo?.name ?? cliBotHarnessDisplayName(bot?.cliHarnessId)}</strong> (
+                  <code>{antigravityInfo?.command ?? 'agy'}</code>)
+                </span>
+              </div>
+
+              {harnessUnavailable && (
+                <div className="rw-form-error" role="alert" data-testid="bot-cli-unavailable-warning">
+                  <AlertTriangle className="rw-icon-xs" aria-hidden />{' '}
+                  {antigravityInfo.reason || 'Antigravity CLI ("agy") is unavailable.'}
+                </div>
+              )}
+
+              <label className="rw-field">
+                <span className="rw-field__label">CLI model</span>
+                <input
+                  type="text"
+                  className="rw-input"
+                  data-testid="bot-cli-model"
+                  value={cliModel}
+                  onChange={(e) => setCliModel(e.target.value)}
+                  placeholder={antigravityInfo?.modelPlaceholder ?? 'e.g. gemini-2.5-pro (blank for default)'}
+                  disabled={saving}
+                />
+              </label>
+
+              <label className="rw-field">
+                <span className="rw-field__label">Reasoning effort</span>
+                <select
+                  className="rw-select"
+                  data-testid="bot-cli-reasoning"
+                  value={cliReasoningEffort}
+                  onChange={(e) => setCliReasoningEffort(e.target.value)}
+                  disabled={saving}
+                >
+                  <option value="">Default (omit --effort)</option>
+                  {ANTIGRAVITY_CLI_REASONING_EFFORTS.map((level) => (
+                    <option key={level} value={level}>
+                      {ANTIGRAVITY_CLI_REASONING_EFFORT_LABELS[level]} ({level})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : (
+            <>
+              <label className="rw-field">
+                <span className="rw-field__label">Model</span>
+                <select
+                  className="rw-select"
+                  data-testid="bot-dialog-model"
+                  value={modelValue}
+                  onChange={(e) => setModelValue(e.target.value)}
+                  disabled={saving}
+                >
+                  <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'App default'}</option>
+                  {overrideMissing && bot?.model && (
+                    <option value={modelRefKey(bot.model)}>
+                      {bot.model.provider}/{bot.model.id} (unavailable)
+                    </option>
+                  )}
+                  {models.map((model) => {
+                    const key = modelRefKey(model)
+                    return (
+                      <option key={key} value={key}>
+                        {model.providerName || model.provider} — {model.name}
+                      </option>
+                    )
+                  })}
+                </select>
+              </label>
+
+              {(enabledServers.length > 0 || extraAssigned.length > 0) && (
+                <div className="rw-field" data-testid="bot-mcp-servers-section">
+                  <span className="rw-field__label">MCP servers</span>
+                  <div className="rw-checklist">
+                    {enabledServers.map((server) => (
+                      <label key={server.name} className="rw-check-row">
+                        <input
+                          type="checkbox"
+                          checked={selectedMcp.includes(server.name)}
+                          data-testid={`bot-mcp-server-${server.name}`}
+                          onChange={(e) => toggleMcp(server.name, e.target.checked)}
+                        />
+                        <span className="rw-check-row__text">
+                          <span>{server.name}</span>
+                          {server.description && <span className="rw-field__hint">{server.description}</span>}
+                        </span>
+                      </label>
+                    ))}
+                    {extraAssigned.map((serverName) => (
+                      <label key={serverName} className="rw-check-row">
+                        <input
+                          type="checkbox"
+                          checked={selectedMcp.includes(serverName)}
+                          data-testid={`bot-mcp-server-${serverName}`}
+                          onChange={(e) => toggleMcp(serverName, e.target.checked)}
+                        />
+                        <span>{serverName} (disabled or removed)</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {error && (

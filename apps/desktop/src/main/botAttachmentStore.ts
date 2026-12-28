@@ -69,8 +69,8 @@ export interface PathOnlyAttachmentDescriptor {
 }
 
 export type ManifestEntry =
-  | { kind: 'stored'; record: BotAttachmentRecord; displayName?: string; nonVisionFallback?: boolean }
-  | { kind: 'path-only'; descriptor: PathOnlyAttachmentDescriptor; nonVisionFallback?: boolean }
+  | { kind: 'stored'; record: BotAttachmentRecord; displayName?: string; nonVisionFallback?: boolean; cliBackend?: boolean }
+  | { kind: 'path-only'; descriptor: PathOnlyAttachmentDescriptor; nonVisionFallback?: boolean; cliBackend?: boolean }
 
 function initialExtractionStatus(kind: BotAttachmentRecord['kind']): BotAttachmentExtractionStatus {
   if (kind === 'video' || kind === 'audio') return 'skipped'
@@ -158,7 +158,9 @@ export function buildAttachmentsManifest(
           `path="${escapeAttr(d.path)}"`,
         ]
         let hint: string
-        if (d.kind === 'image') {
+        if (item.cliBackend) {
+          hint = `Path-only ${d.kind} attachment; inspect directly at path: ${d.path}.`
+        } else if (d.kind === 'image') {
           if (item.nonVisionFallback) {
             const desc = d.imageDescription?.trim()
             hint = desc
@@ -186,14 +188,16 @@ export function buildAttachmentsManifest(
         `size="${record.sizeBytes}"`,
         `sizeLabel="${escapeAttr(formatAttachmentBytes(record.sizeBytes))}"`,
         `storedPath="${escapeAttr(record.storedPath)}"`,
-        ...(record.originalPath ? [`originalPath="${escapeAttr(record.originalPath)}"`] : []),
+        ...(!item.cliBackend && record.originalPath ? [`originalPath="${escapeAttr(record.originalPath)}"`] : []),
         ...(record.mediaDurationMs != null ? [`duration="${escapeAttr(formatMediaDuration(record.mediaDurationMs))}"`] : []),
         ...(record.mediaWidth != null && record.mediaHeight != null
           ? [`dimensions="${record.mediaWidth}x${record.mediaHeight}"`]
           : []),
       ]
       const inlineOmitted = item.nonVisionFallback || (omittedInlineImageIds?.has(record.id) ?? false)
-      const hint = formatStoredAttachmentHint(record, inlineOmitted, Boolean(item.nonVisionFallback))
+      const hint = item.cliBackend
+        ? `Stored ${record.kind} attachment accessible at storedPath (inspect directly on disk or via bot_read_attachment(attachmentId="${record.id}")).`
+        : formatStoredAttachmentHint(record, inlineOmitted, Boolean(item.nonVisionFallback))
       lines.push(`- <attachment ${attrs.join(' ')}>${hint}</attachment>`)
       continue
     }
@@ -820,6 +824,14 @@ export async function estimateValidatedAttachmentsPromptText(
   return parts.join('\n')
 }
 
+/** True when `candidatePath` resolves strictly inside `rootDir`. */
+function isPathInsideDirectory(rootDir: string, candidatePath: string): boolean {
+  const resolvedRoot = path.resolve(rootDir)
+  const resolvedCandidate = path.resolve(candidatePath)
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+  return resolvedCandidate.startsWith(prefix)
+}
+
 export interface PreparedRecipientAttachments {
   manifestText: string
   inlineText: string
@@ -831,13 +843,17 @@ export interface PreparedRecipientAttachments {
   newlyCreatedRecords: BotAttachmentRecord[]
   /** Newly created files on disk (stored files + thumbnails) for atomic rollback. */
   createdFiles: string[]
+  /** Effective `store` flag per input item (may be promoted to `true` when `forceStoreExternalPaths` stages external path-only files safely into the CLI bot's home). */
+  effectiveStoredFlags: boolean[]
 }
 
 /**
  * Materialize validated `message_bot` attachments on the recipient bot's side:
  * - `store: true` imports into recipient's store with recipient-side SHA-256 dedupe
  *   and image thumbnail generation.
- * - `store: false` produces a path-only reference without adding a recipient DB row.
+ * - `store: false` produces a path-only reference without adding a recipient DB row
+ *   (unless `forceStoreExternalPaths` is enabled for CLI-backed bots and the file lives
+ *   outside `recipientHomeDir`, in which case it is copied safely into the recipient's store).
  * - Derives manifest, small-text inline `<file>` blocks, and vision-gated image blocks
  *   (degrading to metadata/description/path fallback when the recipient model lacks vision).
  */
@@ -847,6 +863,10 @@ export async function prepareAttachmentsForRecipient(options: {
   store: BotsDb
   items: readonly ValidatedAttachmentItem[]
   modelSupportsImages: boolean
+  /** When true, path-only attachments outside `recipientHomeDir` are copied into the recipient's attachment store rather than exposing mutable originals (FR-8 for CLI-backed bots). */
+  forceStoreExternalPaths?: boolean
+  /** When true, renders CLI-friendly manifest hints and never base64-inlines media. */
+  cliBackend?: boolean
   prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
   prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
   /** When true, only imports/dedupes `store: true` files into the recipient store and defers image/inline materialization to dispatch time. */
@@ -857,11 +877,13 @@ export async function prepareAttachmentsForRecipient(options: {
 }): Promise<PreparedRecipientAttachments> {
   const { recipientBotId, recipientHomeDir, store, items, modelSupportsImages } = options
   const nowFn = options.now ?? Date.now
+  const isCliBackend = Boolean(options.cliBackend)
 
   const storedRecords: BotAttachmentRecord[] = []
   const newlyCreatedRecords: BotAttachmentRecord[] = []
   const createdFiles: string[] = []
   const createdIds: string[] = []
+  const effectiveStoredFlags: boolean[] = []
   const manifestEntries: ManifestEntry[] = []
   const omittedInlineImageIds = new Set<string>()
   const shown: AgentAttachmentInfo[] = []
@@ -882,7 +904,10 @@ export async function prepareAttachmentsForRecipient(options: {
 
   try {
     for (const item of items) {
-      if (item.store) {
+      const shouldStore =
+        item.store || (Boolean(options.forceStoreExternalPaths) && !isPathInsideDirectory(recipientHomeDir, item.sourcePath))
+      effectiveStoredFlags.push(shouldStore)
+      if (shouldStore) {
         const imported = await importFileToBotAttachmentStore({
           botId: recipientBotId,
           homeDir: recipientHomeDir,
@@ -909,7 +934,9 @@ export async function prepareAttachmentsForRecipient(options: {
         let nonVisionFallback = false
         if (!options.skipModelMaterialization) {
           if (record.kind === 'image') {
-            if (!modelSupportsImages) {
+            if (isCliBackend) {
+              // CLI-backed bots inspect files directly at storedPath; never base64-inline media.
+            } else if (!modelSupportsImages) {
               nonVisionFallback = true
               omittedInlineImageIds.add(record.id)
               if (fallbackDesc) {
@@ -933,6 +960,7 @@ export async function prepareAttachmentsForRecipient(options: {
           record,
           displayName: item.displayName,
           nonVisionFallback,
+          cliBackend: isCliBackend,
         })
         shown.push(buildAttachmentInfoForRecord(record, { displayName: item.displayName, botId: recipientBotId }))
       } else {
@@ -950,7 +978,9 @@ export async function prepareAttachmentsForRecipient(options: {
         let nonVisionFallback = false
         if (!options.skipModelMaterialization) {
           if (descriptor.kind === 'image') {
-            if (!modelSupportsImages) {
+            if (isCliBackend) {
+              // CLI-backed bots inspect files directly at path; never base64-inline media.
+            } else if (!modelSupportsImages) {
               nonVisionFallback = true
             } else {
               const imgBlock = await loadInlineImage(descriptor.path)
@@ -978,6 +1008,7 @@ export async function prepareAttachmentsForRecipient(options: {
           kind: 'path-only',
           descriptor,
           nonVisionFallback,
+          cliBackend: isCliBackend,
         })
         shown.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
       }
@@ -1004,6 +1035,7 @@ export async function prepareAttachmentsForRecipient(options: {
     storedRecords,
     newlyCreatedRecords,
     createdFiles,
+    effectiveStoredFlags,
   }
 }
 
@@ -1252,11 +1284,14 @@ export async function materializeInboxAttachmentsForModel(options: {
   store: BotsDb
   refs: readonly BotInboxAttachmentRef[] | undefined
   modelSupportsImages: boolean
+  /** When true (CLI-backed bot), never base64-inline images and emit path-oriented manifest hints. */
+  cliBackend?: boolean
   prepareImageForModel?: (filePath: string) => Promise<{ data: string; mimeType: string } | null>
   prepareAttachments?: (attachments: AgentAttachment[]) => Promise<PreparedAttachments>
   mediaRegistry?: BotMediaRegistry
 }): Promise<MaterializedInboxAttachments> {
   const { botId, store, refs, modelSupportsImages } = options
+  const isCliBackend = Boolean(options.cliBackend)
   if (!refs || refs.length === 0) {
     return {
       manifestText: '',
@@ -1310,7 +1345,9 @@ export async function materializeInboxAttachmentsForModel(options: {
 
       let nonVisionFallback = false
       if (record.kind === 'image') {
-        if (!modelSupportsImages) {
+        if (isCliBackend) {
+          // CLI-backed bots inspect files directly at storedPath; never base64-inline media.
+        } else if (!modelSupportsImages) {
           nonVisionFallback = true
           omittedInlineImageIds.add(record.id)
           if (!record.imageDescription.trim() && ref.fallbackImageDescription?.trim()) {
@@ -1333,6 +1370,7 @@ export async function materializeInboxAttachmentsForModel(options: {
         record,
         displayName,
         nonVisionFallback,
+        cliBackend: isCliBackend,
       })
       shown.push(buildAttachmentInfoForRecord(record, { displayName, botId }))
     } else {
@@ -1347,7 +1385,9 @@ export async function materializeInboxAttachmentsForModel(options: {
 
       let nonVisionFallback = false
       if (descriptor.kind === 'image') {
-        if (!modelSupportsImages) {
+        if (isCliBackend) {
+          // CLI-backed bots inspect files directly at path; never base64-inline media.
+        } else if (!modelSupportsImages) {
           nonVisionFallback = true
         } else {
           const imgBlock = await loadInlineImage(descriptor.path)
@@ -1374,6 +1414,7 @@ export async function materializeInboxAttachmentsForModel(options: {
         kind: 'path-only',
         descriptor,
         nonVisionFallback,
+        cliBackend: isCliBackend,
       })
       shown.push(buildPathOnlyAttachmentInfo(descriptor, { mediaUrl }))
     }

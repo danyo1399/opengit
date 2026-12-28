@@ -30,6 +30,7 @@ import {
   type BotChannelEventFilter,
   type BotChannelLiveEventPayload,
   type BotChannelQueryOptions,
+  type BotCliHarnessInfo,
   type BotDetail,
   type BotDetailCounts,
   type BotGroup,
@@ -68,6 +69,7 @@ export interface BotStoreState {
   models: AgentModelInfo[]
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
+  cliHarnesses: BotCliHarnessInfo[]
   /** Hydrated & live-updated transcripts keyed by `botId`. */
   transcripts: Record<string, AgentTranscript>
   /** Keyset pagination state for each opened bot's loaded transcript window. */
@@ -150,6 +152,7 @@ export interface BotStoreState {
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
+    cliHarnesses?: BotCliHarnessInfo[]
     degraded?: BotsDatabaseDegradedInfo | null
   }) => void
   observeEvent: (botId: string, event: AgentChatEvent) => void
@@ -208,6 +211,7 @@ const INITIAL_STATE = {
   models: [] as AgentModelInfo[],
   defaultModel: null as AgentModelInfo | null,
   defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
+  cliHarnesses: [] as BotCliHarnessInfo[],
   transcripts: {} as Record<string, AgentTranscript>,
   transcriptPagination: {} as Record<string, BotTranscriptPaginationState>,
   botModels: {} as Record<string, AgentModelInfo | null>,
@@ -494,6 +498,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
             models: list.models,
             defaultModel: list.defaultModel,
             defaultReasoningEffort: list.defaultReasoningEffort,
+            ...(list.cliHarnesses !== undefined ? { cliHarnesses: list.cliHarnesses } : {}),
             degraded,
             loaded: true,
             loading: false,
@@ -921,7 +926,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set({ activeBotId: null, error: null })
     },
 
-    syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, degraded }) => {
+    syncBots: ({ bots, groups, builtinGroupCollapsed, models, defaultModel, defaultReasoningEffort, cliHarnesses, degraded }) => {
       set((state) => {
         const nextDegraded = degraded === undefined ? state.degraded : degraded
         const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
@@ -975,6 +980,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ...(models !== undefined ? { models } : {}),
           ...(defaultModel !== undefined ? { defaultModel } : {}),
           ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+          ...(cliHarnesses !== undefined ? { cliHarnesses } : {}),
           ...(degraded !== undefined ? { degraded: nextDegraded } : {}),
           loaded: true,
           ...(botModelsCloned ? { botModels } : {}),

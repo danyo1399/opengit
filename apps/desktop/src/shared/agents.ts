@@ -22,6 +22,8 @@ export interface AgentLaunchOptions {
   trustPaths?: readonly string[]
   /** Model identifier passed when starting a new session; omitted to use the agent's own default. */
   model?: string
+  /** Reasoning/thinking effort passed when starting a session; omitted when blank or unsupported. */
+  reasoningEffort?: string
 }
 
 export interface AgentDef {
@@ -51,6 +53,10 @@ export interface AgentDef {
   modelFlag?: string
   /** Example placeholder shown for the default model input in Preferences. */
   modelPlaceholder?: string
+  /** CLI flag to select reasoning/thinking effort on startup or resume (e.g. `--effort`). */
+  reasoningEffortFlag?: string
+  /** Supported reasoning/thinking effort values accepted by `reasoningEffortFlag`. */
+  reasoningEffortValues?: readonly string[]
 }
 
 // Each line is how the agent's own command line takes a starting task, checked
@@ -61,7 +67,21 @@ export const AGENTS: readonly AgentDef[] = [
   { id: 'cursor', name: 'Cursor', command: 'cursor-agent', resumeArgs: ['--resume'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--force'], modelFlag: '--model', modelPlaceholder: 'e.g. sonnet-4-thinking or gpt-5' },
   { id: 'codex', name: 'Codex', command: 'codex', resumeArgs: ['resume'], attachMode: 'codex-image', allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'], modelFlag: '--model', modelPlaceholder: 'e.g. gpt-5.3-codex' },
   // Antigravity CLI takes an initial interactive prompt with --prompt-interactive (`-p`/`--prompt` is headless).
-  { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', options: ['--prompt-interactive'], resumeArgs: ['--conversation'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--dangerously-skip-permissions'], allowAllToolsLabel: 'Turbo mode', modelFlag: '--model', modelPlaceholder: 'e.g. gemini-2.5-pro' },
+  {
+    id: 'antigravity',
+    name: 'Antigravity CLI',
+    command: 'agy',
+    options: ['--prompt-interactive'],
+    resumeArgs: ['--conversation'],
+    attachMode: 'prompt-paths',
+    addDirFlag: '--add-dir',
+    allowAllToolsArgs: ['--dangerously-skip-permissions'],
+    allowAllToolsLabel: 'Turbo mode',
+    modelFlag: '--model',
+    modelPlaceholder: 'e.g. gemini-2.5-pro',
+    reasoningEffortFlag: '--effort',
+    reasoningEffortValues: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  },
   // pi's command line: `pi [options] [messages...]`, interactive unless `--print`.
   { id: 'pi', name: 'pi', command: 'pi', resumeArgs: ['--session-id'], hooks: 'pi', attachMode: 'at-args', nameFlag: '--name', allowAllToolsNote: 'pi already executes all tool calls without prompting.', modelFlag: '--model', modelPlaceholder: 'e.g. openai/gpt-4o or sonnet:high' },
   // The positional argument of the OpenCode CLI is a folder; the task goes in --prompt.
@@ -96,11 +116,19 @@ export interface SessionCommandSpec {
 export function buildSessionCommand(
   session: SessionCommandSpec,
   settings?: string,
-  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[]; model?: string },
+  options?: {
+    cwd?: string
+    platform?: string
+    allowAllTools?: boolean
+    trustPaths?: readonly string[]
+    model?: string
+    reasoningEffort?: string
+  },
 ): string {
   const task = session.task.trim()
   const agent = AGENTS.find((item) => item.id === session.agent)
   const model = options?.model?.trim() || undefined
+  const reasoningEffort = options?.reasoningEffort?.trim() || undefined
   const status = settings ? agentStatusArgs(agent?.hooks, settings, { model }) : { env: [], args: [] }
   const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
   const start = agent
@@ -114,6 +142,7 @@ export function buildSessionCommand(
         trustPaths: options?.trustPaths,
         // OpenCode's model is already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
         model: agent.hooks === 'opencode' && settings ? undefined : model,
+        reasoningEffort,
       })].join(' ')
     : hasPromptOrFiles
       ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
@@ -130,7 +159,13 @@ export function buildResumeSessionCommand(
   agentId: string,
   sessionId: string,
   settings?: string,
-  options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
+  options?: {
+    allowAllTools?: boolean
+    trustPaths?: readonly string[]
+    platform?: string
+    model?: string
+    reasoningEffort?: string
+  },
 ): string | null {
   const agent = AGENTS.find((item) => item.id === agentId)
   if (!agent) return null
@@ -141,6 +176,8 @@ export function buildResumeSessionCommand(
       allowAllTools: options?.allowAllTools,
       trustPaths: options?.trustPaths,
       platform: options?.platform,
+      model: options?.model,
+      reasoningEffort: options?.reasoningEffort,
     }),
   ].join(' ')
 }
@@ -235,6 +272,11 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
         ? ['--standalone']
         : []
     : []
+  const trimmedEffort = options.reasoningEffort?.trim() ?? ''
+  const effortArgs =
+    trimmedEffort && agent.reasoningEffortFlag
+      ? [agent.reasoningEffortFlag, shellQuote(trimmedEffort)]
+      : []
   const normalizedSessionName = options.sessionName ? normalizeSessionName(options.sessionName) : ''
   const nameArgs = normalizedSessionName && agent.nameFlag ? [agent.nameFlag, shellQuote(normalizedSessionName)] : []
   const attachments = options.attachments ?? []
@@ -264,7 +306,17 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
   }
 
   if (!hasPrompt && atArgs.length === 0) {
-    return [...modelEnv, agent.command, ...extra, ...trustArgs, ...permissionArgs, ...modelArgs, ...nameArgs, ...addDirArgs].join(' ')
+    return [
+      ...modelEnv,
+      agent.command,
+      ...extra,
+      ...trustArgs,
+      ...permissionArgs,
+      ...modelArgs,
+      ...effortArgs,
+      ...nameArgs,
+      ...addDirArgs,
+    ].join(' ')
   }
 
   const promptArg = hasPrompt ? promptShellArg(effectiveTask, options.promptFile, options.platform) : ''
@@ -282,6 +334,7 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
     ...trustArgs,
     ...permissionArgs,
     ...modelArgs,
+    ...effortArgs,
     ...nameArgs,
     ...addDirArgs,
     ...attachArgs,
@@ -299,11 +352,134 @@ export function agentResumeCommand(
   agent: AgentDef,
   sessionId: string,
   extra: readonly string[] = [],
-  options: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string } = {},
+  options: {
+    allowAllTools?: boolean
+    trustPaths?: readonly string[]
+    platform?: string
+    model?: string
+    reasoningEffort?: string
+  } = {},
 ): string {
   const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
-  return [agent.command, ...extra, ...trustArgs, ...permissionArgs, ...agent.resumeArgs, shellQuote(sessionId)].join(' ')
+  const trimmedModel = options.model?.trim() ?? ''
+  const modelArgs = trimmedModel && agent.modelFlag ? [agent.modelFlag, shellQuote(trimmedModel)] : []
+  const trimmedEffort = options.reasoningEffort?.trim() ?? ''
+  const effortArgs =
+    trimmedEffort && agent.reasoningEffortFlag ? [agent.reasoningEffortFlag, shellQuote(trimmedEffort)] : []
+  return [
+    agent.command,
+    ...extra,
+    ...trustArgs,
+    ...permissionArgs,
+    ...modelArgs,
+    ...effortArgs,
+    ...agent.resumeArgs,
+    shellQuote(sessionId),
+  ].join(' ')
+}
+
+export interface AntigravityBotTurnArgsOptions {
+  /** Prompt text passed via `--print`. */
+  prompt: string
+  /** Optional Antigravity conversation ID to resume via `--conversation`. */
+  conversationId?: string | null
+  /** Optional CLI model identifier passed via `--model`. */
+  model?: string | null
+  /** Optional CLI reasoning effort passed via `--effort` (omitted when blank). */
+  reasoningEffort?: string | null
+  /** Bot home folder to pre-trust via `--settings` (omitted on Windows or when blank). */
+  trustWorkspacePath?: string | null
+  /** Optional extra directories to expose via `--add-dir`. */
+  addDirs?: readonly string[]
+  /** Override platform for cross-platform testing. */
+  platform?: string
+}
+
+/**
+ * Build the exact argv array used to launch or resume an Antigravity CLI-backed bot turn.
+ * Passed directly to `spawn(command, args)` without shell interpolation.
+ */
+export function buildAntigravityBotTurnArgs(options: AntigravityBotTurnArgsOptions): string[] {
+  const agent = findAgentById('antigravity')!
+  const args: string[] = ['--output-format', 'stream-json']
+  if (agent.allowAllToolsArgs?.length) {
+    args.push(...agent.allowAllToolsArgs)
+  }
+  const conversationId = options.conversationId?.trim() ?? ''
+  if (conversationId) {
+    args.push(...agent.resumeArgs, conversationId)
+  }
+  const model = options.model?.trim() ?? ''
+  if (model && agent.modelFlag) {
+    args.push(agent.modelFlag, model)
+  }
+  const effort = options.reasoningEffort?.trim() ?? ''
+  if (effort && agent.reasoningEffortFlag) {
+    args.push(agent.reasoningEffortFlag, effort)
+  }
+  const trustPath = options.trustWorkspacePath?.trim() ?? ''
+  if (trustPath && options.platform !== 'win32') {
+    args.push('--settings', JSON.stringify({ trustedWorkspaces: [trustPath] }))
+  }
+  if (options.addDirs?.length && agent.addDirFlag) {
+    for (const dir of [...new Set(options.addDirs.map((d) => d.trim()).filter(Boolean))]) {
+      args.push(agent.addDirFlag, dir)
+    }
+  }
+  args.push('--print', options.prompt)
+  return args
+}
+
+const CLI_LAUNCH_SECRET_PATTERNS: ReadonlyArray<{ regex: RegExp; keepPrefix: boolean }> = [
+  { regex: /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, keepPrefix: true },
+  { regex: /([?&](?:token|api[_-]?key|secret|auth|password)=)[^&\s'"]+/gi, keepPrefix: true },
+  { regex: /("(?:token|api[_-]?key|secret|password|authorization)"\s*:\s*")[^"]+/gi, keepPrefix: true },
+  { regex: /(\/mcp\/)[A-Za-z0-9._~+/=-]{8,}/gi, keepPrefix: true },
+  { regex: /\b(?:sk-[A-Za-z0-9_-]{12,}|ogk_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,})\b/g, keepPrefix: false },
+]
+
+function redactLaunchString(raw: string, maxChars = 400): string {
+  let out = raw
+  for (const { regex, keepPrefix } of CLI_LAUNCH_SECRET_PATTERNS) {
+    out = out.replace(regex, (_match, prefix?: string) => (keepPrefix && prefix ? `${prefix}[REDACTED]` : '[REDACTED]'))
+  }
+  if (out.length > maxChars) {
+    return `${out.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+  }
+  return out
+}
+
+/**
+ * Produce a bounded, secret-redacted launch command string and argv array suitable for
+ * persisting in a CLI-backed bot's frozen launch configuration snapshot.
+ * Prompt content following `--print` / `-p` is summarized/bounded to avoid bloating snapshots.
+ */
+export function redactCliBotLaunchCommand(
+  command: string,
+  args: readonly string[],
+): { command: string; args: string[]; commandLine: string } {
+  const safeCommand = redactLaunchString(command, 200)
+  const safeArgs: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? ''
+    if (i > 0 && (args[i - 1] === '--print' || args[i - 1] === '-p' || args[i - 1] === '--prompt')) {
+      safeArgs.push(redactLaunchString(arg, 160))
+    } else if (arg.startsWith('--print=')) {
+      safeArgs.push(`--print=${redactLaunchString(arg.slice('--print='.length), 160)}`)
+    } else {
+      safeArgs.push(redactLaunchString(arg, 240))
+    }
+  }
+  const formatted = [
+    safeCommand,
+    ...safeArgs.map((part) => (/[\s"'\\$`]/.test(part) ? shellQuote(part) : part)),
+  ].join(' ')
+  return {
+    command: safeCommand,
+    args: safeArgs,
+    commandLine: formatted.length > 2_000 ? `${formatted.slice(0, 1_999).trimEnd()}…` : formatted,
+  }
 }
 
 /**

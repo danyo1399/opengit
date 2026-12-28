@@ -52,9 +52,11 @@ import {
   isValidBotAvatarColor,
   isValidBotAvatarImageVersion,
   isValidBotAvatarKind,
+  isValidBotBackend,
   isValidBotChannelEventType,
   isValidBotKnowledgeKind,
   isValidCustomBotGroupId,
+  isSupportedCliBotHarness,
   legacyBotAvatarColorId,
   matchesChannelEventFilter,
   matchesChannelEventSearch,
@@ -77,6 +79,7 @@ import {
   type BotAttachmentSearchHit,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotBackendKind,
   type BotChannelCursor,
   type BotChannelEvent,
   type BotChannelEventFilter,
@@ -84,6 +87,7 @@ import {
   type BotChannelEventType,
   type BotChannelPayloadMap,
   type BotChannelReadBatch,
+  type BotCliHarnessId,
   type BotDetailCounts,
   type BotBuiltinGroupCollapseState,
   type BotGroup,
@@ -98,6 +102,7 @@ import {
   type BotRuleItem,
   type BotSettings,
   type BotTranscriptPageMeta,
+  type CliBotLaunchConfigSnapshot,
 } from '../shared/bots'
 import { normalizeBotMcpServerNames } from '../shared/mcp'
 import {
@@ -144,6 +149,12 @@ export interface BotRecord {
   createdAt: number
   updatedAt: number
   about: string
+  backend: BotBackendKind
+  cliHarnessId: BotCliHarnessId | null
+  cliModel: string | null
+  cliReasoningEffort: string | null
+  cliSessionId: string | null
+  cliLaunchConfig: CliBotLaunchConfigSnapshot | null
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
   settings: BotSettings
@@ -327,7 +338,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 24
+export const BOTS_SCHEMA_VERSION = 25
 
 function rowToRoutineRecord(row: Record<string, unknown>): BotRoutineRecord {
   const scheduleKind: RoutineScheduleKind = row.schedule_kind === 'cron' ? 'cron' : 'once'
@@ -425,6 +436,37 @@ function serializeMcpServersJson(names: readonly string[] | null | undefined): s
   return JSON.stringify(normalizeBotMcpServerNames(names))
 }
 
+function parseCliLaunchConfigJson(raw: unknown): CliBotLaunchConfigSnapshot | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<CliBotLaunchConfigSnapshot> | null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    if (!isSupportedCliBotHarness(parsed.harnessId)) return null
+    if (typeof parsed.command !== 'string' || typeof parsed.commandLine !== 'string') return null
+    return {
+      harnessId: parsed.harnessId,
+      command: parsed.command,
+      args: Array.isArray(parsed.args) ? parsed.args.filter((a): a is string => typeof a === 'string') : [],
+      commandLine: parsed.commandLine,
+      effectiveModel: typeof parsed.effectiveModel === 'string' && parsed.effectiveModel.trim() ? parsed.effectiveModel.trim() : null,
+      effectiveReasoningEffort:
+        typeof parsed.effectiveReasoningEffort === 'string' && parsed.effectiveReasoningEffort.trim()
+          ? parsed.effectiveReasoningEffort.trim()
+          : null,
+      resumed: Boolean(parsed.resumed),
+      conversationId: typeof parsed.conversationId === 'string' && parsed.conversationId.trim() ? parsed.conversationId.trim() : null,
+      launchedAt: typeof parsed.launchedAt === 'number' && Number.isFinite(parsed.launchedAt) ? parsed.launchedAt : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+function serializeCliLaunchConfigJson(config: CliBotLaunchConfigSnapshot | null | undefined): string | null {
+  if (!config) return null
+  return JSON.stringify(config)
+}
+
 function rowToBotRecord(row: Record<string, unknown>): BotRecord {
   const reasoning = validReasoningEffort(row.reasoning_effort) ?? null
   const parentBotId =
@@ -432,6 +474,20 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
   const groupId =
     parentBotId === null && typeof row.group_id === 'string' && row.group_id.trim() ? row.group_id.trim() : null
   const id = String(row.id)
+  const backend: BotBackendKind = isValidBotBackend(row.backend) ? row.backend : 'pi'
+  const cliHarnessId: BotCliHarnessId | null =
+    backend === 'cli-agent' && isSupportedCliBotHarness(row.cli_harness_id) ? row.cli_harness_id : null
+  const cliModel =
+    backend === 'cli-agent' && typeof row.cli_model === 'string' && row.cli_model.trim() ? row.cli_model.trim() : null
+  const cliReasoningEffort =
+    backend === 'cli-agent' && typeof row.cli_reasoning_effort === 'string' && row.cli_reasoning_effort.trim()
+      ? row.cli_reasoning_effort.trim()
+      : null
+  const cliSessionId =
+    backend === 'cli-agent' && typeof row.cli_session_id === 'string' && row.cli_session_id.trim()
+      ? row.cli_session_id.trim()
+      : null
+  const cliLaunchConfig = backend === 'cli-agent' ? parseCliLaunchConfigJson(row.cli_launch_config) : null
   const avatar = normalizeBotAvatarFields(
     {
       avatarKind: row.avatar_kind,
@@ -449,6 +505,12 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     about: String(row.about ?? ''),
+    backend,
+    cliHarnessId,
+    cliModel,
+    cliReasoningEffort,
+    cliSessionId,
+    cliLaunchConfig,
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
     settings: parseBotSettingsJson(row.settings),
@@ -960,7 +1022,20 @@ export interface BotsDb {
   insertBot(
     bot: Omit<
       BotRecord,
-      'parentBotId' | 'groupId' | 'pinned' | 'mcpServers' | 'avatarKind' | 'avatarColor' | 'avatarEmoji' | 'avatarImageVersion'
+      | 'parentBotId'
+      | 'groupId'
+      | 'pinned'
+      | 'mcpServers'
+      | 'avatarKind'
+      | 'avatarColor'
+      | 'avatarEmoji'
+      | 'avatarImageVersion'
+      | 'backend'
+      | 'cliHarnessId'
+      | 'cliModel'
+      | 'cliReasoningEffort'
+      | 'cliSessionId'
+      | 'cliLaunchConfig'
     > & {
       parentBotId?: string | null
       groupId?: string | null
@@ -970,6 +1045,12 @@ export interface BotsDb {
       avatarColor?: BotAvatarColorId
       avatarEmoji?: string
       avatarImageVersion?: string | null
+      backend?: BotBackendKind
+      cliHarnessId?: BotCliHarnessId | null
+      cliModel?: string | null
+      cliReasoningEffort?: string | null
+      cliSessionId?: string | null
+      cliLaunchConfig?: CliBotLaunchConfigSnapshot | null
     },
   ): void
   updateBot(
@@ -977,6 +1058,10 @@ export interface BotsDb {
     patch: {
       name?: string
       about?: string
+      cliModel?: string | null
+      cliReasoningEffort?: string | null
+      cliSessionId?: string | null
+      cliLaunchConfig?: CliBotLaunchConfigSnapshot | null
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
       settings?: BotSettings
@@ -2428,6 +2513,31 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 25,
+    description: 'Add per-bot implementation backend and CLI harness columns to bots with backward-compatible pi default',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'backend')) {
+        db.exec("ALTER TABLE bots ADD COLUMN backend TEXT NOT NULL DEFAULT 'pi';")
+      }
+      if (!hasColumn(db, 'bots', 'cli_harness_id')) {
+        db.exec('ALTER TABLE bots ADD COLUMN cli_harness_id TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'cli_model')) {
+        db.exec('ALTER TABLE bots ADD COLUMN cli_model TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'cli_reasoning_effort')) {
+        db.exec('ALTER TABLE bots ADD COLUMN cli_reasoning_effort TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'cli_session_id')) {
+        db.exec('ALTER TABLE bots ADD COLUMN cli_session_id TEXT;')
+      }
+      if (!hasColumn(db, 'bots', 'cli_launch_config')) {
+        db.exec('ALTER TABLE bots ADD COLUMN cli_launch_config TEXT;')
+      }
+      db.exec("UPDATE bots SET backend = 'pi' WHERE backend IS NULL OR backend = '';")
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -2609,16 +2719,22 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, parent_bot_id, group_id, created_at, updated_at, about, model, reasoning_effort,
+      id, name, parent_bot_id, group_id, created_at, updated_at, about,
+      backend, cli_harness_id, cli_model, cli_reasoning_effort, cli_session_id, cli_launch_config,
+      model, reasoning_effort,
       settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned,
       avatar_kind, avatar_color, avatar_emoji, avatar_image_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
       name = ?,
       updated_at = ?,
       about = ?,
+      cli_model = ?,
+      cli_reasoning_effort = ?,
+      cli_session_id = ?,
+      cli_launch_config = ?,
       model = ?,
       reasoning_effort = ?,
       settings = ?,
@@ -3218,6 +3334,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     insertBot(bot) {
       const parentBotId = bot.parentBotId ?? null
       const groupId = parentBotId === null ? (bot.groupId ?? null) : null
+      const backend: BotBackendKind = bot.backend === 'cli-agent' ? 'cli-agent' : 'pi'
+      const cliHarnessId: BotCliHarnessId | null =
+        backend === 'cli-agent' && isSupportedCliBotHarness(bot.cliHarnessId) ? bot.cliHarnessId : null
+      const cliModel = backend === 'cli-agent' ? (bot.cliModel?.trim() || null) : null
+      const cliReasoningEffort = backend === 'cli-agent' ? (bot.cliReasoningEffort?.trim() || null) : null
+      const cliSessionId = backend === 'cli-agent' ? (bot.cliSessionId?.trim() || null) : null
+      const cliLaunchConfig = backend === 'cli-agent' ? (bot.cliLaunchConfig ?? null) : null
       const avatar = normalizeBotAvatarFields(
         {
           avatarKind: bot.avatarKind,
@@ -3249,6 +3372,12 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             bot.createdAt,
             bot.updatedAt,
             bot.about,
+            backend,
+            cliHarnessId,
+            cliModel,
+            cliReasoningEffort,
+            cliSessionId,
+            serializeCliLaunchConfigJson(cliLaunchConfig),
             serializeModelJson(bot.model),
             bot.reasoningEffort,
             serializeBotSettingsJson(bot.settings),
@@ -3312,6 +3441,16 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...current,
         ...(patch.name !== undefined ? { name: patch.name } : {}),
         ...(patch.about !== undefined ? { about: patch.about } : {}),
+        ...(patch.cliModel !== undefined ? { cliModel: current.backend === 'cli-agent' ? (patch.cliModel?.trim() || null) : null } : {}),
+        ...(patch.cliReasoningEffort !== undefined
+          ? { cliReasoningEffort: current.backend === 'cli-agent' ? (patch.cliReasoningEffort?.trim() || null) : null }
+          : {}),
+        ...(patch.cliSessionId !== undefined
+          ? { cliSessionId: current.backend === 'cli-agent' ? (patch.cliSessionId?.trim() || null) : null }
+          : {}),
+        ...(patch.cliLaunchConfig !== undefined
+          ? { cliLaunchConfig: current.backend === 'cli-agent' ? (patch.cliLaunchConfig ?? null) : null }
+          : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
         ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
@@ -3335,6 +3474,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         next.name,
         next.updatedAt,
         next.about,
+        next.cliModel,
+        next.cliReasoningEffort,
+        next.cliSessionId,
+        serializeCliLaunchConfigJson(next.cliLaunchConfig),
         serializeModelJson(next.model),
         next.reasoningEffort,
         serializeBotSettingsJson(next.settings),

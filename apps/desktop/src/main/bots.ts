@@ -82,6 +82,7 @@ import {
   botMessagePreview,
   botNameError,
   clampTranscriptPageLimit,
+  cliBotHarnessDisplayName,
   collectPageMessageIds,
   collectReferencedAttachmentIds,
   compactTranscriptItemsForPayload,
@@ -126,9 +127,13 @@ import {
   resolveExplicitChannelMention,
   sortBotSummariesForList,
   validateBotAvatarEmoji,
+  validateBotBackendCreateConfig,
+  validateCliBotModel,
+  validateCliBotReasoningEffort,
   type BotAttachmentRecord,
   type BotAvatarColorId,
   type BotAvatarKind,
+  type BotBackendKind,
   type BotChannelAttachmentMeta,
   type BotChannelDetail,
   type BotChannelEvent,
@@ -136,6 +141,8 @@ import {
   type BotChannelParticipant,
   type BotChannelQueryOptions,
   type BotChannelSummary,
+  type BotCliHarnessId,
+  type BotCliHarnessInfo,
   type BotDetail,
   type BotGroup,
   type BotInboxAttachmentRef,
@@ -151,6 +158,7 @@ import {
   type BotTranscriptPageMeta,
   type BotTranscriptPageOptions,
   type BotTranscriptPageResult,
+  type CliBotSessionStatus,
   type CreateBotInput,
   type SaveBotAttachmentThumbnailInput,
   type SaveBotSkillInput,
@@ -288,6 +296,13 @@ import { createLeaseHeartbeat, type LeaseHeartbeat } from './queueCore'
 import { createQueuesService, type QueueConsumeContext, type QueueConsumerHandle, type QueuesService } from './queues'
 import { broadcast } from './rpc'
 import type { DispatchPushNotificationInput } from './webPush'
+import { createBotMcpBridgeServer, type BotMcpBridgeServer } from './botMcpBridge'
+import {
+  createCliBotBackendRegistry,
+  createCliBotSessionHandle,
+  type CliBotBackendRegistry,
+  type CliBotSessionHandle,
+} from './cliBotBackend'
 
 const log = logger('bots')
 const ABORT_TIMEOUT_MS = 5_000
@@ -529,6 +544,10 @@ export interface CreateBotsApiOptions {
   maxLiveSessions?: number
   /** Optional Web Push dispatcher invoked after durable `notify_user` persistence (failure must never fail chat notification). */
   dispatchPushNotification?: (input: DispatchPushNotificationInput) => Promise<BotNotificationPushSummary>
+  /** Optional CLI-agent bot backend registry override (defaults to Antigravity CLI adapter). */
+  cliBotBackendRegistry?: CliBotBackendRegistry
+  /** Optional Antigravity CLI executable override for deterministic unit/E2E testing (`null` simulates unavailable). */
+  antigravityCliBin?: string | null | (() => Promise<string | null> | string | null)
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -745,6 +764,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ? Math.floor(options.maxLiveSessions)
       : DEFAULT_BOT_MAX_LIVE_SESSIONS
   const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
+  const cliBackendRegistry =
+    options.cliBotBackendRegistry ??
+    createCliBotBackendRegistry({
+      antigravityBin: options.antigravityCliBin,
+      platform: runtimePlatform,
+    })
+  const mcpBridge: BotMcpBridgeServer = createBotMcpBridgeServer()
+  const cliSessionStatuses = new Map<string, CliBotSessionStatus>()
+
+  function isCliSessionHandle(handle: AgentChatSessionHandle): handle is CliBotSessionHandle {
+    return (handle as Partial<CliBotSessionHandle>).isCliBackend === true
+  }
 
   let db: BotsDb | null = null
   let degradedState: ManagedDatabaseDegradedState | null = null
@@ -1659,7 +1690,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function renderAgentsMdForRecord(
     record: BotRecord,
     store: BotsDb,
-    overrides?: { name?: string; about?: string; model?: AiModelRef | null },
+    overrides?: {
+      name?: string
+      about?: string
+      model?: AiModelRef | null
+      cliModel?: string | null
+      cliReasoningEffort?: string | null
+    },
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
     const section = resolveBotSectionName(record, store)
@@ -1675,6 +1712,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
       ...(section ? { section } : {}),
       maxSubBotDepth,
+      backend: record.backend,
+      cliHarnessId: record.cliHarnessId,
+      cliModel: overrides && 'cliModel' in overrides ? overrides.cliModel : record.cliModel,
+      cliReasoningEffort:
+        overrides && 'cliReasoningEffort' in overrides ? overrides.cliReasoningEffort : record.cliReasoningEffort,
       model: overrides && 'model' in overrides ? overrides.model : record.model,
       rules,
       skills,
@@ -1830,6 +1872,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const freshRecord = store.getBot(record.id)
     if (!freshRecord) return { agentsMdPath, sessionFile: canonicalSessionPath }
 
+    // CLI-backed bots own their native harness conversation; never create or migrate Pi chat-history.jsonl files (FR-11).
+    if (freshRecord.backend === 'cli-agent') {
+      return { agentsMdPath, sessionFile: '' }
+    }
+
     let sessionFile = canonicalSessionPath
     if (existsSync(canonicalSessionPath)) {
       if (freshRecord.piSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
@@ -1888,9 +1935,54 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return aiSettings ? effectiveAiReasoningEffort(aiSettings) : DEFAULT_AI_REASONING_EFFORT
   }
 
-  function resolveModelForRecord(record: BotRecord, models: readonly AgentModelInfo[], defaultModel: AgentModelInfo | null): AgentModelInfo | null {
+  function resolveCliHarnessInfoForRecord(
+    record: BotRecord,
+    cliHarnesses?: readonly BotCliHarnessInfo[],
+  ): { available: boolean; reason: string | null } {
+    if (record.backend !== 'cli-agent') {
+      return { available: true, reason: null }
+    }
+    if (!record.cliHarnessId) {
+      return { available: false, reason: 'No supported CLI agent harness is configured for this bot.' }
+    }
+    const found = cliHarnesses?.find((h) => h.id === record.cliHarnessId)
+    if (found) {
+      return {
+        available: found.available,
+        reason: found.available ? null : (found.reason ?? `${found.name} is not installed or unavailable.`),
+      }
+    }
+    const adapter = cliBackendRegistry.getAdapter(record.cliHarnessId)
+    if (!adapter) {
+      return {
+        available: false,
+        reason: `Unsupported CLI agent harness "${record.cliHarnessId}" for CLI-backed bots.`,
+      }
+    }
+    return { available: true, reason: null }
+  }
+
+  function resolveModelForRecord(
+    record: BotRecord,
+    models: readonly AgentModelInfo[],
+    defaultModel: AgentModelInfo | null,
+    cliHarnesses?: readonly BotCliHarnessInfo[],
+  ): AgentModelInfo | null {
     const live = resolvedLive.get(record.id)
     if (live && !live.disposed && live.handle.model) return live.handle.model
+    if (record.backend === 'cli-agent') {
+      const avail = resolveCliHarnessInfoForRecord(record, cliHarnesses)
+      if (!avail.available || !record.cliHarnessId) return null
+      const label = record.cliModel?.trim() || 'Default'
+      return {
+        provider: `cli:${record.cliHarnessId}`,
+        id: record.cliModel?.trim() || 'default',
+        name: `${cliBotHarnessDisplayName(record.cliHarnessId)} (${label})`,
+        providerName: cliBotHarnessDisplayName(record.cliHarnessId),
+        images: true,
+        reasoning: false,
+      }
+    }
     if (record.model) {
       const found = models.find((m) => m.provider === record.model!.provider && m.id === record.model!.id)
       if (found) return found
@@ -1948,6 +2040,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       allRecords: readonly BotRecord[]
       channelMetaMap: ReturnType<BotsDb['getChannelSummaryMap']>
     },
+    cliHarnesses?: readonly BotCliHarnessInfo[],
   ): BotSummary {
     const live = resolvedLive.get(record.id)
     const activeLive = live && !live.disposed ? live : null
@@ -1956,11 +2049,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       record.avatarKind === 'image' &&
       record.avatarImageVersion !== null &&
       resolveBotAvatarImageFile(homeDir, record.avatarImageVersion) !== null
-    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
+    const isCliBot = record.backend === 'cli-agent'
+    const cliAvail = isCliBot ? resolveCliHarnessInfoForRecord(record, cliHarnesses) : null
+    const cliSessionStatus: CliBotSessionStatus | null = isCliBot
+      ? activeLive && isCliSessionHandle(activeLive.handle)
+        ? activeLive.handle.cliSessionStatus
+        : (cliSessionStatuses.get(record.id) ?? (cliAvail?.available ? 'idle' : 'error'))
+      : null
     const queuedCount = queuedCounts ? (queuedCounts.get(record.id) ?? 0) : getDurableQueuedCount(record.id)
+    const unavailableFallbackReason = isCliBot
+      ? (cliAvail?.reason ?? 'Antigravity CLI is unavailable.')
+      : BOT_INBOX_NO_MODEL_REASON
     const queueBlockedReason =
       queuedCount > 0
-        ? (blockedBots.get(record.id) ?? (!resolvedModel ? BOT_INBOX_NO_MODEL_REASON : null))
+        ? (blockedBots.get(record.id) ?? (!resolvedModel ? unavailableFallbackReason : null))
         : null
     const channel =
       record.parentBotId === null
@@ -1974,6 +2077,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       about: record.about,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
+      backend: record.backend,
+      cliHarnessId: record.cliHarnessId,
+      cliModel: record.cliModel,
+      cliReasoningEffort: record.cliReasoningEffort,
+      ...(isCliBot
+        ? {
+            cliSessionStatus,
+            cliHarnessAvailable: Boolean(cliAvail?.available),
+            cliHarnessUnavailableReason: cliAvail?.reason ?? null,
+            cliLaunchConfig: record.cliLaunchConfig ?? null,
+          }
+        : {}),
       model: record.model,
       resolvedModel,
       reasoningEffort: record.reasoningEffort,
@@ -1999,20 +2114,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  async function currentModels(): Promise<{ models: AgentModelInfo[]; defaultModel: AgentModelInfo | null }> {
+  async function currentModels(): Promise<{
+    models: AgentModelInfo[]
+    defaultModel: AgentModelInfo | null
+    cliHarnesses: BotCliHarnessInfo[]
+  }> {
+    const cachedHarnesses = cliBackendRegistry.listHarnessesCached?.() ?? null
     const models = await options.backend.listChatModels()
+    const cliHarnesses = cachedHarnesses ?? (await cliBackendRegistry.listHarnesses())
     const preferred = aiSettings?.defaultModel ?? null
     const defaultModel =
       (preferred ? models.find((m) => m.provider === preferred.provider && m.id === preferred.id) : undefined) ??
       models[0] ??
       null
-    return { models, defaultModel }
+    return { models, defaultModel, cliHarnesses }
   }
 
   async function buildListInfo(): Promise<BotListInfo> {
     if (closed) throw new Error('Bots service has shut down.')
     const store = tryEnsureDb()
-    const { models, defaultModel } = await currentModels()
+    const { models, defaultModel, cliHarnesses } = await currentModels()
     if (!store) {
       return {
         bots: [],
@@ -2021,6 +2142,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         defaultModel,
         defaultReasoningEffort: defaultReasoningEffort(),
         models,
+        cliHarnesses,
         degraded: degradedInfoOf(degradedState!),
       }
     }
@@ -2034,13 +2156,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     return {
       bots: sortBotSummariesForList(
-        records.map((record) => summaryOfRecord(record, models, defaultModel, queuedCounts, channelContext)),
+        records.map((record) => summaryOfRecord(record, models, defaultModel, queuedCounts, channelContext, cliHarnesses)),
       ),
       groups,
       builtinGroupCollapsed,
       defaultModel,
       defaultReasoningEffort: defaultReasoningEffort(),
       models,
+      cliHarnesses,
     }
   }
 
@@ -2070,6 +2193,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               models: info.models,
               defaultModel: info.defaultModel,
               defaultReasoningEffort: info.defaultReasoningEffort,
+              ...(info.cliHarnesses !== undefined ? { cliHarnesses: info.cliHarnesses } : {}),
               ...(info.degraded !== undefined ? { degraded: info.degraded } : {}),
             })
           }
@@ -2255,6 +2379,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return false
     }
     if (dispatchingBots.has(session.botId)) return false
+    if (isCliSessionHandle(session.handle) && !session.handle.canResumeOnIdle) return false
     if (getDurableQueuedCount(session.botId) > 0) return false
     if (options.hasPendingWork?.(session.botId)) return false
     const store = tryEnsureDb()
@@ -2861,6 +2986,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       name: record.name,
       parentBotId: record.parentBotId,
       depth,
+      backend: record.backend,
+      cliHarnessId: record.cliHarnessId,
+      cliModel: record.cliModel,
+      cliReasoningEffort: record.cliReasoningEffort,
       state: busy ? 'running' : 'idle',
       busy,
       compacting: activeLive ? activeLive.compacting : false,
@@ -3015,15 +3144,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     prepareOptions?: { messageId?: string },
   ): Promise<PreparedDispatchPrompt> {
     const store = ensureDb()
+    const isCliBot = isCliSessionHandle(session.handle)
     const materialized = await materializeInboxAttachmentsForModel({
       botId: session.botId,
       store,
       refs: item.attachments,
-      modelSupportsImages: Boolean(session.handle.model?.images),
-      prepareImageForModel: session.handle.prepareImageForModel
-        ? (filePath) => session.handle.prepareImageForModel!(filePath)
-        : undefined,
-      prepareAttachments: (atts) => session.handle.prepareAttachments(atts),
+      modelSupportsImages: isCliBot ? false : Boolean(session.handle.model?.images),
+      cliBackend: isCliBot,
+      prepareImageForModel: isCliBot
+        ? undefined
+        : session.handle.prepareImageForModel
+          ? (filePath) => session.handle.prepareImageForModel!(filePath)
+          : undefined,
+      prepareAttachments: isCliBot ? undefined : (atts) => session.handle.prepareAttachments(atts),
       mediaRegistry,
     })
 
@@ -3318,7 +3451,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { dispatched: false }
     }
 
-    const { models, defaultModel } = await currentModels()
+    const { models, defaultModel, cliHarnesses } = await currentModels()
     if (closed) {
       releaseClaimWithoutPenalty()
       return { dispatched: false }
@@ -3328,16 +3461,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       cleanupUnlinkedAttachments(botId, newlyCreatedAttachmentIdsOfItem(item), msg.id)
       return { dispatched: false }
     }
-    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
+    const unavailableReason =
+      record.backend === 'cli-agent'
+        ? (resolveCliHarnessInfoForRecord(record, cliHarnesses).reason ?? 'Antigravity CLI is unavailable.')
+        : BOT_INBOX_NO_MODEL_REASON
     if (!resolvedModel) {
-      blockedBots.set(botId, BOT_INBOX_NO_MODEL_REASON)
-      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: BOT_INBOX_NO_MODEL_REASON }
+      blockedBots.set(botId, unavailableReason)
+      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: unavailableReason }
       releaseClaimWithoutPenalty({ payload: blockedItem })
       const projected = projectInboxMessageToQueued(
         botId,
         { ...msg, state: 'queued', payload: blockedItem },
         store,
-        { fallbackBlockedReason: BOT_INBOX_NO_MODEL_REASON },
+        { fallbackBlockedReason: unavailableReason },
       )
       emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
       broadcastList()
@@ -3372,14 +3509,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { dispatched: false }
     }
     if (!live.handle.model) {
-      blockedBots.set(botId, BOT_INBOX_NO_MODEL_REASON)
-      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: BOT_INBOX_NO_MODEL_REASON }
+      blockedBots.set(botId, unavailableReason)
+      const blockedItem: BotInboxItem = { ...item, steering: false, blockedReason: unavailableReason }
       releaseClaimWithoutPenalty({ payload: blockedItem })
       const projected = projectInboxMessageToQueued(
         botId,
         { ...msg, state: 'queued', payload: blockedItem },
         store,
-        { fallbackBlockedReason: BOT_INBOX_NO_MODEL_REASON },
+        { fallbackBlockedReason: unavailableReason },
       )
       emitQueuedEventForBot(botId, queuedEventFromProjected(projected))
       broadcastList()
@@ -3690,6 +3827,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     clearAllIdleTimers(botId)
     const live = await ensureLiveSession(botId)
     if (!live.handle.model) {
+      if (record.backend === 'cli-agent') {
+        const harnesses = await cliBackendRegistry.listHarnesses()
+        const avail = resolveCliHarnessInfoForRecord(record, harnesses)
+        throw new Error(avail.reason ?? `${cliBotHarnessDisplayName(record.cliHarnessId)} is not available.`)
+      }
       throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
     }
     if (live.transcript.busy && !allowQueueWhenBusy) {
@@ -4073,8 +4215,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
+    const targetIsCliBot = target.backend === 'cli-agent'
     const targetLive = await ensureLiveSession(resolvedTargetBotId)
     if (!targetLive.handle.model) {
+      if (targetIsCliBot) {
+        const harnesses = await cliBackendRegistry.listHarnesses()
+        const avail = resolveCliHarnessInfoForRecord(target, harnesses)
+        return {
+          ok: false,
+          code: 'no_model',
+          reason:
+            avail.reason ??
+            `Target CLI-backed bot "${target.name}" cannot run because ${cliBotHarnessDisplayName(target.cliHarnessId)} is unavailable.`,
+        }
+      }
       return {
         ok: false,
         code: 'no_model',
@@ -4100,12 +4254,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           recipientHomeDir: targetLive.homeDir,
           store,
           items: validatedAttachments.items,
-          modelSupportsImages: Boolean(targetLive.handle.model.images),
+          modelSupportsImages: targetIsCliBot ? false : Boolean(targetLive.handle.model.images),
+          forceStoreExternalPaths: targetIsCliBot,
+          cliBackend: targetIsCliBot,
           skipModelMaterialization: true,
-          prepareImageForModel: targetLive.handle.prepareImageForModel
-            ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
-            : undefined,
-          prepareAttachments: (atts) => targetLive.handle.prepareAttachments(atts),
+          prepareImageForModel: targetIsCliBot
+            ? undefined
+            : targetLive.handle.prepareImageForModel
+              ? (filePath) => targetLive.handle.prepareImageForModel!(filePath)
+              : undefined,
+          prepareAttachments: targetIsCliBot ? undefined : (atts) => targetLive.handle.prepareAttachments(atts),
           mediaRegistry,
           thumbnailGenerator: options.thumbnailGenerator,
           now,
@@ -4171,8 +4329,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const channelAttachments: BotChannelAttachmentMeta[] = []
     if (validatedAttachments?.ok && prepared) {
       let storedIdx = 0
-      for (const item of validatedAttachments.items) {
-        if (item.store) {
+      for (let idx = 0; idx < validatedAttachments.items.length; idx++) {
+        const item = validatedAttachments.items[idx]
+        const wasStored = prepared.effectiveStoredFlags[idx] ?? item.store
+        if (wasStored) {
           const rec = prepared.storedRecords[storedIdx++]
           if (!rec) continue
           const newlyCreated = newlyCreatedIdSet.has(rec.id)
@@ -4886,10 +5046,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { status: 'delivered' }
     }
 
-    const { models, defaultModel } = await currentModels()
-    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
     if (!resolvedModel) {
-      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+      return {
+        status: 'dropped_no_model',
+        reason:
+          record.backend === 'cli-agent'
+            ? (resolveCliHarnessInfoForRecord(record, cliHarnesses).reason ??
+              `Bot "${record.name}" CLI harness is unavailable.`)
+            : `Bot "${record.name}" has no AI model configured.`,
+      }
     }
 
     if (tryCoalesceBackgroundWakeInDurableInbox(botId, items)) {
@@ -5041,10 +5208,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { status: 'delivered' }
     }
 
-    const { models, defaultModel } = await currentModels()
-    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
     if (!resolvedModel) {
-      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+      return {
+        status: 'dropped_no_model',
+        reason:
+          record.backend === 'cli-agent'
+            ? (resolveCliHarnessInfoForRecord(record, cliHarnesses).reason ??
+              `Bot "${record.name}" CLI harness is unavailable.`)
+            : `Bot "${record.name}" has no AI model configured.`,
+      }
     }
 
     if (tryCoalesceCliAgentWatchWakeInDurableInbox(botId, items)) {
@@ -5190,10 +5364,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { status: 'dropped_unknown_bot', reason: `Bot "${input.botId}" does not exist.` }
     }
 
-    const { models, defaultModel } = await currentModels()
-    const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
     if (!resolvedModel) {
-      return { status: 'dropped_no_model', reason: `Bot "${record.name}" has no AI model configured.` }
+      return {
+        status: 'dropped_no_model',
+        reason:
+          record.backend === 'cli-agent'
+            ? (resolveCliHarnessInfoForRecord(record, cliHarnesses).reason ??
+              `Bot "${record.name}" CLI harness is unavailable.`)
+            : `Bot "${record.name}" has no AI model configured.`,
+      }
     }
 
     const attempt = input.attempt ?? input.origin.attempt ?? 1
@@ -5266,6 +5447,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const nameError = botNameError(input.name)
     if (nameError) throw new Error(nameError)
 
+    const backendCheck = validateBotBackendCreateConfig({
+      backend: input.backend,
+      harnessId: input.harnessId,
+      cliModel: input.cliModel,
+      cliReasoningEffort: input.cliReasoningEffort,
+    })
+    if (!backendCheck.ok) {
+      throw new Error(backendCheck.error)
+    }
+    if (backendCheck.backend === 'cli-agent' && input.model) {
+      throw new Error('Pi model override is not valid for CLI-backed bots; use cliModel instead.')
+    }
+    if (backendCheck.backend === 'cli-agent' && input.reasoningEffort) {
+      throw new Error('Pi reasoningEffort is not valid for CLI-backed bots; use cliReasoningEffort instead.')
+    }
+
     const existingBots = store.listBots()
     const parentBotId =
       typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
@@ -5296,11 +5493,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const mcpServers =
-      input.mcpServers !== undefined
-        ? normalizeBotMcpServerNames(input.mcpServers)
-        : parentRecord
-          ? [...parentRecord.mcpServers]
-          : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
+      backendCheck.backend === 'cli-agent'
+        ? []
+        : input.mcpServers !== undefined
+          ? normalizeBotMcpServerNames(input.mcpServers)
+          : parentRecord
+            ? [...parentRecord.mcpServers]
+            : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
 
     const timestamp = now()
     const id = mintBotId()
@@ -5313,8 +5512,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       createdAt: timestamp,
       updatedAt: timestamp,
       about: input.about ?? '',
-      model: normalizeModelRef(input.model),
-      reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
+      backend: backendCheck.backend,
+      cliHarnessId: backendCheck.cliHarnessId,
+      cliModel: backendCheck.cliModel,
+      cliReasoningEffort: backendCheck.cliReasoningEffort,
+      cliSessionId: null,
+      cliLaunchConfig: null,
+      model: backendCheck.backend === 'cli-agent' ? null : normalizeModelRef(input.model),
+      reasoningEffort: backendCheck.backend === 'cli-agent' ? null : (validReasoningEffort(input.reasoningEffort) ?? null),
       settings: normalizeBotSettings(input.settings),
       mcpServers,
       piSessionFile: null,
@@ -5350,8 +5555,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const { models, defaultModel } = await currentModels()
-    const summary = summaryOfRecord(record, models, defaultModel)
+    const { models, defaultModel, cliHarnesses } = await currentModels()
+    const summary = summaryOfRecord(record, models, defaultModel, undefined, undefined, cliHarnesses)
     broadcastList()
     return summary
   }
@@ -5360,16 +5565,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     callerBotId: string
     name: string
     about: string
+    backend?: BotBackendKind
+    harnessId?: BotCliHarnessId | null
+    cliModel?: string | null
+    cliReasoningEffort?: string | null
     model?: AiModelRef | null
+    reasoningEffort?: AiReasoningEffort | null
   }): Promise<CreateSubBotResult> {
     const store = ensureDb()
     const check = canCreateSubBot(input.callerBotId, store.listBots(), maxSubBotDepth)
     if (!check.allowed) {
       return { ok: false, code: check.code, reason: check.reason }
     }
-    const modelCheck = await resolveOptionalSubBotModel(input.model)
-    if (!modelCheck.ok) {
-      return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
+    const isCli = input.backend === 'cli-agent'
+    let resolvedPiModel: AiModelRef | null = null
+    if (!isCli) {
+      const modelCheck = await resolveOptionalSubBotModel(input.model)
+      if (!modelCheck.ok) {
+        return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
+      }
+      resolvedPiModel = modelCheck.model
     }
     try {
       const parentRecord = store.getBot(input.callerBotId)
@@ -5377,9 +5592,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         name: input.name,
         about: input.about,
         parentBotId: input.callerBotId,
-        model: modelCheck.model,
-        // Sub-bots inherit their parent's MCP server selection rather than global defaults.
-        mcpServers: parentRecord ? [...parentRecord.mcpServers] : [],
+        backend: isCli ? 'cli-agent' : 'pi',
+        ...(isCli
+          ? {
+              harnessId: input.harnessId ?? null,
+              cliModel: input.cliModel ?? null,
+              cliReasoningEffort: input.cliReasoningEffort ?? null,
+            }
+          : {
+              model: resolvedPiModel,
+              ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+              // Sub-bots inherit their parent's MCP server selection rather than global defaults.
+              mcpServers: parentRecord ? [...parentRecord.mcpServers] : [],
+            }),
       })
       return {
         ok: true,
@@ -5389,6 +5614,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           parentBotId: input.callerBotId,
           depth: check.nextDepth,
           homeDir: created.homeDir,
+          backend: created.backend,
+          cliHarnessId: created.cliHarnessId,
+          cliModel: created.cliModel,
+          cliReasoningEffort: created.cliReasoningEffort,
           model: created.model,
         },
       }
@@ -6700,262 +6929,325 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
     })
 
-    const resolvedMcp = options.mcp ? await options.mcp.resolveBotMcpConfig(latestRecord.mcpServers) : null
+    const resolvedMcp =
+      latestRecord.backend === 'cli-agent'
+        ? null
+        : options.mcp
+          ? await options.mcp.resolveBotMcpConfig(latestRecord.mcpServers)
+          : null
     assertBotStartable(record.id)
 
-    const handle = await options.backend.createChatSession({
-      cwd: homeDir,
-      preferredModel: latestRecord.model ?? aiSettings?.defaultModel ?? null,
-      ...(latestRecord.reasoningEffort ? { reasoningEffort: latestRecord.reasoningEffort } : {}),
-      personaPrompt,
-      includeGitTool: false,
-      contextFiles: [layout.agentsMdPath],
-      toolSet,
-      customTools: toolSet.customTools,
-      sessionId: record.id,
-      sessionFile: layout.sessionFile,
-      readOnly: false,
-      traceSink: createBotTraceSink(
-        record.id,
-        () => session?.botName ?? record.name,
-        record.id,
-        () => session?.activeOrigin,
-        () => session?.activeLineage,
-        () => session ?? resolvedLive.get(record.id) ?? null,
-      ),
-      ...(resolvedMcp
-        ? {
-            mcp: {
-              config: {
-                servers: resolvedMcp.servers,
-                errors: resolvedMcp.errors,
-              },
-              onNotice: (message, level) => options.mcp?.recordSessionNotice(message, level),
-            },
-          }
-        : {}),
-      beforeSettle: ({ outcome }) => {
-        if (!session || session.disposed || closed || deletingBots.has(session.botId) || session.manualAbortPending) {
-          if (session) session.pendingResponseObligation = null
-          return undefined
-        }
-        const obligation = session.pendingResponseObligation
-        if (!obligation) return undefined
-        if (outcome !== 'completed') {
-          session.pendingResponseObligation = null
-          return undefined
-        }
-        if (obligation.satisfied) return undefined
-        if (obligation.reminderCount >= maxDirectResponseReminders) {
-          log.warn('direct bot message turn settled without satisfying response obligation after max reminders', {
-            botId: session.botId,
-            senderBotId: obligation.senderBotId,
-            reminderCount: obligation.reminderCount,
-          })
-          session.pendingResponseObligation = null
-          return undefined
-        }
-        obligation.reminderCount++
-        return {
-          continueMessage: formatDirectResponseObligationReminder({
-            senderBotId: obligation.senderBotId,
-            senderBotName: obligation.senderBotName,
-            inboundMessageId: obligation.inboundMessageId,
-            attempt: obligation.reminderCount,
-            maxAttempts: maxDirectResponseReminders,
-          }),
-          customType: 'direct-bot-response-reminder',
-        }
-      },
-      beforeToolCall: async (call) => {
-        if (!session || session.disposed) return undefined
-        const callStartedAt = now()
-        const skillInput = parseSkillToolCallInput(call.toolName, call.input)
-        const pendingMeta: PendingToolMetricMeta = {
-          toolName: call.toolName,
-          startedAt: callStartedAt,
-          ...(skillInput ? { skillInput } : {}),
-        }
-        session.pendingToolMetrics.set(call.toolCallId, pendingMeta)
-        const usage = communicationGuard.getUsage(session.botId)
-        const mcpMetadata = session.handle.getToolInfo?.(call.toolName)
-        const policy = registry.evaluatePolicy(call.toolName, call.input, {
-          botId: session.botId,
-          alwaysAllowedTools: session.alwaysAllowed,
-          assignedMcpServers: session.assignedEnabledMcpServers,
-          getMcpToolMetadata: (name) => session!.handle.getToolInfo?.(name),
-          communicationLimits: {
-            depth: session.activeChain?.hops ?? 0,
-            maxDepth: communicationGuard.maxHops,
-            budgetRemaining: Math.min(usage.remainingCalls, usage.remainingTokens),
-          },
-          checkCommunicationPolicy: (commCall) => {
-            if (commCall.toolName === 'message_bot') {
-              const allBots = ensureDb().listBots()
-              const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
-              const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
-              const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
-              const text = typeof args.text === 'string' ? args.text : ''
-              if (rawMention || rawTargetId.startsWith('@')) {
-                return {
-                  reason:
-                    'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
-                }
-              }
-              if (rawTargetId) {
-                const access = canBotMessagePeer(session!.botId, rawTargetId, allBots)
-                if (!access.allowed) {
-                  return { reason: access.reason }
-                }
-                const check = communicationGuard.evaluate({
-                  senderBotId: session!.botId,
-                  targetBotId: rawTargetId,
-                  activeChain: session!.activeChain ?? null,
-                  estimatedTokens: estimatePromptTokens(text),
-                  originKind: 'bot',
-                  allowDirectContinuation: true,
-                })
-                if (!check.allowed) {
-                  return { reason: check.reason }
-                }
-              }
-            } else if (commCall.toolName === 'respond_to_message') {
-              const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
-              const isNoResponse = args.noResponse === true
-              const obligation = session!.pendingResponseObligation
-              if (!isNoResponse && obligation && !obligation.satisfied) {
-                const text = typeof args.text === 'string' ? args.text : ''
-                const check = communicationGuard.evaluate({
-                  senderBotId: session!.botId,
-                  targetBotId: obligation.senderBotId,
-                  activeChain: obligation.chain ?? session!.activeChain ?? null,
-                  estimatedTokens: estimatePromptTokens(text),
-                  originKind: 'bot',
-                  allowDirectContinuation: true,
-                })
-                if (!check.allowed) {
-                  return {
-                    reason: `${check.reason} Call respond_to_message with { noResponse: true } to close this turn without replying.`,
-                  }
-                }
-              }
-            } else if (commCall.toolName === 'post_channel_message') {
-              const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
-              const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
-              const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
-              const text = typeof args.text === 'string' ? args.text : ''
-              const allBots = ensureDb().listBots()
-              const senderChannelId = resolveBotChannelId(session!.botId, allBots)
-              const members = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
-              let resolvedTargetId = ''
-              if (rawMention || rawTargetId.startsWith('@')) {
-                const resolved = resolveExplicitChannelMention({
-                  rawMention: rawMention || rawTargetId,
-                  senderBotId: session!.botId,
-                  members,
-                })
-                if (!resolved.ok) {
-                  return { reason: resolved.reason }
-                }
-                if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== resolved.mention.botId) {
-                  return {
-                    reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${rawMention || rawTargetId}" (${resolved.mention.botId}). Only one recipient is allowed per channel message.`,
-                  }
-                }
-                resolvedTargetId = resolved.mention.botId
-              } else if (rawTargetId) {
-                resolvedTargetId = rawTargetId
-              } else if (text.includes('@')) {
-                const resolved = resolveChannelMentionFromText({
-                  text,
-                  senderBotId: session!.botId,
-                  members,
-                })
-                if (!resolved.ok) {
-                  return { reason: resolved.reason }
-                }
-                resolvedTargetId = resolved.mention.botId
-              }
-              if (resolvedTargetId) {
-                const access = canBotPostToChannelTarget(session!.botId, resolvedTargetId, allBots)
-                if (!access.allowed) {
-                  return { reason: access.reason }
-                }
-                const check = communicationGuard.evaluate({
-                  senderBotId: session!.botId,
-                  targetBotId: resolvedTargetId,
-                  activeChain: session!.activeChain ?? null,
-                  estimatedTokens: estimatePromptTokens(text),
-                  originKind: 'bot',
-                  allowDirectContinuation: false,
-                })
-                if (!check.allowed) {
-                  return { reason: check.reason }
-                }
-              }
-            }
-            return options.checkCommunicationPolicy?.(commCall) ?? null
-          },
-          checkAgentManagementPolicy: (mgmtCall) => {
-            const allBots = ensureDb().listBots()
-            if (mgmtCall.toolName === 'create_bot') {
-              const check = canCreateSubBot(session!.botId, allBots, maxSubBotDepth)
-              if (!check.allowed) return { reason: check.reason }
-            } else if (mgmtCall.toolName === 'stop_bot' || mgmtCall.toolName === 'bot_status') {
-              const args = mgmtCall.input && typeof mgmtCall.input === 'object' ? (mgmtCall.input as Record<string, unknown>) : {}
-              const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
-              if (targetBotId) {
-                const action = mgmtCall.toolName === 'stop_bot' ? 'stop' : 'inspect'
-                const access = canBotManageDescendant(session!.botId, targetBotId, allBots, action)
-                if (!access.allowed) return { reason: access.reason }
-              }
-            }
-            return options.checkAgentManagementPolicy?.(mgmtCall) ?? null
-          },
-        })
-        if (policy.decision === 'block') {
-          pendingMeta.preOutcome = 'blocked'
-          pendingMeta.blockReason = policy.reason
-          return { block: true, reason: policy.reason }
-        }
-        const entry = registry.get(call.toolName)
-        const summary = registry.summarizeTool(call.toolName, call.input, mcpMetadata)
-        const input = toolInput(call.toolName, call.input, summary)
-        if (policy.decision === 'ask') {
-          const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
-            allowAlways: policy.persistAlways,
-            input,
-          })
-          if (answer === 'always' && policy.persistAlways) {
-            session.alwaysAllowed.add(call.toolName)
-            ensureDb().setToolApproval(session.botId, call.toolName, 'always', Date.now())
-          }
-          if (answer === 'deny') {
-            pendingMeta.preOutcome = 'denied'
-            pendingMeta.blockReason = 'The user did not allow this.'
-            return { block: true, reason: 'The user did not allow this.' }
-          }
-        }
-        if (entry?.kind === 'builtin' && entry.mutating) {
-          session.pendingBuiltinAudit.set(call.toolCallId, {
-            toolName: entry.name,
-            toolLabel: entry.label,
-            category: entry.category,
-            detail: summary,
-            startedAt: Date.now(),
-          })
-        } else if (policy.category === 'mcp' && policy.mutating) {
-          session.pendingBuiltinAudit.set(call.toolCallId, {
-            toolName: call.toolName,
-            toolLabel: formatMcpToolLabel(call.toolName, mcpMetadata),
-            category: 'mcp',
-            detail: summary,
-            startedAt: Date.now(),
-          })
-        }
+    const beforeSettleHook: NonNullable<Parameters<AiBackend['createChatSession']>[0]['beforeSettle']> = ({ outcome }) => {
+      if (!session || session.disposed || closed || deletingBots.has(session.botId) || session.manualAbortPending) {
+        if (session) session.pendingResponseObligation = null
         return undefined
-      },
-    })
+      }
+      const obligation = session.pendingResponseObligation
+      if (!obligation) return undefined
+      if (outcome !== 'completed') {
+        session.pendingResponseObligation = null
+        return undefined
+      }
+      if (obligation.satisfied) return undefined
+      if (obligation.reminderCount >= maxDirectResponseReminders) {
+        log.warn('direct bot message turn settled without satisfying response obligation after max reminders', {
+          botId: session.botId,
+          senderBotId: obligation.senderBotId,
+          reminderCount: obligation.reminderCount,
+        })
+        session.pendingResponseObligation = null
+        return undefined
+      }
+      obligation.reminderCount++
+      return {
+        continueMessage: formatDirectResponseObligationReminder({
+          senderBotId: obligation.senderBotId,
+          senderBotName: obligation.senderBotName,
+          inboundMessageId: obligation.inboundMessageId,
+          attempt: obligation.reminderCount,
+          maxAttempts: maxDirectResponseReminders,
+        }),
+        customType: 'direct-bot-response-reminder',
+      }
+    }
+
+    const beforeToolCallHook: Parameters<AiBackend['createChatSession']>[0]['beforeToolCall'] = async (call) => {
+      if (!session || session.disposed) return undefined
+      const callStartedAt = now()
+      const skillInput = parseSkillToolCallInput(call.toolName, call.input)
+      const pendingMeta: PendingToolMetricMeta = {
+        toolName: call.toolName,
+        startedAt: callStartedAt,
+        ...(skillInput ? { skillInput } : {}),
+      }
+      session.pendingToolMetrics.set(call.toolCallId, pendingMeta)
+      const usage = communicationGuard.getUsage(session.botId)
+      const mcpMetadata = session.handle.getToolInfo?.(call.toolName)
+      const policy = registry.evaluatePolicy(call.toolName, call.input, {
+        botId: session.botId,
+        alwaysAllowedTools: session.alwaysAllowed,
+        assignedMcpServers: session.assignedEnabledMcpServers,
+        getMcpToolMetadata: (name) => session!.handle.getToolInfo?.(name),
+        communicationLimits: {
+          depth: session.activeChain?.hops ?? 0,
+          maxDepth: communicationGuard.maxHops,
+          budgetRemaining: Math.min(usage.remainingCalls, usage.remainingTokens),
+        },
+        checkCommunicationPolicy: (commCall) => {
+          if (commCall.toolName === 'message_bot') {
+            const allBots = ensureDb().listBots()
+            const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
+            const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
+            const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
+            const text = typeof args.text === 'string' ? args.text : ''
+            if (rawMention || rawTargetId.startsWith('@')) {
+              return {
+                reason:
+                  'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
+              }
+            }
+            if (rawTargetId) {
+              const access = canBotMessagePeer(session!.botId, rawTargetId, allBots)
+              if (!access.allowed) {
+                return { reason: access.reason }
+              }
+              const check = communicationGuard.evaluate({
+                senderBotId: session!.botId,
+                targetBotId: rawTargetId,
+                activeChain: session!.activeChain ?? null,
+                estimatedTokens: estimatePromptTokens(text),
+                originKind: 'bot',
+                allowDirectContinuation: true,
+              })
+              if (!check.allowed) {
+                return { reason: check.reason }
+              }
+            }
+          } else if (commCall.toolName === 'respond_to_message') {
+            const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
+            const isNoResponse = args.noResponse === true
+            const obligation = session!.pendingResponseObligation
+            if (!isNoResponse && obligation && !obligation.satisfied) {
+              const text = typeof args.text === 'string' ? args.text : ''
+              const check = communicationGuard.evaluate({
+                senderBotId: session!.botId,
+                targetBotId: obligation.senderBotId,
+                activeChain: obligation.chain ?? session!.activeChain ?? null,
+                estimatedTokens: estimatePromptTokens(text),
+                originKind: 'bot',
+                allowDirectContinuation: true,
+              })
+              if (!check.allowed) {
+                return {
+                  reason: `${check.reason} Call respond_to_message with { noResponse: true } to close this turn without replying.`,
+                }
+              }
+            }
+          } else if (commCall.toolName === 'post_channel_message') {
+            const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
+            const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
+            const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
+            const text = typeof args.text === 'string' ? args.text : ''
+            const allBots = ensureDb().listBots()
+            const senderChannelId = resolveBotChannelId(session!.botId, allBots)
+            const members = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
+            let resolvedTargetId = ''
+            if (rawMention || rawTargetId.startsWith('@')) {
+              const resolved = resolveExplicitChannelMention({
+                rawMention: rawMention || rawTargetId,
+                senderBotId: session!.botId,
+                members,
+              })
+              if (!resolved.ok) {
+                return { reason: resolved.reason }
+              }
+              if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== resolved.mention.botId) {
+                return {
+                  reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${rawMention || rawTargetId}" (${resolved.mention.botId}). Only one recipient is allowed per channel message.`,
+                }
+              }
+              resolvedTargetId = resolved.mention.botId
+            } else if (rawTargetId) {
+              resolvedTargetId = rawTargetId
+            } else if (text.includes('@')) {
+              const resolved = resolveChannelMentionFromText({
+                text,
+                senderBotId: session!.botId,
+                members,
+              })
+              if (!resolved.ok) {
+                return { reason: resolved.reason }
+              }
+              resolvedTargetId = resolved.mention.botId
+            }
+            if (resolvedTargetId) {
+              const access = canBotPostToChannelTarget(session!.botId, resolvedTargetId, allBots)
+              if (!access.allowed) {
+                return { reason: access.reason }
+              }
+              const check = communicationGuard.evaluate({
+                senderBotId: session!.botId,
+                targetBotId: resolvedTargetId,
+                activeChain: session!.activeChain ?? null,
+                estimatedTokens: estimatePromptTokens(text),
+                originKind: 'bot',
+                allowDirectContinuation: false,
+              })
+              if (!check.allowed) {
+                return { reason: check.reason }
+              }
+            }
+          }
+          return options.checkCommunicationPolicy?.(commCall) ?? null
+        },
+        checkAgentManagementPolicy: (mgmtCall) => {
+          const allBots = ensureDb().listBots()
+          if (mgmtCall.toolName === 'create_bot') {
+            const check = canCreateSubBot(session!.botId, allBots, maxSubBotDepth)
+            if (!check.allowed) return { reason: check.reason }
+          } else if (mgmtCall.toolName === 'stop_bot' || mgmtCall.toolName === 'bot_status') {
+            const args = mgmtCall.input && typeof mgmtCall.input === 'object' ? (mgmtCall.input as Record<string, unknown>) : {}
+            const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
+            if (targetBotId) {
+              const action = mgmtCall.toolName === 'stop_bot' ? 'stop' : 'inspect'
+              const access = canBotManageDescendant(session!.botId, targetBotId, allBots, action)
+              if (!access.allowed) return { reason: access.reason }
+            }
+          }
+          return options.checkAgentManagementPolicy?.(mgmtCall) ?? null
+        },
+      })
+      if (policy.decision === 'block') {
+        pendingMeta.preOutcome = 'blocked'
+        pendingMeta.blockReason = policy.reason
+        return { block: true, reason: policy.reason }
+      }
+      const entry = registry.get(call.toolName)
+      const summary = registry.summarizeTool(call.toolName, call.input, mcpMetadata)
+      const input = toolInput(call.toolName, call.input, summary)
+      if (policy.decision === 'ask') {
+        const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
+          allowAlways: policy.persistAlways,
+          input,
+        })
+        if (answer === 'always' && policy.persistAlways) {
+          session.alwaysAllowed.add(call.toolName)
+          ensureDb().setToolApproval(session.botId, call.toolName, 'always', Date.now())
+        }
+        if (answer === 'deny') {
+          pendingMeta.preOutcome = 'denied'
+          pendingMeta.blockReason = 'The user did not allow this.'
+          return { block: true, reason: 'The user did not allow this.' }
+        }
+      }
+      if (entry?.kind === 'builtin' && entry.mutating) {
+        session.pendingBuiltinAudit.set(call.toolCallId, {
+          toolName: entry.name,
+          toolLabel: entry.label,
+          category: entry.category,
+          detail: summary,
+          startedAt: Date.now(),
+        })
+      } else if (policy.category === 'mcp' && policy.mutating) {
+        session.pendingBuiltinAudit.set(call.toolCallId, {
+          toolName: call.toolName,
+          toolLabel: formatMcpToolLabel(call.toolName, mcpMetadata),
+          category: 'mcp',
+          detail: summary,
+          startedAt: Date.now(),
+        })
+      }
+      return undefined
+    }
+
+    let handle: AgentChatSessionHandle
+    if (latestRecord.backend === 'cli-agent') {
+      const harnessId = latestRecord.cliHarnessId
+      const adapter = harnessId ? cliBackendRegistry.getAdapter(harnessId) : null
+      if (!harnessId || !adapter) {
+        throw new Error(
+          `Unsupported CLI agent harness "${harnessId ?? 'unknown'}" for bot "${latestRecord.name}".`,
+        )
+      }
+      handle = await createCliBotSessionHandle({
+        botId: record.id,
+        getBotName: () => session?.botName ?? latestRecord.name,
+        homeDir,
+        harnessId,
+        adapter,
+        mcpBridge,
+        registry,
+        getProfileIdentity,
+        initialModel: latestRecord.cliModel,
+        initialReasoningEffort: latestRecord.cliReasoningEffort,
+        initialConversationId: latestRecord.cliSessionId,
+        initialPersonaPrompt: personaPrompt,
+        beforeToolCall: beforeToolCallHook,
+        beforeSettle: beforeSettleHook,
+        emitToolEvent: (event) => {
+          if (session && !session.disposed) emit(session, event)
+        },
+        onConversationId: (convId) => {
+          if (closed || !db || deletingBots.has(record.id)) return
+          try {
+            db.updateBot(record.id, { cliSessionId: convId, updatedAt: now() })
+          } catch (error) {
+            log.warn('failed to persist CLI bot conversation ID', { botId: record.id, error })
+          }
+        },
+        onLaunchConfig: (snapshot) => {
+          if (closed || !db || deletingBots.has(record.id)) return
+          try {
+            db.updateBot(record.id, { cliLaunchConfig: snapshot, updatedAt: now() })
+          } catch (error) {
+            log.warn('failed to persist CLI bot launch config snapshot', { botId: record.id, error })
+          }
+        },
+        onStatusChange: (status) => {
+          if (closed) return
+          cliSessionStatuses.set(record.id, status)
+          broadcastList()
+        },
+        now,
+        platform: runtimePlatform,
+      })
+      cliSessionStatuses.set(record.id, (handle as CliBotSessionHandle).cliSessionStatus)
+    } else {
+      handle = await options.backend.createChatSession({
+        cwd: homeDir,
+        preferredModel: latestRecord.model ?? aiSettings?.defaultModel ?? null,
+        ...(latestRecord.reasoningEffort ? { reasoningEffort: latestRecord.reasoningEffort } : {}),
+        personaPrompt,
+        includeGitTool: false,
+        contextFiles: [layout.agentsMdPath],
+        toolSet,
+        customTools: toolSet.customTools,
+        sessionId: record.id,
+        sessionFile: layout.sessionFile,
+        readOnly: false,
+        traceSink: createBotTraceSink(
+          record.id,
+          () => session?.botName ?? record.name,
+          record.id,
+          () => session?.activeOrigin,
+          () => session?.activeLineage,
+          () => session ?? resolvedLive.get(record.id) ?? null,
+        ),
+        ...(resolvedMcp
+          ? {
+              mcp: {
+                config: {
+                  servers: resolvedMcp.servers,
+                  errors: resolvedMcp.errors,
+                },
+                onNotice: (message, level) => options.mcp?.recordSessionNotice(message, level),
+              },
+            }
+          : {}),
+        beforeSettle: beforeSettleHook,
+        beforeToolCall: beforeToolCallHook,
+      })
+    }
 
     if (isBotUnavailable(record.id)) {
       await abortHandle(handle)
@@ -7204,7 +7496,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const store = ensureDb()
     const record = store.getBot(botId)
     if (!record) throw new Error('That bot no longer exists.')
-    const { models, defaultModel } = await currentModels()
+    const { models, defaultModel, cliHarnesses } = await currentModels()
     botEventCoalescer.flush(botId)
     const live = resolvedLive.get(botId)
     const activeLive = live && !live.disposed ? live : null
@@ -7214,7 +7506,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeLive,
       BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE,
     )
-    const model = resolveModelForRecord(record, models, defaultModel)
+    const model = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
     const durableQueued = projectDurableQueuedForBot(botId, store, activeLive, model)
     const transcript: AgentTranscript =
       durableQueued.length > 0
@@ -7239,7 +7531,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       durableQueued,
     )
     return {
-      bot: summaryOfRecord(record, models, defaultModel),
+      bot: summaryOfRecord(record, models, defaultModel, undefined, undefined, cliHarnesses),
       transcript,
       transcriptPage,
       model,
@@ -7264,7 +7556,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     if (candidateIds.size === 0) return
 
-    const { models, defaultModel } = await currentModels()
+    const { models, defaultModel, cliHarnesses } = await currentModels()
     if (closed) return
     let unblockedAny = false
     for (const botId of candidateIds) {
@@ -7273,7 +7565,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         blockedBots.delete(botId)
         continue
       }
-      const resolvedModel = resolveModelForRecord(record, models, defaultModel)
+      const resolvedModel = resolveModelForRecord(record, models, defaultModel, cliHarnesses)
       if (!resolvedModel) continue
       if (blockedBots.delete(botId)) {
         unblockedAny = true
@@ -7315,6 +7607,48 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (patch.name !== undefined) {
         const nameError = botNameError(patch.name.trim())
         if (nameError) throw new Error(nameError)
+      }
+
+      if (patch.backend !== undefined && patch.backend !== initial.backend) {
+        throw new Error('Changing a bot’s implementation backend after creation is not supported.')
+      }
+      if (
+        patch.harnessId !== undefined &&
+        (patch.harnessId?.trim() || null) !== (initial.cliHarnessId ?? null)
+      ) {
+        throw new Error('Changing a bot’s CLI harness after creation is not supported.')
+      }
+
+      let nextCliModelPatch: string | null | undefined
+      let nextCliEffortPatch: string | null | undefined
+      if (initial.backend === 'cli-agent') {
+        if (patch.model !== undefined && patch.model !== null) {
+          throw new Error('Pi model override is not valid for CLI-backed bots; update cliModel instead.')
+        }
+        if (patch.cliModel !== undefined) {
+          const check = validateCliBotModel(patch.cliModel)
+          if (!check.ok) throw new Error(check.error)
+          nextCliModelPatch = check.value
+        }
+        if (patch.cliReasoningEffort !== undefined) {
+          const check = validateCliBotReasoningEffort(
+            patch.cliReasoningEffort,
+            initial.cliHarnessId ?? 'antigravity',
+          )
+          if (!check.ok) throw new Error(check.error)
+          nextCliEffortPatch = check.value
+        }
+      } else {
+        if (patch.cliModel !== undefined && patch.cliModel !== null && patch.cliModel !== '') {
+          throw new Error('cliModel is only supported on CLI-backed bots.')
+        }
+        if (
+          patch.cliReasoningEffort !== undefined &&
+          patch.cliReasoningEffort !== null &&
+          patch.cliReasoningEffort !== ''
+        ) {
+          throw new Error('cliReasoningEffort is only supported on CLI-backed bots.')
+        }
       }
 
       let nextAvatarColor: BotAvatarColorId | undefined
@@ -7359,9 +7693,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
 
       const needsAgentsMdRewrite =
-        patch.name !== undefined || patch.about !== undefined || patch.model !== undefined
+        patch.name !== undefined ||
+        patch.about !== undefined ||
+        patch.model !== undefined ||
+        nextCliModelPatch !== undefined ||
+        nextCliEffortPatch !== undefined
       const nextMcpServersPatch =
-        patch.mcpServers !== undefined ? normalizeBotMcpServerNames(patch.mcpServers) : undefined
+        initial.backend === 'cli-agent'
+          ? undefined
+          : patch.mcpServers !== undefined
+            ? normalizeBotMcpServerNames(patch.mcpServers)
+            : undefined
       const { updated, previousName, previousMcpServers } = needsAgentsMdRewrite
         ? await withAgentsMdLock(botId, async () => {
             if (closed || !db) throw new Error('Bots service has shut down.')
@@ -7374,13 +7716,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             if (nameError) throw new Error(nameError)
 
             const nextAbout = patch.about !== undefined ? patch.about : fresh.about
-            const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : fresh.model
+            const nextModel =
+              fresh.backend === 'cli-agent'
+                ? null
+                : patch.model !== undefined
+                  ? normalizeModelRef(patch.model)
+                  : fresh.model
+            const nextCliModel = nextCliModelPatch !== undefined ? nextCliModelPatch : fresh.cliModel
+            const nextCliEffort = nextCliEffortPatch !== undefined ? nextCliEffortPatch : fresh.cliReasoningEffort
             const nextReasoning =
-              patch.reasoningEffort !== undefined
-                ? patch.reasoningEffort === null
-                  ? null
-                  : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
-                : fresh.reasoningEffort
+              fresh.backend === 'cli-agent'
+                ? null
+                : patch.reasoningEffort !== undefined
+                  ? patch.reasoningEffort === null
+                    ? null
+                    : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
+                  : fresh.reasoningEffort
             const nextSettings =
               patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
 
@@ -7389,12 +7740,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               name: nextName,
               about: nextAbout,
               model: nextModel,
+              cliModel: nextCliModel,
+              cliReasoningEffort: nextCliEffort,
             })
             await writeCanonicalAgentsMd(fresh.id, agentsMd)
             if (closed || !db) throw new Error('Bots service has shut down.')
             const saved = store.updateBot(botId, {
               name: nextName,
               about: nextAbout,
+              ...(nextCliModelPatch !== undefined ? { cliModel: nextCliModel } : {}),
+              ...(nextCliEffortPatch !== undefined ? { cliReasoningEffort: nextCliEffort } : {}),
               model: nextModel,
               reasoningEffort: nextReasoning,
               settings: nextSettings,
@@ -7409,11 +7764,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })
         : (() => {
             const nextReasoning =
-              patch.reasoningEffort !== undefined
-                ? patch.reasoningEffort === null
-                  ? null
-                  : (validReasoningEffort(patch.reasoningEffort) ?? initial.reasoningEffort)
-                : initial.reasoningEffort
+              initial.backend === 'cli-agent'
+                ? null
+                : patch.reasoningEffort !== undefined
+                  ? patch.reasoningEffort === null
+                    ? null
+                    : (validReasoningEffort(patch.reasoningEffort) ?? initial.reasoningEffort)
+                  : initial.reasoningEffort
             const nextSettings =
               patch.settings !== undefined ? normalizeBotSettings(patch.settings, initial.settings) : initial.settings
             const saved = store.updateBot(botId, {
@@ -7470,7 +7827,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (needsAgentsMdRewrite) {
           live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
         }
-        if (!live.transcript.busy && !live.compacting) {
+        if (isCliSessionHandle(live.handle)) {
+          if (nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
+            live.handle.updateCliConfig({
+              ...(nextCliModelPatch !== undefined ? { model: updated.cliModel } : {}),
+              ...(nextCliEffortPatch !== undefined ? { reasoningEffort: updated.cliReasoningEffort } : {}),
+            })
+          }
+        } else if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
             if (updated.model) {
               await live.handle.setModel(updated.model.provider, updated.model.id).catch(() => undefined)
@@ -7487,12 +7851,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (mcpServersChanged) {
         await reloadMcpForBots({ botIds: [botId] })
       }
-      if (patch.model !== undefined) {
+      if (patch.model !== undefined || nextCliModelPatch !== undefined || nextCliEffortPatch !== undefined) {
         trackBackgroundTask(unblockAndDrainInbox([botId]), botId)
       }
 
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel)
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
       return summary
     },
@@ -7537,8 +7901,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel)
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
       return summary
     },
@@ -7566,8 +7930,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel)
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
       return summary
     },
@@ -7594,8 +7958,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: true,
         error: '',
       })
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel)
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
       return summary
     },
@@ -7732,8 +8096,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (previousGroupId !== updated.groupId) {
         await refreshAgentsMdForBotsAndDescendants([updated.id], store)
       }
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(updated, models, defaultModel)
+      const { models, defaultModel, cliHarnesses } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel, undefined, undefined, cliHarnesses)
       broadcastList()
       return summary
     },
@@ -7772,6 +8136,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           options.onBotDeleted?.(targetId)
           botEventCoalescer.clear(targetId)
           await disposeLiveSession(targetId)
+          cliSessionStatuses.delete(targetId)
           await waitForBotBackgroundTasks(targetId)
           communicationGuard.reset(targetId)
         }
@@ -8013,6 +8378,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     async steerQueued(botId: string, queueId: string) {
       const live = resolvedLive.get(botId)
       if (!live || live.disposed || live.compacting || !live.handle.isStreaming) return
+      if (isCliSessionHandle(live.handle)) {
+        throw new Error(
+          'Mid-turn steering is not supported for CLI-backed bots; inbound messages remain queued for the next turn.',
+        )
+      }
       const core = inboxQueues.getCore()
       if (!core) {
         throw new Error('opengit database is unavailable (degraded mode, writes disabled).')
@@ -8270,6 +8640,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const record = store.getBot(botId)
       if (!record) throw new Error('That bot no longer exists.')
+      if (record.backend === 'cli-agent') {
+        throw new Error('Context compaction is not supported for CLI-backed bots.')
+      }
 
       const existingLive = resolvedLive.get(botId)
       if (
@@ -8359,6 +8732,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const current = store.getBot(botId)
       if (!current) throw new Error('That bot no longer exists.')
+      if (current.backend === 'cli-agent') {
+        throw new Error('Pi model switching is not supported for CLI-backed bots. Update cliModel instead.')
+      }
 
       const normalized = normalizeModelRef(model)
       if (normalized) {
@@ -8397,6 +8773,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = ensureDb()
       const current = store.getBot(botId)
       if (!current) throw new Error('That bot no longer exists.')
+      if (current.backend === 'cli-agent') {
+        throw new Error('Pi reasoning effort switching is not supported for CLI-backed bots. Update cliReasoningEffort instead.')
+      }
 
       const normalized = effort === null ? null : (validReasoningEffort(effort) ?? null)
       const live = resolvedLive.get(botId)
@@ -9577,6 +9956,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         await Promise.allSettled([
           startupRefresh,
           stopConsumerPromise,
+          mcpBridge.close().catch(() => undefined),
           ...abortPromises,
           ...pendingDeletePromises,
           ...pendingAgentsMdPromises,

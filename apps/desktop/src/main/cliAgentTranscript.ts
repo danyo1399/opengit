@@ -140,8 +140,8 @@ export const TRANSCRIPT_PARSER_VERSIONS: Readonly<Record<string, number>> = {
   codex: 1,
   copilot: 1,
   cursor: 1,
-  // v2: Antigravity CLI step format (USER_INPUT / PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE).
-  antigravity: 2,
+  // v3: Antigravity CLI step format (USER_INPUT / PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE + MCP call_mcp_tool / MCP_TOOL normalization).
+  antigravity: 3,
   pi: 1,
   opencode: 1,
   custom: DEFAULT_TRANSCRIPT_PARSER_VERSION,
@@ -1106,11 +1106,11 @@ const antigravityAdapter: TranscriptAdapter = {
         for (let i = 0; i < rawToolCalls.length; i++) {
           const call = asRecord(rawToolCalls[i])
           if (!call) continue
-          const toolName = asString(call.name) ?? asString(call.toolName) ?? asString(call.tool_name) ?? 'tool'
+          const rawToolName = asString(call.name) ?? asString(call.toolName) ?? asString(call.tool_name) ?? 'tool'
           const explicitCallId =
             asString(call.id) ?? asString(call.call_id) ?? asString(call.tool_call_id) ?? asString(call.toolCallId)
           const toolCallId = explicitCallId ?? `${entryId}:tc:${i}`
-          const rawInput =
+          let rawInput =
             call.args !== undefined
               ? call.args
               : call.arguments !== undefined
@@ -1118,6 +1118,21 @@ const antigravityAdapter: TranscriptAdapter = {
                 : call.input !== undefined
                   ? call.input
                   : {}
+          let toolName = rawToolName
+          // Unwrap Antigravity's `call_mcp_tool` wrapper so MCP tool calls record their actual tool name and arguments.
+          if (rawToolName === 'call_mcp_tool') {
+            const argsRec = asRecord(rawInput)
+            const mcpToolName =
+              asString(argsRec?.ToolName) ?? asString(argsRec?.toolName) ?? asString(argsRec?.tool_name)
+            const mcpServerName =
+              asString(argsRec?.ServerName) ?? asString(argsRec?.serverName) ?? asString(argsRec?.server_name)
+            if (mcpToolName) {
+              toolName = mcpServerName ? `mcp:${mcpServerName}/${mcpToolName}` : `mcp:${mcpToolName}`
+              if (argsRec?.Arguments !== undefined) rawInput = argsRec.Arguments
+              else if (argsRec?.arguments !== undefined) rawInput = argsRec.arguments
+              else if (argsRec?.args !== undefined) rawInput = argsRec.args
+            }
+          }
           pendingToolCalls.push({ toolCallId, toolName })
           items.push({
             kind: 'tool_call',
@@ -1127,6 +1142,63 @@ const antigravityAdapter: TranscriptAdapter = {
             input: stringifyToolValue(rawInput),
             turnId,
             sourceKey: `antigravity:tool_call:${toolCallId}`,
+            at,
+          })
+        }
+        continue
+      }
+
+      // Dedicated Antigravity MCP tool step format (when emitted as its own step type).
+      if (normalizedType === 'MCP_TOOL' || normalizedType === 'CALL_MCP_TOOL') {
+        const mcpServer =
+          asString(entry.server_name) ?? asString(entry.serverName) ?? asString(entry.ServerName)
+        const mcpTool =
+          asString(entry.tool_name) ?? asString(entry.toolName) ?? asString(entry.ToolName) ?? asString(entry.name) ?? 'mcp_tool'
+        const toolName = mcpServer ? `mcp:${mcpServer}/${mcpTool}` : `mcp:${mcpTool}`
+        const toolCallId =
+          asString(entry.tool_call_id) ?? asString(entry.toolCallId) ?? asString(entry.call_id) ?? entryId
+        const rawInput = entry.arguments ?? entry.Arguments ?? entry.args ?? entry.input ?? {}
+        items.push({
+          kind: 'tool_call',
+          role: 'assistant',
+          toolName,
+          toolCallId,
+          input: stringifyToolValue(rawInput),
+          turnId,
+          sourceKey: `antigravity:tool_call:${toolCallId}`,
+          at,
+        })
+        const rawOutput =
+          entry.output !== undefined
+            ? entry.output
+            : entry.result !== undefined
+              ? entry.result
+              : entry.content !== undefined
+                ? entry.content
+                : entry.response
+        if (rawOutput !== undefined || entry.error !== undefined) {
+          const errRec = asRecord(entry.error)
+          const explicitError = nonEmptyString(errRec?.message) ?? nonEmptyString(entry.error)
+          const entryStatus = asString(entry.status)?.toUpperCase() ?? null
+          const isError = Boolean(
+            entry.is_error === true ||
+              entry.isError === true ||
+              entryStatus === 'ERROR' ||
+              entryStatus === 'FAILED' ||
+              explicitError,
+          )
+          const output = extractToolResultOutput(rawOutput ?? '')
+          items.push({
+            kind: 'tool_result',
+            role: 'tool',
+            toolName,
+            toolCallId,
+            output,
+            isError,
+            status: isError ? 'error' : 'done',
+            error: explicitError ?? (isError && output ? output : null),
+            turnId,
+            sourceKey: `antigravity:tool_result:${toolCallId}`,
             at,
           })
         }

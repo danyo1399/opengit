@@ -60,6 +60,7 @@ import {
   Send,
   Square,
   Sun,
+  Terminal,
   Trash2,
   WifiOff,
   Workflow,
@@ -83,6 +84,7 @@ import {
   buildBotListViewModel,
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
+  cliBotHarnessDisplayName,
   formatBotMessageTime,
   formatPinAttributionLabel,
   formatQueuedOriginLabel,
@@ -992,6 +994,8 @@ function BotListPanel({
         )}
         data-testid="bot-row"
         data-bot-id={bot.id}
+        data-bot-backend={bot.backend ?? 'pi'}
+        data-cli-harness={bot.cliHarnessId ?? ''}
         data-parent-bot-id={bot.parentBotId ?? ''}
         data-group-id={bot.groupId ?? ''}
         data-sub-bot={isSubBot ? 'true' : 'false'}
@@ -1018,6 +1022,23 @@ function BotListPanel({
                 <span className="rw-bot-row__name" title={bot.name}>
                   {bot.name}
                 </span>
+                {bot.backend === 'cli-agent' && (
+                  <span
+                    className={cx(
+                      'rw-cli-badge',
+                      bot.cliHarnessAvailable === false && 'rw-cli-badge--unavailable',
+                    )}
+                    data-testid="bot-cli-badge"
+                    title={
+                      bot.cliHarnessAvailable === false
+                        ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
+                        : `${cliBotHarnessDisplayName(bot.cliHarnessId)}${bot.cliModel ? ` · ${bot.cliModel}` : ''}`
+                    }
+                  >
+                    <Terminal className="rw-icon-xs" aria-hidden />
+                    <span>{bot.cliModel || cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
+                  </span>
+                )}
               </span>
               <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
             </span>
@@ -2159,9 +2180,16 @@ function BotChatPanel({
   const activity = activeTranscriptStatusFromProjection(transcript, projection, {
     hideThinkingAndTools: !showThinkingAndTools,
   })
+  const isCliBot = bot.backend === 'cli-agent'
+  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
+  const cliUnavailableReason =
+    bot.cliHarnessUnavailableReason ||
+    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
   const hasPendingImages = pendingUploads.some((item) => item.upload.kind === 'image')
-  const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && hasPendingImages)
-  const canCompact = Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
+  const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && hasPendingImages)
+  const canCompact = Boolean(
+    !isCliBot && !busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)),
+  )
 
   const recall = useMessageHistoryRecall({
     transcript,
@@ -2169,12 +2197,17 @@ function BotChatPanel({
     value: draft,
     onAccept: (text) => setDraft(bot.id, text),
     textareaRef: inputRef,
-    disabled: !effectiveModel,
+    disabled: !effectiveModel || cliUnavailable,
     includeQueued: false,
   })
 
   const canSend = Boolean(
-    effectiveModel && !uploadingFiles && !recall.isActive && (draft.trim() || pendingUploads.length > 0) && !imagesUnsupported,
+    effectiveModel &&
+      !cliUnavailable &&
+      !uploadingFiles &&
+      !recall.isActive &&
+      (draft.trim() || pendingUploads.length > 0) &&
+      !imagesUnsupported,
   )
 
   const handleFilesSelected = async (files: File[]) => {
@@ -2380,55 +2413,91 @@ function BotChatPanel({
         </div>
       )}
 
-      <div className="rw-controls-bar">
-        <select
-          className="rw-select rw-select--compact"
-          aria-label="Bot model"
-          data-testid="bot-model"
-          value={selectedModelValue}
-          disabled={busy || models.length === 0}
-          onChange={(event) => {
-            const raw = event.target.value
-            void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
-          }}
+      {isCliBot ? (
+        <div
+          className="rw-controls-bar rw-cli-controls"
+          data-testid="bot-cli-controls"
+          data-cli-harness={bot.cliHarnessId ?? ''}
         >
-          <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}</option>
-          {overrideMissing && bot.model && (
-            <option value={modelRefKey(bot.model)}>
-              {bot.model.provider}/{bot.model.id} (unavailable)
-            </option>
+          <span className="rw-cli-pill" data-testid="bot-cli-header-badge">
+            <Terminal className="rw-icon-xs" aria-hidden />
+            <span>{cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
+          </span>
+          <span className="rw-cli-meta" data-testid="bot-cli-model-display">
+            Model: {bot.cliModel || 'Default'}
+          </span>
+          {bot.cliReasoningEffort && (
+            <span className="rw-cli-meta" data-testid="bot-cli-effort-display">
+              Effort: {bot.cliReasoningEffort}
+            </span>
           )}
-          {[...providers].map(([providerId, group]) => (
-            <optgroup key={providerId} label={group.label}>
-              {group.models.map((model) => (
-                <option key={modelRefKey(model)} value={modelRefKey(model)}>
-                  {model.name}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-
-        {effectiveModel?.reasoning && (
+          <button
+            type="button"
+            className="rw-btn rw-btn--sm"
+            data-testid="bot-cli-configure"
+            onClick={() => onEditBot(bot)}
+          >
+            Configure…
+          </button>
+        </div>
+      ) : (
+        <div className="rw-controls-bar">
           <select
-            className="rw-select rw-select--compact rw-select--reasoning"
-            aria-label="Bot reasoning effort"
-            data-testid="bot-reasoning"
-            value={activeReasoning}
-            disabled={busy || supportedEfforts.length <= 1}
+            className="rw-select rw-select--compact"
+            aria-label="Bot model"
+            data-testid="bot-model"
+            value={selectedModelValue}
+            disabled={busy || models.length === 0}
             onChange={(event) => {
-              const next = validReasoningEffort(event.target.value)
-              if (next) void setBotReasoningEffort(bot.id, next)
+              const raw = event.target.value
+              void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
             }}
           >
-            {supportedEfforts.map((level) => (
-              <option key={level} value={level}>
-                Reasoning: {AI_REASONING_EFFORT_LABELS[level]}
+            <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}</option>
+            {overrideMissing && bot.model && (
+              <option value={modelRefKey(bot.model)}>
+                {bot.model.provider}/{bot.model.id} (unavailable)
               </option>
+            )}
+            {[...providers].map(([providerId, group]) => (
+              <optgroup key={providerId} label={group.label}>
+                {group.models.map((model) => (
+                  <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                    {model.name}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
-        )}
-      </div>
+
+          {effectiveModel?.reasoning && (
+            <select
+              className="rw-select rw-select--compact rw-select--reasoning"
+              aria-label="Bot reasoning effort"
+              data-testid="bot-reasoning"
+              value={activeReasoning}
+              disabled={busy || supportedEfforts.length <= 1}
+              onChange={(event) => {
+                const next = validReasoningEffort(event.target.value)
+                if (next) void setBotReasoningEffort(bot.id, next)
+              }}
+            >
+              {supportedEfforts.map((level) => (
+                <option key={level} value={level}>
+                  Reasoning: {AI_REASONING_EFFORT_LABELS[level]}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
+      {cliUnavailable && (
+        <div className="rw-banner rw-banner--error" role="alert" data-testid="bot-cli-unavailable-banner">
+          <AlertTriangle className="rw-icon" aria-hidden />
+          <span>{cliUnavailableReason}</span>
+        </div>
+      )}
 
       {activeSubView === 'attachments' ? (
         <AttachmentsSubView
@@ -2595,6 +2664,11 @@ function BotChatPanel({
             >
               {loadingBotId === bot.id && !transcript ? (
                 <div className="rw-empty">Opening {bot.name}…</div>
+              ) : cliUnavailable && (!transcript || transcript.items.length === 0) ? (
+                <div className="rw-empty" data-testid="bot-cli-unavailable-empty">
+                  <strong>{cliBotHarnessDisplayName(bot.cliHarnessId)} unavailable</strong>
+                  <p>{cliUnavailableReason}</p>
+                </div>
               ) : !effectiveModel && (!transcript || transcript.items.length === 0) ? (
                 <div className="rw-empty">
                   <strong>No AI model configured</strong>
@@ -2782,8 +2856,8 @@ function BotChatPanel({
               </div>
               <div className="rw-queued__list">
                 {queuedMessages.map((item) => {
-                  const canSteer = (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
-                  const showSteer = (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                  const canSteer = !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                  const showSteer = !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
                   return (
                     <div
                       key={item.id}
@@ -2965,15 +3039,17 @@ function BotChatPanel({
                 placeholder={
                   recall.isActive
                     ? ''
-                    : !effectiveModel
-                      ? 'Configure an AI model in OpenGit desktop…'
-                      : busy
-                        ? `Queue a follow-up for ${bot.name}…`
-                        : `Message ${bot.name}…`
+                    : cliUnavailable
+                      ? `${cliBotHarnessDisplayName(bot.cliHarnessId)} is unavailable…`
+                      : !effectiveModel
+                        ? 'Configure an AI model in OpenGit desktop…'
+                        : busy
+                          ? `Queue a follow-up for ${bot.name}…`
+                          : `Message ${bot.name}…`
                 }
                 aria-label={`Message ${bot.name}`}
                 data-testid="bot-input"
-                disabled={!effectiveModel}
+                disabled={!effectiveModel || cliUnavailable}
                 value={draft}
                 onChange={(e) => setDraft(bot.id, e.target.value)}
                 onCompositionStart={() => {
@@ -3242,19 +3318,21 @@ function BotChatPanel({
                   <span>Move to section…</span>
                 </button>
               )}
-              <button
-                type="button"
-                className="rw-menu-item"
-                disabled={!canCompact || Boolean(degraded)}
-                data-testid="bot-menu-compact"
-                onClick={() => {
-                  setMenuOpen(false)
-                  onCompactBot(bot)
-                }}
-              >
-                <Minimize2 className="rw-icon" aria-hidden />
-                <span>Compact conversation…</span>
-              </button>
+              {!isCliBot && (
+                <button
+                  type="button"
+                  className="rw-menu-item"
+                  disabled={!canCompact || Boolean(degraded)}
+                  data-testid="bot-menu-compact"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    onCompactBot(bot)
+                  }}
+                >
+                  <Minimize2 className="rw-icon" aria-hidden />
+                  <span>Compact conversation…</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="rw-menu-item"
@@ -3401,6 +3479,7 @@ export function App() {
   const activeBotId = useRemoteBots((state) => state.activeBotId)
   const models = useRemoteBots((state) => state.models)
   const defaultModel = useRemoteBots((state) => state.defaultModel)
+  const cliHarnesses = useRemoteBots((state) => state.cliHarnesses)
   const mcpServers = useRemoteBots((state) => state.mcpServers)
   const themePreference = useRemoteBots((state) => state.themePreference)
   const serverTheme = useRemoteBots((state) => state.serverTheme)
@@ -3758,6 +3837,7 @@ export function App() {
           existingBots={bots}
           models={models}
           defaultModel={defaultModel}
+          cliHarnesses={cliHarnesses}
           mcpServers={mcpServers}
           onClose={() => setBotDialog(null)}
           onCreate={(data) => createBot(data)}

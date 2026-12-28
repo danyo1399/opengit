@@ -715,6 +715,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           ...(payload.defaultReasoningEffort !== undefined
             ? { defaultReasoningEffort: payload.defaultReasoningEffort }
             : {}),
+          ...(payload.cliHarnesses !== undefined ? { cliHarnesses: payload.cliHarnesses } : {}),
           ...(payload.degraded !== undefined ? { degraded: sanitizeDegradedInfoForWeb(payload.degraded) } : {}),
         })
       }),
@@ -1400,6 +1401,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           defaultModel: list.defaultModel,
           defaultReasoningEffort: list.defaultReasoningEffort,
           models: list.models,
+          ...(list.cliHarnesses !== undefined ? { cliHarnesses: list.cliHarnesses } : {}),
           mcpServers: sanitizeMcpServersForWeb(mcpList.servers),
           degraded: sanitizeDegradedInfoForWeb(list.degraded),
         }
@@ -1412,6 +1414,16 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         const input: CreateBotInput = {
           name: typeof body.name === 'string' ? body.name : '',
           about: typeof body.about === 'string' ? body.about : '',
+          ...(body.backend !== undefined ? { backend: body.backend as CreateBotInput['backend'] } : {}),
+          ...(body.harnessId !== undefined
+            ? { harnessId: body.harnessId === null ? null : String(body.harnessId) }
+            : {}),
+          ...(body.cliModel !== undefined
+            ? { cliModel: body.cliModel === null ? null : String(body.cliModel) }
+            : {}),
+          ...(body.cliReasoningEffort !== undefined
+            ? { cliReasoningEffort: body.cliReasoningEffort === null ? null : String(body.cliReasoningEffort) }
+            : {}),
           ...(body.model !== undefined ? { model: parseModelRefInput(body.model) } : {}),
           ...(body.reasoningEffort !== undefined
             ? {
@@ -1582,6 +1594,24 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           if (body.about !== undefined) {
             if (typeof body.about !== 'string') throw new HttpError(400, 'Invalid bot about.')
             patch.about = body.about
+          }
+          if (body.backend !== undefined) {
+            patch.backend = body.backend as UpdateBotInput['backend']
+          }
+          if (body.harnessId !== undefined) {
+            patch.harnessId = body.harnessId === null ? null : String(body.harnessId)
+          }
+          if (body.cliModel !== undefined) {
+            if (body.cliModel !== null && typeof body.cliModel !== 'string') {
+              throw new HttpError(400, 'Invalid CLI model.')
+            }
+            patch.cliModel = body.cliModel
+          }
+          if (body.cliReasoningEffort !== undefined) {
+            if (body.cliReasoningEffort !== null && typeof body.cliReasoningEffort !== 'string') {
+              throw new HttpError(400, 'Invalid CLI reasoning effort.')
+            }
+            patch.cliReasoningEffort = body.cliReasoningEffort
           }
           if (body.model !== undefined) {
             patch.model = parseModelRefInput(body.model)

@@ -25,6 +25,7 @@ import {
   sortBotSummariesForList,
   transcriptHasMessageId,
   type BotBuiltinGroupCollapseState,
+  type BotCliHarnessInfo,
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
@@ -141,6 +142,7 @@ export interface RemoteBotsStore {
   models: AgentModelInfo[]
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
+  cliHarnesses: BotCliHarnessInfo[]
 
   activeBotId: string | null
   loadingBotId: string | null
@@ -284,6 +286,7 @@ const INITIAL_DATA_STATE = {
   models: [] as AgentModelInfo[],
   defaultModel: null as AgentModelInfo | null,
   defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
+  cliHarnesses: [] as BotCliHarnessInfo[],
   activeBotId: null as string | null,
   loadingBotId: null as string | null,
   transcripts: {} as Record<string, AgentTranscript>,
@@ -612,6 +615,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             models?: AgentModelInfo[]
             defaultModel?: AgentModelInfo | null
             defaultReasoningEffort?: AiReasoningEffort
+            cliHarnesses?: BotCliHarnessInfo[]
             degraded?: RemoteWebDegradedInfo | null
           }
           set((state) => {
@@ -675,6 +679,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               ...(data.defaultReasoningEffort !== undefined
                 ? { defaultReasoningEffort: data.defaultReasoningEffort }
                 : {}),
+              ...(data.cliHarnesses !== undefined ? { cliHarnesses: data.cliHarnesses } : {}),
               ...(data.degraded !== undefined ? { degraded: nextDegraded } : {}),
               loaded: true,
               ...(botModelsCloned ? { botModels } : {}),
@@ -1046,6 +1051,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             models: list.models,
             defaultModel: list.defaultModel,
             defaultReasoningEffort: list.defaultReasoningEffort,
+            ...(list.cliHarnesses !== undefined ? { cliHarnesses: list.cliHarnesses } : {}),
             degraded,
             loaded: true,
             loading: false,

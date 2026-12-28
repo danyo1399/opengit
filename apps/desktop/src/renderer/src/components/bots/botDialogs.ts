@@ -7,7 +7,10 @@ import type { AgentModelInfo } from '@shared/agentChat'
 import {
   botNameError,
   pickNextBotAvatarDefaults,
+  validateCliBotModel,
+  validateCliBotReasoningEffort,
   type BotAttachmentRecord,
+  type BotBackendKind,
   type BotGroup,
   type BotKnowledgeItem,
   type BotSummary,
@@ -20,7 +23,7 @@ import { toast } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { BotAppearancePicker, type BotAppearanceDraft } from './BotAppearancePicker'
-import { BotMcpServersChecklist } from './BotMcpServersSection'
+import { BotBackendSection } from './BotBackendSection'
 
 function buildModelOptions(
   models: readonly AgentModelInfo[],
@@ -62,7 +65,7 @@ function parseSelectedMcpServers(raw: unknown, fallback: readonly string[]): str
 
 /** Open the "New bot" dialog and create the bot when submitted. */
 export async function openCreateBotDialog(): Promise<BotSummary | null> {
-  const { bots, models, defaultModel, createBot, setBotAvatarImage } = useBots.getState()
+  const { bots, models, defaultModel, cliHarnesses, createBot, setBotAvatarImage } = useBots.getState()
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const defaultSelected = mcpServersList
@@ -81,6 +84,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
     imageError: null,
   }
   let appearanceRev = 0
+  const piModelOptions = buildModelOptions(models, defaultModel)
 
   return prompt<BotSummary>({
     title: 'New bot',
@@ -118,36 +122,58 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
         hint: 'About is saved in SQLite and written to the bot’s generated AGENTS.md file.',
       },
-      {
-        name: 'model',
-        type: 'select',
-        label: 'Model',
-        value: '',
-        options: buildModelOptions(models, defaultModel),
-      },
     ],
     after: (form) => {
+      const backend: BotBackendKind = form.values.backend === 'cli-agent' ? 'cli-agent' : 'pi'
       const selected = parseSelectedMcpServers(form.values.mcpServers, defaultSelected)
-      return createElement(BotMcpServersChecklist, {
-        servers: mcpServersList,
-        selected,
-        onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+      return createElement(BotBackendSection, {
+        mode: 'create',
+        backend,
+        harnessId: backend === 'cli-agent' ? 'antigravity' : null,
+        cliModel: String(form.values.cliModel ?? ''),
+        cliReasoningEffort: String(form.values.cliReasoningEffort ?? ''),
+        piModelValue: String(form.values.model ?? ''),
+        piModelOptions,
+        cliHarnesses,
+        mcpServers: mcpServersList,
+        selectedMcpServers: selected,
+        onBackendChange: (next) => form.setValue('backend', next),
+        onCliModelChange: (next) => form.setValue('cliModel', next),
+        onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
+        onPiModelChange: (next) => form.setValue('model', next),
+        onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
       })
     },
-    validate: () => {
+    validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
       if (appearanceDraft.imageError) return appearanceDraft.imageError
+      if (values.backend === 'cli-agent') {
+        const modelCheck = validateCliBotModel(String(values.cliModel ?? ''))
+        if (!modelCheck.ok) return modelCheck.error
+        const effortCheck = validateCliBotReasoningEffort(String(values.cliReasoningEffort ?? ''), 'antigravity')
+        if (!effortCheck.ok) return effortCheck.error
+      }
       return undefined
     },
     submitLabel: 'Create bot',
     onSubmit: async (values) => {
+      const backend: BotBackendKind = values.backend === 'cli-agent' ? 'cli-agent' : 'pi'
       const modelValue = String(values.model ?? '')
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, defaultSelected)
       const created = await createBot({
         name: String(values.name ?? '').trim(),
         about: String(values.about ?? ''),
-        model: modelValue ? parseModelRefKey(modelValue) : null,
-        mcpServers: selectedMcp,
+        backend,
+        ...(backend === 'cli-agent'
+          ? {
+              harnessId: 'antigravity',
+              cliModel: String(values.cliModel ?? '').trim() || null,
+              cliReasoningEffort: String(values.cliReasoningEffort ?? '').trim() || null,
+            }
+          : {
+              model: modelValue ? parseModelRefKey(modelValue) : null,
+              mcpServers: selectedMcp,
+            }),
         avatarColor: appearanceDraft.avatarColor,
         avatarEmoji: appearanceDraft.avatarEmoji,
       })
@@ -174,12 +200,17 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   })
 }
 
-/** Open the "Edit bot" dialog to update name, about, appearance, model override, or MCP servers. */
+/** Open the "Edit bot" dialog to update name, about, appearance, model/CLI config, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
-  const { models, defaultModel, updateBot, setBotAvatarImage, removeBotAvatarImage } = useBots.getState()
+  const { models, defaultModel, cliHarnesses, updateBot, setBotAvatarImage, removeBotAvatarImage } = useBots.getState()
   await useMcp.getState().hydrate().catch(() => null)
   const mcpServersList = useMcp.getState().servers
   const initialSelected = [...(bot.mcpServers ?? [])]
+  const isCli = bot.backend === 'cli-agent'
+  const piModelOptions = buildModelOptions(models, defaultModel, bot.model)
+  const initialPiModel = bot.model ? modelRefKey(bot.model) : ''
+  const initialCliModel = bot.cliModel ?? ''
+  const initialCliEffort = bot.cliReasoningEffort ?? ''
 
   const hadExistingImage = bot.avatarKind === 'image' && Boolean(bot.avatarImageVersion)
   let appearanceDraft: BotAppearanceDraft = {
@@ -232,36 +263,63 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         rows: 6,
         placeholder: 'Describe this bot — role, expertise, how it should respond (Markdown)…',
       },
-      {
-        name: 'model',
-        type: 'select',
-        label: 'Model',
-        value: bot.model ? modelRefKey(bot.model) : '',
-        options: buildModelOptions(models, defaultModel, bot.model),
-      },
     ],
     after: (form) => {
       const selected = parseSelectedMcpServers(form.values.mcpServers, initialSelected)
-      return createElement(BotMcpServersChecklist, {
-        servers: mcpServersList,
-        selected,
-        onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+      const piModelVal = form.values.model !== undefined ? String(form.values.model) : initialPiModel
+      const cliModelVal = form.values.cliModel !== undefined ? String(form.values.cliModel) : initialCliModel
+      const cliEffortVal =
+        form.values.cliReasoningEffort !== undefined ? String(form.values.cliReasoningEffort) : initialCliEffort
+      return createElement(BotBackendSection, {
+        mode: 'edit',
+        backend: bot.backend ?? 'pi',
+        harnessId: bot.cliHarnessId ?? null,
+        cliModel: cliModelVal,
+        cliReasoningEffort: cliEffortVal,
+        piModelValue: piModelVal,
+        piModelOptions,
+        cliHarnesses,
+        mcpServers: mcpServersList,
+        selectedMcpServers: selected,
+        onCliModelChange: (next) => form.setValue('cliModel', next),
+        onCliReasoningEffortChange: (next) => form.setValue('cliReasoningEffort', next),
+        onPiModelChange: (next) => form.setValue('model', next),
+        onMcpServersChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
       })
     },
-    validate: () => {
+    validate: (values) => {
       if (appearanceDraft.emojiError) return appearanceDraft.emojiError
       if (appearanceDraft.imageError) return appearanceDraft.imageError
+      if (isCli) {
+        const cliModelVal = values.cliModel !== undefined ? String(values.cliModel) : initialCliModel
+        const cliEffortVal =
+          values.cliReasoningEffort !== undefined ? String(values.cliReasoningEffort) : initialCliEffort
+        const modelCheck = validateCliBotModel(cliModelVal)
+        if (!modelCheck.ok) return modelCheck.error
+        const effortCheck = validateCliBotReasoningEffort(cliEffortVal, bot.cliHarnessId ?? 'antigravity')
+        if (!effortCheck.ok) return effortCheck.error
+      }
       return undefined
     },
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
-      const modelValue = String(values.model ?? '')
+      const piModelVal = values.model !== undefined ? String(values.model) : initialPiModel
+      const cliModelVal = values.cliModel !== undefined ? String(values.cliModel) : initialCliModel
+      const cliEffortVal =
+        values.cliReasoningEffort !== undefined ? String(values.cliReasoningEffort) : initialCliEffort
       const selectedMcp = parseSelectedMcpServers(values.mcpServers, initialSelected)
       let saved = await updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         about: String(values.about ?? ''),
-        model: modelValue ? parseModelRefKey(modelValue) : null,
-        mcpServers: selectedMcp,
+        ...(isCli
+          ? {
+              cliModel: cliModelVal.trim() || null,
+              cliReasoningEffort: cliEffortVal.trim() || null,
+            }
+          : {
+              model: piModelVal ? parseModelRefKey(piModelVal) : null,
+              mcpServers: selectedMcp,
+            }),
         avatarColor: appearanceDraft.avatarColor,
         avatarEmoji: appearanceDraft.avatarEmoji,
       })

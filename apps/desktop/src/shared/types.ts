@@ -12,6 +12,7 @@ import type {
   BotAttachmentRecord,
   BotBuiltinGroupCollapseState,
   BotChannelLiveEventPayload,
+  BotCliHarnessInfo,
   BotGroup,
   BotKnowledgeItem,
   BotMessagePin,
@@ -1240,6 +1241,7 @@ export interface AppEvents {
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
+    cliHarnesses?: BotCliHarnessInfo[]
     degraded?: BotsDatabaseDegradedInfo | null
   }
   /** An operating system notification was clicked; navigate to its source. */

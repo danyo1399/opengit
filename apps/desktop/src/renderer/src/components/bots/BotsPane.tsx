@@ -50,6 +50,7 @@ import {
   Send,
   Settings,
   Square,
+  Terminal,
   Trash2,
   Workflow,
   X,
@@ -72,6 +73,7 @@ import {
   buildBotListViewModel,
   BUILTIN_BOT_GROUP_PINNED,
   BUILTIN_BOT_GROUP_UNGROUPED,
+  cliBotHarnessDisplayName,
   fallbackBotAvatarColor,
   formatBotMessageTime,
   formatPinAttributionLabel,
@@ -1130,12 +1132,16 @@ export function BotListView({ onClose }: { onClose: () => void }) {
             },
           ]
         : []),
-      {
-        label: 'Compact now…',
-        icon: <Minimize2 />,
-        disabled: Boolean(degraded) || bot.busy || bot.compacting || !bot.piSessionFile,
-        onSelect: () => void openCompactBotDialog(bot),
-      },
+      ...(bot.backend !== 'cli-agent'
+        ? [
+            {
+              label: 'Compact now…',
+              icon: <Minimize2 />,
+              disabled: Boolean(degraded) || bot.busy || bot.compacting || !bot.piSessionFile,
+              onSelect: () => void openCompactBotDialog(bot),
+            },
+          ]
+        : []),
       { label: 'Edit bot…', icon: <Pencil />, disabled: Boolean(degraded), onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -1186,6 +1192,8 @@ export function BotListView({ onClose }: { onClose: () => void }) {
         )}
         data-testid="bot-row"
         data-bot-id={bot.id}
+        data-bot-backend={bot.backend ?? 'pi'}
+        data-cli-harness={bot.cliHarnessId ?? ''}
         data-parent-bot-id={bot.parentBotId ?? ''}
         data-group-id={bot.groupId ?? ''}
         data-sub-bot={isSubBot ? 'true' : 'false'}
@@ -1213,6 +1221,23 @@ export function BotListView({ onClose }: { onClose: () => void }) {
                   <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
                 )}
                 <span className="og-bots__row-name">{bot.name}</span>
+                {bot.backend === 'cli-agent' && (
+                  <span
+                    className={cx(
+                      'og-bots__cli-badge',
+                      bot.cliHarnessAvailable === false && 'og-bots__cli-badge--unavailable',
+                    )}
+                    data-testid="bot-cli-badge"
+                    title={
+                      bot.cliHarnessAvailable === false
+                        ? bot.cliHarnessUnavailableReason || 'Antigravity CLI unavailable'
+                        : `${cliBotHarnessDisplayName(bot.cliHarnessId)}${bot.cliModel ? ` · ${bot.cliModel}` : ''}`
+                    }
+                  >
+                    <Terminal className="og-bots__cli-badge-icon" aria-hidden />
+                    <span>{bot.cliModel || cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
+                  </span>
+                )}
               </span>
               <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
             </span>
@@ -2438,11 +2463,18 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const activity = activeTranscriptStatusFromProjection(transcript, projection, {
     hideThinkingAndTools: !showThinkingAndTools,
   })
-  const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && fileAttachments.hasImages)
+  const isCliBot = bot.backend === 'cli-agent'
+  const cliUnavailable = isCliBot && bot.cliHarnessAvailable === false
+  const cliUnavailableReason =
+    bot.cliHarnessUnavailableReason ||
+    `${cliBotHarnessDisplayName(bot.cliHarnessId)} is not installed or unavailable.`
+  const imagesUnsupported = Boolean(!isCliBot && effectiveModel && !effectiveModel.images && fileAttachments.hasImages)
   const canSend = Boolean(
-    effectiveModel && !recall.isActive && (draft.trim() || attached.length > 0) && !imagesUnsupported,
+    effectiveModel && !cliUnavailable && !recall.isActive && (draft.trim() || attached.length > 0) && !imagesUnsupported,
   )
-  const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
+  const canCompact = Boolean(
+    !isCliBot && !busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)),
+  )
   const paste = fileAttachments.createPasteHandler(inputRef)
   const activePendingPreviewIndex =
     imagePreview?.kind === 'pending'
@@ -2506,12 +2538,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools),
       },
       { type: 'separator' },
-      {
-        label: 'Compact now…',
-        icon: <Minimize2 />,
-        disabled: !canCompact,
-        onSelect: () => void openCompactBotDialog(bot),
-      },
+      ...(!isCliBot
+        ? [
+            {
+              label: 'Compact now…',
+              icon: <Minimize2 />,
+              disabled: !canCompact,
+              onSelect: () => void openCompactBotDialog(bot),
+            },
+          ]
+        : []),
       { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -2729,58 +2765,94 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         </div>
       </header>
 
-      <div className="og-chat__controls">
-        <select
-          className="og-chat__model"
-          aria-label="Bot model"
-          data-testid="bot-model"
-          value={selectedModelValue}
-          disabled={busy || models.length === 0}
-          onChange={(event) => {
-            const raw = event.target.value
-            void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
-          }}
+      {isCliBot ? (
+        <div
+          className="og-chat__controls og-bots__cli-controls"
+          data-testid="bot-cli-controls"
+          data-cli-harness={bot.cliHarnessId ?? ''}
         >
-          <option value="">
-            {defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}
-          </option>
-          {overrideMissingFromList && bot.model && (
-            <option value={modelRefKey(bot.model)}>
-              {`${bot.model.provider}/${bot.model.id} (unavailable)`}
-            </option>
+          <span className="og-bots__cli-pill" data-testid="bot-cli-header-badge">
+            <Terminal className="og-bots__cli-badge-icon" aria-hidden />
+            <span>{cliBotHarnessDisplayName(bot.cliHarnessId)}</span>
+          </span>
+          <span className="og-bots__cli-meta" data-testid="bot-cli-model-display">
+            Model: {bot.cliModel || 'Default'}
+          </span>
+          {bot.cliReasoningEffort && (
+            <span className="og-bots__cli-meta" data-testid="bot-cli-effort-display">
+              Effort: {bot.cliReasoningEffort}
+            </span>
           )}
-          {[...providers].map(([providerId, group]) => (
-            <optgroup key={providerId} label={group.label}>
-              {group.models.map((model) => (
-                <option key={modelRefKey(model)} value={modelRefKey(model)}>
-                  {model.name}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-
-        {effectiveModel?.reasoning && (
+          <button
+            type="button"
+            className="og-bots__cli-edit-btn"
+            onClick={() => void openEditBotDialog(bot)}
+            data-testid="bot-cli-configure"
+          >
+            Configure…
+          </button>
+        </div>
+      ) : (
+        <div className="og-chat__controls">
           <select
-            className="og-chat__reasoning"
-            aria-label="Bot reasoning effort"
-            data-testid="bot-reasoning"
-            data-tip="Reasoning effort for this bot"
-            value={activeReasoning}
-            disabled={busy || supportedEfforts.length <= 1}
+            className="og-chat__model"
+            aria-label="Bot model"
+            data-testid="bot-model"
+            value={selectedModelValue}
+            disabled={busy || models.length === 0}
             onChange={(event) => {
-              const next = validReasoningEffort(event.target.value)
-              if (next) void setBotReasoningEffort(bot.id, next)
+              const raw = event.target.value
+              void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
             }}
           >
-            {supportedEfforts.map((level) => (
-              <option key={level} value={level}>
-                {`Reasoning: ${AI_REASONING_EFFORT_LABELS[level]}`}
+            <option value="">
+              {defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}
+            </option>
+            {overrideMissingFromList && bot.model && (
+              <option value={modelRefKey(bot.model)}>
+                {`${bot.model.provider}/${bot.model.id} (unavailable)`}
               </option>
+            )}
+            {[...providers].map(([providerId, group]) => (
+              <optgroup key={providerId} label={group.label}>
+                {group.models.map((model) => (
+                  <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                    {model.name}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
-        )}
-      </div>
+
+          {effectiveModel?.reasoning && (
+            <select
+              className="og-chat__reasoning"
+              aria-label="Bot reasoning effort"
+              data-testid="bot-reasoning"
+              data-tip="Reasoning effort for this bot"
+              value={activeReasoning}
+              disabled={busy || supportedEfforts.length <= 1}
+              onChange={(event) => {
+                const next = validReasoningEffort(event.target.value)
+                if (next) void setBotReasoningEffort(bot.id, next)
+              }}
+            >
+              {supportedEfforts.map((level) => (
+                <option key={level} value={level}>
+                  {`Reasoning: ${AI_REASONING_EFFORT_LABELS[level]}`}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
+      {cliUnavailable && (
+        <div className="og-bots__cli-unavailable-banner" role="alert" data-testid="bot-cli-unavailable-banner">
+          <AlertTriangle className="og-bots__cli-icon" aria-hidden />
+          <span>{cliUnavailableReason}</span>
+        </div>
+      )}
 
       {activeSubView === 'channel' && isRootBot ? (
         <BotChannelView bot={bot} onBack={() => switchSubView('chat')} />
@@ -3067,6 +3139,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           >
             {loadingBotId === bot.id && !transcript ? (
               <EmptyState title={`Opening ${bot.name}…`} />
+            ) : cliUnavailable && (!transcript || transcript.items.length === 0) ? (
+              <EmptyState title={`${cliBotHarnessDisplayName(bot.cliHarnessId)} unavailable`}>
+                {cliUnavailableReason}
+              </EmptyState>
             ) : !effectiveModel && (!transcript || transcript.items.length === 0) ? (
               <EmptyState
                 title="No AI model configured"
@@ -3277,8 +3353,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             </div>
             <div ref={queuedListRef} className="og-chat__queued-list">
               {queuedMessages.map((item) => {
-                const canSteer = (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
-                const showSteer = (canSteer || bot.compacting || item.steering) && !item.blockedReason
+                const canSteer = !isCliBot && (Boolean(transcript?.busy) || bot.busy) && !bot.compacting
+                const showSteer = !isCliBot && (canSteer || bot.compacting || item.steering) && !item.blockedReason
                 return (
                   <div
                     key={item.id}
@@ -3469,15 +3545,17 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               placeholder={
                 recall.isActive
                   ? ''
-                  : !effectiveModel
-                    ? 'Configure an AI model in Preferences to chat…'
-                    : busy
-                      ? `Queue a follow-up message for ${bot.name}…`
-                      : `Message ${bot.name}… (paste or drop files to attach)`
+                  : cliUnavailable
+                    ? `${cliBotHarnessDisplayName(bot.cliHarnessId)} is unavailable…`
+                    : !effectiveModel
+                      ? 'Configure an AI model in Preferences to chat…'
+                      : busy
+                        ? `Queue a follow-up message for ${bot.name}…`
+                        : `Message ${bot.name}… (paste or drop files to attach)`
               }
               aria-label={`Message ${bot.name}`}
               data-testid="bot-input"
-              disabled={!effectiveModel}
+              disabled={!effectiveModel || cliUnavailable}
               value={draft}
               onChange={(event) => setDraft(bot.id, event.target.value)}
               onBlur={recall.dismiss}

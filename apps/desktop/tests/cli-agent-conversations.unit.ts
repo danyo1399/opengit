@@ -478,6 +478,93 @@ describe('cliAgentTranscript per-harness adapters', () => {
     // SYSTEM_MESSAGE was excluded cleanly.
     expect(parsed.items.some((item) => 'text' in item && item.text.includes('Housekeeping system notice'))).toBe(false)
 
+    // 1b. MCP tool calls in PLANNER_RESPONSE (`call_mcp_tool`) + GENERIC result + dedicated MCP_TOOL step.
+    const mcpLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-28T01:00:00Z',
+        content: 'Notify user and reply via MCP',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T01:00:01Z',
+        content: 'Calling MCP bot tool.',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            arguments: {
+              ServerName: 'opengit-bot_tools',
+              ToolName: 'respond_to_message',
+              Arguments: { messageId: 'msg-1', text: 'Reviewed clip.' },
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-28T01:00:02Z',
+        content: 'Created At: 2026-12-28T01:00:01Z\nCompleted At: 2026-12-28T01:00:02Z\n{"delivered":true}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'MCP_TOOL',
+        status: 'DONE',
+        created_at: '2026-12-28T01:00:03Z',
+        server_name: 'opengit-bot_tools',
+        tool_name: 'notify_user',
+        arguments: { title: 'Done', body: 'Analysis ready' },
+        content: 'Notification sent',
+      }),
+    ]
+    const parsedMcp = getTranscriptAdapter('antigravity').parseLines(mcpLines, {
+      startLineIndex: 0,
+      initialTurnId: null,
+      fallbackTimestamp: 2_000,
+    })
+    expect(parsedMcp.parseErrors).toEqual([])
+    expect(parsedMcp.items.map((i) => i.kind)).toEqual([
+      'user_message',
+      'assistant_message',
+      'tool_call',
+      'tool_result',
+      'tool_call',
+      'tool_result',
+    ])
+    expect(parsedMcp.items[2]).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'mcp:opengit-bot_tools/respond_to_message',
+      toolCallId: 'step:1:tc:0',
+    })
+    expect(parsedMcp.items[2].kind === 'tool_call' && JSON.parse(parsedMcp.items[2].input)).toEqual({
+      messageId: 'msg-1',
+      text: 'Reviewed clip.',
+    })
+    expect(parsedMcp.items[3]).toMatchObject({
+      kind: 'tool_result',
+      toolName: 'mcp:opengit-bot_tools/respond_to_message',
+      toolCallId: 'step:1:tc:0',
+      isError: false,
+    })
+    expect(parsedMcp.items[3].kind === 'tool_result' && parsedMcp.items[3].output).toContain('{"delivered":true}')
+    expect(parsedMcp.items[4]).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'mcp:opengit-bot_tools/notify_user',
+      toolCallId: 'step:3',
+    })
+    expect(parsedMcp.items[5]).toMatchObject({
+      kind: 'tool_result',
+      toolName: 'mcp:opengit-bot_tools/notify_user',
+      toolCallId: 'step:3',
+      output: 'Notification sent',
+      isError: false,
+    })
+
     // 2. Incremental byte-offset reads carrying watermark + pendingToolCalls across chunks.
     await fs.writeFile(fullPath, `${step0}\n${step1}\n`)
     const chunk1 = await readTranscriptIncremental('antigravity', fullPath, {

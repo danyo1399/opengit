@@ -99,6 +99,196 @@ export type BotMessageRole = 'user' | 'assistant' | 'system'
 export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice' | 'notification'
 export type BotMessageSearchKind = Exclude<BotMessageKind, 'thinking'>
 
+/** Supported implementation backends for a bot or sub-bot. */
+export const BOT_BACKEND_KINDS = ['pi', 'cli-agent'] as const
+export type BotBackendKind = (typeof BOT_BACKEND_KINDS)[number]
+
+/** Supported CLI agent harness IDs for CLI-agent-backed bots in v1. */
+export const SUPPORTED_CLI_BOT_HARNESSES = ['antigravity'] as const
+export type BotCliHarnessId = (typeof SUPPORTED_CLI_BOT_HARNESSES)[number]
+
+/** Supported Antigravity CLI `--effort` values. */
+export const ANTIGRAVITY_CLI_REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type AntigravityCliReasoningEffort = (typeof ANTIGRAVITY_CLI_REASONING_EFFORTS)[number]
+
+export const ANTIGRAVITY_CLI_REASONING_EFFORT_LABELS: Readonly<Record<AntigravityCliReasoningEffort, string>> = {
+  none: 'None',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+}
+
+/** Normalized lifecycle status for a CLI-backed bot session. */
+export type CliBotSessionStatus = 'starting' | 'working' | 'idle' | 'ended' | 'error'
+
+/** Metadata about an available CLI harness for CLI-backed bots. */
+export interface BotCliHarnessInfo {
+  id: BotCliHarnessId
+  name: string
+  command: string
+  available: boolean
+  reason?: string | null
+  modelPlaceholder: string
+  reasoningEfforts: readonly string[]
+}
+
+/** Bounded, secret-redacted launch configuration snapshot persisted for a CLI-backed bot turn. */
+export interface CliBotLaunchConfigSnapshot {
+  harnessId: BotCliHarnessId
+  command: string
+  args: string[]
+  commandLine: string
+  effectiveModel: string | null
+  effectiveReasoningEffort: string | null
+  resumed: boolean
+  conversationId: string | null
+  launchedAt: number
+}
+
+const VALID_BOT_BACKEND_SET: ReadonlySet<string> = new Set(BOT_BACKEND_KINDS)
+const SUPPORTED_CLI_HARNESS_SET: ReadonlySet<string> = new Set(SUPPORTED_CLI_BOT_HARNESSES)
+const ANTIGRAVITY_EFFORT_SET: ReadonlySet<string> = new Set(ANTIGRAVITY_CLI_REASONING_EFFORTS)
+// eslint-disable-next-line no-control-regex
+const CLI_FIELD_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/
+
+export function isValidBotBackend(value: unknown): value is BotBackendKind {
+  return typeof value === 'string' && VALID_BOT_BACKEND_SET.has(value)
+}
+
+export function isSupportedCliBotHarness(value: unknown): value is BotCliHarnessId {
+  return typeof value === 'string' && SUPPORTED_CLI_HARNESS_SET.has(value)
+}
+
+export function cliBotHarnessDisplayName(harnessId: string | null | undefined): string {
+  if (harnessId === 'antigravity') return 'Antigravity CLI'
+  return harnessId?.trim() || 'CLI agent'
+}
+
+export function validateCliBotModel(raw: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'CLI model must be a string (or omitted for the harness default).' }
+  }
+  if (CLI_FIELD_CONTROL_RE.test(raw)) {
+    return { ok: false, error: 'CLI model cannot contain control characters or line breaks.' }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return { ok: true, value: null }
+  if (trimmed.length > 200) {
+    return { ok: false, error: 'CLI model must be 200 characters or fewer.' }
+  }
+  return { ok: true, value: trimmed }
+}
+
+export function validateCliBotReasoningEffort(
+  raw: unknown,
+  harnessId: BotCliHarnessId = 'antigravity',
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'CLI reasoning effort must be a string (or omitted).' }
+  }
+  if (CLI_FIELD_CONTROL_RE.test(raw)) {
+    return { ok: false, error: 'CLI reasoning effort cannot contain control characters.' }
+  }
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return { ok: true, value: null }
+  if (harnessId === 'antigravity') {
+    if (!ANTIGRAVITY_EFFORT_SET.has(trimmed)) {
+      return {
+        ok: false,
+        error: `Unsupported Antigravity reasoning effort "${raw.trim()}". Allowed values: ${ANTIGRAVITY_CLI_REASONING_EFFORTS.join(', ')}.`,
+      }
+    }
+    return { ok: true, value: trimmed }
+  }
+  return { ok: false, error: `Unsupported CLI agent harness "${harnessId}".` }
+}
+
+export function validateBotBackendCreateConfig(input: {
+  backend?: unknown
+  harnessId?: unknown
+  cliModel?: unknown
+  cliReasoningEffort?: unknown
+  model?: unknown
+  reasoningEffort?: unknown
+}):
+  | {
+      ok: true
+      backend: BotBackendKind
+      cliHarnessId: BotCliHarnessId | null
+      cliModel: string | null
+      cliReasoningEffort: string | null
+    }
+  | { ok: false; error: string } {
+  const rawBackend = input.backend === undefined || input.backend === null || input.backend === '' ? 'pi' : input.backend
+  if (!isValidBotBackend(rawBackend)) {
+    return {
+      ok: false,
+      error: `Unsupported bot backend "${String(rawBackend)}". Allowed values: ${BOT_BACKEND_KINDS.join(', ')}.`,
+    }
+  }
+  if (rawBackend === 'pi') {
+    if (input.harnessId !== undefined && input.harnessId !== null && input.harnessId !== '') {
+      return { ok: false, error: 'harnessId is only supported when backend is "cli-agent".' }
+    }
+    if (input.cliModel !== undefined && input.cliModel !== null && input.cliModel !== '') {
+      return { ok: false, error: 'cliModel is only supported when backend is "cli-agent".' }
+    }
+    if (input.cliReasoningEffort !== undefined && input.cliReasoningEffort !== null && input.cliReasoningEffort !== '') {
+      return { ok: false, error: 'cliReasoningEffort is only supported when backend is "cli-agent".' }
+    }
+    return {
+      ok: true,
+      backend: 'pi',
+      cliHarnessId: null,
+      cliModel: null,
+      cliReasoningEffort: null,
+    }
+  }
+
+  if (input.model !== undefined && input.model !== null) {
+    return {
+      ok: false,
+      error: 'Pi model selection ("model") is not supported for CLI-backed bots; use "cliModel" instead.',
+    }
+  }
+  if (input.reasoningEffort !== undefined && input.reasoningEffort !== null && input.reasoningEffort !== '') {
+    return {
+      ok: false,
+      error:
+        'Pi reasoning effort ("reasoningEffort") is not supported for CLI-backed bots; use "cliReasoningEffort" instead.',
+    }
+  }
+
+  const rawHarness = typeof input.harnessId === 'string' ? input.harnessId.trim().toLowerCase() : ''
+  if (!rawHarness) {
+    return {
+      ok: false,
+      error: `CLI-backed bots require a harnessId. Supported harnesses: ${SUPPORTED_CLI_BOT_HARNESSES.join(', ')}.`,
+    }
+  }
+  if (!isSupportedCliBotHarness(rawHarness)) {
+    return {
+      ok: false,
+      error: `Unsupported CLI agent harness "${rawHarness}" for CLI-backed bots. Only "${SUPPORTED_CLI_BOT_HARNESSES.join(', ')}" is supported.`,
+    }
+  }
+  const modelRes = validateCliBotModel(input.cliModel)
+  if (!modelRes.ok) return modelRes
+  const effortRes = validateCliBotReasoningEffort(input.cliReasoningEffort, rawHarness)
+  if (!effortRes.ok) return effortRes
+  return {
+    ok: true,
+    backend: 'cli-agent',
+    cliHarnessId: rawHarness,
+    cliModel: modelRes.value,
+    cliReasoningEffort: effortRes.value,
+  }
+}
+
 /** Maximum allowed length for a `notify_user` notification title. */
 export const BOT_NOTIFICATION_TITLE_MAX_CHARS = 120
 /** Maximum allowed length for a `notify_user` notification message body. */
@@ -1283,6 +1473,22 @@ export interface BotSummary {
   about: string
   createdAt: number
   updatedAt: number
+  /** Implementation backend (`'pi'` default or `'cli-agent'`). */
+  backend?: BotBackendKind
+  /** CLI harness ID when `backend === 'cli-agent'` (v1: `'antigravity'`), else `null`. */
+  cliHarnessId?: BotCliHarnessId | null
+  /** Optional CLI model override passed to the harness (`--model`), or `null` for harness default. */
+  cliModel?: string | null
+  /** Optional CLI reasoning effort override passed to the harness (`--effort`), or `null` when omitted. */
+  cliReasoningEffort?: string | null
+  /** Current normalized CLI session status for CLI-backed bots (`'starting' | 'working' | 'idle' | 'ended' | 'error'`). */
+  cliSessionStatus?: CliBotSessionStatus | null
+  /** Whether the configured CLI harness executable is currently installed/available. */
+  cliHarnessAvailable?: boolean
+  /** Clear unavailability reason when `cliHarnessAvailable === false`. */
+  cliHarnessUnavailableReason?: string | null
+  /** Latest redacted, bounded CLI launch configuration snapshot (desktop/main only; stripped in Remote Web). */
+  cliLaunchConfig?: CliBotLaunchConfigSnapshot | null
   /** Optional explicit model override stored on this bot; null means app default. */
   model: AiModelRef | null
   /** Resolved usable model for display, or null when no model is configured. */
@@ -1733,6 +1939,8 @@ export interface BotListInfo {
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
+  /** Available CLI harnesses for CLI-agent-backed bots (v1: Antigravity CLI). */
+  cliHarnesses?: BotCliHarnessInfo[]
   /** Present when `bots.sqlite` entered degraded mode and writes are disabled. */
   degraded?: BotsDatabaseDegradedInfo | null
 }
@@ -2196,6 +2404,14 @@ export interface CreateBotInput {
   name: string
   about: string
   parentBotId?: string | null
+  /** Implementation backend (`'pi'` default or `'cli-agent'`). */
+  backend?: BotBackendKind
+  /** CLI harness ID when `backend === 'cli-agent'` (v1: `'antigravity'`). */
+  harnessId?: string | null
+  /** Optional CLI model string when `backend === 'cli-agent'`. */
+  cliModel?: string | null
+  /** Optional CLI reasoning effort when `backend === 'cli-agent'`. */
+  cliReasoningEffort?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
@@ -2210,6 +2426,14 @@ export interface CreateBotInput {
 export interface UpdateBotInput {
   name?: string
   about?: string
+  /** Fixed at creation in v1; passing a different backend is rejected. */
+  backend?: BotBackendKind
+  /** Fixed at creation in v1; passing a different harness is rejected. */
+  harnessId?: string | null
+  /** Editable CLI model override for CLI-backed bots (`null`/empty = harness default). */
+  cliModel?: string | null
+  /** Editable CLI reasoning effort for CLI-backed bots (`null`/empty = omitted). */
+  cliReasoningEffort?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
@@ -2305,6 +2529,10 @@ export interface BotAgentsMdData {
   parentBotName?: string | null
   section?: string | null
   maxSubBotDepth?: number
+  backend?: BotBackendKind
+  cliHarnessId?: BotCliHarnessId | null
+  cliModel?: string | null
+  cliReasoningEffort?: string | null
   model?: AiModelRef | null
   rules?: readonly BotPromptRule[]
   skills?: readonly BotPromptSkill[]
@@ -2319,6 +2547,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const created = new Date(bot.createdAt).toISOString().slice(0, 10)
   const parentId = bot.parentBotId?.trim() || ''
   const section = normalizeSectionNameForAgentsMd(bot.section)
+  const isCliBot = bot.backend === 'cli-agent'
   const lines = ['---', `id: ${formatYamlScalar(bot.id)}`, `name: ${formatYamlScalar(bot.name.trim())}`, `created: ${created}`]
   if (parentId) {
     lines.push(`parent: ${formatYamlScalar(parentId)}`)
@@ -2326,7 +2555,18 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   if (section) {
     lines.push(`section: ${formatYamlScalar(section)}`)
   }
-  if (bot.model && bot.model.provider.trim() && bot.model.id.trim()) {
+  if (isCliBot) {
+    lines.push(`backend: ${formatYamlScalar('cli-agent')}`)
+    if (bot.cliHarnessId) {
+      lines.push(`harness: ${formatYamlScalar(bot.cliHarnessId)}`)
+    }
+    if (bot.cliModel?.trim()) {
+      lines.push(`cliModel: ${formatYamlScalar(bot.cliModel.trim())}`)
+    }
+    if (bot.cliReasoningEffort?.trim()) {
+      lines.push(`cliReasoningEffort: ${formatYamlScalar(bot.cliReasoningEffort.trim())}`)
+    }
+  } else if (bot.model && bot.model.provider.trim() && bot.model.id.trim()) {
     lines.push(`model: { provider: ${formatYamlScalar(bot.model.provider.trim())}, id: ${formatYamlScalar(bot.model.id.trim())} }`)
   }
   lines.push('---')
@@ -2353,7 +2593,9 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   )
   sections.push(aboutUserLines.join('\n'))
   sections.push(
-    `## Chat history\n\nYour conversation history is stored in the \`${BOT_CHAT_HISTORY_FILENAME}\` file in your home folder.`,
+    isCliBot
+      ? `## Chat history\n\nYour mirrored conversation history is searchable via the \`bot_search_history\` and \`bot_read_message\` MCP tools.`
+      : `## Chat history\n\nYour conversation history is stored in the \`${BOT_CHAT_HISTORY_FILENAME}\` file in your home folder.`,
   )
   sections.push(
     [
@@ -2365,12 +2607,19 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     ].join('\n'),
   )
   sections.push(
-    [
-      '## Attachments',
-      '',
-      '- User-attached files are copied into your durable store (`attachments/` in your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
-      '- Document text is never auto-inlined unless it is a small plain-text file; read attachments on demand.',
-    ].join('\n'),
+    isCliBot
+      ? [
+          '## Attachments',
+          '',
+          '- Attached files (including video, audio, images, and documents) are stored under `attachments/` in your home folder and listed in an `<attachments-manifest>` block with each attachment’s `id`, kind, MIME type, size, and `storedPath`.',
+          '- Inspect attached files directly at their `storedPath` using your native file/multimodal capabilities, or use `bot_read_attachment` for metadata and extracted text.',
+        ].join('\n')
+      : [
+          '## Attachments',
+          '',
+          '- User-attached files are copied into your durable store (`attachments/` in your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
+          '- Document text is never auto-inlined unless it is a small plain-text file; read attachments on demand.',
+        ].join('\n'),
   )
   sections.push(
     parentId

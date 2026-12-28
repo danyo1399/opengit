@@ -8,12 +8,19 @@
  * - `stop_bot(botId)` — abort a live descendant run
  */
 import {
+  ANTIGRAVITY_CLI_REASONING_EFFORTS,
   areBotsInSameChannel,
+  BOT_BACKEND_KINDS,
   botNameError,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   resolveBotChannelId,
+  SUPPORTED_CLI_BOT_HARNESSES,
+  validateBotBackendCreateConfig,
+  type BotBackendKind,
+  type BotCliHarnessId,
 } from '../shared/bots'
-import type { AiModelRef } from '../shared/types'
+import { validReasoningEffort } from '../shared/settings'
+import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
 
 export const BOT_SUB_BOT_TOOL_NAMES: readonly string[] = [
@@ -579,6 +586,10 @@ export interface SubBotStatusSnapshot {
   name: string
   parentBotId: string | null
   depth: number
+  backend?: BotBackendKind
+  cliHarnessId?: BotCliHarnessId | null
+  cliModel?: string | null
+  cliReasoningEffort?: string | null
   state: 'running' | 'idle'
   busy: boolean
   compacting: boolean
@@ -599,6 +610,10 @@ export type CreateSubBotResult =
         parentBotId: string
         depth: number
         homeDir: string
+        backend?: BotBackendKind
+        cliHarnessId?: BotCliHarnessId | null
+        cliModel?: string | null
+        cliReasoningEffort?: string | null
         model: AiModelRef | null
       }
     }
@@ -626,7 +641,12 @@ export interface CreateSubBotToolsOptions {
     callerBotId: string
     name: string
     about: string
+    backend?: BotBackendKind
+    harnessId?: BotCliHarnessId | null
+    cliModel?: string | null
+    cliReasoningEffort?: string | null
     model?: AiModelRef | null
+    reasoningEffort?: AiReasoningEffort | null
   }) => Promise<CreateSubBotResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
   listBots: (input: { callerBotId: string; scope: ListBotsScope }) => Promise<ListSubBotsResult>
@@ -648,7 +668,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: true,
     promptSnippet: 'Create a direct sub-bot in this top-level bot’s flat channel (owner-only; sub-bots cannot create sub-bots)',
     description:
-      'Create a new direct sub-bot in this top-level bot’s flat channel, provisioning its home folder, generated AGENTS.md, channel membership, and database row. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side.',
+      'Create a new direct sub-bot in this top-level bot’s flat channel, provisioning its home folder, generated AGENTS.md, channel membership, and database row. Defaults to the Pi SDK backend (`backend: "pi"`). Pass `backend: "cli-agent"` with `harnessId: "antigravity"` (plus optional CLI `model` and `reasoningEffort`) to create an Antigravity CLI-backed sub-bot with native multimodal/browser capabilities. Channels are flat (owner + direct sub-bots only): only top-level bots may call create_bot; sub-bots are rejected server-side.',
     parameters: {
       type: 'object',
       properties: {
@@ -660,8 +680,19 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           type: 'string',
           description: 'About description of the new child bot’s role, expertise, and behavior (Markdown).',
         },
+        backend: {
+          type: 'string',
+          enum: [...BOT_BACKEND_KINDS],
+          description: 'Implementation backend: "pi" (default) or "cli-agent".',
+        },
+        harnessId: {
+          type: 'string',
+          enum: [...SUPPORTED_CLI_BOT_HARNESSES],
+          description: 'Required when backend is "cli-agent". Supported v1 harness: "antigravity".',
+        },
         model: {
-          description: 'Optional model override as { provider, id } or a string like "provider/id" or "id".',
+          description:
+            'Optional model override. For Pi bots: { provider, id } or "provider/id" / "id". For CLI-agent bots: CLI model string passed via --model (e.g. "gemini-2.5-pro").',
           oneOf: [
             { type: 'string' },
             {
@@ -674,6 +705,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
               additionalProperties: false,
             },
           ],
+        },
+        reasoningEffort: {
+          type: 'string',
+          description: `Optional reasoning/thinking effort. For Antigravity CLI bots: ${ANTIGRAVITY_CLI_REASONING_EFFORTS.join(' | ')}.`,
         },
       },
       required: ['name', 'about'],
@@ -697,16 +732,63 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         return { text: 'Invalid "about" argument: expected a string.', details: { created: false, code: 'invalid_args' }, isError: true }
       }
       const about = typeof params.about === 'string' ? params.about : ''
-      const parsedModel = parseCreateBotModelArg(params.model)
-      if (!parsedModel.ok) {
-        return { text: parsedModel.reason, details: { created: false, code: 'invalid_args' }, isError: true }
+
+      const rawBackend = params.backend === undefined || params.backend === null || params.backend === '' ? 'pi' : params.backend
+      const isCli = rawBackend === 'cli-agent'
+
+      if (isCli && params.model !== undefined && params.model !== null && typeof params.model !== 'string') {
+        return {
+          text: 'For CLI-backed bots, "model" must be a CLI model string (e.g. "gemini-2.5-pro"), not a { provider, id } object.',
+          details: { created: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const backendCheck = validateBotBackendCreateConfig({
+        backend: rawBackend,
+        harnessId: params.harnessId,
+        cliModel: isCli ? params.model : undefined,
+        cliReasoningEffort: isCli ? params.reasoningEffort : undefined,
+      })
+      if (!backendCheck.ok) {
+        return {
+          text: backendCheck.error,
+          details: { created: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      let piModel: AiModelRef | null = null
+      let piReasoningEffort: AiReasoningEffort | null = null
+      if (backendCheck.backend === 'pi') {
+        const parsedModel = parseCreateBotModelArg(params.model)
+        if (!parsedModel.ok) {
+          return { text: parsedModel.reason, details: { created: false, code: 'invalid_args' }, isError: true }
+        }
+        piModel = parsedModel.model
+        if (params.reasoningEffort !== undefined && params.reasoningEffort !== null && params.reasoningEffort !== '') {
+          const valid = validReasoningEffort(params.reasoningEffort)
+          if (!valid) {
+            return {
+              text: `Invalid reasoningEffort "${String(params.reasoningEffort)}" for Pi bot.`,
+              details: { created: false, code: 'invalid_args' },
+              isError: true,
+            }
+          }
+          piReasoningEffort = valid
+        }
       }
 
       const result = await options.createSubBot({
         callerBotId: ctx.botId,
         name,
         about,
-        model: parsedModel.model,
+        backend: backendCheck.backend,
+        harnessId: backendCheck.cliHarnessId,
+        cliModel: backendCheck.cliModel,
+        cliReasoningEffort: backendCheck.cliReasoningEffort,
+        model: piModel,
+        reasoningEffort: piReasoningEffort,
       })
       if (!result.ok) {
         return {
@@ -716,8 +798,13 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         }
       }
 
+      const backendNote =
+        result.bot.backend === 'cli-agent'
+          ? `, backend: cli-agent (${result.bot.cliHarnessId}${result.bot.cliModel ? `, model: ${result.bot.cliModel}` : ''}${result.bot.cliReasoningEffort ? `, effort: ${result.bot.cliReasoningEffort}` : ''})`
+          : ''
+
       return {
-        text: `Created child sub-bot "${result.bot.name}" (id: ${result.bot.id}, parent: ${result.bot.parentBotId}, depth: ${result.bot.depth}, home: ${result.bot.homeDir}).`,
+        text: `Created child sub-bot "${result.bot.name}" (id: ${result.bot.id}, parent: ${result.bot.parentBotId}, depth: ${result.bot.depth}${backendNote}, home: ${result.bot.homeDir}).`,
         activityDetail: `${result.bot.name} (${result.bot.id})`,
         details: { created: true, bot: result.bot },
       }
