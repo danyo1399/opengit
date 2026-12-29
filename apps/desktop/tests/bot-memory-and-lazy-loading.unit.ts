@@ -628,7 +628,7 @@ describe('Slim BotDetail, on-demand tool outputs, lazy Remote Web endpoints & CS
     expect(detail.rules).toBeUndefined()
     expect(detail.pins).toBeUndefined()
     expect(detail.routines).toBeUndefined()
-    expect(detail.counts).toEqual({ attachments: 2, knowledge: 2, pins: 1, routines: 1 })
+    expect(detail.counts).toEqual({ attachments: 2, knowledge: 2, pins: 1, routines: 1, activeTasks: 0 })
     expect(detail.latestPin?.messageId).toBe(msgAssistantId)
     expect(detail.referencedPins?.map((p) => p.messageId)).toEqual([msgAssistantId])
     // Only page-referenced live attachments are included (liveAttId), NOT unusedAttId or deletedAttId!
@@ -700,7 +700,7 @@ describe('Slim BotDetail, on-demand tool outputs, lazy Remote Web endpoints & CS
     expect(rwDetail.knowledge).toBeUndefined()
     expect(rwDetail.pins).toBeUndefined()
     expect(rwDetail.routines).toBeUndefined()
-    expect(rwDetail.counts).toEqual({ attachments: 2, knowledge: 2, pins: 1, routines: 1 })
+    expect(rwDetail.counts).toEqual({ attachments: 2, knowledge: 2, pins: 1, routines: 1, activeTasks: 0 })
     expect(rwDetailText).toContain(`/api/bots/${bot.id}/attachments/${liveAttId}/content?thumbnail=1`)
 
     // GET /api/bots/:id/attachments/:attId/content?thumbnail=1 streams a thumbnail image.
@@ -1340,7 +1340,7 @@ describe('Stress & performance guardrails across 1,000 / 5,000 / 10,000 message 
       expect(detail.rules).toBeUndefined()
       expect(detail.pins).toBeUndefined()
       expect(detail.routines).toBeUndefined()
-      expect(detail.counts).toEqual({ attachments: 60, knowledge: 50, pins: 10, routines: 10 })
+      expect(detail.counts).toEqual({ attachments: 60, knowledge: 50, pins: 10, routines: 10, activeTasks: 0 })
       expect(detail.transcriptPage?.hasMore).toBe(true)
 
       const detailJson = JSON.stringify(detail)
