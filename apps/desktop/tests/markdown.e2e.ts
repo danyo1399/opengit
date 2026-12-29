@@ -135,6 +135,31 @@ describe('Markdown preview', () => {
     await expect.poll(() => page.getByTestId('markdown-view').getByRole('heading', { level: 1 }).innerText()).toBe('Demo')
   })
 
+  test('opens https links via left-click and right-click Open link in browser without navigating the app window', async () => {
+    const fixture = await project()
+    const { page, userDataDir } = await open(fixture)
+    await showFile(page, 'README.md')
+    const view = page.getByTestId('markdown-view')
+    await view.waitFor()
+
+    const openedLinksPath = path.join(userDataDir, 'opened-links.txt')
+    const initialUrl = page.url()
+    const web = view.getByRole('link', { name: 'the web' })
+
+    await web.click()
+    await expect.poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => '')).toBe('https://example.com/web\n')
+    expect(page.url()).toBe(initialUrl)
+    expect(await page.locator('.og-toast--error').count()).toBe(0)
+
+    await web.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open link in browser' }).click()
+    await expect
+      .poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => ''))
+      .toBe('https://example.com/web\nhttps://example.com/web\n')
+    expect(page.url()).toBe(initialUrl)
+    expect(await page.locator('.og-toast--error').count()).toBe(0)
+  })
+
   test('an image that is missing is said to be, rather than shown broken', async () => {
     const fixture = await project()
     await fixture.write('docs/picture.md', '# With a picture\n\n![A logo](img/logo.png)\n')

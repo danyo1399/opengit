@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, Check, ExternalLink, GitBranch, Link2, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
 import type { IssueDetails, IssueEditOptions, UpdateIssueInput } from '@shared/types'
-import { api, errorMessage } from '@renderer/api/client'
+import { errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { AssigneeAvatar, AssigneePicker, LabelPicker, ProviderIcon } from '@renderer/components/issues/IssueEditControls'
 import { triageIssueWithAgent } from '@renderer/state/actions/agents'
@@ -28,6 +28,7 @@ import { toast, useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { relativeTime } from '@renderer/util/format'
 import {
   ISSUE_REFRESH_FOCUS_STALE_MS,
@@ -388,7 +389,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
             <IconButton
               icon={ExternalLink}
               label={`Open on ${source?.on ?? 'the service'}`}
-              onClick={() => void api.app.openExternal(issue.url)}
+              onClick={() => void openExternalUrl(issue.url, 'Could not open in browser')}
             />
           </>
         )

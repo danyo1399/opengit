@@ -36,6 +36,7 @@ import { prompt } from '@renderer/ui/prompt'
 import { confirm } from '@renderer/ui/confirm'
 import { baseName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { samePath } from '@renderer/util/paths'
 import { refreshStoresForRepo } from '@renderer/state/actions/branch'
 import { copyText } from '@renderer/state/actions/repository'
@@ -1520,7 +1521,7 @@ function GitHubSection() {
       {hasBrowserOAuth && (
         <p className="og-muted">
           GitHub organizations with OAuth App access restrictions hide their private repositories from browser sign-ins until an org admin approves opengit under{' '}
-          <button type="button" className="og-link" onClick={() => void api.app.openExternal('https://github.com/settings/applications')}>
+          <button type="button" className="og-link" onClick={() => void openExternalUrl('https://github.com/settings/applications', 'Could not open GitHub')}>
             Authorized OAuth Apps on GitHub
           </button>
           . Otherwise, use <strong>Sign in with a token…</strong> below.
@@ -1535,7 +1536,7 @@ function GitHubSection() {
             <p className="og-pref__device-code">{device.userCode}</p>
           </div>
           <div className="og-pref__toolbar">
-            <Button onClick={() => void api.app.openExternal(device.verificationUri)}>Open GitHub again</Button>
+            <Button onClick={() => void openExternalUrl(device.verificationUri, 'Could not open GitHub')}>Open GitHub again</Button>
             <Button onClick={() => void api.github.cancelDeviceSignIn()}>Cancel</Button>
           </div>
         </Group>
@@ -1690,7 +1691,7 @@ function AzureDevOpsSection() {
             <p className="og-pref__device-code">{device.userCode}</p>
           </div>
           <div className="og-pref__toolbar">
-            <Button onClick={() => void api.app.openExternal(device.verificationUri)}>Open Microsoft again</Button>
+            <Button onClick={() => void openExternalUrl(device.verificationUri, 'Could not open Microsoft')}>Open Microsoft again</Button>
             <Button onClick={() => void api.azure.cancelDeviceSignIn()}>Cancel</Button>
           </div>
         </Group>

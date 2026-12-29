@@ -31,6 +31,7 @@ import { collectSystemInfo, detectInstallKind } from './systemInfo'
 import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
 import { formatDocument } from './formatter'
+import { openExternalUrl } from './externalLinks'
 import { currentSender } from './rpc'
 
 const MAX_RECENT_REPOS = 30
@@ -70,11 +71,6 @@ let savingRecents: Promise<void> = Promise.resolve()
 let savingOpenTabs: Promise<void> = Promise.resolve()
 /** The saved agent sessions still being written down. */
 let savingAgentSessions: Promise<void> = Promise.resolve()
-
-function assertWebUrl(url: string): void {
-  const protocol = new URL(url).protocol
-  if (!/^https?:$/.test(protocol)) throw new Error(`Refusing to open a link with protocol "${protocol}"`)
-}
 
 async function exists(target: string): Promise<boolean> {
   return fs.access(target).then(() => true).catch(() => false)
@@ -308,10 +304,7 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     async openExternal(url): Promise<void> {
-      assertWebUrl(url)
-      // Under test, what would be opened is written down instead: no page is opened on the machine the tests run on.
-      if (process.env.OPENGIT_OPENED_LINKS) return void (await fs.appendFile(process.env.OPENGIT_OPENED_LINKS, url + '\n'))
-      await shell.openExternal(url)
+      await openExternalUrl(url)
     },
 
     openTerminal: async (repoPath, terminalId, options) => {

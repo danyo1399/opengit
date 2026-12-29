@@ -11,6 +11,7 @@ import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { fullDateTime, relativeTime, shortSha } from '@renderer/util/format'
 import { eventLabel, runDuration, runStateOf, stepDuration, workflowRunLabel } from '@renderer/util/workflowRuns'
 import { ViewFrame } from './RepoView'
@@ -98,7 +99,7 @@ export function WorkflowRunView({ runId, initialRun }: { runId: number; initialR
               </Button>
             )}
             <IconButton icon={Link2} label="Copy link" onClick={() => void copyText(run.url, 'Link')} />
-            <IconButton icon={ExternalLink} label="Open on GitHub" onClick={() => void api.app.openExternal(run.url)} />
+            <IconButton icon={ExternalLink} label="Open on GitHub" onClick={() => void openExternalUrl(run.url, 'Could not open on GitHub')} />
           </>
         )
       }
@@ -228,7 +229,7 @@ export function WorkflowRunView({ runId, initialRun }: { runId: number; initialR
                           icon={ExternalLink}
                           label={`Open ${job.name} on GitHub`}
                           size="sm"
-                          onClick={() => void api.app.openExternal(job.url)}
+                          onClick={() => void openExternalUrl(job.url, 'Could not open on GitHub')}
                         />
                       )}
                     </div>

@@ -5,9 +5,10 @@
 import type { MenuItem } from '@renderer/state/uiStore'
 import { dirName } from '@renderer/util/format'
 import { joinPath, normalisePath } from '@renderer/util/paths'
+import { isAllowedExternalUrl } from '@shared/externalLinks'
 
-const SAFE_DEFAULT_PROTOCOL = /^(https?|ircs?|mailto|xmpp)$/i
-const SAFE_LINK_PROTOCOL = /^(https?|ircs?|mailto|xmpp|file)$/i
+const SAFE_WEB_PROTOCOL = /^https?$/i
+const SAFE_LINK_PROTOCOL = /^(https?|file)$/i
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i
 const WINDOWS_DRIVE_PATH = /^[a-z]:[\\/]/i
 
@@ -84,11 +85,13 @@ export function parseFileUrl(url: string): string | null {
 }
 
 /**
- * Custom `urlTransform` for `ReactMarkdown`: preserves `file://` links alongside
- * safe web/messaging protocols (`http`, `https`, `mailto`, `irc`, `ircs`, `xmpp`)
- * and relative URLs, while rejecting unsafe schemes (`javascript:`, `data:`, `vbscript:`, etc.).
+ * Custom `urlTransform` for `ReactMarkdown`: preserves local `file://` links alongside
+ * allowed external web protocols (`http`, `https`) and relative URLs, while rejecting
+ * unsafe or unsupported schemes (`javascript:`, `data:`, `vbscript:`, `mailto:`, `irc:`,
+ * `xmpp:`, etc.) and control-character-bearing URLs so links stay aligned with the
+ * main-process external-link allowlist.
  *
- * Non-`href` attributes (such as `<img src>`) keep the stricter default protocol
+ * Non-`href` attributes (such as `<img src>`) keep the stricter web-only protocol
  * allowlist so `file:` is never permitted as an image source.
  */
 export function markdownUrlTransform(value: string, key?: string): string {
@@ -107,20 +110,20 @@ export function markdownUrlTransform(value: string, key?: string): string {
   }
 
   const protocol = value.slice(0, colon)
-  const allow = key === undefined || key === 'href' ? SAFE_LINK_PROTOCOL : SAFE_DEFAULT_PROTOCOL
+  const allow = key === undefined || key === 'href' ? SAFE_LINK_PROTOCOL : SAFE_WEB_PROTOCOL
   if (!allow.test(protocol)) return ''
 
   if (/^file$/i.test(protocol)) {
     return parseFileUrl(value) !== null ? value : ''
   }
 
-  return value
+  return isAllowedExternalUrl(value) ? value : ''
 }
 
 /**
- * Resolve a Markdown link `href` into a typed target: an external URL, a local
+ * Resolve a Markdown link `href` into a typed target: an external `http(s)` URL, a local
  * `file://` URL with its decoded filesystem path, a repository-relative file,
- * or `null` if empty, fragment-only, invalid, or using an unsafe scheme.
+ * or `null` if empty, fragment-only, invalid, or using an unsafe/unsupported scheme.
  */
 export function resolveMarkdownLink(
   href: string | undefined,
@@ -137,7 +140,7 @@ export function resolveMarkdownLink(
       const localPath = parseFileUrl(trimmed)
       return localPath ? { kind: 'file-url', url: trimmed, localPath } : null
     }
-    if (SAFE_DEFAULT_PROTOCOL.test(protocol)) {
+    if (SAFE_WEB_PROTOCOL.test(protocol) && isAllowedExternalUrl(trimmed)) {
       return { kind: 'external', url: trimmed }
     }
     return null
@@ -170,7 +173,7 @@ export function resolveMarkdownImage(
   const trimmed = src.trim()
   if (!trimmed) return null
   if (HAS_SCHEME.test(trimmed) && !WINDOWS_DRIVE_PATH.test(trimmed)) {
-    return /^https?:/i.test(trimmed) ? { url: trimmed, local: false } : null
+    return isAllowedExternalUrl(trimmed) ? { url: trimmed, local: false } : null
   }
   const clean = trimmed.split(/[?#]/)[0]
   if (clean === '') return null
@@ -207,10 +210,9 @@ export function buildMarkdownLinkContextMenuItems(
   actions: MarkdownLinkContextMenuActions,
 ): MenuItem[] {
   if (target.kind === 'external') {
-    const openLabel = /^https?:/i.test(target.url) ? 'Open link in browser' : 'Open link'
     return [
       {
-        label: openLabel,
+        label: 'Open link in browser',
         onSelect: () => {
           void openMarkdownLink(target, actions)
         },

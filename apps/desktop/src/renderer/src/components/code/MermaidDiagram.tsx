@@ -4,10 +4,12 @@
  */
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { AlertTriangle, Check, Code2, Copy, Eye } from 'lucide-react'
-import { api, errorMessage } from '@renderer/api/client'
+import { isAllowedExternalUrl } from '@shared/externalLinks'
+import { errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { getCachedMermaidSvg, renderMermaidDiagram } from '@renderer/util/mermaidRender'
 
 interface MermaidDiagramProps {
@@ -100,8 +102,8 @@ export function MermaidDiagram({ code, renderSource }: MermaidDiagramProps) {
       anchor.getAttribute('xlink:href') ??
       anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
     const trimmed = href?.trim()
-    if (trimmed && /^https?:/i.test(trimmed)) {
-      void api.app.openExternal(trimmed)
+    if (trimmed && isAllowedExternalUrl(trimmed)) {
+      void openExternalUrl(trimmed)
     }
   }
 

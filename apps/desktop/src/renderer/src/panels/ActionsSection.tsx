@@ -9,6 +9,7 @@ import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import { SidePreview } from '@renderer/ui/SidePreview'
 import { TooltipContent } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { compactRelativeTime, shortSha } from '@renderer/util/format'
 import { runDuration, runStateOf, workflowRunLabel, workflowRunTooltip } from '@renderer/util/workflowRuns'
 
@@ -150,7 +151,7 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
 
   const menu = (run: WorkflowRun): MenuItem[] => [
     { label: 'Open details', onSelect: () => openRun(run) },
-    { label: 'Open on GitHub', onSelect: () => void api.app.openExternal(run.url) },
+    { label: 'Open on GitHub', onSelect: () => void openExternalUrl(run.url, 'Could not open on GitHub') },
     ...(run.sha ? [{ label: `Show commit ${shortSha(run.sha)}`, onSelect: () => store.getState().showCommit(run.sha) }] : []),
     { label: 'Copy link', onSelect: () => void copyText(run.url, 'Link') },
   ]

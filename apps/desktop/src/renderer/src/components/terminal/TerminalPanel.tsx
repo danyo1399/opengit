@@ -20,8 +20,8 @@ import { isWorktreeTerminal, useRepo, useRepoStore, type TerminalTab } from '@re
 import { openMenuAt, useUi } from '@renderer/state/uiStore'
 import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { baseName } from '@renderer/util/format'
-import { log } from '@renderer/util/log'
 import { platform } from '@renderer/util/platform'
 import { buildPromptsSubmenu } from '@renderer/util/promptMenu'
 import { keptTerminal, takeBufferedTerminalOutput, type KeptTerminal } from './keptTerminals'
@@ -109,7 +109,7 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
   const links = createTerminalLinks({
     hasSelection: () => terminal.hasSelection(),
     openExternal: (url) => {
-      void api.app.openExternal(url).catch((error) => log.warn('terminal', 'failed to open link', { url, error }))
+      void openExternalUrl(url)
     },
     showTooltip: (tooltip) => useUi.getState().showTooltip(tooltip),
     getTooltip: () => useUi.getState().tooltip,

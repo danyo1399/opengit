@@ -57,6 +57,7 @@ import {
   type MarkdownLinkContextMenuActions,
 } from '../src/renderer/src/util/markdownLinks'
 import { createMarkdownLinkActions, openMarkdownLinkContextMenu } from '../src/renderer/src/util/markdownLinkActions'
+import { openExternalUrl } from '../src/renderer/src/util/externalLinks'
 
 const { MarkdownView, MARKDOWN_COMPONENTS } = await import('@renderer/components/code/MarkdownView')
 
@@ -120,13 +121,9 @@ describe('parseFileUrl', () => {
 })
 
 describe('markdownUrlTransform', () => {
-  it('preserves file:// URLs alongside safe web/messaging protocols and relative paths', () => {
+  it('preserves file:// URLs alongside allowed http(s) protocols and relative paths', () => {
     expect(markdownUrlTransform('https://example.com/docs?a=1#top', 'href')).toBe('https://example.com/docs?a=1#top')
     expect(markdownUrlTransform('http://localhost:3000', 'href')).toBe('http://localhost:3000')
-    expect(markdownUrlTransform('mailto:dev@example.com', 'href')).toBe('mailto:dev@example.com')
-    expect(markdownUrlTransform('irc://irc.example.com/room', 'href')).toBe('irc://irc.example.com/room')
-    expect(markdownUrlTransform('ircs://irc.example.com/room', 'href')).toBe('ircs://irc.example.com/room')
-    expect(markdownUrlTransform('xmpp:user@example.com', 'href')).toBe('xmpp:user@example.com')
     expect(markdownUrlTransform('file:///Users/alice/My%20Report.html#L5', 'href')).toBe(
       'file:///Users/alice/My%20Report.html#L5',
     )
@@ -136,7 +133,7 @@ describe('markdownUrlTransform', () => {
     expect(markdownUrlTransform('#heading:1', 'href')).toBe('#heading:1')
   })
 
-  it('strips unsafe schemes, malformed file: URLs, and file: image sources', () => {
+  it('strips unsafe and unsupported schemes, control chars, malformed file: URLs, and file: image sources', () => {
     const unsafe = [
       'javascript:alert(1)',
       'JAVASCRIPT:alert(1)',
@@ -148,6 +145,12 @@ describe('markdownUrlTransform', () => {
       'vbscript:msgbox(1)',
       'blob:https://example.com/1234',
       'about:blank',
+      'mailto:dev@example.com',
+      'irc://irc.example.com/room',
+      'ircs://irc.example.com/room',
+      'xmpp:user@example.com',
+      'https://example.com/bad\nline',
+      'https://example.com/bad\0nul',
       'file://',
       'file:relative.txt',
       'file://evil.example/share/doc.html',
@@ -198,6 +201,10 @@ describe('resolveMarkdownLink & resolveMarkdownImage', () => {
     expect(resolveMarkdownLink('javascript:alert(1)', 'README.md', '/repo')).toBeNull()
     expect(resolveMarkdownLink('data:text/html,hi', 'README.md', '/repo')).toBeNull()
     expect(resolveMarkdownLink('vbscript:foo', 'README.md', '/repo')).toBeNull()
+    expect(resolveMarkdownLink('mailto:dev@example.com', 'README.md', '/repo')).toBeNull()
+    expect(resolveMarkdownLink('irc://irc.example.com/room', 'README.md', '/repo')).toBeNull()
+    expect(resolveMarkdownLink('xmpp:user@example.com', 'README.md', '/repo')).toBeNull()
+    expect(resolveMarkdownLink('https://example.com/\nfoo', 'README.md', '/repo')).toBeNull()
     expect(resolveMarkdownLink('file://attacker.example/share/x', 'README.md', '/repo')).toBeNull()
   })
 
@@ -268,9 +275,6 @@ describe('Markdown link context menu builders & transcript composition', () => {
 
     expect(actions.openExternal).toHaveBeenCalledWith('https://example.com/docs')
     expect(actions.copyText).toHaveBeenCalledWith('https://example.com/docs', 'link URL')
-
-    const mailItems = buildMarkdownLinkContextMenuItems({ kind: 'external', url: 'mailto:dev@example.com' }, actions)
-    expect(mailItems.map((item) => item.label)).toEqual(['Open link', 'Copy link URL'])
   })
 
   it('builds Open file, Reveal in file manager, Copy link URL, and Copy path for file:// links', async () => {
@@ -537,6 +541,25 @@ describe('MarkdownView component rendering, interaction, and CSS safety', () => 
     webMenuItems.find((item) => item.label === 'Copy link URL')?.onSelect?.()
     await Promise.resolve()
     expect(writeClipboardTextMock).toHaveBeenCalledWith('https://example.com/home')
+
+    // Right-click "Open link in browser" uses the same openExternal path and surfaces failure toasts.
+    toastMock.mockClear()
+    openExternalMock.mockRejectedValueOnce(new Error('Context menu browser launch failed'))
+    webMenuItems.find((item) => item.label === 'Open link in browser')?.onSelect?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not open link', 'Context menu browser launch failed')
+  })
+
+  it('shared openExternalUrl helper opens links and reports rejections via error toast without unhandled rejections', async () => {
+    openExternalMock.mockResolvedValueOnce(undefined)
+    await expect(openExternalUrl('https://github.com/danyo1399/opengit')).resolves.toBe(true)
+    expect(openExternalMock).toHaveBeenCalledWith('https://github.com/danyo1399/opengit')
+    expect(toastMock).not.toHaveBeenCalled()
+
+    openExternalMock.mockRejectedValueOnce(new Error('No browser configured'))
+    await expect(openExternalUrl('https://github.com/danyo1399/opengit', 'Could not open on GitHub')).resolves.toBe(false)
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not open on GitHub', 'No browser configured')
   })
 
   it('scopes interactive Markdown link styling to .og-markdown a[href] only', () => {

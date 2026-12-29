@@ -19,6 +19,7 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { confirm } from '@renderer/ui/confirm'
 import { EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { relativeTime } from '@renderer/util/format'
 import { stableSnapshot } from '@renderer/util/issues'
 import { pullRequestRefreshInterval, pullRequestSummaryChanged, reviewerStates, shouldRefreshOnFocus } from '@renderer/util/pullRequests'
@@ -268,7 +269,7 @@ export function PullRequestView({ number }: { number: number }) {
               Check out
             </Button>
             <IconButton icon={Link2} label="Copy link" onClick={() => void copyText(pullRequest.url, 'Link')} />
-            <IconButton icon={ExternalLink} label="Open on GitHub" onClick={() => void api.app.openExternal(pullRequest.url)} />
+            <IconButton icon={ExternalLink} label="Open on GitHub" onClick={() => void openExternalUrl(pullRequest.url, 'Could not open on GitHub')} />
           </>
         )
       }
@@ -342,7 +343,7 @@ export function PullRequestView({ number }: { number: number }) {
                       className="og-prview__check"
                       disabled={!check.url}
                       data-tip={check.url ? 'Open on GitHub' : undefined}
-                      onClick={() => check.url && void api.app.openExternal(check.url)}
+                      onClick={() => check.url && void openExternalUrl(check.url, 'Could not open on GitHub')}
                     >
                       <CheckIcon status={check.status} />
                       {check.name}

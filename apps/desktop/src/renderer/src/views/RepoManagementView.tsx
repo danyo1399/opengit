@@ -38,6 +38,7 @@ import {
 import type { RecentRepo, Workspace } from '@shared/types'
 import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { openRepositoryContextMenu, openRepositoryDropdown } from '@renderer/state/actions/repoContextMenu'
 import { cloneRepository, initRepository, openInEditor, openRepository } from '@renderer/state/actions/repository'
@@ -1121,7 +1122,7 @@ export function RepoManagementView() {
                 variant="outline"
                 size="sm"
                 icon={ExternalLink}
-                onClick={() => void api.app.openExternal(detailInspection.webUrl!)}
+                onClick={() => void openExternalUrl(detailInspection.webUrl!, 'Could not open in browser')}
               >
                 {`Open in ${detailInspection.forgeName ?? 'browser'}`}
               </Button>

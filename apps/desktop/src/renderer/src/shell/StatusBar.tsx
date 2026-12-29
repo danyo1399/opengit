@@ -6,7 +6,6 @@ import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { OPENGIT_GITHUB_URL } from '@shared/aboutInfo'
 import { findLiveServerRoots, ZOOM_LEVELS } from '@shared/settings'
 import type { LiveServerInfo } from '@shared/types'
-import { api, errorMessage } from '@renderer/api/client'
 import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import {
   forgetLiveServerRoot,
@@ -21,10 +20,11 @@ import { copyText } from '@renderer/state/actions/repository'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
-import { openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
+import { openDropup, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { aheadBehind } from '@renderer/util/format'
 import { platform } from '@renderer/util/platform'
 import { showAbout, showShortcuts } from './help'
@@ -122,7 +122,7 @@ export function buildLiveServerMenu({
   activeHtmlFile?: string
 }): MenuItem[] {
   const openUrl = (url: string) => {
-    void api.app.openExternal(url).catch((error: unknown) => toast('error', 'Could not open in browser', errorMessage(error)))
+    void openExternalUrl(url, 'Could not open in browser')
   }
 
   const items: MenuItem[] = []
@@ -381,7 +381,7 @@ export function StatusBar() {
         data-testid="status-github"
         onClick={(event) => {
           event.preventDefault()
-          void api.app.openExternal(OPENGIT_GITHUB_URL)
+          void openExternalUrl(OPENGIT_GITHUB_URL, 'Could not open in browser')
         }}
       >
         <GitHubMark />

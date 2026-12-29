@@ -5,10 +5,10 @@ import { api, errorMessage } from '@renderer/api/client'
 import { copyText } from '@renderer/state/actions/repository'
 import { liveServerForInstance, openPathInDefaultApp, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
 import { useApp } from '@renderer/state/appStore'
-import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { shortSha } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
 import { buildPreviewUrl, HTML_IFRAME_SANDBOX } from './htmlUtils'
@@ -123,9 +123,7 @@ export function HtmlView({ repoPath, path, rev, source, revision = 0 }: HtmlView
   const handleOpenInBrowser = () => {
     if (liveServer) {
       const targetUrl = buildPreviewUrl(liveServer.url, path)
-      void api.app.openExternal(targetUrl).catch((error: unknown) => {
-        toast('error', 'Could not open in browser', errorMessage(error))
-      })
+      void openExternalUrl(targetUrl, 'Could not open in browser')
       return
     }
     void openPathInDefaultApp(joinPath(repoPath, path))

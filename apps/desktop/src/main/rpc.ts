@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { BrowserWindow, ipcMain, type WebContents } from 'electron'
 import { METHOD_LABELS, MUTATING_METHODS } from '../shared/api'
 import { describeCall, describeCallError, type ActivityScope } from '../shared/activity'
+import { sanitizeExternalUrlForLog } from '../shared/externalLinks'
 import { isExtendedActivityLog, recordActivity, recordActivityError } from './activity'
 import type { OpenGitApi } from '../shared/api'
 import { serializeError, type IpcError, type IpcResult } from '../shared/ipc'
@@ -38,6 +39,14 @@ export function currentSender(): WebContents | null {
 
 /** A call that takes longer than this is logged as slow. */
 const SLOW_MS = 5000
+
+/** Sanitize sensitive IPC arguments before writing them to diagnostic debug/warn logs. */
+export function sanitizeRpcArgs(method: string, args: readonly unknown[]): unknown[] {
+  if (method === 'app.openExternal') {
+    return [sanitizeExternalUrlForLog(args[0])]
+  }
+  return [...args]
+}
 
 interface Resolved {
   target: Record<string, unknown>
@@ -146,7 +155,7 @@ export function registerApi(api: OpenGitApi, options: { onRepoMutated?: (repoPat
     }
     const started = Date.now()
     const shown = describeCall(method, args, isExtendedActivityLog())
-    if (logged && shouldLog('debug')) log.debug(`→ #${call} ${method}`, { args })
+    if (logged && shouldLog('debug')) log.debug(`→ #${call} ${method}`, { args: sanitizeRpcArgs(method, args) })
     try {
       const value = await senderStorage.run(event.sender, () => resolved.fn.apply(resolved.target, args))
       const updaterReturnedError =
@@ -176,7 +185,11 @@ export function registerApi(api: OpenGitApi, options: { onRepoMutated?: (repoPat
         error: formatFailureError(failure),
       })
       // The arguments again, so that the failure can be understood from its own line.
-      log.warn(`← #${call} ${method} failed: ${failure.message.split('\n')[0]}`, { durationMs: Date.now() - started, args: logged ? args : undefined, error })
+      log.warn(`← #${call} ${method} failed: ${failure.message.split('\n')[0]}`, {
+        durationMs: Date.now() - started,
+        args: logged ? sanitizeRpcArgs(method, args) : undefined,
+        error,
+      })
       return { ok: false, error: failure }
     } finally {
       if (repoPath) {

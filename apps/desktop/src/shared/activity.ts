@@ -3,6 +3,7 @@
  * the line of detail under it. Pure, so that it can be checked on its own.
  */
 import { METHOD_LABELS, MUTATING_METHODS } from './api'
+import { formatSanitizedExternalUrl } from './externalLinks'
 
 export type ActivityScope = 'application' | 'repository' | 'bot'
 
@@ -302,6 +303,9 @@ export function describeCallError(method: string, args: readonly unknown[]): { s
   }
   if (NO_DETAIL_METHODS.has(method)) {
     return { scope: 'application', label: `${service}: ${words(name)}`, detail: '' }
+  }
+  if (method === 'app.openExternal') {
+    return { scope: 'application', label: `${service}: ${words(name)}`, detail: formatSanitizedExternalUrl(args[0]) }
   }
   const detail = PATH_FIRST_ARG_METHODS.has(method) ? nameOf(args[0]) : named(args, 0)
   return { scope: 'application', label: `${service}: ${words(name)}`, detail }

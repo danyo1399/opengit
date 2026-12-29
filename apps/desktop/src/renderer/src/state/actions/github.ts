@@ -23,6 +23,7 @@ import { checkout, createBranch, currentBranch } from './branch'
 import { push, pushBranch } from './remote'
 import { useApp } from '@renderer/state/appStore'
 import { repositoryName } from '@renderer/util/paths'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 import { listOf } from '@renderer/util/pullRequests'
 import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { cloneUrlOf, savedCloneProtocol, type CloneProtocol } from '@renderer/util/repositories'
@@ -30,7 +31,7 @@ import type { GitHubOwner, GitHubRepository } from '@shared/types'
 
 /** Open a page of the repository on GitHub in the browser. */
 export function openOnGitHub(url: string): void {
-  void api.app.openExternal(url)
+  void openExternalUrl(url, 'Could not open on GitHub')
 }
 
 /** Open a pull request or merge request: in-app on GitHub, or in the browser on other forges. */

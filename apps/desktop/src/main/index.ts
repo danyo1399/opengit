@@ -1,4 +1,4 @@
-import { app, BrowserWindow, protocol, shell } from 'electron'
+import { app, BrowserWindow, protocol } from 'electron'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { BOT_MEDIA_PROTOCOL } from '../shared/bots'
@@ -13,6 +13,7 @@ import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
 import { appId, appName } from './appIdentity'
 import { attachEditableContextMenu } from './contextMenu'
+import { openExternalUrl } from './externalLinks'
 
 const log = logger('app')
 
@@ -133,7 +134,9 @@ function createWindow(backgroundColor: string, initialZoom: number): BrowserWind
   window.on('page-title-updated', (event) => event.preventDefault())
   // Links open in the browser; the app never opens a second window by itself.
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) void shell.openExternal(url)
+    void openExternalUrl(url).catch(() => {
+      // Rejection details are logged (sanitized) by openExternalUrl.
+    })
     return { action: 'deny' }
   })
   // Keep top-level navigation strictly on opengit itself so embedded previews cannot navigate the app window away.

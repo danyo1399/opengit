@@ -3020,4 +3020,94 @@ describe('agent chat', () => {
     expect(await page.getByTestId('chat-tool-call').textContent()).toBe(silentCommand)
     expect(await page.getByTestId('chat-tool-output').textContent()).toContain('(no output)')
   })
+
+  test('opens https links in Agent Chat via external opener and context menu while keeping file://, repo-relative, and unsafe links intact', async () => {
+    const issueUrl = 'https://github.com/danyo1399/opengit/issues/202'
+    const autoUrl = 'https://example.com/agent-autolink?ref=chat#section'
+    const replyMarkdown = [
+      `Check [OpenGit Issue #202](${issueUrl}) and ${autoUrl}.`,
+      '',
+      'Local [Report](file:///tmp/agent-report%201.html#L12) and repo [Guide](docs/guide.md).',
+      '',
+      'Inert [Blocked XSS](javascript:alert(1)) and [Unsupported Mail](mailto:dev@example.com).',
+    ].join('\n')
+
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit(replyMarkdown)
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      await f.write('docs/guide.md', '# Guide\n\nRepo guide content.\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir, mockClipboard: true })
+    const { page, userDataDir } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Share the links')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const assistant = page.getByTestId('chat-assistant').first()
+    await assistant.getByRole('link', { name: 'OpenGit Issue #202' }).waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const openedLinksPath = path.join(userDataDir, 'opened-links.txt')
+    const openedPathsPath = path.join(userDataDir, 'opened-paths.txt')
+    const initialUrl = page.url()
+
+    // 1. Left-click markdown https:// link -> exact URL recorded, app stays on same URL, no error toast.
+    await assistant.getByRole('link', { name: 'OpenGit Issue #202' }).click()
+    await expect
+      .poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => ''))
+      .toBe(`${issueUrl}\n`)
+    expect(page.url()).toBe(initialUrl)
+    expect(await page.locator('.og-toast--error').count()).toBe(0)
+
+    // 2. Left-click autolink https:// URL -> appended cleanly without navigating in-app.
+    await assistant.getByRole('link', { name: autoUrl }).click()
+    await expect
+      .poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => ''))
+      .toBe(`${issueUrl}\n${autoUrl}\n`)
+    expect(page.url()).toBe(initialUrl)
+    expect(await page.locator('.og-toast--error').count()).toBe(0)
+
+    // 3. Right-click https:// link -> Open link in browser uses the same robust path; Copy link URL copies URL.
+    await assistant.getByRole('link', { name: 'OpenGit Issue #202' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open link in browser' }).waitFor()
+    expect(await page.getByRole('menuitem', { name: 'Copy link URL' }).count()).toBe(1)
+    expect(await page.getByRole('menuitem', { name: 'Copy message' }).count()).toBe(1)
+    await page.getByRole('menuitem', { name: 'Open link in browser' }).click()
+    await expect
+      .poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => ''))
+      .toBe(`${issueUrl}\n${autoUrl}\n${issueUrl}\n`)
+    expect(page.url()).toBe(initialUrl)
+    expect(await page.locator('.og-toast--error').count()).toBe(0)
+
+    await assistant.getByRole('link', { name: 'OpenGit Issue #202' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Copy link URL' }).click()
+    await expect.poll(() => readStubbedClipboard(page)).toBe(issueUrl)
+
+    // 4. Local file:// link decodes path, strips #L12, and opens via openPath.
+    await assistant.getByRole('link', { name: 'Report' }).click()
+    await expect
+      .poll(() => fs.readFile(openedPathsPath, 'utf8').catch(() => ''))
+      .toBe('/tmp/agent-report 1.html\n')
+
+    // 5. Unsafe/unsupported schemes render inert (no href).
+    expect(await assistant.locator('a', { hasText: 'Blocked XSS' }).getAttribute('href')).toBeNull()
+    expect(await assistant.locator('a', { hasText: 'Unsupported Mail' }).getAttribute('href')).toBeNull()
+
+    // 6. Repository-relative link still opens inside the app.
+    await assistant.getByRole('link', { name: 'Guide' }).click()
+    await page.getByTestId('file-title').filter({ hasText: 'docs/guide.md' }).waitFor()
+  })
 })

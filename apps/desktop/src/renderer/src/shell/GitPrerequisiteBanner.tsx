@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { AlertTriangle, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { describeGitStatus, gitInstallGuidance } from '@shared/gitStatus'
-import { api, errorMessage } from '@renderer/api/client'
+import { errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { copyText } from '@renderer/state/actions/repository'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { cx } from '@renderer/util/cx'
+import { openExternalUrl } from '@renderer/util/externalLinks'
 
 /**
  * Persistent, non-dismissible banner shown below the tab bar whenever Git is
@@ -58,7 +59,7 @@ export function GitPrerequisiteBanner() {
                 type="button"
                 className="og-link og-git-banner__download"
                 data-testid="git-banner-download"
-                onClick={() => void api.app.openExternal(guidance.downloadUrl)}
+                onClick={() => void openExternalUrl(guidance.downloadUrl, 'Could not open download page')}
               >
                 <ExternalLink className="og-btn__icon" aria-hidden />
                 Download Git
