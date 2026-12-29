@@ -50,6 +50,16 @@ type StoredSettings = Omit<AppSettings, 'ai' | 'agents' | 'bots' | 'userContext'
 }
 
 let cache: AppSettings | null = null
+let writeQueue: Promise<void> = Promise.resolve()
+
+function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(task, task)
+  writeQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
 
 function settingsFile(): string {
   return path.join(activeProfileDataDir(), 'settings.json')
@@ -154,7 +164,7 @@ export async function loadSettings(): Promise<AppSettings> {
   return cache
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
+async function writeSettingsUnqueued(settings: AppSettings): Promise<void> {
   const encryptAvailable = canEncrypt()
   const providerKeysEncrypted: Record<string, string> = {}
   const storedProviders = settings.ai.providers.map((provider) => {
@@ -182,12 +192,18 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   log.debug('settings saved', { file: settingsFile(), encryptedKeys: Object.keys(providerKeysEncrypted).length })
 }
 
+export function saveSettings(settings: AppSettings): Promise<void> {
+  return enqueueWrite(() => writeSettingsUnqueued(settings))
+}
+
 /** Apply a partial update on top of the current settings and persist it. */
-export async function updateSettings(patch: SettingsPatch): Promise<AppSettings> {
-  const current = await loadSettings()
-  const next = mergeSettings(current, patch)
-  await saveSettings(next)
-  return next
+export function updateSettings(patch: SettingsPatch): Promise<AppSettings> {
+  return enqueueWrite(async () => {
+    const current = await loadSettings()
+    const next = mergeSettings(current, patch)
+    await writeSettingsUnqueued(next)
+    return next
+  })
 }
 
 /** Zoom the windows' pages to `zoom` percent (scaled from `ZOOM_BASE_FACTOR`): every window's, unless some are named. */

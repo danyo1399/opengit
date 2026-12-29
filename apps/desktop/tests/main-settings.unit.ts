@@ -1,0 +1,190 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+let activeDir = ''
+
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [],
+  },
+  nativeTheme: {
+    themeSource: 'dark',
+  },
+  safeStorage: {
+    isEncryptionAvailable: () => false,
+    encryptString: (text: string) => Buffer.from(text, 'utf8'),
+    decryptString: (buf: Buffer) => buf.toString('utf8'),
+  },
+}))
+
+vi.mock('../src/main/profiles', () => ({
+  activeProfileDataDir: () => activeDir,
+}))
+
+vi.mock('../src/main/activity', () => ({
+  recordActivityError: vi.fn(),
+}))
+
+vi.mock('../src/main/log', () => ({
+  logger: () => ({
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  }),
+}))
+
+describe('main/settings persistence isolation and write serialization', () => {
+  const tempDirs: string[] = []
+
+  beforeEach(async () => {
+    vi.resetModules()
+    activeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-main-settings-'))
+    tempDirs.push(activeDir)
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not poison the settings cache when fs.writeFile fails and preserves prior values on subsequent saves', async () => {
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+
+    const initial = await updateSettings({
+      userContext: { name: 'Ada', timezone: 'UTC', aboutMe: 'Original profile bio' },
+    })
+    expect(initial.userContext).toEqual({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: 'Original profile bio',
+    })
+
+    const realWriteFile = fs.writeFile.bind(fs)
+    let failNext = true
+    vi.spyOn(fs, 'writeFile').mockImplementation(((...args: Parameters<typeof fs.writeFile>) => {
+      if (failNext) {
+        failNext = false
+        return Promise.reject(Object.assign(new Error('simulated EACCES'), { code: 'EACCES' }))
+      }
+      return realWriteFile(...args)
+    }) as typeof fs.writeFile)
+
+    await expect(
+      updateSettings({ userContext: { aboutMe: 'Failed draft that must not leak' } }),
+    ).rejects.toThrow('simulated EACCES')
+
+    expect((await loadSettings()).userContext).toEqual({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: 'Original profile bio',
+    })
+
+    // Subsequent unrelated write must persist cleanly without inheriting the failed update.
+    const afterUnrelated = await updateSettings({ wordDiff: false })
+    expect(afterUnrelated.wordDiff).toBe(false)
+    expect(afterUnrelated.userContext).toEqual({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: 'Original profile bio',
+    })
+
+    const onDisk = JSON.parse(await fs.readFile(path.join(activeDir, 'settings.json'), 'utf8')) as {
+      wordDiff: boolean
+      userContext: { name: string; timezone: string; aboutMe: string }
+    }
+    expect(onDisk.wordDiff).toBe(false)
+    expect(onDisk.userContext).toEqual({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: 'Original profile bio',
+    })
+  })
+
+  it('serializes overlapping updateSettings calls so concurrent patches do not drop each other', async () => {
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+    await loadSettings()
+
+    const realWriteFile = fs.writeFile.bind(fs)
+    let releaseFirstWrite!: () => void
+    let firstWriteStarted!: () => void
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve
+    })
+    const firstWriteBegan = new Promise<void>((resolve) => {
+      firstWriteStarted = resolve
+    })
+    let writeCalls = 0
+    vi.spyOn(fs, 'writeFile').mockImplementation((async (...args: Parameters<typeof fs.writeFile>) => {
+      const callIndex = ++writeCalls
+      if (callIndex === 1) {
+        firstWriteStarted()
+        await firstWriteGate
+      }
+      return realWriteFile(...args)
+    }) as typeof fs.writeFile)
+
+    const p1 = updateSettings({ userContext: { aboutMe: 'First concurrent patch' } })
+    await firstWriteBegan
+    // Second and third updates overlap while the first write is still in flight.
+    const p2 = updateSettings({ wordDiff: false, userContext: { name: 'Grace' } })
+    const p3 = updateSettings({ bots: { resumeCompactIdleMs: 15 * 60_000 } })
+
+    // Only the first write should have reached fs.writeFile so far.
+    await Promise.resolve()
+    expect(writeCalls).toBe(1)
+
+    releaseFirstWrite()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+    expect(writeCalls).toBe(3)
+    expect(r1.userContext.aboutMe).toBe('First concurrent patch')
+    expect(r2.userContext.aboutMe).toBe('First concurrent patch')
+    expect(r2.userContext.name).toBe('Grace')
+    expect(r2.wordDiff).toBe(false)
+    expect(r3.userContext.aboutMe).toBe('First concurrent patch')
+    expect(r3.userContext.name).toBe('Grace')
+    expect(r3.wordDiff).toBe(false)
+    expect(r3.bots.resumeCompactIdleMs).toBe(15 * 60_000)
+
+    const cached = await loadSettings()
+    expect(cached).toEqual(r3)
+
+    const onDisk = JSON.parse(await fs.readFile(path.join(activeDir, 'settings.json'), 'utf8')) as {
+      wordDiff: boolean
+      bots: { resumeCompactIdleMs: number }
+      userContext: { name: string; aboutMe: string }
+    }
+    expect(onDisk.wordDiff).toBe(false)
+    expect(onDisk.bots.resumeCompactIdleMs).toBe(15 * 60_000)
+    expect(onDisk.userContext.name).toBe('Grace')
+    expect(onDisk.userContext.aboutMe).toBe('First concurrent patch')
+  })
+
+  it('continues processing queued writes after an earlier concurrent write fails', async () => {
+    const { loadSettings, updateSettings } = await import('../src/main/settings')
+    await updateSettings({ userContext: { name: 'Ada', timezone: 'UTC', aboutMe: 'Initial' } })
+
+    const realWriteFile = fs.writeFile.bind(fs)
+    let failFirst = true
+    vi.spyOn(fs, 'writeFile').mockImplementation((async (...args: Parameters<typeof fs.writeFile>) => {
+      if (failFirst) {
+        failFirst = false
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+      }
+      return realWriteFile(...args)
+    }) as typeof fs.writeFile)
+
+    const p1 = updateSettings({ userContext: { aboutMe: 'Rejected update' } })
+    const p2 = updateSettings({ wordDiff: false })
+
+    await expect(p1).rejects.toThrow('disk full')
+    const result2 = await p2
+    expect(result2.wordDiff).toBe(false)
+    expect(result2.userContext.aboutMe).toBe('Initial')
+    expect((await loadSettings()).userContext.aboutMe).toBe('Initial')
+  })
+})

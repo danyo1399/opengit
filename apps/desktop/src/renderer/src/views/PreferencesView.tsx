@@ -2885,15 +2885,20 @@ function BotsSection() {
     }
   }
 
-  useEffect(() => clearAboutMeSavedTimer, [])
+  useEffect(() => {
+    return () => {
+      aboutMeSaveSeqRef.current++
+      clearAboutMeSavedTimer()
+    }
+  }, [])
 
   useEffect(() => {
     setNameText(savedName)
-  }, [savedName])
+  }, [savedName, profiles.current])
 
   useEffect(() => {
     setAboutMeText(savedAboutMe)
-  }, [savedAboutMe])
+  }, [savedAboutMe, profiles.current])
 
   useEffect(() => {
     aboutMeSaveSeqRef.current++
@@ -3072,6 +3077,7 @@ function BotsSection() {
                 placeholder="Role, working preferences, tech stack, or standing context every bot should know…"
                 value={aboutMeText}
                 onChange={(event) => {
+                  aboutMeSaveSeqRef.current++
                   setAboutMeText(event.target.value)
                   if (aboutMeSaveStatus !== 'idle') {
                     clearAboutMeSavedTimer()
