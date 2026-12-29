@@ -84,5 +84,22 @@ This spec defines safe `http(s)` external browser handoff, local `file://` link 
 | FR-6, FR-7, FR-8, FR-10, C-3 | Unit, component, and Desktop E2E tests verify context menus for external, `file://`, and repository-relative links expose the specified actions and invoke the corresponding open, reveal, and clipboard operations. |
 | FR-9 | Unit and Desktop E2E tests verify link context menu items compose above a separator ahead of existing chat transcript message actions without dropping message actions or altering non-link clicks. |
 | FR-11 | Component rendering and stylesheet contract tests verify stripped/inert links render without `href` or interactive handlers and link styles apply only to anchors with `href`. |
-| TR-6, TR-7, TR-8 | Main-process unit tests verify single-invocation invariant (no fallback on resolve), macOS activation flag and rejection fallback, Windows shell-only behavior with no command-shell interpolation, Linux detached fallback startup/error handling, test-hook validation and strategy logging, and sanitized logs/RPC args/activity errors with query strings, fragments, and userinfo scrubbed; packaged macOS verification confirms real browser handoff behavior. |
+| TR-6, TR-7, TR-8 | Main-process unit tests verify single-invocation invariant (no fallback on resolve), macOS activation flag and rejection fallback, Windows shell-only behavior with no command-shell interpolation, Linux detached fallback startup/error handling, test-hook validation and strategy logging, and sanitized logs/RPC args/activity errors with query strings, fragments, and userinfo scrubbed; unlocked packaged macOS verification (recorded below) confirms real browser handoff and foreground activation behavior. |
 | TR-4, TR-5 | Passing external-link, Markdown link, frontmatter/Mermaid, transcript streaming/memoization, and Desktop E2E test suites plus workspace typecheck confirm all requirements with no regressions. |
+
+### Packaged macOS verification matrix
+
+Verified on **macOS 26.6.2 (Darwin 25.6.0, arm64)** with **Electron 45.5.0**, Developer ID–signed Hardened Runtime packaged `.app`, and **Google Chrome** as default `http(s)` handler in an unlocked desktop session (no test-hook env var set):
+
+| Surface | Browser state | Strategy | Observed outcome |
+| --- | --- | --- | --- |
+| Agent Chat `http://` link click | Running behind | Primary (`activate: true`) | 1 tab loaded (`CoreServicesUIAgent` → `launchservicesd SETFRONT` → `GURL`), Chrome brought to foreground; sanitized log recorded primary strategy (`29 ms`). |
+| Agent Chat `https://` link click | Running behind | Primary (`activate: true`) | URL delivered (`CoreServicesUIAgent` → `SETFRONT` → `GURL`), Chrome brought to foreground; sanitized log recorded primary strategy (`38 ms`). |
+| Packaged main process comparison | Running behind | System URL launcher (`/usr/bin/open`) | Identical `CoreServicesUIAgent` → `SETFRONT` → `GURL` handoff; 1 tab loaded, Chrome brought to foreground. |
+| Packaged `openExternal` | Hidden (`NSRunningApplication.hide`) | Primary (`activate: true`) | Chrome unhidden, 1 tab loaded, brought to foreground (`27 ms`). |
+| Packaged main process comparison | Hidden (`NSRunningApplication.hide`) | System URL launcher (`/usr/bin/open`) | Identical: Chrome unhidden, 1 tab loaded, brought to foreground. |
+| Non-Markdown Status Bar GitHub button | Running behind | Primary (`activate: true`) | URL delivered, Chrome brought to foreground; sanitized log recorded primary strategy (`21 ms`). |
+| Packaged `openExternal` vs `/usr/bin/open` | Cross-Space / fullscreen app | Primary (`activate: true`) vs `/usr/bin/open` | Both loaded 1 tab and triggered identical macOS Space transition to Chrome. |
+| Closed / minimized browser states | Not destructively automated on host live browser | N/A (manual check when desired) | Quitting or minimizing the host's live Chrome session was intentionally avoided to preserve active user tabs; both strategies share the identical `CoreServicesUIAgent` / LaunchServices dispatch path verified above. |
+
+**Verified macOS focus caveat:** Both the primary runtime opener (`activate: true`) and `/usr/bin/open` dispatch through the same `CoreServicesUIAgent` → `launchservicesd SETFRONT` → `GURL` pathway, so keeping the primary opener on macOS with `/usr/bin/open` strictly as rejection-only fallback preserves the single-launch invariant (no duplicate tabs). When macOS marks the running browser `running-NotVisible` (for example, all browser windows minimized, hidden on another display/Space, or behind a maximized window while Space auto-switching is disabled), LaunchServices still delivers the `GURL` event and marks the browser frontmost even if no visible browser window rises on the current Space.

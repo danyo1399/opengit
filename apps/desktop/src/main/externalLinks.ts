@@ -40,7 +40,7 @@ export type SpawnFn = (
   command: string,
   args: readonly string[],
   options: { detached: boolean; stdio: 'ignore' },
-) => Pick<ChildProcess, 'once' | 'removeListener' | 'unref'>
+) => Pick<ChildProcess, 'on' | 'once' | 'removeListener' | 'unref'>
 
 export interface ExternalLinkOpenerDeps {
   platform?: NodeJS.Platform
@@ -92,7 +92,7 @@ function formatNativeFailure(cause: unknown): string {
 function spawnDetachedXdgOpen(spawnFn: SpawnFn, canonicalUrl: string, startupMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false
-    let child: Pick<ChildProcess, 'once' | 'removeListener' | 'unref'>
+    let child: Pick<ChildProcess, 'on' | 'once' | 'removeListener' | 'unref'>
     try {
       child = spawnFn('xdg-open', [canonicalUrl], { detached: true, stdio: 'ignore' })
     } catch (error) {
@@ -100,10 +100,15 @@ function spawnDetachedXdgOpen(spawnFn: SpawnFn, canonicalUrl: string, startupMs:
       return
     }
 
+    const ignoreLateError = () => undefined
+
     const finish = (fn: () => void) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      // Keep a no-op error listener attached after settling so late spawn errors
+      // emitted after startupMs cannot crash the main process with an unhandled EventEmitter error.
+      child.on('error', ignoreLateError)
       child.removeListener('error', onError)
       child.removeListener('exit', onExit)
       fn()

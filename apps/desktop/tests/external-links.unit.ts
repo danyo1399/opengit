@@ -109,7 +109,7 @@ describe('shared externalLinks validation & sanitization', () => {
     expect(formatSanitizedExternalUrl(raw)).not.toContain('OAUTH_SECRET_TOKEN')
   })
 
-  it('scrubs query tokens and userinfo echoed in error messages', () => {
+  it('scrubs query tokens and userinfo echoed in error messages without re-encoding truncated ellipsis', () => {
     const raw = 'https://user:secret@mcp.example.com/authorize?token=SUPER_SECRET&next=/app#hash123'
     const parsed = parseAllowedExternalUrl(raw)
     const scrubbed = sanitizeErrorTextForExternalUrl(`Failed to open ${raw} (canonical: ${parsed.href})`, parsed, raw)
@@ -118,6 +118,26 @@ describe('shared externalLinks validation & sanitization', () => {
     expect(scrubbed).not.toContain('secret')
     expect(scrubbed).not.toContain('hash123')
     expect(scrubbed).not.toContain('token=')
+
+    // Long pathnames truncated with "…" must not be re-parsed and percent-encoded to %E2%80%A6.
+    const longUrl = `https://oauth.example.com/oauth/${'a'.repeat(120)}?code=SECRET_LONG_TOKEN`
+    const parsedLong = parseAllowedExternalUrl(longUrl)
+    const scrubbedLong = sanitizeErrorTextForExternalUrl(`Launch failed for ${longUrl}`, parsedLong, longUrl)
+    expect(scrubbedLong).toContain('…')
+    expect(scrubbedLong).not.toContain('%E2%80%A6')
+    expect(scrubbedLong).not.toContain('SECRET_LONG_TOKEN')
+  })
+
+  it('strips all control characters when sanitizing URL pathnames for logging', () => {
+    const fakeUrl = {
+      protocol: 'https:',
+      origin: 'https://example.com',
+      pathname: '/a\u0001b\u0002c\u007fd',
+      search: '',
+      hash: '',
+    }
+    Object.setPrototypeOf(fakeUrl, URL.prototype)
+    expect(sanitizeExternalUrlForLog(fakeUrl).pathname).toBe('/abcd')
   })
 
   it('sanitizes app.openExternal arguments in rpc debug logging and activity error descriptions', () => {
@@ -314,6 +334,8 @@ describe('createExternalLinkOpener', () => {
       stdio: 'ignore',
     })
     expect(longLivedChild.unref).toHaveBeenCalledTimes(1)
+    // Late spawn errors emitted after startupMs must be swallowed cleanly rather than crashing Node.
+    expect(() => longLivedChild.emit('error', new Error('late async spawn failure'))).not.toThrow()
 
     // Primary rejects and xdg-open exits quickly with non-zero code -> rejects cleanly.
     const fastFailChild = makeFakeChild()

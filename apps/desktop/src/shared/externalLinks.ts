@@ -5,8 +5,10 @@
 
 const ALLOWED_EXTERNAL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
+const CONTROL_CHAR_GLOBAL_PATTERN = /[\u0000-\u001f\u007f]/g
 const MAX_LOG_PATHNAME_LENGTH = 96
 const EMBEDDED_WEB_URL_PATTERN = /https?:\/\/[^\s"'<>)\]]+/gi
+const SANITIZED_URL_SENTINEL = '\u0000__OPENGIT_SANITIZED_URL__\u0000'
 
 export interface SanitizedExternalUrl {
   origin: string
@@ -55,7 +57,7 @@ export function isAllowedExternalUrl(rawUrl: unknown): boolean {
 }
 
 function truncatePathname(pathname: string, maxLength = MAX_LOG_PATHNAME_LENGTH): string {
-  const clean = pathname.replace(CONTROL_CHAR_PATTERN, '')
+  const clean = pathname.replace(CONTROL_CHAR_GLOBAL_PATTERN, '')
   if (clean.length <= maxLength) return clean
   return `${clean.slice(0, maxLength - 1)}…`
 }
@@ -115,11 +117,12 @@ export function sanitizeErrorTextForExternalUrl(message: string, parsed?: URL, r
   const replacement = parsed ? formatSanitizedExternalUrl(parsed) : rawUrl ? formatSanitizedExternalUrl(rawUrl) : '(redacted URL)'
   let sanitized = message
   if (parsed?.href) {
-    sanitized = sanitized.split(parsed.href).join(replacement)
+    sanitized = sanitized.split(parsed.href).join(SANITIZED_URL_SENTINEL)
   }
   const trimmedRaw = typeof rawUrl === 'string' ? rawUrl.trim() : ''
   if (trimmedRaw && trimmedRaw !== parsed?.href) {
-    sanitized = sanitized.split(trimmedRaw).join(replacement)
+    sanitized = sanitized.split(trimmedRaw).join(SANITIZED_URL_SENTINEL)
   }
-  return sanitized.replace(EMBEDDED_WEB_URL_PATTERN, (match) => formatSanitizedExternalUrl(match))
+  sanitized = sanitized.replace(EMBEDDED_WEB_URL_PATTERN, (match) => formatSanitizedExternalUrl(match))
+  return sanitized.split(SANITIZED_URL_SENTINEL).join(replacement)
 }
