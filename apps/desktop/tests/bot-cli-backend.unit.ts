@@ -2825,6 +2825,70 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(projectedOnce.summary).toBe('/Users/me/repo/src/cliBotBackend.ts:120-150')
       expect(projectLegacyAntigravityToolItem(projectedOnce)).toBe(projectedOnce)
       expect(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE).toContain('Raw tool arguments were not captured')
+
+      // Pi-backed and canonical CLI-backed `grep` items whose search pattern starts with `{`
+      // MUST pass through unchanged (both with and without `rawArgs`), while legacy `grep` rows
+      // with `summary: ''` and PascalCase `input` still extract `pattern in path` (FR-2, FR-5).
+      const piGrepBraceNoRawArgs: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'pi-grep-brace-1',
+        name: 'grep',
+        summary: '{foo in src',
+        status: 'done',
+        output: 'src/a.ts:1:{foo',
+      }
+      const piGrepJsonLikePatternWithRawArgs: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'pi-grep-brace-2',
+        name: 'grep',
+        summary: '{"type": in src',
+        rawArgs: JSON.stringify({ pattern: '{"type":', path: 'src' }, null, 2),
+        hasRawArgs: true,
+        status: 'done',
+        output: 'src/b.ts:4:{"type": "a"}',
+      }
+      const canonicalCliGrepStrippedTransport: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'cli-grep-brace-3',
+        name: 'grep',
+        summary: '{"Query":"literal" in src',
+        hasRawArgs: true,
+        inputTruncated: true,
+        status: 'done',
+        output: 'src/c.ts:2:{"Query":"literal"',
+      }
+      expect(projectLegacyAntigravityToolItem(piGrepBraceNoRawArgs)).toBe(piGrepBraceNoRawArgs)
+      expect(projectLegacyAntigravityToolItem(piGrepJsonLikePatternWithRawArgs)).toBe(piGrepJsonLikePatternWithRawArgs)
+      expect(projectLegacyAntigravityToolItem(canonicalCliGrepStrippedTransport)).toBe(canonicalCliGrepStrippedTransport)
+
+      const legacyEmptySummaryGrep: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'legacy-grep-empty-1',
+        name: 'grep',
+        summary: '',
+        input: JSON.stringify({ Query: 'normalizeAntigravity', SearchPath: '/repo/apps' }, null, 2),
+        status: 'done',
+        output: 'cliBotBackend.ts:390',
+      }
+      const projectedLegacyGrep = projectLegacyAntigravityToolItem(legacyEmptySummaryGrep)
+      expect(projectedLegacyGrep).toMatchObject({
+        id: 'legacy-grep-empty-1',
+        name: 'grep',
+        summary: 'normalizeAntigravity in /repo/apps',
+      })
+      expect(projectedLegacyGrep.rawToolName).toBeUndefined()
+
+      // Verify the same `{`-prefixed grep preservation and empty-summary legacy grep extraction through SQLite hydration.
+      db.insertMessage(bot.id, piGrepBraceNoRawArgs, 5_000)
+      db.insertMessage(bot.id, piGrepJsonLikePatternWithRawArgs, 6_000)
+      db.insertMessage(bot.id, legacyEmptySummaryGrep, 7_000)
+      const reopened = await svc.api.open(bot.id)
+      const reopenedTools = reopened.transcript.items.filter(
+        (i): i is Extract<AgentTranscriptItem, { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(reopenedTools.find((t) => t.id === 'pi-grep-brace-1')?.summary).toBe('{foo in src')
+      expect(reopenedTools.find((t) => t.id === 'pi-grep-brace-2')?.summary).toBe('{"type": in src')
+      expect(reopenedTools.find((t) => t.id === 'legacy-grep-empty-1')?.summary).toBe('normalizeAntigravity in /repo/apps')
     })
   })
 })

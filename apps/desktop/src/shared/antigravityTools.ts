@@ -482,7 +482,12 @@ export function projectLegacyAntigravityToolItem<T extends LegacyToolDisplayFiel
   const trimmedSummary = item.summary.trim()
   const summaryLooksJson = trimmedSummary.startsWith('{')
   const needsNameChange = canonical !== item.name
-  const needsSummaryFallback = summaryLooksJson || trimmedSummary.length === 0
+  // When `name` is already canonical (specifically `grep`), `toolSummary('grep', ...)` never emitted raw JSON;
+  // a `{`-prefixed summary is a legitimate search pattern (e.g. `{foo in src` or `{"type": in src`), whereas
+  // legacy Antigravity `grep` rows with PascalCase `Query`/`SearchPath` had `summary: ''`.
+  const needsSummaryFallback = needsNameChange
+    ? summaryLooksJson || trimmedSummary.length === 0
+    : trimmedSummary.length === 0
 
   if (!needsNameChange && !needsSummaryFallback) {
     return item
@@ -515,7 +520,7 @@ export function projectLegacyAntigravityToolItem<T extends LegacyToolDisplayFiel
     }
     if (resolvedSummary) {
       nextSummary = resolvedSummary
-    } else if (summaryLooksJson) {
+    } else if (needsNameChange && summaryLooksJson) {
       if (parsedEmptyObject) {
         nextSummary = canonical === 'ls' ? '.' : ''
       } else {
