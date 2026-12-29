@@ -40,6 +40,7 @@ import type {
 import {
   formatAttachmentBytes,
   parseBotNotificationMeta,
+  parseDirectBotMessageReplyTo,
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotBuiltinGroupCollapseState,
@@ -835,6 +836,22 @@ export function sanitizeAttachmentInfoForWeb(info: AgentAttachmentInfo, botId: s
 
 function sanitizeMessageOriginForWeb(origin: MessageOrigin | undefined): MessageOrigin | undefined {
   if (!origin) return undefined
+  if (origin.kind === 'bot') {
+    const safeReplyTo = !origin.channelId ? parseDirectBotMessageReplyTo(origin.replyTo) : undefined
+    const safeDirectKind =
+      !origin.channelId && (origin.directKind === 'request' || origin.directKind === 'reply')
+        ? origin.directKind
+        : undefined
+    return {
+      kind: 'bot',
+      botId: origin.botId,
+      ...(origin.botName ? { botName: origin.botName } : {}),
+      ...(origin.channelId ? { channelId: origin.channelId } : {}),
+      ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
+      ...(safeDirectKind ? { directKind: safeDirectKind } : {}),
+      ...(safeReplyTo ? { replyTo: safeReplyTo } : {}),
+    }
+  }
   if (origin.kind !== 'system') return origin
   return {
     kind: 'system',
@@ -891,6 +908,9 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
     const nextAttachments = item.attachments?.length
       ? item.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
       : undefined
+    const safeDirectKind =
+      item.directKind === 'request' || item.directKind === 'reply' ? item.directKind : undefined
+    const safeReplyTo = parseDirectBotMessageReplyTo(item.replyTo)
     return {
       kind: 'outgoing_bot_message',
       ...(item.id ? { id: item.id } : {}),
@@ -901,6 +921,8 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
       deliveryStatus: item.deliveryStatus,
       toolName: item.toolName,
       ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+      ...(safeDirectKind ? { directKind: safeDirectKind } : {}),
+      ...(safeReplyTo ? { replyTo: safeReplyTo } : {}),
       ...(nextAttachments?.length ? { attachments: nextAttachments } : {}),
       ...(item.quote ? { quote: item.quote } : {}),
       ...(item.chain ? { chain: item.chain } : {}),
@@ -1030,6 +1052,9 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
     const nextAttachments = event.attachments?.length
       ? event.attachments.map((att) => sanitizeAttachmentInfoForWeb(att, botId))
       : undefined
+    const safeDirectKind =
+      event.directKind === 'request' || event.directKind === 'reply' ? event.directKind : undefined
+    const safeReplyTo = parseDirectBotMessageReplyTo(event.replyTo)
     return {
       type: 'outgoing_bot_message',
       text: event.text,
@@ -1039,6 +1064,8 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
       deliveryStatus: event.deliveryStatus,
       toolName: event.toolName,
       ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+      ...(safeDirectKind ? { directKind: safeDirectKind } : {}),
+      ...(safeReplyTo ? { replyTo: safeReplyTo } : {}),
       ...(nextAttachments?.length ? { attachments: nextAttachments } : {}),
       ...(event.quote ? { quote: event.quote } : {}),
       ...(event.chain ? { chain: event.chain } : {}),

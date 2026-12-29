@@ -108,6 +108,7 @@ import {
   inferMimeTypeFromName,
   isBotInboxItem,
   isBuiltinBotGroupId,
+  isDirectBotReplyOrigin,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   isValidBotGroupId,
@@ -116,8 +117,10 @@ import {
   makeQuoteExcerpt,
   normalizeBotSettings,
   parseBotInboxPartitionKey,
+  parseDirectBotMessageReplyTo,
   parseMessageOrigin,
   parseMessageQuote,
+  parseSafeReplyMessageId,
   pickNextBotAvatarDefaults,
   resetsIdleCompactionAnchor,
   prependOlderTranscriptItems,
@@ -158,6 +161,8 @@ import {
   type BotsDatabaseDegradedInfo,
   type BotSummary,
   type BotTaskCancelResult,
+  type DirectBotMessageKind,
+  type DirectBotMessageReplyTo,
   type BotTasksListOptions,
   type BotTasksListResult,
   type BotTaskSummary,
@@ -385,10 +390,21 @@ interface PendingResponseObligation {
   senderBotId: string
   senderBotName?: string
   inboundMessageId?: string
+  /**
+   * Sender-local persisted `bot_messages.id` of the sender's outgoing message that
+   * triggered this turn, when known (used to populate `replyTo.messageId` on a reply).
+   */
+  senderMessageId?: string
   chain?: MessageChainMeta
   lineage?: BotTurnLineage
-  /** Internal durable wait-task ID owned by `senderBotId` for this direct exchange. */
+  /** Internal durable wait-task ID owned by `senderBotId` for this direct exchange (requests only). */
   waitTaskId?: string
+  /**
+   * True for direct requests (`message_bot` and legacy direct messages without `directKind`):
+   * enforces `beforeSettle` reminder retries until `respond_to_message` is called.
+   * False for direct replies (`respond_to_message`): optional response context with no reminders.
+   */
+  required: boolean
   satisfied: boolean
   outcome?: 'replied' | 'no_response'
   reminderCount: number
@@ -3620,6 +3636,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         messageId?: string
         channelId?: string
         channelSeq?: number
+        directKind?: DirectBotMessageKind
+        replyTo?: DirectBotMessageReplyTo
       }
       activeSystemOrigin?: {
         source?: string
@@ -3650,6 +3668,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       messageId?: string
       channelId?: string
       channelSeq?: number
+      directKind?: DirectBotMessageKind
+      replyTo?: DirectBotMessageReplyTo
     }
     activeSystemOrigin?: {
       source?: string
@@ -3670,6 +3690,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           ...(messageId ? { messageId } : {}),
           ...(origin.channelId ? { channelId: origin.channelId } : {}),
           ...(origin.channelSeq !== undefined ? { channelSeq: origin.channelSeq } : {}),
+          ...(!origin.channelId && origin.directKind ? { directKind: origin.directKind } : {}),
+          ...(!origin.channelId && origin.replyTo ? { replyTo: origin.replyTo } : {}),
         },
       }
     }
@@ -3979,6 +4001,35 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
   }
 
+  function buildPendingDirectResponseContext(input: {
+    origin?: MessageOrigin
+    chain?: MessageChainMeta
+    inboundMessageId?: string
+    senderMessageId?: string
+    lineage?: BotTurnLineage
+    waitTaskId?: string
+  }): PendingResponseObligation | null {
+    if (input.origin?.kind !== 'bot' || input.origin.channelId) return null
+    const required = !isDirectBotReplyOrigin(input.origin)
+    let senderMessageId = parseSafeReplyMessageId(input.senderMessageId)
+    if (!senderMessageId && input.waitTaskId) {
+      const waitRecord = tryEnsureDb()?.getWaitTask(input.waitTaskId)
+      senderMessageId = parseSafeReplyMessageId(waitRecord?.sourceMessageId ?? undefined)
+    }
+    return {
+      senderBotId: input.origin.botId,
+      ...(input.origin.botName ? { senderBotName: input.origin.botName } : {}),
+      ...(input.inboundMessageId ? { inboundMessageId: input.inboundMessageId } : {}),
+      ...(senderMessageId ? { senderMessageId } : {}),
+      ...(input.chain ? { chain: input.chain } : {}),
+      ...(input.lineage ? { lineage: input.lineage } : {}),
+      ...(input.waitTaskId ? { waitTaskId: input.waitTaskId } : {}),
+      required,
+      satisfied: false,
+      reminderCount: 0,
+    }
+  }
+
   function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: PreparedDispatchPrompt): string | undefined {
     clearAllIdleTimers(session.botId)
     applyPendingShellTool(session)
@@ -4029,19 +4080,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnUserMessageId = userMessageId ?? null
     session.activeTurnStartRowId =
       (userMessageId ? parseNumericId(userMessageId) : undefined) ?? latestPersistedRowIdInSession(session) ?? 0
-    session.pendingResponseObligation =
-      entry.item.origin?.kind === 'bot' && !entry.item.origin.channelId
-        ? {
-            senderBotId: entry.item.origin.botId,
-            ...(entry.item.origin.botName ? { senderBotName: entry.item.origin.botName } : {}),
-            ...(userMessageId ? { inboundMessageId: userMessageId } : {}),
-            ...(entry.item.chain ? { chain: entry.item.chain } : {}),
-            lineage: turnLineage,
-            ...(entry.item.waitTaskId ? { waitTaskId: entry.item.waitTaskId } : {}),
-            satisfied: false,
-            reminderCount: 0,
-          }
-        : null
+    session.pendingResponseObligation = buildPendingDirectResponseContext({
+      origin: entry.item.origin,
+      chain: entry.item.chain,
+      inboundMessageId: userMessageId,
+      senderMessageId: entry.item.senderMessageId,
+      lineage: turnLineage,
+      waitTaskId: entry.item.waitTaskId,
+    })
     if (entry.item.waitTaskId) {
       session.activeWaitTaskIds.add(entry.item.waitTaskId)
       const updatedWait = tryEnsureDb()?.updateWaitTaskTargetDispatch(entry.item.waitTaskId, {
@@ -4948,6 +4994,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     activeChainOverride?: MessageChainMeta | null
     senderLineageOverride?: BotTurnLineage | null
     outgoingToolName?: OutgoingBotMessageToolName
+    directKind?: DirectBotMessageKind
+    inboundReplyTo?: DirectBotMessageReplyTo
+    outgoingReplyTo?: DirectBotMessageReplyTo
     toolCallId?: string
   }): Promise<DispatchBotMessageResult> {
     const { store, senderRecord, target, channelId, resolvedMention } = input
@@ -5092,7 +5141,35 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const origin: MessageOrigin = { kind: 'bot', botId: senderBotId, botName: senderName }
+    const effectiveDirectKind: DirectBotMessageKind | undefined =
+      channelId === null
+        ? (input.directKind ??
+            (input.outgoingToolName === 'respond_to_message'
+              ? 'reply'
+              : input.outgoingToolName === 'message_bot'
+                ? 'request'
+                : undefined))
+        : undefined
+    const isDirectReply = channelId === null && effectiveDirectKind === 'reply'
+    const inboundReplyTo = isDirectReply
+      ? parseDirectBotMessageReplyTo({
+          ...(input.inboundReplyTo?.messageId ? { messageId: input.inboundReplyTo.messageId } : {}),
+          chainId: input.inboundReplyTo?.chainId ?? committed.nextChain.chainId,
+        })
+      : undefined
+    const outgoingReplyTo = isDirectReply
+      ? parseDirectBotMessageReplyTo({
+          ...(input.outgoingReplyTo?.messageId ? { messageId: input.outgoingReplyTo.messageId } : {}),
+          chainId: input.outgoingReplyTo?.chainId ?? committed.nextChain.chainId,
+        })
+      : undefined
+    const origin: MessageOrigin = {
+      kind: 'bot',
+      botId: senderBotId,
+      botName: senderName,
+      ...(effectiveDirectKind ? { directKind: effectiveDirectKind } : {}),
+      ...(inboundReplyTo ? { replyTo: inboundReplyTo } : {}),
+    }
     const trimmed = input.text.trim()
 
     const newlyCreatedIdSet = new Set(prepared ? prepared.newlyCreatedRecords.map((r) => r.id) : [])
@@ -5173,8 +5250,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       now: now(),
     })
 
+    // Only `message_bot` direct requests and channel mentions create durable wait tasks.
+    // `respond_to_message` replies complete the original wait task without creating a reciprocal wait task.
+    const shouldCreateDirectWait =
+      channelId === null && input.outgoingToolName === 'message_bot' && !isDirectReply
     const waitTaskId =
-      (channelId && resolvedMention) || (channelId === null && input.outgoingToolName)
+      (channelId && resolvedMention) || shouldCreateDirectWait
         ? generateUuidV7()
         : undefined
     const rawWaitSummary =
@@ -5203,6 +5284,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     let appendedChannelEvent: Extract<BotChannelEvent, { type: 'message.posted' }> | null = null
+    let reservedOutgoingId: number | undefined
     clearAllIdleTimers(resolvedTargetBotId)
     let delivery: { queued: boolean; inboxId: string; messageId?: string }
     try {
@@ -5265,25 +5347,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                   },
                 }
               }
-            : waitTaskId
+            : channelId === null && input.outgoingToolName
               ? (inboxId) => {
-                  const createdAt = now()
-                  store.createWaitTask({
-                    id: waitTaskId,
-                    ownerBotId: senderBotId,
-                    kind: 'direct_wait',
-                    targetBotId: target.id,
-                    targetBotName: target.name || target.id,
-                    toolCallId: input.toolCallId ?? null,
-                    targetInboxId: inboxId,
-                    chainId: committed.nextChain.chainId,
-                    traceId: messageLineage.traceId,
-                    parentTurnId: senderLineage?.turnId ?? null,
-                    summary: safeWaitSummary,
-                    status: 'queued',
-                    createdAt,
-                  })
-                  notifyWaitTasksChanged(senderBotId, 'wait_created')
+                  reservedOutgoingId = store.reserveMessageId()
+                  const senderMessageId = String(reservedOutgoingId)
+                  if (waitTaskId) {
+                    const createdAt = now()
+                    store.createWaitTask({
+                      id: waitTaskId,
+                      ownerBotId: senderBotId,
+                      kind: 'direct_wait',
+                      targetBotId: target.id,
+                      targetBotName: target.name || target.id,
+                      sourceMessageId: senderMessageId,
+                      toolCallId: input.toolCallId ?? null,
+                      targetInboxId: inboxId,
+                      chainId: committed.nextChain.chainId,
+                      traceId: messageLineage.traceId,
+                      parentTurnId: senderLineage?.turnId ?? null,
+                      summary: safeWaitSummary,
+                      status: 'queued',
+                      createdAt,
+                    })
+                    notifyWaitTasksChanged(senderBotId, 'wait_created')
+                  }
+                  return {
+                    ...inboxItem,
+                    senderMessageId,
+                  }
                 }
               : undefined,
       })
@@ -5365,20 +5456,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         deliveryStatus,
         toolName: input.outgoingToolName,
         ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+        ...(effectiveDirectKind ? { directKind: effectiveDirectKind } : {}),
+        ...(outgoingReplyTo ? { replyTo: outgoingReplyTo } : {}),
         ...(senderAttachments.length > 0 ? { attachments: senderAttachments } : {}),
         ...(input.quote ? { quote: input.quote } : {}),
         chain: committed.nextChain,
         ...(delivery.messageId ? { recipientMessageId: delivery.messageId } : {}),
         at: outgoingAt,
       }
-      const reservedOutgoingId = store.reserveMessageId()
+      const outgoingRowId = reservedOutgoingId ?? store.reserveMessageId()
       const currentSenderLive = resolvedLive.get(senderBotId)
       if (currentSenderLive && !currentSenderLive.disposed) {
-        outgoingMessageId = emit(currentSenderLive, outgoingEvent, { reservedMessageId: reservedOutgoingId })
+        outgoingMessageId = emit(currentSenderLive, outgoingEvent, { reservedMessageId: outgoingRowId })
       } else {
         const outgoingItem: Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }> = {
           kind: 'outgoing_bot_message',
-          id: String(reservedOutgoingId),
+          id: String(outgoingRowId),
           text: trimmed,
           targetBotId: target.id,
           targetBotName: target.name,
@@ -5386,15 +5479,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           deliveryStatus,
           toolName: input.outgoingToolName,
           ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+          ...(effectiveDirectKind ? { directKind: effectiveDirectKind } : {}),
+          ...(outgoingReplyTo ? { replyTo: outgoingReplyTo } : {}),
           ...(senderAttachments.length > 0 ? { attachments: senderAttachments } : {}),
           ...(input.quote ? { quote: input.quote } : {}),
           chain: committed.nextChain,
           ...(delivery.messageId ? { recipientMessageId: delivery.messageId } : {}),
           at: outgoingAt,
         }
-        const insertedId = store.insertMessage(senderBotId, outgoingItem, outgoingAt, reservedOutgoingId)
+        const insertedId = store.insertMessage(senderBotId, outgoingItem, outgoingAt, outgoingRowId)
         outgoingMessageId = String(insertedId)
-        if (insertedId !== reservedOutgoingId) {
+        if (insertedId !== outgoingRowId) {
           store.updateMessage(insertedId, { ...outgoingItem, id: outgoingMessageId }, outgoingAt)
         }
         const bodyPreview = trimmed || formatAttachmentSummaryPreview(senderAttachments)
@@ -5529,16 +5624,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       attachmentAuditLabel: 'Message bot attachments',
       allowDirectContinuation: true,
       outgoingToolName: 'message_bot',
+      directKind: 'request',
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
     })
   }
 
   /**
    * Explicit response tool (`respond_to_message`) for an active direct bot-origin message:
-   * - Requires an unsatisfied pending direct-message response obligation on the caller's live session.
+   * - Requires an active, unresponded direct-message context (required for `message_bot` requests, optional for `respond_to_message` replies).
    * - Targets the original direct-message sender automatically (no arbitrary `botId`, no channel append).
-   * - Either closes silently (`noResponse: true`) or delivers a direct bot-origin message back to the sender
-   *   (which gives the sender its own response obligation on its subsequent turn).
+   * - Either closes silently (`noResponse: true`) or delivers a direct **reply** (`directKind: 'reply'`, structured `replyTo` correlation)
+   *   back to the sender with optional response context and no reciprocal `direct_wait` task.
    */
   async function dispatchDirectResponse(input: {
     responderBotId: string
@@ -5556,7 +5652,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         ok: false,
         code: 'no_obligation',
         reason:
-          'No pending direct bot message requires a response on this turn. Use message_bot to start a new direct message.',
+          'No pending direct bot message to respond to on this turn. Use message_bot to start a new direct message.',
       }
     }
     if (obligation.satisfied) {
@@ -5602,7 +5698,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return {
         ok: false,
         code: 'not_found',
-        reason: `Original sender bot "${obligation.senderBotId}" no longer exists. Call respond_to_message with { noResponse: true } to close this turn.`,
+        reason: obligation.required
+          ? `Original sender bot "${obligation.senderBotId}" no longer exists. Call respond_to_message with { noResponse: true } to close this turn.`
+          : `Original sender bot "${obligation.senderBotId}" no longer exists. Finish this turn normally without replying.`,
       }
     }
 
@@ -5635,6 +5733,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolvedQuotedMessageId = quoteResult.quotedMessageId
     }
 
+    let replyTargetMessageId = parseSafeReplyMessageId(obligation.senderMessageId)
+    if (!replyTargetMessageId && obligation.waitTaskId) {
+      replyTargetMessageId = parseSafeReplyMessageId(
+        store.getWaitTask(obligation.waitTaskId)?.sourceMessageId ?? undefined,
+      )
+    }
+    const exchangeChainId = obligation.chain?.chainId ?? live?.activeChain?.chainId
+
     const delivered = await deliverResolvedBotMessage({
       store,
       senderRecord,
@@ -5649,6 +5755,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeChainOverride: obligation.chain ?? live?.activeChain ?? null,
       senderLineageOverride: obligation.lineage ?? live?.activeLineage ?? null,
       outgoingToolName: 'respond_to_message',
+      directKind: 'reply',
+      inboundReplyTo: {
+        ...(replyTargetMessageId ? { messageId: replyTargetMessageId } : {}),
+        ...(exchangeChainId ? { chainId: exchangeChainId } : {}),
+      },
+      outgoingReplyTo: {
+        ...(obligation.inboundMessageId ? { messageId: obligation.inboundMessageId } : {}),
+        ...(exchangeChainId ? { chainId: exchangeChainId } : {}),
+      },
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
     })
 
@@ -7888,16 +8003,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       const deliveredMsgId = emitUserPromptEntry(session, delivered, delivered.reservedMessageId)
       if (delivered.item.origin?.kind === 'bot' && !delivered.item.origin.channelId) {
-        session.pendingResponseObligation = {
-          senderBotId: delivered.item.origin.botId,
-          ...(delivered.item.origin.botName ? { senderBotName: delivered.item.origin.botName } : {}),
-          ...(deliveredMsgId ? { inboundMessageId: deliveredMsgId } : {}),
-          ...(delivered.item.chain ? { chain: delivered.item.chain } : {}),
-          ...(session.activeLineage ? { lineage: session.activeLineage } : {}),
-          ...(delivered.item.waitTaskId ? { waitTaskId: delivered.item.waitTaskId } : {}),
-          satisfied: false,
-          reminderCount: 0,
-        }
+        session.pendingResponseObligation = buildPendingDirectResponseContext({
+          origin: delivered.item.origin,
+          chain: delivered.item.chain,
+          inboundMessageId: deliveredMsgId,
+          senderMessageId: delivered.item.senderMessageId,
+          lineage: session.activeLineage,
+          waitTaskId: delivered.item.waitTaskId,
+        })
         session.handle.setPersonaPrompt?.(
           buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
         )
@@ -8628,6 +8741,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       const obligation = session.pendingResponseObligation
       if (!obligation) return undefined
+      if (!obligation.required) {
+        // Direct reply turns carry optional response context; allow silent settlement with zero reminders.
+        return undefined
+      }
       if (outcome !== 'completed') {
         session.pendingResponseObligation = null
         return undefined
@@ -8723,7 +8840,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               })
               if (!check.allowed) {
                 return {
-                  reason: `${check.reason} Call respond_to_message with { noResponse: true } to close this turn without replying.`,
+                  reason: obligation.required
+                    ? `${check.reason} Call respond_to_message with { noResponse: true } to close this turn without replying.`
+                    : `${check.reason} Finish this turn normally without replying, or call respond_to_message with { noResponse: true }.`,
                 }
               }
             }

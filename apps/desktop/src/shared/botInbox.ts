@@ -130,6 +130,14 @@ export interface BotInboxItem {
    * model-visible prompt text or user-facing message text (FR-4).
    */
   waitTaskId?: string
+  /**
+   * Optional sender-local persisted `bot_messages.id` of the sender's outgoing
+   * direct message for this delivery. Used internally so a `respond_to_message`
+   * reply can correlate back to the sender's local message even when no wait task
+   * exists (e.g. reply-to-reply continuations) or across restarts. Never injected
+   * verbatim into the recipient's model-visible prompt text.
+   */
+  senderMessageId?: string
   /** Epoch ms when the prompt was durably enqueued. */
   createdAt: number
   /** True while actively promoted via Steer and awaiting backend `steer_delivered`. */

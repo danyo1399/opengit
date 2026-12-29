@@ -5,18 +5,28 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { applyAgentChatEvent, EMPTY_TRANSCRIPT, toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
+  BOT_INBOX_PAYLOAD_VERSION,
+  BOT_INBOX_QUEUE_NAME,
+  botInboxPartitionKey,
   formatDirectResponseObligationReminder,
   formatOriginPrompt,
   formatQuotedPrompt,
+  isDirectBotReplyOrigin,
   isQuoteJumpableInBot,
   makeQuoteExcerpt,
+  parseDirectBotMessageReplyTo,
   parseMessageChain,
   parseMessageOrigin,
   parseMessageQuote,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
   resolveQuoteAuthorLabel,
+  type BotInboxItem,
 } from '../src/shared/bots'
+import { sanitizeChatEventForWeb, sanitizeTranscriptForWeb } from '../src/shared/remoteWeb'
+import { deriveBotAiExchangeTrigger, parseExchangeMessages } from '../src/shared/botAiExchanges'
+import { createSharedOpengitDb } from '../src/main/db/opengitDb'
+import { createQueuesService } from '../src/main/queues'
 import { BotCompletionTracker } from '../src/shared/notifications'
 import type { AiSettings, AppEvents } from '../src/shared/types'
 import type {
@@ -2170,5 +2180,874 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     )
     expect(subSteps).toHaveLength(1)
     expect(subSteps[0].isContinuation).toBe(false)
+  })
+})
+
+describe('Direct bot reply semantics (issue #194)', () => {
+  it('parses, formats, sanitizes, and renders distinct request vs reply prompts and tool/AGENTS.md guidance without leaking waitTaskId', () => {
+    // 1. parseMessageOrigin & parseDirectBotMessageReplyTo preserve new fields and stay backward-compatible with legacy records
+    expect(parseMessageOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker' })).toEqual({
+      kind: 'bot',
+      botId: 'b1',
+      botName: 'Worker',
+    })
+    expect(isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker' })).toBe(false)
+    expect(isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'request' })).toBe(false)
+    expect(
+      isDirectBotReplyOrigin({ kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'reply', channelId: 'ch-1' }),
+    ).toBe(false)
+
+    const parsedReplyOrigin = parseMessageOrigin({
+      kind: 'bot',
+      botId: 'b1',
+      botName: 'Worker',
+      directKind: 'reply',
+      replyTo: { messageId: 42, chainId: 'chain-abc' },
+    })
+    expect(parsedReplyOrigin).toEqual({
+      kind: 'bot',
+      botId: 'b1',
+      botName: 'Worker',
+      directKind: 'reply',
+      replyTo: { messageId: '42', chainId: 'chain-abc' },
+    })
+    expect(isDirectBotReplyOrigin(parsedReplyOrigin)).toBe(true)
+
+    // Path-like or control-char values are rejected by replyTo sanitizer
+    expect(parseDirectBotMessageReplyTo({ messageId: '/Users/alice/secret', chainId: '/tmp/x' })).toBeUndefined()
+    expect(parseDirectBotMessageReplyTo({ messageId: '  17 ', chainId: 'ch-9' })).toEqual({
+      messageId: '17',
+      chainId: 'ch-9',
+    })
+
+    // 2. formatOriginPrompt distinguishes direct replies (with messageId and fallback without messageId) from direct requests
+    const chain = { chainId: 'chain-abc', hops: 2, path: ['parent', 'b1', 'parent'] }
+    const replyWithRef = formatOriginPrompt('Task complete.', parsedReplyOrigin, chain, 5, { messageId: '99' })
+    expect(replyWithRef).toBe(
+      '[Direct reply from bot "Worker" (id: b1, message #99, in reply to your message #42, hop 2/5): No acknowledgement required.]\n\nTask complete.',
+    )
+    const replyFallback = formatOriginPrompt(
+      'Task complete.',
+      { kind: 'bot', botId: 'b1', botName: 'Worker', directKind: 'reply', replyTo: { chainId: 'chain-abc' } },
+      chain,
+      5,
+      { messageId: '100' },
+    )
+    expect(replyFallback).toBe(
+      '[Direct reply from bot "Worker" (id: b1, message #100, chain chain-abc, hop 2/5) to your earlier message: No acknowledgement required.]\n\nTask complete.',
+    )
+
+    // Request wrapper stays unchanged for both explicit directKind:'request' and legacy undefined
+    expect(
+      formatOriginPrompt('Do work', { kind: 'bot', botId: 'p1', botName: 'Lead', directKind: 'request' }, { chainId: 'c1', hops: 1, path: ['p1', 'b1'] }, 5, { messageId: '12' }),
+    ).toBe('[Message from bot "Lead" (id: p1, message #12, hop 1/5):]\n\nDo work')
+
+    // 3. renderBotPersonaPrompt clearly states no acknowledgement required on replies vs MUST call respond_to_message on requests
+    const replyPersona = renderBotPersonaPrompt({
+      activeBotOrigin: {
+        botId: 'b1',
+        botName: 'Worker',
+        hops: 2,
+        maxHops: 5,
+        messageId: '99',
+        directKind: 'reply',
+        replyTo: { messageId: '42', chainId: 'chain-abc' },
+      },
+    })
+    expect(replyPersona).toContain('## Active turn: direct reply from a bot')
+    expect(replyPersona).toContain('in reply to your earlier message #42')
+    expect(replyPersona).toContain('No acknowledgement or `respond_to_message` call is required')
+    expect(replyPersona).toContain('courtesy acknowledgements')
+    expect(replyPersona).toContain('message_bot')
+    expect(replyPersona).not.toContain('you MUST call `respond_to_message`')
+
+    const requestPersona = renderBotPersonaPrompt({
+      activeBotOrigin: {
+        botId: 'p1',
+        botName: 'Lead',
+        hops: 1,
+        maxHops: 5,
+        messageId: '12',
+        directKind: 'request',
+      },
+    })
+    expect(requestPersona).toContain('## Active turn: replying to a bot-origin message')
+    expect(requestPersona).toContain('you MUST call `respond_to_message`')
+    expect(requestPersona).toContain('{ noResponse: true }')
+
+    // 4. AI exchange trigger parser recognizes Direct reply wrapper as bot-origin
+    const inspectorMsgs = parseExchangeMessages({
+      canonicalContext: { messages: [{ role: 'user', content: replyWithRef }] },
+      providerPayload: null,
+    })
+    const triggerSummary = deriveBotAiExchangeTrigger({
+      source: 'chat',
+      messages: inspectorMsgs,
+      activeOrigin: parsedReplyOrigin,
+    })
+    expect(triggerSummary.kind).toBe('bot')
+    expect(triggerSummary.originLabel).toBe('Bot: Worker')
+
+    // 5. Remote Web sanitizers preserve directKind & replyTo safely while stripping paths/recipientMessageId
+    const sanitizedEvent = sanitizeChatEventForWeb(
+      {
+        type: 'outgoing_bot_message',
+        text: 'Done',
+        targetBotId: 'p1',
+        targetBotName: 'Lead',
+        deliveryStatus: 'delivered',
+        toolName: 'respond_to_message',
+        directKind: 'reply',
+        replyTo: { messageId: '12', chainId: 'chain-abc' },
+        recipientMessageId: '99',
+      },
+      'b1',
+    )
+    expect(sanitizedEvent.type === 'outgoing_bot_message' && sanitizedEvent.directKind).toBe('reply')
+    expect(sanitizedEvent.type === 'outgoing_bot_message' && sanitizedEvent.replyTo).toEqual({
+      messageId: '12',
+      chainId: 'chain-abc',
+    })
+    expect('recipientMessageId' in sanitizedEvent).toBe(false)
+
+    const sanitizedTranscript = sanitizeTranscriptForWeb(
+      {
+        busy: false,
+        items: [
+          {
+            kind: 'user',
+            text: 'Done',
+            origin: {
+              kind: 'bot',
+              botId: 'b1',
+              botName: 'Worker',
+              directKind: 'reply',
+              replyTo: { messageId: '42', chainId: 'chain-abc' },
+            },
+          },
+        ],
+      },
+      'p1',
+    )
+    const userItem = sanitizedTranscript.items[0]
+    expect(userItem.kind === 'user' && userItem.origin?.kind === 'bot' && userItem.origin.directKind).toBe('reply')
+    expect(userItem.kind === 'user' && userItem.origin?.kind === 'bot' && userItem.origin.replyTo).toEqual({
+      messageId: '42',
+      chainId: 'chain-abc',
+    })
+
+    // 6. Tool descriptions and AGENTS.md reflect request vs reply contract
+    const msgTool = createMessageBotTool({
+      dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    expect(msgTool.description).toMatch(/direct_wait/i)
+    expect(msgTool.description).toMatch(/guaranteed answer/i)
+    const respondTool = createRespondToMessageTool({
+      respondToMessage: async () => ({ ok: false, code: 'no_obligation', reason: 'unused' }),
+    })
+    expect(respondTool.description).toMatch(/OPTIONAL/i)
+    expect(respondTool.description).toMatch(/no acknowledgement is required/i)
+    expect(respondTool.description).toMatch(/no reciprocal direct_wait/i)
+
+    const agentsMd = renderBotAgentsMd({ id: 'b-top', name: 'Top', createdAt: Date.UTC(2026, 11, 29), about: '' })
+    expect(agentsMd).toContain('Direct requests (`message_bot`')
+    expect(agentsMd).toContain('replies need no acknowledgement')
+  })
+
+  it('prevents acknowledgement loops: sub-bot respond_to_message completes parent wait task, creates zero reciprocal wait task, and lets parent settle silently with no second sub-bot wake', async () => {
+    const dataDir = await makeTempDir('opengit-direct-reply-no-loop-')
+    let parentId = ''
+    let subId = ''
+    let parentReplyTurnCount = 0
+    let subWakeCount = 0
+    let parentReplyPrompt = ''
+    let parentReplyPersona = ''
+    let parentOutgoingMsgId = ''
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'RUN_CHECK') {
+            const res = await callTool('message_bot', { botId: subId, text: 'Check build status' })
+            expect(res.isError).toBe(false)
+            parentOutgoingMsgId = String((res.details as { outgoingMessageId?: string })?.outgoingMessageId ?? '')
+            emit({ type: 'text', delta: 'Asked Worker to check build.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('BUILD_GREEN_ALL_TESTS_PASS')) {
+            parentReplyTurnCount++
+            parentReplyPrompt = message
+            parentReplyPersona = personaPrompt
+            // Settle with plain assistant text ONLY — NO respond_to_message call!
+            emit({ type: 'text', delta: 'Worker confirmed the build is green.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId) {
+          subWakeCount++
+          if (message.includes('Check build status')) {
+            // Reply without quotedMessageId -> reply correlation still works structurally!
+            const res = await callTool('respond_to_message', { text: 'BUILD_GREEN_ALL_TESTS_PASS' })
+            expect(res.isError).toBe(false)
+            emit({ type: 'text', delta: 'Replied to Parent.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Main Bot', about: '' })
+    const sub = await manager.api.create({ name: 'Worker Bot', about: '', parentBotId: parent.id })
+    parentId = parent.id
+    subId = sub.id
+
+    await manager.api.prompt(parent.id, 'RUN_CHECK')
+    await waitFor(
+      async () =>
+        parentReplyTurnCount >= 1 &&
+        !(await manager.api.open(parent.id)).transcript.busy &&
+        !(await manager.api.open(sub.id)).transcript.busy,
+      Boolean,
+    )
+    await new Promise((r) => setTimeout(r, 60))
+
+    // Parent settled in 1 step with ZERO reminders, ZERO outgoing acks, and ZERO second sub-bot wakes!
+    expect(parentReplyTurnCount).toBe(1)
+    expect(subWakeCount).toBe(1)
+    expect(fake.promptCalls.some((c) => c.message.includes('Reminder ('))).toBe(false)
+
+    // Reply prompt & persona identify reply correlation to parent's outgoing message ID and NEVER leak waitTaskId!
+    expect(parentOutgoingMsgId).toMatch(/^\d+$/)
+    expect(parentReplyPrompt).toContain('[Direct reply from bot "Worker Bot"')
+    expect(parentReplyPrompt).toContain(`in reply to your message #${parentOutgoingMsgId}`)
+    expect(parentReplyPrompt).toContain('No acknowledgement required.')
+    expect(parentReplyPersona).toContain('## Active turn: direct reply from a bot')
+    expect(parentReplyPersona).toContain('No acknowledgement or `respond_to_message` call is required')
+
+    const db = manager.getDb()!
+    const parentWaits = db.listWaitTasksForOwner(parent.id)
+    expect(parentWaits).toHaveLength(1)
+    expect(parentWaits[0].status).toBe('completed')
+    expect(parentWaits[0].outcome).toBe('replied')
+    // waitTaskId must never leak into model-visible prompt or persona text!
+    expect(parentReplyPrompt).not.toContain(parentWaits[0].id)
+    expect(parentReplyPersona).not.toContain(parentWaits[0].id)
+    // ZERO reciprocal wait tasks created for sub-bot!
+    expect(db.listWaitTasksForOwner(sub.id)).toHaveLength(0)
+
+    // Parent has only 1 outgoing direct message (the original request), never a courtesy ack!
+    const parentDetail = await manager.api.open(parent.id)
+    const parentOutgoing = parentDetail.transcript.items.filter((i) => i.kind === 'outgoing_bot_message')
+    expect(parentOutgoing).toHaveLength(1)
+    expect(parentOutgoing[0].kind === 'outgoing_bot_message' && parentOutgoing[0].directKind).toBe('request')
+    expect(parentOutgoing[0].kind === 'outgoing_bot_message' && parentOutgoing[0].replyTo).toBeUndefined()
+
+    // Persisted target reply row on parent carries directKind:'reply' and replyTo.messageId === parentOutgoingMsgId (independent of quote!)
+    const parentInboundReply = parentDetail.transcript.items.find(
+      (i) => i.kind === 'user' && i.text === 'BUILD_GREEN_ALL_TESTS_PASS',
+    )
+    expect(parentInboundReply?.kind).toBe('user')
+    if (parentInboundReply?.kind === 'user') {
+      expect(parentInboundReply.quote).toBeUndefined()
+      expect(parentInboundReply.origin).toMatchObject({
+        kind: 'bot',
+        botId: sub.id,
+        directKind: 'reply',
+        replyTo: { messageId: parentOutgoingMsgId },
+      })
+    }
+
+    // Persisted outgoing reply row on sub-bot carries directKind:'reply' and replyTo pointing to sub-bot's inbound message ID!
+    const subDetail = await manager.api.open(sub.id)
+    const subInboundReq = subDetail.transcript.items.find(
+      (i): i is Extract<(typeof subDetail.transcript.items)[number], { kind: 'user' }> =>
+        i.kind === 'user' && i.text === 'Check build status',
+    )
+    const subOutgoing = subDetail.transcript.items.filter((i) => i.kind === 'outgoing_bot_message')
+    expect(subOutgoing).toHaveLength(1)
+    if (subOutgoing[0].kind === 'outgoing_bot_message') {
+      expect(subOutgoing[0].toolName).toBe('respond_to_message')
+      expect(subOutgoing[0].directKind).toBe('reply')
+      expect(subOutgoing[0].replyTo?.messageId).toBe(subInboundReq?.id)
+      expect(subOutgoing[0].replyTo?.chainId).toBeTruthy()
+    }
+  })
+
+  it('allows optional respond_to_message continuation on reply turns (with/without quotes, no wait task) while message_bot follow-up creates required obligation and wait task', async () => {
+    const dataDir = await makeTempDir('opengit-direct-reply-continue-')
+    let parentId = ''
+    let subId = ''
+    let subOptionalReplyPrompt = ''
+    let subOptionalReplySettled = false
+    let subFollowupReminderCount = 0
+    let subFollowupDone = false
+    let subFirstOutgoingId = ''
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'STEP_1_START') {
+            await callTool('message_bot', { botId: subId, text: 'Initial audit' })
+            emit({ type: 'text', delta: 'Started audit.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('AUDIT_DRAFT_READY')) {
+            // Optional continuation via respond_to_message WITH quotedMessageId!
+            const m = /message #(\d+)/.exec(message)
+            const r = await callTool('respond_to_message', {
+              text: 'OPTIONAL_NOTE: thanks, also keep logs.',
+              ...(m ? { quotedMessageId: Number(m[1]) } : {}),
+            })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Sent optional note.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message === 'STEP_2_FOLLOWUP_REQUEST') {
+            // New follow-up requiring a guaranteed answer uses message_bot!
+            const r = await callTool('message_bot', { botId: subId, text: 'REQUIRED_FOLLOWUP: run integration suite' })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Sent required follow-up.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('INTEGRATION_SUITE_PASSED')) {
+            subFollowupDone = true
+            emit({ type: 'text', delta: 'Follow-up complete.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId) {
+          if (message.includes('Initial audit')) {
+            const r = await callTool('respond_to_message', { text: 'AUDIT_DRAFT_READY' })
+            expect(r.isError).toBe(false)
+            subFirstOutgoingId = String((r.details as { outgoingMessageId?: string })?.outgoingMessageId ?? '')
+            emit({ type: 'text', delta: 'Sent draft.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('OPTIONAL_NOTE: thanks, also keep logs.')) {
+            subOptionalReplyPrompt = message
+            subOptionalReplySettled = true
+            // Settle silently with plain text -> must NOT trigger any reminder!
+            emit({ type: 'text', delta: 'Noted, keeping logs.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('REQUIRED_FOLLOWUP: run integration suite')) {
+            // Forget respond_to_message -> must trigger reminder 1/2 because this is a message_bot request!
+            emit({ type: 'text', delta: 'Ran suite locally without replying.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('Reminder (1/2)') && message.includes('respond_to_message')) {
+            subFollowupReminderCount++
+            const r = await callTool('respond_to_message', { text: 'INTEGRATION_SUITE_PASSED' })
+            expect(r.isError).toBe(false)
+            emit({ type: 'text', delta: 'Reported suite pass.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Lead', about: '' })
+    const sub = await manager.api.create({ name: 'Auditor', about: '', parentBotId: parent.id })
+    parentId = parent.id
+    subId = sub.id
+
+    // Step 1: request -> reply -> parent optional respond_to_message (with quote) -> sub settles silently!
+    await manager.api.prompt(parent.id, 'STEP_1_START')
+    await waitFor(
+      async () =>
+        subOptionalReplySettled &&
+        !(await manager.api.open(parent.id)).transcript.busy &&
+        !(await manager.api.open(sub.id)).transcript.busy,
+      Boolean,
+    )
+    await new Promise((r) => setTimeout(r, 50))
+
+    // Sub received optional reply correlated to sub's own earlier outgoing message AND carrying the quote!
+    expect(subFirstOutgoingId).toMatch(/^\d+$/)
+    expect(subOptionalReplyPrompt).toContain('[Direct reply from bot "Lead"')
+    expect(subOptionalReplyPrompt).toContain(`in reply to your message #${subFirstOutgoingId}`)
+    expect(subOptionalReplyPrompt).toContain('AUDIT_DRAFT_READY')
+    expect(fake.promptCalls.some((c) => c.message.includes('Reminder ('))).toBe(false)
+
+    // Only 1 wait task exists on parent (the initial message_bot, now completed); ZERO wait tasks from either reply!
+    const db = manager.getDb()!
+    expect(db.listWaitTasksForOwner(parent.id)).toHaveLength(1)
+    expect(db.listWaitTasksForOwner(parent.id)[0].status).toBe('completed')
+    expect(db.listWaitTasksForOwner(sub.id)).toHaveLength(0)
+
+    // Step 2: parent follow-up via message_bot creates a second wait task + required obligation!
+    await manager.api.prompt(parent.id, 'STEP_2_FOLLOWUP_REQUEST')
+    await waitFor(() => subFollowupDone, Boolean)
+    expect(subFollowupReminderCount).toBe(1)
+    const waitsAfterFollowup = db.listWaitTasksForOwner(parent.id)
+    expect(waitsAfterFollowup).toHaveLength(2)
+    expect(waitsAfterFollowup.every((w) => w.status === 'completed' && w.outcome === 'replied')).toBe(true)
+    expect(db.listWaitTasksForOwner(sub.id)).toHaveLength(0)
+  })
+
+  it('handles queued & steered direct replies, durable inbox restart persistence, and legacy payloads without reply metadata', async () => {
+    const dataDir = await makeTempDir('opengit-direct-reply-inbox-')
+    let parentId = ''
+    let subId = ''
+    let releaseParentHold!: () => void
+    const parentHoldGate = new Promise<void>((r) => {
+      releaseParentHold = r
+    })
+    let parentHolding = false
+    let steeredReplyHandled = false
+    let queuedReplyHandled = false
+    let parentSteerPersona = ''
+    let parentQueuedPrompt = ''
+
+    const fake1 = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'HOLD_PARENT_TURN') {
+            parentHolding = true
+            await parentHoldGate
+            steeredReplyHandled = true
+            // Settle with plain text after steered direct reply -> ZERO reminders!
+            emit({ type: 'text', delta: 'Finished held turn with steered reply.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('QUEUED_REPLY_BODY')) {
+            queuedReplyHandled = true
+            parentQueuedPrompt = message
+            parentSteerPersona = personaPrompt
+            emit({ type: 'text', delta: 'Handled queued reply silently.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message === 'KICK_SUB_1') {
+            await callTool('message_bot', { botId: subId, text: 'TASK_FOR_STEERED_REPLY' })
+            emit({ type: 'text', delta: 'Sent task 1.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId) {
+          if (message.includes('TASK_FOR_STEERED_REPLY')) {
+            // Wait until parent is holding so this reply queues on parent's inbox!
+            await waitFor(() => parentHolding, Boolean)
+            await callTool('respond_to_message', { text: 'STEERED_REPLY_BODY' })
+            emit({ type: 'text', delta: 'Sent steered reply.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const sharedDb1 = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb1.open()
+    const queues1 = createQueuesService({ sharedDb: sharedDb1, recordDeadLetterErrors: false })
+    const mgr1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dataDir,
+      queues: queues1,
+      emitEvent: () => undefined,
+    })
+    queues1.start()
+
+    const parent = await mgr1.api.create({ name: 'Parent Q', about: '' })
+    const sub = await mgr1.api.create({ name: 'Sub Q', about: '', parentBotId: parent.id })
+    parentId = parent.id
+    subId = sub.id
+
+    // 1. Trigger sub-bot to reply while parent is busy on HOLD_PARENT_TURN so the reply queues on parent.
+    await mgr1.api.prompt(parent.id, 'KICK_SUB_1')
+    await waitFor(
+      async () => !(await mgr1.api.open(parent.id)).transcript.busy,
+      Boolean,
+    )
+    await mgr1.api.prompt(parent.id, 'HOLD_PARENT_TURN')
+    await waitFor(
+      async () => ((await mgr1.api.open(parent.id)).transcript.queued ?? []).some((q) => q.text === 'STEERED_REPLY_BODY'),
+      Boolean,
+    )
+
+    // Also enqueue a second direct reply directly onto parent's durable inbox to test queued drain after steer!
+    const queuedReplyItem: BotInboxItem = {
+      version: BOT_INBOX_PAYLOAD_VERSION,
+      botId: parent.id,
+      kind: 'bot',
+      text: 'QUEUED_REPLY_BODY',
+      origin: {
+        kind: 'bot',
+        botId: sub.id,
+        botName: 'Sub Q',
+        directKind: 'reply',
+        replyTo: { messageId: '1', chainId: 'chain-q' },
+      },
+      chain: { chainId: 'chain-q', hops: 2, path: [parent.id, sub.id, parent.id] },
+      createdAt: Date.now(),
+    }
+    queues1.push(BOT_INBOX_QUEUE_NAME, queuedReplyItem, { partitionKey: botInboxPartitionKey(parent.id) })
+
+    // 2. Steer STEERED_REPLY_BODY onto parent!
+    const queuedList = (await mgr1.api.open(parent.id)).transcript.queued ?? []
+    const steerTarget = queuedList.find((q) => q.text === 'STEERED_REPLY_BODY')!
+    await mgr1.api.steerQueued(parent.id, steerTarget.id)
+    expect(fake1.steerCalls).toHaveLength(1)
+    const steeredMsg = fake1.steerCalls[0].message
+    const steeredIdMatch = /\[Direct reply from bot "Sub Q" \(id: [^,]+, message #(\d+), in reply to your message #\d+, hop 2\/5\): No acknowledgement required\.\]/.exec(
+      steeredMsg,
+    )
+    expect(steeredIdMatch).not.toBeNull()
+    const reservedSteerId = Number(steeredIdMatch![1])
+    fake1.emittersBySession.get(parent.id)!({ type: 'steer_delivered' })
+    expect(mgr1.getDb()!.readMessage(parent.id, reservedSteerId)?.text).toBe('STEERED_REPLY_BODY')
+    expect(fake1.personaBySession.get(parent.id)).toContain('## Active turn: direct reply from a bot')
+
+    // Release held turn -> settles silently with ZERO reminders, then drains QUEUED_REPLY_BODY silently too!
+    releaseParentHold()
+    await waitFor(
+      async () =>
+        steeredReplyHandled &&
+        queuedReplyHandled &&
+        !(await mgr1.api.open(parent.id)).transcript.busy,
+      Boolean,
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    expect(fake1.promptCalls.some((c) => c.message.includes('Reminder ('))).toBe(false)
+    expect(parentQueuedPrompt).toContain('[Direct reply from bot "Sub Q"')
+    expect(parentQueuedPrompt).toContain('in reply to your message #1')
+    expect(parentSteerPersona).toContain('## Active turn: direct reply from a bot')
+
+    // 3. Restart test: push BOTH a reply payload (directKind:'reply') and a legacy payload (NO directKind/replyTo) into durable bot.inbox before restart!
+    mgr1.shutdown()
+    queues1.push(
+      BOT_INBOX_QUEUE_NAME,
+      {
+        version: BOT_INBOX_PAYLOAD_VERSION,
+        botId: parent.id,
+        kind: 'bot',
+        text: 'RESTART_REPLY_PAYLOAD',
+        origin: {
+          kind: 'bot',
+          botId: sub.id,
+          botName: 'Sub Q',
+          directKind: 'reply',
+          replyTo: { messageId: '1', chainId: 'chain-restart' },
+        },
+        chain: { chainId: 'chain-restart', hops: 2, path: [parent.id, sub.id, parent.id] },
+        createdAt: Date.now(),
+      } satisfies BotInboxItem,
+      { partitionKey: botInboxPartitionKey(parent.id) },
+    )
+    queues1.push(
+      BOT_INBOX_QUEUE_NAME,
+      {
+        version: BOT_INBOX_PAYLOAD_VERSION,
+        botId: parent.id,
+        kind: 'bot',
+        text: 'LEGACY_NO_METADATA_PAYLOAD',
+        origin: { kind: 'bot', botId: sub.id, botName: 'Sub Q' },
+        chain: { chainId: 'chain-legacy', hops: 1, path: [sub.id, parent.id] },
+        createdAt: Date.now() + 1,
+      } satisfies BotInboxItem,
+      { partitionKey: botInboxPartitionKey(parent.id) },
+    )
+    queues1.shutdown()
+    sharedDb1.close()
+
+    const restartEvents: Array<{ msg: string; persona: string; isContinuation: boolean }> = []
+    const fake2 = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          restartEvents.push({ msg: message, persona: personaPrompt, isContinuation })
+          if (message.includes('Reminder (1/2)') && message.includes('respond_to_message')) {
+            await callTool('respond_to_message', { noResponse: true })
+          }
+          emit({ type: 'text', delta: 'Handled after restart.' })
+          emit({ type: 'message_end' })
+          return 'completed'
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+    const sharedDb2 = createSharedOpengitDb({ filePath: () => path.join(dataDir, 'opengit.sqlite') })
+    sharedDb2.open()
+    const queues2 = createQueuesService({ sharedDb: sharedDb2, recordDeadLetterErrors: false })
+    const mgr2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dataDir,
+      queues: queues2,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => {
+      queues2.shutdown()
+      mgr2.shutdown()
+      sharedDb2.close()
+    })
+    queues2.start()
+
+    await waitFor(
+      () => restartEvents.some((e) => e.msg.includes('Reminder (1/2)')),
+      Boolean,
+      6_000,
+    )
+    await waitFor(
+      async () => !(await mgr2.api.open(parent.id)).transcript.busy,
+      Boolean,
+    )
+
+    // Durable reply payload settled silently in 1 step (no reminder)
+    const restartReplyStep = restartEvents.find((e) => e.msg.includes('RESTART_REPLY_PAYLOAD'))
+    expect(restartReplyStep).toBeDefined()
+    expect(restartReplyStep?.msg).toContain('[Direct reply from bot "Sub Q"')
+    expect(restartReplyStep?.persona).toContain('## Active turn: direct reply from a bot')
+
+    // Legacy payload without directKind/replyTo retained required-obligation enforcement (triggered Reminder 1/2!)
+    const legacyStep = restartEvents.find((e) => e.msg.includes('LEGACY_NO_METADATA_PAYLOAD'))
+    expect(legacyStep).toBeDefined()
+    expect(legacyStep?.msg).toContain('[Message from bot "Sub Q"')
+    expect(legacyStep?.persona).toContain('## Active turn: replying to a bot-origin message')
+    expect(restartEvents.filter((e) => e.isContinuation)).toHaveLength(1)
+  })
+
+  it('enforces hourly budget and hop caps on reply continuations while keeping noResponse: true exempt, and works end-to-end through real Pi SDK agent_before_settle', async () => {
+    const dataDir = await makeTempDir('opengit-pi-reply-noloop-')
+    const agentDir = path.join(dataDir, 'agent-runtime')
+    let childId = ''
+    let parentTurnCount = 0
+    let childTurnCount = 0
+    let parentSawDirectReply = false
+
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        const body = JSON.parse(raw) as {
+          messages?: Array<{ role?: string; content?: unknown }>
+        }
+        const msgs = body.messages ?? []
+        const systemText = msgs
+          .filter((m) => m.role === 'system')
+          .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+          .join('\n')
+        const lastMsg = msgs[msgs.length - 1]
+        const allText = JSON.stringify(msgs)
+
+        const sendSse = (payloads: unknown[]) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          for (const p of payloads) res.write(`data: ${JSON.stringify(p)}\n\n`)
+          res.end('data: [DONE]\n\n')
+        }
+        const textSse = (text: string) =>
+          sendSse([
+            { id: 'c1', model: 'mock-model', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] },
+            { id: 'c1', model: 'mock-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+          ])
+        const toolSse = (id: string, name: string, args: Record<string, unknown>) =>
+          sendSse([
+            {
+              id: 'c2',
+              model: 'mock-model',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { id: 'c2', model: 'mock-model', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ])
+
+        if (systemText.includes('You are "Pi Reply Parent"')) {
+          parentTurnCount++
+          if (lastMsg?.role === 'tool') {
+            textSse('Delegated to child.')
+            return
+          }
+          if (allText.includes('PI_SUB_FINAL_ANSWER')) {
+            parentSawDirectReply = true
+            // Return plain assistant text ONLY — NO respond_to_message! Pi agent_before_settle must NOT inject a reminder!
+            textSse('All done, reporting summary to user.')
+            return
+          }
+          toolSse('tc-req-1', 'message_bot', { botId: childId, text: 'PI_RUN_TASK' })
+          return
+        }
+
+        if (systemText.includes('You are "Pi Reply Child"')) {
+          childTurnCount++
+          if (lastMsg?.role === 'tool') {
+            textSse('Child replied.')
+            return
+          }
+          toolSse('tc-rep-1', 'respond_to_message', { text: 'PI_SUB_FINAL_ANSWER' })
+          return
+        }
+
+        textSse('Fallback')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    closeables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve())
+        }),
+    )
+    const addr = server.address() as { port: number }
+    const settings: AiSettings = {
+      providers: [
+        {
+          id: 'mock-pi',
+          name: 'Mock Pi',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          apiKey: 'test-key',
+          models: [{ id: 'mock-model', name: 'Mock Model', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'mock-pi', id: 'mock-model' },
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: settings })
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: settings,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Pi Reply Parent', about: '' })
+    const child = await manager.api.create({ name: 'Pi Reply Child', about: '', parentBotId: parent.id })
+    childId = child.id
+
+    await manager.api.prompt(parent.id, 'Run task on child')
+    await waitFor(
+      async () =>
+        parentSawDirectReply &&
+        !(await manager.api.open(parent.id)).transcript.busy &&
+        !(await manager.api.open(child.id)).transcript.busy,
+      Boolean,
+      10_000,
+    )
+    await new Promise((r) => setTimeout(r, 80))
+
+    // Parent: request call (1) + post-tool text (2) + reply turn plain text settle (3) — zero reminders!
+    expect(parentTurnCount).toBe(3)
+    // Child: reply call (1) + post-tool text (2) — never woken a second time!
+    expect(childTurnCount).toBe(2)
+    const db = manager.getDb()!
+    expect(db.listWaitTasksForOwner(parent.id)).toHaveLength(1)
+    expect(db.listWaitTasksForOwner(parent.id)[0]).toMatchObject({ status: 'completed', outcome: 'replied' })
+    expect(db.listWaitTasksForOwner(child.id)).toHaveLength(0)
+  }, 15_000)
+
+  it('enforces call/budget caps on reply-to-reply loops while keeping noResponse: true exempt on optional reply turns', async () => {
+    const dataDir = await makeTempDir('opengit-reply-budget-cap-')
+    let parentId = ''
+    let subId = ''
+    let budgetBlockedReason = ''
+    let noResponseSucceededOnReply = false
+
+    const fake = createFakeBotBackend({
+      enforceBeforeSettle: true,
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+        if (sessionId === parentId) {
+          if (message === 'START_BUDGET_TEST') {
+            await callTool('message_bot', { botId: subId, text: 'PING_1' })
+            emit({ type: 'text', delta: 'Sent PING_1.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+          if (message.includes('PONG_1')) {
+            // Parent has only maxCallsPerHour: 1 -> attempting to send a reply must be blocked by call budget!
+            const blocked = await callTool('respond_to_message', { text: 'EXTRA_REPLY_OVER_BUDGET' })
+            expect(blocked.isError).toBe(true)
+            budgetBlockedReason = blocked.text
+            // Even at zero budget on an optional reply turn, noResponse: true stays accepted and closes cleanly!
+            const closed = await callTool('respond_to_message', { noResponse: true })
+            expect(closed.isError).toBe(false)
+            noResponseSucceededOnReply = true
+            emit({ type: 'text', delta: 'Closed cleanly after budget limit.' })
+            emit({ type: 'message_end' })
+            return 'completed'
+          }
+        }
+        if (sessionId === subId && message.includes('PING_1')) {
+          await callTool('respond_to_message', { text: 'PONG_1' })
+          emit({ type: 'text', delta: 'Sent PONG_1.' })
+          emit({ type: 'message_end' })
+          return 'completed'
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        return 'completed'
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      communicationGuard: { maxHops: 5, maxCallsPerHour: 1, maxTokensPerHour: 50_000 },
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const parent = await manager.api.create({ name: 'Budget Parent', about: '' })
+    const sub = await manager.api.create({ name: 'Budget Sub', about: '', parentBotId: parent.id })
+    parentId = parent.id
+    subId = sub.id
+
+    await manager.api.prompt(parent.id, 'START_BUDGET_TEST')
+    await waitFor(() => noResponseSucceededOnReply, Boolean)
+    expect(budgetBlockedReason).toMatch(/budget|Finish this turn normally/i)
+    expect(manager.getDb()!.listWaitTasksForOwner(sub.id)).toHaveLength(0)
   })
 })

@@ -568,4 +568,142 @@ describe('Direct bot-to-bot messaging with required responses E2E (issue #169)',
     await page.locator('[data-testid="bot-message-user"][data-origin="bot"]').filter({ hasText: 'ALERT_PR_169_FAILED' }).waitFor()
     expect(await page.getByTestId('bot-message-system').count()).toBe(0)
   })
+
+  test('direct reply settles silently on parent with zero acknowledgement loop, zero reciprocal wait task, and accurate Tasks view (issue #194)', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# direct reply semantics e2e\n')
+      f.commit('Initial', '2026-12-29T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-direct-reply-194-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let subId = ''
+    let subWakeCount = 0
+    let parentHandledReply = false
+    let parentSawDirectReplyPrompt = ''
+    let parentSawDirectReplySystem = ''
+    let callSeq = 0
+
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (req.system.includes('You are "Main Coordinator"')) {
+        if (last?.role === 'tool') {
+          return 'Delegated task to specialist.'
+        }
+        if (req.lastUser.includes('START_NO_LOOP_TASK')) {
+          return {
+            type: 'tool_call',
+            id: `c194-${++callSeq}`,
+            name: 'message_bot',
+            args: { botId: subId, text: 'CHECK_REPO_HEALTH' },
+          }
+        }
+        if (req.lastUser.includes('HEALTH_REPORT_ALL_GREEN')) {
+          parentHandledReply = true
+          parentSawDirectReplyPrompt = req.lastUser
+          parentSawDirectReplySystem = req.system
+          // Plain assistant text ONLY — NO respond_to_message call!
+          return 'All repository checks passed.'
+        }
+      }
+
+      if (req.system.includes('You are "Health Sub"')) {
+        if (last?.role === 'tool') {
+          return 'Sent health report to Main Coordinator.'
+        }
+        if (req.lastUser.includes('CHECK_REPO_HEALTH')) {
+          subWakeCount++
+          return {
+            type: 'tool_call',
+            id: `c194-${++callSeq}`,
+            name: 'respond_to_message',
+            args: { text: 'HEALTH_REPORT_ALL_GREEN: 0 warnings, 0 errors.' },
+          }
+        }
+      }
+
+      return 'Idle.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    const createdParent = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [{ name: 'Main Coordinator', about: 'Coordinates specialists.' }]),
+    )) as { ok: boolean; value: { id: string } }
+    const parentId = createdParent.value.id
+
+    const createdSub = (await page.evaluate(
+      (pid: string) =>
+        window.opengit.invoke('bots.create', [{ name: 'Health Sub', about: 'Checks repository health.', parentBotId: pid }]),
+      parentId,
+    )) as { ok: boolean; value: { id: string } }
+    subId = createdSub.value.id
+
+    await page.evaluate((pid: string) => window.opengit.invoke('bots.prompt', [pid, 'START_NO_LOOP_TASK']), parentId)
+    await expect.poll(() => parentHandledReply, { timeout: 25_000 }).toBe(true)
+
+    // Wait briefly to confirm no reminder continuation or second sub-bot wake occurs!
+    await page.waitForTimeout(400)
+    expect(subWakeCount).toBe(1)
+    expect(endpoint.requests.some((r) => r.lastUser.includes('Reminder ('))).toBe(false)
+
+    // Verify direct reply prompt wrapper & persona guidance
+    expect(parentSawDirectReplyPrompt).toContain('[Direct reply from bot "Health Sub"')
+    expect(parentSawDirectReplyPrompt).toMatch(/in reply to your message #\d+/)
+    expect(parentSawDirectReplyPrompt).toContain('No acknowledgement required.')
+    expect(parentSawDirectReplySystem).toContain('## Active turn: direct reply from a bot')
+    expect(parentSawDirectReplySystem).toContain('No acknowledgement or `respond_to_message` call is required')
+
+    // Verify Tasks API & SQLite: original wait task completed 'replied', ZERO reciprocal wait task on sub-bot, zero ack message!
+    const parentTasks = (await page.evaluate(
+      (bid: string) => window.opengit.invoke('bots.listTasks', [bid, { includeTerminal: true }]),
+      parentId,
+    )) as { ok: boolean; value: { activeCount: number; tasks: Array<{ kind: string; status: string; outcome: string | null }> } }
+    expect(parentTasks.ok).toBe(true)
+    expect(parentTasks.value.activeCount).toBe(0)
+    expect(parentTasks.value.tasks).toHaveLength(1)
+    expect(parentTasks.value.tasks[0]).toMatchObject({ kind: 'direct_wait', status: 'completed', outcome: 'replied' })
+
+    const subTasks = (await page.evaluate(
+      (bid: string) => window.opengit.invoke('bots.listTasks', [bid, { includeTerminal: true }]),
+      subId,
+    )) as { ok: boolean; value: { activeCount: number; tasks: unknown[] } }
+    expect(subTasks.ok).toBe(true)
+    expect(subTasks.value.activeCount).toBe(0)
+    expect(subTasks.value.tasks).toHaveLength(0)
+
+    const sqlite = require('node:sqlite') as {
+      DatabaseSync: new (file: string) => {
+        prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }
+        close: () => void
+      }
+    }
+    const db = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const parentOutgoing = db
+        .prepare("SELECT payload FROM bot_messages WHERE bot_id = ? AND json_extract(payload, '$.kind') = 'outgoing_bot_message'")
+        .all(parentId)
+      expect(parentOutgoing).toHaveLength(1)
+      expect(JSON.parse(String(parentOutgoing[0].payload)).directKind).toBe('request')
+
+      const waitRows = db.prepare('SELECT id, owner_bot_id, status, outcome FROM bot_wait_tasks').all()
+      expect(waitRows).toHaveLength(1)
+      expect(waitRows[0]).toMatchObject({ owner_bot_id: parentId, status: 'completed', outcome: 'replied' })
+      // Internal waitTaskId never leaked into model-visible prompts!
+      expect(parentSawDirectReplyPrompt).not.toContain(String(waitRows[0].id))
+      expect(parentSawDirectReplySystem).not.toContain(String(waitRows[0].id))
+    } finally {
+      db.close()
+    }
+
+    // Verify Desktop UI: parent shows final assistant answer & only 1 outgoing bubble, and Tasks view shows completed task with no failed/waiting tasks.
+    await page.getByTestId('toolbar-bots').click()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${parentId}"]`).click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All repository checks passed.' }).waitFor()
+    expect(await page.getByTestId('bot-message-outgoing').count()).toBe(1)
+  })
 })

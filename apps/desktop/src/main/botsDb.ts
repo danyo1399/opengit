@@ -22,6 +22,7 @@ import {
   type AgentTranscript,
   type AgentTranscriptItem,
   type BotNotificationMeta,
+  type DirectBotMessageKind,
   type MessageChainMeta,
   type MessageOrigin,
   type MessageQuote,
@@ -69,6 +70,7 @@ import {
   normalizeSkillNameKey,
   parseBotNotificationMeta,
   parseBotSettingsJson,
+  parseDirectBotMessageReplyTo,
   parseMessageChain,
   parseMessageOrigin,
   parseMessageQuote,
@@ -1110,6 +1112,9 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       obj.toolName === 'respond_to_message' ? 'respond_to_message' : 'message_bot'
     const toolCallId =
       typeof obj.toolCallId === 'string' && obj.toolCallId.trim() ? obj.toolCallId.trim() : undefined
+    const directKind: DirectBotMessageKind | undefined =
+      obj.directKind === 'request' || obj.directKind === 'reply' ? obj.directKind : undefined
+    const replyTo = parseDirectBotMessageReplyTo(obj.replyTo)
     const recipientMessageId =
       typeof obj.recipientMessageId === 'string' && obj.recipientMessageId.trim()
         ? obj.recipientMessageId.trim()
@@ -1127,6 +1132,8 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       deliveryStatus,
       toolName,
       ...(toolCallId ? { toolCallId } : {}),
+      ...(directKind ? { directKind } : {}),
+      ...(replyTo ? { replyTo } : {}),
       ...(attachments?.length ? { attachments } : {}),
       ...(quote ? { quote } : {}),
       ...(chain ? { chain } : {}),

@@ -12,6 +12,8 @@ import type {
   AgentTranscript,
   AgentTranscriptItem,
   BotNotificationMeta,
+  DirectBotMessageKind,
+  DirectBotMessageReplyTo,
   MessageChainMeta,
   MessageOrigin,
   MessageQuote,
@@ -204,6 +206,8 @@ export {
 export type {
   AgentAttachmentKind,
   BotNotificationMeta,
+  DirectBotMessageKind,
+  DirectBotMessageReplyTo,
   MessageChainMeta,
   MessageOrigin,
   MessageQuote,
@@ -2947,14 +2951,14 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Bot-to-bot messaging',
           '',
-          '- Direct messages (`message_bot`) target your direct parent only (no channel events); reply via `respond_to_message` (or `{ noResponse: true }`).',
-          '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
+          '- Direct requests (`message_bot`, direct parent only, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
+          '- Channels (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
-          '- Direct messages (`message_bot`) target direct sub-bots or top-level peers (no channel events); reply via `respond_to_message` (or `{ noResponse: true }`).',
-          '- Channel messages (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
+          '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
+          '- Channels (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
         ].join('\n'),
   )
   const subBotLines = [
@@ -3245,6 +3249,8 @@ export function renderBotPersonaPrompt(
       messageId?: string
       channelId?: string
       channelSeq?: number
+      directKind?: DirectBotMessageKind
+      replyTo?: DirectBotMessageReplyTo
     }
     activeSystemOrigin?: {
       source?: string
@@ -3264,26 +3270,44 @@ export function renderBotPersonaPrompt(
         ? `, channel: ${bot.activeBotOrigin.channelId}, seq: ${bot.activeBotOrigin.channelSeq}`
         : ''
     const messageMeta = bot.activeBotOrigin.messageId ? `, message #${bot.activeBotOrigin.messageId}` : ''
-    const lines = [
-      '## Active turn: replying to a bot-origin message',
-      `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
-    ]
     if (bot.activeBotOrigin.channelId) {
-      lines.push(
+      const lines = [
+        '## Active turn: replying to a bot-origin message',
+        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
         'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.',
         'Answer once directly in your response. Do NOT call `post_channel_message` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
-      )
+      ]
+      sections.push(lines.join('\n'))
+    } else if (bot.activeBotOrigin.directKind === 'reply') {
+      const replyTargetNote = bot.activeBotOrigin.replyTo?.messageId
+        ? ` in reply to your earlier message #${bot.activeBotOrigin.replyTo.messageId}`
+        : bot.activeBotOrigin.replyTo?.chainId
+          ? ` to your earlier direct message (chain ${bot.activeBotOrigin.replyTo.chainId})`
+          : ' to your earlier direct message'
+      const quoteHint = bot.activeBotOrigin.messageId
+        ? ` (pass \`quotedMessageId: ${bot.activeBotOrigin.messageId}\` only if quoting a specific excerpt is needed)`
+        : ''
+      const lines = [
+        '## Active turn: direct reply from a bot',
+        `This message is a direct reply from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops})${replyTargetNote}.`,
+        'No acknowledgement or `respond_to_message` call is required. If this reply answers your request and no further bot action is needed, finish normally with plain assistant text (do not send courtesy acknowledgements such as "thanks" or "got it").',
+        `Only call \`respond_to_message\`${quoteHint} if you need to answer, clarify, or optionally continue this exchange; that sends another optional reply without creating a wait task.`,
+        'If you need a guaranteed reply to a new request or follow-up task, use `message_bot` instead.',
+      ]
+      sections.push(lines.join('\n'))
     } else {
       const quoteHint = bot.activeBotOrigin.messageId
-        ? ` (you may optionally pass \`quotedMessageId: ${bot.activeBotOrigin.messageId}\` for context)`
+        ? ` (pass \`quotedMessageId: ${bot.activeBotOrigin.messageId}\` only if quoting a specific excerpt adds needed context)`
         : ''
-      lines.push(
-        'This is a direct bot-to-bot message. Plain assistant text in your own transcript is NOT delivered back to the sender.',
+      const lines = [
+        '## Active turn: replying to a bot-origin message',
+        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}).`,
+        'This is a direct bot-to-bot request. Plain assistant text in your own transcript is NOT delivered back to the sender.',
         `Before this turn can settle, you MUST call \`respond_to_message\` with either a reply payload (\`text\`, optional \`attachments\`, optional \`quotedMessageId\`)${quoteHint} to reply directly to "${senderLabel}", or \`{ noResponse: true }\` to close explicitly without sending a message.`,
-        'Use `message_bot` only if you need to initiate a separate new direct message to another permitted bot.',
-      )
+        'Use `message_bot` only if you need to initiate a separate new direct request to another permitted bot.',
+      ]
+      sections.push(lines.join('\n'))
     }
-    sections.push(lines.join('\n'))
   } else if (bot.activeSystemOrigin) {
     const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
     if (bot.activeSystemOrigin.source === 'background-job') {
@@ -3451,6 +3475,38 @@ export function resolveQuoteAuthorLabel(
   return options.currentBotName
 }
 
+/** Validate and normalize a safe identifier token (no control characters or path separators). */
+export function parseSafeReplyMessageId(raw: unknown): string | undefined {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : undefined
+  }
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.replace(QUOTE_CONTROL_CHARS_RE, '').replace(/[\r\n]+/g, '').trim()
+  if (!trimmed || trimmed.length > 64 || /[\\/]/.test(trimmed)) return undefined
+  return trimmed
+}
+
+/** Validate and normalize structured reply correlation metadata (`replyTo`). */
+export function parseDirectBotMessageReplyTo(raw: unknown): DirectBotMessageReplyTo | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const item = raw as { messageId?: unknown; chainId?: unknown }
+  const messageId = parseSafeReplyMessageId(item.messageId)
+  const rawChainId = typeof item.chainId === 'string'
+    ? item.chainId.replace(QUOTE_CONTROL_CHARS_RE, '').replace(/[\r\n]+/g, '').trim()
+    : ''
+  const chainId = rawChainId && rawChainId.length <= 128 && !/[\\/]/.test(rawChainId) ? rawChainId : undefined
+  if (!messageId && !chainId) return undefined
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(chainId ? { chainId } : {}),
+  }
+}
+
+/** True when `origin` represents a direct `respond_to_message` reply (optional response context). */
+export function isDirectBotReplyOrigin(origin?: MessageOrigin): boolean {
+  return Boolean(origin && origin.kind === 'bot' && !origin.channelId && origin.directKind === 'reply')
+}
+
 /** Validate and normalize a persisted `origin` object from `bot_messages.payload`. */
 export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
   if (!raw || typeof raw !== 'object') return undefined
@@ -3462,6 +3518,8 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     label?: unknown
     channelId?: unknown
     channelSeq?: unknown
+    directKind?: unknown
+    replyTo?: unknown
   }
   const channelId = typeof item.channelId === 'string' && item.channelId.trim() ? item.channelId.trim() : undefined
   const channelSeq =
@@ -3473,12 +3531,17 @@ export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
     const botId = typeof item.botId === 'string' ? item.botId.trim() : ''
     if (!botId) return undefined
     const botName = typeof item.botName === 'string' && item.botName.trim() ? item.botName.trim() : undefined
+    const directKind: DirectBotMessageKind | undefined =
+      !channelId && (item.directKind === 'request' || item.directKind === 'reply') ? item.directKind : undefined
+    const replyTo = !channelId ? parseDirectBotMessageReplyTo(item.replyTo) : undefined
     return {
       kind: 'bot',
       botId,
       ...(botName ? { botName } : {}),
       ...(channelId ? { channelId } : {}),
       ...(channelSeq !== undefined ? { channelSeq } : {}),
+      ...(directKind ? { directKind } : {}),
+      ...(replyTo ? { replyTo } : {}),
     }
   }
   if (item.kind === 'system') {
@@ -3571,6 +3634,15 @@ export function formatOriginPrompt(
     const catchUpHint = origin.channelId
       ? ' Call read_channel to catch up on channel activity before acting.'
       : ''
+    if (!origin.channelId && origin.directKind === 'reply') {
+      const replyMessageId = parseSafeReplyMessageId(origin.replyTo?.messageId)
+      if (replyMessageId) {
+        return `[Direct reply from bot "${sender}" (id: ${origin.botId}${messageInfo}, in reply to your message #${replyMessageId}${hopInfo}): No acknowledgement required.]\n\n${text}`
+      }
+      const fallbackChainId = origin.replyTo?.chainId || chain?.chainId
+      const chainInfo = fallbackChainId ? `, chain ${fallbackChainId}` : ''
+      return `[Direct reply from bot "${sender}" (id: ${origin.botId}${messageInfo}${chainInfo}${hopInfo}) to your earlier message: No acknowledgement required.]\n\n${text}`
+    }
     return `[Message from bot "${sender}" (id: ${origin.botId}${messageInfo}${hopInfo}${channelInfo}):${catchUpHint}]\n\n${text}`
   }
   if (origin?.kind === 'system') {

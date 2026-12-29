@@ -27,10 +27,42 @@ export interface MessageQuote {
   authorBotName?: string
 }
 
+/**
+ * Semantic kind of a direct bot-to-bot message (omitted for channel messages and legacy payloads).
+ * - `'request'`: initiated via `message_bot` (or legacy direct messages without `directKind`), carrying a required response obligation and sender `direct_wait` task.
+ * - `'reply'`: delivered via `respond_to_message`, carrying an optional response context with no pre-settle enforcement/reminders and no reciprocal `direct_wait` task.
+ */
+export type DirectBotMessageKind = 'request' | 'reply'
+
+/**
+ * Structured reply correlation metadata attached to a direct `respond_to_message` delivery.
+ * Independent of optional `quotedMessageId` display/context quotes and never exposes internal `waitTaskId` or filesystem paths.
+ */
+export interface DirectBotMessageReplyTo {
+  /**
+   * Local persisted `bot_messages.id` of the correlated earlier message on this bot's own transcript
+   * (for inbound replies: the recipient's earlier outgoing message; for sender-local outgoing reply
+   * rows: the inbound direct message being answered), when known.
+   */
+  messageId?: string
+  /** Exchange/chain identifier linking the reply to its direct exchange, when known. */
+  chainId?: string
+}
+
 /** Attribution metadata recording who sent an inbound message to a bot. */
 export type MessageOrigin =
   | { kind: 'user' }
-  | { kind: 'bot'; botId: string; botName?: string; channelId?: string; channelSeq?: number }
+  | {
+      kind: 'bot'
+      botId: string
+      botName?: string
+      channelId?: string
+      channelSeq?: number
+      /** Direct bot-to-bot message semantic kind (`'request'` vs `'reply'`; omitted for channel and legacy messages). */
+      directKind?: DirectBotMessageKind
+      /** Structured reply correlation metadata for direct `respond_to_message` replies (independent of `quotedMessageId`). */
+      replyTo?: DirectBotMessageReplyTo
+    }
   | {
       kind: 'system'
       source?: string
@@ -170,6 +202,8 @@ export type AgentChatEvent =
       deliveryStatus: OutgoingBotMessageDeliveryStatus
       toolName: OutgoingBotMessageToolName
       toolCallId?: string
+      directKind?: DirectBotMessageKind
+      replyTo?: DirectBotMessageReplyTo
       attachments?: AgentAttachmentInfo[]
       quote?: MessageQuote
       chain?: MessageChainMeta
@@ -276,6 +310,10 @@ export type AgentTranscriptItem =
       toolName: OutgoingBotMessageToolName
       /** Originating tool call ID used to suppress the duplicate generic tool chip in display projections. */
       toolCallId?: string
+      /** Direct message semantic kind (`'request'` for `message_bot`, `'reply'` for `respond_to_message`). */
+      directKind?: DirectBotMessageKind
+      /** Structured reply correlation metadata pointing to the sender-local inbound message/exchange being answered. */
+      replyTo?: DirectBotMessageReplyTo
       /** Optional sender-local attachment metadata chips. */
       attachments?: AgentAttachmentInfo[]
       /** Optional server-built quote metadata when `quotedMessageId` was used. */
@@ -2276,6 +2314,8 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         deliveryStatus: event.deliveryStatus,
         toolName: event.toolName,
         ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+        ...(event.directKind ? { directKind: event.directKind } : {}),
+        ...(event.replyTo ? { replyTo: event.replyTo } : {}),
         ...(event.attachments?.length ? { attachments: event.attachments } : {}),
         ...(event.quote ? { quote: event.quote } : {}),
         ...(event.chain ? { chain: event.chain } : {}),

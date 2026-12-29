@@ -408,8 +408,10 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
             expect(self.isError).toBe(true)
             return
           }
-          const res = await callTool('message_bot', { botId: targetId, text: 'Please inspect logs' })
-          expect(res.isError).toBeFalsy()
+          if (message.includes('DO_SEND')) {
+            const res = await callTool('message_bot', { botId: targetId, text: 'Please inspect logs' })
+            expect(res.isError).toBeFalsy()
+          }
           return
         }
         if (botId === targetId) {
@@ -469,15 +471,17 @@ describe('Direct wait and channel mention wait end-to-end lifecycle in BotsServi
     expect(senderSummary?.activeTasks?.activeCount).toBe(1)
 
     // Release target to call respond_to_message({ text }) -> sender's wait task completes with outcome 'replied',
-    // and target gets its own outgoing direct_wait targeting sender.
+    // and target's reply creates NO reciprocal wait task (issue #194 FR-3).
     releaseTarget()
     await waitFor(() => bots.getDb()!.getWaitTask(activeWaits[0].id)?.status === 'completed')
     const completed = bots.getDb()!.getWaitTask(activeWaits[0].id)!
     expect(completed.outcome).toBe('replied')
 
-    // Target's reply also created a wait task for target
+    // Target's reply must NOT create a reciprocal wait task for target, and sender's silent reply turn must fail zero wait tasks.
+    await waitFor(() => !(bots.getLiveTargetState(senderId)?.busy) && !(bots.getLiveTargetState(targetId)?.busy))
     const targetWaits = bots.getDb()!.listWaitTasksForOwner(targetId)
-    expect(targetWaits.length).toBeGreaterThanOrEqual(1)
+    expect(targetWaits).toHaveLength(0)
+    expect(bots.getDb()!.listWaitTasksForOwner(senderId).every((w) => w.status === 'completed')).toBe(true)
     expect(anchorBefore === null || typeof anchorBefore === 'number').toBe(true)
   })
 

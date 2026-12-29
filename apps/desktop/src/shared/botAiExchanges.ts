@@ -549,8 +549,8 @@ export function parseUserPromptAdditions(text: string, idPrefix: string): Inspec
     break
   }
 
-  // 3. Origin wrapper: [Message from bot "...":], [System message (...):], or routine prompt header
-  const originMatch = /^(\[(?:Message from bot [^\]]+|System message[^\]]*):\])(?:\s*\n+|$)/.exec(remaining)
+  // 3. Origin wrapper: [Message from bot "...":], [Direct reply from bot "...":], [System message (...):], or routine prompt header
+  const originMatch = /^(\[(?:(?:Message|Direct reply) from bot [^\]]+|System message[^\]]*):[^\]]*\])(?:\s*\n+|$)/.exec(remaining)
   if (originMatch) {
     pushPart('origin', 'Origin wrapper', originMatch[1])
     remaining = remaining.slice(originMatch[0].length)
@@ -1103,8 +1103,8 @@ function classifyOriginFromMessageAndMeta(
   const originPart = msg.promptAdditions?.find((a) => a.kind === 'origin')
   const originText = originPart?.text?.trim() ?? ''
 
-  // 1. Explicit [Message from bot "...":] wrapper in message text
-  const botMatch = /^\[Message from bot "([^"]+)"(?:\s*\(id:\s*([^,)]+)[^)]*\))?:[^\]]*\]$/.exec(originText)
+  // 1. Explicit [Message from bot "...":] or [Direct reply from bot "...":] wrapper in message text
+  const botMatch = /^\[(?:Message|Direct reply) from bot "([^"]+)"(?:\s*\(id:\s*([^,)]+)[^)]*\))?[^:\]]*:[^\]]*\]$/.exec(originText)
   if (botMatch) {
     const senderName = botMatch[1].trim()
     return {

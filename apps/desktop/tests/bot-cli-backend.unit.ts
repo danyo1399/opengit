@@ -1113,6 +1113,121 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       15_000,
     )
 
+    it(
+      'preserves Pi/CLI direct-reply parity (issue #194): CLI sub-bot receives optional direct reply without reminders or reciprocal wait tasks, and parent settles silently on CLI reply',
+      async () => {
+        const dir = await makeTempDir('opengit-cli-reply-parity-')
+        const binDir = await makeTempDir('opengit-fake-agy-reply-')
+        const fakeCli = await createFakeAntigravityBin(binDir)
+        const catalog = new BotToolRegistry()
+
+        let cliSubId = ''
+        let parentReplyPrompt = ''
+        let parentReplyTurns = 0
+
+        const pi = createFakePiBackend({
+          async onPrompt(_botId, message, emit, tools) {
+            if (message === 'DELEGATE_CLI') {
+              await tools.execute('message_bot', {
+                botId: cliSubId,
+                text: 'Run CLI check',
+              })
+              emit({ type: 'text', delta: 'Delegated to CLI.' })
+              emit({ type: 'message_end' })
+              emit({ type: 'settled', aborted: false })
+              return
+            }
+            if (message.includes('CLI_CHECK_DONE')) {
+              parentReplyTurns++
+              parentReplyPrompt = message
+              // Send one optional reply back via respond_to_message so CLI sub-bot receives a direct reply!
+              await tools.execute('respond_to_message', {
+                text: 'OPTIONAL_PARENT_REPLY: noted, keep monitoring.',
+              })
+              emit({ type: 'text', delta: 'Noted CLI result.' })
+              emit({ type: 'message_end' })
+              emit({ type: 'settled', aborted: false })
+              return
+            }
+            emit({ type: 'text', delta: 'OK' })
+            emit({ type: 'message_end' })
+            emit({ type: 'settled', aborted: false })
+          },
+        })
+
+        const svc = createBotsApi({
+          backend: pi.backend,
+          dataDir: () => dir,
+          toolCatalog: catalog,
+          antigravityCliBin: fakeCli.binPath,
+          emitEvent: () => undefined,
+        })
+        closeables.push(() => {
+          svc.shutdown()
+        })
+
+        // Turn 0: CLI sub-bot receives message_bot request -> responds via MCP respond_to_message.
+        // Turn 1: CLI sub-bot receives parent's optional respond_to_message reply -> settles with plain text ONLY (ZERO reminders!).
+        await fakeCli.setScript({
+          conversationId: 'agy-reply-parity-1',
+          turns: [
+            {
+              mcpCalls: [{ name: 'respond_to_message', args: { text: 'CLI_CHECK_DONE' } }],
+              response: 'Replied to parent.',
+            },
+            {
+              response: 'Understood, staying silent without calling respond_to_message.',
+            },
+          ],
+        })
+
+        const parent = await svc.api.create({ name: 'Pi Lead', about: '' })
+        const cliSub = await svc.api.create({
+          name: 'CLI Worker',
+          about: '',
+          parentBotId: parent.id,
+          backend: 'cli-agent',
+          harnessId: 'antigravity',
+        })
+        cliSubId = cliSub.id
+
+        await svc.api.prompt(parent.id, 'DELEGATE_CLI')
+
+        await vi.waitFor(
+          async () => {
+            const invs = await fakeCli.readInvocations()
+            expect(invs.length).toBeGreaterThanOrEqual(2)
+            expect((await svc.api.open(cliSub.id)).transcript.busy).toBe(false)
+            expect((await svc.api.open(parent.id)).transcript.busy).toBe(false)
+          },
+          { timeout: 10_000 },
+        )
+        await new Promise((r) => setTimeout(r, 80))
+
+        const invs = await fakeCli.readInvocations()
+        // Exactly 2 invocations on the CLI sub-bot: request turn + optional reply turn (ZERO reminder turns!).
+        expect(invs).toHaveLength(2)
+        expect(invs[0].prompt).toContain('[Message from bot "Pi Lead"')
+        expect(invs[1].prompt).toContain('[Direct reply from bot "Pi Lead"')
+        expect(invs[1].prompt).toContain('No acknowledgement required.')
+        expect(invs[1].prompt).toContain('## Active turn: direct reply from a bot')
+        expect(parentReplyTurns).toBe(1)
+        expect(parentReplyPrompt).toContain('[Direct reply from bot "CLI Worker"')
+        expect(parentReplyPrompt).toContain('No acknowledgement required.')
+
+        const db = svc.getDb()!
+        // Parent's original message_bot wait task completed 'replied'; NO wait tasks created by either respond_to_message reply!
+        const parentWaits = db.listWaitTasksForOwner(parent.id)
+        expect(parentWaits).toHaveLength(1)
+        expect(parentWaits[0]).toMatchObject({ status: 'completed', outcome: 'replied' })
+        expect(db.listWaitTasksForOwner(cliSub.id)).toHaveLength(0)
+        // waitTaskId never leaked into CLI prompts!
+        expect(invs[0].prompt).not.toContain(parentWaits[0].id)
+        expect(invs[1].prompt).not.toContain(parentWaits[0].id)
+      },
+      15_000,
+    )
+
     it('retains non-resumable live CLI sessions across idle sweep and surfaces clear error when Antigravity CLI is unavailable (FR-2, FR-7)', async () => {
       const dir = await makeTempDir()
       const binDir = await makeTempDir('opengit-fake-agy-nonresume-')
