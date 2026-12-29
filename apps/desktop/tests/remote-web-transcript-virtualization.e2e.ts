@@ -851,11 +851,28 @@ describe('Remote Web transcript virtualization & streaming optimization E2E (iss
 
     expect(primaryFirstMounted).toBe(true)
     expect(olderFirstMounted).toBe(true)
-    // Verify PRIMARY_TALL truly spanned multiple mobile viewports (> 3x viewport height).
-    expect(tallPrimaryHeight).toBeGreaterThan(initialState.viewportHeight * 3)
     expect(maxFrame1Drift).toBeLessThan(20)
     expect(maxFrame2Drift).toBeLessThan(20)
     expect(maxFrameSnap).toBeLessThan(5)
+
+    // Issue #195 collapses >15-line messages by default; expand PRIMARY_TALL so we also verify
+    // smooth bidirectional scrolling through a true multi-screen (> 3x viewport height) message.
+    const primaryToggle = transcript
+      .locator(`[data-message-id="${tallPrimaryId}"]`)
+      .getByTestId('bot-message-collapse-toggle')
+    if (await primaryToggle.count()) {
+      await primaryToggle.click()
+      await expect
+        .poll(() =>
+          transcript.evaluate(
+            (el, id) => el.querySelector<HTMLElement>(`[data-message-id="${id}"]`)?.offsetHeight ?? 0,
+            tallPrimaryId,
+          ),
+        )
+        .toBeGreaterThan(initialState.viewportHeight * 3)
+    } else {
+      expect(tallPrimaryHeight).toBeGreaterThan(initialState.viewportHeight * 3)
+    }
 
     // Scroll back and forth inside PRIMARY_TALL: verify smooth bidirectional motion with zero snapping/jitter
     // and that the "Scroll to bottom" button stays visible (unpinned).

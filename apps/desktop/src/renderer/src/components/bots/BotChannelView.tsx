@@ -690,6 +690,7 @@ export function ParticipantTranscriptDrawer({
                               onInspectAttachment={hasAttachments ? handleInspectAttachment : undefined}
                               cachedToolOutput={cachedToolOutput}
                               onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
+                              collapseSessionEpoch={conversationClearedAt}
                             />
                           </VirtualTranscriptRow>
                         )

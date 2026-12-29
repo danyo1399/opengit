@@ -1752,7 +1752,9 @@ function BotChatPanel({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [searchActiveIndex, setSearchActiveIndex] = useState(0)
-  const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [highlightState, setHighlightState] = useState<{ id: string; seq: number } | null>(null)
+  const highlightedId = highlightState?.id ?? null
+  const reconnectEpoch = useRemoteBots((s) => s.reconnectEpoch)
   const [pendingJumpId, setPendingJumpId] = useState<string | null>(null)
   const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([])
   const [uploadingFiles, setUploadingFiles] = useState(false)
@@ -1769,6 +1771,7 @@ function BotChatPanel({
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const searchSeqRef = useRef(0)
   const jumpSeqRef = useRef(0)
+  const highlightSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
   const pendingPrependAnchorRef = useRef<{
     botId: string
@@ -1816,6 +1819,11 @@ function BotChatPanel({
       requested && (requested !== 'channel' || bot.parentBotId === null) ? requested : 'chat'
     activeSubViewRef.current = initialView
     setActiveSubView(initialView)
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = null
+    }
+    setHighlightState(null)
     setPendingJumpId(null)
     setMenuOpen(false)
     setPinsOpen(false)
@@ -1850,7 +1858,7 @@ function BotChatPanel({
     savedScrollRef.current = null
     pendingPrependAnchorRef.current = null
     jumpSeqRef.current++
-    setHighlightedId(null)
+    setHighlightState(null)
     setPendingJumpId(null)
     setMenuOpen(false)
     setPinsOpen(false)
@@ -2067,9 +2075,10 @@ function BotChatPanel({
         setPinned(false)
         target.scrollIntoView({ behavior: 'auto', block: 'center' })
         handleVirtualScroll()
-        setHighlightedId(messageId)
+        const nextSeq = ++highlightSeqRef.current
+        setHighlightState({ id: messageId, seq: nextSeq })
         if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
-        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+        highlightTimerRef.current = window.setTimeout(() => setHighlightState(null), 1500)
         return true
       }
       const virtualIdx = visibleIndexByMessageId.get(messageId)
@@ -3163,6 +3172,8 @@ function BotChatPanel({
                               quoteAuthorLabel={quoteAuthorLabel}
                               pin={pin}
                               highlighted={highlighted}
+                              highlightSeq={highlighted ? highlightState?.seq : undefined}
+                              collapseSessionEpoch={`${conversationClearedAt ?? 0}:${reconnectEpoch}`}
                               liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
                               deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
                               cachedToolOutput={cachedToolOutput}

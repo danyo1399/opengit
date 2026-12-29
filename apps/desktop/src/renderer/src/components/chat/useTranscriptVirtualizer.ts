@@ -3,9 +3,11 @@
  * virtualization. Shared across Desktop Bots, Remote Web, and Agent Chat.
  */
 import {
+  createContext,
   createElement,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -72,6 +74,20 @@ export interface UseTranscriptVirtualizerResult {
   getPrependedHeight: () => number
 }
 
+type ObserveItemFn = (key: string, el: HTMLDivElement | null) => void
+
+const observeFnToRemeasure = new WeakMap<ObserveItemFn, (key: string) => void>()
+const VirtualRowHeightNotifyContext = createContext<(() => void) | null>(null)
+
+/**
+ * Allows nested dynamic-height components (such as `CollapsibleMessageBody`) to
+ * synchronously notify their enclosing `VirtualTranscriptRow` when a post-mount
+ * commit changes the row's height, keeping visible scroll anchors stable.
+ */
+export function useVirtualRowHeightNotifier(): (() => void) | null {
+  return useContext(VirtualRowHeightNotifyContext)
+}
+
 /**
  * Lightweight memoized wrapper that registers an item element with the shared
  * `ResizeObserver` without adding inline styles.
@@ -82,7 +98,7 @@ export const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
   children,
 }: {
   itemKey: string
-  observe: (key: string, el: HTMLDivElement | null) => void
+  observe: ObserveItemFn
   children: ReactNode
 }) {
   const ref = useCallback(
@@ -91,10 +107,13 @@ export const VirtualTranscriptRow = memo(function VirtualTranscriptRow({
     },
     [itemKey, observe],
   )
+  const notifyHeightChange = useCallback(() => {
+    observeFnToRemeasure.get(observe)?.(itemKey)
+  }, [observe, itemKey])
   return createElement(
-    'div',
-    { ref, className: 'og-vlist__item', 'data-vlist-key': itemKey },
-    children,
+    VirtualRowHeightNotifyContext.Provider,
+    { value: notifyHeightChange },
+    createElement('div', { ref, className: 'og-vlist__item', 'data-vlist-key': itemKey }, children),
   )
 })
 
@@ -607,6 +626,22 @@ export function useTranscriptVirtualizer(
     }
     itemObserverRef.current?.observe(el)
   }, [])
+
+  const remeasureItemSync = useCallback(
+    (key: string) => {
+      const el = mountedElementsRef.current.get(key)
+      if (!el || !el.isConnected) return
+      if (newlyMountedKeysRef.current.has(key)) return
+      const scroller = scrollerRef.current
+      const scale = scroller ? getScrollerZoomScale(scroller) : 1
+      const height = measureRowHeight(el, scale)
+      if (height > 0) {
+        handleMeasuredChangesRef.current([{ key, height }])
+      }
+    },
+    [scrollerRef],
+  )
+  observeFnToRemeasure.set(observeItem, remeasureItemSync)
 
   const handleVirtualScroll = useCallback(() => {
     stateRef.current.forceIncludeIndex = null

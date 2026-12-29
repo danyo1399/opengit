@@ -212,6 +212,7 @@ export interface RemoteBotsStore {
   skillLibraryLoading: boolean
   skillLibraryError: string | null
   skillLibraryRevision: number
+  reconnectEpoch: number
   skillInclusionsByBot: Record<string, BotSkillInclusionItem[]>
   skillInclusionsLoadedByBot: Record<string, boolean>
   skillInclusionsLoadingByBot: Record<string, boolean>
@@ -428,6 +429,7 @@ const INITIAL_DATA_STATE = {
   skillLibraryLoading: false,
   skillLibraryError: null as string | null,
   skillLibraryRevision: 0,
+  reconnectEpoch: 0,
   skillInclusionsByBot: {} as Record<string, BotSkillInclusionItem[]>,
   skillInclusionsLoadedByBot: {} as Record<string, boolean>,
   skillInclusionsLoadingByBot: {} as Record<string, boolean>,
@@ -833,6 +835,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
             skillInclusionsLoadedByBot: {},
             skillLibraryLoaded: false,
             skillLibraryRevision: state.skillLibraryRevision + 1,
+            reconnectEpoch: state.reconnectEpoch + 1,
             pinsLoadedByBot: {},
             routinesLoadedByBot: {},
             tasksLoadedByBot: {},

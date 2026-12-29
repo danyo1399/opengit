@@ -57,6 +57,8 @@ import {
   remoteWebBotAvatarUrl,
 } from '@shared/remoteWeb'
 import { formatLocalDateTime } from '@shared/routines'
+import { buildMessageCollapseResetKey } from '@shared/messageCollapse'
+import { CollapsibleMessageBody } from '@renderer/components/chat/CollapsibleMessageBody'
 import { cx } from '@renderer/util/cx'
 import { MarkdownContent } from './MarkdownContent'
 
@@ -674,6 +676,8 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   quoteAuthorLabel,
   pin,
   highlighted,
+  highlightSeq,
+  collapseSessionEpoch,
   liveAttachmentIds,
   deletedAttachmentIds,
   cachedToolOutput,
@@ -697,6 +701,8 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   quoteAuthorLabel?: string
   pin?: BotMessagePin
   highlighted: boolean
+  highlightSeq?: number
+  collapseSessionEpoch?: string | number | null
   liveAttachmentIds?: ReadonlySet<string>
   deletedAttachmentIds?: ReadonlySet<string>
   cachedToolOutput?: BotToolOutputDetail
@@ -710,6 +716,14 @@ export const TranscriptBubble = memo(function TranscriptBubble({
 }) {
   const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
   const isPinned = Boolean(pin)
+  const itemMessageId =
+    item.kind === 'user' ||
+    item.kind === 'assistant' ||
+    item.kind === 'notification' ||
+    item.kind === 'outgoing_bot_message'
+      ? item.id
+      : undefined
+  const collapseResetKey = buildMessageCollapseResetKey(botId, itemMessageId, collapseSessionEpoch)
 
   switch (item.kind) {
     case 'user': {
@@ -813,7 +827,17 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                   onInspectAttachment={onInspectAttachment}
                 />
               ) : null}
-              {item.text && <MarkdownContent source={item.text} />}
+              {item.text && (
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <MarkdownContent source={item.text} />
+                </CollapsibleMessageBody>
+              )}
               {(item.at !== undefined || item.text.trim()) && (
                 <div className="rw-bubble__footer">
                   <div className="rw-bubble__meta">
@@ -899,9 +923,25 @@ export const TranscriptBubble = memo(function TranscriptBubble({
             ) : null}
             {item.text &&
               (isFromBot ? (
-                <MarkdownContent source={item.text} />
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <MarkdownContent source={item.text} />
+                </CollapsibleMessageBody>
               ) : (
-                <div className="rw-bubble__text">{item.text}</div>
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="plain"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <div className="rw-bubble__text">{item.text}</div>
+                </CollapsibleMessageBody>
               ))}
             <div className="rw-bubble__footer">
               <div className="rw-bubble__meta">
@@ -1000,7 +1040,18 @@ export const TranscriptBubble = memo(function TranscriptBubble({
                 onInspectAttachment={onInspectAttachment}
               />
             ) : null}
-            {item.text && <MarkdownContent source={item.text} streaming={item.streaming} />}
+            {item.text && (
+              <CollapsibleMessageBody
+                resetKey={collapseResetKey}
+                variant="markdown"
+                streaming={item.streaming}
+                autoExpand={highlighted}
+                autoExpandSeq={highlightSeq}
+                contentSignature={item.text}
+              >
+                <MarkdownContent source={item.text} streaming={item.streaming} />
+              </CollapsibleMessageBody>
+            )}
             {item.error && <div className="rw-bubble__error selectable">{item.error}</div>}
             {!item.streaming && (
               <div className="rw-bubble__footer">
@@ -1122,7 +1173,15 @@ export const TranscriptBubble = memo(function TranscriptBubble({
               </div>
             )}
             <div className="rw-notification-body" data-testid="bot-notification-body">
-              <MarkdownContent source={item.message} />
+              <CollapsibleMessageBody
+                resetKey={collapseResetKey}
+                variant="markdown"
+                autoExpand={highlighted}
+                autoExpandSeq={highlightSeq}
+                contentSignature={item.message}
+              >
+                <MarkdownContent source={item.message} />
+              </CollapsibleMessageBody>
             </div>
             <div className="rw-bubble__footer">
               <div className="rw-bubble__meta">
@@ -1201,7 +1260,15 @@ export const TranscriptBubble = memo(function TranscriptBubble({
             ) : null}
             {item.text && (
               <div className="rw-outgoing-body" data-testid="bot-outgoing-body">
-                <MarkdownContent source={item.text} />
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <MarkdownContent source={item.text} />
+                </CollapsibleMessageBody>
               </div>
             )}
             <div className="rw-bubble__footer">

@@ -10,6 +10,7 @@
     "src/renderer/src/components/chat/useTranscriptAutoScroll.ts",
     "src/renderer/src/components/chat/useTranscriptVirtualizer.ts",
     "src/renderer/src/components/chat/ChatComposerGhost.tsx",
+    "src/renderer/src/components/chat/CollapsibleMessageBody.tsx",
     "src/renderer/src/util/cx.ts",
     "src/renderer/src/util/markdownCode.ts"
   ],

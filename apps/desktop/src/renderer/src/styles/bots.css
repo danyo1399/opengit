@@ -1174,6 +1174,97 @@
   white-space: pre-wrap;
 }
 
+/* Collapsible message bodies (> 15 visual lines collapsed by default, CSP-safe) */
+.og-msg-collapse {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.og-msg-collapse__viewport {
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+}
+
+.og-msg-collapse__viewport--markdown {
+  line-height: 1.6;
+}
+
+.og-msg-collapse__viewport--plain {
+  line-height: 1.45;
+}
+
+.og-msg-collapse__viewport--clamped,
+.og-msg-collapse__viewport--collapsed {
+  overflow: hidden;
+  max-height: calc(15 * 1.45em);
+  max-height: 15lh;
+}
+
+.og-msg-collapse__viewport--markdown.og-msg-collapse__viewport--clamped,
+.og-msg-collapse__viewport--markdown.og-msg-collapse__viewport--collapsed {
+  max-height: calc(15 * 1.6em);
+  max-height: 15lh;
+}
+
+.og-msg-collapse__viewport--collapsed {
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 2.6lh), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 2.6lh), transparent 100%);
+}
+
+.og-msg-collapse__content {
+  display: flow-root;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.og-msg-collapse__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 3px 8px;
+  min-height: 24px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-msg-collapse__toggle:hover {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+  color: var(--accent-hover);
+}
+
+.og-msg-collapse__toggle:active {
+  background: var(--bg-active);
+}
+
+.og-msg-collapse__toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.og-msg-collapse__toggle-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
 .og-bots__bubble-meta {
   display: flex;
   align-items: center;

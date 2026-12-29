@@ -1159,7 +1159,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
 
-  const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [highlightState, setHighlightState] = useState<{ id: string; seq: number } | null>(null)
+  const highlightedId = highlightState?.id ?? null
   const [activeSubView, setActiveSubView] = useState<'chat' | 'channel' | 'attachments' | 'knowledge' | 'routines' | 'workflows' | 'tasks' | 'terminal'>('chat')
   const channelLastViewedSeq = useBots((state) => state.channelLastViewedSeqById[bot.id] ?? 0)
   const pendingSubView = useBots((state) => state.pendingSubView)
@@ -1186,6 +1187,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const pinsAnchorRef = useRef<HTMLDivElement>(null)
   const searchSeqRef = useRef(0)
   const jumpSeqRef = useRef(0)
+  const highlightSeqRef = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
   const pendingPrependAnchorRef = useRef<{
     botId: string
@@ -1312,6 +1314,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     activeSubViewRef.current = initialView
     setActiveSubView(initialView)
     setImagePreview(null)
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = null
+    }
+    setHighlightState(null)
     setPendingJumpMessageId(null)
     setPinsPopoverOpen(false)
     setSearchOpen(false)
@@ -1329,7 +1336,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     pendingPrependAnchorRef.current = null
     jumpSeqRef.current++
     setImagePreview(null)
-    setHighlightedId(null)
+    setHighlightState(null)
     setPendingJumpMessageId(null)
     setPinsPopoverOpen(false)
     setSearchOpen(false)
@@ -1659,9 +1666,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         setPinned(false)
         target.scrollIntoView({ behavior: 'auto', block: 'center' })
         handleVirtualScroll()
-        setHighlightedId(messageId)
+        const nextSeq = ++highlightSeqRef.current
+        setHighlightState({ id: messageId, seq: nextSeq })
         if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
-        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+        highlightTimerRef.current = window.setTimeout(() => setHighlightState(null), 1500)
         return true
       }
       const virtualIdx = visibleIndexByMessageId.get(messageId)
@@ -2931,6 +2939,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                             cachedToolOutput={cachedToolOutput}
                             onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
                             highlighted={highlighted}
+                            highlightSeq={highlighted ? highlightState?.seq : undefined}
+                            collapseSessionEpoch={conversationClearedAt}
                           />
                         </VirtualTranscriptRow>
                       )

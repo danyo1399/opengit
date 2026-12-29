@@ -20,6 +20,7 @@ import {
   type BotToolOutputDetail,
 } from '@shared/bots'
 import { formatLocalDateTime } from '@shared/routines'
+import { buildMessageCollapseResetKey } from '@shared/messageCollapse'
 import type { ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import {
@@ -29,6 +30,7 @@ import {
   ThinkingBlock,
   ToolItem,
 } from '@renderer/components/chat/ChatTranscriptItems'
+import { CollapsibleMessageBody } from '@renderer/components/chat/CollapsibleMessageBody'
 import { cx } from '@renderer/util/cx'
 import { BotAvatar, type BotAvatarSubject } from './BotAvatar'
 import '../../styles/agentChat.css'
@@ -229,6 +231,8 @@ export interface BotTranscriptItemProps {
   cachedToolOutput?: BotToolOutputDetail
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   highlighted?: boolean
+  highlightSeq?: number
+  collapseSessionEpoch?: string | number | null
 }
 
 export const BotTranscriptItem = memo(function BotTranscriptItem({
@@ -259,10 +263,20 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
   cachedToolOutput,
   onLoadToolOutput,
   highlighted = false,
+  highlightSeq,
+  collapseSessionEpoch,
 }: BotTranscriptItemProps) {
   const allowMutations = !readOnly
   const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
   const isPinned = Boolean(pin)
+  const itemMessageId =
+    item.kind === 'user' ||
+    item.kind === 'assistant' ||
+    item.kind === 'notification' ||
+    item.kind === 'outgoing_bot_message'
+      ? item.id
+      : undefined
+  const collapseResetKey = buildMessageCollapseResetKey(botId, itemMessageId, collapseSessionEpoch)
   switch (item.kind) {
     case 'user': {
       const origin = item.origin
@@ -368,11 +382,19 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 />
               ) : null}
               {item.text && (
-                <BotMarkdownBody
-                  source={item.text}
-                  botHomeDir={botHomeDir}
-                  onOpenFile={onOpenFile}
-                />
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <BotMarkdownBody
+                    source={item.text}
+                    botHomeDir={botHomeDir}
+                    onOpenFile={onOpenFile}
+                  />
+                </CollapsibleMessageBody>
               )}
               {item.at !== undefined && (
                 <div className="og-bots__bubble-meta">
@@ -442,11 +464,19 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 />
               ) : null}
               {item.text && (
-                <BotMarkdownBody
-                  source={item.text}
-                  botHomeDir={botHomeDir}
-                  onOpenFile={onOpenFile}
-                />
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <BotMarkdownBody
+                    source={item.text}
+                    botHomeDir={botHomeDir}
+                    onOpenFile={onOpenFile}
+                  />
+                </CollapsibleMessageBody>
               )}
               {(item.at !== undefined || pinLabel) && (
                 <div className="og-bots__bubble-meta">
@@ -546,7 +576,17 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
                 onOpenFilePath={onOpenFilePath}
               />
             ) : null}
-            {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+            {item.text && (
+              <CollapsibleMessageBody
+                resetKey={collapseResetKey}
+                variant="plain"
+                autoExpand={highlighted}
+                autoExpandSeq={highlightSeq}
+                contentSignature={item.text}
+              >
+                <div className="og-bots__bubble-text">{item.text}</div>
+              </CollapsibleMessageBody>
+            )}
             {(item.at !== undefined || pinLabel) && (
               <div className="og-bots__bubble-meta">
                 {pinLabel && pin && (
@@ -643,12 +683,21 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
               />
             ) : null}
             {item.text && (
-              <BotMarkdownBody
-                source={item.text}
-                botHomeDir={botHomeDir}
-                onOpenFile={onOpenFile}
+              <CollapsibleMessageBody
+                resetKey={collapseResetKey}
+                variant="markdown"
                 streaming={item.streaming}
-              />
+                autoExpand={highlighted}
+                autoExpandSeq={highlightSeq}
+                contentSignature={item.text}
+              >
+                <BotMarkdownBody
+                  source={item.text}
+                  botHomeDir={botHomeDir}
+                  onOpenFile={onOpenFile}
+                  streaming={item.streaming}
+                />
+              </CollapsibleMessageBody>
             )}
             {item.error && <div className="og-chat__error selectable">{item.error}</div>}
             {!item.streaming && (item.at !== undefined || pinLabel) && (
@@ -778,11 +827,19 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
               </div>
             )}
             <div className="og-bots__notification-body" data-testid="bot-notification-body">
-              <BotMarkdownBody
-                source={item.message}
-                botHomeDir={botHomeDir}
-                onOpenFile={onOpenFile}
-              />
+              <CollapsibleMessageBody
+                resetKey={collapseResetKey}
+                variant="markdown"
+                autoExpand={highlighted}
+                autoExpandSeq={highlightSeq}
+                contentSignature={item.message}
+              >
+                <BotMarkdownBody
+                  source={item.message}
+                  botHomeDir={botHomeDir}
+                  onOpenFile={onOpenFile}
+                />
+              </CollapsibleMessageBody>
             </div>
             {item.at !== undefined && (
               <div className="og-bots__bubble-meta">
@@ -865,11 +922,19 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
             ) : null}
             {item.text && (
               <div className="og-bots__outgoing-body" data-testid="bot-outgoing-body">
-                <BotMarkdownBody
-                  source={item.text}
-                  botHomeDir={botHomeDir}
-                  onOpenFile={onOpenFile}
-                />
+                <CollapsibleMessageBody
+                  resetKey={collapseResetKey}
+                  variant="markdown"
+                  autoExpand={highlighted}
+                  autoExpandSeq={highlightSeq}
+                  contentSignature={item.text}
+                >
+                  <BotMarkdownBody
+                    source={item.text}
+                    botHomeDir={botHomeDir}
+                    onOpenFile={onOpenFile}
+                  />
+                </CollapsibleMessageBody>
               </div>
             )}
             <div className="og-bots__bubble-meta og-bots__outgoing-meta">
