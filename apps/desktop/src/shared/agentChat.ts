@@ -1571,12 +1571,26 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('botId')
     case 'list_bots': {
       const scope = text('scope')
-      if (scope === 'channel') return 'channel'
-      if (scope === 'peers') return 'peers'
-      if (scope === 'all') return 'all'
-      if (scope === 'descendants') return 'all descendants'
-      if (scope === 'children') return 'children'
-      return input.includeDescendants ? 'all descendants' : 'channel'
+      const scopeLabel =
+        scope === 'channel'
+          ? 'channel'
+          : scope === 'peers'
+            ? 'peers'
+            : scope === 'all'
+              ? 'all'
+              : scope === 'descendants'
+                ? 'all descendants'
+                : scope === 'children'
+                  ? 'children'
+                  : input.includeDescendants
+                    ? 'all descendants'
+                    : 'channel'
+      const parts = [scopeLabel]
+      const section = text('section').trim()
+      const search = text('search').trim().replace(/\s+/g, ' ')
+      if (section) parts.push(`section: ${section}`)
+      if (search) parts.push(`"${search}"`)
+      return parts.join(' · ')
     }
     case 'list_cli_agents': {
       const parts: string[] = []

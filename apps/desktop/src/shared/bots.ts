@@ -1828,8 +1828,61 @@ export interface BotSummary {
 
 export const BOT_GROUP_NAME_MAX_CHARS = 60
 export const BOT_GROUP_DEFAULT_NAME = 'New section'
+export const BOT_UNGROUPED_SECTION_NAME = 'Ungrouped' as const
 export const BUILTIN_BOT_GROUP_PINNED = 'pinned' as const
 export const BUILTIN_BOT_GROUP_UNGROUPED = 'ungrouped' as const
+
+export type BotKind = 'top-level' | 'sub-bot'
+
+export interface ResolvedBotSection {
+  section: string
+  sectionId: string | null
+}
+
+export interface BotSectionResolutionNode {
+  id: string
+  parentBotId: string | null
+  groupId: string | null
+}
+
+/**
+ * Resolve a bot's effective section membership independent of UI-only `pinned` state:
+ * - Top-level bots map `groupId` to the current custom section (`{ section, sectionId }`),
+ *   falling back to `{ section: 'Ungrouped', sectionId: null }` when null, built-in, or deleted/unknown.
+ * - Sub-bots inherit their root ancestor top-level bot's effective section (with cycle/missing-ancestor safety).
+ * - Pinned bots retain their assigned custom section or `Ungrouped`.
+ */
+export function resolveEffectiveBotSection<T extends BotSectionResolutionNode>(
+  bot: T,
+  botsById: ReadonlyMap<string, T>,
+  groupsById: ReadonlyMap<string, Pick<BotGroup, 'id' | 'name'>>,
+): ResolvedBotSection {
+  let effective: T = bot
+  if (bot.parentBotId !== null) {
+    const visited = new Set<string>([bot.id])
+    let cursor: T | undefined = bot
+    while (cursor && cursor.parentBotId !== null && !visited.has(cursor.parentBotId)) {
+      const parent = botsById.get(cursor.parentBotId)
+      if (!parent) {
+        return { section: BOT_UNGROUPED_SECTION_NAME, sectionId: null }
+      }
+      visited.add(parent.id)
+      cursor = parent
+    }
+    if (!cursor || cursor.parentBotId !== null) {
+      return { section: BOT_UNGROUPED_SECTION_NAME, sectionId: null }
+    }
+    effective = cursor
+  }
+  if (!effective.groupId || isBuiltinBotGroupId(effective.groupId)) {
+    return { section: BOT_UNGROUPED_SECTION_NAME, sectionId: null }
+  }
+  const group = groupsById.get(effective.groupId)
+  if (!group) {
+    return { section: BOT_UNGROUPED_SECTION_NAME, sectionId: null }
+  }
+  return { section: group.name, sectionId: group.id }
+}
 
 export type BuiltinBotGroupId = typeof BUILTIN_BOT_GROUP_PINNED | typeof BUILTIN_BOT_GROUP_UNGROUPED
 
@@ -3074,8 +3127,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     '## Sub-bots and monitoring',
     '',
     parentId
-      ? '- Flat channels (sub-bots cannot create sub-bots); use `update_bot` for self-updates only. Direct/routine turns never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to `read_channel`.'
-      : '- Flat channels (sub-bots cannot create sub-bots); manage self or direct sub-bots via `update_bot` and optional `botId`. Direct/routine turns never auto-notify; channel sub-bot turns append `bot.turn.settled` and wake the owner to `read_channel`.',
+      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section (profile/section/parent only; private config owner-scoped); `update_bot` is self-only. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled` and wake owner to `read_channel`.'
+      : '- Flat channels (no nested sub-bots); discover visible bots by search/section (profile/section/parent only; private config owner-scoped); manage self/direct sub-bots via `update_bot`/`botId`. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled` and wake owner to `read_channel`.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()

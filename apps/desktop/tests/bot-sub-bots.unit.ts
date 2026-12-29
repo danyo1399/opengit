@@ -23,21 +23,31 @@ import { createBotsApi } from '../src/main/bots'
 import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { defaultBotProfileIdentity } from '../src/main/toolCatalog'
 import {
+  BOT_UNGROUPED_SECTION_NAME,
   canBotManageDescendant,
   canBotMessagePeer,
   canBotMessageTarget,
   canBotPostToChannelTarget,
   canCreateSubBot,
   createSubBotTools,
+  formatBotAboutPreview,
   formatChannelSettleWakeText,
   formatSubBotSettleSummary,
   getBotDepth,
   isDescendantBot,
+  LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS,
   listBotsByScope,
   listDescendantBots,
+  matchesBotSearchTerms,
+  matchesBotSectionFilter,
   parseCreateBotModelArg,
+  queryBotsForList,
   registerSubBotTools,
+  resolveBotParentMetadata,
+  resolveEffectiveBotSection,
+  resolveListBotsFilters,
   resolveListBotsScope,
+  type SubBotStatusSnapshot,
 } from '../src/main/botSubBots'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 
@@ -676,6 +686,177 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(toolSummary('list_bots', { scope: 'all' })).toBe('all')
     expect(toolSummary('list_bots', { scope: 'descendants' })).toBe('all descendants')
     expect(toolSummary('list_bots', { includeDescendants: true })).toBe('all descendants')
+    expect(toolSummary('list_bots', { scope: 'peers', section: 'Support' })).toBe('peers · section: Support')
+    expect(toolSummary('list_bots', { scope: 'peers', search: '  billing   desk ' })).toBe('peers · "billing desk"')
+    expect(toolSummary('list_bots', { scope: 'all', section: 'Support', search: 'billing' })).toBe(
+      'all · section: Support · "billing"',
+    )
+    expect(toolSummary('list_bots', { scope: 'peers', search: '   ', section: '' })).toBe('peers')
+  })
+
+  it('resolves effective sections, parent metadata, bounded about previews, and list_bots filters purely', () => {
+    const groups = [
+      { id: 'grp-support', name: 'Support' },
+      { id: 'grp-eng', name: 'Engineering' },
+    ]
+    const groupsById = new Map(groups.map((g) => [g.id, g]))
+    const bots = [
+      { id: 'bot-lead', name: 'Lead Bot', parentBotId: null, groupId: 'grp-eng', about: 'Leads engineering.' },
+      { id: 'bot-sub', name: 'Lead Worker', parentBotId: 'bot-lead', groupId: null, about: 'Handles CI logs.' },
+      {
+        id: 'bot-support',
+        name: 'Support Desk',
+        parentBotId: null,
+        groupId: 'grp-support',
+        about: `${'x'.repeat(510)} TAIL_NEEDLE_BEYOND_500`,
+      },
+      { id: 'bot-stale-group', name: 'Stale Group Bot', parentBotId: null, groupId: 'grp-deleted', about: 'Old group.' },
+      { id: 'bot-ungrouped', name: 'Solo Helper', parentBotId: null, groupId: null, about: 'a'.repeat(500) },
+      { id: 'bot-orphan', name: 'Orphan Worker', parentBotId: 'bot-deleted-parent', groupId: null, about: 'Orphaned.' },
+      { id: 'bot-other-sub', name: 'Support Sub', parentBotId: 'bot-support', groupId: null, about: 'Foreign sub-bot.' },
+    ]
+    const botsById = new Map(bots.map((b) => [b.id, b]))
+
+    // Effective section resolution (custom, inherited, deleted fallback, ungrouped, missing ancestor).
+    expect(resolveEffectiveBotSection(bots[0], botsById, groupsById)).toEqual({
+      section: 'Engineering',
+      sectionId: 'grp-eng',
+    })
+    expect(resolveEffectiveBotSection(bots[1], botsById, groupsById)).toEqual({
+      section: 'Engineering',
+      sectionId: 'grp-eng',
+    })
+    expect(resolveEffectiveBotSection(bots[3], botsById, groupsById)).toEqual({
+      section: BOT_UNGROUPED_SECTION_NAME,
+      sectionId: null,
+    })
+    expect(resolveEffectiveBotSection(bots[4], botsById, groupsById)).toEqual({
+      section: BOT_UNGROUPED_SECTION_NAME,
+      sectionId: null,
+    })
+    expect(resolveEffectiveBotSection(bots[5], botsById, groupsById)).toEqual({
+      section: BOT_UNGROUPED_SECTION_NAME,
+      sectionId: null,
+    })
+
+    // Parent metadata & botKind resolution (top-level, live sub-bot parent, missing parent fallback).
+    expect(resolveBotParentMetadata(bots[0], botsById)).toEqual({
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+    })
+    expect(resolveBotParentMetadata(bots[1], botsById)).toEqual({
+      botKind: 'sub-bot',
+      parentBotId: 'bot-lead',
+      parentBotName: 'Lead Bot',
+    })
+    expect(resolveBotParentMetadata(bots[5], botsById)).toEqual({
+      botKind: 'sub-bot',
+      parentBotId: 'bot-deleted-parent',
+      parentBotName: null,
+    })
+
+    // About preview boundary (0, exact 500, 501, CRLF & control-char sanitization).
+    expect(formatBotAboutPreview('')).toEqual({ about: '', aboutTruncated: false })
+    expect(formatBotAboutPreview('   \r\n\t  ')).toEqual({ about: '', aboutTruncated: false })
+    expect(formatBotAboutPreview('a'.repeat(LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS))).toEqual({
+      about: 'a'.repeat(500),
+      aboutTruncated: false,
+    })
+    const truncated = formatBotAboutPreview('a'.repeat(LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS + 1))
+    expect(truncated.aboutTruncated).toBe(true)
+    expect(truncated.about.length).toBeLessThanOrEqual(LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS)
+    expect(truncated.about.endsWith('…')).toBe(true)
+    expect(formatBotAboutPreview('Line 1\r\nLine 2\x00\x07')).toEqual({
+      about: 'Line 1\nLine 2',
+      aboutTruncated: false,
+    })
+
+    // Filter validation and normalization.
+    expect(resolveListBotsFilters({})).toEqual({ ok: true, filters: { searchTerms: [] } })
+    expect(resolveListBotsFilters({ search: '   ', section: '\t\n' })).toEqual({
+      ok: true,
+      filters: { searchTerms: [] },
+    })
+    expect(resolveListBotsFilters({ search: '  Support   BOT-1 ', section: '  Support  ' })).toEqual({
+      ok: true,
+      filters: { search: 'Support BOT-1', searchTerms: ['support', 'bot-1'], section: 'Support' },
+    })
+    expect(resolveListBotsFilters({ search: 42 }).ok).toBe(false)
+    expect(resolveListBotsFilters({ section: true }).ok).toBe(false)
+    expect(resolveListBotsFilters({ search: ['a'] }).ok).toBe(false)
+    expect(resolveListBotsFilters({ section: {} }).ok).toBe(false)
+
+    // Section & multi-term search matchers.
+    expect(matchesBotSectionFilter({ section: 'Support', sectionId: 'grp-support' }, 'support')).toBe(true)
+    expect(matchesBotSectionFilter({ section: 'Support', sectionId: 'grp-support' }, 'GRP-SUPPORT')).toBe(true)
+    expect(matchesBotSectionFilter({ section: 'Support', sectionId: 'grp-support' }, 'Supp')).toBe(false)
+    expect(matchesBotSectionFilter({ section: 'Ungrouped', sectionId: null }, 'ungrouped')).toBe(true)
+    expect(matchesBotSearchTerms(bots[2], ['support', 'tail_needle_beyond_500', 'bot-support'])).toBe(true)
+    // Does not match parent name when absent from child name/about/ID.
+    expect(matchesBotSearchTerms(bots[6], ['desk'])).toBe(false)
+
+    // Combined queryBotsForList: preserves visibility boundaries, order, full-about search, and metadata.
+    const foundSupport = queryBotsForList({
+      callerBotId: 'bot-lead',
+      bots,
+      groups,
+      scope: 'peers',
+      section: 'support',
+      search: 'TAIL_NEEDLE_BEYOND_500',
+    })
+    expect(foundSupport.ok).toBe(true)
+    if (foundSupport.ok) {
+      expect(foundSupport.bots.map((b) => b.id)).toEqual(['bot-support'])
+      expect(foundSupport.bots[0]).toMatchObject({
+        botKind: 'top-level',
+        parentBotId: null,
+        parentBotName: null,
+        section: 'Support',
+        sectionId: 'grp-support',
+        aboutTruncated: true,
+      })
+      expect(foundSupport.bots[0].aboutPreview.length).toBeLessThanOrEqual(500)
+    }
+
+    // Foreign sub-bot in Support section is never visible to top-level peer even when search/section match.
+    const allInSupport = queryBotsForList({
+      callerBotId: 'bot-lead',
+      bots,
+      groups,
+      scope: 'all',
+      section: 'Support',
+    })
+    expect(allInSupport.ok).toBe(true)
+    if (allInSupport.ok) {
+      expect(allInSupport.bots.map((b) => b.id)).toEqual(['bot-support'])
+    }
+
+    // Sub-bot calling peers/all with Support section gets zero cross-channel results.
+    const subCrossChannel = queryBotsForList({
+      callerBotId: 'bot-sub',
+      bots,
+      groups,
+      scope: 'peers',
+      section: 'Support',
+    })
+    expect(subCrossChannel.ok).toBe(true)
+    if (subCrossChannel.ok) {
+      expect(subCrossChannel.bots).toEqual([])
+    }
+
+    // Deleted/unknown group matches Ungrouped and preserves original list order.
+    const ungroupedPeers = queryBotsForList({
+      callerBotId: 'bot-lead',
+      bots,
+      groups,
+      scope: 'peers',
+      section: 'Ungrouped',
+    })
+    expect(ungroupedPeers.ok).toBe(true)
+    if (ungroupedPeers.ok) {
+      expect(ungroupedPeers.bots.map((b) => b.id)).toEqual(['bot-stale-group', 'bot-ungrouped'])
+    }
   })
 })
 
@@ -1098,8 +1279,14 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(peerDetails.bots[0]).toMatchObject({
       id: peerB.id,
       name: 'Beta Peer',
+      botKind: 'top-level',
       parentBotId: null,
+      parentBotName: null,
       depth: 0,
+      section: 'Ungrouped',
+      sectionId: null,
+      about: '',
+      aboutTruncated: false,
       waitingApproval: false,
     })
 
@@ -1174,5 +1361,439 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const invalidTypeRes = await createTool.handler(ctx, { name: 'BadAbout', about: 42 })
     expect(invalidTypeRes.isError).toBe(true)
     expect(invalidTypeRes.text).toMatch(/about/i)
+  })
+
+  it('supports list_bots search/section filters, rich metadata, live renames, privacy isolation, and Support peer discovery -> message_bot', async () => {
+    const dataDir = await makeTempDir('opengit-bot-discovery-')
+    const results: Record<string, FakeToolResult> = {}
+    let leadId = ''
+    let leadChildId = ''
+    let leadSiblingId = ''
+    let supportBotId = ''
+    let billingBotId = ''
+    let pinnedSupportBotId = ''
+    let ungroupedBotId = ''
+    let foreignSubBotId = ''
+    let supportGroupId = ''
+    let tempGroupId = ''
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === supportBotId && message.includes('SEED_PRIVATE_CONTENT')) {
+          const tempAttachment = path.join(dataDir, 'private-secret-note.txt')
+          await fs.writeFile(tempAttachment, 'PRIVATE_ATTACHMENT_BODY_TOKEN', 'utf8')
+          results.seedRule = await callTool('add_rule', {
+            content: 'PRIVATE_RULE_TOKEN_991: internal escalation secret',
+          })
+          results.seedSkill = await callTool('add_skill', {
+            name: 'private-runbook',
+            description: 'PRIVATE_SKILL_DESC_TOKEN_992 runbook',
+            content: 'PRIVATE_SKILL_BODY_TOKEN_993 secret steps',
+          })
+          results.seedAttachment = await callTool('bot_attachment_add', {
+            path: tempAttachment,
+            name: 'PRIVATE_ATTACHMENT_NAME_TOKEN_996.txt',
+          })
+        } else if (sessionId === supportBotId && message.includes('DISCOVERY_PING')) {
+          results.supportReply = await callTool('respond_to_message', {
+            text: 'DISCOVERY_PONG_FROM_SUPPORT',
+          })
+        } else if (sessionId === leadId && message === 'RUN_DISCOVERY_QUERIES') {
+          results.supportByName = await callTool('list_bots', { scope: 'peers', section: '  support  ' })
+          results.supportById = await callTool('list_bots', { scope: 'peers', section: supportGroupId })
+          results.pinnedCheck = await callTool('list_bots', { scope: 'peers', section: 'Pinned' })
+          results.ungroupedPeers = await callTool('list_bots', { scope: 'peers', section: 'ungrouped' })
+          results.multiTerm = await callTool('list_bots', {
+            scope: 'peers',
+            search: `  BILLING   triage   ${billingBotId}  `,
+          })
+          results.fullAboutBeyond500 = await callTool('list_bots', {
+            scope: 'peers',
+            section: 'Support',
+            search: 'HIDDEN_AT_CHAR_600',
+          })
+          results.combined = await callTool('list_bots', {
+            scope: 'peers',
+            section: 'Support',
+            search: 'billing refund',
+          })
+          results.emptyWhitespaceFilters = await callTool('list_bots', {
+            scope: 'peers',
+            search: '   \t ',
+            section: '  ',
+          })
+          results.unfilteredPeers = await callTool('list_bots', { scope: 'peers' })
+          results.zeroMatch = await callTool('list_bots', {
+            scope: 'peers',
+            section: 'Support',
+            search: 'nonexistent-keyword',
+          })
+          results.invalidSearchType = await callTool('list_bots', { scope: 'peers', search: 123 })
+          results.invalidSectionType = await callTool('list_bots', { scope: 'peers', section: true })
+          results.ownChildren = await callTool('list_bots', { scope: 'children' })
+          results.ownChildrenBySection = await callTool('list_bots', { scope: 'children', section: 'Support' })
+          results.allInSupport = await callTool('list_bots', { scope: 'all', section: 'Support' })
+          // Privacy searches: none of the peer's private config tokens may match.
+          results.privacyRule = await callTool('list_bots', { scope: 'all', search: 'PRIVATE_RULE_TOKEN_991' })
+          results.privacySkillDesc = await callTool('list_bots', { scope: 'all', search: 'PRIVATE_SKILL_DESC_TOKEN_992' })
+          results.privacySkillBody = await callTool('list_bots', { scope: 'all', search: 'PRIVATE_SKILL_BODY_TOKEN_993' })
+          results.privacyRoutine = await callTool('list_bots', { scope: 'all', search: 'PRIVATE_ROUTINE_NAME_TOKEN_994' })
+          results.privacyAttachment = await callTool('list_bots', {
+            scope: 'all',
+            search: 'PRIVATE_ATTACHMENT_NAME_TOKEN_996',
+          })
+          // Discover Support Desk and message it directly via message_bot.
+          const supportEntry = (
+            results.fullAboutBeyond500.details as { bots?: SubBotStatusSnapshot[] }
+          )?.bots?.[0]
+          if (supportEntry) {
+            results.messageSupport = await callTool('message_bot', {
+              botId: supportEntry.id,
+              text: 'DISCOVERY_PING: need refund triage',
+            })
+          }
+        } else if (sessionId === leadChildId && message === 'RUN_SUB_QUERIES') {
+          results.subChannel = await callTool('list_bots', { scope: 'channel' })
+          results.subChannelInSupport = await callTool('list_bots', { scope: 'channel', section: 'Support' })
+          results.subPeersInSupport = await callTool('list_bots', { scope: 'peers', section: 'Support' })
+          results.subChildrenFiltered = await callTool('list_bots', { scope: 'children', search: 'anything' })
+        } else if (sessionId === leadId && message === 'RUN_AFTER_RENAMES_AND_DELETE') {
+          results.afterRenameOldSection = await callTool('list_bots', { scope: 'peers', section: 'Support' })
+          results.afterRenameNewSection = await callTool('list_bots', { scope: 'peers', section: 'Customer Care' })
+          results.afterRenameById = await callTool('list_bots', { scope: 'peers', section: supportGroupId })
+          results.afterDeleteGroup = await callTool('list_bots', { scope: 'peers', section: 'Ungrouped' })
+          results.childrenAfterParentRename = await callTool('list_bots', { scope: 'children' })
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const supportGroup = await manager.api.createGroup('Support')
+    const tempGroup = await manager.api.createGroup('Temp Section')
+    supportGroupId = supportGroup.id
+    tempGroupId = tempGroup.id
+
+    const lead = await manager.api.create({ name: 'Triage Lead', about: 'Coordinates engineering triage.' })
+    const supportBot = await manager.api.create({
+      name: 'Support Desk',
+      about: `Handles customer escalations. ${'A'.repeat(540)} HIDDEN_AT_CHAR_600`,
+    })
+    const billingBot = await manager.api.create({
+      name: 'Billing Triage',
+      about: 'Handles billing refund approvals and invoice disputes.',
+    })
+    const pinnedSupportBot = await manager.api.create({
+      name: 'Pinned Escalations',
+      about: 'Urgent VIP escalations.',
+    })
+    const ungroupedBot = await manager.api.create({
+      name: 'Temp Helper',
+      about: 'x'.repeat(500),
+    })
+    const leadChild = await manager.api.create({
+      name: 'Lead Worker',
+      about: 'Direct sub-bot of Triage Lead.',
+      parentBotId: lead.id,
+    })
+    const leadSibling = await manager.api.create({
+      name: 'Lead Reviewer',
+      about: 'Second sub-bot of Triage Lead.',
+      parentBotId: lead.id,
+    })
+    const foreignSub = await manager.api.create({
+      name: 'Support Hidden Sub',
+      about: 'Foreign sub-bot matching billing refund and HIDDEN_AT_CHAR_600.',
+      parentBotId: supportBot.id,
+    })
+
+    leadId = lead.id
+    leadChildId = leadChild.id
+    leadSiblingId = leadSibling.id
+    supportBotId = supportBot.id
+    billingBotId = billingBot.id
+    pinnedSupportBotId = pinnedSupportBot.id
+    ungroupedBotId = ungroupedBot.id
+    foreignSubBotId = foreignSub.id
+
+    // Assign sections & pin pinnedSupportBot (must still retain Support section for list_bots!).
+    await manager.api.setBotGroup(lead.id, supportGroup.id)
+    await manager.api.setBotGroup(supportBot.id, supportGroup.id)
+    await manager.api.setBotGroup(billingBot.id, supportGroup.id)
+    await manager.api.setBotGroup(pinnedSupportBot.id, supportGroup.id)
+    await manager.api.setPinned(pinnedSupportBot.id, true)
+    await manager.api.setBotGroup(ungroupedBot.id, tempGroup.id)
+
+    // Seed private rule, skill, routine, and attachment on Support Desk.
+    const seedDb = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => seedDb.close())
+    seedDb.createRoutine({
+      id: 'routine-private-994',
+      botId: supportBot.id,
+      name: 'PRIVATE_ROUTINE_NAME_TOKEN_994',
+      instructions: 'PRIVATE_ROUTINE_BODY_TOKEN_995',
+      scheduleKind: 'cron',
+      runAt: null,
+      cronExpression: '0 9 * * *',
+      enabled: true,
+      nextRunAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    })
+
+    await manager.api.prompt(supportBot.id, 'SEED_PRIVATE_CONTENT')
+    await waitFor(() => results.seedAttachment, (v) => Boolean(v))
+    expect(results.seedRule.isError).toBe(false)
+    expect(results.seedSkill.isError).toBe(false)
+    expect(results.seedAttachment.isError).toBe(false)
+
+    // Execute discovery queries from top-level lead and from sub-bot.
+    await manager.api.prompt(lead.id, 'RUN_DISCOVERY_QUERIES')
+    await waitFor(() => results.supportReply, (v) => Boolean(v))
+
+    await manager.api.prompt(leadChild.id, 'RUN_SUB_QUERIES')
+    await waitFor(() => results.subChildrenFiltered, (v) => Boolean(v))
+
+    // 1. Custom section matching by name (trimmed/case-insensitive) and by ID, including pinned bot retaining section, excluding foreign sub-bot, preserving unfiltered order.
+    const unfilteredPeersBots = (results.unfilteredPeers.details as { bots: SubBotStatusSnapshot[] }).bots
+    const expectedSupportPeerOrder = unfilteredPeersBots
+      .filter((b) => [supportBotId, billingBotId, pinnedSupportBotId].includes(b.id))
+      .map((b) => b.id)
+    expect(expectedSupportPeerOrder).toHaveLength(3)
+    const supportPeersByName = (results.supportByName.details as { bots: SubBotStatusSnapshot[] }).bots
+    const supportPeersById = (results.supportById.details as { bots: SubBotStatusSnapshot[] }).bots
+    expect(supportPeersByName.map((b) => b.id)).toEqual(expectedSupportPeerOrder)
+    expect(supportPeersById.map((b) => b.id)).toEqual(expectedSupportPeerOrder)
+    expect(supportPeersByName.map((b) => b.id)).not.toContain(foreignSubBotId)
+    expect(results.supportByName.text).toContain('section: Support')
+    expect(results.supportByName.text).toContain('top-level, peer')
+
+    // Pinned is UI-only and never matches as a section name.
+    expect((results.pinnedCheck.details as { count: number; section?: string }).count).toBe(0)
+    expect(results.pinnedCheck.text).toContain('scope: "peers"')
+    expect(results.pinnedCheck.text).toContain('section: "Pinned"')
+
+    // 2. Full stored about search beyond 500 chars + aboutTruncated boundary (500 false, >500 true).
+    const beyond500Bots = (results.fullAboutBeyond500.details as { bots: SubBotStatusSnapshot[] }).bots
+    expect(beyond500Bots.map((b) => b.id)).toEqual([supportBotId])
+    expect(beyond500Bots[0]).toMatchObject({
+      id: supportBotId,
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      section: 'Support',
+      sectionId: supportGroupId,
+      aboutTruncated: true,
+    })
+    expect(beyond500Bots[0].about.length).toBeLessThanOrEqual(500)
+    expect(beyond500Bots[0].about).not.toContain('HIDDEN_AT_CHAR_600')
+    expect(results.fullAboutBeyond500.text).toContain('about: "Handles customer escalations.')
+
+    // Exact 500-char about is NOT truncated.
+    const tempHelperEntry = unfilteredPeersBots.find((b) => b.id === ungroupedBotId)
+    expect(tempHelperEntry).toMatchObject({
+      about: 'x'.repeat(500),
+      aboutTruncated: false,
+      section: 'Temp Section',
+      sectionId: tempGroupId,
+    })
+
+    // 3. Multi-term AND search across name + about + ID, and combined scope+section+search.
+    expect((results.multiTerm.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual([
+      billingBotId,
+    ])
+    expect((results.combined.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual([
+      billingBotId,
+    ])
+
+    // 4. Empty/whitespace filters behave identically to omitted filters (backward compatible).
+    expect(results.emptyWhitespaceFilters.details).toEqual(results.unfilteredPeers.details)
+    expect(results.emptyWhitespaceFilters.text).toBe(results.unfilteredPeers.text)
+    expect((results.unfilteredPeers.details as Record<string, unknown>)).not.toHaveProperty('search')
+    expect((results.unfilteredPeers.details as Record<string, unknown>)).not.toHaveProperty('section')
+
+    // 5. Zero-match filtered-empty output & invalid filter type errors.
+    expect(results.zeroMatch.isError).toBe(false)
+    expect(results.zeroMatch.text).toBe(
+      'No peer bots matched (scope: "peers", search: "nonexistent-keyword", section: "Support").',
+    )
+    expect(results.zeroMatch.details).toEqual({
+      scope: 'peers',
+      search: 'nonexistent-keyword',
+      section: 'Support',
+      count: 0,
+      bots: [],
+    })
+    expect(results.invalidSearchType.isError).toBe(true)
+    expect(results.invalidSearchType.text).toMatch(/Invalid "search"/i)
+    expect(results.invalidSectionType.isError).toBe(true)
+    expect(results.invalidSectionType.text).toMatch(/Invalid "section"/i)
+
+    // 6. Sub-bot root-ancestor section inheritance + botKind/parentBotId/parentBotName metadata and text output.
+    const ownChildrenBots = (results.ownChildren.details as { bots: SubBotStatusSnapshot[] }).bots
+    expect(new Set(ownChildrenBots.map((b) => b.id))).toEqual(new Set([leadChildId, leadSiblingId]))
+    const leadChildEntry = ownChildrenBots.find((b) => b.id === leadChildId)
+    expect(leadChildEntry).toMatchObject({
+      id: leadChildId,
+      botKind: 'sub-bot',
+      parentBotId: leadId,
+      parentBotName: 'Triage Lead',
+      section: 'Support',
+      sectionId: supportGroupId,
+      about: 'Direct sub-bot of Triage Lead.',
+      aboutTruncated: false,
+    })
+    expect(results.ownChildren.text).toContain(`parent: Triage Lead (${leadId})`)
+    expect(results.ownChildren.text).toContain('section: Support')
+    expect((results.ownChildrenBySection.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
+      ownChildrenBots.map((b) => b.id),
+    )
+
+    // Scope 'all' with Support section includes Support peers + own children (inheriting Support), NEVER foreignSubBotId.
+    const allInSupportIds = (results.allInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)
+    expect(new Set(allInSupportIds)).toEqual(
+      new Set([supportBotId, billingBotId, pinnedSupportBotId, leadChildId, leadSiblingId]),
+    )
+    expect(allInSupportIds).not.toContain(foreignSubBotId)
+
+    // 7. Sub-bot visibility preserved strictly to same channel even when filtering by shared Support section.
+    const subChannelBots = (results.subChannel.details as { bots: SubBotStatusSnapshot[] }).bots
+    expect(new Set(subChannelBots.map((b) => b.id))).toEqual(new Set([leadId, leadSiblingId]))
+    expect(subChannelBots.find((b) => b.id === leadId)).toMatchObject({
+      id: leadId,
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+    expect(subChannelBots.find((b) => b.id === leadSiblingId)).toMatchObject({
+      id: leadSiblingId,
+      botKind: 'sub-bot',
+      parentBotId: leadId,
+      parentBotName: 'Triage Lead',
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+    expect(results.subChannel.text).toContain('top-level, channel owner')
+    expect(results.subChannel.text).toContain(`parent: Triage Lead (${leadId})`)
+    expect((results.subChannelInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
+      subChannelBots.map((b) => b.id),
+    )
+    expect((results.subPeersInSupport.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual(
+      subChannelBots.map((b) => b.id),
+    )
+    expect(results.subChildrenFiltered.text).toContain('scope: "children"')
+    expect(results.subChildrenFiltered.text).toContain('search: "anything"')
+
+    // 8. Privacy boundary: none of the private tokens are searchable or returned in list_bots text/details.
+    for (const key of ['privacyRule', 'privacySkillDesc', 'privacySkillBody', 'privacyRoutine', 'privacyAttachment']) {
+      expect((results[key].details as { count: number }).count).toBe(0)
+    }
+    const serializedAll = JSON.stringify(results.unfilteredPeers)
+    for (const token of [
+      'PRIVATE_RULE_TOKEN_991',
+      'PRIVATE_SKILL_DESC_TOKEN_992',
+      'PRIVATE_SKILL_BODY_TOKEN_993',
+      'PRIVATE_ROUTINE_NAME_TOKEN_994',
+      'PRIVATE_ROUTINE_BODY_TOKEN_995',
+      'PRIVATE_ATTACHMENT_NAME_TOKEN_996',
+      'PRIVATE_ATTACHMENT_BODY_TOKEN',
+    ]) {
+      expect(serializedAll).not.toContain(token)
+    }
+    for (const forbiddenKey of ['rules', 'skills', 'routines', 'workflows', 'tasks', 'attachments', 'mcpServers', 'settings']) {
+      expect(unfilteredPeersBots[0]).not.toHaveProperty(forbiddenKey)
+    }
+
+    // 9. Top-level discovery -> message_bot -> respond_to_message succeeded.
+    expect(results.messageSupport.isError).toBe(false)
+    expect(results.supportReply.isError).toBe(false)
+
+    // 10. Live resolution: rename section, delete temp section, rename parent bot -> immediately reflected!
+    await manager.api.renameGroup(supportGroupId, 'Customer Care')
+    await manager.api.deleteGroup(tempGroupId)
+    await manager.api.update(leadId, { name: 'Triage Commander' })
+
+    await manager.api.prompt(leadId, 'RUN_AFTER_RENAMES_AND_DELETE')
+    await waitFor(() => results.childrenAfterParentRename, (v) => Boolean(v))
+
+    expect((results.afterRenameOldSection.details as { count: number }).count).toBe(0)
+    expect(
+      new Set((results.afterRenameNewSection.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)),
+    ).toEqual(new Set([supportBotId, billingBotId, pinnedSupportBotId]))
+    expect((results.afterRenameById.details as { bots: SubBotStatusSnapshot[] }).bots[0]).toMatchObject({
+      section: 'Customer Care',
+      sectionId: supportGroupId,
+    })
+    expect((results.afterDeleteGroup.details as { bots: SubBotStatusSnapshot[] }).bots.map((b) => b.id)).toEqual([
+      ungroupedBotId,
+    ])
+    expect((results.afterDeleteGroup.details as { bots: SubBotStatusSnapshot[] }).bots[0]).toMatchObject({
+      section: 'Ungrouped',
+      sectionId: null,
+    })
+    expect((results.childrenAfterParentRename.details as { bots: SubBotStatusSnapshot[] }).bots[0]).toMatchObject({
+      parentBotId: leadId,
+      parentBotName: 'Triage Commander',
+      section: 'Customer Care',
+      sectionId: supportGroupId,
+    })
+    expect(results.childrenAfterParentRename.text).toContain(`parent: Triage Commander (${leadId})`)
+  })
+
+  it('formats deleted/unresolvable parent fallback safely in list_bots text output without breaking results', async () => {
+    const tools = createSubBotTools({
+      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      listBots: async () => ({
+        ok: true,
+        scope: 'channel',
+        callerIsSubBot: true,
+        bots: [
+          {
+            id: 'bot-orphan-1',
+            name: 'Orphan Worker',
+            botKind: 'sub-bot',
+            parentBotId: 'bot-missing-parent',
+            parentBotName: null,
+            depth: 0,
+            section: 'Ungrouped',
+            sectionId: null,
+            about: 'Handles fallback.',
+            aboutTruncated: false,
+            state: 'idle',
+            busy: false,
+            compacting: false,
+            waitingApproval: false,
+            lastMessage: null,
+            lastMessageAt: null,
+            unread: 0,
+            queuedCount: 0,
+            model: null,
+          },
+        ],
+      }),
+      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    const listTool = tools.find((tool) => tool.name === 'list_bots')!
+    const ctx = {
+      botId: 'bot-caller',
+      profileIdentity: defaultBotProfileIdentity(),
+      emit: () => undefined,
+    }
+    const res = await listTool.handler(ctx, { scope: 'channel' })
+    expect(res.isError).toBeFalsy()
+    expect(res.text).toContain('sub-bot (depth 0, parent: bot-missing-parent)')
+    expect(res.text).toContain('section: Ungrouped')
+    expect(res.text).toContain('about: "Handles fallback."')
   })
 })

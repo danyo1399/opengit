@@ -5,7 +5,7 @@
  * - `create_bot(name, about, model?, backend?, harnessId?, reasoningEffort?)` — depth-capped
  * - `update_bot(botId?, ...)` — self or owner-direct-sub-bot profile/appearance/model/CLI/MCP update
  * - `bot_status(botId)` — inspect channel member state (running/idle/last message/unread)
- * - `list_bots(scope?)` — list channel members (default), children, descendants, peers, or all
+ * - `list_bots(scope?, search?, section?)` — list/discover visible bots with section, kind/parent, and about preview metadata
  * - `stop_bot(botId)` — abort a live direct sub-bot run (owner-only)
  */
 import { toolSummary } from '../shared/agentChat'
@@ -15,11 +15,13 @@ import {
   BOT_AVATAR_COLOR_IDS,
   BOT_AVATAR_KINDS,
   BOT_BACKEND_KINDS,
+  BOT_UNGROUPED_SECTION_NAME,
   botNameError,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
   resolveBotChannelId,
+  resolveEffectiveBotSection,
   SUPPORTED_CLI_BOT_HARNESSES,
   validateBotAvatarEmoji,
   validateBotBackendCreateConfig,
@@ -29,7 +31,12 @@ import {
   type BotAvatarKind,
   type BotBackendKind,
   type BotCliHarnessId,
+  type BotGroup,
+  type BotKind,
+  type ResolvedBotSection,
 } from '../shared/bots'
+
+export { BOT_UNGROUPED_SECTION_NAME, resolveEffectiveBotSection, type BotKind, type ResolvedBotSection }
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import type { BotTool, BotToolContext, BotToolRegistry } from './botToolRegistry'
@@ -213,6 +220,239 @@ export function isDescendantBot(
 export type ListBotsScope = 'channel' | 'children' | 'descendants' | 'peers' | 'all'
 
 const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['channel', 'children', 'descendants', 'peers', 'all']
+
+export const LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS = 500
+
+const BOT_LIST_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+function sanitizeInlineListText(value: string): string {
+  return value.replace(BOT_LIST_CONTROL_CHARS_RE, '').replace(/\s+/g, ' ').trim()
+}
+
+export interface BotAboutPreview {
+  about: string
+  aboutTruncated: boolean
+}
+
+/**
+ * Sanitize and cap a bot's `about` text into a bounded preview (default 500 chars).
+ * Sets `aboutTruncated: true` only when normalized content exceeds `maxChars`.
+ */
+export function formatBotAboutPreview(
+  rawAbout: string | null | undefined,
+  maxChars: number = LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS,
+): BotAboutPreview {
+  const cap = Math.max(1, Math.floor(maxChars))
+  const normalized = (typeof rawAbout === 'string' ? rawAbout : '')
+    .replace(/\r\n?/g, '\n')
+    .replace(BOT_LIST_CONTROL_CHARS_RE, '')
+    .trim()
+  if (normalized.length <= cap) {
+    return { about: normalized, aboutTruncated: false }
+  }
+  return {
+    about: `${normalized.slice(0, Math.max(1, cap - 1)).trimEnd()}…`,
+    aboutTruncated: true,
+  }
+}
+
+export interface BotParentMetadata {
+  botKind: BotKind
+  parentBotId: string | null
+  parentBotName: string | null
+}
+
+/**
+ * Derive explicit bot kind (`top-level` vs `sub-bot`) and live-resolved parent name
+ * from the profile's current bot map. Falls back to `parentBotName: null` when the
+ * parent record is missing or unresolvable.
+ */
+export function resolveBotParentMetadata<T extends BotParentageNode>(
+  bot: T,
+  botsById: ReadonlyMap<string, T>,
+): BotParentMetadata {
+  if (bot.parentBotId === null) {
+    return { botKind: 'top-level', parentBotId: null, parentBotName: null }
+  }
+  const parent = botsById.get(bot.parentBotId)
+  const parentBotName =
+    parent && typeof parent.name === 'string'
+      ? sanitizeInlineListText(parent.name) || null
+      : null
+  return {
+    botKind: 'sub-bot',
+    parentBotId: bot.parentBotId,
+    parentBotName,
+  }
+}
+
+export interface NormalizedListBotsFilters {
+  search?: string
+  searchTerms: string[]
+  section?: string
+}
+
+/** Validate and normalize optional `search` and `section` filters for `list_bots`. */
+export function resolveListBotsFilters(args: {
+  search?: unknown
+  section?: unknown
+}): { ok: true; filters: NormalizedListBotsFilters } | { ok: false; reason: string } {
+  let search: string | undefined
+  let searchTerms: string[] = []
+  if (args.search !== undefined && args.search !== null) {
+    if (typeof args.search !== 'string') {
+      return { ok: false, reason: 'Invalid "search" filter: expected a string.' }
+    }
+    const normalized = args.search.trim().replace(/\s+/g, ' ')
+    if (normalized) {
+      search = normalized
+      searchTerms = normalized.toLowerCase().split(' ')
+    }
+  }
+
+  let section: string | undefined
+  if (args.section !== undefined && args.section !== null) {
+    if (typeof args.section !== 'string') {
+      return { ok: false, reason: 'Invalid "section" filter: expected a string.' }
+    }
+    const trimmed = args.section.trim()
+    if (trimmed) {
+      section = trimmed
+    }
+  }
+
+  return {
+    ok: true,
+    filters: {
+      ...(search ? { search } : {}),
+      searchTerms,
+      ...(section ? { section } : {}),
+    },
+  }
+}
+
+/** Case-insensitive exact match against effective section name (custom name or `Ungrouped`) or custom section ID. */
+export function matchesBotSectionFilter(resolved: ResolvedBotSection, sectionFilter: string): boolean {
+  const query = sectionFilter.trim().toLowerCase()
+  if (!query) return true
+  if (resolved.section.toLowerCase() === query) return true
+  if (resolved.sectionId !== null && resolved.sectionId.toLowerCase() === query) return true
+  return false
+}
+
+/**
+ * Case-insensitive multi-term AND search over bot name, full stored `about`, and bot ID.
+ * Never searches rules, skills, routines, workflows, tasks, attachments, or parent names.
+ */
+export function matchesBotSearchTerms(
+  bot: { id: string; name: string; about?: string | null },
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true
+  const nameLower = (bot.name ?? '').toLowerCase()
+  const aboutLower = (bot.about ?? '').toLowerCase()
+  const idLower = (bot.id ?? '').toLowerCase()
+  return terms.every((term) => nameLower.includes(term) || aboutLower.includes(term) || idLower.includes(term))
+}
+
+export interface ListBotsQueryNode extends BotParentageNode {
+  name: string
+  about?: string | null
+  groupId?: string | null
+}
+
+export type ListBotsQueryMatch<T extends ListBotsQueryNode> = T & {
+  depth: number
+  botKind: BotKind
+  parentBotName: string | null
+  section: string
+  sectionId: string | null
+  aboutPreview: string
+  aboutTruncated: boolean
+}
+
+export type QueryBotsForListResult<T extends ListBotsQueryNode> =
+  | {
+      ok: true
+      callerIsSubBot: boolean
+      scope: ListBotsScope
+      search?: string
+      section?: string
+      bots: Array<ListBotsQueryMatch<T>>
+    }
+  | { ok: false; code: 'not_found' | 'invalid_args'; reason: string }
+
+/**
+ * Apply authorized scope resolution first, then resolve live effective section/parent metadata
+ * and apply optional `section` and `search` filters (AND semantics) while preserving list order.
+ */
+export function queryBotsForList<T extends ListBotsQueryNode>(input: {
+  callerBotId: string
+  bots: ReadonlyArray<T>
+  groups: ReadonlyArray<Pick<BotGroup, 'id' | 'name'>>
+  scope: ListBotsScope
+  search?: unknown
+  section?: unknown
+}): QueryBotsForListResult<T> {
+  const filtersCheck = resolveListBotsFilters({ search: input.search, section: input.section })
+  if (!filtersCheck.ok) {
+    return { ok: false, code: 'invalid_args', reason: filtersCheck.reason }
+  }
+  const { filters } = filtersCheck
+
+  const listed = listBotsByScope(input.callerBotId, input.bots, input.scope)
+  if (!listed.ok) {
+    return { ok: false, code: listed.code, reason: listed.reason }
+  }
+
+  const botsById = new Map<string, T>()
+  for (const bot of input.bots) botsById.set(bot.id, bot)
+  const sectionNodesById = new Map<string, { id: string; parentBotId: string | null; groupId: string | null }>()
+  for (const bot of input.bots) {
+    sectionNodesById.set(bot.id, {
+      id: bot.id,
+      parentBotId: bot.parentBotId,
+      groupId: bot.groupId ?? null,
+    })
+  }
+  const groupsById = new Map<string, Pick<BotGroup, 'id' | 'name'>>()
+  for (const group of input.groups) groupsById.set(group.id, group)
+
+  const matches: Array<ListBotsQueryMatch<T>> = []
+  for (const bot of listed.bots) {
+    const resolvedSection = resolveEffectiveBotSection(
+      { id: bot.id, parentBotId: bot.parentBotId, groupId: bot.groupId ?? null },
+      sectionNodesById,
+      groupsById,
+    )
+    if (filters.section && !matchesBotSectionFilter(resolvedSection, filters.section)) {
+      continue
+    }
+    if (filters.searchTerms.length > 0 && !matchesBotSearchTerms(bot, filters.searchTerms)) {
+      continue
+    }
+    const parentMeta = resolveBotParentMetadata(bot, botsById)
+    const preview = formatBotAboutPreview(bot.about)
+    matches.push({
+      ...bot,
+      botKind: parentMeta.botKind,
+      parentBotName: parentMeta.parentBotName,
+      section: resolvedSection.section,
+      sectionId: resolvedSection.sectionId,
+      aboutPreview: preview.about,
+      aboutTruncated: preview.aboutTruncated,
+    })
+  }
+
+  return {
+    ok: true,
+    callerIsSubBot: listed.callerIsSubBot,
+    scope: input.scope,
+    ...(filters.search ? { search: filters.search } : {}),
+    ...(filters.section ? { section: filters.section } : {}),
+    bots: matches,
+  }
+}
 
 /** Resolve `list_bots` scope from `scope` or deprecated `includeDescendants` alias. */
 export function resolveListBotsScope(args: {
@@ -691,8 +931,14 @@ export function parseCreateBotModelArg(raw: unknown): { ok: true; model: AiModel
 export interface SubBotStatusSnapshot {
   id: string
   name: string
+  botKind: BotKind
   parentBotId: string | null
+  parentBotName: string | null
   depth: number
+  section: string
+  sectionId: string | null
+  about: string
+  aboutTruncated: boolean
   backend?: BotBackendKind
   cliHarnessId?: BotCliHarnessId | null
   cliModel?: string | null
@@ -735,8 +981,15 @@ export type GetSubBotStatusResult =
   | { ok: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
 
 export type ListSubBotsResult =
-  | { ok: true; bots: SubBotStatusSnapshot[]; callerIsSubBot?: boolean }
-  | { ok: false; code: 'not_found'; reason: string }
+  | {
+      ok: true
+      bots: SubBotStatusSnapshot[]
+      callerIsSubBot?: boolean
+      scope?: ListBotsScope
+      search?: string
+      section?: string
+    }
+  | { ok: false; code: 'not_found' | 'invalid_args'; reason: string }
 
 export type StopSubBotResult =
   | { ok: true; botId: string; botName: string; wasRunning: boolean }
@@ -811,7 +1064,12 @@ export interface CreateSubBotToolsOptions {
   }) => Promise<CreateSubBotResult>
   updateBot?: (input: UpdateBotFromToolInput) => Promise<UpdateBotFromToolResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
-  listBots: (input: { callerBotId: string; scope: ListBotsScope }) => Promise<ListSubBotsResult>
+  listBots: (input: {
+    callerBotId: string
+    scope: ListBotsScope
+    search?: string
+    section?: string
+  }) => Promise<ListSubBotsResult>
   stopSubBot: (input: { callerBotId: string; targetBotId: string }) => Promise<StopSubBotResult>
 }
 
@@ -1077,9 +1335,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List channel members (owner/sub-bots) or messageable top-level peer bots and their status',
+    promptSnippet:
+      'List or search channel members or peer bots by scope, search terms, or section with status, section, kind/parent, and bounded about preview',
     description:
-      'List bots visible to this caller by scope: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between parent and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Shows ID, name, role, running/idle state, waiting-approval tag, unread count, and last message.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between parent and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, and bot ID; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns ID, name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
@@ -1089,6 +1348,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           description:
             'Which bots to list: "channel" (default, same-channel roster), "children", "descendants", "peers" (other top-level bots for owners; same-channel members for sub-bots), or "all" (all messageable bots).',
         },
+        search: {
+          type: 'string',
+          description:
+            'Optional case-insensitive term search over bot name, full stored about, and bot ID. All whitespace-separated terms must match; empty/whitespace is ignored. Never searches private config (rules, skills, routines, workflows, tasks, attachments).',
+        },
+        section: {
+          type: 'string',
+          description:
+            'Optional case-insensitive exact match against effective section name (custom section name such as "Support", or "Ungrouped") or custom section ID. Sub-bots inherit their root parent’s section; pinned bots retain their assigned section; empty/whitespace is ignored.',
+        },
         includeDescendants: {
           type: 'boolean',
           description: 'Deprecated alias for scope: "descendants" when true (ignored if scope is provided).',
@@ -1097,13 +1366,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       additionalProperties: false,
     },
     summarize(args) {
-      const params = asRecord(args)
-      if (params.scope === 'channel') return 'channel'
-      if (params.scope === 'peers') return 'peers'
-      if (params.scope === 'all') return 'all'
-      if (params.scope === 'descendants') return 'all descendants'
-      if (params.scope === 'children') return 'children'
-      return params.includeDescendants ? 'all descendants' : 'channel'
+      return toolSummary('list_bots', args)
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) {
@@ -1118,8 +1381,22 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           isError: true,
         }
       }
+      const filtersCheck = resolveListBotsFilters(params)
+      if (!filtersCheck.ok) {
+        return {
+          text: filtersCheck.reason,
+          details: { code: 'invalid_args', reason: filtersCheck.reason },
+          isError: true,
+        }
+      }
       const scope = resolved.scope
-      const result = await options.listBots({ callerBotId: ctx.botId, scope })
+      const { filters } = filtersCheck
+      const result = await options.listBots({
+        callerBotId: ctx.botId,
+        scope,
+        ...(filters.search ? { search: filters.search } : {}),
+        ...(filters.section ? { section: filters.section } : {}),
+      })
       if (!result.ok) {
         return {
           text: result.reason,
@@ -1127,38 +1404,12 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           isError: true,
         }
       }
-      if (result.bots.length === 0) {
-        let emptyText: string
-        if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
-          emptyText =
-            'Sub-bots cannot have child sub-bots in flat channels. Use list_bots (scope: "channel") to view channel members.'
-        } else if (scope === 'channel') {
-          emptyText = 'No other members in this channel.'
-        } else if (scope === 'peers' && result.callerIsSubBot) {
-          emptyText = 'No other members in this channel.'
-        } else if (scope === 'peers') {
-          emptyText = 'No peer bots found.'
-        } else if (scope === 'all' && result.callerIsSubBot) {
-          emptyText = 'No other channel members found.'
-        } else if (scope === 'all') {
-          emptyText = 'No peer or sub-bot members found.'
-        } else if (scope === 'descendants') {
-          emptyText = 'This bot has no sub-bots.'
-        } else {
-          emptyText = 'This bot has no child sub-bots.'
-        }
-        return {
-          text: emptyText,
-          details: { scope, count: 0, bots: [] },
-        }
+      const effectiveSearch = result.search ?? filters.search
+      const effectiveSection = result.section ?? filters.section
+      const filterDetails = {
+        ...(effectiveSearch ? { search: effectiveSearch } : {}),
+        ...(effectiveSection ? { section: effectiveSection } : {}),
       }
-      const lines = result.bots.map((b) => {
-        const last = b.lastMessage ? `last: "${b.lastMessage}"` : 'no messages yet'
-        const approvalTag = b.waitingApproval ? ', waiting approval' : ''
-        const relation =
-          b.depth === 0 ? (result.callerIsSubBot ? 'channel owner' : 'peer') : `sub-bot (depth ${b.depth})`
-        return `- ${b.name} (${b.id}) — ${relation}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}`
-      })
       const singular =
         scope === 'channel'
           ? 'channel member'
@@ -1179,9 +1430,67 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
             : scope === 'all'
               ? 'bots'
               : 'sub-bots'
+      if (result.bots.length === 0) {
+        let emptyText: string
+        if (effectiveSearch || effectiveSection) {
+          const filterParts = [`scope: "${scope}"`]
+          if (effectiveSearch) filterParts.push(`search: "${effectiveSearch}"`)
+          if (effectiveSection) filterParts.push(`section: "${effectiveSection}"`)
+          const filterSummary = filterParts.join(', ')
+          if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
+            emptyText = `Sub-bots cannot have child sub-bots in flat channels (${filterSummary}). Use list_bots (scope: "channel") to view channel members.`
+          } else {
+            emptyText = `No ${plural} matched (${filterSummary}).`
+          }
+        } else if ((scope === 'children' || scope === 'descendants') && result.callerIsSubBot) {
+          emptyText =
+            'Sub-bots cannot have child sub-bots in flat channels. Use list_bots (scope: "channel") to view channel members.'
+        } else if (scope === 'channel') {
+          emptyText = 'No other members in this channel.'
+        } else if (scope === 'peers' && result.callerIsSubBot) {
+          emptyText = 'No other members in this channel.'
+        } else if (scope === 'peers') {
+          emptyText = 'No peer bots found.'
+        } else if (scope === 'all' && result.callerIsSubBot) {
+          emptyText = 'No other channel members found.'
+        } else if (scope === 'all') {
+          emptyText = 'No peer or sub-bot members found.'
+        } else if (scope === 'descendants') {
+          emptyText = 'This bot has no sub-bots.'
+        } else {
+          emptyText = 'This bot has no child sub-bots.'
+        }
+        return {
+          text: emptyText,
+          details: { scope, ...filterDetails, count: 0, bots: [] },
+        }
+      }
+      const lines = result.bots.map((b) => {
+        const safeName = sanitizeInlineListText(b.name) || b.id
+        const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
+        const last = b.lastMessage ? `last: "${sanitizeInlineListText(b.lastMessage)}"` : 'no messages yet'
+        const approvalTag = b.waitingApproval ? ', waiting approval' : ''
+        const relation =
+          b.botKind === 'top-level'
+            ? result.callerIsSubBot
+              ? 'top-level, channel owner'
+              : 'top-level, peer'
+            : (() => {
+                const parentLabel =
+                  b.parentBotName && b.parentBotId
+                    ? `parent: ${sanitizeInlineListText(b.parentBotName)} (${b.parentBotId})`
+                    : b.parentBotId
+                      ? `parent: ${b.parentBotId}`
+                      : 'parent: unknown'
+                return `sub-bot (depth ${b.depth}, ${parentLabel})`
+              })()
+        const aboutInline = sanitizeInlineListText(b.about)
+        const aboutSuffix = aboutInline ? `, about: "${aboutInline}"` : ''
+        return `- ${safeName} (${b.id}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}`
+      })
       return {
         text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}`,
-        details: { scope, count: result.bots.length, bots: result.bots },
+        details: { scope, ...filterDetails, count: result.bots.length, bots: result.bots },
       }
     },
   }

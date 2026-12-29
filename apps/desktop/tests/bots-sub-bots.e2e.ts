@@ -477,4 +477,153 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Confirmed idle.' }).waitFor()
     expect(toolReplies.some((t) => t.includes('State: idle'))).toBe(true)
   })
+
+  test('top-level bot discovers a Support peer via list_bots search/section filters and messages it via message_bot without leaking private config or foreign sub-bots', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bot discovery demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-discovery-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let supportBotId = ''
+    let listReplyText = ''
+    let privateSearchReplyText = ''
+    let callerStep = 0
+
+    const endpoint = await startMultiTurnAi((req) => {
+      if (req.system.includes('You are "Support Desk"')) {
+        const last = req.messages.at(-1)
+        if (last?.role === 'tool') {
+          return 'Replied to Triage Lead.'
+        }
+        if (req.lastUser.includes('Seed secret rule')) {
+          return {
+            type: 'tool_call',
+            id: 'call-seed-rule',
+            name: 'add_rule',
+            args: { content: 'E2E_PRIVATE_RULE_SENTINEL_777 internal policy' },
+          }
+        }
+        if (req.lastUser.includes('Please triage refund #404')) {
+          return {
+            type: 'tool_call',
+            id: 'call-support-reply',
+            name: 'respond_to_message',
+            args: { text: 'Refund #404 triaged by Support Desk.' },
+          }
+        }
+      }
+
+      if (req.system.includes('You are "Triage Lead"')) {
+        const last = req.messages.at(-1)
+        if (req.lastUser.includes('Refund #404 triaged by Support Desk.')) {
+          return 'Support Desk confirmed refund #404 triage.'
+        }
+        if (last?.role === 'tool') {
+          if (callerStep === 1) {
+            listReplyText = last.text
+            callerStep = 2
+            return {
+              type: 'tool_call',
+              id: 'call-list-private',
+              name: 'list_bots',
+              args: { scope: 'all', search: 'E2E_PRIVATE_RULE_SENTINEL_777' },
+            }
+          }
+          if (callerStep === 2) {
+            privateSearchReplyText = last.text
+            callerStep = 3
+            return {
+              type: 'tool_call',
+              id: 'call-message-support',
+              name: 'message_bot',
+              args: { botId: supportBotId, text: 'Please triage refund #404' },
+            }
+          }
+          return 'Dispatched refund #404 to Support Desk.'
+        }
+        if (req.lastUser.includes('Find Support billing bot')) {
+          callerStep = 1
+          return {
+            type: 'tool_call',
+            id: 'call-list-support',
+            name: 'list_bots',
+            args: { scope: 'peers', section: 'Support', search: 'billing refund' },
+          }
+        }
+      }
+      return 'OK.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    const supportGroup = (await page.evaluate(() =>
+      window.opengit.invoke('bots.createGroup', ['Support']),
+    )) as { ok: boolean; value: { id: string } }
+    const supportGroupId = supportGroup.value.id
+
+    const lead = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [{ name: 'Triage Lead', about: 'Top-level coordinator.' }]),
+    )) as { ok: boolean; value: { id: string } }
+    const leadId = lead.value.id
+
+    const supportDesk = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        { name: 'Support Desk', about: 'Handles customer billing refund tickets and escalations.' },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    supportBotId = supportDesk.value.id
+
+    // Foreign sub-bot under Support Desk with matching keywords — must never be exposed to Triage Lead.
+    await page.evaluate(
+      (pid: string) =>
+        window.opengit.invoke('bots.create', [
+          { name: 'Support Foreign Sub', about: 'Handles billing refund sub-tasks.', parentBotId: pid },
+        ]),
+      supportBotId,
+    )
+
+    // Assign Support Desk to the Support section.
+    await page.evaluate(
+      ([botId, groupId]: [string, string]) => window.opengit.invoke('bots.setBotGroup', [botId, groupId]),
+      [supportBotId, supportGroupId] as [string, string],
+    )
+
+    // Seed a private rule on Support Desk.
+    await page.evaluate((bid: string) => window.opengit.invoke('bots.prompt', [bid, 'Seed secret rule']), supportBotId)
+    await expect
+      .poll(async () => {
+        const res = (await page.evaluate(
+          (bid: string) => window.opengit.invoke('bots.listKnowledge', [bid, { kind: 'rule' }]),
+          supportBotId,
+        )) as { ok: boolean; value?: Array<{ content: string }> }
+        return res.value?.some((r) => r.content.includes('E2E_PRIVATE_RULE_SENTINEL_777')) ?? false
+      })
+      .toBe(true)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
+
+    await page.getByTestId('bot-input').fill('Find Support billing bot')
+    await page.getByTestId('bot-input').press('Enter')
+
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Support Desk confirmed refund #404 triage.' })
+      .waitFor({ timeout: 20_000 })
+
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(listReplyText).toContain(`Support Desk (${supportBotId})`)
+    expect(listReplyText).toContain('top-level, peer')
+    expect(listReplyText).toContain('section: Support')
+    expect(listReplyText).toContain('Handles customer billing refund tickets')
+    expect(listReplyText).not.toContain('Support Foreign Sub')
+    expect(listReplyText).not.toContain('E2E_PRIVATE_RULE_SENTINEL_777')
+    expect(privateSearchReplyText).toContain('No bots matched (scope: "all", search: "E2E_PRIVATE_RULE_SENTINEL_777").')
+  })
 })

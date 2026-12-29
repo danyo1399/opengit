@@ -255,11 +255,15 @@ import {
   canBotMessagePeer,
   canBotPostToChannelTarget,
   canCreateSubBot,
+  formatBotAboutPreview,
   formatChannelSettleWakeText,
   getBotDepth,
-  listBotsByScope,
+  queryBotsForList,
   registerSubBotTools,
+  resolveBotParentMetadata,
+  resolveEffectiveBotSection,
   resolveOwnedTargetBot,
+  type BotKind,
   type CreateSubBotResult,
   type GetSubBotStatusResult,
   type ListBotsScope,
@@ -3710,15 +3714,32 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return {}
   }
 
-  function statusSnapshotOfRecord(record: BotRecord, depth: number): SubBotStatusSnapshot {
+  function statusSnapshotOfRecord(
+    record: BotRecord,
+    depth: number,
+    metadata: {
+      botKind: BotKind
+      parentBotName: string | null
+      section: string
+      sectionId: string | null
+      about: string
+      aboutTruncated: boolean
+    },
+  ): SubBotStatusSnapshot {
     const live = resolvedLive.get(record.id)
     const activeLive = live && !live.disposed ? live : null
     const busy = activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false
     return {
       id: record.id,
       name: record.name,
+      botKind: metadata.botKind,
       parentBotId: record.parentBotId,
+      parentBotName: metadata.parentBotName,
       depth,
+      section: metadata.section,
+      sectionId: metadata.sectionId,
+      about: metadata.about,
+      aboutTruncated: metadata.aboutTruncated,
       backend: record.backend,
       cliHarnessId: record.cliHarnessId,
       cliModel: record.cliModel,
@@ -6809,23 +6830,60 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (!target) {
       return { ok: false, code: 'not_found', reason: `Target bot "${input.targetBotId}" does not exist.` }
     }
-    return { ok: true, status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots)) }
+    const botsById = new Map(allBots.map((bot) => [bot.id, bot]))
+    const groupsById = new Map(store.listGroups().map((group) => [group.id, group]))
+    const resolvedSection = resolveEffectiveBotSection(target, botsById, groupsById)
+    const parentMeta = resolveBotParentMetadata(target, botsById)
+    const aboutPreview = formatBotAboutPreview(target.about)
+    return {
+      ok: true,
+      status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots), {
+        botKind: parentMeta.botKind,
+        parentBotName: parentMeta.parentBotName,
+        section: resolvedSection.section,
+        sectionId: resolvedSection.sectionId,
+        about: aboutPreview.about,
+        aboutTruncated: aboutPreview.aboutTruncated,
+      }),
+    }
   }
 
   async function listBotsFromTool(input: {
     callerBotId: string
     scope: ListBotsScope
+    search?: string
+    section?: string
   }): Promise<ListSubBotsResult> {
     const store = ensureDb()
     const allBots = store.listBots()
-    const listed = listBotsByScope(input.callerBotId, allBots, input.scope)
-    if (!listed.ok) {
-      return { ok: false, code: listed.code, reason: listed.reason }
+    const groups = store.listGroups()
+    const queried = queryBotsForList({
+      callerBotId: input.callerBotId,
+      bots: allBots,
+      groups,
+      scope: input.scope,
+      search: input.search,
+      section: input.section,
+    })
+    if (!queried.ok) {
+      return { ok: false, code: queried.code, reason: queried.reason }
     }
     return {
       ok: true,
-      callerIsSubBot: listed.callerIsSubBot,
-      bots: listed.bots.map((record) => statusSnapshotOfRecord(record, record.depth)),
+      scope: queried.scope,
+      ...(queried.search ? { search: queried.search } : {}),
+      ...(queried.section ? { section: queried.section } : {}),
+      callerIsSubBot: queried.callerIsSubBot,
+      bots: queried.bots.map((match) =>
+        statusSnapshotOfRecord(match, match.depth, {
+          botKind: match.botKind,
+          parentBotName: match.parentBotName,
+          section: match.section,
+          sectionId: match.sectionId,
+          about: match.aboutPreview,
+          aboutTruncated: match.aboutTruncated,
+        }),
+      ),
     }
   }
 
