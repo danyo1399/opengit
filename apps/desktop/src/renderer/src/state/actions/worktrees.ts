@@ -43,14 +43,16 @@ export async function runningAgentsInWorktree(worktreePath: string): Promise<Run
     const seenChatIds = new Set<string>()
     for (const session of runningChats) {
       if (!session.busy || seenChatIds.has(session.id)) continue
-      if (isSameOrSubpath(session.cwd, worktreePath)) {
+      if (isSameOrSubpath(session.checkoutPath ?? session.cwd, worktreePath) || isSameOrSubpath(session.cwd, worktreePath)) {
         seenChatIds.add(session.id)
         agentChats++
       }
     }
   } else {
     for (const entry of Object.values(useRunningChats.getState().sessions)) {
-      if (isSameOrSubpath(entry.cwd, worktreePath)) agentChats++
+      if (isSameOrSubpath(entry.checkoutPath ?? entry.cwd, worktreePath) || isSameOrSubpath(entry.cwd, worktreePath)) {
+        agentChats++
+      }
     }
   }
 

@@ -22,6 +22,10 @@ export function createMarkdownLinkActions(
     openPath: (localPath) => api.app.openPath(localPath),
     showItemInFolder: (localPath) => api.app.showItemInFolder(localPath),
     onOpenFile,
+    fileExists: async (absolutePath) =>
+      api.app?.readTextFile
+        ? (await api.app.readTextFile(absolutePath, { maxBytes: 1 }).catch(() => null)) !== null
+        : false,
     copyText: async (text, label) => {
       try {
         await writeClipboardText(text)

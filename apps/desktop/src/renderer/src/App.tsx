@@ -477,15 +477,18 @@ function App() {
     void handleExternalWorktreeRemoved(event)
   })
   useAppEvent('events:batch', (batch) => useCliAgents.getState().receiveBatch(batch))
-  useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
-    notifyAgentChatEvent(cwd, sessionId, event)
-    useRunningChats.getState().observeEvent(cwd, sessionId, event)
+  useAppEvent('chat:event', ({ cwd, checkoutPath, sessionId, event }) => {
+    const ownerPath = checkoutPath ?? cwd
+    notifyAgentChatEvent(ownerPath, sessionId, event, cwd)
+    useRunningChats.getState().observeEvent(ownerPath, sessionId, event, cwd)
     if ((event.type === 'tool_end' && !event.isError) || event.type === 'settled') {
-      const targetStore = Object.values(useApp.getState().repoStores).find((s) => samePath(s.getState().path, cwd))
+      const targetStore = Object.values(useApp.getState().repoStores).find((s) => samePath(s.getState().path, ownerPath))
       if (targetStore) void targetStore.getState().refresh('worktree')
     }
   })
-  useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
+  useAppEvent('chat:sessions', ({ cwd, checkoutPath, sessions }) =>
+    useRunningChats.getState().syncSessions(checkoutPath ?? cwd, sessions),
+  )
   useAppEvent('bots:event', ({ botId, event }) => {
     useBots.getState().observeEvent(botId, event)
     notifyBotEvent(botId, event)

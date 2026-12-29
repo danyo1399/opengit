@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   CircleHelp,
+  Folder,
   GitFork,
   LoaderCircle,
   Pencil,
@@ -18,6 +19,7 @@ import {
   filterChatSessions,
   formatSessionDateBucket,
   formatSessionRelativeTime,
+  sessionRelativeFolder,
   type AgentModelInfo,
   type AgentSessionSummary,
   type DetachedSessionOrigin,
@@ -31,6 +33,8 @@ export interface ChatSessionSwitcherProps {
     waitingApproval: boolean
     model: AgentModelInfo | null
     detached?: DetachedSessionOrigin
+    folder?: string | null
+    cwd?: string
   }
   sessions: readonly AgentSessionSummary[]
   showBack: boolean
@@ -180,6 +184,17 @@ export function ChatSessionSwitcher({
           </>
         )}
         <span className="og-chat__session-trigger-title">{activeSession.title}</span>
+        {activeSession.folder && (
+          <span
+            className="og-chat__session-folder"
+            data-testid="chat-switcher-active-folder"
+            data-folder={activeSession.folder}
+            data-tip={activeSession.cwd ? `Folder: ${activeSession.folder}\n${activeSession.cwd}` : activeSession.folder}
+          >
+            <Folder className="og-chat__session-folder-icon" aria-hidden />
+            <span className="og-chat__session-folder-name">{activeSession.folder}</span>
+          </span>
+        )}
         {activeSession.detached && <span className="og-chat__session-tag og-chat__session-tag--detached">Detached</span>}
         <ChevronDown className="og-chat__session-trigger-chevron" aria-hidden />
       </button>
@@ -236,6 +251,7 @@ export function ChatSessionSwitcher({
                 const isSelected = index === highlighted
                 const isCurrent = item.id === activeSession.id
                 const isEditing = editingId === item.id
+                const relativeFolder = sessionRelativeFolder(item)
                 return (
                   <div
                     key={item.id}
@@ -290,9 +306,21 @@ export function ChatSessionSwitcher({
                       ) : (
                         <div className="og-chat__switcher-line">
                           <span className="og-chat__switcher-title">{item.title}</span>
+                          {relativeFolder && (
+                            <span
+                              className="og-chat__session-folder"
+                              data-testid="chat-switcher-item-folder"
+                              data-folder={relativeFolder}
+                              data-tip={`Folder: ${relativeFolder}\n${item.cwd}`}
+                            >
+                              <Folder className="og-chat__session-folder-icon" aria-hidden />
+                              <span className="og-chat__session-folder-name">{relativeFolder}</span>
+                            </span>
+                          )}
                           <span className="og-chat__switcher-sub">
                             {item.model?.name ? `${item.model.name} · ` : ''}
                             {item.detached?.branch ? `${item.detached.branch} · ` : ''}
+                            {item.detached?.folder ? `${item.detached.folder} · ` : ''}
                             {formatSessionRelativeTime(item.updatedAt, now)}
                           </span>
                           {item.detached && <span className="og-chat__session-tag og-chat__session-tag--detached">Detached</span>}

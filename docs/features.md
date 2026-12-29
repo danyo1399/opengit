@@ -167,6 +167,23 @@ source file untouched, and a run in progress or a checkout whose folder is
 gone is refused: `apps/desktop/tests/ai.unit.ts` and
 `apps/desktop/tests/agentChat.unit.ts`.
 
+A folder in the working-tree File Explorer can start a folder-scoped built-in
+Agent Chat via **Start a new agent chat here**: each invocation opens a fresh,
+empty, uncommitted draft rooted at that folder's absolute path (without
+changing the repository tab, branch, or worktree, auto-sending, or attaching
+folder context, and keeping **Add to chat** independent). Checkout ownership
+(`checkoutPath`) is tracked separately from execution `cwd`, so folder sessions
+appear in the owning repository's session list with a relative-folder badge and
+header tooltip without leaking nested submodule or nested linked-worktree
+sessions, repository-relative attachments resolve against `checkoutPath`
+without double-prefixing, Markdown relative file links resolve against session
+`cwd` first then the repository root, ignored folders and valid in-repo
+directory symlinks are allowed while `.git` and checkout-escaping paths are
+rejected, worktree removal relocates folder sessions with original folder
+metadata, and sessions whose folder later disappears open read-only with a
+**Fork** action (`apps/desktop/tests/agent-chat-folder-cwd.unit.ts` and
+`apps/desktop/tests/agent-chat-folder-cwd.e2e.ts`).
+
 **Bots** (**Tested**): persistent, profile-scoped AI assistants accessible from
 the top-right **Bots** toolbar button in any repository view as well as from
 the Welcome screen with no repository open. Bot chat hides thinking traces and

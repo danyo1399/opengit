@@ -227,6 +227,10 @@ export interface RepoState {
   chatOpen: boolean
   /** Currently open agent chat session id, or null for the sessions list / new chat draft. */
   activeChatSessionId: string | null
+  /** Repository-relative folder path for an uncommitted folder-scoped Agent Chat draft, or null for checkout root. */
+  chatDraftFolder: string | null
+  /** Monotonic counter incremented on every "Start a new agent chat here" invocation to reset uncommitted draft inputs. */
+  chatDraftResetNonce: number
   /** Saved git context items and delivered keys per chat session id (or `'__draft__'`). */
   chatContextBySession: Record<string, { items: AgentGitContext[]; sentKeys: string[] }>
   /** Git commits, branches, and worktrees explicitly attached by the user as context for the agent chat. */
@@ -299,6 +303,10 @@ export interface RepoState {
   prefillChatDraft: (text: string) => void
   /** Open a new agent chat session with pre-populated prompt and optional context, optionally auto-sending. */
   startAgentChat: (options: { text: string; context?: readonly AgentGitContext[]; autoSend?: boolean; promptFeature?: AiPromptFeatureKey }) => void
+  /** Start a fresh, empty, uncommitted Agent Chat draft rooted at a repository-relative folder. */
+  startAgentChatInFolder: (folderPath: string) => void
+  /** Clear any folder scoping on the uncommitted Agent Chat draft back to the checkout root. */
+  clearChatDraftFolder: () => void
   /** Clear a consumed agent chat launch request (optionally matching its nonce). */
   clearChatLaunchRequest: (nonce?: number) => void
   /** Clear a consumed agent chat focus request (optionally matching its request counter). */
@@ -468,6 +476,8 @@ export function createRepoStore(
     worktreeChangeSeq: 0,
     chatOpen: false,
     activeChatSessionId: null,
+    chatDraftFolder: null,
+    chatDraftResetNonce: 0,
     chatContextBySession: {},
     chatContext: [],
     sentChatContextKeys: [],
@@ -654,7 +664,7 @@ export function createRepoStore(
 
     setActiveChatSession: (sessionId) =>
       set((state) => {
-        if (state.activeChatSessionId === sessionId) return state
+        if (state.activeChatSessionId === sessionId && state.chatDraftFolder === null) return state
         const prevKey = state.activeChatSessionId ?? '__draft__'
         const nextKey = sessionId ?? '__draft__'
         const nextMap = {
@@ -664,6 +674,7 @@ export function createRepoStore(
         const restored = nextMap[nextKey] ?? { items: [], sentKeys: [] }
         return {
           activeChatSessionId: sessionId,
+          chatDraftFolder: null,
           chatContextBySession: nextMap,
           chatContext: restored.items,
           sentChatContextKeys: restored.sentKeys,
@@ -672,7 +683,7 @@ export function createRepoStore(
 
     openChatSession: (sessionId) =>
       set((state) => {
-        if (state.activeChatSessionId === sessionId) {
+        if (state.activeChatSessionId === sessionId && state.chatDraftFolder === null) {
           return { chatOpen: true, chatFocusRequests: state.chatFocusRequests + 1 }
         }
         const prevKey = state.activeChatSessionId ?? '__draft__'
@@ -684,6 +695,7 @@ export function createRepoStore(
         return {
           chatOpen: true,
           activeChatSessionId: sessionId,
+          chatDraftFolder: null,
           chatContextBySession: nextMap,
           chatContext: restored.items,
           sentChatContextKeys: restored.sentKeys,
@@ -696,6 +708,7 @@ export function createRepoStore(
         const { __draft__: _ignored, ...rest } = state.chatContextBySession
         return {
           activeChatSessionId: sessionId,
+          chatDraftFolder: null,
           chatContextBySession: {
             ...rest,
             [sessionId]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
@@ -860,6 +873,7 @@ export function createRepoStore(
         return {
           chatOpen: true,
           activeChatSessionId: null,
+          chatDraftFolder: null,
           chatContextBySession: nextMap,
           chatContext: nextContext,
           sentChatContextKeys: [],
@@ -873,6 +887,30 @@ export function createRepoStore(
           chatFocusRequests: state.chatFocusRequests + 1,
         }
       }),
+
+    startAgentChatInFolder: (folderPath) =>
+      set((state) => {
+        const nextMap = state.activeChatSessionId
+          ? {
+              ...state.chatContextBySession,
+              [state.activeChatSessionId]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
+            }
+          : { ...state.chatContextBySession }
+        nextMap.__draft__ = { items: [], sentKeys: [] }
+        return {
+          chatOpen: true,
+          activeChatSessionId: null,
+          chatDraftFolder: folderPath,
+          chatDraftResetNonce: state.chatDraftResetNonce + 1,
+          chatContextBySession: nextMap,
+          chatContext: [],
+          sentChatContextKeys: [],
+          chatLaunchRequest: null,
+          chatFocusRequests: state.chatFocusRequests + 1,
+        }
+      }),
+
+    clearChatDraftFolder: () => set({ chatDraftFolder: null }),
 
     clearChatLaunchRequest: (nonce) =>
       set((state) => {

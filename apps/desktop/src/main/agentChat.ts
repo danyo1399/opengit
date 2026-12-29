@@ -11,10 +11,13 @@ import {
   EMPTY_TRANSCRIPT,
   forkedSessionTitle,
   hasPendingApproval,
+  isFolderSession,
   isToolBlocked,
   isTransientNotice,
   requiresApproval,
   sanitizePersistedTranscript,
+  sessionCheckoutPath,
+  sessionRelativeFolder,
   toolInput,
   toolSummary,
   type AgentAccessMode,
@@ -27,7 +30,7 @@ import {
   type AgentTranscript,
   type DetachedSessionOrigin,
 } from '../shared/agentChat'
-import type { AgentChatApi } from '../shared/api'
+import type { AgentChatApi, ChatFolderValidationResult } from '../shared/api'
 import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/aiPrompts'
 import {
   CHAT_MODEL_LAST_USED,
@@ -49,6 +52,8 @@ const log = logger('chat')
 interface StoredSessionMeta {
   id: string
   cwd: string
+  /** Owning repository/worktree root; omitted when equal to `cwd` and defaulted to `cwd` for legacy records. */
+  checkoutPath?: string
   title: string
   titleManual: boolean
   createdAt: number
@@ -74,6 +79,8 @@ interface LiveSession {
   id: string
   cwd: string
   normCwd: string
+  checkoutPath: string
+  normCheckoutPath: string
   committed: boolean
   title: string
   titleManual: boolean
@@ -129,6 +136,98 @@ const ABORT_TIMEOUT_MS = 5_000
 function normalizeCwd(cwd: string): string {
   const cleaned = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
   return cleaned || '/'
+}
+
+function compareFsPath(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
+function relativeInsidePosix(root: string, candidate: string, platform: NodeJS.Platform = process.platform): string | null {
+  const rel = path.relative(compareFsPath(root, platform), compareFsPath(candidate, platform))
+  if (rel === '') return ''
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null
+  return path.relative(root, candidate).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+}
+
+function hasGitSegment(relativePosix: string): boolean {
+  return relativePosix
+    .split('/')
+    .filter(Boolean)
+    .some((segment) => segment.toLowerCase() === '.git')
+}
+
+/**
+ * Validate a folder target for a built-in Agent Chat session owned by `checkoutPath`.
+ * Allows ignored folders and valid symlinked directories whose resolved target remains
+ * inside the owning checkout. Rejects `.git` paths, missing/non-directory paths,
+ * paths outside the checkout, traversal segments, and symlink escapes.
+ */
+export async function validateChatFolderTarget(
+  checkoutPath: string,
+  targetCwd: string,
+  options: { allowRoot?: boolean; platform?: NodeJS.Platform } = {},
+): Promise<ChatFolderValidationResult> {
+  const platform = options.platform ?? process.platform
+  if (!checkoutPath || !checkoutPath.trim() || checkoutPath.includes('\0')) {
+    return { valid: false, error: 'Invalid repository checkout path.' }
+  }
+  if (!targetCwd || !targetCwd.trim() || targetCwd.includes('\0')) {
+    return { valid: false, error: 'Invalid folder path.' }
+  }
+  const rawSegments = targetCwd.split(/[\\/]/)
+  if (rawSegments.some((segment) => segment === '..')) {
+    return { valid: false, error: 'Folder path cannot contain parent directory traversal ("..").' }
+  }
+
+  const resolvedCheckout = path.resolve(checkoutPath)
+  const resolvedTarget = path.isAbsolute(targetCwd) ? path.resolve(targetCwd) : path.resolve(resolvedCheckout, targetCwd)
+  const lexicalRel = relativeInsidePosix(resolvedCheckout, resolvedTarget, platform)
+  if (lexicalRel === null) {
+    return { valid: false, error: 'Selected folder is outside the repository checkout.' }
+  }
+  if (lexicalRel === '' && !options.allowRoot) {
+    return { valid: false, error: 'Select a subfolder inside the repository checkout.' }
+  }
+  if (lexicalRel !== '' && hasGitSegment(lexicalRel)) {
+    return { valid: false, error: 'Cannot start an agent chat in the .git directory.' }
+  }
+
+  const checkoutReal = await fs.realpath(resolvedCheckout).catch(() => null)
+  if (!checkoutReal) {
+    return { valid: false, error: 'Repository checkout directory no longer exists.' }
+  }
+  const targetStat = await fs.stat(resolvedTarget).catch(() => null)
+  if (!targetStat) {
+    return { valid: false, error: 'Selected folder does not exist.' }
+  }
+  if (!targetStat.isDirectory()) {
+    return { valid: false, error: 'Selected path is not a directory.' }
+  }
+  const targetReal = await fs.realpath(resolvedTarget).catch(() => null)
+  if (!targetReal) {
+    return { valid: false, error: 'Selected folder could not be resolved.' }
+  }
+  const realRel = relativeInsidePosix(checkoutReal, targetReal, platform)
+  if (realRel === null) {
+    return { valid: false, error: 'Selected folder resolves outside the repository checkout.' }
+  }
+  if (realRel !== '' && hasGitSegment(realRel)) {
+    return { valid: false, error: 'Cannot start an agent chat in the .git directory.' }
+  }
+
+  return {
+    valid: true,
+    cwd: resolvedTarget,
+    relativeFolder: lexicalRel,
+  }
+}
+
+function effectiveCheckoutPath(meta: { cwd: string; checkoutPath?: string }): string {
+  return sessionCheckoutPath(meta)
+}
+
+function matchesCwdScope(entry: { cwd: string; checkoutPath?: string }, scopeCwd: string): boolean {
+  return isSameOrSubpath(effectiveCheckoutPath(entry), scopeCwd) || isSameOrSubpath(entry.cwd, scopeCwd)
 }
 
 function isSameOrSubpath(candidate: string, root: string): boolean {
@@ -200,11 +299,15 @@ function parseStoredDetached(raw: unknown, fallbackAt: number): DetachedSessionO
   const item = raw as Record<string, unknown>
   const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : ''
   if (!cwd) return undefined
+  const checkoutPath = typeof item.checkoutPath === 'string' && item.checkoutPath.trim() ? item.checkoutPath.trim() : undefined
+  const folder = typeof item.folder === 'string' && item.folder.trim() ? item.folder.trim() : undefined
   const branch = typeof item.branch === 'string' && item.branch.trim() ? item.branch.trim() : undefined
   const worktreeName = typeof item.worktreeName === 'string' && item.worktreeName.trim() ? item.worktreeName.trim() : undefined
   const detachedAt = typeof item.detachedAt === 'number' && Number.isFinite(item.detachedAt) ? item.detachedAt : fallbackAt
   return {
     cwd,
+    ...(checkoutPath ? { checkoutPath } : {}),
+    ...(folder ? { folder } : {}),
     ...(branch ? { branch } : {}),
     ...(worktreeName ? { worktreeName } : {}),
     detachedAt,
@@ -222,12 +325,15 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
     const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : ''
     if (!id || !cwd || seen.has(id)) continue
     seen.add(id)
+    const rawCheckoutPath = typeof item.checkoutPath === 'string' ? item.checkoutPath.trim() : ''
+    const checkoutPath = rawCheckoutPath && normalizeCwd(rawCheckoutPath) !== normalizeCwd(cwd) ? rawCheckoutPath : undefined
     const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
     const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt
     const detached = parseStoredDetached(item.detached, updatedAt)
     parsed.push({
       id,
       cwd,
+      ...(checkoutPath ? { checkoutPath } : {}),
       title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'New session',
       titleManual: Boolean(item.titleManual),
       createdAt,
@@ -296,9 +402,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
   const records = new Map<string, StoredSessionMeta>()
   const liveSessions = new Map<string, Promise<LiveSession>>()
-  const liveSessionCwds = new Map<string, string>()
+  const liveSessionLocations = new Map<string, { cwd: string; checkoutPath: string }>()
   const resolvedLive = new Map<string, LiveSession>()
-  const activeByCwd = new Map<string, string>()
+  const activeByCheckout = new Map<string, string>()
   const approvals = new Map<string, PendingApproval>()
   const dirtyTranscripts = new Map<string, number>()
   let transcriptWriteSeq = 0
@@ -484,9 +590,12 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     if (!session.committed) return
     const existing = records.get(session.id)
     const piSessionFile = piRelativePath(session.handle) ?? existing?.piSessionFile
+    const storeCheckoutPath =
+      normalizeCwd(session.checkoutPath) !== normalizeCwd(session.cwd) ? session.checkoutPath : undefined
     records.set(session.id, {
       id: session.id,
       cwd: session.cwd,
+      ...(storeCheckoutPath ? { checkoutPath: storeCheckoutPath } : {}),
       title: session.title,
       titleManual: session.titleManual,
       createdAt: session.createdAt,
@@ -506,6 +615,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       return {
         id: live.id,
         cwd: live.cwd,
+        checkoutPath: live.checkoutPath,
         title: live.title,
         titleManual: live.titleManual,
         createdAt: live.createdAt,
@@ -521,6 +631,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return {
       id: meta.id,
       cwd: meta.cwd,
+      checkoutPath: effectiveCheckoutPath(meta),
       title: meta.title,
       titleManual: meta.titleManual,
       createdAt: meta.createdAt,
@@ -535,18 +646,18 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     }
   }
 
-  function summariesForCwd(cwd: string): AgentSessionSummary[] {
-    const norm = normalizeCwd(cwd)
+  function summariesForCheckout(checkoutPath: string): AgentSessionSummary[] {
+    const norm = normalizeCwd(checkoutPath)
     const list: AgentSessionSummary[] = []
     for (const meta of records.values()) {
-      if (normalizeCwd(meta.cwd) === norm) list.push(summaryOfRecord(meta))
+      if (normalizeCwd(effectiveCheckoutPath(meta)) === norm) list.push(summaryOfRecord(meta))
     }
     list.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
     return list
   }
 
-  function broadcastSessions(cwd: string): void {
-    emitAppEvent('chat:sessions', { cwd, sessions: summariesForCwd(cwd) })
+  function broadcastSessions(checkoutPath: string): void {
+    emitAppEvent('chat:sessions', { cwd: checkoutPath, checkoutPath, sessions: summariesForCheckout(checkoutPath) })
   }
 
   async function generateAiTitle(session: LiveSession): Promise<void> {
@@ -575,7 +686,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         session.title = parsed.sessionName
         syncRecord(session)
         saveIndex()
-        broadcastSessions(session.cwd)
+        broadcastSessions(session.checkoutPath)
       }
     } catch {
       // Naming is best-effort; keep the immediate local fallback title on failure.
@@ -606,10 +717,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       syncRecord(session)
       saveIndex()
       saveTranscript(session)
-      broadcastSessions(session.cwd)
+      broadcastSessions(session.checkoutPath)
     }
 
-    emitAppEvent('chat:event', { cwd: session.cwd, sessionId: session.id, event: stamped })
+    emitAppEvent('chat:event', { cwd: session.cwd, checkoutPath: session.checkoutPath, sessionId: session.id, event: stamped })
 
     if (stamped.type === 'settled') {
       denyPending(session.id)
@@ -621,7 +732,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         syncRecord(session)
         saveIndex()
         saveTranscript(session)
-        broadcastSessions(session.cwd)
+        broadcastSessions(session.checkoutPath)
         if (!stamped.aborted && !session.titleManual && !session.aiTitleAttempted) {
           session.aiTitleAttempted = true
           void generateAiTitle(session)
@@ -631,7 +742,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       if (session.committed) {
         session.updatedAt = stamped.at ?? Date.now()
         syncRecord(session)
-        broadcastSessions(session.cwd)
+        broadcastSessions(session.checkoutPath)
         if (stamped.type === 'approval_done') saveTranscript(session)
       }
     } else if (stamped.type === 'message_end' || stamped.type === 'tool_end' || stamped.type === 'notice') {
@@ -650,8 +761,14 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     const model = session.handle.model
     session.handle.prompt(entry.message, entry.images).catch((error: unknown) => {
       if (session.disposed) return
-      log.error('prompt failed', { cwd: session.cwd, sessionId: session.id, model, error })
-      recordActivityError({ scope: session.cwd ? 'repository' : 'application', repoPath: session.cwd || null, label: 'Agent chat', detail: session.title || 'Prompt', error })
+      log.error('prompt failed', { cwd: session.cwd, checkoutPath: session.checkoutPath, sessionId: session.id, model, error })
+      recordActivityError({
+        scope: session.checkoutPath ? 'repository' : 'application',
+        repoPath: session.checkoutPath || null,
+        label: 'Agent chat',
+        detail: session.title || 'Prompt',
+        error,
+      })
       session.runToken++
       session.queue.length = 0
       session.pendingSteers.length = 0
@@ -739,6 +856,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   async function startLiveSession(params: {
     id: string
     cwd: string
+    checkoutPath: string
     committed: boolean
     title: string
     titleManual: boolean
@@ -758,10 +876,16 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     const promptFeature = params.promptFeature
     const appendSystemPrompt = formatAiCustomInstructions(aiSettings?.promptOverrides, promptFeature ?? 'agentChat')
     const requestedEffort = effectiveChatReasoningEffort(aiSettings)
-    log.info('starting session', { cwd: params.cwd, sessionId: params.id, committed: params.committed })
+    log.info('starting session', {
+      cwd: params.cwd,
+      checkoutPath: params.checkoutPath,
+      sessionId: params.id,
+      committed: params.committed,
+    })
     let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
       cwd: params.cwd,
+      checkoutPath: params.checkoutPath,
       preferredModel: params.preferredModel ?? preferredChatModelRef(),
       reasoningEffort: requestedEffort,
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
@@ -787,6 +911,8 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       id: params.id,
       cwd: params.cwd,
       normCwd: normalizeCwd(params.cwd),
+      checkoutPath: params.checkoutPath,
+      normCheckoutPath: normalizeCwd(params.checkoutPath),
       committed: params.committed,
       title: params.title,
       titleManual: params.titleManual,
@@ -812,7 +938,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     created.unsubscribe = handle.subscribe((event) => handleBackendEvent(created, event))
     session = created
     resolvedLive.set(created.id, created)
-    log.info('session started', { cwd: params.cwd, sessionId: created.id, model: handle.model })
+    log.info('session started', { cwd: params.cwd, checkoutPath: params.checkoutPath, sessionId: created.id, model: handle.model })
     return created
   }
 
@@ -833,11 +959,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   function hydrateRecord(meta: StoredSessionMeta): Promise<LiveSession> {
     const existing = liveSessions.get(meta.id)
     if (existing) return existing
+    const ownerCheckout = effectiveCheckoutPath(meta)
     const pending = (async () => {
       const transcript = await loadTranscriptFromDisk(meta.id)
       return startLiveSession({
         id: meta.id,
         cwd: meta.cwd,
+        checkoutPath: ownerCheckout,
         committed: true,
         title: meta.title,
         titleManual: meta.titleManual,
@@ -852,27 +980,35 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       })
     })()
     pending.catch((error: unknown) => {
-      log.error('session failed to hydrate', { sessionId: meta.id, cwd: meta.cwd, error })
-      recordActivityError({ scope: meta.cwd ? 'repository' : 'application', repoPath: meta.cwd || null, label: 'Agent chat', detail: 'Hydrate session', error })
+      log.error('session failed to hydrate', { sessionId: meta.id, cwd: meta.cwd, checkoutPath: ownerCheckout, error })
+      recordActivityError({
+        scope: ownerCheckout ? 'repository' : 'application',
+        repoPath: ownerCheckout || null,
+        label: 'Agent chat',
+        detail: 'Hydrate session',
+        error,
+      })
       liveSessions.delete(meta.id)
-      liveSessionCwds.delete(meta.id)
+      liveSessionLocations.delete(meta.id)
       resolvedLive.delete(meta.id)
     })
     liveSessions.set(meta.id, pending)
-    liveSessionCwds.set(meta.id, meta.cwd)
+    liveSessionLocations.set(meta.id, { cwd: meta.cwd, checkoutPath: ownerCheckout })
     return pending
   }
 
   function createDraft(
-    cwd: string,
+    checkoutPath: string,
     model?: AiModelRef | null,
     promptFeature?: AiPromptFeatureKey,
+    executionCwd: string = checkoutPath,
   ): Promise<LiveSession> {
     const id = randomUUID()
     const now = Date.now()
     const pending = startLiveSession({
       id,
-      cwd,
+      cwd: executionCwd,
+      checkoutPath,
       committed: false,
       title: 'New session',
       titleManual: false,
@@ -885,15 +1021,21 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       promptFeature,
     })
     pending.catch((error: unknown) => {
-      log.error('session failed to start', { cwd, sessionId: id, error })
-      recordActivityError({ scope: cwd ? 'repository' : 'application', repoPath: cwd || null, label: 'Agent chat', detail: 'Start session', error })
+      log.error('session failed to start', { cwd: executionCwd, checkoutPath, sessionId: id, error })
+      recordActivityError({
+        scope: checkoutPath ? 'repository' : 'application',
+        repoPath: checkoutPath || null,
+        label: 'Agent chat',
+        detail: 'Start session',
+        error,
+      })
       liveSessions.delete(id)
-      liveSessionCwds.delete(id)
+      liveSessionLocations.delete(id)
       resolvedLive.delete(id)
     })
     liveSessions.set(id, pending)
-    liveSessionCwds.set(id, cwd)
-    activeByCwd.set(normalizeCwd(cwd), id)
+    liveSessionLocations.set(id, { cwd: executionCwd, checkoutPath })
+    activeByCheckout.set(normalizeCwd(checkoutPath), id)
     return pending
   }
 
@@ -902,6 +1044,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return {
       id: meta.id,
       cwd: meta.cwd,
+      checkoutPath: effectiveCheckoutPath(meta),
       title: meta.title,
       titleManual: meta.titleManual,
       createdAt: meta.createdAt,
@@ -915,14 +1058,62 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     }
   }
 
-  async function resolveSession(cwd: string, sessionId?: string, createIfMissing = true): Promise<LiveSession | null> {
+  async function unavailableFolderSessionInfo(meta: StoredSessionMeta, reason: string): Promise<AgentSessionInfo> {
+    const [transcript, models] = await Promise.all([loadTranscriptFromDisk(meta.id), options.backend.listChatModels()])
+    const folder = sessionRelativeFolder(meta)
+    return {
+      id: meta.id,
+      cwd: meta.cwd,
+      checkoutPath: effectiveCheckoutPath(meta),
+      title: meta.title,
+      titleManual: meta.titleManual,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+      archived: meta.archived,
+      unread: meta.unread,
+      transcript,
+      model: meta.model,
+      models,
+      unavailableFolder: {
+        cwd: meta.cwd,
+        ...(folder ? { folder } : {}),
+        reason,
+      },
+    }
+  }
+
+  async function checkSessionFolderValid(
+    sessionId: string | undefined,
+    checkoutPath: string,
+  ): Promise<{ valid: true } | { valid: false; error: string; meta?: StoredSessionMeta }> {
+    const targetId = sessionId ?? activeByCheckout.get(normalizeCwd(checkoutPath))
+    if (!targetId) return { valid: true }
+    const meta = records.get(targetId)
+    const liveLoc = liveSessionLocations.get(targetId)
+    const targetCwd = liveLoc?.cwd ?? meta?.cwd
+    const ownerCheckout = liveLoc?.checkoutPath ?? (meta ? effectiveCheckoutPath(meta) : checkoutPath)
+    if (!targetCwd || !isFolderSession({ cwd: targetCwd, checkoutPath: ownerCheckout })) {
+      return { valid: true }
+    }
+    const validation = await validateChatFolderTarget(ownerCheckout, targetCwd, {
+      platform: options.platform ?? process.platform,
+    })
+    if (validation.valid) return { valid: true }
+    return {
+      valid: false,
+      error: validation.error || 'Selected folder is no longer available.',
+      ...(meta ? { meta } : {}),
+    }
+  }
+
+  async function resolveSession(checkoutPath: string, sessionId?: string, createIfMissing = true): Promise<LiveSession | null> {
     await ensureLoaded()
-    const norm = normalizeCwd(cwd)
+    const norm = normalizeCwd(checkoutPath)
     if (sessionId) {
       const live = liveSessions.get(sessionId)
       if (live) {
         const s = await live
-        activeByCwd.set(norm, s.id)
+        activeByCheckout.set(s.normCheckoutPath, s.id)
         return s
       }
       const meta = records.get(sessionId)
@@ -932,24 +1123,24 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         throw new Error('This session is detached from a removed worktree. Fork it to a live checkout to continue.')
       }
       const s = await hydrateRecord(meta)
-      activeByCwd.set(norm, s.id)
+      activeByCheckout.set(s.normCheckoutPath, s.id)
       return s
     }
 
-    const activeId = activeByCwd.get(norm)
+    const activeId = activeByCheckout.get(norm)
     if (activeId) {
       const live = liveSessions.get(activeId)
       if (live) return live
       const meta = records.get(activeId)
       if (meta?.detached) {
-        activeByCwd.delete(norm)
+        activeByCheckout.delete(norm)
       } else if (meta) {
         return hydrateRecord(meta)
       }
     }
 
     if (!createIfMissing) return null
-    return createDraft(cwd)
+    return createDraft(checkoutPath)
   }
 
   async function info(session: LiveSession): Promise<AgentSessionInfo> {
@@ -957,6 +1148,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return {
       id: session.id,
       cwd: session.cwd,
+      checkoutPath: session.checkoutPath,
       title: session.title,
       titleManual: session.titleManual,
       createdAt: session.createdAt,
@@ -978,7 +1170,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     denyPending(session.id)
     session.unsubscribe()
     session.handle.dispose()
-    liveSessionCwds.delete(session.id)
+    liveSessionLocations.delete(session.id)
     resolvedLive.delete(session.id)
   }
 
@@ -1003,34 +1195,34 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     }
     disposeSession(session)
     liveSessions.delete(session.id)
-    liveSessionCwds.delete(session.id)
-    if (activeByCwd.get(session.normCwd) === session.id) activeByCwd.delete(session.normCwd)
+    liveSessionLocations.delete(session.id)
+    if (activeByCheckout.get(session.normCheckoutPath) === session.id) activeByCheckout.delete(session.normCheckoutPath)
   }
 
-  function collectMatchingSessionIds(cwd: string): { ids: Set<string>; affectedCwds: Map<string, string> } {
+  function collectMatchingSessionIds(cwd: string): { ids: Set<string>; affectedCheckouts: Map<string, string> } {
     const ids = new Set<string>()
-    const affectedCwds = new Map<string, string>([[normalizeCwd(cwd), cwd]])
+    const affectedCheckouts = new Map<string, string>([[normalizeCwd(cwd), cwd]])
     for (const live of resolvedLive.values()) {
-      if (!isSameOrSubpath(live.cwd, cwd)) continue
+      if (!matchesCwdScope(live, cwd)) continue
       ids.add(live.id)
-      affectedCwds.set(live.normCwd, live.cwd)
+      affectedCheckouts.set(live.normCheckoutPath, live.checkoutPath)
     }
-    for (const [id, sessionCwd] of liveSessionCwds.entries()) {
-      if (!isSameOrSubpath(sessionCwd, cwd)) continue
+    for (const [id, loc] of liveSessionLocations.entries()) {
+      if (!matchesCwdScope(loc, cwd)) continue
       ids.add(id)
-      affectedCwds.set(normalizeCwd(sessionCwd), sessionCwd)
+      affectedCheckouts.set(normalizeCwd(loc.checkoutPath), loc.checkoutPath)
     }
-    return { ids, affectedCwds }
+    return { ids, affectedCheckouts }
   }
 
   async function stopMatchingLiveSessions(cwd: string): Promise<Map<string, string>> {
-    const { ids, affectedCwds } = collectMatchingSessionIds(cwd)
+    const { ids, affectedCheckouts } = collectMatchingSessionIds(cwd)
     const pendingStops: Promise<void>[] = []
     for (const id of ids) {
       const livePromise = liveSessions.get(id)
       const resolved = resolvedLive.get(id)
       liveSessions.delete(id)
-      liveSessionCwds.delete(id)
+      liveSessionLocations.delete(id)
       if (livePromise) {
         pendingStops.push(
           livePromise
@@ -1041,11 +1233,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         pendingStops.push(stopLiveSession(resolved, true))
       }
     }
-    for (const [normCwd, activeId] of [...activeByCwd.entries()]) {
-      if (isSameOrSubpath(normCwd, cwd) || ids.has(activeId)) activeByCwd.delete(normCwd)
+    for (const [normCheckout, activeId] of [...activeByCheckout.entries()]) {
+      if (isSameOrSubpath(normCheckout, cwd) || ids.has(activeId)) activeByCheckout.delete(normCheckout)
     }
     await Promise.all(pendingStops)
-    return affectedCwds
+    return affectedCheckouts
   }
 
   async function defaultChatModel(chatModels?: AgentModelInfo[]): Promise<AgentModelInfo | null> {
@@ -1061,13 +1253,17 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   const api: AgentChatApi = {
+    validateFolder: async (checkoutPath, folderCwd) =>
+      validateChatFolderTarget(checkoutPath, folderCwd, { platform: options.platform ?? process.platform }),
+
     list: async (cwd) => {
       await ensureLoaded()
       const models = await options.backend.listChatModels()
       const defaultModel = await defaultChatModel(models)
       return {
         cwd,
-        sessions: summariesForCwd(cwd),
+        checkoutPath: cwd,
+        sessions: summariesForCheckout(cwd),
         defaultModel,
         models,
       }
@@ -1083,6 +1279,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
             records.get(live.id) ?? {
               id: live.id,
               cwd: live.cwd,
+              ...(normalizeCwd(live.checkoutPath) !== normalizeCwd(live.cwd) ? { checkoutPath: live.checkoutPath } : {}),
               title: live.title,
               titleManual: live.titleManual,
               createdAt: live.createdAt,
@@ -1104,6 +1301,24 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       if (sessionId) {
         const meta = records.get(sessionId)
         if (meta?.detached) return detachedSessionInfo(meta)
+        if (meta && isFolderSession(meta)) {
+          const check = await validateChatFolderTarget(effectiveCheckoutPath(meta), meta.cwd, {
+            platform: options.platform ?? process.platform,
+          })
+          if (!check.valid) {
+            const livePromise = liveSessions.get(sessionId)
+            const resolved = resolvedLive.get(sessionId)
+            liveSessions.delete(sessionId)
+            liveSessionLocations.delete(sessionId)
+            if (livePromise) {
+              const live = await livePromise.catch(() => null)
+              if (live) await stopLiveSession(live, true)
+            } else if (resolved) {
+              await stopLiveSession(resolved, true)
+            }
+            return unavailableFolderSessionInfo(meta, check.error || 'Selected folder is no longer available.')
+          }
+        }
       }
       const session = await resolveSession(cwd, sessionId, true)
       return info(session!)
@@ -1111,7 +1326,18 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
     create: async (cwd, model, createOptions) => {
       await ensureLoaded()
-      const created = await createDraft(cwd, model, createOptions?.promptFeature)
+      let executionCwd = cwd
+      if (createOptions?.cwd !== undefined) {
+        const validation = await validateChatFolderTarget(cwd, createOptions.cwd, {
+          allowRoot: true,
+          platform: options.platform ?? process.platform,
+        })
+        if (!validation.valid || !validation.cwd) {
+          throw new Error(validation.error || 'Invalid folder path.')
+        }
+        executionCwd = validation.cwd
+      }
+      const created = await createDraft(cwd, model, createOptions?.promptFeature, executionCwd)
       return info(created)
     },
 
@@ -1134,7 +1360,8 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       // The history pi keeps is what a fork can be made of; the transcript alone is only its rendering.
       const sourceFile = live?.handle.sessionFile ?? (meta.piSessionFile ? path.join(paths.piDir, meta.piSessionFile) : undefined)
       if (!sourceFile || !existsSync(sourceFile)) throw new Error('This session has nothing saved to fork yet.')
-      const targetCwd = (forkOptions.cwd ?? cwd).trim() || meta.cwd
+      const sourceCheckout = effectiveCheckoutPath(meta)
+      const targetCwd = (forkOptions.cwd ?? cwd).trim() || sourceCheckout
       if (!targetCwd) throw new Error('Choose the workspace to fork into.')
       if (!(await pathIsDirectory(targetCwd))) throw new Error('The workspace folder no longer exists.')
       const sourceTranscript =
@@ -1153,6 +1380,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const pending = startLiveSession({
         id,
         cwd: targetCwd,
+        checkoutPath: targetCwd,
         committed: true,
         title,
         titleManual: Boolean(requestedTitle),
@@ -1166,37 +1394,42 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         forkFrom: sourceFile,
       })
       liveSessions.set(id, pending)
-      liveSessionCwds.set(id, targetCwd)
+      liveSessionLocations.set(id, { cwd: targetCwd, checkoutPath: targetCwd })
       let forked: LiveSession
       try {
         forked = await pending
       } catch (error) {
         liveSessions.delete(id)
-        liveSessionCwds.delete(id)
+        liveSessionLocations.delete(id)
         resolvedLive.delete(id)
         await fs.rm(transcriptFile, { force: true }).catch(() => undefined)
         throw error
       }
       if (closed || forked.disposed) {
         liveSessions.delete(id)
-        liveSessionCwds.delete(id)
+        liveSessionLocations.delete(id)
         disposeSession(forked)
         await fs.rm(transcriptFile, { force: true }).catch(() => undefined)
         if (forked.handle.sessionFile) await fs.rm(forked.handle.sessionFile, { force: true }).catch(() => undefined)
         throw new Error('Chat sessions cannot be stored.')
       }
-      activeByCwd.set(normalizeCwd(targetCwd), id)
-      log.info('session forked', { from: { cwd: meta.cwd, sessionId }, to: { cwd: targetCwd, sessionId: id } })
+      activeByCheckout.set(normalizeCwd(targetCwd), id)
+      log.info('session forked', { from: { cwd: meta.cwd, checkoutPath: sourceCheckout, sessionId }, to: { cwd: targetCwd, sessionId: id } })
       syncRecord(forked)
       saveIndex()
-      broadcastSessions(meta.cwd)
-      if (normalizeCwd(targetCwd) !== normalizeCwd(meta.cwd)) broadcastSessions(targetCwd)
+      broadcastSessions(sourceCheckout)
+      if (normalizeCwd(targetCwd) !== normalizeCwd(sourceCheckout)) broadcastSessions(targetCwd)
       const record = records.get(id)
       if (!record) throw new Error('The forked session could not be stored.')
       return summaryOfRecord(record)
     },
 
     prompt: async (cwd, text, attachments = [], sessionId) => {
+      await ensureLoaded()
+      const folderCheck = await checkSessionFolderValid(sessionId, cwd)
+      if (!folderCheck.valid) {
+        throw new Error("This session's folder is no longer available. Fork it to a valid checkout to continue.")
+      }
       const session = (await resolveSession(cwd, sessionId, true))!
       const model = session.handle.model
       if (!model) throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
@@ -1287,14 +1520,14 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     reset: async (cwd, sessionId) => {
       await ensureLoaded()
       const norm = normalizeCwd(cwd)
-      const targetId = sessionId ?? activeByCwd.get(norm)
+      const targetId = sessionId ?? activeByCheckout.get(norm)
       if (targetId) {
         const old = liveSessions.get(targetId)
         if (old) {
           const loaded = await old.catch(() => null)
           if (loaded && !loaded.committed) {
             liveSessions.delete(targetId)
-            liveSessionCwds.delete(targetId)
+            liveSessionLocations.delete(targetId)
             disposeSession(loaded)
           }
         }
@@ -1308,13 +1541,17 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       if (sessionId && records.get(sessionId)?.detached) {
         throw new Error('Detached sessions are read-only. Fork this session to a live checkout to change settings.')
       }
+      const folderCheck = await checkSessionFolderValid(sessionId, cwd)
+      if (!folderCheck.valid) {
+        throw new Error("This session's folder is no longer available. Fork it to a valid checkout to change settings.")
+      }
       const session = (await resolveSession(cwd, sessionId, true))!
       const updated = await session.handle.setModel(provider, id)
       rememberLastModel(updated)
       if (session.committed) {
         syncRecord(session)
         saveIndex()
-        broadcastSessions(session.cwd)
+        broadcastSessions(session.checkoutPath)
       }
       return info(session)
     },
@@ -1331,11 +1568,12 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         if (live.committed) {
           syncRecord(live)
           saveIndex()
-          broadcastSessions(live.cwd)
+          broadcastSessions(live.checkoutPath)
         }
         return summaryOfRecord(records.get(sessionId) ?? {
           id: live.id,
           cwd: live.cwd,
+          ...(normalizeCwd(live.checkoutPath) !== normalizeCwd(live.cwd) ? { checkoutPath: live.checkoutPath } : {}),
           title: live.title,
           titleManual: live.titleManual,
           createdAt: live.createdAt,
@@ -1351,7 +1589,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const updated: StoredSessionMeta = { ...meta, title: trimmed, titleManual: true }
       records.set(sessionId, updated)
       saveIndex()
-      broadcastSessions(meta.cwd || cwd)
+      broadcastSessions(effectiveCheckoutPath(meta) || cwd)
       return summaryOfRecord(updated)
     },
 
@@ -1369,13 +1607,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         if (live.committed) {
           syncRecord(live)
           saveIndex()
-          broadcastSessions(live.cwd)
+          broadcastSessions(live.checkoutPath)
         }
       }
       const updated: StoredSessionMeta = { ...meta, archived }
       records.set(sessionId, updated)
       saveIndex()
-      broadcastSessions(meta.cwd || cwd)
+      broadcastSessions(effectiveCheckoutPath(meta) || cwd)
       return summaryOfRecord(updated)
     },
 
@@ -1388,7 +1626,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         if (live.committed) {
           syncRecord(live)
           saveIndex()
-          broadcastSessions(live.cwd)
+          broadcastSessions(live.checkoutPath)
         }
       }
       const meta = records.get(sessionId)
@@ -1396,17 +1634,18 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const updated: StoredSessionMeta = { ...meta, unread }
       records.set(sessionId, updated)
       saveIndex()
-      broadcastSessions(meta.cwd || cwd)
+      broadcastSessions(effectiveCheckoutPath(meta) || cwd)
       return summaryOfRecord(updated)
     },
 
     delete: async (cwd, sessionId) => {
       await ensureLoaded()
       const norm = normalizeCwd(cwd)
+      const liveLoc = liveSessionLocations.get(sessionId)
       const livePromise = liveSessions.get(sessionId)
       const resolved = resolvedLive.get(sessionId)
       liveSessions.delete(sessionId)
-      liveSessionCwds.delete(sessionId)
+      liveSessionLocations.delete(sessionId)
       if (livePromise) {
         const live = await livePromise.catch(() => null)
         if (live) await stopLiveSession(live, true)
@@ -1414,9 +1653,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         await stopLiveSession(resolved, true)
       }
       const existing = records.get(sessionId)
+      const ownerCheckout = existing ? effectiveCheckoutPath(existing) : (liveLoc?.checkoutPath ?? cwd)
       records.delete(sessionId)
       dirtyTranscripts.delete(sessionId)
-      if (activeByCwd.get(norm) === sessionId) activeByCwd.delete(norm)
+      if (activeByCheckout.get(norm) === sessionId) activeByCheckout.delete(norm)
+      if (activeByCheckout.get(normalizeCwd(ownerCheckout)) === sessionId) activeByCheckout.delete(normalizeCwd(ownerCheckout))
       saveIndex()
 
       const paths = storagePaths()
@@ -1429,25 +1670,29 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         })
         await writeQueue
       }
-      broadcastSessions(existing?.cwd || cwd)
+      broadcastSessions(ownerCheckout)
     },
 
     stopForCwd: async (cwd) => {
       await ensureLoaded()
-      const affectedCwds = await stopMatchingLiveSessions(cwd)
+      const affectedCheckouts = await stopMatchingLiveSessions(cwd)
       for (const meta of records.values()) {
-        if (isSameOrSubpath(meta.cwd, cwd)) affectedCwds.set(normalizeCwd(meta.cwd), meta.cwd)
+        if (matchesCwdScope(meta, cwd)) {
+          const ownerCheckout = effectiveCheckoutPath(meta)
+          affectedCheckouts.set(normalizeCwd(ownerCheckout), ownerCheckout)
+        }
       }
-      for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)
+      for (const targetCheckout of affectedCheckouts.values()) broadcastSessions(targetCheckout)
     },
 
     deleteForCwd: async (cwd, deleteOptions) => {
       await ensureLoaded()
-      const affectedCwds = await stopMatchingLiveSessions(cwd)
+      const affectedCheckouts = await stopMatchingLiveSessions(cwd)
       const matching: StoredSessionMeta[] = []
       for (const meta of records.values()) {
-        if (!isSameOrSubpath(meta.cwd, cwd)) continue
-        affectedCwds.set(normalizeCwd(meta.cwd), meta.cwd)
+        if (!matchesCwdScope(meta, cwd)) continue
+        const ownerCheckout = effectiveCheckoutPath(meta)
+        affectedCheckouts.set(normalizeCwd(ownerCheckout), ownerCheckout)
         matching.push(meta)
       }
 
@@ -1476,21 +1721,25 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           const fallbackWorktreeName = path.basename(cwd.replace(/[\\/]+$/, '')) || undefined
           for (const meta of matching) {
             const originWorktreeName = resolvedWorktreeName ?? fallbackWorktreeName
+            const originCheckout = effectiveCheckoutPath(meta)
+            const originFolder = sessionRelativeFolder(meta)
             const detached: DetachedSessionOrigin = meta.detached ?? {
               cwd: meta.cwd,
+              ...(originFolder ? { checkoutPath: originCheckout, folder: originFolder } : {}),
               ...(resolvedBranch ? { branch: resolvedBranch } : {}),
               ...(originWorktreeName ? { worktreeName: originWorktreeName } : {}),
               detachedAt,
             }
+            const { checkoutPath: _oldCheckout, ...restMeta } = meta
             records.set(meta.id, {
-              ...meta,
+              ...restMeta,
               cwd: targetMainCwd,
               archived: true,
               unread: false,
               detached,
             })
           }
-          affectedCwds.set(normalizeCwd(targetMainCwd), targetMainCwd)
+          affectedCheckouts.set(normalizeCwd(targetMainCwd), targetMainCwd)
           saveIndex()
           await writeQueue
         } else {
@@ -1515,7 +1764,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           }
         }
       }
-      for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)
+      for (const targetCheckout of affectedCheckouts.values()) broadcastSessions(targetCheckout)
     },
 
     answer: async (requestId, answer) => {
@@ -1549,12 +1798,19 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const preferred = preferredChatModelRef(ai)
       const preferredEffort = effectiveChatReasoningEffort(ai)
       const preferredShellTool = effectivePiShellTool(ai, options.platform ?? process.platform)
-      const touchedCwds = new Set<string>()
+      const touchedCheckouts = new Map<string, string>()
       await Promise.all(
         [...liveSessions.values()].map(async (entry) => {
           const session = await entry.catch(() => null)
           if (!session || session.disposed) return
-          await session.handle.syncModel(preferred).catch((error: unknown) => log.warn('could not sync session model', { cwd: session.cwd, sessionId: session.id, error }))
+          await session.handle.syncModel(preferred).catch((error: unknown) =>
+            log.warn('could not sync session model', {
+              cwd: session.cwd,
+              checkoutPath: session.checkoutPath,
+              sessionId: session.id,
+              error,
+            }),
+          )
           if (session.disposed) return
           if (!session.transcript.busy && !session.handle.isStreaming) {
             session.pendingReasoningEffort = null
@@ -1567,13 +1823,16 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           }
           if (session.committed) {
             syncRecord(session)
-            touchedCwds.add(session.cwd)
+            touchedCheckouts.set(session.normCheckoutPath, session.checkoutPath)
           }
         }),
       )
-      if (touchedCwds.size > 0) saveIndex()
-      for (const meta of records.values()) touchedCwds.add(meta.cwd)
-      for (const cwd of touchedCwds) broadcastSessions(cwd)
+      if (touchedCheckouts.size > 0) saveIndex()
+      for (const meta of records.values()) {
+        const ownerCheckout = effectiveCheckoutPath(meta)
+        touchedCheckouts.set(normalizeCwd(ownerCheckout), ownerCheckout)
+      }
+      for (const checkout of touchedCheckouts.values()) broadcastSessions(checkout)
     },
     flush: () => writeQueue,
     shutdown: () => {
@@ -1625,7 +1884,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       for (const session of [...resolvedLive.values()]) disposeSession(session)
       for (const session of liveSessions.values()) void session.then(disposeSession, () => undefined)
       liveSessions.clear()
-      liveSessionCwds.clear()
+      liveSessionLocations.clear()
       resolvedLive.clear()
     },
   }

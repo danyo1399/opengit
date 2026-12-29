@@ -1,15 +1,23 @@
 /** Actions that attach commits, branches, tags, worktrees, changed files, diff snippets, terminal selections, or GitHub issues to the repository's AI chat. */
 import type { Branch, FileChange, FileDiff, Sha, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { normalizeFolderPath, type AgentDiffContext, type AgentDiffSource, type AgentGitContext } from '@shared/agentChat'
+import {
+  normalizeFolderPath,
+  validateChatFolderRelativePath,
+  type AgentDiffContext,
+  type AgentDiffSource,
+  type AgentGitContext,
+} from '@shared/agentChat'
 import { defaultBranchName } from '@shared/defaultBranch'
 import type { Issue } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
 import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
 import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
 import { useApp } from '@renderer/state/appStore'
 import type { DiffTarget, RepoState } from '@renderer/state/repoStore'
+import { toast } from '@renderer/state/uiStore'
 import { baseName, shortSha } from '@renderer/util/format'
-import { samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, joinPath, samePath } from '@renderer/util/paths'
 
 /** Attach one or more commits to the agent chat and open the chat panel. */
 export function addCommitsToChat(store: StoreApi<RepoState>, shas: readonly Sha[]): void {
@@ -88,6 +96,47 @@ export function addFolderToChat(store: StoreApi<RepoState>, folderPath: string):
   const normalized = normalizeFolderPath(folderPath)
   if (!normalized) return
   store.getState().addChatContext({ kind: 'folder', path: normalized })
+}
+
+/**
+ * Validate a working-tree folder target and open a brand-new, empty, uncommitted
+ * built-in Agent Chat draft rooted in that folder (without auto-sending or
+ * attaching folder context, and without switching the repository tab).
+ */
+export async function startAgentChatInFolder(
+  store: StoreApi<RepoState>,
+  folderPath: string,
+  options: { brokenSymlink?: boolean } = {},
+): Promise<boolean> {
+  if (options.brokenSymlink) {
+    toast('error', 'Could not start agent chat', `"${folderPath}" is a broken symbolic link.`)
+    return false
+  }
+  const lexical = validateChatFolderRelativePath(folderPath)
+  if (!lexical.ok) {
+    toast('error', 'Could not start agent chat', lexical.error)
+    return false
+  }
+  const repoPath = store.getState().path
+  const absolute = joinPath(repoPath, lexical.relative)
+  if (!isSameOrSubpath(absolute, repoPath) || samePath(absolute, repoPath)) {
+    toast('error', 'Could not start agent chat', `Folder "${folderPath}" is outside the repository.`)
+    return false
+  }
+  if (api.chat?.validateFolder) {
+    try {
+      const check = await api.chat.validateFolder(repoPath, absolute)
+      if (!check.valid) {
+        toast('error', 'Could not start agent chat', check.error || `Folder "${lexical.relative}" is not a valid directory.`)
+        return false
+      }
+    } catch (cause) {
+      toast('error', 'Could not start agent chat', errorMessage(cause))
+      return false
+    }
+  }
+  store.getState().startAgentChatInFolder(lexical.relative)
+  return true
 }
 
 /** Hand off one or all conflicted files to Agent chat with a pre-filled verification prompt. */

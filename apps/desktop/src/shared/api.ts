@@ -1039,19 +1039,32 @@ export interface DeleteForCwdOptions {
   worktreeName?: string
 }
 
+/** Result of validating a folder target for starting or opening a folder-scoped Agent Chat session. */
+export interface ChatFolderValidationResult {
+  valid: boolean
+  /** Normalized absolute path of the target folder inside the owning checkout when valid. */
+  cwd?: string
+  /** Repository-relative POSIX path of the target folder when valid. */
+  relativeFolder?: string
+  /** Human-readable explanation when invalid. */
+  error?: string
+}
+
 /** The built-in agent chat, supporting multiple persisted sessions per checkout. */
 export interface AgentChatApi {
-  /** All committed sessions for `cwd` along with available models. */
+  /** Validate that `folderCwd` is a valid directory inside `checkoutPath` (rejecting `.git`, missing/non-directory, outside-checkout, and symlink escapes). */
+  validateFolder(checkoutPath: string, folderCwd: string): Promise<ChatFolderValidationResult>
+  /** All committed sessions owned by `cwd` (checkout path) along with available models. */
   list(cwd: string): Promise<AgentSessionListInfo>
   /** All currently running (busy) agent chat sessions across every repository and workspace. */
   listRunning(): Promise<AgentSessionSummary[]>
   /** Open an existing session (or the active/draft session when `sessionId` is omitted). */
   open(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
-  /** Create a new draft chat session in `cwd`. */
+  /** Create a new draft chat session owned by `cwd` (checkout path), optionally executing in a validated subfolder `options.cwd`. */
   create(
     cwd: string,
     model?: AiModelRef | null,
-    options?: { promptFeature?: AiPromptFeatureKey },
+    options?: { promptFeature?: AiPromptFeatureKey; cwd?: string },
   ): Promise<AgentSessionInfo>
   /**
    * Copy a session's history into a new session, in its own checkout or another one, leaving the source as it was.

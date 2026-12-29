@@ -296,6 +296,8 @@ export interface AgentChatSessionHandle {
 
 export interface CreateChatSessionOptions {
   cwd: string
+  /** Owning repository/worktree root used to resolve repository-relative attachments; defaults to `cwd`. */
+  checkoutPath?: string
   preferredModel?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   beforeToolCall: AgentToolApprovalHook

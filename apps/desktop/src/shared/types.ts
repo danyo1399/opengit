@@ -1217,10 +1217,10 @@ export interface AppEvents {
   'agent:savedSessions': { sessions: SavedAgentSession[] }
   /** Main-process runtime removed a linked worktree; open windows should settle tabs and refresh. */
   'worktree:removed': WorktreeRemovedEvent
-  /** Agent chat for the checkout at `cwd` emitted an event. */
-  'chat:event': { cwd: string; sessionId: string; event: AgentChatEvent }
-  /** Committed agent chat sessions for the checkout at `cwd` changed. */
-  'chat:sessions': { cwd: string; sessions: AgentSessionSummary[] }
+  /** Agent chat emitted an event (`cwd` is execution directory, `checkoutPath` is owning checkout root). */
+  'chat:event': { cwd: string; checkoutPath?: string; sessionId: string; event: AgentChatEvent }
+  /** Committed agent chat sessions for the owning checkout at `checkoutPath` (also `cwd`) changed. */
+  'chat:sessions': { cwd: string; checkoutPath?: string; sessions: AgentSessionSummary[] }
   /** Effective default Agent chat model changed (e.g. when `chatModel` is `'last'`). */
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** A bot emitted a transcript/streaming event. */

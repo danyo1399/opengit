@@ -109,11 +109,14 @@ export function syncRenamedPathsInStore(store: StoreApi<RepoState>, fromPath: st
       }
     }
 
+    const rebasedDraftFolder = state.chatDraftFolder ? rebasePath(state.chatDraftFolder, fromPath, toPath) : null
+
     return {
       ...(draftsChanged ? { drafts: nextDrafts } : {}),
       ...(nextView !== state.view ? { view: nextView } : {}),
       ...(nextContext.changed ? { chatContext: nextContext.items } : {}),
       ...(sessionMapChanged ? { chatContextBySession: nextContextBySession } : {}),
+      ...(rebasedDraftFolder ? { chatDraftFolder: rebasedDraftFolder } : {}),
     }
   })
 }

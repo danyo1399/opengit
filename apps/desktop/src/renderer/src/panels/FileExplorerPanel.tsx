@@ -22,6 +22,7 @@ import {
   ArrowDownAZ,
   ArrowUpRight,
   ArrowUpZA,
+  Bot,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -62,7 +63,7 @@ import {
   pasteEntry,
   renameEntry,
 } from '@renderer/state/actions'
-import { addFileToChat, addFolderToChat } from '@renderer/state/actions/chatContext'
+import { addFileToChat, addFolderToChat, startAgentChatInFolder } from '@renderer/state/actions/chatContext'
 import { openPathInDefaultApp, openWithLiveServer } from '@renderer/state/actions/liveServer'
 import { tidy } from '@renderer/state/actions/menus'
 import { useApp } from '@renderer/state/appStore'
@@ -581,9 +582,14 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             },
           ]
         : []),
+      { type: 'separator' },
+      {
+        label: 'Start a new agent chat here',
+        icon: <Bot />,
+        onSelect: () => void startAgentChatInFolder(store, folderPath),
+      },
       ...(!ignored
         ? [
-            { type: 'separator' as const },
             { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFolderToChat(store, folderPath) },
           ]
         : []),

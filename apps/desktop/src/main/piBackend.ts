@@ -2051,7 +2051,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         })
       },
       prepareAttachments(attachments) {
-        return readAttachments(imageTools, attachments, sessionOptions.cwd, {
+        return readAttachments(imageTools, attachments, sessionOptions.checkoutPath ?? sessionOptions.cwd, {
           readGitHubIssue: options.readGitHubIssue,
         })
       },

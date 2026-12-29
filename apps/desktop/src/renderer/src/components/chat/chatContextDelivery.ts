@@ -14,7 +14,7 @@ export interface ChatDeliveryApi {
   create: (
     repoPath: string,
     model: { provider: string; id: string } | null,
-    options?: { promptFeature?: AiPromptFeatureKey },
+    options?: { promptFeature?: AiPromptFeatureKey; cwd?: string },
   ) => Promise<AgentSessionInfo>
   prompt: (repoPath: string, text: string, attachments: AgentAttachment[], sessionId: string) => Promise<unknown>
 }
@@ -48,6 +48,8 @@ export interface SendManualChatMessageParams {
   store: StoreApi<RepoState>
   chatApi: ChatDeliveryApi
   repoPath: string
+  /** Optional absolute folder path for creating a new folder-scoped session when `targetSessionId` is null. */
+  targetCwd?: string
   text: string
   fileAttachments: readonly AgentAttachment[]
   targetSessionId: string | null
@@ -64,6 +66,7 @@ export async function sendManualChatMessage({
   store,
   chatApi,
   repoPath,
+  targetCwd,
   text,
   fileAttachments,
   targetSessionId,
@@ -84,7 +87,7 @@ export async function sendManualChatMessage({
   try {
     let targetId = targetSessionId
     if (!targetId) {
-      const created = await chatApi.create(repoPath, model)
+      const created = await chatApi.create(repoPath, model, targetCwd ? { cwd: targetCwd } : undefined)
       onSessionCreated(created)
       targetId = created.id
     }

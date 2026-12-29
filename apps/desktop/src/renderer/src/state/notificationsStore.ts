@@ -225,19 +225,24 @@ const chatTracker = new ChatCompletionTracker()
 const botTracker = new BotCompletionTracker()
 
 /** Feed a global `chat:event` into the completion tracker and notify when settled. */
-export function notifyAgentChatEvent(cwd: string, sessionId: string, event: AgentChatEvent): void {
+export function notifyAgentChatEvent(
+  checkoutPath: string,
+  sessionId: string,
+  event: AgentChatEvent,
+  executionCwd?: string,
+): void {
   if (event.type === 'user' || event.type === 'queued' || event.type === 'queued_steering') {
-    recordChatInteraction(cwd, sessionId)
+    recordChatInteraction(checkoutPath, sessionId)
   }
-  const completion = chatTracker.observe(`${cwd}\0${sessionId}`, event)
+  const completion = chatTracker.observe(`${checkoutPath}\0${sessionId}`, event)
   if (!completion) return
   useNotifications.getState().add(
     {
       kind: 'agent-chat-complete',
       title: completion.title,
       body: completion.body,
-      context: repoContextLabel(cwd),
-      source: { kind: 'agent-chat', repoPath: cwd, sessionId },
+      context: repoContextLabel(checkoutPath, executionCwd),
+      source: { kind: 'agent-chat', repoPath: checkoutPath, sessionId },
     },
     { failed: completion.failed },
   )

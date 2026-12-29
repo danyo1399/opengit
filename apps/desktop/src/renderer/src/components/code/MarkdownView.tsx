@@ -43,6 +43,8 @@ const MarkdownBlockContext = createContext<{ source: string; copyCodeBlocks: boo
 const MarkdownEnvContext = createContext<{
   path: string
   repoPath: string
+  baseDir?: string
+  fallbackToRepoRoot?: boolean
   onOpenFile: (path: string) => void
 }>({
   path: '',
@@ -229,6 +231,10 @@ interface MarkdownViewProps {
   /** The file's path in the repository: links and images are found from its folder. */
   path: string
   repoPath: string
+  /** Optional repository-relative base folder for resolving relative links/images (e.g. folder-scoped Agent Chat). */
+  baseDir?: string
+  /** When true alongside `baseDir`, relative links check `baseDir` first and fall back to the repository root. */
+  fallbackToRepoRoot?: boolean
   /** Opens another file of the repository where this one is shown. */
   onOpenFile: (path: string) => void
   /** Show a copy-to-clipboard button on fenced code blocks. */
@@ -249,8 +255,13 @@ function MarkdownInlineCode({ children }: ComponentProps<'code'>) {
 
 /** Link element opening repository files in-app, `file://` URLs via the OS, and web URLs in the browser. */
 function MarkdownLink({ href, children }: ComponentProps<'a'>) {
-  const { path, repoPath, onOpenFile } = useContext(MarkdownEnvContext)
-  const target = resolveMarkdownLink(href, path, repoPath)
+  const { path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile } = useContext(MarkdownEnvContext)
+  const target = resolveMarkdownLink(
+    href,
+    path,
+    repoPath,
+    baseDir ? { baseDir, fallbackToRepoRoot } : undefined,
+  )
   if (!target) return <a>{children}</a>
   const actions = createMarkdownLinkActions(onOpenFile)
   const renderedHref = target.kind === 'repo-file' ? `#${target.file}` : target.url
@@ -274,8 +285,11 @@ function MarkdownLink({ href, children }: ComponentProps<'a'>) {
 
 /** An image of the file: fetched through the app when it is a file of the repository. */
 function MarkdownImage({ src, alt, title, width }: ComponentProps<'img'>) {
-  const { path: file, repoPath } = useContext(MarkdownEnvContext)
-  const target = useMemo(() => resolveMarkdownImage(src, file, repoPath), [src, file, repoPath])
+  const { path: file, repoPath, baseDir } = useContext(MarkdownEnvContext)
+  const target = useMemo(
+    () => resolveMarkdownImage(src, file, repoPath, baseDir ? { baseDir } : undefined),
+    [src, file, repoPath, baseDir],
+  )
   const [state, setState] = useState<{ status: 'loading' } | { status: 'missing' } | { status: 'ready'; url: string }>({ status: 'loading' })
 
   useEffect(() => {
@@ -344,6 +358,8 @@ export const MarkdownView = memo(function MarkdownView({
   source,
   path,
   repoPath,
+  baseDir,
+  fallbackToRepoRoot,
   onOpenFile,
   copyCodeBlocks = false,
   frontmatter = path !== '',
@@ -358,8 +374,8 @@ export const MarkdownView = memo(function MarkdownView({
     [extracted.body, copyCodeBlocks],
   )
   const envContext = useMemo(
-    () => ({ path, repoPath, onOpenFile }),
-    [path, repoPath, onOpenFile],
+    () => ({ path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile }),
+    [path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile],
   )
   if (streaming) {
     const blocks = source.split(/\n{2,}/)

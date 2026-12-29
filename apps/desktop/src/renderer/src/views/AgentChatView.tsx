@@ -7,11 +7,13 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import {
   Archive,
   ArrowDown,
+  ArrowLeft,
   Bot,
   Clock,
   CornerDownRight,
   FileDiff,
   FileText,
+  Folder,
   FolderTree,
   GitBranch,
   GitCommitHorizontal,
@@ -24,6 +26,7 @@ import {
   Square,
   SquarePen,
   Tag,
+  TriangleAlert,
   X,
 } from 'lucide-react'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
@@ -62,13 +65,14 @@ import { ChatSessionSwitcher } from '@renderer/components/chat/ChatSessionSwitch
 import { cx } from '@renderer/util/cx'
 import { createMarkdownLinkActions } from '@renderer/util/markdownLinkActions'
 import { combineLinkAndMessageMenuItems, consumeLinkContextMenuItems } from '@renderer/util/markdownLinks'
-import { samePath } from '@renderer/util/paths'
+import { joinPath, samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvents,
   describeChatCheckout,
   forkedSessionTitle,
   gitContextKey,
   hasPendingApproval,
+  sessionRelativeFolder,
   type AgentGitContext,
   type AgentModelInfo,
   type AgentSessionInfo,
@@ -105,12 +109,14 @@ export const AgentChatTranscriptItem = memo(function Item({
   item,
   showThinking,
   repoPath,
+  markdownBaseDir,
   openFile,
   onPreviewImage,
 }: {
   item: AgentTranscriptItem
   showThinking: boolean
   repoPath: string
+  markdownBaseDir?: string
   openFile: (path: string) => void
   onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
 }) {
@@ -132,6 +138,8 @@ export const AgentChatTranscriptItem = memo(function Item({
               source={item.text}
               path=""
               repoPath={repoPath}
+              baseDir={markdownBaseDir}
+              fallbackToRepoRoot={Boolean(markdownBaseDir)}
               onOpenFile={openFile}
               copyCodeBlocks
               streaming={item.streaming}
@@ -167,6 +175,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const gitContext = useRepo((state) => state.chatContext)
   const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
   const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
+  const chatDraftFolder = useRepo((state) => state.chatDraftFolder)
+  const chatDraftResetNonce = useRepo((state) => state.chatDraftResetNonce)
+  const clearChatDraftFolder = useRepo((state) => state.clearChatDraftFolder)
   const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
   const clearChatFocusRequest = useRepo((state) => state.clearChatFocusRequest)
   const chatDraftPrefill = useRepo((state) => state.chatDraftPrefill)
@@ -230,6 +241,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const prevChatModelPrefRef = useRef(JSON.stringify(aiSettings.chatModel))
   const prefilledLaunchNonceRef = useRef<number | null>(null)
   const handledLaunchNonceRef = useRef<number | null>(null)
+  const seenDraftResetNonceRef = useRef(chatDraftResetNonce)
   const launchTokenRef = useRef(0)
   const activeModelForAttachments = session ? session.model : (draftModel ?? defaultModel)
   const fileAttachments = useFileAttachments({
@@ -329,20 +341,38 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     }
   }, [repoPath, activeChatSessionId, aiSessionSettingsKey])
 
+  useEffect(() => {
+    if (seenDraftResetNonceRef.current === chatDraftResetNonce) return
+    seenDraftResetNonceRef.current = chatDraftResetNonce
+    chatEventBatcherRef.current?.clearAll()
+    launchTokenRef.current++
+    activeSessionIdRef.current = null
+    justCreatedIdRef.current = null
+    setSession(null)
+    setTranscript(null)
+    setLoadingSession(false)
+    setError(null)
+    setDraftModel(null)
+    setImagePreview(null)
+    setDraft('')
+    fileAttachments.clear()
+    requestAnimationFrame(() => input.current?.focus())
+  }, [chatDraftResetNonce])
+
   useAppEvent('chat:defaultModel', ({ model }) => {
     setDefaultModel(model)
   })
 
-  useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
-    if (!samePath(cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
+  useAppEvent('chat:event', ({ cwd, checkoutPath, sessionId, event }) => {
+    if (!samePath(checkoutPath ?? cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
     chatEventBatcherRef.current?.push(sessionId, event)
     if (event.type === 'settled' && !event.aborted) {
       void api.chat.setUnread(repoPath, sessionId, false).catch(() => undefined)
     }
   })
 
-  useAppEvent('chat:sessions', ({ cwd, sessions: next }) => {
-    if (!samePath(cwd, repoPath)) return
+  useAppEvent('chat:sessions', ({ cwd, checkoutPath, sessions: next }) => {
+    if (!samePath(checkoutPath ?? cwd, repoPath)) return
     setSessions(next)
     const activeId = activeSessionIdRef.current
     if (!activeId) return
@@ -352,6 +382,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       prev && prev.id === match.id
         ? {
             ...prev,
+            cwd: match.cwd,
+            checkoutPath: match.checkoutPath ?? prev.checkoutPath,
             title: match.title,
             titleManual: match.titleManual,
             updatedAt: match.updatedAt,
@@ -366,13 +398,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   const currentWorktree = worktrees.find((worktree) => !worktree.isBare && samePath(worktree.path, repoPath))
   const isLinkedWorktree = currentWorktree ? !currentWorktree.isMain : Boolean(info?.isLinkedWorktree)
-  const checkoutContext = describeChatCheckout({
-    path: repoPath,
-    isLinkedWorktree,
-    head: status?.head ?? null,
-    worktreeBranch: currentWorktree?.branch,
-    worktreeSha: currentWorktree?.sha,
-  })
   const defaultBranchResolution = resolveDefaultBranchCheckout(
     { branches, refs, remotes, gitflow, defaultBranchOverride },
     worktrees,
@@ -381,7 +406,35 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   const activeSummary = activeChatSessionId ? sessions.find((item) => item.id === activeChatSessionId) : undefined
   const activeDetached = session && session.id === activeChatSessionId ? session.detached : activeSummary?.detached
+  const activeUnavailableFolder =
+    session && session.id === activeChatSessionId ? session.unavailableFolder : undefined
   const isDetached = Boolean(activeDetached)
+  const isFolderUnavailable = Boolean(activeUnavailableFolder)
+  const isReadOnlySession = isDetached || isFolderUnavailable
+
+  const activeSessionLocation = activeChatSessionId
+    ? session && session.id === activeChatSessionId
+      ? { cwd: session.cwd, checkoutPath: session.checkoutPath ?? repoPath }
+      : activeSummary
+        ? { cwd: activeSummary.cwd, checkoutPath: activeSummary.checkoutPath ?? repoPath }
+        : null
+    : null
+  const activeFolder = activeChatSessionId
+    ? (activeSessionLocation ? sessionRelativeFolder(activeSessionLocation) : null)
+    : chatDraftFolder
+  const activeAbsoluteCwd = activeChatSessionId
+    ? (activeSessionLocation?.cwd ?? repoPath)
+    : (chatDraftFolder ? joinPath(repoPath, chatDraftFolder) : repoPath)
+  const markdownBaseDir = activeFolder ?? activeDetached?.folder ?? undefined
+
+  const checkoutContext = describeChatCheckout({
+    path: repoPath,
+    isLinkedWorktree,
+    head: status?.head ?? null,
+    worktreeBranch: currentWorktree?.branch,
+    worktreeSha: currentWorktree?.sha,
+    ...(activeFolder ? { folder: activeFolder, folderPath: activeAbsoluteCwd } : {}),
+  })
 
   const activeModel = session ? session.model : (draftModel ?? defaultModel)
   const availableModels = session ? session.models : models
@@ -390,7 +443,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     effectiveChatReasoningEffort(aiSettings),
     supportedReasoningEfforts,
   )
-  const inputEnabled = listLoaded && !!activeModel && !isDetached
+  const inputEnabled = listLoaded && !!activeModel && !isReadOnlySession
   const unsentGitContext = unsentChatContext(gitContext, sentChatContextKeys)
 
   // Focus the composer input when agent chat is opened or a focus request arrives.
@@ -531,7 +584,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     return () => observer.disconnect()
   }, [])
 
-  const transcriptKeyPrefix = session?.id ?? activeChatSessionId ?? 'draft'
+  const transcriptKeyPrefix = session?.id ?? activeChatSessionId ?? (chatDraftFolder ? `draft:${chatDraftFolder}` : 'draft')
   const virtualScopeKey = `${repoPath}\0${transcriptKeyPrefix}`
   const projectionRef = useRef<{ scopeKey: string; value: IncrementalAgentTranscriptProjection | null }>({
     scopeKey: virtualScopeKey,
@@ -560,7 +613,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     scheduleScroll,
     adjustScrollByDelta,
     gap: 8,
-    mountKey: !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0 ? 'home' : 'chat',
+    mountKey: !activeChatSessionId && !chatDraftFolder && !chatSessionsSidebar && sessions.length > 0 ? 'home' : 'chat',
     cssVarPrefix: '--og-vlist-chat',
   })
   const activity = activeTranscriptStatusFromProjection(transcript, projection)
@@ -573,28 +626,30 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const paste = fileAttachments.createPasteHandler(input)
   const recall = useMessageHistoryRecall({
     transcript,
-    scopeKey: `${repoPath}\0${activeChatSessionId ?? '__new__'}`,
+    scopeKey: `${repoPath}\0${activeChatSessionId ?? (chatDraftFolder ? `__draft__:${chatDraftFolder}` : '__new__')}`,
     value: draft,
     onAccept: setDraft,
     textareaRef: input,
-    disabled: !listLoaded || !activeModel,
+    disabled: !listLoaded || !activeModel || isReadOnlySession,
     includeQueued: true,
   })
   const hasModels = availableModels.length > 0
   const imagesUnsupported = !!activeModel && !activeModel.images && fileAttachments.hasImages
   const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
-  const canSend = listLoaded && !!activeModel && !recall.isActive && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
+  const canSend = listLoaded && !!activeModel && !isReadOnlySession && !recall.isActive && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
   const send = async () => {
     if (!canSend) return
     recall.dismiss()
     const text = draft.trim()
     const sendScopeVersion = fileAttachments.getScopeVersion()
     const sendingFiles = fileAttachments.takeForSend()
+    const targetCwd = !activeSessionIdRef.current && chatDraftFolder ? joinPath(repoPath, chatDraftFolder) : undefined
     await flushSettingsSaves()
     await sendManualChatMessage({
       store,
       chatApi: api.chat,
       repoPath,
+      ...(targetCwd ? { targetCwd } : {}),
       text,
       fileAttachments: sendingFiles.map((item) => item.attachment),
       targetSessionId: activeSessionIdRef.current,
@@ -781,6 +836,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     setDraftModel(null)
     setImagePreview(null)
     activeSessionIdRef.current = null
+    clearChatDraftFolder()
     setActiveChatSession(null)
     clearChatContext()
     setDraft('')
@@ -861,7 +917,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       return false
     }
     toast('success', 'Session forked', forked.title)
-    const target = await openWorkspaceStore(forked.cwd)
+    const target = await openWorkspaceStore(forked.checkoutPath ?? forked.cwd)
     target?.getState().openChatSession(forked.id)
     return true
   }
@@ -956,6 +1012,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           waitingApproval: transcript ? hasPendingApproval(transcript) : false,
           model: session.model,
           detached: session.detached,
+          folder: activeFolder,
+          cwd: session.cwd,
         }
       : activeSummary
         ? {
@@ -965,9 +1023,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             waitingApproval: activeSummary.waitingApproval,
             model: activeSummary.model,
             detached: activeSummary.detached,
+            folder: activeFolder,
+            cwd: activeSummary.cwd,
           }
         : null
-  const showHomeSessionsList = !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0
+  const showHomeSessionsList = !activeChatSessionId && !chatDraftFolder && !chatSessionsSidebar && sessions.length > 0
   const showDefaultBranchAction =
     Boolean(defaultBranchResolution.branch) &&
     ((Boolean(defaultBranchResolution.checkout) && !defaultBranchResolution.isCurrent) ||
@@ -1047,10 +1107,13 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             className={cx(
               'og-chat__checkout-chip',
               checkoutContext.kind === 'worktree' ? 'og-chat__checkout-chip--worktree' : 'og-chat__checkout-chip--main',
+              checkoutContext.folder && 'og-chat__checkout-chip--folder',
             )}
             data-testid="chat-checkout-chip"
             data-checkout-kind={checkoutContext.kind}
             data-checkout-path={checkoutContext.path}
+            data-folder={checkoutContext.folder || undefined}
+            data-cwd={checkoutContext.cwd ?? checkoutContext.path}
             data-tip={checkoutContext.tooltip}
           >
             {checkoutContext.kind === 'worktree' ? (
@@ -1062,7 +1125,24 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             <span className="og-chat__checkout-sep" aria-hidden>
               ·
             </span>
-            <span className="og-chat__checkout-kind">{checkoutContext.kindLabel}</span>
+            {checkoutContext.folder ? (
+              <>
+                {checkoutContext.kind === 'worktree' && (
+                  <>
+                    <span className="og-chat__checkout-kind">{checkoutContext.kindLabel}</span>
+                    <span className="og-chat__checkout-sep" aria-hidden>
+                      ·
+                    </span>
+                  </>
+                )}
+                <span className="og-chat__checkout-folder" data-testid="chat-header-folder">
+                  <Folder className="og-chat__checkout-folder-icon" aria-hidden />
+                  <span className="og-chat__checkout-folder-path">{checkoutContext.folder}</span>
+                </span>
+              </>
+            ) : (
+              <span className="og-chat__checkout-kind">{checkoutContext.kindLabel}</span>
+            )}
           </span>
           {showDefaultBranchAction && (
             <button
@@ -1095,7 +1175,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           />
         )}
         <div className="og-chat__main">
-          {activeSwitcherInfo && (
+          {activeSwitcherInfo ? (
             <ChatSessionSwitcher
               activeSession={activeSwitcherInfo}
               sessions={sessions}
@@ -1108,7 +1188,25 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
               onArchive={archiveSession}
               onDelete={deleteSession}
             />
-          )}
+          ) : !activeChatSessionId && chatDraftFolder && !chatSessionsSidebar && sessions.length > 0 ? (
+            <div className="og-chat__session-bar" data-testid="chat-draft-folder-bar">
+              <IconButton
+                icon={ArrowLeft}
+                label="Back to sessions"
+                tip="Back to sessions"
+                size="sm"
+                onClick={startNewSession}
+                data-testid="chat-back-to-sessions"
+              />
+              <span
+                className="og-chat__draft-folder-label"
+                data-tip={`New chat in ${chatDraftFolder}\n${activeAbsoluteCwd}`}
+              >
+                <Folder className="og-btn__icon" aria-hidden />
+                <span className="og-chat__draft-folder-text">{`New chat in ${chatDraftFolder}`}</span>
+              </span>
+            </div>
+          ) : null}
           <div className="og-chat__controls">
             {listLoaded && (
               <select
@@ -1116,7 +1214,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 aria-label="Model"
                 data-testid="chat-model"
                 value={activeModel ? modelRefKey(activeModel) : ''}
-                disabled={busy || isDetached || !hasModels}
+                disabled={busy || isReadOnlySession || !hasModels}
                 onChange={(event) => {
                   const ref = parseModelRefKey(event.target.value)
                   if (!ref) return
@@ -1147,7 +1245,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 data-testid="chat-reasoning"
                 data-tip="Reasoning effort for Agent chat (saved per profile)"
                 value={activeReasoningEffort}
-                disabled={busy || isDetached || supportedReasoningEfforts.length <= 1}
+                disabled={busy || isReadOnlySession || supportedReasoningEfforts.length <= 1}
                 onChange={(event) => {
                   const next = validReasoningEffort(event.target.value)
                   if (!next) return
@@ -1232,12 +1330,12 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     </EmptyState>
                   )}
                   {!error && listLoaded && !loadingSession && (!activeChatSessionId || transcript?.items.length === 0) && activeModel && (
-                    <EmptyState title="Ask the agent about this checkout">
+                    <EmptyState title={activeFolder ? `Ask the agent about ${activeFolder}` : 'Ask the agent about this checkout'}>
                       {chatAccess === 'readonly'
-                        ? `It works in ${repoPath}. Read-only mode is on: it can inspect files and git history, with no edits or shell commands.`
+                        ? `It works in ${activeAbsoluteCwd}. Read-only mode is on: it can inspect files and git history, with no edits or shell commands.`
                         : chatAccess === 'full'
-                          ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
-                          : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
+                          ? `It works in ${activeAbsoluteCwd}. Full access is on: commands and edits run without asking.`
+                          : `It works in ${activeAbsoluteCwd}. Reading runs at once; commands and edits wait for you to allow them.`}
                     </EmptyState>
                   )}
                   {visibleItems.length > 0 && (
@@ -1268,6 +1366,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                                   item={item}
                                   showThinking={showThinking}
                                   repoPath={repoPath}
+                                  markdownBaseDir={markdownBaseDir}
                                   openFile={openFile}
                                   onPreviewImage={openMessageImagePreview}
                                 />
@@ -1370,6 +1469,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                       {activeDetached.branch}
                     </span>
                   )}
+                  {activeDetached.folder && (
+                    <span
+                      className="og-chat__detached-folder"
+                      data-testid="chat-detached-folder"
+                      data-tip={`Original folder: ${activeDetached.folder}\n${activeDetached.cwd}`}
+                    >
+                      <Folder className="og-btn__icon" aria-hidden />
+                      {activeDetached.folder}
+                    </span>
+                  )}
                 </div>
                 <p className="og-chat__detached-note" data-tip={activeDetached.cwd}>
                   This worktree was removed, so the transcript is read-only and cannot be resumed here. Fork it to a live checkout to continue.
@@ -1397,6 +1506,52 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                         void forkIntoCheckout(activeChatSessionId, defaultBranchResolution.checkout.path)
                       }
                       data-testid="chat-detached-fork-default"
+                    >
+                      {`Fork to ${defaultBranchResolution.branch}`}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ) : isFolderUnavailable && activeUnavailableFolder ? (
+              <div className="og-chat__detached-bar og-chat__detached-bar--missing-folder" data-testid="chat-missing-folder-bar">
+                <div className="og-chat__detached-head">
+                  <TriangleAlert className="og-btn__icon og-chat__missing-folder-icon" aria-hidden />
+                  <span className="og-chat__detached-title">Folder no longer available</span>
+                  <span
+                    className="og-chat__detached-folder"
+                    data-testid="chat-missing-folder-path"
+                    data-tip={activeUnavailableFolder.cwd}
+                  >
+                    <Folder className="og-btn__icon" aria-hidden />
+                    {activeUnavailableFolder.folder ?? activeUnavailableFolder.cwd}
+                  </span>
+                </div>
+                <p className="og-chat__detached-note" data-tip={activeUnavailableFolder.cwd}>
+                  {`${activeUnavailableFolder.reason} The transcript is read-only and cannot be resumed here. Fork it to a live checkout to continue.`}
+                </p>
+                <div className="og-chat__detached-actions">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    icon={GitFork}
+                    onClick={() => activeChatSessionId && void forkSession(activeChatSessionId)}
+                    data-testid="chat-missing-folder-fork"
+                  >
+                    Fork to a live checkout…
+                  </Button>
+                  {defaultBranchResolution.checkout && defaultBranchResolution.branch && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      icon={GitBranch}
+                      data-tip={`Fork directly into "${defaultBranchResolution.branch}"\n${defaultBranchResolution.checkout.path}`}
+                      onClick={() =>
+                        activeChatSessionId &&
+                        defaultBranchResolution.checkout &&
+                        void forkIntoCheckout(activeChatSessionId, defaultBranchResolution.checkout.path)
+                      }
+                      data-testid="chat-missing-folder-fork-default"
                     >
                       {`Fork to ${defaultBranchResolution.branch}`}
                     </Button>

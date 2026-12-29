@@ -6,7 +6,7 @@
 import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
-import type { AgentChatEvent, AgentSessionSummary } from '@shared/agentChat'
+import { sessionCheckoutPath, type AgentChatEvent, type AgentSessionSummary } from '@shared/agentChat'
 import {
   chatRunningDetailFromEvent,
   isTerminalAgentInspectable,
@@ -34,6 +34,8 @@ import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 export interface RunningChatEntry {
   id: string
   cwd: string
+  /** Owning repository/worktree checkout root (equals `cwd` for repo-root sessions). */
+  checkoutPath: string
   title: string
   modelName?: string
   waitingApproval: boolean
@@ -44,8 +46,8 @@ export interface RunningChatEntry {
 export interface RunningChatsState {
   sessions: Record<string, RunningChatEntry>
   hydrate: (summaries: readonly AgentSessionSummary[]) => void
-  observeEvent: (cwd: string, sessionId: string, event: AgentChatEvent) => void
-  syncSessions: (cwd: string, summaries: readonly AgentSessionSummary[]) => void
+  observeEvent: (checkoutPath: string, sessionId: string, event: AgentChatEvent, executionCwd?: string) => void
+  syncSessions: (checkoutPath: string, summaries: readonly AgentSessionSummary[]) => void
   clearForCwd: (cwd: string) => void
   clear: () => void
 }
@@ -55,6 +57,7 @@ function sameChatEntry(a: RunningChatEntry | undefined, b: RunningChatEntry): bo
   return (
     a.id === b.id &&
     a.cwd === b.cwd &&
+    a.checkoutPath === b.checkoutPath &&
     a.title === b.title &&
     a.modelName === b.modelName &&
     a.waitingApproval === b.waitingApproval &&
@@ -77,6 +80,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
         const entry: RunningChatEntry = {
           id: summary.id,
           cwd: summary.cwd,
+          checkoutPath: sessionCheckoutPath(summary),
           title: summary.title || existing?.title || 'Agent chat',
           ...(summary.model?.name ? { modelName: summary.model.name } : existing?.modelName ? { modelName: existing.modelName } : {}),
           waitingApproval: summary.waitingApproval,
@@ -92,7 +96,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
     })
   },
 
-  observeEvent: (cwd, sessionId, event) => {
+  observeEvent: (checkoutPath, sessionId, event, executionCwd) => {
     const sessions = get().sessions
     if (event.type === 'settled') {
       if (!(sessionId in sessions)) return
@@ -109,7 +113,8 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
     if (event.type === 'user') {
       const nextEntry: RunningChatEntry = {
         id: sessionId,
-        cwd,
+        cwd: executionCwd ?? checkoutPath,
+        checkoutPath,
         title: existing?.title || 'Agent chat',
         ...(existing?.modelName ? { modelName: existing.modelName } : {}),
         waitingApproval: false,
@@ -139,7 +144,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
     })
   },
 
-  syncSessions: (cwd, summaries) => {
+  syncSessions: (checkoutPath, summaries) => {
     const current = get().sessions
     const next: Record<string, RunningChatEntry> = { ...current }
     const busyIds = new Set<string>()
@@ -152,6 +157,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
       const entry: RunningChatEntry = {
         id: summary.id,
         cwd: summary.cwd,
+        checkoutPath: sessionCheckoutPath(summary),
         title: summary.title || existing?.title || 'Agent chat',
         ...(summary.model?.name ? { modelName: summary.model.name } : {}),
         waitingApproval: summary.waitingApproval,
@@ -165,7 +171,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
     }
 
     for (const [id, entry] of Object.entries(next)) {
-      if (samePath(entry.cwd, cwd) && !busyIds.has(id)) {
+      if (samePath(entry.checkoutPath, checkoutPath) && !busyIds.has(id)) {
         delete next[id]
         changed = true
       }
@@ -179,7 +185,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
     let changed = false
     const next: Record<string, RunningChatEntry> = {}
     for (const [id, entry] of Object.entries(current)) {
-      if (isSameOrSubpath(entry.cwd, cwd)) {
+      if (isSameOrSubpath(entry.checkoutPath, cwd) || isSameOrSubpath(entry.cwd, cwd)) {
         changed = true
         continue
       }
@@ -358,7 +364,11 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
       seq: target.seq,
       working:
         target.hasWorkingTerminal ||
-        activeChats.some((chat) => target.checkoutPaths.some((candidate) => isSameOrSubpath(chat.cwd, candidate))),
+        activeChats.some((chat) =>
+          target.checkoutPaths.some(
+            (candidate) => isSameOrSubpath(chat.checkoutPath, candidate) || isSameOrSubpath(chat.cwd, candidate),
+          ),
+        ),
     }))
   }, [inspectTargets, chatSessions])
 
@@ -380,7 +390,7 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
       if (isRunningAgentSession(tab)) runningCwds.push(tab.cwd ?? repoPath)
     }
     for (const entry of Object.values(chatSessions)) {
-      if (!entry.waitingApproval) runningCwds.push(entry.cwd)
+      if (!entry.waitingApproval) runningCwds.push(entry.checkoutPath)
     }
 
     for (const { tab, repoPath, info } of dedupedTerminals) {
@@ -435,12 +445,12 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
     }
 
     for (const entry of Object.values(chatSessions)) {
-      const matched = findStoreForPath(repoStores, entry.cwd)
-      const canonicalRepoPath = matched?.info?.mainWorktreePath ?? matched?.repoPath ?? entry.cwd
+      const matched = findStoreForPath(repoStores, entry.checkoutPath)
+      const canonicalRepoPath = matched?.info?.mainWorktreePath ?? matched?.repoPath ?? entry.checkoutPath
       const title = entry.title && entry.title !== 'New session' ? entry.title : 'Agent chat'
       items.push({
         id: `chat:${entry.id}`,
-        source: { kind: 'agent-chat', repoPath: entry.cwd, sessionId: entry.id },
+        source: { kind: 'agent-chat', repoPath: entry.checkoutPath, sessionId: entry.id },
         title,
         agentName: entry.modelName ? `Agent Chat · ${entry.modelName}` : 'Agent Chat',
         state: entry.waitingApproval ? 'waiting' : 'working',
@@ -448,8 +458,8 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
         detail: entry.detail,
         cwd: entry.cwd,
         repoPath: canonicalRepoPath,
-        context: repoContextLabel(matched?.repoPath ?? entry.cwd, entry.cwd),
-        workspaceName: findWorkspaceName(workspaces, [matched?.info?.mainWorktreePath, matched?.repoPath, entry.cwd]),
+        context: repoContextLabel(matched?.repoPath ?? entry.checkoutPath, entry.cwd),
+        workspaceName: findWorkspaceName(workspaces, [matched?.info?.mainWorktreePath, matched?.repoPath, entry.checkoutPath]),
         updatedAt: entry.updatedAt,
       })
     }

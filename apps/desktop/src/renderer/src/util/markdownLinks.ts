@@ -15,12 +15,21 @@ const WINDOWS_DRIVE_PATH = /^[a-z]:[\\/]/i
 export type MarkdownLinkTarget =
   | { kind: 'external'; url: string }
   | { kind: 'file-url'; url: string; localPath: string }
-  | { kind: 'repo-file'; file: string; absolutePath: string }
+  | {
+      kind: 'repo-file'
+      file: string
+      absolutePath: string
+      /** Optional repository-root fallback when `file` was resolved against a session subfolder `cwd`. */
+      fallbackFile?: string
+      fallbackAbsolutePath?: string
+    }
 
 export interface OpenMarkdownLinkHandlers {
   openExternal: (url: string) => Promise<void>
   openPath: (localPath: string) => Promise<void>
   onOpenFile: (file: string) => void | Promise<void>
+  /** Check whether an absolute file path exists on disk (used for cwd-first then repo-root link resolution). */
+  fileExists?: (absolutePath: string) => Promise<boolean>
   onError: (title: string, cause: unknown) => void
 }
 
@@ -124,11 +133,16 @@ export function markdownUrlTransform(value: string, key?: string): string {
  * Resolve a Markdown link `href` into a typed target: an external `http(s)` URL, a local
  * `file://` URL with its decoded filesystem path, a repository-relative file,
  * or `null` if empty, fragment-only, invalid, or using an unsafe/unsupported scheme.
+ *
+ * When `options.baseDir` is provided (for example, a folder-scoped Agent Chat session),
+ * relative links resolve against `baseDir` first and carry an optional repository-root
+ * fallback when `options.fallbackToRepoRoot` is enabled.
  */
 export function resolveMarkdownLink(
   href: string | undefined,
   file: string,
   repoPath: string,
+  options?: { baseDir?: string; fallbackToRepoRoot?: boolean },
 ): MarkdownLinkTarget | null {
   if (!href) return null
   const trimmed = href.trim()
@@ -148,15 +162,27 @@ export function resolveMarkdownLink(
 
   const clean = trimmed.split(/[?#]/)[0]
   if (clean === '') return null
-  const folder = dirName(file)
+  const rooted = clean.startsWith('/') || clean.startsWith('\\')
+  const baseDir = options?.baseDir ? normalisePath(options.baseDir) : ''
+  const folder = baseDir || dirName(file)
   const inside = normalisePath(
-    clean.startsWith('/') || clean.startsWith('\\') ? clean.slice(1) : folder === '' ? clean : joinPath(folder, clean),
+    rooted ? clean.slice(1) : folder === '' ? clean : joinPath(folder, clean),
   )
   if (inside === '') return null
+  let fallbackFile: string | undefined
+  let fallbackAbsolutePath: string | undefined
+  if (!rooted && baseDir && options?.fallbackToRepoRoot) {
+    const rootCandidate = normalisePath(clean)
+    if (rootCandidate && rootCandidate !== '..' && !rootCandidate.startsWith('../') && rootCandidate !== inside) {
+      fallbackFile = rootCandidate
+      fallbackAbsolutePath = repoPath ? joinPath(repoPath, rootCandidate) : rootCandidate
+    }
+  }
   return {
     kind: 'repo-file',
     file: inside,
     absolutePath: repoPath ? joinPath(repoPath, inside) : inside,
+    ...(fallbackFile ? { fallbackFile, fallbackAbsolutePath } : {}),
   }
 }
 
@@ -168,6 +194,7 @@ export function resolveMarkdownImage(
   src: string | undefined,
   file: string,
   repoPath: string,
+  options?: { baseDir?: string },
 ): { url: string; local: boolean } | null {
   if (!src) return null
   const trimmed = src.trim()
@@ -177,7 +204,8 @@ export function resolveMarkdownImage(
   }
   const clean = trimmed.split(/[?#]/)[0]
   if (clean === '') return null
-  const folder = dirName(file)
+  const baseDir = options?.baseDir ? normalisePath(options.baseDir) : ''
+  const folder = baseDir || dirName(file)
   const inside = normalisePath(
     clean.startsWith('/') || clean.startsWith('\\') ? clean.slice(1) : folder === '' ? clean : joinPath(folder, clean),
   )
@@ -196,7 +224,15 @@ export async function openMarkdownLink(
     } else if (target.kind === 'file-url') {
       await handlers.openPath(target.localPath)
     } else {
-      await handlers.onOpenFile(target.file)
+      let fileToOpen = target.file
+      if (target.fallbackFile && target.fallbackAbsolutePath && handlers.fileExists) {
+        const primaryExists = await handlers.fileExists(target.absolutePath).catch(() => false)
+        if (!primaryExists) {
+          const fallbackExists = await handlers.fileExists(target.fallbackAbsolutePath).catch(() => false)
+          if (fallbackExists) fileToOpen = target.fallbackFile
+        }
+      }
+      await handlers.onOpenFile(fileToOpen)
     }
   } catch (cause) {
     const title = target.kind === 'external' ? 'Could not open link' : 'Could not open file'

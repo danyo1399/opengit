@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   CircleHelp,
+  Folder,
   GitBranch,
   GitFork,
   ListFilter,
@@ -20,6 +21,7 @@ import { cx } from '@renderer/util/cx'
 import {
   filterChatSessions,
   formatSessionRelativeTime,
+  sessionRelativeFolder,
   type AgentSessionSummary,
   type ChatSessionFilter,
 } from '@shared/agentChat'
@@ -260,6 +262,7 @@ export function ChatSessionsList({
             const isActive = item.id === activeSessionId
             const isEditing = editingId === item.id
             const isDetached = Boolean(item.detached)
+            const relativeFolder = sessionRelativeFolder(item)
             return (
               <div
                 key={item.id}
@@ -334,6 +337,17 @@ export function ChatSessionsList({
                     {item.model?.name && <span className="og-chat__session-model">{item.model.name}</span>}
                     {item.model?.name && <span aria-hidden>·</span>}
                     <span>{formatSessionRelativeTime(item.updatedAt, now)}</span>
+                    {relativeFolder && (
+                      <span
+                        className="og-chat__session-folder"
+                        data-testid="chat-session-folder"
+                        data-folder={relativeFolder}
+                        data-tip={`Folder: ${relativeFolder}\n${item.cwd}`}
+                      >
+                        <Folder className="og-chat__session-folder-icon" aria-hidden />
+                        <span className="og-chat__session-folder-name">{relativeFolder}</span>
+                      </span>
+                    )}
                     {item.detached?.branch && (
                       <span
                         className="og-chat__session-origin"
@@ -342,6 +356,16 @@ export function ChatSessionsList({
                       >
                         <GitBranch className="og-chat__session-origin-icon" aria-hidden />
                         <span className="og-chat__session-origin-name">{item.detached.branch}</span>
+                      </span>
+                    )}
+                    {item.detached?.folder && (
+                      <span
+                        className="og-chat__session-folder og-chat__session-folder--detached"
+                        data-testid="chat-session-origin-folder"
+                        data-tip={`Original folder: ${item.detached.folder}\n${item.detached.cwd}`}
+                      >
+                        <Folder className="og-chat__session-folder-icon" aria-hidden />
+                        <span className="og-chat__session-folder-name">{item.detached.folder}</span>
                       </span>
                     )}
                     {isDetached ? (

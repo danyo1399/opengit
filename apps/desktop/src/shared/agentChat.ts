@@ -873,14 +873,95 @@ export const MODEL_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'ima
 
 /** Origin recorded when a session is relocated from a removed worktree to the main checkout. */
 export interface DetachedSessionOrigin {
-  /** Original checkout path of the removed worktree. */
+  /** Original execution directory of the removed worktree (or subfolder inside it). */
   cwd: string
+  /** Original owning checkout path of the removed worktree when the session ran in a subfolder. */
+  checkoutPath?: string
+  /** Original repository-relative folder inside the removed worktree when the session was folder-scoped. */
+  folder?: string
   /** Branch checked out in the removed worktree when it was removed, if known. */
   branch?: string
   /** Folder/display name of the removed worktree, if known. */
   worktreeName?: string
   /** Epoch ms when the session was detached. */
   detachedAt: number
+}
+
+/** Present when a folder-based session's directory is missing or no longer valid, rendering it read-only. */
+export interface UnavailableFolderInfo {
+  /** Recorded execution directory path that is missing or invalid. */
+  cwd: string
+  /** Repository-relative folder path, when derivable from checkout ownership. */
+  folder?: string
+  /** Human-readable explanation of why the folder cannot be used. */
+  reason: string
+}
+
+function normalizePosixPath(raw: string): string {
+  const cleaned = raw.replace(/\\/g, '/').replace(/\/+$/, '')
+  return cleaned || '/'
+}
+
+function comparePathForPrefix(raw: string): string {
+  const norm = normalizePosixPath(raw)
+  return /^[a-zA-Z]:/.test(norm) ? norm.toLowerCase() : norm
+}
+
+/** Owning checkout root for a chat session (defaults to `cwd` for legacy records). */
+export function sessionCheckoutPath(session: { cwd: string; checkoutPath?: string }): string {
+  return session.checkoutPath?.trim() || session.cwd
+}
+
+/**
+ * Repository-relative POSIX folder path for a folder-scoped session, or `null`
+ * when the session runs at its owning checkout root.
+ */
+export function sessionRelativeFolder(session: { cwd: string; checkoutPath?: string }): string | null {
+  const rawCheckout = sessionCheckoutPath(session)
+  const normCwd = normalizePosixPath(session.cwd)
+  const normCheckout = normalizePosixPath(rawCheckout)
+  const cmpCwd = comparePathForPrefix(session.cwd)
+  const cmpCheckout = comparePathForPrefix(rawCheckout)
+  if (cmpCwd === cmpCheckout) return null
+  if (cmpCheckout === '/') {
+    return normCwd.startsWith('/') ? normCwd.slice(1) || null : null
+  }
+  if (!cmpCwd.startsWith(`${cmpCheckout}/`)) return null
+  const rel = normCwd.slice(normCheckout.length + 1)
+  return rel || null
+}
+
+/** True when a session's execution `cwd` differs from its owning `checkoutPath`. */
+export function isFolderSession(session: { cwd: string; checkoutPath?: string }): boolean {
+  return comparePathForPrefix(session.cwd) !== comparePathForPrefix(sessionCheckoutPath(session))
+}
+
+/** Lexically validate a repository-relative folder path for starting a folder-scoped Agent Chat. */
+export function validateChatFolderRelativePath(
+  folderPath: string,
+): { ok: true; relative: string } | { ok: false; error: string } {
+  if (!folderPath || folderPath.includes('\0')) {
+    return { ok: false, error: 'Invalid folder path.' }
+  }
+  const trimmed = folderPath.trim()
+  if (!trimmed) {
+    return { ok: false, error: 'Choose a folder inside the repository.' }
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/.test(trimmed)) {
+    return { ok: false, error: `Folder "${folderPath}" is outside the repository.` }
+  }
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!normalized) {
+    return { ok: false, error: 'Choose a folder inside the repository.' }
+  }
+  const segments = normalized.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+    return { ok: false, error: `Invalid folder path "${folderPath}".` }
+  }
+  if (segments.some((seg) => seg.toLowerCase() === '.git')) {
+    return { ok: false, error: 'Cannot start an agent chat in the .git directory.' }
+  }
+  return { ok: true, relative: normalized }
 }
 
 /** Checkout context shown in the Agent Chat header chip. */
@@ -893,17 +974,23 @@ export interface ChatCheckoutContext {
   kindLabel: 'main checkout' | 'worktree'
   /** Full filesystem path of the checkout. */
   path: string
-  /** Tooltip detailing the checkout kind, branch, and full path. */
+  /** Repository-relative folder when the active draft/session runs in a subfolder. */
+  folder?: string
+  /** Full filesystem path of the active execution directory when folder-scoped. */
+  cwd?: string
+  /** Tooltip detailing the checkout kind, branch, optional folder, and full path. */
   tooltip: string
 }
 
-/** Describe the active checkout for the Agent Chat header context chip. */
+/** Describe the active checkout (and optional subfolder) for the Agent Chat header context chip. */
 export function describeChatCheckout(params: {
   path: string
   isLinkedWorktree: boolean
   head?: { type: 'branch'; name: string } | { type: 'unborn'; name: string } | { type: 'detached'; sha: string } | null
   worktreeBranch?: string
   worktreeSha?: string
+  folder?: string | null
+  folderPath?: string | null
 }): ChatCheckoutContext {
   const kind: 'main' | 'worktree' = params.isLinkedWorktree ? 'worktree' : 'main'
   const kindLabel: 'main checkout' | 'worktree' = params.isLinkedWorktree ? 'worktree' : 'main checkout'
@@ -920,6 +1007,19 @@ export function describeChatCheckout(params: {
     branchLabel = params.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || params.path
   }
   const kindTitle = params.isLinkedWorktree ? 'Linked worktree' : 'Main checkout'
+  const cleanFolder = params.folder ? normalizeFolderPath(params.folder) : ''
+  if (cleanFolder) {
+    const absFolder = params.folderPath?.trim() || `${params.path.replace(/[\\/]+$/, '')}/${cleanFolder}`
+    return {
+      branchLabel,
+      kind,
+      kindLabel,
+      path: params.path,
+      folder: cleanFolder,
+      cwd: absFolder,
+      tooltip: `${kindTitle} · ${branchLabel} · ${cleanFolder}\n${absFolder}\nCheckout: ${params.path}`,
+    }
+  }
   return {
     branchLabel,
     kind,
@@ -933,6 +1033,8 @@ export function describeChatCheckout(params: {
 export interface AgentSessionSummary {
   id: string
   cwd: string
+  /** Owning repository/worktree root (defaults to `cwd` for legacy records). */
+  checkoutPath?: string
   title: string
   titleManual: boolean
   createdAt: number
@@ -950,6 +1052,8 @@ export interface AgentSessionSummary {
 /** Listed sessions and available models for a checkout. */
 export interface AgentSessionListInfo {
   cwd: string
+  /** Owning repository/worktree root for this session list (defaults to `cwd`). */
+  checkoutPath?: string
   sessions: AgentSessionSummary[]
   defaultModel: AgentModelInfo | null
   models: AgentModelInfo[]
@@ -959,6 +1063,8 @@ export interface AgentSessionListInfo {
 export interface AgentSessionInfo {
   id: string
   cwd: string
+  /** Owning repository/worktree root (defaults to `cwd` for legacy records). */
+  checkoutPath?: string
   title: string
   titleManual: boolean
   createdAt: number
@@ -971,6 +1077,8 @@ export interface AgentSessionInfo {
   models: AgentModelInfo[]
   /** Present when this session was preserved from a removed worktree and is read-only. */
   detached?: DetachedSessionOrigin
+  /** Present when a folder-based session's directory is missing or no longer valid, rendering it read-only. */
+  unavailableFolder?: UnavailableFolderInfo
 }
 
 /** True when any transcript item is waiting for the user to approve a tool call. */
@@ -1120,9 +1228,12 @@ export function filterChatSessions(
     if (filter === 'active' && session.archived) return false
     if (filter === 'archived' && !session.archived) return false
     if (!q) return true
+    const folder = sessionRelativeFolder(session)
     return (
       session.title.toLowerCase().includes(q) ||
       (session.model?.name.toLowerCase().includes(q) ?? false) ||
+      (folder?.toLowerCase().includes(q) ?? false) ||
+      (session.detached?.folder?.toLowerCase().includes(q) ?? false) ||
       (session.detached?.branch?.toLowerCase().includes(q) ?? false) ||
       (session.detached?.worktreeName?.toLowerCase().includes(q) ?? false)
     )

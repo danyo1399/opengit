@@ -2487,7 +2487,10 @@ export function createCliAgentRuntime(deps: CliAgentRuntimeDeps): CliAgentRuntim
       const seenChatIds = new Set<string>()
       for (const chat of runningChats) {
         if (!chat.busy || seenChatIds.has(chat.id)) continue
-        if (isSameOrSubpathCanonical(chat.cwd, targetPath)) {
+        if (
+          isSameOrSubpathCanonical(chat.checkoutPath ?? chat.cwd, targetPath) ||
+          isSameOrSubpathCanonical(chat.cwd, targetPath)
+        ) {
           seenChatIds.add(chat.id)
           runningAgentChats++
         }
