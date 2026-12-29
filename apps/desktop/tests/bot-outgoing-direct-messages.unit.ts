@@ -92,7 +92,6 @@ function createFakeBotBackend(options: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (
@@ -104,7 +103,7 @@ function createFakeBotBackend(options: {
     isContinuation: boolean
   }) => Promise<AgentBeforeSettleOutcome | void> | AgentBeforeSettleOutcome | void
 }) {
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string; isContinuation?: boolean }> = []
+  const promptCalls: Array<{ sessionId: string; message: string; isContinuation?: boolean }> = []
   let activeToolCallSeq = 0
 
   const backend: AiBackend = {
@@ -130,7 +129,6 @@ function createFakeBotBackend(options: {
     shutdown() {},
     async createChatSession(sessionOptions) {
       const sessionId = sessionOptions.sessionId ?? 'session'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
       const emit = (event: AgentChatSessionEvent) => {
@@ -193,13 +191,12 @@ function createFakeBotBackend(options: {
           let isContinuation = false
           try {
             while (true) {
-              promptCalls.push({ sessionId, message: currentMessage, personaPrompt: currentPersona, isContinuation })
+              promptCalls.push({ sessionId, message: currentMessage, isContinuation })
               let stepOutcome: AgentBeforeSettleOutcome = 'completed'
               if (options.onPrompt) {
                 const res = await options.onPrompt({
                   sessionId,
                   message: currentMessage,
-                  personaPrompt: currentPersona,
                   sessionOptions,
                   emit,
                   callTool,
@@ -238,9 +235,6 @@ function createFakeBotBackend(options: {
         async syncModel() {},
         setReasoningEffort(effort) {
           return effort
-        },
-        setPersonaPrompt(prompt) {
-          currentPersona = prompt ?? ''
         },
         async compact() {
           emit({ type: 'notice', tone: 'info', text: 'Compacted conversation.' })

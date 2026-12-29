@@ -605,7 +605,6 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
             setReasoningEffort(e) {
               return e
             },
-            setPersonaPrompt() {},
             setContextFiles() {},
             setReadOnly() {},
             async reloadExtensions() {},

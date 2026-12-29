@@ -1179,7 +1179,6 @@ export interface CreateCliBotSessionHandleOptions {
   initialModel: string | null
   initialReasoningEffort: string | null
   initialConversationId: string | null
-  initialPersonaPrompt?: string
   /** Local SQLite-derived context stats for CLI compaction eligibility (never calls a provider). */
   getLocalContextStats?: () => AgentSessionContextStats
   /** Injectable hidden PTY factory for tests; defaults to `createHiddenPtySession`. */
@@ -1272,7 +1271,6 @@ export async function createCliBotSessionHandle(
   let pendingConfigRestart = false
 
   let conversationId: string | null = options.initialConversationId?.trim() || null
-  let personaPrompt = options.initialPersonaPrompt?.trim() || ''
   let currentModel: AgentModelInfo | null = buildSyntheticCliModelInfo(
     options.harnessId,
     cliModel,
@@ -2930,12 +2928,6 @@ export async function createCliBotSessionHandle(
     }
   }
 
-  function composeTurnPrompt(message: string): string {
-    const guidance = personaPrompt.trim()
-    if (!guidance) return message
-    return `[Bot turn instructions]\n${guidance}\n\n${message}`
-  }
-
   async function runSingleInteractiveTurn(promptText: string): Promise<{
     aborted: boolean
     error: string | null
@@ -3318,7 +3310,7 @@ export async function createCliBotSessionHandle(
       let finalError: string | null = null
 
       try {
-        let nextPrompt = composeTurnPrompt(message)
+        let nextPrompt = message
         // Bounded loop for direct response-obligation reminders via `beforeSettle` (FR-10),
         // sent on the SAME persistent interactive process!
         for (let attempt = 0; attempt < 8; attempt++) {
@@ -3500,9 +3492,6 @@ export async function createCliBotSessionHandle(
       if (!streaming && !compacting && !manualControlActive && !disposed) {
         setStatus(avail.available ? 'idle' : 'error')
       }
-    },
-    setPersonaPrompt(prompt: string): void {
-      personaPrompt = prompt.trim()
     },
     setContextFiles(): void {
       // Antigravity reads `<botHome>/AGENTS.md` automatically on each turn from `cwd = homeDir`.

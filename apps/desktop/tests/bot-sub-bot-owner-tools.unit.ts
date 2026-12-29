@@ -106,7 +106,6 @@ function createFakeBotBackend(options: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<FakeToolResult>
@@ -211,7 +210,6 @@ function createFakeBotBackend(options: {
               await options.onPrompt({
                 sessionId,
                 message,
-                personaPrompt: sessionOptions.personaPrompt ?? '',
                 sessionOptions,
                 emit,
                 callTool,

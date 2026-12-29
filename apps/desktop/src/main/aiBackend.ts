@@ -280,8 +280,6 @@ export interface AgentChatSessionHandle {
   syncShellTool?(shellTool: AiWindowsShellTool): void
   /** Toggle read-only mode on a live session so active tools and system instructions update for subsequent turns. */
   setReadOnly?(readOnly: boolean): void
-  /** Update an explicit persona prompt section injected into the session's system prompt for subsequent turns. */
-  setPersonaPrompt?(prompt: string): void
   /** Update explicit context file paths reloaded before subsequent turns. */
   setContextFiles?(paths: string[]): void
   /** Reload session extensions (e.g. after MCP config, assignment, or OAuth changes). Requires an idle session. */
@@ -305,8 +303,6 @@ export interface CreateChatSessionOptions {
   beforeSettle?: AgentBeforeSettleHook
   /** Optional custom instructions appended to the chat agent's default system prompt. */
   appendSystemPrompt?: string
-  /** Optional explicit persona prompt injected into the session's system prompt (used by Bots). */
-  personaPrompt?: string
   /** When false, omits opengit's repository-specific read-only `git` tool. Defaults to true. */
   includeGitTool?: boolean
   /** When true, skips project context file (`AGENTS.md`) auto-discovery in `cwd`. */

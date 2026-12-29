@@ -34,7 +34,8 @@ import { createEventBus } from '../src/main/events'
 import type { AgentModelInfo } from '../src/shared/agentChat'
 import {
   BOT_STALE_SKILL_NOTICE_MAX_ITEMS,
-  renderBotPersonaPrompt,
+  formatTurnInstructionsBlock,
+  renderBotTurnInstructions,
   renderStaleSkillNoticesSection,
   type BotCompactionResult,
   type BotStaleSkillNotice,
@@ -115,7 +116,6 @@ interface RecordedPiTurn {
   botId: string
   turnNumber: number
   message: string
-  personaPrompt: string
 }
 
 function createFakePiBackend(options?: {
@@ -123,7 +123,6 @@ function createFakePiBackend(options?: {
     sessionId: string
     turnNumber: number
     message: string
-    personaPrompt: string
     emit: (ev: AgentChatSessionEvent) => void
     executeTool: (name: string, args: Record<string, unknown>) => Promise<{ text: string; details?: unknown; isError?: boolean }>
     recordTrace: () => void
@@ -135,7 +134,7 @@ function createFakePiBackend(options?: {
   }) => Promise<BotCompactionResult>
 }) {
   const turns: RecordedPiTurn[] = []
-  const initialPersonaPrompts = new Map<string, string>()
+  const steerMessages: Array<{ botId: string; message: string }> = []
   const sessionEmitters = new Map<string, (ev: AgentChatSessionEvent) => void>()
   const sessionToolExecutors = new Map<
     string,
@@ -166,14 +165,13 @@ function createFakePiBackend(options?: {
     },
     async createChatSession(createOpts: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
       const sessionId = createOpts.sessionId ?? 'session'
-      let personaPrompt = (createOpts.personaPrompt ?? '').trim()
-      initialPersonaPrompts.set(sessionId, personaPrompt)
       const listeners = new Set<(ev: AgentChatSessionEvent) => void>()
       let streaming = false
       let compacting = false
       let disposed = false
       let hasHistory = false
       let alreadyCompacted = false
+      let lastMessage = ''
 
       const emit = (ev: AgentChatSessionEvent) => {
         for (const fn of [...listeners]) fn(ev)
@@ -194,7 +192,6 @@ function createFakePiBackend(options?: {
 
       const recordTrace = () => {
         if (!createOpts.traceSink) return
-        const system = personaPrompt ? `<bot_persona>\n${personaPrompt}\n</bot_persona>` : 'base-system'
         const nowMs = Date.now()
         createOpts.traceSink.recordExchange({
           source: 'chat',
@@ -207,11 +204,9 @@ function createFakePiBackend(options?: {
           status: 'ok',
           httpStatuses: [{ attempt: 1, status: 200, at: nowMs }],
           canonicalContext: {
-            systemPrompt: system,
-            systemPromptSections: personaPrompt
-              ? { bot_persona: `<bot_persona>\n${personaPrompt}\n</bot_persona>` }
-              : {},
-            messages: [],
+            systemPrompt: 'base-system',
+            systemPromptSections: {},
+            messages: [{ role: 'user', content: lastMessage }],
             tools: [],
           },
           providerPayload: null,
@@ -255,6 +250,7 @@ function createFakePiBackend(options?: {
           streaming = true
           hasHistory = true
           alreadyCompacted = false
+          lastMessage = message
           const turnNumber = (sessionTurnCounters.get(sessionId) ?? 0) + 1
           sessionTurnCounters.set(sessionId, turnNumber)
           const emitWithStreamingSync = (ev: AgentChatSessionEvent) => {
@@ -268,7 +264,6 @@ function createFakePiBackend(options?: {
                 sessionId,
                 turnNumber,
                 message,
-                personaPrompt,
                 emit: emitWithStreamingSync,
                 executeTool,
                 recordTrace,
@@ -281,10 +276,11 @@ function createFakePiBackend(options?: {
             }
           } finally {
             streaming = false
-            turns.push({ botId: sessionId, turnNumber, message, personaPrompt })
+            turns.push({ botId: sessionId, turnNumber, message })
           }
         },
-        async steer(_message: string) {
+        async steer(message: string) {
+          steerMessages.push({ botId: sessionId, message })
           emit({ type: 'steer_delivered' })
         },
         clearQueue() {},
@@ -316,9 +312,6 @@ function createFakePiBackend(options?: {
           return level
         },
         setReadOnly() {},
-        setPersonaPrompt(nextPrompt: string) {
-          personaPrompt = nextPrompt.trim()
-        },
         setContextFiles() {},
         dispose() {
           disposed = true
@@ -331,7 +324,7 @@ function createFakePiBackend(options?: {
   return {
     backend,
     turns,
-    initialPersonaPrompts,
+    steerMessages,
     sessionEmitters,
     sessionToolExecutors,
   }
@@ -471,7 +464,7 @@ describe('bots.sqlite migration v28 -> v29 (bot_loaded_skills)', () => {
   })
 })
 
-describe('computeSkillFingerprint and renderBotPersonaPrompt stale-skill notices', () => {
+describe('computeSkillFingerprint and renderBotTurnInstructions stale-skill notices', () => {
   it('computes deterministic order-independent fingerprints covering name, description, content, and attachment/script manifests', () => {
     const base = computeSkillFingerprint({
       source: 'external',
@@ -559,7 +552,7 @@ describe('computeSkillFingerprint and renderBotPersonaPrompt stale-skill notices
       },
     ]
 
-    const rendered = renderBotPersonaPrompt({
+    const rendered = renderBotTurnInstructions({
       activeBotOrigin: {
         botId: 'peer-bot',
         botName: 'Peer',
@@ -577,8 +570,14 @@ describe('computeSkillFingerprint and renderBotPersonaPrompt stale-skill notices
     expect(rendered).not.toContain('/Users/')
     expect(rendered).not.toContain('SKILL.md')
 
+    // Wrapped block uses explicit <turn-instructions> tags and neutralizes closing tags.
+    expect(formatTurnInstructionsBlock(rendered)).toMatch(/^<turn-instructions>\n[\s\S]+\n<\/turn-instructions>$/)
+    expect(formatTurnInstructionsBlock('a </turn-instructions> b')).toBe(
+      '<turn-instructions>\na &lt;/turn-instructions&gt; b\n</turn-instructions>',
+    )
+
     // Routine obligation coexistence.
-    const routineRendered = renderBotPersonaPrompt({
+    const routineRendered = renderBotTurnInstructions({
       activeSystemOrigin: { source: 'routine', label: 'Daily check' },
       staleSkillNotices: [notices[0]],
     })
@@ -602,7 +601,7 @@ describe('computeSkillFingerprint and renderBotPersonaPrompt stale-skill notices
 })
 
 describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn refresh, and zero side effects', () => {
-  it('delivers coalesced notices in Pi bot_persona & AI Request Inspector, acks once per hash, retries on failure/abort, and avoids wakes/metrics/transcript rows', async () => {
+  it('delivers coalesced notices in Pi <turn-instructions> user-message block & AI Request Inspector without mutating system prompt, acks once per hash, retries on failure/abort, and avoids wakes/metrics/transcript rows', async () => {
     let turnBehavior: 'normal' | 'reject' | 'model-error' | 'abort' | 'mid-turn-refresh' = 'normal'
     let refreshHandle = ''
 
@@ -642,11 +641,11 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     })
     await env.bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'include')
 
-    // Turn 1: initial turn without loaded skills -> no bot_persona stale notice; session init also had empty personaPrompt.
+    // Turn 1: initial turn without loaded skills -> no <turn-instructions> stale notice.
     await env.bots.prompt(bot.id, 'Hello')
     await waitFor(() => fakePi.turns.length === 1)
-    expect(fakePi.initialPersonaPrompts.get(bot.id)).toBe('')
-    expect(fakePi.turns[0].personaPrompt).toBe('')
+    expect(fakePi.turns[0].message).toBe('Hello')
+    expect(fakePi.turns[0].message).not.toContain('<turn-instructions>')
 
     // Bot calls get_skill for self to load the library skill.
     const execTool = fakePi.sessionToolExecutors.get(bot.id)!
@@ -697,8 +696,9 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     turnBehavior = 'reject'
     await env.bots.prompt(bot.id, 'Run deploy (fail 1)')
     await waitFor(() => fakePi.turns.length === 2 && db.listMessages(bot.id).some((m) => m.kind === 'notice'))
-    expect(fakePi.turns[1].personaPrompt).toContain('Skill "release-v1" (now "release-v2", library:')
-    expect(fakePi.turns[1].personaPrompt).not.toContain('SUPER_SECRET_BODY_VALUE')
+    expect(fakePi.turns[1].message).toContain('<turn-instructions>')
+    expect(fakePi.turns[1].message).toContain('Skill "release-v1" (now "release-v2", library:')
+    expect(fakePi.turns[1].message).not.toContain('SUPER_SECRET_BODY_VALUE')
     expect(db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash).toBeNull()
 
     // Turn 3: model error (message_end with error) -> retried, still NOT committed!
@@ -706,7 +706,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.prompt(bot.id, 'Run deploy (fail 2)')
     await waitFor(() => fakePi.turns.length === 3)
     await new Promise((r) => setTimeout(r, 50))
-    expect(fakePi.turns[2].personaPrompt).toContain('Skill "release-v1" (now "release-v2"')
+    expect(fakePi.turns[2].message).toContain('Skill "release-v1" (now "release-v2"')
     expect(db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash).toBeNull()
 
     // Turn 4: aborted turn -> retried, still NOT committed!
@@ -714,17 +714,18 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.prompt(bot.id, 'Run deploy (aborted)')
     await waitFor(() => fakePi.turns.length === 4)
     await new Promise((r) => setTimeout(r, 50))
-    expect(fakePi.turns[3].personaPrompt).toContain('Skill "release-v1" (now "release-v2"')
+    expect(fakePi.turns[3].message).toContain('Skill "release-v1" (now "release-v2"')
     expect(db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash).toBeNull()
 
-    // Turn 5: succeeds -> notice delivered in bot_persona AND captured by AI Request Inspector, then committed!
+    // Turn 5: succeeds -> notice delivered in <turn-instructions> AND captured by AI Request Inspector, then committed!
     turnBehavior = 'normal'
     await env.bots.prompt(bot.id, 'Run deploy (succeeds)')
     await waitFor(() => db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash !== null)
-    expect(fakePi.turns[4].personaPrompt).toContain('Skill "release-v1" (now "release-v2"')
-    expect(fakePi.turns[4].personaPrompt).toContain('Informational only')
+    expect(fakePi.turns[4].message).toContain('<turn-instructions>')
+    expect(fakePi.turns[4].message).toContain('Skill "release-v1" (now "release-v2"')
+    expect(fakePi.turns[4].message).toContain('Informational only')
 
-    // Verify AI Request Inspector captured bot_persona section with the stale skill notice!
+    // Verify AI Request Inspector captured the user message with the stale skill notice!
     const exchanges = db.listAiExchangeSummaries({ botId: bot.id })
     expect(exchanges.length).toBeGreaterThan(0)
     const latestExchange = db.getAiExchange(exchanges[0].id)
@@ -743,7 +744,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     // Turn 6: no further edits -> NO duplicate notice!
     await env.bots.prompt(bot.id, 'Follow-up')
     await waitFor(() => fakePi.turns.length === 6)
-    expect(fakePi.turns[5].personaPrompt).toBe('')
+    expect(fakePi.turns[5].message).toBe('Follow-up')
 
     // Attachment-only edit on library skill changes fingerprint -> triggers notice again!
     const attFile = path.join(env.dataDir, 'helper.sh')
@@ -761,7 +762,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     refreshHandle = formatSkillHandle('library', lib.skill.id)
     await env.bots.prompt(bot.id, 'Refresh mid-turn')
     await waitFor(() => fakePi.turns.length === 7 && db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash === null)
-    expect(fakePi.turns[6].personaPrompt).toContain('Skill "release-v1" (now "release-v2"')
+    expect(fakePi.turns[6].message).toContain('Skill "release-v1" (now "release-v2"')
     // Wait for settle to ensure commitPendingSkillNotices did NOT re-set notified_hash after mid-turn get_skill.
     await new Promise((r) => setTimeout(r, 60))
     const afterRefresh = db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))!
@@ -772,7 +773,7 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     turnBehavior = 'normal'
     await env.bots.prompt(bot.id, 'After mid-turn refresh')
     await waitFor(() => fakePi.turns.length === 8)
-    expect(fakePi.turns[7].personaPrompt).toBe('')
+    expect(fakePi.turns[7].message).toBe('After mid-turn refresh')
 
     // Exclude library skill -> unavailable notice; failed turn retries, successful turn deletes load row!
     await env.bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'exclude')
@@ -780,14 +781,14 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.prompt(bot.id, 'Excluded aborted')
     await waitFor(() => fakePi.turns.length === 9)
     await new Promise((r) => setTimeout(r, 50))
-    expect(fakePi.turns[8].personaPrompt).toContain('is no longer available to you (no longer included)')
+    expect(fakePi.turns[8].message).toContain('is no longer available to you (no longer included)')
     // Row still exists after aborted turn!
     expect(db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))).not.toBeNull()
 
     turnBehavior = 'normal'
     await env.bots.prompt(bot.id, 'Excluded delivered')
     await waitFor(() => db.getLoadedSkill(bot.id, 'library', String(lib.skill.id)) === null)
-    expect(fakePi.turns[9].personaPrompt).toContain('is no longer available to you (no longer included)')
+    expect(fakePi.turns[9].message).toContain('is no longer available to you (no longer included)')
 
     // Turn 11: re-include the library skill (even after another edit) -> NO bogus stale notice because row was deleted!
     await env.bots.saveLibrarySkill({
@@ -799,12 +800,11 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     await env.bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(lib.skill.id) }, 'include')
     await env.bots.prompt(bot.id, 'After re-include')
     await waitFor(() => fakePi.turns.length === 11)
-    expect(fakePi.turns[10].personaPrompt).toBe('')
+    expect(fakePi.turns[10].message).toBe('After re-include')
   })
 
   it('does not attach stale notices on steer delivery and picks them up on the next turn boundary', async () => {
     let releaseFirstTurn: (() => void) | null = null
-    const personaUpdates: string[] = []
     const fakePi = createFakePiBackend({
       async onPrompt(ctx) {
         if (ctx.turnNumber === 1) {
@@ -817,16 +817,6 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
         ctx.emit({ type: 'settled', aborted: false })
       },
     })
-    const origCreate = fakePi.backend.createChatSession.bind(fakePi.backend)
-    fakePi.backend.createChatSession = async (opts) => {
-      const h = await origCreate(opts)
-      const origSet = h.setPersonaPrompt?.bind(h)
-      h.setPersonaPrompt = (next) => {
-        personaUpdates.push(next)
-        origSet?.(next)
-      }
-      return h
-    }
 
     const env = await createBotsEnv({ backend: fakePi.backend })
     const bot = await env.bots.create({ name: 'Busy Bot', about: 'Tests steering' })
@@ -863,20 +853,19 @@ describe('Pi backend passive stale-skill notices, deferred ack/retry, mid-turn r
     const openState = await env.bots.open(bot.id)
     const queuedItem = openState.transcript.queued?.[0]
     expect(queuedItem).toBeDefined()
-    const beforeSteerUpdates = personaUpdates.length
     await env.bots.steerQueued(bot.id, queuedItem!.id)
     await new Promise((r) => setTimeout(r, 40))
-    const steerUpdates = personaUpdates.slice(beforeSteerUpdates)
-    for (const p of steerUpdates) {
-      expect(p).not.toContain('Stale loaded skills')
-    }
+    expect(fakePi.steerMessages).toHaveLength(1)
+    expect(fakePi.steerMessages[0].message).toBe('Steer note')
+    expect(fakePi.steerMessages[0].message).not.toContain('Stale loaded skills')
 
     // Finish turn 1, then send turn 2 -> turn 2 picks up the stale notice cleanly!
     releaseFirstTurn!()
     await waitFor(async () => (await env.bots.list()).bots.find((b) => b.id === bot.id)?.busy === false)
     await env.bots.prompt(bot.id, 'Next turn 2')
     await waitFor(() => fakePi.turns.length === 2)
-    expect(fakePi.turns[1].personaPrompt).toContain('Skill "ops-guide"')
+    expect(fakePi.turns[1].message).toContain('<turn-instructions>')
+    expect(fakePi.turns[1].message).toContain('Skill "ops-guide"')
   })
 })
 
@@ -936,7 +925,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after self add_skill')
     await waitFor(() => fakePi.turns.length === 3)
-    expect(fakePi.turns[2].personaPrompt).toBe('')
+    expect(fakePi.turns[2].message).toBe('Turn after self add_skill')
 
     // Owner edits child's local skill via add_skill(botId=child.id) -> leaves child's load row untouched -> child notified!
     const ownerUpdate = await ownerExec('add_skill', {
@@ -950,7 +939,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after owner edit')
     await waitFor(() => fakePi.turns.length === 4)
-    expect(fakePi.turns[3].personaPrompt).toContain(`Skill "worker-sop" (local:${skillId}) changed since you loaded it`)
+    expect(fakePi.turns[3].message).toContain(`Skill "worker-sop" (local:${skillId}) changed since you loaded it`)
 
     // Owner deletes child's local skill via remove_skill(botId=child.id) -> leaves child's load row -> unavailable notice!
     const ownerRemove = await ownerExec('remove_skill', { botId: child.id, id: skillId })
@@ -959,7 +948,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after owner remove')
     await waitFor(() => fakePi.turns.length === 5 && db.getLoadedSkill(child.id, 'local', String(skillId)) === null)
-    expect(fakePi.turns[4].personaPrompt).toContain(`Skill "worker-sop" (local:${skillId}) is no longer available to you (removed)`)
+    expect(fakePi.turns[4].message).toContain(`Skill "worker-sop" (local:${skillId}) is no longer available to you (removed)`)
 
     // Self remove_skill deletes own load row immediately -> NO unavailable notice!
     const add2 = await childExec('add_skill', {
@@ -977,7 +966,7 @@ describe('Self vs owner-targeted skill tool semantics (get_skill, add_skill, rem
 
     await env.bots.prompt(child.id, 'Turn after self remove')
     await waitFor(() => fakePi.turns.length === 6)
-    expect(fakePi.turns[5].personaPrompt).toBe('')
+    expect(fakePi.turns[5].message).toBe('Turn after self remove')
   })
 })
 
@@ -1027,7 +1016,7 @@ describe('External skill sources: SKILL.md, manifest, disk-ahead cache refresh, 
 
     await env.bots.prompt(bot.id, 'Turn right after disk-ahead get_skill')
     await waitFor(() => fakePi.turns.length === 2)
-    expect(fakePi.turns[1].personaPrompt).toBe('')
+    expect(fakePi.turns[1].message).toBe('Turn right after disk-ahead get_skill')
 
     // 2. Verify turn-start stale detection is strictly DB-only (editing disk WITHOUT rescan does NOT scan disk on turn start).
     await fs.writeFile(
@@ -1042,16 +1031,16 @@ describe('External skill sources: SKILL.md, manifest, disk-ahead cache refresh, 
     await env.bots.rescanExternalSkillSources(added.id)
     await env.bots.prompt(bot.id, 'Turn after manifest-only rescan')
     await waitFor(() => fakePi.turns.length === 3)
-    expect(fakePi.turns[2].personaPrompt).toContain(`Skill "ext-deploy" (external:${extSkill.id}) changed since you loaded it`)
+    expect(fakePi.turns[2].message).toContain(`Skill "ext-deploy" (external:${extSkill.id}) changed since you loaded it`)
 
     // 4. External SKILL.md becomes invalid -> rescan -> unavailable notice with NO local paths leaked!
     await fs.writeFile(path.join(bundleDir, 'SKILL.md'), 'not valid yaml frontmatter at all', 'utf8')
     await env.bots.rescanExternalSkillSources(added.id)
     await env.bots.prompt(bot.id, 'Turn after invalid external')
     await waitFor(() => fakePi.turns.length === 4 && db.getLoadedSkill(bot.id, 'external', extSkill.id) === null)
-    expect(fakePi.turns[3].personaPrompt).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (invalid)`)
-    expect(fakePi.turns[3].personaPrompt).not.toContain(sourceRoot)
-    expect(fakePi.turns[3].personaPrompt).not.toContain(bundleDir)
+    expect(fakePi.turns[3].message).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (invalid)`)
+    expect(fakePi.turns[3].message).not.toContain(sourceRoot)
+    expect(fakePi.turns[3].message).not.toContain(bundleDir)
 
     // 5. Restore external skill, re-load it, then create a name conflict with a bot-local skill -> unavailable (name conflict)!
     await fs.writeFile(
@@ -1077,7 +1066,7 @@ describe('External skill sources: SKILL.md, manifest, disk-ahead cache refresh, 
     await env.bots.rescanExternalSkillSources(added.id)
     await env.bots.prompt(bot.id, 'Turn after external conflict')
     await waitFor(() => fakePi.turns.length === 5 && db.getLoadedSkill(bot.id, 'external', extSkill.id) === null)
-    expect(fakePi.turns[4].personaPrompt).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (name conflict)`)
+    expect(fakePi.turns[4].message).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (name conflict)`)
 
     // 6. Restore unique name, load again, delete folder -> missing -> unavailable (missing)!
     await fs.writeFile(
@@ -1091,7 +1080,7 @@ describe('External skill sources: SKILL.md, manifest, disk-ahead cache refresh, 
     await env.bots.rescanExternalSkillSources(added.id)
     await env.bots.prompt(bot.id, 'Turn after external missing')
     await waitFor(() => fakePi.turns.length === 6 && db.getLoadedSkill(bot.id, 'external', extSkill.id) === null)
-    expect(fakePi.turns[5].personaPrompt).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (missing)`)
+    expect(fakePi.turns[5].message).toContain(`Skill "ext-deploy" (external:${extSkill.id}) is no longer available to you (missing)`)
   })
 })
 
@@ -1158,7 +1147,7 @@ describe('Conversation lifecycle: New conversation, compaction (success vs faile
 
     await env.bots.prompt(bot.id, 'After manual compaction')
     await waitFor(() => fakePi.turns.length === 2)
-    expect(fakePi.turns[1].personaPrompt).toBe('')
+    expect(fakePi.turns[1].message).toBe('After manual compaction')
 
     // 4. Pi auto-compaction (emitted while session.compacting === false) clears bot_loaded_skills on success, preserves on failure!
     await execTool('get_skill', { name: 'shared-guide' })
@@ -1189,7 +1178,7 @@ describe('Conversation lifecycle: New conversation, compaction (success vs faile
     // Next turn in cleared conversation produces NO stale notice.
     await env.bots.prompt(bot.id, 'Fresh conversation turn')
     await waitFor(() => fakePi.turns.length === 3)
-    expect(fakePi.turns[2].personaPrompt).toBe('')
+    expect(fakePi.turns[2].message).toBe('Fresh conversation turn')
 
     // 6. Disabling include_in_all_bots produces unavailable notice for loaded inherited skill!
     const execToolAfterClear = fakePi.sessionToolExecutors.get(bot.id)!
@@ -1198,12 +1187,12 @@ describe('Conversation lifecycle: New conversation, compaction (success vs faile
 
     await env.bots.prompt(bot.id, 'After include_in_all_bots turned off')
     await waitFor(() => fakePi.turns.length === 4 && db.getLoadedSkill(bot.id, 'library', String(lib.skill.id)) === null)
-    expect(fakePi.turns[3].personaPrompt).toContain('is no longer available to you (no longer included)')
+    expect(fakePi.turns[3].message).toContain('is no longer available to you (no longer included)')
   })
 })
 
-describe('CLI-backed bot parity: [Bot turn instructions] prefix, deferred ack/retry, and /compact clearing', () => {
-  it('injects compact stale-skill notices in CLI [Bot turn instructions] prefix, retries on failed turn, and clears on successful /compact', async () => {
+describe('CLI-backed bot parity: <turn-instructions> prefix, deferred ack/retry, and /compact clearing', () => {
+  it('injects compact stale-skill notices in CLI <turn-instructions> prefix, retries on failed turn, and clears on successful /compact', async () => {
     const agyDir = await makeTempDir('opengit-stale-cli-agy-')
     const libSkillName = 'cli-release'
     const fakeAgy = await createFakeInteractiveAntigravityBin(agyDir)
@@ -1270,23 +1259,23 @@ describe('CLI-backed bot parity: [Bot turn instructions] prefix, deferred ack/re
       content: '# CLI Release v2',
     })
 
-    // Turn 2: fails -> receives [Bot turn instructions] with stale notice, does NOT commit notified_hash!
+    // Turn 2: fails -> receives <turn-instructions> with stale notice, does NOT commit notified_hash!
     await env.bots.prompt(bot.id, 'Attempt task (fails)')
     await waitFor(async () => (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt').length >= 2)
     await waitFor(async () => (await env.bots.list()).bots.find((b) => b.id === bot.id)?.busy === false)
 
     const turnsAfter2 = (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt')
-    expect(turnsAfter2[1].prompt).toContain('[Bot turn instructions]')
+    expect(turnsAfter2[1].prompt).toContain('<turn-instructions>')
     expect(turnsAfter2[1].prompt).toContain(`Skill "cli-release" (now "cli-release-v2", library:${lib.skill.id}) changed since you loaded it`)
     expect(db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash).toBeNull()
 
-    // Turn 3: succeeds -> retries notice in [Bot turn instructions], then commits notified_hash!
+    // Turn 3: succeeds -> retries notice in <turn-instructions>, then commits notified_hash!
     await env.bots.prompt(bot.id, 'Attempt task (succeeds)')
     await waitFor(() => db.getLoadedSkill(bot.id, 'library', String(lib.skill.id))?.notifiedHash !== null)
     await waitFor(async () => (await env.bots.list()).bots.find((b) => b.id === bot.id)?.busy === false)
 
     const turnsAfter3 = (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt')
-    expect(turnsAfter3[2].prompt).toContain('[Bot turn instructions]')
+    expect(turnsAfter3[2].prompt).toContain('<turn-instructions>')
     expect(turnsAfter3[2].prompt).toContain(`Skill "cli-release" (now "cli-release-v2", library:${lib.skill.id})`)
 
     // Zero stale-skill transcript rows persisted in bot_messages.
@@ -1294,12 +1283,12 @@ describe('CLI-backed bot parity: [Bot turn instructions] prefix, deferred ack/re
       expect(msg.searchText).not.toContain('Stale loaded skills')
     }
 
-    // Turn 4: clean follow-up -> no [Bot turn instructions] stale notice!
+    // Turn 4: clean follow-up -> no <turn-instructions> stale notice!
     await env.bots.prompt(bot.id, 'Clean follow-up')
     await waitFor(async () => (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt').length >= 4)
     await waitFor(async () => (await env.bots.list()).bots.find((b) => b.id === bot.id)?.busy === false)
     const turnsAfter4 = (await fakeAgy.readTurns()).filter((t) => t.kind === 'prompt')
-    expect(turnsAfter4[3].prompt).not.toContain('[Bot turn instructions]')
+    expect(turnsAfter4[3].prompt).not.toContain('<turn-instructions>')
     expect(turnsAfter4[3].prompt).not.toContain('Stale loaded skills')
 
     // Edit again -> failed CLI /compact preserves load row; successful CLI /compact clears load row!

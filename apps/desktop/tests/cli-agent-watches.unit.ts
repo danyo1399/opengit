@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { toolInput, toolSummary } from '../src/shared/agentChat'
 import { formatQueuedOriginLabel, inboxPromptKindFromOrigin, isBotInboxItem } from '../src/shared/botInbox'
-import { renderBotAgentsMd, renderBotPersonaPrompt } from '../src/shared/bots'
+import { renderBotAgentsMd, renderBotTurnInstructions } from '../src/shared/bots'
 import { CLI_AGENT_STREAM_KIND } from '../src/shared/cliAgents'
 import {
   BOT_CLI_AGENT_WATCH_WAKE_QUEUE,
@@ -635,11 +635,11 @@ describe('watch_cli_agent tool registration, validation, policy, audit, and guid
       createdAt: 1_766_400_000_000,
     })
     expect(agentsMd).toContain('watch_cli_agent')
-    const persona = renderBotPersonaPrompt({
+    const turnInstructions = renderBotTurnInstructions({
       activeSystemOrigin: { source: CLI_AGENT_WATCH_ORIGIN_SOURCE, label: 'CLI agent: Claude Code' },
     })
-    expect(persona).toContain('CLI agent watch notification')
-    expect(persona).toContain('watch_cli_agent')
+    expect(turnInstructions).toContain('CLI agent watch notification')
+    expect(turnInstructions).toContain('watch_cli_agent')
 
     // Shared inbox helpers recognize cli-agent-watch.
     expect(inboxPromptKindFromOrigin({ kind: 'system', source: CLI_AGENT_WATCH_ORIGIN_SOURCE, label: 'CLI agent: Fix' })).toBe(

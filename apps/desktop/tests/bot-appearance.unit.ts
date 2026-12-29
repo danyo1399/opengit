@@ -933,7 +933,6 @@ function createConcurrentToolBackend(options: {
           return TEST_MODEL
         },
         async syncModel() {},
-        setPersonaPrompt() {},
         dispose() {},
       }
       return handle

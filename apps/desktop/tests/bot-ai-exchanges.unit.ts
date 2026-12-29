@@ -17,6 +17,7 @@ import {
   formatAiExchangeActivityLabel,
   parseExchangeForInspector,
   parseExchangeMessages,
+  parseUserPromptAdditions,
   resolveBotAiExchangeTrigger,
   type BotAiExchangeDetail,
 } from '../src/shared/botAiExchanges'
@@ -897,6 +898,67 @@ describe('Bot AI exchange capture end-to-end with piBackend and createBotsApi', 
     expect(parsed.messages).toHaveLength(3)
     expect(parsed.messages[0].rawText).toContain('Earlier turn 1 question')
     expect(parsed.messages[2].rawText).toContain('Turn 2 delta only')
+  })
+
+  it('parses <turn-instructions> as a dedicated user prompt addition without polluting user text or trigger previews', () => {
+    const wrapped = [
+      '<turn-instructions>',
+      '## Active turn: replying to a bot-origin message',
+      'Before this turn can settle, you MUST call `respond_to_message`.',
+      '',
+      '## Stale loaded skills (informational)',
+      '- Skill "deploy" (library:4) changed since you loaded it.',
+      '</turn-instructions>',
+      '',
+      '[Message from bot "Lead" (id: bot-lead, message #42, hop 1/5):]',
+      '',
+      'Please summarize the latest release.',
+    ].join('\n')
+
+    const parts = parseUserPromptAdditions(wrapped, 'm0')
+    expect(parts.map((p) => p.kind)).toEqual(['turn_instructions', 'origin', 'user_text'])
+    expect(parts[0].label).toBe('Turn instructions')
+    expect(parts[0].text).toContain('## Stale loaded skills (informational)')
+    expect(parts[1].text).toBe('[Message from bot "Lead" (id: bot-lead, message #42, hop 1/5):]')
+    expect(parts[2].text).toBe('Please summarize the latest release.')
+
+    const detail: BotAiExchangeDetail = {
+      id: 'ex-turn-instructions',
+      botId: 'bot-worker',
+      botName: 'Worker',
+      sessionId: 'bot-worker',
+      source: 'chat',
+      provider: 'openai',
+      model: 'gpt-test',
+      api: 'openai-responses',
+      reasoningLevel: null,
+      status: 'ok',
+      createdAt: 1000,
+      completedAt: 1100,
+      durationMs: 100,
+      httpStatuses: [{ attempt: 1, status: 200, at: 1050 }],
+      error: null,
+      messageCount: 1,
+      toolCount: 0,
+      requestChars: wrapped.length,
+      responseChars: 20,
+      requestEstTokens: 80,
+      responseEstTokens: 5,
+      canonicalContext: {
+        messages: [
+          { role: 'system', content: 'Base system prompt', timestamp: 1 },
+          { role: 'user', content: wrapped, timestamp: 2 },
+        ],
+      },
+      providerPayload: null,
+      response: { role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop' },
+    }
+
+    const parsed = parseExchangeForInspector(detail)
+    expect(parsed.trigger.kind).toBe('bot')
+    expect(parsed.trigger.originLabel).toBe('Bot: Lead')
+    expect(parsed.trigger.wrappers).toEqual(['turn_instructions', 'origin'])
+    expect(parsed.trigger.preview).toBe('Please summarize the latest release.')
   })
 
   it('degrades silently when bots.sqlite is unavailable/corrupt without throwing', async () => {

@@ -203,7 +203,7 @@ function createFakeCompactionBackend(options?: {
           const at = Date.now()
           const state = getState(sessionId)
           promptCalls.push({ sessionId, message, at })
-          callLog.push(`prompt:${sessionId}:${message.slice(0, 40)}`)
+          callLog.push(`prompt:${sessionId}:${message.replace(/^<turn-instructions>[\s\S]*?<\/turn-instructions>\s*/, '').slice(0, 40)}`)
           if (sessionOpts.sessionFile) {
             mkdirSync(path.dirname(sessionOpts.sessionFile), { recursive: true })
             appendFileSync(sessionOpts.sessionFile, JSON.stringify({ message, at }) + '\n', 'utf8')

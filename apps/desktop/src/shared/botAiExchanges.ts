@@ -94,6 +94,7 @@ export interface BotAiExchangeTriggerToolResult {
 
 /** Prompt wrapper kinds detected on a triggering user/origin message. */
 export type BotAiExchangeTriggerWrapperKind =
+  | 'turn_instructions'
   | 'origin'
   | 'quote'
   | 'attachments_manifest'
@@ -294,7 +295,7 @@ export interface InspectorToolDeclaration {
 
 export interface InspectorUserPromptAddition {
   id: string
-  kind: 'origin' | 'quote' | 'attachments_manifest' | 'inline_file' | 'git_context' | 'user_text'
+  kind: 'turn_instructions' | 'origin' | 'quote' | 'attachments_manifest' | 'inline_file' | 'git_context' | 'user_text'
   label: string
   text: string
   chars: number
@@ -511,9 +512,9 @@ function classifyNamedSystemSection(
 }
 
 /**
- * Parse a user message's text into structured prompt additions (attachments manifest,
- * inline file/git-context blocks, origin wrapper, quote wrapper, and plain user text)
- * while preserving every character verbatim.
+ * Parse a user message's text into structured prompt additions (turn instructions,
+ * attachments manifest, inline file/git-context blocks, origin wrapper, quote wrapper,
+ * and plain user text) while preserving every character verbatim.
  */
 export function parseUserPromptAdditions(text: string, idPrefix: string): InspectorUserPromptAddition[] {
   const parts: InspectorUserPromptAddition[] = []
@@ -523,6 +524,13 @@ export function parseUserPromptAdditions(text: string, idPrefix: string): Inspec
     if (!body) return
     const sized = measureExchangeText(body)
     parts.push({ id: `${idPrefix}:add-${idx++}`, kind, label, text: body, ...sized })
+  }
+
+  // 0. Leading <turn-instructions>...</turn-instructions>
+  const turnInstructionsMatch = /^\s*(<turn-instructions>[\s\S]*?<\/turn-instructions>)\s*/.exec(remaining)
+  if (turnInstructionsMatch) {
+    pushPart('turn_instructions', 'Turn instructions', turnInstructionsMatch[1])
+    remaining = remaining.slice(turnInstructionsMatch[0].length)
   }
 
   // 1. Leading <attachments-manifest>...</attachments-manifest>
@@ -1023,6 +1031,7 @@ const VALID_TRIGGER_KINDS = new Set<BotAiExchangeTriggerKind>([
   'helper',
 ])
 const VALID_WRAPPER_KINDS = new Set<BotAiExchangeTriggerWrapperKind>([
+  'turn_instructions',
   'origin',
   'quote',
   'attachments_manifest',

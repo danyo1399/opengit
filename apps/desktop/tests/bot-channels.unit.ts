@@ -76,14 +76,13 @@ function createFakeChannelBackend(options: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<FakeToolResult>
   }) => Promise<void> | void
 }) {
   const createdSessions: CreateChatSessionOptions[] = []
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+  const promptCalls: Array<{ sessionId: string; message: string }> = []
   let tcSeq = 0
 
   const backend: AiBackend = {
@@ -109,7 +108,6 @@ function createFakeChannelBackend(options: {
     async createChatSession(sessionOptions: CreateChatSessionOptions) {
       createdSessions.push(sessionOptions)
       const sessionId = sessionOptions.sessionId ?? 'session'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
       const emit = (event: AgentChatSessionEvent) => {
@@ -165,13 +163,12 @@ function createFakeChannelBackend(options: {
         },
         async prompt(message) {
           streaming = true
-          promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
+          promptCalls.push({ sessionId, message })
           try {
             if (options.onPrompt) {
               await options.onPrompt({
                 sessionId,
                 message,
-                personaPrompt: currentPersona,
                 sessionOptions,
                 emit,
                 callTool,
@@ -195,9 +192,6 @@ function createFakeChannelBackend(options: {
           return TEST_MODEL
         },
         async syncModel() {},
-        setPersonaPrompt(next) {
-          currentPersona = next
-        },
         dispose() {},
       }
       return handle
@@ -542,7 +536,7 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     })
 
     const toolResults: Record<string, FakeToolResult> = {}
-    const receivedPrompts: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+    const receivedPrompts: Array<{ sessionId: string; message: string }> = []
     let ownerId = ''
     let workerAId = ''
     let workerBId = ''
@@ -550,8 +544,8 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
 
     const makeBackend = () =>
       createFakeChannelBackend({
-        onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
-          receivedPrompts.push({ sessionId, message, personaPrompt })
+        onPrompt: async ({ sessionId, message, emit, callTool }) => {
+          receivedPrompts.push({ sessionId, message })
           if (message === 'MENTION_WORKER_A') {
             toolResults.mentionA = await callTool('post_channel_message', {
               mention: '@Worker A',
@@ -661,10 +655,10 @@ describe('Durable channel event stream, cursors, read_channel catch-up, mentions
     const workerAWake = receivedPrompts.find(
       (p) => p.sessionId === workerAId && p.message.includes('Please analyze module X'),
     )
+    expect(workerAWake?.message).toContain('<turn-instructions>')
     expect(workerAWake?.message).toContain(`channel: ${ownerId}`)
     expect(workerAWake?.message).toContain('read_channel')
-    expect(workerAWake?.personaPrompt).toContain('read_channel')
-    expect(workerAWake?.personaPrompt).not.toContain('message_bot')
+    expect(workerAWake?.message).not.toContain('message_bot')
 
     // Verify Worker A's catch-up saw the message.posted event targeting it.
     expect(toolResults.workerACatchUp.isError).toBe(false)
@@ -1121,14 +1115,14 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
   it('emits canonical bounded bot.turn.settled event + durable channel-settle owner wake with seq metadata (no direct sub-bot-settle summary outside channel) and continues cursor catch-up', async () => {
     const dir = await makeTempDir('opengit-ch-settle-')
-    const ownerWakes: Array<{ message: string; personaPrompt: string }> = []
+    const ownerWakes: Array<{ message: string }> = []
     let ownerReadAfterSettle: FakeToolResult | null = null
     let ownerReadSecondPass: FakeToolResult | null = null
     let ownerId = ''
     let workerId = ''
 
     const fake = createFakeChannelBackend({
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === ownerId && message === 'START_TASK') {
           const postRes = await callTool('post_channel_message', {
             mention: '@Worker',
@@ -1151,7 +1145,7 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
           return
         }
         if (sessionId === ownerId && message.includes('Call read_channel')) {
-          ownerWakes.push({ message, personaPrompt })
+          ownerWakes.push({ message })
           ownerReadAfterSettle = await callTool('read_channel', {})
           emit({ type: 'text', delta: 'Read channel settle event.' })
           emit({ type: 'message_end' })
@@ -1196,12 +1190,12 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
 
     // 2. Owner wake carried channel/seq metadata and read_channel instruction, WITHOUT the settlement summary text!
     expect(ownerWakes).toHaveLength(1)
+    expect(ownerWakes[0].message).toContain('<turn-instructions>')
+    expect(ownerWakes[0].message).toContain('Active turn: channel settle wake')
     expect(ownerWakes[0].message).toContain(`channel ${owner.id}`)
     expect(ownerWakes[0].message).toContain(`seq #${settleEvent!.seq}`)
     expect(ownerWakes[0].message).toContain('read_channel')
     expect(ownerWakes[0].message).not.toContain('SETTLE_SUMMARY_TOKEN_777')
-    expect(ownerWakes[0].personaPrompt).toContain('Active turn: channel settle wake')
-    expect(ownerWakes[0].personaPrompt).toContain('read_channel')
 
     // 3. No direct `sub-bot-settle` system message containing the settlement summary exists in owner's bot_messages!
     const db = mgr.getDb()!

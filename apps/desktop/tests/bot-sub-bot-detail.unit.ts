@@ -65,11 +65,10 @@ function createFakeBackend(options?: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     emit: (event: AgentChatSessionEvent) => void
   }) => Promise<void> | void
 }) {
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+  const promptCalls: Array<{ sessionId: string; message: string }> = []
   const compactCalls: Array<{ sessionId: string; instructions?: string }> = []
   const steerCalls: Array<{ sessionId: string; message: string }> = []
   const beforeSettleCalls: Array<{ sessionId: string; result: unknown }> = []
@@ -97,7 +96,6 @@ function createFakeBackend(options?: {
     async syncSettings() {},
     async createChatSession(sessionOptions: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
       const sessionId = sessionOptions.sessionId ?? 'session'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
       const emit = (event: AgentChatSessionEvent) => {
@@ -129,10 +127,10 @@ function createFakeBackend(options?: {
         },
         async prompt(message) {
           streaming = true
-          promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
+          promptCalls.push({ sessionId, message })
           try {
             if (options?.onPrompt) {
-              await options.onPrompt({ sessionId, message, personaPrompt: currentPersona, emit })
+              await options.onPrompt({ sessionId, message, emit })
             } else {
               emit({ type: 'text', delta: `Reply to: ${message}` })
               emit({ type: 'message_end' })
@@ -158,9 +156,6 @@ function createFakeBackend(options?: {
         async syncModel() {},
         setReasoningEffort(effort) {
           return effort
-        },
-        setPersonaPrompt(p) {
-          currentPersona = p
         },
         setContextFiles() {},
         setReadOnly() {},

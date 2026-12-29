@@ -8,7 +8,7 @@ import {
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   parseBotAgentsMd,
   renderBotAgentsMd,
-  renderBotPersonaPrompt,
+  renderBotTurnInstructions,
 } from '../src/shared/bots'
 import type { AppEvents } from '../src/shared/types'
 import { activityLog, clearActivity } from '../src/main/activity'
@@ -109,7 +109,6 @@ function createFakeBotBackend(options: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<FakeToolResult>
@@ -118,7 +117,7 @@ function createFakeBotBackend(options: {
   onAbort?: (sessionId: string) => void
 }) {
   const createdSessions: CreateChatSessionOptions[] = []
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string }> = []
+  const promptCalls: Array<{ sessionId: string; message: string }> = []
   let activeToolCallSeq = 0
 
   const backend: AiBackend = {
@@ -144,7 +143,6 @@ function createFakeBotBackend(options: {
     async createChatSession(sessionOptions) {
       createdSessions.push(sessionOptions)
       const sessionId = sessionOptions.sessionId ?? 'session'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       let aborted = false
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
@@ -206,13 +204,12 @@ function createFakeBotBackend(options: {
         async prompt(message) {
           streaming = true
           aborted = false
-          promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
+          promptCalls.push({ sessionId, message })
           try {
             if (options.onPrompt) {
               await options.onPrompt({
                 sessionId,
                 message,
-                personaPrompt: currentPersona,
                 sessionOptions,
                 emit,
                 callTool,
@@ -240,9 +237,6 @@ function createFakeBotBackend(options: {
           return TEST_MODEL
         },
         async syncModel() {},
-        setPersonaPrompt(next) {
-          currentPersona = next
-        },
         dispose() {},
       }
       return handle
@@ -632,7 +626,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(childAgentsMd).not.toContain('Your child bots:')
     expect(childAgentsMd).not.toContain('Available peer bots:')
 
-    const prompt = renderBotPersonaPrompt({
+    const prompt = renderBotTurnInstructions({
       activeSystemOrigin: { source: 'channel-settle', label: 'Channel · Helper', hops: 2, maxHops: 5, channelId: 'p1', channelSeq: 7 },
     })
     expect(prompt).toContain('## Active turn: channel settle wake')
@@ -1093,7 +1087,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     let childId = ''
 
     const fake = createFakeBotBackend({
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === leadId && message.includes('DISPATCH')) {
           await callTool('post_channel_message', { botId: childId, text: 'Run smoke audit.' })
           emit({ type: 'text', delta: 'Delegated to child.' })
@@ -1108,7 +1102,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
           return
         }
         if (sessionId === leadId && message.includes('Call read_channel')) {
-          expect(personaPrompt).toContain('Active turn: channel settle wake')
+          expect(message).toContain('<turn-instructions>')
+          expect(message).toContain('Active turn: channel settle wake')
           parentSystemMessages.push(message)
           ownerReadResult = await callTool('read_channel', {})
           emit({ type: 'text', delta: 'Noted child completion.' })
@@ -1183,9 +1178,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const results: Record<string, FakeToolResult> = {}
 
     const fake = createFakeBotBackend({
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (!(sessionId in capturedPrompts)) {
-          capturedPrompts[sessionId] = personaPrompt
+          capturedPrompts[sessionId] = message
         }
         if (message === 'RUN_SCOPES_ROOT') {
           results.children = await callTool('list_bots', {})
@@ -1246,9 +1241,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     // Zero approval prompts.
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // Persona prompts carry no static guidance or dynamic peer/child lists; AGENTS.md keeps sub-bot parent note and omits dynamic bot lists or duplicated list_bots bullets.
-    expect(capturedPrompts[rootA.id]).toBe('')
-    expect(capturedPrompts[childA.id]).toBe('')
+    // Normal user turns carry no <turn-instructions> wrapper and no dynamic peer/child lists; AGENTS.md keeps sub-bot parent note and omits dynamic bot lists or duplicated list_bots bullets.
+    expect(capturedPrompts[rootA.id]).toBe('RUN_SCOPES_ROOT')
+    expect(capturedPrompts[childA.id]).toBe('RUN_SCOPES_SUB')
     const rootAgentsMd = await fs.readFile(path.join(dataDir, 'bots', rootA.id, 'AGENTS.md'), 'utf8')
     const childAgentsMd = await fs.readFile(path.join(dataDir, 'bots', childA.id, 'AGENTS.md'), 'utf8')
     expect(rootAgentsMd).toContain('## Sub-bots and monitoring')

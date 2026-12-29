@@ -261,7 +261,6 @@ function createFakeBackend(
         },
         async syncModel() {},
         setReadOnly() {},
-        setPersonaPrompt() {},
         dispose() {
           listeners.clear()
         },

@@ -184,7 +184,6 @@ function createFakeBotBackend(opts: {
           return TEST_MODEL
         },
         async syncModel() {},
-        setPersonaPrompt() {},
         dispose() {
           listeners.clear()
         },

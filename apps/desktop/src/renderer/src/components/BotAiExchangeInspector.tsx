@@ -72,6 +72,7 @@ const GROUP_META: ReadonlyArray<{ group: InspectorSystemGroup; title: string; te
 ]
 
 const WRAPPER_LABELS: Record<BotAiExchangeTriggerWrapperKind, string> = {
+  turn_instructions: 'Turn instructions',
   origin: 'Origin wrapper',
   quote: 'Quoted message',
   attachments_manifest: 'Attachments manifest',

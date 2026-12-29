@@ -19,7 +19,7 @@ import {
   parseMessageOrigin,
   parseMessageQuote,
   renderBotAgentsMd,
-  renderBotPersonaPrompt,
+  renderBotTurnInstructions,
   resolveQuoteAuthorLabel,
   type BotInboxItem,
 } from '../src/shared/bots'
@@ -73,7 +73,6 @@ function createFakeBotBackend(options: {
   onPrompt?: (ctx: {
     sessionId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (toolName: string, args: Record<string, unknown>, toolCallId?: string) => Promise<{ text: string; blocked?: boolean; isError?: boolean; details?: unknown }>
@@ -87,10 +86,9 @@ function createFakeBotBackend(options: {
   }) => Promise<void> | void
 }) {
   const createdSessions: CreateChatSessionOptions[] = []
-  const promptCalls: Array<{ sessionId: string; message: string; personaPrompt: string; isContinuation?: boolean }> = []
+  const promptCalls: Array<{ sessionId: string; message: string; isContinuation?: boolean }> = []
   const steerCalls: Array<{ sessionId: string; message: string }> = []
   const emittersBySession = new Map<string, (event: AgentChatSessionEvent) => void>()
-  const personaBySession = new Map<string, string>()
   let activeToolCallSeq = 0
 
   const backend: AiBackend = {
@@ -116,7 +114,6 @@ function createFakeBotBackend(options: {
     async createChatSession(sessionOptions) {
       createdSessions.push(sessionOptions)
       const sessionId = sessionOptions.sessionId ?? 'session'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
       const emit = (event: AgentChatSessionEvent) => {
@@ -179,12 +176,11 @@ function createFakeBotBackend(options: {
           streaming = true
           try {
             if (!options.enforceBeforeSettle) {
-              promptCalls.push({ sessionId, message, personaPrompt: currentPersona })
+              promptCalls.push({ sessionId, message })
               if (options.onPrompt) {
                 await options.onPrompt({
                   sessionId,
                   message,
-                  personaPrompt: currentPersona,
                   sessionOptions,
                   emit,
                   callTool,
@@ -204,7 +200,7 @@ function createFakeBotBackend(options: {
             let isContinuation = false
             let finalOutcome: AgentBeforeSettleOutcome = 'completed'
             for (;;) {
-              promptCalls.push({ sessionId, message: nextMessage, personaPrompt: currentPersona, isContinuation })
+              promptCalls.push({ sessionId, message: nextMessage, isContinuation })
               let emittedSettled = false
               let observedError = false
               const wrappedEmit = (ev: AgentChatSessionEvent) => {
@@ -220,7 +216,6 @@ function createFakeBotBackend(options: {
                 ? await options.onPrompt({
                     sessionId,
                     message: nextMessage,
-                    personaPrompt: currentPersona,
                     sessionOptions,
                     emit: wrappedEmit,
                     callTool,
@@ -265,10 +260,6 @@ function createFakeBotBackend(options: {
           return TEST_MODEL
         },
         async syncModel() {},
-        setPersonaPrompt(next) {
-          currentPersona = next
-          personaBySession.set(sessionId, next)
-        },
         dispose() {},
       }
       return handle
@@ -276,7 +267,7 @@ function createFakeBotBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, promptCalls, steerCalls, emittersBySession, personaBySession }
+  return { backend, createdSessions, promptCalls, steerCalls, emittersBySession }
 }
 
 async function waitFor<T>(fn: () => T | Promise<T>, predicate: (value: T) => boolean, timeoutMs = 4_000): Promise<T> {
@@ -460,7 +451,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(agentsMd).not.toContain('Available peer bots:')
     expect(agentsMd).not.toContain('Active turn: replying to a bot-origin message')
 
-    const basePrompt = renderBotPersonaPrompt()
+    const basePrompt = renderBotTurnInstructions()
     expect(basePrompt).toBe('')
     expect(basePrompt).not.toContain('## Bot-to-bot messaging')
     expect(basePrompt).not.toContain('Active turn: replying to a bot-origin message')
@@ -487,20 +478,19 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(toolSummary('respond_to_message', { noResponse: true })).toBe('no response')
     expect(toolSummary('respond_to_message', { text: 'All good', quotedMessageId: 7 })).toBe('All good (quoting #7)')
 
-    // Direct bot-origin persona prompt instructs respond_to_message / noResponse: true (NOT "Answer once directly; do NOT call message_bot").
-    const directReplyPrompt = renderBotPersonaPrompt({
+    // Direct bot-origin turn instructions mandate respond_to_message / noResponse: true (NOT "Answer once directly; do NOT call message_bot").
+    const directReplyPrompt = renderBotTurnInstructions({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, messageId: '42' },
     })
     expect(directReplyPrompt).toContain('## Active turn: replying to a bot-origin message')
-    expect(directReplyPrompt).toContain('hop 1 of 5')
-    expect(directReplyPrompt).toContain('message #42')
+    expect(directReplyPrompt).toContain('quotedMessageId: 42')
     expect(directReplyPrompt).toContain('respond_to_message')
     expect(directReplyPrompt).toContain('noResponse: true')
     expect(directReplyPrompt).not.toContain('Do NOT call `message_bot`')
     expect(directReplyPrompt).not.toContain('## Bot-to-bot messaging')
 
-    // Channel bot-origin persona prompt keeps channel read_channel + answer-once guidance without respond_to_message obligation.
-    const channelReplyPrompt = renderBotPersonaPrompt({
+    // Channel bot-origin turn instructions keep channel read_channel + answer-once guidance without respond_to_message obligation.
+    const channelReplyPrompt = renderBotTurnInstructions({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5, channelId: 'arch-1', channelSeq: 3 },
     })
     expect(channelReplyPrompt).toContain('read_channel')
@@ -611,7 +601,7 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     let botAToolResult = ''
 
     const fake = createFakeBotBackend({
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
         if (sessionId === botAId && message.includes('Ask Beta')) {
           const result = await callTool('message_bot', { botId: botBId, text: 'Please summarize status.' })
           botAToolResult = result.text
@@ -622,16 +612,18 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
         }
         if (sessionId === botBId) {
           if (message.includes('Please summarize status.')) {
-            expect(personaPrompt).toContain('Active turn: replying to a bot-origin message')
-            expect(personaPrompt).toContain('respond_to_message')
-            expect(personaPrompt).toContain('noResponse: true')
+            expect(message).toContain('<turn-instructions>')
+            expect(message).toContain('Active turn: replying to a bot-origin message')
+            expect(message).toContain('respond_to_message')
+            expect(message).toContain('noResponse: true')
             await callTool('respond_to_message', { noResponse: true })
             emit({ type: 'text', delta: 'Status is green.' })
             emit({ type: 'message_end' })
             emit({ type: 'settled', aborted: false })
             return
           }
-          expect(personaPrompt).not.toContain('Active turn: replying to a bot-origin message')
+          expect(message).not.toContain('<turn-instructions>')
+          expect(message).not.toContain('Active turn: replying to a bot-origin message')
           emit({ type: 'text', delta: 'Normal user reply.' })
           emit({ type: 'message_end' })
           emit({ type: 'settled', aborted: false })
@@ -2151,10 +2143,12 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     ownerId = owner.id
     subId = sub.id
 
-    // 1. Start a direct bot-origin turn on Sub (creates a pending response obligation + direct persona prompt).
+    // 1. Start a direct bot-origin turn on Sub (creates a pending response obligation + direct turn instructions).
     await manager.api.prompt(owner.id, 'SEND_DIRECT')
     await waitFor(() => subStartedDirect, Boolean)
-    expect(fake.personaBySession.get(sub.id)).toContain('respond_to_message')
+    const subDirectPrompt = fake.promptCalls.find((c) => c.sessionId === sub.id)?.message ?? ''
+    expect(subDirectPrompt).toContain('<turn-instructions>')
+    expect(subDirectPrompt).toContain('respond_to_message')
 
     // 2. While Sub is busy on that direct turn, enqueue a channel message and steer it onto Sub.
     await manager.api.prompt(owner.id, 'SEND_CHANNEL')
@@ -2168,9 +2162,11 @@ describe('Explicit direct bot-to-bot messaging with required responses (issue #1
     await manager.api.steerQueued(sub.id, queuedChannel.id)
     fake.emittersBySession.get(sub.id)!({ type: 'steer_delivered' })
 
-    // Persona prompt must immediately switch to channel-turn guidance (no stale respond_to_message obligation).
-    expect(fake.personaBySession.get(sub.id)).toContain('read_channel')
-    expect(fake.personaBySession.get(sub.id)).not.toContain('respond_to_message')
+    // Steered channel message carries channel-turn instructions (no stale respond_to_message obligation).
+    expect(fake.steerCalls).toHaveLength(1)
+    expect(fake.steerCalls[0].message).toContain('<turn-instructions>')
+    expect(fake.steerCalls[0].message).toContain('read_channel')
+    expect(fake.steerCalls[0].message).not.toContain('respond_to_message')
 
     // 3. Release the held turn without calling respond_to_message -> must settle cleanly with ZERO reminder continuations!
     releaseSubTurn()
@@ -2242,8 +2238,8 @@ describe('Direct bot reply semantics (issue #194)', () => {
       formatOriginPrompt('Do work', { kind: 'bot', botId: 'p1', botName: 'Lead', directKind: 'request' }, { chainId: 'c1', hops: 1, path: ['p1', 'b1'] }, 5, { messageId: '12' }),
     ).toBe('[Message from bot "Lead" (id: p1, message #12, hop 1/5):]\n\nDo work')
 
-    // 3. renderBotPersonaPrompt clearly states no acknowledgement required on replies vs MUST call respond_to_message on requests
-    const replyPersona = renderBotPersonaPrompt({
+    // 3. renderBotTurnInstructions clearly states no acknowledgement required on replies vs MUST call respond_to_message on requests
+    const replyInstructions = renderBotTurnInstructions({
       activeBotOrigin: {
         botId: 'b1',
         botName: 'Worker',
@@ -2254,14 +2250,14 @@ describe('Direct bot reply semantics (issue #194)', () => {
         replyTo: { messageId: '42', chainId: 'chain-abc' },
       },
     })
-    expect(replyPersona).toContain('## Active turn: direct reply from a bot')
-    expect(replyPersona).toContain('in reply to your earlier message #42')
-    expect(replyPersona).toContain('No acknowledgement or `respond_to_message` call is required')
-    expect(replyPersona).toContain('courtesy acknowledgements')
-    expect(replyPersona).toContain('message_bot')
-    expect(replyPersona).not.toContain('you MUST call `respond_to_message`')
+    expect(replyInstructions).toContain('## Active turn: direct reply from a bot')
+    expect(replyInstructions).toContain('quotedMessageId: 99')
+    expect(replyInstructions).toContain('No acknowledgement or `respond_to_message` call is required')
+    expect(replyInstructions).toContain('courtesy acknowledgements')
+    expect(replyInstructions).toContain('message_bot')
+    expect(replyInstructions).not.toContain('you MUST call `respond_to_message`')
 
-    const requestPersona = renderBotPersonaPrompt({
+    const requestInstructions = renderBotTurnInstructions({
       activeBotOrigin: {
         botId: 'p1',
         botName: 'Lead',
@@ -2271,9 +2267,9 @@ describe('Direct bot reply semantics (issue #194)', () => {
         directKind: 'request',
       },
     })
-    expect(requestPersona).toContain('## Active turn: replying to a bot-origin message')
-    expect(requestPersona).toContain('you MUST call `respond_to_message`')
-    expect(requestPersona).toContain('{ noResponse: true }')
+    expect(requestInstructions).toContain('## Active turn: replying to a bot-origin message')
+    expect(requestInstructions).toContain('you MUST call `respond_to_message`')
+    expect(requestInstructions).toContain('{ noResponse: true }')
 
     // 4. AI exchange trigger parser recognizes Direct reply wrapper as bot-origin
     const inspectorMsgs = parseExchangeMessages({
@@ -2366,7 +2362,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
 
     const fake = createFakeBotBackend({
       enforceBeforeSettle: true,
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
           if (message === 'RUN_CHECK') {
             const res = await callTool('message_bot', { botId: subId, text: 'Check build status' })
@@ -2379,7 +2375,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
           if (message.includes('BUILD_GREEN_ALL_TESTS_PASS')) {
             parentReplyTurnCount++
             parentReplyPrompt = message
-            parentReplyPersona = personaPrompt
+            parentReplyPersona = message
             // Settle with plain assistant text ONLY — NO respond_to_message call!
             emit({ type: 'text', delta: 'Worker confirmed the build is green.' })
             emit({ type: 'message_end' })
@@ -2634,7 +2630,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
 
     const fake1 = createFakeBotBackend({
       enforceBeforeSettle: true,
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
+      onPrompt: async ({ sessionId, message, emit, callTool }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
           if (message === 'HOLD_PARENT_TURN') {
             parentHolding = true
@@ -2648,7 +2644,7 @@ describe('Direct bot reply semantics (issue #194)', () => {
           if (message.includes('QUEUED_REPLY_BODY')) {
             queuedReplyHandled = true
             parentQueuedPrompt = message
-            parentSteerPersona = personaPrompt
+            parentSteerPersona = message
             emit({ type: 'text', delta: 'Handled queued reply silently.' })
             emit({ type: 'message_end' })
             return 'completed'
@@ -2735,7 +2731,8 @@ describe('Direct bot reply semantics (issue #194)', () => {
     const reservedSteerId = Number(steeredIdMatch![1])
     fake1.emittersBySession.get(parent.id)!({ type: 'steer_delivered' })
     expect(mgr1.getDb()!.readMessage(parent.id, reservedSteerId)?.text).toBe('STEERED_REPLY_BODY')
-    expect(fake1.personaBySession.get(parent.id)).toContain('## Active turn: direct reply from a bot')
+    expect(steeredMsg).toContain('<turn-instructions>')
+    expect(steeredMsg).toContain('## Active turn: direct reply from a bot')
 
     // Release held turn -> settles silently with ZERO reminders, then drains QUEUED_REPLY_BODY silently too!
     releaseParentHold()
@@ -2789,12 +2786,12 @@ describe('Direct bot reply semantics (issue #194)', () => {
     queues1.shutdown()
     sharedDb1.close()
 
-    const restartEvents: Array<{ msg: string; persona: string; isContinuation: boolean }> = []
+    const restartEvents: Array<{ msg: string; isContinuation: boolean }> = []
     const fake2 = createFakeBotBackend({
       enforceBeforeSettle: true,
-      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
+      onPrompt: async ({ sessionId, message, emit, callTool, isContinuation }): Promise<AgentBeforeSettleOutcome> => {
         if (sessionId === parentId) {
-          restartEvents.push({ msg: message, persona: personaPrompt, isContinuation })
+          restartEvents.push({ msg: message, isContinuation })
           if (message.includes('Reminder (1/2)') && message.includes('respond_to_message')) {
             await callTool('respond_to_message', { noResponse: true })
           }
@@ -2836,14 +2833,16 @@ describe('Direct bot reply semantics (issue #194)', () => {
     // Durable reply payload settled silently in 1 step (no reminder)
     const restartReplyStep = restartEvents.find((e) => e.msg.includes('RESTART_REPLY_PAYLOAD'))
     expect(restartReplyStep).toBeDefined()
+    expect(restartReplyStep?.msg).toContain('<turn-instructions>')
+    expect(restartReplyStep?.msg).toContain('## Active turn: direct reply from a bot')
     expect(restartReplyStep?.msg).toContain('[Direct reply from bot "Sub Q"')
-    expect(restartReplyStep?.persona).toContain('## Active turn: direct reply from a bot')
 
     // Legacy payload without directKind/replyTo retained required-obligation enforcement (triggered Reminder 1/2!)
     const legacyStep = restartEvents.find((e) => e.msg.includes('LEGACY_NO_METADATA_PAYLOAD'))
     expect(legacyStep).toBeDefined()
+    expect(legacyStep?.msg).toContain('<turn-instructions>')
+    expect(legacyStep?.msg).toContain('## Active turn: replying to a bot-origin message')
     expect(legacyStep?.msg).toContain('[Message from bot "Sub Q"')
-    expect(legacyStep?.persona).toContain('## Active turn: replying to a bot-origin message')
     expect(restartEvents.filter((e) => e.isContinuation)).toHaveLength(1)
   })
 

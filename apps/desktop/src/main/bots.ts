@@ -126,9 +126,10 @@ import {
   parseSafeReplyMessageId,
   pickNextBotAvatarDefaults,
   resetsIdleCompactionAnchor,
+  formatTurnInstructionsBlock,
   prependOlderTranscriptItems,
   renderBotAgentsMd,
-  renderBotPersonaPrompt,
+  renderBotTurnInstructions,
   resolveBotChannelId,
   resolveBotTarget,
   resolveChannelDisplayName,
@@ -3715,39 +3716,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function buildPersonaPromptForRecord(
-    activeContext?: {
-      activeBotOrigin?: {
-        botId: string
-        botName?: string
-        hops: number
-        maxHops: number
-        messageId?: string
-        channelId?: string
-        channelSeq?: number
-        directKind?: DirectBotMessageKind
-        replyTo?: DirectBotMessageReplyTo
-      }
-      activeSystemOrigin?: {
-        source?: string
-        label?: string
-        hops?: number
-        maxHops?: number
-        channelId?: string
-        channelSeq?: number
-      }
-      staleSkillNotices?: readonly BotStaleSkillNotice[]
-    },
-  ): string {
-    return renderBotPersonaPrompt({
-      ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
-      ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
-      ...(activeContext?.staleSkillNotices && activeContext.staleSkillNotices.length > 0
-        ? { staleSkillNotices: activeContext.staleSkillNotices }
-        : {}),
-    })
-  }
-
   function activePromptContextFor(
     origin?: MessageOrigin,
     chain?: MessageChainMeta,
@@ -4007,7 +3975,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     botId: string,
     item: BotInboxItem,
     attachmentPrefix: string,
-    recipientMessageId?: string,
+    options?: {
+      recipientMessageId?: string
+      staleSkillNotices?: readonly BotStaleSkillNotice[]
+    },
   ): string {
     const store = tryEnsureDb()
     const resolveBotName = store ? (id: string) => store.getBot(id)?.name : undefined
@@ -4016,9 +3987,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolveBotName,
     })
     const withOrigin = formatOriginPrompt(quotedText, item.origin, item.chain, communicationGuard.maxHops, {
-      messageId: recipientMessageId,
+      messageId: options?.recipientMessageId,
     })
-    return attachmentPrefix ? (withOrigin ? `${attachmentPrefix}\n${withOrigin}` : attachmentPrefix) : withOrigin
+    const body = attachmentPrefix
+      ? withOrigin
+        ? `${attachmentPrefix}\n${withOrigin}`
+        : attachmentPrefix
+      : withOrigin
+    const turnInstructions = formatTurnInstructionsBlock(
+      renderBotTurnInstructions({
+        ...activePromptContextFor(item.origin, item.chain, options?.recipientMessageId),
+        ...(options?.staleSkillNotices && options.staleSkillNotices.length > 0
+          ? { staleSkillNotices: options.staleSkillNotices }
+          : {}),
+      }),
+    )
+    if (!turnInstructions) return body
+    return body ? `${turnInstructions}\n\n${body}` : turnInstructions
   }
 
   async function prepareInboxItemForDispatch(
@@ -4049,7 +4034,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.botId,
       item,
       attachmentPrefix,
-      prepareOptions?.messageId,
+      prepareOptions?.messageId ? { recipientMessageId: prepareOptions.messageId } : undefined,
     )
 
     return {
@@ -4228,17 +4213,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const storeForNotices = tryEnsureDb()
     const pendingSkillNotices = storeForNotices ? detectStaleLoadedSkillsForBot(storeForNotices, session.botId) : []
     session.pendingSkillNotices = pendingSkillNotices
-    session.handle.setPersonaPrompt?.(
-      buildPersonaPromptForRecord({
-        ...activePromptContextFor(entry.item.origin, entry.item.chain, userMessageId),
-        ...(pendingSkillNotices.length > 0 ? { staleSkillNotices: pendingSkillNotices } : {}),
-      }),
-    )
     const modelMessage = buildModelMessageForDispatch(
       session.botId,
       entry.item,
       entry.attachmentPrefix,
-      userMessageId,
+      {
+        ...(userMessageId ? { recipientMessageId: userMessageId } : {}),
+        ...(pendingSkillNotices.length > 0 ? { staleSkillNotices: pendingSkillNotices } : {}),
+      },
     )
     session.handle.prompt(modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
@@ -8226,17 +8208,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           lineage: session.activeLineage,
           waitTaskId: delivered.item.waitTaskId,
         })
-        session.handle.setPersonaPrompt?.(
-          buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
-        )
       } else if (deliveredExternal) {
         session.pendingResponseObligation = null
-        session.handle.setPersonaPrompt?.(
-          buildPersonaPromptForRecord(activePromptContextFor(delivered.item.origin, delivered.item.chain, deliveredMsgId)),
-        )
       } else if (currentExternal && !deliveredExternal) {
         session.pendingResponseObligation = null
-        session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord())
       }
       if (delivered.item.waitTaskId) {
         session.activeWaitTaskIds.add(delivered.item.waitTaskId)
@@ -8779,7 +8754,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const layout = await ensureBotHomeLayout(record)
     const latestRecord = assertBotStartable(record.id)
     const store = ensureDb()
-    const personaPrompt = buildPersonaPromptForRecord()
 
     const initialHydrateLimit = Math.min(BOT_TRANSCRIPT_DEFAULT_PAGE_SIZE, liveTranscriptWindowLimit)
     const { transcript, rowIds } = store.hydrateTranscriptPage(record.id, {
@@ -9204,7 +9178,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         initialModel: latestRecord.cliModel,
         initialReasoningEffort: latestRecord.cliReasoningEffort,
         initialConversationId: latestRecord.cliSessionId,
-        initialPersonaPrompt: personaPrompt,
         getLocalContextStats: () =>
           tryEnsureDb()?.getCliCompactionContextStats(record.id) ?? {
             estimatedTokens: 0,
@@ -9328,7 +9301,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         cwd: homeDir,
         preferredModel: latestRecord.model ?? aiSettings?.defaultModel ?? null,
         ...(latestRecord.reasoningEffort ? { reasoningEffort: latestRecord.reasoningEffort } : {}),
-        personaPrompt,
         includeGitTool: false,
         contextFiles: [layout.agentsMdPath],
         toolSet,

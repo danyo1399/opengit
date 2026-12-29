@@ -436,7 +436,6 @@ describe('Unified per-bot Tasks view, indicators, tools, and cancellation (#187 
           sessionFile: path.join(dir, 'chat.jsonl'),
           reasoningEffort: 'medium',
           subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn) },
-          setPersonaPrompt() {},
           async setModel() { return TEST_MODEL },
           async syncModel() {},
           async prepareAttachments() { return { text: '', images: [], shown: [] } },

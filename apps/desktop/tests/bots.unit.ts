@@ -43,7 +43,7 @@ import {
   renderBotAgentsMd,
   renderBotRulesSection,
   renderBotSkillsSection,
-  renderBotPersonaPrompt,
+  renderBotTurnInstructions,
   serializeBotSettingsJson,
   skillDescriptionError,
   validateSkillDescription,
@@ -130,7 +130,7 @@ function createFakeBackend(options: {
   ) => Promise<void> | void
 } = {}) {
   const createdSessions: CreateChatSessionOptions[] = []
-  const receivedPrompts: Array<{ sessionId?: string; message: string; personaPrompt: string }> = []
+  const receivedPrompts: Array<{ sessionId?: string; message: string }> = []
   const steerCalls: Array<{ sessionId?: string; message: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }> = []
   const clearQueueCalls: Array<string | undefined> = []
   const compactCalls: Array<{ sessionId?: string; customInstructions?: string }> = []
@@ -169,7 +169,6 @@ function createFakeBackend(options: {
         models[0] ??
         null
       let currentEffort = sessionOptions.reasoningEffort ?? 'medium'
-      let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
       let alreadyCompacted = false
       let hasHistory = Boolean(sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
@@ -214,7 +213,7 @@ function createFakeBackend(options: {
         async prompt(message) {
           streaming = true
           callLog.push(`prompt:${message}`)
-          receivedPrompts.push({ sessionId: sessionOptions.sessionId, message, personaPrompt: currentPersona })
+          receivedPrompts.push({ sessionId: sessionOptions.sessionId, message })
           if (sessionFile) {
             await fs.appendFile(sessionFile, `${JSON.stringify({ type: 'message', text: message })}\n`, 'utf8')
           }
@@ -277,9 +276,6 @@ function createFakeBackend(options: {
           return currentEffort
         },
         setReadOnly() {},
-        setPersonaPrompt(next) {
-          currentPersona = next
-        },
         dispose() {
           listeners.clear()
         },
@@ -788,8 +784,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect('section' in parsedLegacy).toBe(false)
   })
 
-  it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
-    const emptyPrompt = renderBotPersonaPrompt()
+  it('keeps per-turn instructions limited to active-turn origin blocks with no rules or static guidance', () => {
+    const emptyPrompt = renderBotTurnInstructions()
     expect(emptyPrompt).toBe('')
     expect(emptyPrompt).not.toContain('You are "')
     expect(emptyPrompt).not.toContain('dedicated home folder')
@@ -801,7 +797,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(emptyPrompt).not.toContain('## OpenGit tools')
     expect(emptyPrompt).not.toContain('## Rules')
 
-    const dynamicPrompt = renderBotPersonaPrompt({
+    const dynamicPrompt = renderBotTurnInstructions({
       activeBotOrigin: { botId: 'peer-1', botName: 'Peer', hops: 1, maxHops: 5 },
     })
     expect(dynamicPrompt).toContain('## Active turn: replying to a bot-origin message')
@@ -1356,7 +1352,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     expect(fake.createdSessions[0].sessionDir).toBeUndefined()
     expect(fake.createdSessions[0].noContextFiles).toBeUndefined()
-    expect(fake.createdSessions[0].personaPrompt).toBe('')
+    expect(fake.receivedPrompts[0].message).toBe('Hello Reviewer!')
     expect(agentsMdRaw).toContain('## Conversation history and rules')
     expect(agentsMdRaw).toContain('## Attachments')
     expect(agentsMdRaw).toContain('## Bot-to-bot messaging')
@@ -2567,11 +2563,11 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     expect(estimatePromptTokens(sectionLarge)).toBeLessThanOrEqual(4_000)
     expect(sectionLarge).toContain(`…and ${30 - largeBullets.length} more rules; use \`list_rules\``)
 
-    // Persona prompt never contains rules.
-    expect(renderBotPersonaPrompt()).toBe('')
+    // Per-turn instructions never contain rules.
+    expect(renderBotTurnInstructions()).toBe('')
 
     // End-to-end manager test: add_rule refreshes AGENTS.md, list_rules does NOT rewrite it,
-    // remove_rule refreshes AGENTS.md, restart keeps AGENTS.md and empty personaPrompt,
+    // remove_rule refreshes AGENTS.md, restart keeps AGENTS.md and clean user prompts (no ## Rules in turn instructions),
     // IPC deleteRule broadcasts/audits/refreshes AGENTS.md, and write failures are best-effort.
     const dataDir = await makeTempDir()
     const ruleBroadcasts: Array<AppEvents['bots:knowledge']> = []
@@ -2646,7 +2642,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     await mgr1.api.prompt(bot.id, 'Save my timezone and temp note')
     await p1
     expect(ruleBroadcasts.at(-1)?.botId).toBe(bot.id)
-    expect(fake1.createdSessions[0].personaPrompt).toBe('')
+    expect(fake1.receivedPrompts[0].message).not.toContain('<turn-instructions>')
     const afterAdd = await fs.readFile(agentsMdPath, 'utf8')
     expect(afterAdd).toContain('\n\n## Rules\n\n- Temporary formatting note\n- User timezone is Pacific/Auckland')
     expect(afterAdd.indexOf('\n## OpenGit tools\n')).toBeLessThan(afterAdd.indexOf('\n## Rules\n'))
@@ -2707,7 +2703,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
 
     // Restart with a fresh BotsApi instance pointing to the same dataDir:
     // startup refresh reconciles the rule saved during the earlier write failure into AGENTS.md,
-    // while personaPrompt stays empty (no ## Rules).
+    // while user turns stay free of <turn-instructions> / ## Rules.
     const fake2 = createFakeBackend()
     const settled2Waiters: Array<() => void> = []
     const restartsBroadcasts: Array<AppEvents['bots:knowledge']> = []
@@ -2732,8 +2728,8 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     await mgr2.api.prompt(bot.id, 'What timezone am I in?')
     await p7
 
-    expect(fake2.createdSessions[0].personaPrompt).toBe('')
-    expect(fake2.createdSessions[0].personaPrompt).not.toContain('## Rules')
+    expect(fake2.receivedPrompts[0].message).toBe('What timezone am I in?')
+    expect(fake2.receivedPrompts[0].message).not.toContain('## Rules')
 
     const listed = await mgr2.api.listRules(bot.id)
     expect(listed).toHaveLength(2)
@@ -4446,6 +4442,50 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(req2Text).toContain('You are "Iso Bot Renamed", a persistent AI assistant inside opengit.')
     expect(req2Text).toContain('Updated profile marker ISO-99.')
     expect(countOccurrences(req2Text, 'Updated profile marker ISO-99.')).toBe(1)
+
+    // System-origin wake delivers <turn-instructions> in the user message while keeping the Pi system prompt byte-for-byte identical.
+    const s3 = waitSettled()
+    await manager.api.prompt(bot.id, 'Background command exited 0.', {
+      origin: { kind: 'system', source: 'background-job', label: 'Background job: npm test' },
+    })
+    await s3
+
+    const extractTextContent = (content: unknown): string => {
+      if (typeof content === 'string') return content
+      if (Array.isArray(content)) {
+        return content
+          .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text?: unknown }).text ?? '') : ''))
+          .join('')
+      }
+      return JSON.stringify(content)
+    }
+
+    const req3Messages = server.requests.at(-1)!.messages ?? []
+    const req3System = req3Messages
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    const req3LastUser = [...req3Messages].reverse().find((m) => m.role === 'user')
+    const req3UserText = extractTextContent(req3LastUser?.content)
+    expect(req3System).toBe(req2Text)
+    expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(req3System)).toBeNull()
+    expect(req3UserText).toContain('<turn-instructions>')
+    expect(req3UserText).toContain('## Active turn: background command completion')
+    expect(req3UserText).toContain('[System message (Background job: npm test):]')
+
+    // Subsequent human turn keeps the exact same system prompt and omits <turn-instructions>.
+    const s4 = waitSettled()
+    await manager.api.prompt(bot.id, 'Third check')
+    await s4
+    const req4Messages = server.requests.at(-1)!.messages ?? []
+    const req4System = req4Messages
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    const req4LastUser = [...req4Messages].reverse().find((m) => m.role === 'user')
+    const req4UserText = extractTextContent(req4LastUser?.content)
+    expect(req4System).toBe(req2Text)
+    expect(req4UserText).toBe('Third check')
   })
 
   it('lazily migrates legacy bots per bot, preserves unrelated/orphan files, and falls back when migration fails', async () => {
@@ -6128,8 +6168,8 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     expect(sectionHuge).toBe('## Skills\n\n…and 1 more skill; use `list_skills` and `get_skill`.')
     expect(sectionHuge).not.toContain('zzz')
 
-    // Persona prompt never contains ## Skills.
-    expect(renderBotPersonaPrompt()).not.toContain('## Skills')
+    // Per-turn instructions never contain ## Skills.
+    expect(renderBotTurnInstructions()).not.toContain('## Skills')
   })
 
   it('allows editing previously-legacy 201-1000 char skills, retains legacy >1000-char skills without silent truncation, renders them in AGENTS.md when in budget, and blocks edit save until shortened', async () => {

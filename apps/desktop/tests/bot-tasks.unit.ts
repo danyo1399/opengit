@@ -88,7 +88,6 @@ function createControlledBackend(options: {
   onPrompt: (ctx: {
     botId: string
     message: string
-    personaPrompt: string
     sessionOptions: CreateChatSessionOptions
     emit: (event: AgentChatSessionEvent) => void
     callTool: (
@@ -99,7 +98,7 @@ function createControlledBackend(options: {
     signal: AbortSignal
   }) => Promise<AgentBeforeSettleOutcome | void> | AgentBeforeSettleOutcome | void
 }) {
-  const promptHistory: Array<{ botId: string; message: string; personaPrompt: string }> = []
+  const promptHistory: Array<{ botId: string; message: string }> = []
   const abortedBotIds: string[] = []
   let seq = 0
 
@@ -127,7 +126,6 @@ function createControlledBackend(options: {
     async createChatSession(sessionOptions): Promise<AgentChatSessionHandle> {
       const botId = sessionOptions.sessionId ?? path.basename(sessionOptions.cwd)
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
-      let personaPrompt = sessionOptions.personaPrompt ?? ''
       let streaming = false
       let currentAbort: AbortController | null = null
       let toolMap = new Map(
@@ -169,9 +167,6 @@ function createControlledBackend(options: {
           listeners.add(listener)
           return () => listeners.delete(listener)
         },
-        setPersonaPrompt(next) {
-          personaPrompt = next
-        },
         async setModel() {
           return TEST_MODEL
         },
@@ -184,13 +179,12 @@ function createControlledBackend(options: {
           streaming = true
           const controller = new AbortController()
           currentAbort = controller
-          promptHistory.push({ botId, message, personaPrompt })
+          promptHistory.push({ botId, message })
           try {
             const outcome =
               (await options.onPrompt({
                 botId,
                 message,
-                personaPrompt,
                 sessionOptions,
                 emit,
                 callTool,
@@ -202,7 +196,6 @@ function createControlledBackend(options: {
                 await options.onPrompt({
                   botId,
                   message: cont.continueMessage,
-                  personaPrompt,
                   sessionOptions,
                   emit,
                   callTool,

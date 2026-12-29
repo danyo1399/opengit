@@ -518,7 +518,6 @@ describe('Bots: full sub-bot detail, direct chat, and management views (#185)', 
             setReasoningEffort(effort) {
               return effort
             },
-            setPersonaPrompt() {},
             setContextFiles() {},
             setReadOnly() {},
             async reloadExtensions() {},

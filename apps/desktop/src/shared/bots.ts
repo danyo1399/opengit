@@ -1,6 +1,6 @@
 /**
  * Persistent, profile-scoped AI bots: shared types, `AGENTS.md` generation
- * and parsing helpers, persona prompt rendering, and message quoting helpers.
+ * and parsing helpers, per-turn instruction rendering, and message quoting helpers.
  */
 import { parse as parseYaml } from 'yaml'
 import type {
@@ -3477,7 +3477,7 @@ function staleSkillUnavailableReasonLabel(reason: StaleSkillUnavailableReason | 
   }
 }
 
-/** Render the compact, informational stale-skill notice block for persona prompts (Pi system section / CLI prefix). */
+/** Render the compact, informational stale-skill notice block for per-turn user-message instructions. */
 export function renderStaleSkillNoticesSection(
   notices: readonly BotStaleSkillNotice[],
   maxItems = BOT_STALE_SKILL_NOTICE_MAX_ITEMS,
@@ -3518,10 +3518,14 @@ export function renderStaleSkillNoticesSection(
 }
 
 /**
- * Render dynamic per-turn prompt additions (active-turn origin, system-notification guidance, and passive stale-skill notices).
- * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live solely in `AGENTS.md`.
+ * Render dynamic per-turn instructions (active-turn origin guidance and passive stale-skill notices)
+ * attached to the triggering user message as `<turn-instructions>...</turn-instructions>` so the
+ * system prompt stays stable across turns for prompt caching.
+ * Attribution metadata (sender, message ID, hop count, channel/seq, system label) is emitted by
+ * `formatOriginPrompt` immediately below, while static identity, home folder, about, chat-history
+ * location, tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live in `AGENTS.md`.
  */
-export function renderBotPersonaPrompt(
+export function renderBotTurnInstructions(
   bot: {
     activeBotOrigin?: {
       botId: string
@@ -3548,31 +3552,19 @@ export function renderBotPersonaPrompt(
   const sections: string[] = []
   if (bot.activeBotOrigin) {
     const senderLabel = bot.activeBotOrigin.botName?.trim() || bot.activeBotOrigin.botId
-    const channelMeta =
-      bot.activeBotOrigin.channelId && typeof bot.activeBotOrigin.channelSeq === 'number'
-        ? `, channel: ${bot.activeBotOrigin.channelId}, seq: ${bot.activeBotOrigin.channelSeq}`
-        : ''
-    const messageMeta = bot.activeBotOrigin.messageId ? `, message #${bot.activeBotOrigin.messageId}` : ''
     if (bot.activeBotOrigin.channelId) {
       const lines = [
         '## Active turn: replying to a bot-origin message',
-        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}${channelMeta}).`,
         'Call `read_channel` first to catch up on unseen channel activity from your high-water mark before acting.',
         'Answer once directly in your response. Do NOT call `post_channel_message` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
       ]
       sections.push(lines.join('\n'))
     } else if (bot.activeBotOrigin.directKind === 'reply') {
-      const replyTargetNote = bot.activeBotOrigin.replyTo?.messageId
-        ? ` in reply to your earlier message #${bot.activeBotOrigin.replyTo.messageId}`
-        : bot.activeBotOrigin.replyTo?.chainId
-          ? ` to your earlier direct message (chain ${bot.activeBotOrigin.replyTo.chainId})`
-          : ' to your earlier direct message'
       const quoteHint = bot.activeBotOrigin.messageId
         ? ` (pass \`quotedMessageId: ${bot.activeBotOrigin.messageId}\` only if quoting a specific excerpt is needed)`
         : ''
       const lines = [
         '## Active turn: direct reply from a bot',
-        `This message is a direct reply from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops})${replyTargetNote}.`,
         'No acknowledgement or `respond_to_message` call is required. If this reply answers your request and no further bot action is needed, finish normally with plain assistant text (do not send courtesy acknowledgements such as "thanks" or "got it").',
         `Only call \`respond_to_message\`${quoteHint} if you need to answer, clarify, or optionally continue this exchange; that sends another optional reply without creating a wait task.`,
         'If you need a guaranteed reply to a new request or follow-up task, use `message_bot` instead.',
@@ -3584,7 +3576,6 @@ export function renderBotPersonaPrompt(
         : ''
       const lines = [
         '## Active turn: replying to a bot-origin message',
-        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}${messageMeta}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}).`,
         'This is a direct bot-to-bot request. Plain assistant text in your own transcript is NOT delivered back to the sender.',
         `Before this turn can settle, you MUST call \`respond_to_message\` with either a reply payload (\`text\`, optional \`attachments\`, optional \`quotedMessageId\`)${quoteHint} to reply directly to "${senderLabel}", or \`{ noResponse: true }\` to close explicitly without sending a message.`,
         'Use `message_bot` only if you need to initiate a separate new direct request to another permitted bot.',
@@ -3592,12 +3583,10 @@ export function renderBotPersonaPrompt(
       sections.push(lines.join('\n'))
     }
   } else if (bot.activeSystemOrigin) {
-    const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
     if (bot.activeSystemOrigin.source === 'background-job') {
       sections.push(
         [
           '## Active turn: background command completion',
-          `This message is a system notification (${label}).`,
           'Report the result to the user or follow up as needed. Do not start unbounded background polling loops.',
         ].join('\n'),
       )
@@ -3605,7 +3594,6 @@ export function renderBotPersonaPrompt(
       sections.push(
         [
           '## Active turn: CLI agent watch notification',
-          `This message is a system notification (${label}).`,
           'Follow the outcome-specific next steps in the wake message: act directly on the final assistant response when completed, inform the user (or stop) when waiting on interactive approval (do not use `send_cli_agent_message` to answer approval prompts), surface failures without silently retrying, inspect/resume ended sessions if appropriate, or inspect / re-register `watch_cli_agent` on timeout instead of polling `wait_cli_agent`. Only call `read_cli_agent_messages` when you need full transcript or debugging details.',
         ].join('\n'),
       )
@@ -3613,41 +3601,20 @@ export function renderBotPersonaPrompt(
       sections.push(
         [
           '## Active turn: scheduled routine execution',
-          `This turn was triggered by a scheduled routine (${label}).`,
           'Follow the routine instructions carefully. If this is a retry attempt, inspect prior work and conversation history before repeating non-idempotent side effects.',
           'Before finishing your turn, you MUST call `complete_routine` with the exact `routineId`, `runId`, and `outcome` (`"success"` or `"failed"`). Schedule any follow-up or reschedule via `update_routine` / `create_routine` BEFORE calling `complete_routine`.',
         ].join('\n'),
       )
     } else if (bot.activeSystemOrigin.source === 'channel-settle') {
-      const hopSuffix =
-        typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
-          ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
-          : ''
-      const channelSuffix =
-        bot.activeSystemOrigin.channelId && typeof bot.activeSystemOrigin.channelSeq === 'number'
-          ? `, channel ${bot.activeSystemOrigin.channelId} seq ${bot.activeSystemOrigin.channelSeq}`
-          : ''
       sections.push(
         [
           '## Active turn: channel settle wake',
-          `This message is a channel wake notification (${label}${hopSuffix}${channelSuffix}).`,
           'Call `read_channel` to read the canonical `bot.turn.settled` event and catch up on unseen channel activity from your high-water mark before responding.',
           'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to sub-bots.',
         ].join('\n'),
       )
     } else {
-      const hopSuffix =
-        typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
-          ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
-          : ''
-      const channelSuffix =
-        bot.activeSystemOrigin.channelId && typeof bot.activeSystemOrigin.channelSeq === 'number'
-          ? `, channel ${bot.activeSystemOrigin.channelId} seq ${bot.activeSystemOrigin.channelSeq}`
-          : ''
-      const lines = [
-        '## Active turn: system notification',
-        `This message is a system notification (${label}${hopSuffix}${channelSuffix}).`,
-      ]
+      const lines = ['## Active turn: system notification']
       if (bot.activeSystemOrigin.channelId) {
         lines.push('Call `read_channel` if you need to catch up on full channel activity from your high-water mark.')
       }
@@ -3660,6 +3627,14 @@ export function renderBotPersonaPrompt(
     if (staleSection) sections.push(staleSection)
   }
   return sections.join('\n\n')
+}
+
+/** Wrap non-empty per-turn instructions in `<turn-instructions>...</turn-instructions>` for user-message delivery. */
+export function formatTurnInstructionsBlock(instructions: string): string {
+  const trimmed = instructions.trim()
+  if (!trimmed) return ''
+  const safe = trimmed.replace(/<\/turn-instructions>/gi, '&lt;/turn-instructions&gt;')
+  return `<turn-instructions>\n${safe}\n</turn-instructions>`
 }
 
 const QUOTE_CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { toolCallSectionLabel, toolInput, toolSummary } from '../src/shared/agentChat'
-import { renderBotPersonaPrompt } from '../src/shared/bots'
+import { renderBotTurnInstructions } from '../src/shared/bots'
 import { activityLog, clearActivity } from '../src/main/activity'
 import type {
   AgentChatSessionEvent,
@@ -302,7 +302,7 @@ describe('bot background tool execution (issue #130)', () => {
     )
     expect(toolCallSectionLabel('run_in_background')).toBe('Command')
     expect(
-      renderBotPersonaPrompt({
+      renderBotTurnInstructions({
         activeSystemOrigin: { source: 'background-job', label: 'Background job' },
       }),
     ).toContain('Active turn: background command completion')

@@ -1200,7 +1200,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         : includeGitTool
           ? READ_ONLY_CHAT_PROMPT
           : READ_ONLY_NO_GIT_CHAT_PROMPT)
-    let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
     let explicitContextFiles = sessionOptions.contextFiles ? [...sessionOptions.contextFiles] : null
 
     const loadExplicitContextFiles = (filePaths: readonly string[]): Array<{ path: string; content: string }> => {
@@ -1226,11 +1225,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       agentExt.on('before_agent_start', (event) => {
         if (explicitContextFiles !== null) {
           event.systemPromptOptions.contextFiles = loadExplicitContextFiles(explicitContextFiles)
-        }
-        if (personaPrompt) {
-          event.systemPromptOptions.sections.bot_persona = personaPrompt
-        } else {
-          delete event.systemPromptOptions.sections.bot_persona
         }
         if (readOnly) {
           event.systemPromptOptions.sections.read_only = readOnlyPrompt
@@ -2216,9 +2210,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       setReadOnly(nextReadOnly) {
         if (readOnly === nextReadOnly) return
         applyToolMode(nextReadOnly)
-      },
-      setPersonaPrompt(nextPrompt) {
-        personaPrompt = nextPrompt.trim()
       },
       setContextFiles(paths) {
         explicitContextFiles = [...paths]
