@@ -4,9 +4,9 @@ import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
 import type { EventMap, EventPattern, EventTopic } from '../shared/events'
-import type { AppSettings, GitStatus } from '../shared/types'
+import type { AiSettings, AppSettings, GitStatus } from '../shared/types'
 import { MIN_GIT_VERSION } from '../shared/gitStatus'
-import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
+import { isProviderUsable, LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
 import { createAiApi } from './ai'
 import { hydrateBotActivityEntries } from './activity'
 import { createAppApi } from './appApi'
@@ -395,10 +395,33 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     onIssueFiltersChanged: (repoKey, filters) => events.publish('github.issueFilters', { repoKey, filters }),
     onIssueCreateProgress: (progress) => events.publish('issue.createProgress', progress),
   })
+  const catalogBaseUrl = process.env.OPENGIT_PI_CATALOG_BASE_URL?.trim() || undefined
+  const parsedCatalogTimeoutMs = Number.parseInt(process.env.OPENGIT_PI_CATALOG_REFRESH_TIMEOUT_MS ?? '', 10)
+  const catalogRefreshTimeoutMs =
+    Number.isFinite(parsedCatalogTimeoutMs) && parsedCatalogTimeoutMs >= 100 ? parsedCatalogTimeoutMs : undefined
+  const knownUsableBuiltinProviderIds = new Set(
+    initialSettings.ai.providers.filter((p) => p.kind === 'builtin' && isProviderUsable(p)).map((p) => p.id),
+  )
+  let chatRef: ReturnType<typeof createAgentChatApi> | null = null
   const aiBackend = createPiBackend({
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
     initialSettings: initialSettings.ai,
     readGitHubIssue: (repoPath, number) => github.viewIssue(repoPath, number),
+    ...(catalogBaseUrl ? { catalogBaseUrl } : {}),
+    ...(catalogRefreshTimeoutMs !== undefined ? { catalogRefreshTimeoutMs } : {}),
+    onCatalogChanged: (payload) => {
+      events.publish('ai.catalog', payload)
+      if (payload.catalogChanged) {
+        void loadSettings()
+          .then(async (settings) => {
+            await chatRef?.syncSettings(settings.ai)
+            await botsRef?.syncSettings(settings.ai)
+          })
+          .catch((error: unknown) => {
+            log.warn('failed to sync chat and bots after model catalog update', { error })
+          })
+      }
+    },
   })
   const chat = createAgentChatApi({
     backend: aiBackend,
@@ -408,6 +431,20 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     resolveMainCheckout: (cwd) => repos.resolveMainCheckout(cwd),
     eventBus: events,
   })
+  chatRef = chat
+  const refreshNewlyEnabledBuiltinCatalogs = (nextAi: AiSettings): void => {
+    const nextUsable = nextAi.providers
+      .filter((p) => p.kind === 'builtin' && isProviderUsable(p))
+      .map((p) => p.id)
+    const added = nextUsable.filter((id) => !knownUsableBuiltinProviderIds.has(id))
+    knownUsableBuiltinProviderIds.clear()
+    for (const id of nextUsable) knownUsableBuiltinProviderIds.add(id)
+    if (added.length > 0) {
+      void aiBackend.refreshModelCatalog?.({ force: false, providers: added }).catch((error: unknown) => {
+        log.warn('background built-in model catalog refresh failed', { providers: added, error })
+      })
+    }
+  }
   // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
   const signIn: SignInRecovery = {
     recover: async () => {
@@ -739,6 +776,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
           await aiBackend.syncSettings(settings.ai)
           await chat.syncSettings(settings.ai)
           await bots.syncSettings(settings.ai)
+          refreshNewlyEnabledBuiltinCatalogs(settings.ai)
         }
         if (patch.bots !== undefined) {
           bots.syncBotsSettings(settings.bots)
@@ -769,6 +807,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         await aiApi.updateSettings(nextAi)
         await chat.syncSettings(nextAi)
         await bots.syncSettings(nextAi)
+        refreshNewlyEnabledBuiltinCatalogs(nextAi)
       },
     },
     terminal: terminal.api,
@@ -811,6 +850,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   workflows.start()
   updaterRef.start()
   void remoteWeb.start()
+  // Restore cached Pi built-in catalogs and refresh configured built-ins in the background (non-blocking, bounded).
+  void aiBackend.refreshModelCatalog?.({ force: false }).catch((error: unknown) => {
+    log.warn('startup built-in model catalog refresh failed', { error })
+  })
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
     log.warn('could not check the GitHub tokens', { error })

@@ -109,7 +109,8 @@ export interface EventMap {
   'savedAgentSessions.changed': AppEvents['agent:savedSessions']
   'worktree.removed': AppEvents['worktree:removed']
 
-  // Agent Chat
+  // Agent Chat & AI
+  'ai.catalog': AppEvents['ai:catalog']
   'chat.event': AppEvents['chat:event']
   'chat.sessions': AppEvents['chat:sessions']
   'chat.defaultModel': AppEvents['chat:defaultModel']

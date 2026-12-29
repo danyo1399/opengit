@@ -1525,6 +1525,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'cliAgent.launched': 'cli_agent:launched',
   'savedAgentSessions.changed': 'agent:savedSessions',
   'worktree.removed': 'worktree:removed',
+  'ai.catalog': 'ai:catalog',
   'chat.event': 'chat:event',
   'chat.sessions': 'chat:sessions',
   'chat.defaultModel': 'chat:defaultModel',

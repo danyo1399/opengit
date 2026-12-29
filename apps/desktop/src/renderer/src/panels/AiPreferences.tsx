@@ -31,6 +31,7 @@ import {
 import type {
   AiApiProtocol,
   AiCatalogProvider,
+  AiCatalogRefreshStatus,
   AiCustomModel,
   AiModelRef,
   AiPromptOverrideKey,
@@ -38,7 +39,7 @@ import type {
   AiProviderConfig,
   AiReasoningEffort,
 } from '@shared/types'
-import { api, errorMessage } from '@renderer/api/client'
+import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import type { FieldValues } from '@renderer/ui/dialogs'
 import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
 import { useApp } from '@renderer/state/appStore'
@@ -546,6 +547,43 @@ function ProviderCard({
   )
 }
 
+function formatCatalogUpdatedAt(timestamp: number): string {
+  const date = new Date(timestamp)
+  const now = new Date()
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+function formatCatalogStatusLine(
+  status: AiCatalogRefreshStatus | null,
+  refreshing: boolean,
+  hasConfiguredBuiltin: boolean,
+): string {
+  if (refreshing) return 'Refreshing built-in model catalog…'
+  const updatedSuffix = status?.lastSuccessAt ? ` · Last updated ${formatCatalogUpdatedAt(status.lastSuccessAt)}` : ''
+  if (status?.state === 'error' && status.error) {
+    return `${status.error}${updatedSuffix}`
+  }
+  if (status?.state === 'ready') {
+    return `${status.message ?? 'Built-in model catalog is up to date.'}${updatedSuffix}`
+  }
+  if (status?.hasCachedCatalog) {
+    return `Using cached built-in catalog${updatedSuffix}`
+  }
+  if (status?.message) {
+    return status.message
+  }
+  if (!hasConfiguredBuiltin) {
+    return 'Add a built-in provider with an API key to refresh its model catalog.'
+  }
+  return 'Using bundled built-in model catalog.'
+}
+
 export function AiPreferences() {
   const ai = useApp((state) => state.settings.ai)
   const info = useApp((state) => state.info)
@@ -553,6 +591,8 @@ export function AiPreferences() {
   const isWindows = info?.platform === 'win32'
   const [catalog, setCatalog] = useState<AiCatalogProvider[]>([])
   const [models, setModels] = useState<AgentModelInfo[]>([])
+  const [catalogStatus, setCatalogStatus] = useState<AiCatalogRefreshStatus | null>(null)
+  const [refreshingCatalogRequest, setRefreshingCatalogRequest] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(ai.providers.length === 1 ? [ai.providers[0].id] : []))
   const [testing, setTesting] = useState(false)
   const [status, setStatus] = useState('')
@@ -560,6 +600,7 @@ export function AiPreferences() {
 
   useEffect(() => {
     void api.ai.listCatalogProviders().then(setCatalog, () => setCatalog([]))
+    void api.ai.getCatalogRefreshStatus().then(setCatalogStatus, () => undefined)
   }, [])
 
   useEffect(() => {
@@ -573,9 +614,51 @@ export function AiPreferences() {
     }
   }, [ai])
 
+  useAppEvent('ai:catalog', ({ status: nextStatus, catalogChanged }) => {
+    setCatalogStatus(nextStatus)
+    if (catalogChanged || (!nextStatus.refreshing && nextStatus.state === 'ready')) {
+      void api.ai.listCatalogProviders().then(setCatalog, () => undefined)
+      void api.ai.listModels().then(setModels, () => undefined)
+    }
+  })
+
   const catalogById = useMemo(() => new Map(catalog.map((entry) => [entry.id, entry])), [catalog])
   const existingIds = useMemo(() => new Set(ai.providers.map((p) => p.id)), [ai.providers])
   const availableBuiltins = useMemo(() => catalog.filter((entry) => !existingIds.has(entry.id)), [catalog, existingIds])
+  const hasConfiguredBuiltin = useMemo(
+    () => ai.providers.some((provider) => provider.kind === 'builtin' && isProviderUsable(provider)),
+    [ai.providers],
+  )
+  const refreshingCatalog = refreshingCatalogRequest || Boolean(catalogStatus?.refreshing)
+  const catalogStatusText = formatCatalogStatusLine(catalogStatus, refreshingCatalog, hasConfiguredBuiltin)
+
+  const refreshBuiltInCatalog = async () => {
+    if (refreshingCatalog || !hasConfiguredBuiltin) return
+    setRefreshingCatalogRequest(true)
+    try {
+      const next = await api.ai.refreshModelCatalog()
+      setCatalogStatus(next)
+      const [nextCatalog, nextModels] = await Promise.all([
+        api.ai.listCatalogProviders().catch(() => null),
+        api.ai.listModels().catch(() => null),
+      ])
+      if (nextCatalog) setCatalog(nextCatalog)
+      if (nextModels) setModels(nextModels)
+    } catch (cause) {
+      const message = errorMessage(cause)
+      setCatalogStatus((prev) => ({
+        state: 'error',
+        refreshing: false,
+        lastAttemptAt: Date.now(),
+        lastSuccessAt: prev?.lastSuccessAt ?? null,
+        hasCachedCatalog: prev?.hasCachedCatalog ?? false,
+        message,
+        error: message,
+      }))
+    } finally {
+      setRefreshingCatalogRequest(false)
+    }
+  }
 
   const saveAi = (patch: Partial<typeof ai>) => void update({ ai: patch })
 
@@ -983,6 +1066,35 @@ export function AiPreferences() {
 
       <section className="og-pref__group">
         <h2>Providers</h2>
+        <div className="og-pref__row" data-testid="ai-catalog-refresh-row">
+          <div className="og-pref__label">
+            <div>Built-in model catalog</div>
+            <div className="og-hint">
+              Refreshes built-in provider models from Pi&apos;s catalog with local cached fallback for offline use. Custom endpoints use their own Fetch models
+              action.
+            </div>
+            <div
+              className={cx('og-ai-catalog-status', catalogStatus?.state === 'error' ? 'og-pref__warning' : 'og-hint')}
+              data-testid="ai-catalog-status"
+              data-state={refreshingCatalog ? 'refreshing' : (catalogStatus?.state ?? 'idle')}
+              role="status"
+              aria-live="polite"
+            >
+              {catalogStatusText}
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Button
+              size="sm"
+              icon={RefreshCw}
+              disabled={refreshingCatalog || !hasConfiguredBuiltin}
+              onClick={() => void refreshBuiltInCatalog()}
+              data-testid="ai-refresh-catalog"
+            >
+              {refreshingCatalog ? 'Refreshing…' : 'Refresh catalog'}
+            </Button>
+          </div>
+        </div>
         {ai.providers.length === 0 ? (
           <EmptyState title="No AI providers configured">
             Add a built-in provider with an API key, or connect a custom OpenAI- or Anthropic-compatible endpoint. Without a provider, commit and stash

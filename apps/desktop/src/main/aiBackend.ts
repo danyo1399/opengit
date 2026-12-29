@@ -19,7 +19,7 @@ import type {
 import type { BotTurnLineage, ModelPricingRates } from '../shared/botMetrics'
 import type { BotCompactionResult } from '../shared/bots'
 import type { McpServerConfig } from '../shared/mcp'
-import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
+import type { AiCatalogProvider, AiCatalogRefreshStatus, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
 
 /** Read-only captured record of one logical AI provider exchange (bot sessions and bot helper calls). */
 export interface AiExchangeCaptureRecord {
@@ -340,10 +340,24 @@ export interface CreateChatSessionOptions {
   captureFullToolDetails?: boolean
 }
 
+/** Options for refreshing built-in Pi SDK model catalogs. */
+export interface RefreshModelCatalogOptions {
+  /** Bypass freshness window and force a new remote catalog check. */
+  force?: boolean
+  /** Optional subset of built-in provider IDs to refresh. */
+  providers?: readonly string[]
+  /** Optional timeout override in milliseconds. */
+  timeoutMs?: number
+}
+
 /** Black-box AI and agent chat engine. */
 export interface AiBackend {
   /** Built-in providers offered in Preferences (excluding OAuth-only providers). */
   listCatalogProviders(): Promise<AiCatalogProvider[]>
+  /** Current non-blocking built-in catalog refresh status. */
+  getCatalogRefreshStatus?(): Promise<AiCatalogRefreshStatus>
+  /** Refresh configured built-in provider catalogs through Pi's ModelRuntime. */
+  refreshModelCatalog?(options?: RefreshModelCatalogOptions): Promise<AiCatalogRefreshStatus>
   /** All models currently usable from app-configured providers. */
   listAvailableModels(): Promise<AgentModelInfo[]>
   /** Models offered in agent chat: the available ones, minus any turned off for chat. */

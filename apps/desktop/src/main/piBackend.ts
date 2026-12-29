@@ -31,7 +31,18 @@ import {
   isProviderUsable,
   supportedReasoningLevels,
 } from '../shared/settings'
-import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, IssueDetails } from '../shared/types'
+import type {
+  AiCatalogChangedEvent,
+  AiCatalogProvider,
+  AiCatalogRefreshProviderError,
+  AiCatalogRefreshStatus,
+  AiCustomModel,
+  AiModelRef,
+  AiReasoningEffort,
+  AiSettings,
+  AiWindowsShellTool,
+  IssueDetails,
+} from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type {
   AgentChatSessionEvent,
@@ -46,6 +57,7 @@ import type {
   AiReadOnlyTaskOptions,
   AiToolCallCaptureRecord,
   CreateChatSessionOptions,
+  RefreshModelCatalogOptions,
   SessionMcpConfig,
 } from './aiBackend'
 import type { BotAiExchangeAttempt, BotAiExchangeSource, BotAiExchangeStatus } from '../shared/botAiExchanges'
@@ -58,6 +70,7 @@ import {
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createMcpCliAdapter } from './mcpCli'
+import { createFileModelsStore } from './piModelsStore'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
 
 const log = logger('ai-backend')
@@ -67,6 +80,7 @@ type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 const DEFAULT_TIMEOUT_MS = 90_000
 const DEFAULT_TASK_TIMEOUT_MS = 180_000
 const DEFAULT_MAX_TOOL_CALLS = 50
+const DEFAULT_CATALOG_REFRESH_TIMEOUT_MS = 10_000
 const READ_ONLY_TASK_TOOLS = ['read', 'grep', 'find', 'ls', 'git'] as const
 const READ_ONLY_TASK_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TASK_TOOLS)
 const READ_ONLY_NON_GIT_TOOLS = ['read', 'grep', 'find', 'ls'] as const
@@ -646,6 +660,39 @@ function computeShortSessionKeepRecentTokens(
   return 0
 }
 
+function formatCatalogRefreshError(error: unknown): string {
+  if (error instanceof Error) {
+    const cause = error.cause
+    if (error.message === 'fetch failed' && cause instanceof Error && cause.message.trim()) {
+      return cause.message.trim()
+    }
+    const msg = error.message.trim()
+    if (msg) return msg
+  }
+  const text = String(error).trim()
+  return text || 'Unknown error'
+}
+
+function catalogModelsFingerprint(modelsByProvider: ReadonlyMap<string, RawModelLike[]>): string {
+  const entries = [...modelsByProvider.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([providerId, models]) => [
+      providerId,
+      models.map((m) => [
+        m.id,
+        m.name ?? '',
+        Boolean(m.reasoning),
+        Boolean(m.input?.includes('image')),
+        m.contextWindow ?? 0,
+        m.maxTokens ?? 0,
+        m.api ?? '',
+        m.baseUrl ?? '',
+        m.thinkingLevelMap ? JSON.stringify(m.thinkingLevelMap) : '',
+      ]),
+    ])
+  return JSON.stringify(entries)
+}
+
 export interface CreatePiBackendOptions {
   /** Directory inside opengit's userData folder for any runtime scratch files (never `~/.pi/agent`). */
   agentDir: () => string
@@ -655,14 +702,22 @@ export interface CreatePiBackendOptions {
   readGitHubIssue?: (repoPath: string, number: number) => Promise<IssueDetails>
   /** Optional platform override (defaults to `process.platform`), used by tests. */
   platform?: NodeJS.Platform
+  /** Optional override for Pi's remote model catalog base URL (defaults to Pi's `https://pi.dev`). */
+  catalogBaseUrl?: string
+  /** Optional timeout in milliseconds for bounded built-in model catalog refresh requests. */
+  catalogRefreshTimeoutMs?: number
+  /** Optional observer notified whenever built-in catalog refresh status or models change. */
+  onCatalogChanged?: (event: AiCatalogChangedEvent) => void
 }
 
 export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const runtimePlatform = options.platform ?? process.platform
+  const modelsStore = createFileModelsStore(() => path.join(options.agentDir(), 'models-store.json'))
   let sdkPromise: Promise<PiSdk> | null = null
   let runtimePromise: Promise<ModelRuntime> | null = null
   let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
   let syncQueue: Promise<void> = Promise.resolve()
+  let shutDown = false
 
   const credentialStore = new AppCredentialStore()
   /** Provider ids registered via `runtime.registerProvider`, tracked so removals can unregister cleanly. */
@@ -673,34 +728,55 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const providerNames = new Map<string, string>()
   /** Snapshot of original unmodified built-in catalog models, captured before any user overrides. */
   const builtinCatalogModels = new Map<string, RawModelLike[]>()
+  /** Unmodified metadata for each built-in provider from Pi's catalog. */
+  const builtinProviderMeta = new Map<string, { name: string; defaultBaseUrl?: string; selectable: boolean }>()
   let catalogSnapshot: AiCatalogProvider[] | null = null
+  let catalogStatus: AiCatalogRefreshStatus = {
+    state: 'idle',
+    refreshing: false,
+    lastAttemptAt: null,
+    lastSuccessAt: null,
+    hasCachedCatalog: false,
+    message: null,
+    error: null,
+  }
+  let activeCatalogRefresh: {
+    force: boolean
+    providers: ReadonlySet<string>
+    controller: AbortController
+    superseded: boolean
+    promise: Promise<AiCatalogRefreshStatus>
+  } | null = null
+
+  const cloneCatalogStatus = (status: AiCatalogRefreshStatus = catalogStatus): AiCatalogRefreshStatus => ({
+    ...status,
+    ...(status.providerErrors ? { providerErrors: status.providerErrors.map((item) => ({ ...item })) } : {}),
+  })
+
+  const emitCatalogChanged = (catalogChanged: boolean): void => {
+    try {
+      options.onCatalogChanged?.({ status: cloneCatalogStatus(), catalogChanged })
+    } catch (error) {
+      log.debug('catalog change observer threw', { error })
+    }
+  }
 
   const loadSdk = (): Promise<PiSdk> => (sdkPromise ??= import('@earendil-works/pi-coding-agent'))
 
-  async function initRuntime(): Promise<ModelRuntime> {
-    const sdk = await loadSdk()
-    const runtime = await sdk.ModelRuntime.create({
-      credentials: credentialStore as never,
-      modelsPath: null,
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-    })
+  function rebuildCatalogSnapshot(): void {
+    const builtinDisplayNames = new Map<string, string>()
+    for (const [id, meta] of builtinProviderMeta) builtinDisplayNames.set(id, meta.name)
 
-    // Capture the unmodified built-in catalog once, before applying user overrides.
     const catalog: AiCatalogProvider[] = []
-    for (const provider of runtime.getProviders()) {
-      const models = runtime.getModels(provider.id) as unknown as RawModelLike[]
-      builtinCatalogModels.set(provider.id, models)
-      providerNames.set(provider.id, provider.name || provider.id)
-      // Exclude OAuth-only providers (OAuth sign-in is out of scope for now) and internal/test providers.
-      const hasApiKeyAuth = Boolean((provider as { auth?: { apiKey?: unknown } }).auth?.apiKey)
-      if (!hasApiKeyAuth || EXCLUDED_CATALOG_PROVIDERS.has(provider.id) || models.length === 0) continue
-      const defaultBaseUrl = (provider as { baseUrl?: string }).baseUrl || models[0]?.baseUrl
+    for (const [id, meta] of builtinProviderMeta) {
+      const models = builtinCatalogModels.get(id) ?? []
+      if (!meta.selectable || models.length === 0) continue
+      const defaultBaseUrl = meta.defaultBaseUrl || models[0]?.baseUrl
       catalog.push({
-        id: provider.id,
-        name: provider.name || provider.id,
+        id,
+        name: meta.name,
         ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
-        models: models.map((m) => toModelInfo(m, providerNames)!),
+        models: models.map((m) => toModelInfo(m, builtinDisplayNames)!),
       })
     }
     catalog.sort((a, b) => {
@@ -712,6 +788,90 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       return a.name.localeCompare(b.name)
     })
     catalogSnapshot = catalog
+  }
+
+  /**
+   * Capture unmodified built-in catalog models from `runtime`.
+   * When `providerIds` is supplied (post-refresh), any overridden built-in provider
+   * in that set is synchronously unregistered just long enough to read Pi's
+   * unmodified built-in catalog; callers MUST immediately call `applySettingsToRuntime`
+   * in the same synchronous turn to re-layer user overrides and custom models.
+   */
+  function captureBuiltinCatalog(runtime: ModelRuntime, providerIds?: readonly string[]): boolean {
+    const before = catalogModelsFingerprint(builtinCatalogModels)
+    if (!providerIds) {
+      builtinCatalogModels.clear()
+      builtinProviderMeta.clear()
+      for (const provider of runtime.getProviders()) {
+        const models = [...(runtime.getModels(provider.id) as unknown as RawModelLike[])]
+        const name = provider.name || provider.id
+        const hasApiKeyAuth = Boolean((provider as { auth?: { apiKey?: unknown } }).auth?.apiKey)
+        const defaultBaseUrl = (provider as { baseUrl?: string }).baseUrl || models[0]?.baseUrl
+        builtinCatalogModels.set(provider.id, models)
+        builtinProviderMeta.set(provider.id, {
+          name,
+          ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
+          selectable: hasApiKeyAuth && !EXCLUDED_CATALOG_PROVIDERS.has(provider.id),
+        })
+        providerNames.set(provider.id, name)
+      }
+    } else {
+      for (const id of providerIds) {
+        if (!builtinProviderMeta.has(id)) continue
+        if (registeredProviderIds.has(id)) {
+          try {
+            runtime.unregisterProvider(id)
+          } catch (error) {
+            log.warn('failed to temporarily unregister overridden built-in provider during catalog capture', {
+              providerId: id,
+              error,
+            })
+            continue
+          }
+          registeredProviderIds.delete(id)
+        }
+        const provider = runtime.getProvider(id)
+        const models = [...(runtime.getModels(id) as unknown as RawModelLike[])]
+        builtinCatalogModels.set(id, models)
+        const existingMeta = builtinProviderMeta.get(id)
+        if (existingMeta) {
+          const defaultBaseUrl = (provider as { baseUrl?: string } | undefined)?.baseUrl || models[0]?.baseUrl || existingMeta.defaultBaseUrl
+          builtinProviderMeta.set(id, {
+            ...existingMeta,
+            ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
+          })
+        }
+      }
+    }
+    rebuildCatalogSnapshot()
+    return before !== catalogModelsFingerprint(builtinCatalogModels)
+  }
+
+  async function initRuntime(): Promise<ModelRuntime> {
+    const sdk = await loadSdk()
+    const summary = await modelsStore.inspectSummary().catch(() => ({
+      hasCachedCatalog: false,
+      lastSuccessAt: null,
+      providerIds: [],
+    }))
+    catalogStatus = {
+      ...catalogStatus,
+      hasCachedCatalog: summary.hasCachedCatalog,
+      lastSuccessAt: catalogStatus.lastSuccessAt ?? summary.lastSuccessAt,
+    }
+
+    const runtime = await sdk.ModelRuntime.create({
+      credentials: credentialStore as never,
+      modelsPath: null,
+      modelsStore: modelsStore as never,
+      allowModelNetwork: false,
+      refreshOnCreate: true,
+      ...(options.catalogBaseUrl ? { catalogBaseUrl: options.catalogBaseUrl } : {}),
+    })
+
+    // Capture the unmodified built-in catalog (including any cached models restored
+    // from OpenGit's profile `agent-runtime/models-store.json`) before applying user overrides.
+    captureBuiltinCatalog(runtime)
 
     await applySettingsToRuntime(runtime, currentSettings)
     return runtime
@@ -876,6 +1036,242 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   async function listCatalogProviders(): Promise<AiCatalogProvider[]> {
     await ensureRuntime()
     return catalogSnapshot ?? []
+  }
+
+  async function getCatalogRefreshStatus(): Promise<AiCatalogRefreshStatus> {
+    await ensureRuntime()
+    return cloneCatalogStatus()
+  }
+
+  async function refreshModelCatalog(refreshOptions: RefreshModelCatalogOptions = {}): Promise<AiCatalogRefreshStatus> {
+    if (shutDown) return cloneCatalogStatus()
+    const force = Boolean(refreshOptions.force)
+    const runtime = await ensureRuntime()
+    if (shutDown) return cloneCatalogStatus()
+
+    const configuredBuiltins = currentSettings.providers
+      .filter((p) => p.kind === 'builtin' && isProviderUsable(p) && builtinCatalogModels.has(p.id))
+      .map((p) => p.id)
+
+    const requested = refreshOptions.providers ? new Set(refreshOptions.providers) : null
+    const targetProviders = requested
+      ? configuredBuiltins.filter((id) => requested.has(id))
+      : configuredBuiltins
+
+    if (targetProviders.length === 0) {
+      if (force) {
+        catalogStatus = {
+          state: 'idle',
+          refreshing: false,
+          lastAttemptAt: Date.now(),
+          lastSuccessAt: catalogStatus.lastSuccessAt,
+          hasCachedCatalog: catalogStatus.hasCachedCatalog,
+          message: 'No built-in providers configured to refresh.',
+          error: null,
+        }
+        emitCatalogChanged(false)
+      }
+      return cloneCatalogStatus()
+    }
+
+    if (process.env.PI_OFFLINE !== undefined) {
+      if (force) {
+        const offlineError = catalogStatus.hasCachedCatalog
+          ? 'Offline mode is active (PI_OFFLINE). Using cached built-in models.'
+          : 'Offline mode is active (PI_OFFLINE). Using bundled built-in models.'
+        catalogStatus = {
+          state: 'error',
+          refreshing: false,
+          lastAttemptAt: Date.now(),
+          lastSuccessAt: catalogStatus.lastSuccessAt,
+          hasCachedCatalog: catalogStatus.hasCachedCatalog,
+          message: offlineError,
+          error: offlineError,
+        }
+        emitCatalogChanged(false)
+      }
+      return cloneCatalogStatus()
+    }
+
+    if (activeCatalogRefresh) {
+      const coversAllTargets = targetProviders.every((id) => activeCatalogRefresh!.providers.has(id))
+      if (!force && coversAllTargets) {
+        return activeCatalogRefresh.promise
+      }
+      if (force && activeCatalogRefresh.force && coversAllTargets) {
+        return activeCatalogRefresh.promise
+      }
+      // Supersede an in-flight non-forced or narrower refresh so a forced manual refresh
+      // always runs a fresh check across all target providers.
+      activeCatalogRefresh.superseded = true
+      activeCatalogRefresh.controller.abort(new Error('Superseded by newer catalog refresh'))
+    }
+
+    const controller = new AbortController()
+    const timeoutMs = Math.max(
+      100,
+      refreshOptions.timeoutMs ?? options.catalogRefreshTimeoutMs ?? DEFAULT_CATALOG_REFRESH_TIMEOUT_MS,
+    )
+    let timedOut = false
+
+    const refreshEntry = {
+      force,
+      providers: new Set(targetProviders),
+      controller,
+      superseded: false,
+      promise: Promise.resolve(cloneCatalogStatus()),
+    }
+
+    const run = (async (): Promise<AiCatalogRefreshStatus> => {
+      catalogStatus = {
+        ...catalogStatus,
+        state: 'refreshing',
+        refreshing: true,
+        message: 'Refreshing built-in model catalog…',
+        error: null,
+        providerErrors: undefined,
+      }
+      emitCatalogChanged(false)
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort(new Error(`Model catalog refresh timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+
+      let resultErrors: ReadonlyMap<string, Error> = new Map()
+      let aborted = false
+      let unexpectedError: unknown = null
+
+      try {
+        const result = await runtime.refresh({
+          allowNetwork: true,
+          force,
+          providers: targetProviders,
+          signal: controller.signal,
+        })
+        resultErrors = result.errors
+        aborted = result.aborted
+      } catch (error) {
+        unexpectedError = error
+      } finally {
+        clearTimeout(timer)
+      }
+
+      if (shutDown || refreshEntry.superseded) {
+        return cloneCatalogStatus()
+      }
+
+      // Synchronize refreshed built-in models (if any provider succeeded or updated)
+      // while preserving all user overrides, custom models, and custom providers.
+      let catalogChanged = false
+      const succeededProviders = targetProviders.filter((id) => !resultErrors.has(id))
+      if (!unexpectedError && (succeededProviders.length > 0 || !aborted)) {
+        const providersToCapture = timedOut ? targetProviders : succeededProviders
+        if (providersToCapture.length > 0) {
+          const task = syncQueue.then(async () => {
+            if (shutDown) return
+            const needsReapply = providersToCapture.some((id) => registeredProviderIds.has(id))
+            const changed = captureBuiltinCatalog(runtime, providersToCapture)
+            catalogChanged = changed
+            if (needsReapply || changed) {
+              await applySettingsToRuntime(runtime, currentSettings)
+            }
+          })
+          syncQueue = task.catch((error) => {
+            log.error('failed to apply refreshed built-in model catalog', { error })
+            recordActivityError({ label: 'AI: Apply refreshed model catalog', error })
+          })
+          await task
+        }
+      }
+
+      if (shutDown || refreshEntry.superseded) {
+        return cloneCatalogStatus()
+      }
+
+      const now = Date.now()
+      const summary = await modelsStore.inspectSummary().catch(() => ({
+        hasCachedCatalog: catalogStatus.hasCachedCatalog,
+        lastSuccessAt: catalogStatus.lastSuccessAt,
+        providerIds: [],
+      }))
+      const fallbackLabel = summary.hasCachedCatalog ? 'cached' : 'bundled'
+
+      const providerErrors: AiCatalogRefreshProviderError[] = []
+      for (const [providerId, err] of resultErrors.entries()) {
+        providerErrors.push({
+          providerId,
+          providerName: providerNames.get(providerId) ?? providerId,
+          message: formatCatalogRefreshError(err),
+        })
+      }
+
+      if (timedOut || (aborted && !refreshEntry.superseded && !shutDown)) {
+        const message = `Model catalog refresh timed out. Using ${fallbackLabel} built-in models.`
+        log.warn('built-in model catalog refresh timed out', { timeoutMs, providers: targetProviders })
+        catalogStatus = {
+          state: 'error',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: catalogStatus.lastSuccessAt ?? summary.lastSuccessAt,
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message,
+          error: message,
+          ...(providerErrors.length > 0 ? { providerErrors } : {}),
+        }
+      } else if (unexpectedError) {
+        const detail = formatCatalogRefreshError(unexpectedError)
+        const message = `Could not refresh built-in model catalog (${detail}). Using ${fallbackLabel} built-in models.`
+        log.warn('built-in model catalog refresh failed', { error: unexpectedError, providers: targetProviders })
+        catalogStatus = {
+          state: 'error',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: catalogStatus.lastSuccessAt ?? summary.lastSuccessAt,
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message,
+          error: message,
+        }
+      } else if (providerErrors.length > 0) {
+        const message =
+          providerErrors.length === 1
+            ? `Could not refresh ${providerErrors[0].providerName} catalog (${providerErrors[0].message}). Using ${fallbackLabel} models.`
+            : `Could not refresh ${providerErrors.length} provider catalogs (${providerErrors.map((e) => e.providerName).join(', ')}). Using ${fallbackLabel} models.`
+        log.warn('built-in model catalog refresh failed for providers', { providerErrors })
+        catalogStatus = {
+          state: 'error',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: succeededProviders.length > 0 ? now : (catalogStatus.lastSuccessAt ?? summary.lastSuccessAt),
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message,
+          error: message,
+          providerErrors,
+        }
+      } else {
+        const message = catalogChanged ? 'Built-in model catalog updated.' : 'Built-in model catalog is up to date.'
+        catalogStatus = {
+          state: 'ready',
+          refreshing: false,
+          lastAttemptAt: now,
+          lastSuccessAt: now,
+          hasCachedCatalog: summary.hasCachedCatalog,
+          message,
+          error: null,
+        }
+      }
+
+      emitCatalogChanged(catalogChanged)
+      return cloneCatalogStatus()
+    })().finally(() => {
+      if (activeCatalogRefresh === refreshEntry) {
+        activeCatalogRefresh = null
+      }
+    })
+
+    refreshEntry.promise = run
+    activeCatalogRefresh = refreshEntry
+    return run
   }
 
   async function listAvailableModels(): Promise<AgentModelInfo[]> {
@@ -2262,6 +2658,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
   return {
     listCatalogProviders,
+    getCatalogRefreshStatus,
+    refreshModelCatalog,
     listAvailableModels,
     listChatModels,
     resolveModel,
@@ -2270,7 +2668,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     syncSettings,
     createChatSession,
     shutdown() {
-      // Sessions are disposed by the chat manager; nothing extra to tear down here.
+      shutDown = true
+      if (activeCatalogRefresh) {
+        activeCatalogRefresh.superseded = true
+        activeCatalogRefresh.controller.abort(new Error('AI backend shutting down'))
+        activeCatalogRefresh = null
+      }
     },
   }
 }

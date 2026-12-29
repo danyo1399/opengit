@@ -363,6 +363,17 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     setDefaultModel(model)
   })
 
+  useAppEvent('ai:catalog', ({ catalogChanged }) => {
+    if (!catalogChanged) return
+    void api.chat.list(repoPath).then(
+      (list) => {
+        setModels(list.models)
+        setDefaultModel(list.defaultModel)
+      },
+      () => undefined,
+    )
+  })
+
   useAppEvent('chat:event', ({ cwd, checkoutPath, sessionId, event }) => {
     if (!samePath(checkoutPath ?? cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
     chatEventBatcherRef.current?.push(sessionId, event)

@@ -170,12 +170,46 @@ export interface AiProviderConfig {
   models: AiCustomModel[]
 }
 
-/** A built-in provider available in the bundled model catalog. */
+/** A built-in provider available in the model catalog. */
 export interface AiCatalogProvider {
   id: string
   name: string
   defaultBaseUrl?: string
   models: AgentModelInfo[]
+}
+
+/** Lifecycle state of built-in Pi SDK model catalog refresh. */
+export type AiCatalogRefreshState = 'idle' | 'refreshing' | 'ready' | 'error'
+
+/** Per-provider non-blocking failure detail from a built-in model catalog refresh attempt. */
+export interface AiCatalogRefreshProviderError {
+  providerId: string
+  providerName: string
+  message: string
+}
+
+/** Non-blocking status snapshot for Pi SDK built-in model catalog refreshes. */
+export interface AiCatalogRefreshStatus {
+  state: AiCatalogRefreshState
+  refreshing: boolean
+  /** Epoch ms when the latest refresh attempt completed (success or failure), or null before any attempt. */
+  lastAttemptAt: number | null
+  /** Epoch ms when a built-in catalog was last verified or updated (including persisted cache), or null. */
+  lastSuccessAt: number | null
+  /** Whether a persisted cached built-in catalog is present for this profile. */
+  hasCachedCatalog: boolean
+  /** Concise non-blocking status message for Preferences › AI, or null when idle with nothing to report. */
+  message: string | null
+  /** Non-blocking error summary from the latest failed/timed-out attempt, or null when healthy. */
+  error: string | null
+  /** Per-provider error details from the latest failed attempt, if any. */
+  providerErrors?: AiCatalogRefreshProviderError[]
+}
+
+/** Event emitted when Pi SDK built-in model catalog refresh status or available built-in models change. */
+export interface AiCatalogChangedEvent {
+  status: AiCatalogRefreshStatus
+  catalogChanged: boolean
 }
 
 /** Per-agent configuration settings, keyed by known agent id from `AGENTS`. */
@@ -1225,6 +1259,8 @@ export interface AppEvents {
   'chat:sessions': { cwd: string; checkoutPath?: string; sessions: AgentSessionSummary[] }
   /** Effective default Agent chat model changed (e.g. when `chatModel` is `'last'`). */
   'chat:defaultModel': { model: AgentModelInfo | null }
+  /** Built-in Pi SDK model catalog refresh status or model list changed. */
+  'ai:catalog': AiCatalogChangedEvent
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
   /** A bot's conversation history, pins, message-owned attachments, queued inbox, and model context were permanently cleared. */

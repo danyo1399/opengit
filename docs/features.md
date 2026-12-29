@@ -128,6 +128,18 @@ list from the stand-in endpoint, has the picker refuse an empty selection and
 then adds the chosen model as the default; the request shape and its failure
 handling: `apps/desktop/tests/ai.unit.ts`.
 
+Built-in Pi SDK providers restore their last cached catalog from the active
+profile's `agent-runtime/models-store.json` at startup (including offline,
+without touching `~/.pi/agent`) and refresh configured built-in provider
+catalogs in the background through Pi's `ModelRuntime` with bounded timeouts
+while keeping custom-provider discovery unchanged. **Preferences › AI** exposes
+a manual **Refresh catalog** action that forces a fresh catalog check alongside
+non-blocking refresh status, retains the previous cached or bundled catalog on
+failure or timeout, updates Preferences, Agent chat, and Bots live, and
+preserves provider overrides (`baseUrl`, custom HTTP headers), user-added
+models, and custom endpoints across refreshes and restarts
+(`apps/desktop/tests/pi-model-catalog-refresh.unit.ts`, `apps/desktop/tests/ai.e2e.ts`).
+
 **Tested** — in both forms the app speaks, the OpenAI-compatible endpoint and
 Anthropic's Messages API, against a stand-in for each: `ai` has the commit
 message written from the staged changes, the commit made with it, and the

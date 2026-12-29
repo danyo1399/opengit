@@ -237,6 +237,10 @@
 }
 
 /* AI provider cards in Preferences › AI. */
+.og-ai-catalog-status {
+  margin-top: 4px;
+}
+
 .og-ai-providers {
   display: flex;
   flex-direction: column;

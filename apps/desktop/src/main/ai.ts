@@ -536,6 +536,28 @@ export function createAiApi(context: AiContext): AiApi {
 
     listCatalogProviders: () => context.backend.listCatalogProviders(),
 
+    getCatalogRefreshStatus: async () =>
+      (await context.backend.getCatalogRefreshStatus?.()) ?? {
+        state: 'idle',
+        refreshing: false,
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        hasCachedCatalog: false,
+        message: null,
+        error: null,
+      },
+
+    refreshModelCatalog: async () =>
+      (await context.backend.refreshModelCatalog?.({ force: true })) ?? {
+        state: 'idle',
+        refreshing: false,
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        hasCachedCatalog: false,
+        message: null,
+        error: null,
+      },
+
     listModels: () => context.backend.listAvailableModels(),
 
     async fetchModels(provider) {

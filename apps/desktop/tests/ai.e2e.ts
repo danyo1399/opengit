@@ -1,3 +1,4 @@
+import { createServer } from 'node:http'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -772,5 +773,215 @@ describe('AI assistance', () => {
       .toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
     await expect.poll(() => botReasoning.locator('option[value="xhigh"]').textContent()).toBe('Reasoning: Extra high')
     await expect.poll(() => botReasoning.locator('option[value="max"]').textContent()).toBe('Reasoning: Max')
+  })
+
+  test('refreshes Pi built-in model catalogs with manual force-refresh, error fallback, override preservation, and offline restart persistence', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# catalog-refresh\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('home'), { recursive: true })
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const home = fixture.path('home')
+    const userDataDir = fixture.path('user-data')
+
+    let catalogMode: 'v1' | 'v2' | 'error' = 'v1'
+    let anthropicRequestCount = 0
+    const catalogServer = createServer((req, res) => {
+      const url = req.url ?? '/'
+      const match = /^\/api\/models\/providers\/([^/?]+)/.exec(url)
+      const providerId = match ? decodeURIComponent(match[1]) : ''
+      if (providerId !== 'anthropic') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      anthropicRequestCount++
+      if (catalogMode === 'error') {
+        res.writeHead(500, { 'content-type': 'text/plain' })
+        res.end('catalog unavailable')
+        return
+      }
+      const modelId = catalogMode === 'v1' ? 'claude-pi-catalog-v1' : 'claude-pi-catalog-v2'
+      const modelName = catalogMode === 'v1' ? 'Claude Pi Catalog V1' : 'Claude Pi Catalog V2'
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': 'Wed, 31 Dec 2099 00:00:00 GMT',
+        etag: catalogMode === 'v1' ? '"e2e-v1"' : '"e2e-v2"',
+      })
+      res.end(
+        JSON.stringify([
+          {
+            id: modelId,
+            name: modelName,
+            api: 'anthropic-messages',
+            provider: 'anthropic',
+            baseUrl: 'https://api.anthropic.com',
+            reasoning: true,
+            input: ['text', 'image'],
+            cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+            contextWindow: 200_000,
+            maxTokens: 16_384,
+          },
+        ]),
+      )
+    })
+    await new Promise<void>((resolve) => catalogServer.listen(0, '127.0.0.1', resolve))
+    const { port } = catalogServer.address() as { port: number }
+    const catalogBaseUrl = `http://127.0.0.1:${port}`
+    const closeCatalogServer = () =>
+      new Promise<void>((resolve) => {
+        catalogServer.closeAllConnections?.()
+        catalogServer.close(() => resolve())
+      })
+
+    try {
+      app = await launchApp({
+        openPath: fixture.dir,
+        home,
+        userDataDir,
+        env: {
+          OPENGIT_PI_CATALOG_BASE_URL: catalogBaseUrl,
+          OPENGIT_PI_CATALOG_REFRESH_TIMEOUT_MS: '2000',
+        },
+      })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+
+      // Configure Anthropic (built-in with baseUrl override + user-added model) AND a custom endpoint.
+      const saved = await page.evaluate(() =>
+        window.opengit.invoke('app.updateSettings', [
+          {
+            ai: {
+              providers: [
+                {
+                  id: 'anthropic',
+                  name: 'Anthropic',
+                  kind: 'builtin',
+                  enabled: true,
+                  baseUrl: 'https://anthropic-proxy.local',
+                  apiKey: 'sk-ant-e2e-key',
+                  headers: { 'X-Custom-Proxy': 'keep-me' },
+                  models: [{ id: 'my-extra-claude', name: 'My Extra Claude', images: true }],
+                },
+                {
+                  id: 'local-custom',
+                  name: 'Local Custom',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl: 'http://127.0.0.1:11434/v1',
+                  apiKey: '',
+                  models: [{ id: 'local-llama', name: 'Local Llama', images: false }],
+                },
+              ],
+              defaultModel: { provider: 'local-custom', id: 'local-llama' },
+              chatModel: null,
+            },
+          },
+        ]),
+      )
+      expect(saved).toMatchObject({ ok: true })
+
+      // Open Preferences › AI and verify initial background refresh delivers v1 while preserving overrides and custom models.
+      await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByTestId('preferences').waitFor()
+      await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await page.getByTestId('preferences-ai').waitFor()
+
+      const defaultModelSelect = page.getByTestId('ai-default-model')
+      await expect
+        .poll(() => defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v1"]').count())
+        .toBe(1)
+      await expect
+        .poll(() => defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count())
+        .toBe(1)
+      await expect
+        .poll(() => defaultModelSelect.locator('option[value="local-custom/local-llama"]').count())
+        .toBe(1)
+
+      // Advance stand-in server to v2 and click manual Refresh catalog to force a new check immediately.
+      const countBeforeManual = anthropicRequestCount
+      catalogMode = 'v2'
+      await page.getByTestId('ai-refresh-catalog').click()
+
+      await expect
+        .poll(() => defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
+        .toBe(1)
+      expect(anthropicRequestCount).toBeGreaterThan(countBeforeManual)
+      await expect.poll(() => page.getByTestId('ai-catalog-status').getAttribute('data-state')).toBe('ready')
+      // User-added model, provider override, and custom endpoint stay intact.
+      expect(await defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count()).toBe(1)
+      expect(await defaultModelSelect.locator('option[value="local-custom/local-llama"]').count()).toBe(1)
+
+      // Verify cache lives in profile agent-runtime and never in ~/.pi/agent.
+      const cachedFile = path.join(userDataDir, 'agent-runtime', 'models-store.json')
+      const cachedJson = await fs.readFile(cachedFile, 'utf8')
+      expect(cachedJson).toContain('claude-pi-catalog-v2')
+      await expect(fs.access(path.join(home, '.pi', 'agent', 'models-store.json'))).rejects.toThrow()
+
+      // Switch stand-in server to HTTP 500: manual refresh reports a non-blocking error and keeps v2 usable.
+      catalogMode = 'error'
+      await page.getByTestId('ai-refresh-catalog').click()
+      await expect.poll(() => page.getByTestId('ai-catalog-status').getAttribute('data-state')).toBe('error')
+      await expect.poll(() => page.getByTestId('ai-catalog-status').textContent()).toMatch(/Anthropic/i)
+      expect(await defaultModelSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count()).toBe(1)
+      expect(await defaultModelSelect.locator('option[value="anthropic/my-extra-claude"]').count()).toBe(1)
+
+      // Verify newly refreshed model is also visible live in Agent chat without restarting.
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await page.getByTestId('toolbar-chat').click()
+      await page.getByTestId('agent-chat').waitFor()
+      await expect
+        .poll(() => page.getByTestId('chat-model').locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
+        .toBe(1)
+
+      // Close app and stop catalog server, then restart OFFLINE against the same profile folder.
+      await app.close()
+      app = null
+      await closeCatalogServer()
+
+      app = await launchApp({
+        openPath: fixture.dir,
+        home,
+        userDataDir,
+        env: { PI_OFFLINE: '1' },
+      })
+      const offlinePage = app.page
+      await offlinePage.getByTestId('repo-view').waitFor()
+      await offlinePage.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await offlinePage.getByTestId('preferences').waitFor()
+      await offlinePage.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await offlinePage.getByTestId('preferences-ai').waitFor()
+
+      // Offline startup still serves the last cached built-in model alongside user overrides and custom models.
+      const offlineSelect = offlinePage.getByTestId('ai-default-model')
+      await expect
+        .poll(() => offlineSelect.locator('option[value="anthropic/claude-pi-catalog-v2"]').count())
+        .toBe(1)
+      await expect
+        .poll(() => offlineSelect.locator('option[value="anthropic/my-extra-claude"]').count())
+        .toBe(1)
+      await expect
+        .poll(() => offlineSelect.locator('option[value="local-custom/local-llama"]').count())
+        .toBe(1)
+      await expect.poll(() => offlinePage.getByTestId('ai-catalog-status').textContent()).toMatch(/cached/i)
+
+      // Built-in provider overrides (baseUrl, headers) survived every refresh and restart untouched.
+      const reloadedSettings = await offlinePage.evaluate(() =>
+        window.opengit.invoke<{
+          ai: { providers: Array<{ id: string; baseUrl?: string; headers?: Record<string, string>; models: Array<{ id: string }> }> }
+        }>('app.getSettings', []),
+      )
+      expect(reloadedSettings.ok).toBe(true)
+      if (reloadedSettings.ok) {
+        const anthropic = reloadedSettings.value.ai.providers.find((p) => p.id === 'anthropic')
+        expect(anthropic?.baseUrl).toBe('https://anthropic-proxy.local')
+        expect(anthropic?.headers).toEqual({ 'X-Custom-Proxy': 'keep-me' })
+        expect(anthropic?.models.map((m) => m.id)).toEqual(['my-extra-claude'])
+      }
+    } finally {
+      await closeCatalogServer()
+    }
   })
 })

@@ -111,6 +111,7 @@ import type {
 import type {
   CheckoutSummary,
   AiCatalogProvider,
+  AiCatalogRefreshStatus,
   AiConflictProposal,
   AiCustomModel,
   AiProviderConfig,
@@ -913,6 +914,10 @@ export interface AiApi {
   status(): Promise<AiStatus>
   /** Built-in providers available to add in Preferences. */
   listCatalogProviders(): Promise<AiCatalogProvider[]>
+  /** Current non-blocking refresh status for the built-in Pi SDK model catalog. */
+  getCatalogRefreshStatus(): Promise<AiCatalogRefreshStatus>
+  /** Force a bounded refresh of configured built-in Pi SDK provider catalogs. */
+  refreshModelCatalog(): Promise<AiCatalogRefreshStatus>
   /** All models currently usable from the app's configured providers. */
   listModels(): Promise<AgentModelInfo[]>
   /**

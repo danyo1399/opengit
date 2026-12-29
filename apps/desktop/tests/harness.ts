@@ -98,6 +98,15 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   env.OPENGIT_SAVE_DIALOG_LOG = path.join(userDataDir, 'save-dialogs.jsonl')
   if (options.mockClipboard) env.OPENGIT_MOCK_CLIPBOARD = '1'
   if (options.env) Object.assign(env, options.env)
+  // Keep E2E tests hermetic/offline for Pi model catalog refreshes unless a test
+  // explicitly provides a stand-in catalog server or overrides PI_OFFLINE.
+  if (options.env && 'PI_OFFLINE' in options.env) {
+    if (options.env.PI_OFFLINE === '') delete env.PI_OFFLINE
+  } else if (options.env && 'OPENGIT_PI_CATALOG_BASE_URL' in options.env) {
+    delete env.PI_OFFLINE
+  } else {
+    env.PI_OFFLINE = '1'
+  }
 
   const app: ElectronApplication = await _electron.launch({
     executablePath: require('electron') as string,
