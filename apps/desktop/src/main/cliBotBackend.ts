@@ -1755,7 +1755,7 @@ export async function createCliBotSessionHandle(
       toolInput(tracked.name, tracked.input, summary) ??
       (raw
         ? raw.text.length > BOT_TOOL_INPUT_PREVIEW_CHARS
-          ? `${raw.text.slice(0, BOT_TOOL_INPUT_PREVIEW_CHARS).trimEnd()}…`
+          ? `${raw.text.slice(0, BOT_TOOL_INPUT_PREVIEW_CHARS - 1).trimEnd()}…`
           : raw.text
         : undefined)
     emitEvent({

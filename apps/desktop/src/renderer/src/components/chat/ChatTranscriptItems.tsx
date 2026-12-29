@@ -1176,6 +1176,7 @@ export function ToolItem({
           resolved={resolved}
           actorLabel={actorLabel}
           loadingFull={loadingFull && !cachedToolOutput}
+          needsFetch={needsFetch}
           loadFullError={!cachedToolOutput ? loadFullError : null}
           onRetryLoad={() => setRetrySeq((n) => n + 1)}
           copyStates={copyStates}

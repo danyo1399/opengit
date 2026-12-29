@@ -512,6 +512,33 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
   const pendingWorkflowDetailRefetch = new Set<string>()
   const pendingWorkflowRunDetailRefetch = new Set<string>()
   const inflightToolOutputs = new Map<string, Promise<BotToolOutputDetail | null>>()
+  const toolOutputEpoch = new Map<string, number>()
+  const invalidateToolOutputKey = (botId: string, messageId: number): void => {
+    const key = `${botId}:${messageId}`
+    toolOutputEpoch.set(key, (toolOutputEpoch.get(key) ?? 0) + 1)
+    inflightToolOutputs.delete(key)
+  }
+  const invalidateToolOutputsForBot = (botId: string): void => {
+    const prefix = `${botId}:`
+    const keys = new Set<string>()
+    for (const key of inflightToolOutputs.keys()) {
+      if (key.startsWith(prefix)) keys.add(key)
+    }
+    for (const key of toolOutputEpoch.keys()) {
+      if (key.startsWith(prefix)) keys.add(key)
+    }
+    for (const key of keys) {
+      toolOutputEpoch.set(key, (toolOutputEpoch.get(key) ?? 0) + 1)
+      inflightToolOutputs.delete(key)
+    }
+  }
+  const invalidateAllToolOutputs = (): void => {
+    const keys = new Set<string>([...inflightToolOutputs.keys(), ...toolOutputEpoch.keys()])
+    for (const key of keys) {
+      toolOutputEpoch.set(key, (toolOutputEpoch.get(key) ?? 0) + 1)
+    }
+    inflightToolOutputs.clear()
+  }
   const getGen = (botId: string): number => paginationGeneration.get(botId) ?? 0
   const bumpGen = (botId: string): number => {
     const next = getGen(botId) + 1
@@ -572,26 +599,36 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         ? applyLiveEventsToPaginationState(pageState, events, nextTranscript.items.length)
         : undefined
       let nextToolOutputsByBot: typeof current.toolOutputsByBot | undefined
-      const existingCache = current.toolOutputsByBot[botId]
-      if (existingCache) {
-        const finishedToolIds = new Set<string>()
-        const finishedMessageIds = new Set<number>()
-        for (const ev of events) {
-          if (ev.type === 'tool_end') {
-            finishedToolIds.add(ev.id)
-            if (ev.messageId) {
-              const num = Number(ev.messageId)
-              if (Number.isInteger(num) && num > 0) finishedMessageIds.add(num)
-            }
+      const finishedToolIds = new Set<string>()
+      const finishedMessageIds = new Set<number>()
+      for (const ev of events) {
+        if (ev.type === 'tool_end') {
+          finishedToolIds.add(ev.id)
+          if (ev.messageId) {
+            const num = Number(ev.messageId)
+            if (Number.isInteger(num) && num > 0) finishedMessageIds.add(num)
           }
         }
-        if (finishedToolIds.size > 0 || finishedMessageIds.size > 0) {
+      }
+      if (finishedToolIds.size > 0 || finishedMessageIds.size > 0) {
+        for (const item of nextTranscript.items) {
+          if (item.kind === 'tool' && finishedToolIds.has(item.id) && item.messageId) {
+            const num = Number(item.messageId)
+            if (Number.isInteger(num) && num > 0) finishedMessageIds.add(num)
+          }
+        }
+        for (const msgId of finishedMessageIds) {
+          invalidateToolOutputKey(botId, msgId)
+        }
+        const existingCache = current.toolOutputsByBot[botId]
+        if (existingCache) {
           let cacheChanged = false
           const updatedBotCache = { ...existingCache }
           for (const [key, detail] of Object.entries(existingCache)) {
             const msgId = Number(key)
             if (finishedMessageIds.has(msgId) || finishedToolIds.has(detail.toolCallId)) {
               delete updatedBotCache[msgId]
+              invalidateToolOutputKey(botId, msgId)
               cacheChanged = true
             }
           }
@@ -719,6 +756,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
     const { botId, clearedAt } = payload
     bumpGen(botId)
     eventBatcher.clear(botId)
+    invalidateToolOutputsForBot(botId)
     set((state) => {
       const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
       const toolOutputsByBot = { ...state.toolOutputsByBot }
@@ -1457,7 +1495,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       pendingWorkflowRefetch.clear()
       pendingWorkflowDetailRefetch.clear()
       pendingWorkflowRunDetailRefetch.clear()
-      inflightToolOutputs.clear()
+      invalidateAllToolOutputs()
       eventBatcher.clearAll()
       try {
         await remoteApi.logout()
@@ -1494,7 +1532,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       pendingWorkflowRefetch.clear()
       pendingWorkflowDetailRefetch.clear()
       pendingWorkflowRunDetailRefetch.clear()
-      inflightToolOutputs.clear()
+      invalidateAllToolOutputs()
       eventBatcher.clearAll()
       set({
         authStatus: 'unauthenticated',
@@ -2281,6 +2319,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           delete workflowsErrorByBot[id]
           delete countsByBot[id]
           delete toolOutputsByBot[id]
+          invalidateToolOutputsForBot(id)
           delete conversationClearedAtByBot[id]
           delete channelsById[id]
           delete channelLoadingById[id]
@@ -3288,9 +3327,13 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const key = `${botId}:${messageId}`
       const existing = inflightToolOutputs.get(key)
       if (existing) return existing
+      const epoch = toolOutputEpoch.get(key) ?? 0
       const promise = remoteApi
         .getToolOutput(botId, messageId)
         .then((detail) => {
+          if ((toolOutputEpoch.get(key) ?? 0) !== epoch) {
+            return null
+          }
           if (detail) {
             set((state) => ({
               toolOutputsByBot: {
@@ -3302,7 +3345,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           return detail
         })
         .finally(() => {
-          inflightToolOutputs.delete(key)
+          if (inflightToolOutputs.get(key) === promise) {
+            inflightToolOutputs.delete(key)
+          }
         })
       inflightToolOutputs.set(key, promise)
       return promise

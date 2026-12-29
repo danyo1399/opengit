@@ -1083,14 +1083,14 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
       ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
     }
   }
-  if (event.type === 'tool_start' && event.rawArgs !== undefined && event.messageId) {
+  if (event.type === 'tool_start' && event.rawArgs !== undefined) {
     const { rawArgs, ...rest } = event
+    const totalChars = event.rawArgsTotalChars ?? rawArgs.length
     return {
       ...rest,
       hasRawArgs: true,
-      rawArgsTotalChars: event.rawArgsTotalChars ?? rawArgs.length,
-      inputTruncated: true,
-      inputTotalChars: event.rawArgsTotalChars ?? rawArgs.length,
+      rawArgsTotalChars: totalChars,
+      ...(event.messageId ? { inputTruncated: true, inputTotalChars: totalChars } : {}),
     }
   }
   return event

@@ -25,6 +25,7 @@ import {
   serializeToolRawArgs,
   TOOL_DETAIL_LOADING_LABEL,
   toolItemNeedsDetailFetch,
+  visibleTranscriptItems,
   type AgentChatEvent,
   type AgentModelInfo,
   type AgentTranscriptItem,
@@ -39,6 +40,14 @@ import {
 } from '../src/shared/bots'
 import { sanitizeChatEventForWeb, sanitizeTranscriptForWeb } from '../src/shared/remoteWeb'
 import { forwardAgentSessionEvent } from '../src/main/piBackend'
+import {
+  createAntigravityCliBotAdapter,
+  createCliBotSessionHandle,
+  type CreateCliBotSessionHandleOptions,
+} from '../src/main/cliBotBackend'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
+import { defaultBotProfileIdentity } from '../src/main/toolCatalog'
 import { createBotsApi } from '../src/main/bots'
 import { extractMessageSearchText, openBotsDb } from '../src/main/botsDb'
 import { createSharedOpengitDb } from '../src/main/db/opengitDb'
@@ -107,11 +116,65 @@ vi.mock('@renderer/state/uiStore', () => ({
   openDropdown: vi.fn(),
 }))
 
+let remoteSseEventHandler: ((name: string, payload: unknown) => void) | null = null
+const remoteApiMock = {
+  getSession: vi.fn().mockResolvedValue({ authenticated: true, apiKeyConfigured: true }),
+  login: vi.fn(),
+  logout: vi.fn().mockResolvedValue(undefined),
+  listBots: vi.fn().mockResolvedValue({
+    bots: [],
+    groups: [],
+    builtinGroupCollapsed: { pinned: false, ungrouped: false },
+    defaultModel: null,
+    defaultReasoningEffort: 'medium',
+    models: [],
+    mcpServers: [],
+  }),
+  openBot: vi.fn(),
+  getToolOutput: vi.fn(),
+  markRead: vi.fn().mockResolvedValue(undefined),
+}
+
+vi.mock('../src/remote-web/src/api', () => ({
+  RemoteApiError: class RemoteApiError extends Error {
+    status: number
+    constructor(status: number, message: string) {
+      super(message)
+      this.status = status
+    }
+  },
+  isRemoteNetworkError: () => false,
+  remoteErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+  setUnauthorizedHandler: vi.fn(),
+  openRemoteEventStream: vi.fn((handlers: { onEvent?: (name: string, payload: unknown) => void }) => {
+    remoteSseEventHandler = handlers.onEvent ?? null
+    return () => {
+      remoteSseEventHandler = null
+    }
+  }),
+  remoteApi: remoteApiMock,
+}))
+
+vi.mock('../src/remote-web/src/pushNotifications', () => ({
+  bestEffortUnsubscribeBrowserPush: vi.fn().mockResolvedValue(undefined),
+}))
+
 const { ToolItem } = await import('@renderer/components/chat/ChatTranscriptItems')
 const { ToolDetailDialog } = await import('@renderer/components/chat/ToolDetailDialog')
 const { BotTranscriptItem } = await import('@renderer/components/bots/BotTranscriptItem')
 const { TranscriptBubble } = await import('../src/remote-web/src/components/TranscriptView')
 const { useBots } = await import('@renderer/state/botStore')
+const { useRemoteBots } = await import('../src/remote-web/src/store')
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 const TEST_MODEL: AgentModelInfo = {
   provider: 'openai',
@@ -262,6 +325,67 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     expect(capEnd.outputTotalChars).toBe(MAX_BOT_TOOL_DETAIL_CHARS + 1_234)
     expect(capEnd.outputStorageTruncated).toBe(true)
 
+    // Custom bot tool & MCP tool capture (>4,000 chars) in bot mode
+    const longSkillContent = '# Procedure\n' + 'step detail\n'.repeat(450) + 'SKILL_END_MARKER'
+    const customAndMcpEvents: AgentChatEvent[] = []
+    forwardAgentSessionEvent(
+      {
+        type: 'tool_execution_start',
+        toolCallId: 'tc-custom-skill',
+        toolName: 'add_skill',
+        args: { name: 'deploy-release', description: 'Deploy safely', content: longSkillContent },
+      } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => customAndMcpEvents.push(ev),
+      undefined,
+      { captureFullDetails: true },
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'tc-custom-skill',
+        toolName: 'add_skill',
+        isError: false,
+        result: { content: [{ type: 'text', text: 'Saved skill ' + 'S'.repeat(4_500) + 'CUSTOM_OUT_END' }] },
+      } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => customAndMcpEvents.push(ev),
+      undefined,
+      { captureFullDetails: true },
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'tool_execution_start',
+        toolCallId: 'tc-mcp-linear',
+        toolName: 'mcp__linear__create_issue',
+        args: { team: 'ENG', title: 'Fix bug', description: 'D'.repeat(5_200) + 'MCP_ARG_END' },
+      } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => customAndMcpEvents.push(ev),
+      undefined,
+      { captureFullDetails: true },
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'tc-mcp-linear',
+        toolName: 'mcp__linear__create_issue',
+        isError: false,
+        result: { content: [{ type: 'text', text: 'Issue created: ' + 'M'.repeat(5_200) + 'MCP_OUT_END' }] },
+      } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => customAndMcpEvents.push(ev),
+      undefined,
+      { captureFullDetails: true },
+    )
+    const customStart = customAndMcpEvents[0] as Extract<AgentChatEvent, { type: 'tool_start' }>
+    const customEnd = customAndMcpEvents[1] as Extract<AgentChatEvent, { type: 'tool_end' }>
+    const mcpStart = customAndMcpEvents[2] as Extract<AgentChatEvent, { type: 'tool_start' }>
+    const mcpEnd = customAndMcpEvents[3] as Extract<AgentChatEvent, { type: 'tool_end' }>
+    expect(customStart.hasRawArgs).toBe(true)
+    expect(JSON.parse(customStart.rawArgs!)).toMatchObject({ name: 'deploy-release', content: longSkillContent })
+    expect(customEnd.output).toContain('CUSTOM_OUT_END')
+    expect(mcpStart.hasRawArgs).toBe(true)
+    expect(JSON.parse(mcpStart.rawArgs!)).toMatchObject({ team: 'ENG' })
+    expect(mcpStart.rawArgs).toContain('MCP_ARG_END')
+    expect(mcpEnd.output).toContain('MCP_OUT_END')
+
     // Default Agent Chat mode (captureFullDetails omitted): exact backward compatibility
     const chatEvents: AgentChatEvent[] = []
     forwardAgentSessionEvent(
@@ -371,15 +495,27 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     expect(liveEnd.outputStorageTruncated).toBe(true)
     expect(liveEnd.output.length).toBeLessThanOrEqual(BOT_TOOL_OUTPUT_PREVIEW_CHARS + 2)
 
-    // Defensive Remote Web sanitizers also strip rawArgs if ever present.
+    // Defensive Remote Web sanitizers strip rawArgs unconditionally (even when messageId is absent).
     const sanitizedTranscript = sanitizeTranscriptForWeb({ items: [item], busy: false }, 'bot-1')
     expect((sanitizedTranscript.items[0] as Extract<AgentTranscriptItem, { kind: 'tool' }>).rawArgs).toBeUndefined()
-    const sanitizedEvent = sanitizeChatEventForWeb(
+    const sanitizedEventWithId = sanitizeChatEventForWeb(
       { type: 'tool_start', id: 'tc-1', messageId: '42', name: 'write', summary: 'x', rawArgs },
       'bot-1',
     ) as Extract<AgentChatEvent, { type: 'tool_start' }>
-    expect(sanitizedEvent.rawArgs).toBeUndefined()
-    expect(sanitizedEvent.hasRawArgs).toBe(true)
+    expect(sanitizedEventWithId.rawArgs).toBeUndefined()
+    expect(sanitizedEventWithId.hasRawArgs).toBe(true)
+    expect(sanitizedEventWithId.inputTruncated).toBe(true)
+    expect(sanitizedEventWithId.inputTotalChars).toBe(rawArgs.length)
+
+    const sanitizedEventWithoutId = sanitizeChatEventForWeb(
+      { type: 'tool_start', id: 'tc-no-id', name: 'write', summary: 'x', rawArgs },
+      'bot-1',
+    ) as Extract<AgentChatEvent, { type: 'tool_start' }>
+    expect(sanitizedEventWithoutId.rawArgs).toBeUndefined()
+    expect(sanitizedEventWithoutId.hasRawArgs).toBe(true)
+    expect(sanitizedEventWithoutId.rawArgsTotalChars).toBe(rawArgs.length)
+    expect(sanitizedEventWithoutId.inputTruncated).toBeUndefined()
+    expect(sanitizedEventWithoutId.inputTotalChars).toBeUndefined()
   })
 
   it('persists full raw args, safety-cap metadata, and legacy rows in SQLite, excludes raw args from FTS/detail previews, and serves bot-scoped getToolOutput over IPC and Remote Web', async () => {
@@ -653,7 +789,7 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     expect(rwCrossRes.status).toBe(404)
   })
 
-  it('invalidates cached tool details in botStore when tool_end finishes a running tool', async () => {
+  it('invalidates cached AND in-flight tool details in Desktop botStore on tool_end, conversation clear, and reset', async () => {
     vi.clearAllMocks()
     useBots.getState().reset()
 
@@ -673,19 +809,17 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       },
     })
 
-    // Fetch raw args while tool is still running.
-    botsApiMock.getToolOutput.mockResolvedValueOnce({
-      messageId: 77,
-      toolCallId: 'tc-live-1',
-      rawArgs: '{\n  "command": "sleep 1 && echo done"\n}',
-      hasRawArgs: true,
-      output: '',
-    })
-    const midRun = await useBots.getState().loadToolOutput(botId, 77)
-    expect(midRun?.output).toBe('')
-    expect(useBots.getState().toolOutputsByBot[botId]?.[77]).toBeDefined()
+    // 1. In-flight running-state detail fetch when tool_end arrives: must not overwrite cache or capture post-tool_end calls.
+    const staleRunningDeferred = createDeferred<BotToolOutputDetail | null>()
+    const freshCompletedDeferred = createDeferred<BotToolOutputDetail | null>()
+    botsApiMock.getToolOutput
+      .mockReturnValueOnce(staleRunningDeferred.promise)
+      .mockReturnValueOnce(freshCompletedDeferred.promise)
 
-    // Tool finishes -> store evicts stale running cache so completed output is fetched on next demand.
+    const pStale = useBots.getState().loadToolOutput(botId, 77)
+    expect(botsApiMock.getToolOutput).toHaveBeenCalledTimes(1)
+
+    // tool_end arrives BEFORE staleRunningDeferred resolves!
     useBots.getState().observeEvent(botId, {
       type: 'tool_end',
       id: 'tc-live-1',
@@ -695,9 +829,153 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       outputTruncated: true,
       outputTotalChars: 2000,
     })
-    // Flush batcher via openBot/abort or wait a micro-frame.
     await new Promise((r) => setTimeout(r, 40))
-    expect(useBots.getState().toolOutputsByBot[botId]?.[77]).toBeUndefined()
+
+    // Post-tool_end fetch must start a fresh IPC request rather than deduping onto the stale in-flight promise.
+    const pFresh = useBots.getState().loadToolOutput(botId, 77)
+    expect(botsApiMock.getToolOutput).toHaveBeenCalledTimes(2)
+
+    freshCompletedDeferred.resolve({
+      messageId: 77,
+      toolCallId: 'tc-live-1',
+      rawArgs: '{\n  "command": "sleep 1 && echo done"\n}',
+      hasRawArgs: true,
+      output: 'COMPLETED_OUTPUT',
+    })
+    expect((await pFresh)?.output).toBe('COMPLETED_OUTPUT')
+    expect(useBots.getState().toolOutputsByBot[botId]?.[77]?.output).toBe('COMPLETED_OUTPUT')
+
+    // Late resolution of stale running promise must return null and MUST NOT overwrite the completed cache!
+    staleRunningDeferred.resolve({
+      messageId: 77,
+      toolCallId: 'tc-live-1',
+      rawArgs: '{\n  "command": "sleep 1 && echo done"\n}',
+      hasRawArgs: true,
+      output: '',
+    })
+    expect(await pStale).toBeNull()
+    expect(useBots.getState().toolOutputsByBot[botId]?.[77]?.output).toBe('COMPLETED_OUTPUT')
+
+    // 2. Conversation clear invalidates in-flight fetches so stale promises cannot repopulate cache.
+    const clearDeferred = createDeferred<BotToolOutputDetail | null>()
+    botsApiMock.getToolOutput.mockReturnValueOnce(clearDeferred.promise)
+    const pBeforeClear = useBots.getState().loadToolOutput(botId, 88)
+    useBots.getState().observeConversationCleared({
+      botId,
+      clearedAt: Date.now(),
+      deletedMessages: 1,
+      deletedPins: 0,
+      deletedAttachments: 0,
+      purgedQueued: 0,
+    })
+    clearDeferred.resolve({ messageId: 88, toolCallId: 'tc-88', output: 'stale-after-clear' })
+    expect(await pBeforeClear).toBeNull()
+    expect(useBots.getState().toolOutputsByBot[botId]?.[88]).toBeUndefined()
+
+    // 3. Store reset invalidates in-flight fetches too.
+    const resetDeferred = createDeferred<BotToolOutputDetail | null>()
+    botsApiMock.getToolOutput.mockReturnValueOnce(resetDeferred.promise)
+    const pBeforeReset = useBots.getState().loadToolOutput(botId, 99)
+    useBots.getState().reset()
+    resetDeferred.resolve({ messageId: 99, toolCallId: 'tc-99', output: 'stale-after-reset' })
+    expect(await pBeforeReset).toBeNull()
+    expect(useBots.getState().toolOutputsByBot[botId]?.[99]).toBeUndefined()
+  })
+
+  it('invalidates cached AND in-flight tool details in Remote Web store on tool_end, conversation clear, and handleUnauthorized', async () => {
+    vi.clearAllMocks()
+    useRemoteBots.getState().handleUnauthorized('reset')
+
+    // Connect SSE stream through bootstrap so remoteSseEventHandler is wired.
+    await useRemoteBots.getState().bootstrap()
+    expect(remoteSseEventHandler).not.toBeNull()
+
+    const botId = 'bot-rw-race'
+    useRemoteBots.setState({
+      transcripts: {
+        [botId]: applyAgentChatEvent(EMPTY_TRANSCRIPT, {
+          type: 'tool_start',
+          id: 'tc-rw-live',
+          messageId: '501',
+          name: 'bash',
+          summary: 'echo working',
+          hasRawArgs: true,
+          inputTruncated: true,
+          inputTotalChars: 30,
+        }),
+      },
+    })
+
+    // 1. In-flight running fetch interrupted by SSE tool_end.
+    const staleDeferred = createDeferred<BotToolOutputDetail | null>()
+    const freshDeferred = createDeferred<BotToolOutputDetail | null>()
+    remoteApiMock.getToolOutput
+      .mockReturnValueOnce(staleDeferred.promise)
+      .mockReturnValueOnce(freshDeferred.promise)
+
+    const pStale = useRemoteBots.getState().loadToolOutput(botId, 501)
+    expect(remoteApiMock.getToolOutput).toHaveBeenCalledTimes(1)
+
+    remoteSseEventHandler!('bots:event', {
+      botId,
+      event: {
+        type: 'tool_end',
+        id: 'tc-rw-live',
+        messageId: '501',
+        isError: false,
+        output: 'preview…',
+        outputTruncated: true,
+        outputTotalChars: 3000,
+      },
+    })
+    await new Promise((r) => setTimeout(r, 40))
+
+    const pFresh = useRemoteBots.getState().loadToolOutput(botId, 501)
+    expect(remoteApiMock.getToolOutput).toHaveBeenCalledTimes(2)
+
+    freshDeferred.resolve({
+      messageId: 501,
+      toolCallId: 'tc-rw-live',
+      rawArgs: '{\n  "command": "echo working"\n}',
+      hasRawArgs: true,
+      output: 'RW_COMPLETED_OUTPUT',
+    })
+    expect((await pFresh)?.output).toBe('RW_COMPLETED_OUTPUT')
+
+    staleDeferred.resolve({
+      messageId: 501,
+      toolCallId: 'tc-rw-live',
+      rawArgs: '{\n  "command": "echo working"\n}',
+      hasRawArgs: true,
+      output: '',
+    })
+    expect(await pStale).toBeNull()
+    expect(useRemoteBots.getState().toolOutputsByBot[botId]?.[501]?.output).toBe('RW_COMPLETED_OUTPUT')
+
+    // 2. SSE bots:conversation-cleared invalidates in-flight fetches.
+    const clearDeferred = createDeferred<BotToolOutputDetail | null>()
+    remoteApiMock.getToolOutput.mockReturnValueOnce(clearDeferred.promise)
+    const pClear = useRemoteBots.getState().loadToolOutput(botId, 502)
+    remoteSseEventHandler!('bots:conversation-cleared', {
+      botId,
+      clearedAt: Date.now(),
+      deletedMessages: 1,
+      deletedPins: 0,
+      deletedAttachments: 0,
+      purgedQueued: 0,
+    })
+    clearDeferred.resolve({ messageId: 502, toolCallId: 'tc-502', output: 'stale' })
+    expect(await pClear).toBeNull()
+    expect(useRemoteBots.getState().toolOutputsByBot[botId]?.[502]).toBeUndefined()
+
+    // 3. handleUnauthorized invalidates in-flight fetches.
+    const unauthDeferred = createDeferred<BotToolOutputDetail | null>()
+    remoteApiMock.getToolOutput.mockReturnValueOnce(unauthDeferred.promise)
+    const pUnauth = useRemoteBots.getState().loadToolOutput(botId, 503)
+    useRemoteBots.getState().handleUnauthorized('expired')
+    unauthDeferred.resolve({ messageId: 503, toolCallId: 'tc-503', output: 'stale' })
+    expect(await pUnauth).toBeNull()
+    expect(useRemoteBots.getState().toolOutputsByBot[botId]?.[503]).toBeUndefined()
   })
 
   it('formats diagnostic and section copy blocks accurately for full, safety-capped, legacy, running, and denied calls', () => {
@@ -886,12 +1164,43 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       expect(loadingDialogHtml).toContain(TOOL_DETAIL_LOADING_LABEL)
       expect(loadingDialogHtml).not.toContain('truncated at safety limit')
 
+      // Unhydrated initial mount or failed-fetch state (needsFetch: true, loadingFull: false): must NOT render wrong preview-length truncation counts or legacy note!
+      const unhydratedPreviewItem: Extract<AgentTranscriptItem, { kind: 'tool' }> = {
+        ...botToolItem,
+        rawArgsTruncated: true,
+        rawArgsTotalChars: 270_000,
+        outputStorageTruncated: true,
+        outputTotalChars: 310_000,
+      }
+      const unhydratedDialogHtml = renderToStaticMarkup(
+        createElement(ToolDetailDialog, {
+          item: unhydratedPreviewItem,
+          resolved: resolveToolCallDetails(unhydratedPreviewItem),
+          actorLabel: 'Builder',
+          loadingFull: false,
+          needsFetch: true,
+          loadFullError: 'Temporary network error',
+          onRetryLoad: vi.fn(),
+          copyStates: { all: 'idle', input: 'idle', output: 'idle' },
+          onCopyAll: vi.fn(),
+          onCopyInput: vi.fn(),
+          onCopyOutput: vi.fn(),
+          onClose: vi.fn(),
+          variant,
+          testIdPrefix: 'bot',
+        }),
+      )
+      expect(unhydratedDialogHtml).toContain('Temporary network error')
+      expect(unhydratedDialogHtml).not.toContain('truncated at safety limit')
+      expect(unhydratedDialogHtml).not.toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
+
       const dialogHtml = renderToStaticMarkup(
         createElement(ToolDetailDialog, {
           item: botToolItem,
           resolved: resolvedCapped,
           actorLabel: 'Builder',
           loadingFull: false,
+          needsFetch: false,
           copyStates: { all: 'idle', input: 'idle', output: 'idle' },
           onCopyAll: vi.fn(),
           onCopyInput: vi.fn(),
@@ -932,5 +1241,274 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     expect(legacyDialogHtml).toContain('data-testid="bot-tool-modal-legacy-note"')
     expect(legacyDialogHtml).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
     expect(defaultBotSettings().showThinkingAndTools).toBe(false)
+  })
+
+  it('captures >4k and safety-capped CLI/Antigravity built-in and MCP tool calls without double-truncating displayInput', async () => {
+    const homeDir = await makeTempDir('opengit-cli-tool-capture-')
+    const adapter = createAntigravityCliBotAdapter({ antigravityBin: process.execPath })
+    const registry = new BotToolRegistry()
+    const mcpBridge = createBotMcpBridgeServer()
+    cleanups.push(() => mcpBridge.close())
+
+    let spoolPath = ''
+    let ptySeq = 0
+    let ptyScrollback = ''
+    let ptyLive = true
+    const dataListeners = new Set<(chunk: string, seq: number) => void>()
+    const exitListeners = new Set<(info: { exitCode: number; signal?: number }) => void>()
+    const fakePty: ReturnType<NonNullable<CreateCliBotSessionHandleOptions['createPty']>> = {
+      pid: 4242,
+      cols: 120,
+      rows: 40,
+      isLive: () => ptyLive,
+      write: () => {},
+      writePrompt: async () => true,
+      resize: () => {},
+      getScrollback: () => ptyScrollback,
+      getScrollbackSnapshot: () => ({ data: ptyScrollback, seq: ptySeq }),
+      kill: async () => {
+        if (!ptyLive) return
+        ptyLive = false
+        for (const cb of exitListeners) cb({ exitCode: 0 })
+      },
+      onData: (cb) => {
+        dataListeners.add(cb)
+        return () => dataListeners.delete(cb)
+      },
+      onExit: (cb) => {
+        exitListeners.add(cb)
+        return () => exitListeners.delete(cb)
+      },
+    }
+
+    const handle = await createCliBotSessionHandle({
+      botId: 'bot-cli-196',
+      getBotName: () => 'CLI Bot',
+      homeDir,
+      harnessId: 'antigravity',
+      adapter,
+      mcpBridge,
+      registry,
+      getProfileIdentity: () => defaultBotProfileIdentity(),
+      initialModel: null,
+      initialReasoningEffort: null,
+      initialConversationId: null,
+      createPty: (opts) => {
+        spoolPath = opts.env?.OPENGIT_CLI_BOT_SPOOL ?? ''
+        setTimeout(() => {
+          const chunk = 'Antigravity ready\n❯ '
+          ptyScrollback += chunk
+          ptySeq += 1
+          for (const cb of dataListeners) cb(chunk, ptySeq)
+        }, 10)
+        return fakePty
+      },
+      timings: {
+        readyFallbackMs: 80,
+        readyAfterOutputMs: 25,
+        activeSyncPollMs: 25,
+        submitDelayMs: 10,
+      },
+    })
+    cleanups.push(() => handle.dispose())
+
+    const events: AgentChatEvent[] = []
+    handle.subscribe((ev) => {
+      if ('type' in ev) events.push(ev as AgentChatEvent)
+    })
+
+    const longBuiltinContent = 'export const x = "' + 'K'.repeat(5_500) + 'CLI_BUILTIN_TAIL";'
+    const longBuiltinOutput = 'WROTE_FILE_' + 'O'.repeat(5_500) + '_CLI_OUT_TAIL'
+    const longMcpArg = 'M'.repeat(5_200) + 'CLI_MCP_ARG_TAIL'
+    const hugeMcpOutput = 'H'.repeat(MAX_BOT_TOOL_DETAIL_CHARS + 2_048)
+
+    const promptPromise = handle.prompt('Run built-in and MCP tools')
+    await vi.waitFor(() => expect(spoolPath).toBeTruthy(), { timeout: 3_000 })
+
+    // Emit PreToolUse / PostToolUse hooks for:
+    // 1) Built-in `write` (exercises cliBotBackend.ts raw fallback displayInput <= 600 & single `…`, never `……`)
+    // 2) Antigravity `write_file` (>4k args + >4k output)
+    // 3) `call_mcp_tool` (normalized MCP tool with >4k args and >262,144 safety-cap output)
+    // 4) `mcp:linear/create_issue` (>4k args)
+    const hookLines = [
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: { id: 'cli-write-fallback-1', name: 'write', args: { path: 'src/big.ts', content: longBuiltinContent } },
+      }),
+      JSON.stringify({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: { id: 'cli-write-fallback-1', name: 'write', args: { path: 'src/big.ts', content: longBuiltinContent } },
+        output: longBuiltinOutput,
+      }),
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: { id: 'cli-builtin-1', name: 'write_file', args: { path: 'src/big2.ts', content: longBuiltinContent } },
+      }),
+      JSON.stringify({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: { id: 'cli-builtin-1', name: 'write_file', args: { path: 'src/big2.ts', content: longBuiltinContent } },
+        output: longBuiltinOutput,
+      }),
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: {
+          id: 'cli-mcp-1',
+          name: 'call_mcp_tool',
+          args: { ServerName: 'github', ToolName: 'create_comment', Arguments: { body: longMcpArg } },
+        },
+      }),
+      JSON.stringify({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: {
+          id: 'cli-mcp-1',
+          name: 'call_mcp_tool',
+          args: { ServerName: 'github', ToolName: 'create_comment', Arguments: { body: longMcpArg } },
+        },
+        output: hugeMcpOutput,
+      }),
+      JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: {
+          id: 'cli-mcp-2',
+          name: 'mcp:linear/create_issue',
+          args: { title: 'Big issue', description: longMcpArg },
+        },
+      }),
+      JSON.stringify({
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-cli-196',
+        toolCall: {
+          id: 'cli-mcp-2',
+          name: 'mcp:linear/create_issue',
+          args: { title: 'Big issue', description: longMcpArg },
+        },
+        output: 'Created linear issue',
+      }),
+      JSON.stringify({
+        hookEventName: 'Stop',
+        conversationId: 'conv-cli-196',
+        fullyIdle: true,
+        lastAssistantMessage: 'All CLI tools finished.',
+      }),
+    ]
+    await fs.appendFile(spoolPath, hookLines.join('\n') + '\n', 'utf8')
+    await promptPromise
+
+    const writeFallbackStart = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> =>
+        e.type === 'tool_start' && e.id === 'cli-write-fallback-1',
+    )!
+    expect(writeFallbackStart).toBeDefined()
+    expect(writeFallbackStart.hasRawArgs).toBe(true)
+    expect(writeFallbackStart.rawArgs).toContain('CLI_BUILTIN_TAIL')
+    expect(writeFallbackStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS)
+    expect(writeFallbackStart.input!.endsWith('…')).toBe(true)
+    expect(writeFallbackStart.input!.endsWith('……')).toBe(false)
+
+    // Verify transport compaction and payload compaction do NOT double-truncate displayInput into `……`.
+    const compactedFallbackStart = compactToolEventForTransport(writeFallbackStart, '100') as Extract<
+      AgentChatEvent,
+      { type: 'tool_start' }
+    >
+    expect(compactedFallbackStart.rawArgs).toBeUndefined()
+    expect(compactedFallbackStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS)
+    expect(compactedFallbackStart.input!.endsWith('……')).toBe(false)
+
+    const builtinStart = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start' && e.id === 'cli-builtin-1',
+    )!
+    const builtinEnd = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.id === 'cli-builtin-1',
+    )!
+    expect(builtinStart).toBeDefined()
+    expect(builtinStart.hasRawArgs).toBe(true)
+    expect(builtinStart.rawArgs).toContain('CLI_BUILTIN_TAIL')
+    const compactedStart = compactToolEventForTransport(builtinStart, '101') as Extract<
+      AgentChatEvent,
+      { type: 'tool_start' }
+    >
+    expect(compactedStart.rawArgs).toBeUndefined()
+    expect(compactedStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS + 1)
+    expect(builtinEnd.output).toBe(longBuiltinOutput)
+    expect(builtinEnd.outputTotalChars).toBe(longBuiltinOutput.length)
+
+    // Normalized `call_mcp_tool` -> `github/create_comment` with >4k rawArgs and >262,144 safety-cap output.
+    const mcp1Start = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start' && e.id === 'cli-mcp-1',
+    )!
+    const mcp1End = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.id === 'cli-mcp-1',
+    )!
+    expect(mcp1Start.name).toBe('github/create_comment')
+    expect(mcp1Start.rawArgs).toContain('CLI_MCP_ARG_TAIL')
+    expect(mcp1End.output.length).toBe(MAX_BOT_TOOL_DETAIL_CHARS)
+    expect(mcp1End.outputTotalChars).toBe(MAX_BOT_TOOL_DETAIL_CHARS + 2_048)
+    expect(mcp1End.outputStorageTruncated).toBe(true)
+
+    // Normalized `mcp:linear/create_issue` -> `linear/create_issue` with >4k rawArgs.
+    const mcp2Start = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start' && e.id === 'cli-mcp-2',
+    )!
+    expect(mcp2Start.name).toBe('linear/create_issue')
+    expect(mcp2Start.rawArgs).toContain('CLI_MCP_ARG_TAIL')
+  })
+
+  it('preserves linked outgoing direct-message tool-row suppression with full rawArgs metadata intact', () => {
+    const linkedTool: Extract<AgentTranscriptItem, { kind: 'tool' }> = {
+      kind: 'tool',
+      id: 'tc-dm-ok',
+      messageId: '201',
+      name: 'message_bot',
+      summary: 'to bot-peer: Hello',
+      rawArgs: JSON.stringify({ botId: 'bot-peer', text: 'Hello ' + 'X'.repeat(4_500) }, null, 2),
+      hasRawArgs: true,
+      rawArgsTotalChars: 4_550,
+      status: 'done',
+      output: 'Delivered',
+      linkedOutgoingMessageId: '202',
+    }
+    const outgoingRow: Extract<AgentTranscriptItem, { kind: 'outgoing_bot_message' }> = {
+      kind: 'outgoing_bot_message',
+      id: '202',
+      text: 'Hello ' + 'X'.repeat(4_500),
+      targetBotId: 'bot-peer',
+      targetBotName: 'Peer',
+      deliveryStatus: 'delivered',
+      toolName: 'message_bot',
+      toolCallId: 'tc-dm-ok',
+    }
+    const failedDmTool: Extract<AgentTranscriptItem, { kind: 'tool' }> = {
+      kind: 'tool',
+      id: 'tc-dm-err',
+      messageId: '203',
+      name: 'message_bot',
+      summary: 'to bot-missing: Hi',
+      rawArgs: JSON.stringify({ botId: 'bot-missing', text: 'Hi' }, null, 2),
+      hasRawArgs: true,
+      rawArgsTotalChars: 45,
+      status: 'error',
+      output: 'Target bot not found',
+    }
+
+    const compacted = compactTranscriptItemsForPayload([linkedTool, outgoingRow, failedDmTool])
+    const visible = visibleTranscriptItems(compacted, false)
+    // Linked successful message_bot tool row remains suppressed even with hasRawArgs/inputTruncated set.
+    expect(visible.some((v) => v.item.kind === 'tool' && v.item.id === 'tc-dm-ok')).toBe(false)
+    // Outgoing direct message bubble stays visible.
+    expect(visible.some((v) => v.item.kind === 'outgoing_bot_message' && v.item.id === '202')).toBe(true)
+    // Failed message_bot tool call remains visible with full rawArgs fetch metadata.
+    const visibleFailed = visible.find((v) => v.item.kind === 'tool' && v.item.id === 'tc-dm-err')?.item as
+      | Extract<AgentTranscriptItem, { kind: 'tool' }>
+      | undefined
+    expect(visibleFailed).toBeDefined()
+    expect(visibleFailed?.hasRawArgs).toBe(true)
+    expect(visibleFailed?.inputTruncated).toBe(true)
   })
 })

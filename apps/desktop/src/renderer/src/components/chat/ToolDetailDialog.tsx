@@ -55,6 +55,8 @@ export interface ToolDetailDialogProps {
   resolved: ResolvedToolCallDetails
   actorLabel?: string
   loadingFull?: boolean
+  /** True when the card still holds only a transport preview (unhydrated or failed fetch). */
+  needsFetch?: boolean
   loadFullError?: string | null
   onRetryLoad?: () => void
   copyStates: {
@@ -75,6 +77,7 @@ export function ToolDetailDialog({
   resolved,
   actorLabel,
   loadingFull = false,
+  needsFetch = false,
   loadFullError = null,
   onRetryLoad,
   copyStates,
@@ -288,7 +291,7 @@ export function ToolDetailDialog({
                 </button>
               )}
             </div>
-            {!loadingFull && resolved.inputStorageTruncated && (
+            {!loadingFull && !needsFetch && resolved.inputStorageTruncated && (
               <div
                 className={cx(`${p}__note`, `${p}__note--warning`)}
                 data-testid={`${testIdPrefix}-tool-modal-input-truncated`}
@@ -296,7 +299,7 @@ export function ToolDetailDialog({
                 {formatToolSafetyCapNotice(resolved.inputText.length, resolved.inputTotalChars)}
               </div>
             )}
-            {!loadingFull && !resolved.inputStorageTruncated && resolved.isLegacyMissingRawArgs && (
+            {!loadingFull && !needsFetch && !resolved.inputStorageTruncated && resolved.isLegacyMissingRawArgs && (
               <div className={`${p}__note`} data-testid={`${testIdPrefix}-tool-modal-legacy-note`}>
                 {LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE}
               </div>
@@ -335,7 +338,7 @@ export function ToolDetailDialog({
                 </button>
               )}
             </div>
-            {!loadingFull && resolved.outputStorageTruncated && (
+            {!loadingFull && !needsFetch && resolved.outputStorageTruncated && (
               <div
                 className={cx(`${p}__note`, `${p}__note--warning`)}
                 data-testid={`${testIdPrefix}-tool-modal-output-truncated`}

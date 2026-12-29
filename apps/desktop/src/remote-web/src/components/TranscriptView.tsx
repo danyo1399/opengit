@@ -796,6 +796,7 @@ function ToolRow({
           resolved={resolved}
           actorLabel={botName}
           loadingFull={loadingFull && !cachedToolOutput}
+          needsFetch={needsFetch}
           loadFullError={!cachedToolOutput ? loadFullError : null}
           onRetryLoad={() => setRetrySeq((n) => n + 1)}
           copyStates={copyStates}
