@@ -1945,4 +1945,77 @@ describe('Reviewer round 1 regression tests: claim-vs-cancel race, startup chann
     expect(cancelByB.isError).toBeFalsy()
     expect((cancelByB.details as { ok?: boolean })?.ok).toBe(true)
   })
+
+  it('requires exact canonical ID ownership in get_task and cancel_task when botId is omitted (prevents foreign owner ID colliding with owned bot name slug)', async () => {
+    const cancelCalls: Array<{ botId: string; taskId: string }> = []
+    const getCalls: Array<{ botId: string; taskId: string }> = []
+    const foreignOwnerId = 'qa-release' // canonical ID of an unrelated peer bot that equals caller sub-bot's name slug!
+    const foreignTaskId = 'wait:foreign-wait-1'
+
+    const fakeService = {
+      listTasks: async () => ({
+        botId: 'owner-1',
+        tasks: [],
+        activeCount: 0,
+        totalCount: 0,
+        hasMore: false,
+      }),
+      getTask: async (botId: string, taskId: string) => {
+        getCalls.push({ botId, taskId })
+        return null
+      },
+      cancelTask: async (input: { botId: string; taskId: string }) => {
+        cancelCalls.push({ botId: input.botId, taskId: input.taskId })
+        return { ok: true, outcome: 'cancelled' as const, taskId: input.taskId }
+      },
+      resolveTaskOwnerBotIds: async (taskId: string) => (taskId === foreignTaskId ? [foreignOwnerId] : []),
+    }
+
+    const catalog = new BotToolRegistry()
+    registerBotTaskTools(catalog, {
+      getService: () => fakeService as never,
+      listBots: () => [
+        { id: 'owner-1', name: 'Owner One', parentBotId: null },
+        { id: 'calm-heron', name: 'QA / Release', parentBotId: 'owner-1' }, // name slug === 'qa-release' === foreignOwnerId!
+        { id: foreignOwnerId, name: 'Foreign Peer', parentBotId: null },
+      ],
+    })
+
+    const ctx = {
+      botId: 'owner-1',
+      botName: 'Owner One',
+      homeDir: os.tmpdir(),
+      profileIdentity: { profileId: 'p', profileName: 'P', authorName: 'A', email: 'a@b.c' },
+      emit: () => {},
+    }
+
+    const getRes = await catalog.executeTool('get_task', { taskId: foreignTaskId }, ctx)
+    expect(getRes.isError).toBe(true)
+    expect((getRes.details as { code?: string })?.code).toBe('access_denied')
+    expect(getCalls).toHaveLength(0)
+
+    const cancelRes = await catalog.executeTool('cancel_task', { taskId: foreignTaskId }, ctx)
+    expect(cancelRes.isError).toBe(true)
+    expect((cancelRes.details as { code?: string })?.code).toBe('access_denied')
+    expect(cancelCalls).toHaveLength(0)
+
+    // Also verify when caller's OWN name slug equals the foreign owner's canonical ID
+    const selfSlugCatalog = new BotToolRegistry()
+    registerBotTaskTools(selfSlugCatalog, {
+      getService: () => fakeService as never,
+      listBots: () => [
+        { id: 'owner-2', name: 'QA / Release', parentBotId: null },
+        { id: foreignOwnerId, name: 'Foreign Peer', parentBotId: null },
+      ],
+    })
+    const selfCtx = { ...ctx, botId: 'owner-2', botName: 'QA / Release' }
+    const selfGetRes = await selfSlugCatalog.executeTool('get_task', { taskId: foreignTaskId }, selfCtx)
+    expect(selfGetRes.isError).toBe(true)
+    expect((selfGetRes.details as { code?: string })?.code).toBe('access_denied')
+    const selfCancelRes = await selfSlugCatalog.executeTool('cancel_task', { taskId: foreignTaskId }, selfCtx)
+    expect(selfCancelRes.isError).toBe(true)
+    expect((selfCancelRes.details as { code?: string })?.code).toBe('access_denied')
+    expect(getCalls).toHaveLength(0)
+    expect(cancelCalls).toHaveLength(0)
+  })
 })

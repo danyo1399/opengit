@@ -634,7 +634,7 @@ export function resolveChannelMentionFromText(input: {
       const atPos = segText.indexOf('@', idx)
       if (atPos < 0) break
       // Skip email-like patterns and double-`@` where "@" is immediately preceded by word/email/@ chars.
-      if (atPos > 0 && /[\p{L}\p{N}_.+-@]/u.test(segText[atPos - 1])) {
+      if (atPos > 0 && /[\p{L}\p{N}_.+@-]/u.test(segText[atPos - 1])) {
         idx = atPos + 1
         continue
       }
@@ -659,7 +659,7 @@ export function resolveChannelMentionFromText(input: {
       // Note: `-` is intentionally NOT in the boundary class so `@qa-helper` never partially matches `QA`.
       let matchedKnown: string | null = null
       for (const candidateToken of uniqueTokens) {
-        const pattern = new RegExp(`^${escapeRegex(candidateToken)}(?=$|[\\s,.:;!?()\\[\\]{}"'])`, 'i')
+        const pattern = new RegExp(`^${escapeRegex(candidateToken)}(?=$|[\\s,.:;!?()\\[\\]{}<>"'])`, 'i')
         const m = pattern.exec(after)
         if (m) {
           matchedKnown = candidateToken
@@ -673,7 +673,7 @@ export function resolveChannelMentionFromText(input: {
       }
 
       // 3. Fallback single-token mention (preserving `-` so `@qa-helper` extracts intact).
-      const tokenMatch = /^([^\s,.:;!?()[\]{}"']+)/.exec(after)
+      const tokenMatch = /^([^\s,.:;!?()[\]{}<>"']+)/.exec(after)
       if (tokenMatch) {
         foundLabels.push(tokenMatch[1])
         idx = atPos + 1 + tokenMatch[0].length
@@ -921,8 +921,8 @@ export function projectChannelMessageText(
   currentNameById: ReadonlyMap<string, string>,
 ): string {
   const segments = splitMarkdownCodeSegments(text)
-  const boundaryLookahead = '(?=$|[\\s,.:;!?()\\[\\]{}"\'])'
-  const prefixBoundary = '(^|[^\\p{L}\\p{N}_.+-@])'
+  const boundaryLookahead = '(?=$|[\\s,.:;!?()\\[\\]{}<>"\'])'
+  const prefixBoundary = '(^|[^\\p{L}\\p{N}_.+@-])'
 
   for (const mention of mentions) {
     const displayName = resolveChannelDisplayName(mention.botId, mention.nameAtSend, currentNameById)
@@ -946,7 +946,7 @@ export function projectChannelMessageText(
       let chunk = seg.text
 
       // 1. Quoted old display name: @"Old Name" -> @"New Name" / @NewName
-      chunk = chunk.replace(quotedOldRe, quotedReplacement)
+      chunk = chunk.replace(quotedOldRe, () => quotedReplacement)
 
       // 2. Bare old display name and/or old name slug (never rewriting @<canonical-id>).
       if (oldSlugEqualsOldNameLower) {
@@ -970,14 +970,14 @@ export function projectChannelMessageText(
             `${prefixBoundary}@${escapeRegex(oldName)}${boundaryLookahead}`,
             'giu',
           )
-          chunk = chunk.replace(bareOldRe, `$1@${displayName}`)
+          chunk = chunk.replace(bareOldRe, (_full, lead: string) => `${lead}@${displayName}`)
         }
         if (oldSlug && !oldSlugEqualsId) {
           const slugOldRe = new RegExp(
             `${prefixBoundary}@${escapeRegex(oldSlug)}${boundaryLookahead}`,
             'giu',
           )
-          chunk = chunk.replace(slugOldRe, `$1${slugReplacement}`)
+          chunk = chunk.replace(slugOldRe, (_full, lead: string) => `${lead}${slugReplacement}`)
         }
       }
 

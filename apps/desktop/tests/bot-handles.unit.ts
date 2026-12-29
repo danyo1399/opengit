@@ -25,7 +25,7 @@ import type {
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
-import { resolveOwnedTargetBot } from '../src/main/botSubBots'
+import { matchesBotSearchTerms, resolveOwnedTargetBot } from '../src/main/botSubBots'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 import { toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
@@ -598,6 +598,27 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
       ok: true,
       mention: { botId: 'brisk-owl', nameAtSend: 'QA Helper' },
     })
+
+    // Punctuation-preceded mentions (ASCII chars between '+' and '@', e.g. `:`, `<`, `,`, `/`, `=`)
+    for (const sample of [
+      'to:@qa-helper',
+      '<@qa-helper>',
+      'hi,@qa-helper',
+      '@qa-helper,@qa-helper',
+      'see/@qa-helper',
+      'target=@qa-helper',
+    ]) {
+      expect(
+        resolveChannelMentionFromText({
+          text: sample,
+          senderBotId: 'mottled-crab',
+          members,
+        }),
+      ).toEqual({
+        ok: true,
+        mention: { botId: 'brisk-owl', nameAtSend: 'QA Helper' },
+      })
+    }
   })
 
   it('projects @<old-name-slug>, @OldName, and @"Old Name" on rename without corrupting code spans or rewriting @<id>', () => {
@@ -605,6 +626,7 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     const renamed = new Map([['mottled-crab', 'Release Scribe']])
     const input = [
       'Ping @docs-worker, @Docs Worker, @"Docs Worker", and stable @mottled-crab.',
+      'Punctuation: to:@docs-worker <@docs-worker> hi,@docs-worker @docs-worker,@docs-worker to:@Docs Worker.',
       'Do not touch @docs-worker-extra, user@docs-worker.com, `@docs-worker`, or:',
       '```md',
       '@docs-worker @Docs Worker @"Docs Worker"',
@@ -615,12 +637,23 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     expect(projected).toBe(
       [
         'Ping @release-scribe, @Release Scribe, @"Release Scribe", and stable @mottled-crab.',
+        'Punctuation: to:@release-scribe <@release-scribe> hi,@release-scribe @release-scribe,@release-scribe to:@Release Scribe.',
         'Do not touch @docs-worker-extra, user@docs-worker.com, `@docs-worker`, or:',
         '```md',
         '@docs-worker @Docs Worker @"Docs Worker"',
         '```',
       ].join('\n'),
     )
+
+    // Display names containing `$` (`$1`, `$&`, `$$`) must not corrupt rename projection
+    const renamedDollar = new Map([['mottled-crab', 'Cost $100 $& $1 Bot']])
+    expect(
+      projectChannelMessageText(
+        'Check @Docs Worker and @"Docs Worker" and @docs-worker.',
+        mentions,
+        renamedDollar,
+      ),
+    ).toBe('Check @Cost $100 $& $1 Bot and @"Cost $100 $& $1 Bot" and @cost-100-1-bot.')
 
     // Even when old display name's slug equals the canonical bot ID, @<id> MUST NEVER be rewritten on rename!
     const idSlugMentions = [{ botId: 'mottled-crab', nameAtSend: 'Mottled Crab' }]
@@ -666,6 +699,12 @@ describe('Channel mentions, longest-first boundary extraction, rename projection
     expect(matchesChannelEventSearch(ev, '@lead-owner', currentNames)).toBe(true)
     expect(matchesChannelEventSearch(ev, '@mottled-crab', currentNames)).toBe(true)
     expect(matchesChannelEventSearch(ev, '@nonexistent-bot', currentNames)).toBe(false)
+
+    // matchesBotSearchTerms also NFKD-normalizes accented @handle search terms
+    const accentedBot = { id: 'bot-cafe01', name: 'Café Bot', about: 'Brews docs.' }
+    expect(matchesBotSearchTerms(accentedBot, ['@café-bot'])).toBe(true)
+    expect(matchesBotSearchTerms(accentedBot, ['@cafe-bot'])).toBe(true)
+    expect(matchesBotSearchTerms(accentedBot, ['@bot-cafe01'])).toBe(true)
   })
 
   it('resolves post_channel_message targets consistently across mention, botId, inline text, peer hints, and foreign sub-bot isolation', () => {

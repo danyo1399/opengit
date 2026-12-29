@@ -366,7 +366,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         let authorizedTargetId: string | null = null
         for (const candidateId of orderedCandidates) {
           const ownerAuth = resolveOwnedTargetBot(ctx.botId, candidateId, bots)
-          if (ownerAuth.allowed) {
+          if (ownerAuth.allowed && ownerAuth.targetBotId === candidateId) {
             authorizedTargetId = ownerAuth.targetBotId
             break
           }
@@ -471,7 +471,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
           let matchedAuth: Extract<ReturnType<typeof resolveOwnedTargetBot>, { allowed: true }> | null = null
           for (const candidateId of orderedCandidates) {
             const ownerAuth = resolveOwnedTargetBot(ctx.botId, candidateId, bots)
-            if (ownerAuth.allowed) {
+            if (ownerAuth.allowed && ownerAuth.targetBotId === candidateId) {
               matchedAuth = ownerAuth
               break
             }

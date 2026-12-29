@@ -327,11 +327,15 @@ export function matchesBotSearchTerms(
   const slugLower = deriveBotNameSlug(bot.name) ?? ''
   return terms.every((term) => {
     const stripped = term.startsWith('@') && term.length > 1 ? term.slice(1) : term
+    const slugTerm = stripped
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
     return (
       nameLower.includes(term) ||
       aboutLower.includes(term) ||
       idLower.includes(stripped) ||
-      (slugLower !== '' && slugLower.includes(stripped))
+      (slugLower !== '' && slugLower.includes(slugTerm))
     )
   })
 }
