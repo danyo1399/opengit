@@ -322,17 +322,15 @@ describe('Shared owner-target authorization matrix (TR-1, FR-2, FR-8)', () => {
     const subToSibling = resolveOwnedTargetBot('bot-sub-1', 'bot-sub-2', bots)
     expect(subToSibling).toMatchObject({ allowed: false, code: 'access_denied' })
 
-    // Sub-bot -> unrelated peer / foreign sub rejected
-    expect(resolveOwnedTargetBot('bot-sub-1', 'bot-peer', bots)).toMatchObject({
-      allowed: false,
-      code: 'access_denied',
-    })
-    expect(resolveOwnedTargetBot('bot-sub-1', 'bot-peer-sub', bots)).toMatchObject({
-      allowed: false,
-      code: 'access_denied',
-    })
+    // Sub-bot -> unrelated peer / foreign sub rejected with generic not_found (scope-before-resolution security)
+    const subToPeer = resolveOwnedTargetBot('bot-sub-1', 'bot-peer', bots)
+    expect(subToPeer).toMatchObject({ allowed: false, code: 'not_found' })
+    if (!subToPeer.allowed) expect(subToPeer.reason).not.toContain('Peer')
+    const subToForeignSub = resolveOwnedTargetBot('bot-sub-1', 'bot-peer-sub', bots)
+    expect(subToForeignSub).toMatchObject({ allowed: false, code: 'not_found' })
+    if (!subToForeignSub.allowed) expect(subToForeignSub.reason).not.toContain('Peer Sub')
 
-    // Peer top-level -> peer top-level and foreign sub-bot rejected, listing own allowed targets
+    // Peer top-level -> visible peer top-level rejected with access_denied; invisible foreign sub-bot rejected with generic not_found
     const ownerToPeer = resolveOwnedTargetBot('bot-owner', 'bot-peer', bots)
     expect(ownerToPeer).toMatchObject({ allowed: false, code: 'access_denied' })
     if (!ownerToPeer.allowed) {
@@ -340,7 +338,8 @@ describe('Shared owner-target authorization matrix (TR-1, FR-2, FR-8)', () => {
       expect(ownerToPeer.reason).toContain('bot-sub-1')
     }
     const ownerToForeignSub = resolveOwnedTargetBot('bot-owner', 'bot-peer-sub', bots)
-    expect(ownerToForeignSub).toMatchObject({ allowed: false, code: 'access_denied' })
+    expect(ownerToForeignSub).toMatchObject({ allowed: false, code: 'not_found' })
+    if (!ownerToForeignSub.allowed) expect(ownerToForeignSub.reason).not.toContain('Peer Sub')
 
     // Unknown target rejected with allowed targets hint
     const unknown = resolveOwnedTargetBot('bot-owner', 'bot-does-not-exist', bots)

@@ -1066,14 +1066,18 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
     expect(subASession.toolSet?.activeTools).toContain('read_channel')
     expect(subASession.toolSet?.activeTools).toContain('notify_user')
 
-    // Sub-bot -> direct parent message_bot SUCCEEDS (no channel event); sibling and peer message_bot are REJECTED!
+    // Sub-bot -> direct parent message_bot SUCCEEDS (no channel event); sibling is rejected with channel hint;
+    // out-of-scope cross-channel peer returns generic not_found (scope-before-resolution security, #204).
     expect(toolResults.subMsgOwner.isError).toBe(false)
     expect(toolResults.subMsgSibling.isError).toBe(true)
     expect(toolResults.subMsgSibling.text).toMatch(/direct parent/i)
+    expect(toolResults.subMsgSibling.text).toMatch(/post_channel_message/i)
     expect(toolResults.subMsgPeer.isError).toBe(true)
-    expect(toolResults.subMsgPeer.text).toMatch(/direct parent/i)
+    expect(toolResults.subMsgPeer.text).toMatch(/not found|not visible/i)
+    expect(toolResults.subMsgPeer.text).not.toContain('Owner Two')
 
-    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting unrelated peer/sibling or owner targeting foreign sub-bot MUST fail server-side with zero delivery or wake!
+    // Direct bypass of beforeToolCall on sharedCatalog: sub-bot targeting unrelated peer or owner targeting foreign sub-bot
+    // MUST fail server-side with generic not_found (zero discovery/leakage, zero delivery or wake)!
     const wokenBeforeBypass = wokenBots.length
     const directSubBypass = await sharedCatalog.executeCatalogTool(
       'message_bot',
@@ -1086,8 +1090,9 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       { enforceWorkflowEligible: false },
     )
     expect(directSubBypass.isError).toBe(true)
-    expect(directSubBypass.text).toMatch(/direct parent/i)
-    expect(directSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
+    expect(directSubBypass.text).toMatch(/not found|not visible/i)
+    expect(directSubBypass.text).not.toContain('Owner Two')
+    expect(directSubBypass.details).toMatchObject({ delivered: false, code: 'not_found' })
 
     const directOwnerForeignSubBypass = await sharedCatalog.executeCatalogTool(
       'message_bot',
@@ -1100,8 +1105,9 @@ describe('Channel-only sub-bots (#167): tool removal, server-side rejection, no 
       { enforceWorkflowEligible: false },
     )
     expect(directOwnerForeignSubBypass.isError).toBe(true)
-    expect(directOwnerForeignSubBypass.text).toMatch(/another bot’s channel/i)
-    expect(directOwnerForeignSubBypass.details).toMatchObject({ delivered: false, code: 'access_denied' })
+    expect(directOwnerForeignSubBypass.text).toMatch(/not found|not visible/i)
+    expect(directOwnerForeignSubBypass.text).not.toContain('Foreign Sub')
+    expect(directOwnerForeignSubBypass.details).toMatchObject({ delivered: false, code: 'not_found' })
 
     await new Promise((r) => setTimeout(r, 50))
     expect(wokenBots.length).toBe(wokenBeforeBypass)

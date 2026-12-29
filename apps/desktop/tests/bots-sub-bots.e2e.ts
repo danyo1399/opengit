@@ -619,7 +619,7 @@ describe('Bots: sub-bots and monitoring', () => {
       .waitFor({ timeout: 20_000 })
 
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
-    expect(listReplyText).toContain(`Support Desk (${supportBotId})`)
+    expect(listReplyText).toContain(`Support Desk (@support-desk / @${supportBotId})`)
     expect(listReplyText).toContain('top-level, peer')
     expect(listReplyText).toContain('section: Support')
     expect(listReplyText).toContain('Handles customer billing refund tickets')
@@ -679,7 +679,7 @@ describe('Bots: sub-bots and monitoring', () => {
               type: 'tool_call',
               id: 'call-get-support',
               name: 'get_bot',
-              args: { botId: supportBotId },
+              args: { botId: '@support-desk' },
             }
           }
           if (callerStep === 2) {
@@ -709,7 +709,7 @@ describe('Bots: sub-bots and monitoring', () => {
               type: 'tool_call',
               id: 'call-msg-support',
               name: 'message_bot',
-              args: { botId: supportBotId, text: 'Handle refund #909' },
+              args: { botId: '@support-desk', text: 'Handle refund #909' },
             }
           }
           return 'Dispatched refund #909 after inspecting full profile.'
@@ -792,10 +792,12 @@ describe('Bots: sub-bots and monitoring', () => {
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
 
     // list_bots truncated preview omits the tail beyond 500 chars; get_bot returns full untruncated about + section + kind + relationship!
-    expect(listReplyText).toContain(`Support Desk (${supportBotId})`)
+    expect(listReplyText).toContain(`Support Desk (@support-desk / @${supportBotId})`)
     expect(listReplyText).not.toContain('E2E_FULL_ABOUT_TAIL_909')
 
-    expect(getSupportReplyText).toContain(`Bot "Support Desk" (${supportBotId})`)
+    expect(getSupportReplyText).toContain(`Bot "Support Desk" (@support-desk / @${supportBotId})`)
+    expect(getSupportReplyText).toContain(`- ID: ${supportBotId}`)
+    expect(getSupportReplyText).toContain(`- Handles: @support-desk / @${supportBotId}`)
     expect(getSupportReplyText).toContain('- Kind: top-level (depth 0)')
     expect(getSupportReplyText).toContain('- Relationship: peer')
     expect(getSupportReplyText).toContain(`- Section: Support (${supportGroupId})`)

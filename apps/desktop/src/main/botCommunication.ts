@@ -571,16 +571,16 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by botId (top-level: direct sub-bots or top-level peers; sub-bot: direct parent only)',
+      'Send a direct asynchronous request requiring a reply (with optional quotedMessageId) to a permitted bot by @handle or botId (top-level: direct sub-bots or top-level peers; sub-bot: direct parent only)',
     description:
-      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot by botId and wake it to run headless. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message ONLY their direct parent bot (siblings, other sub-bots, and unrelated bots are rejected). Use post_channel_message for channel collaboration (@<name> mentions). Use list_bots (scope: "channel", "peers", or "all", with optional search and section filters) to discover permitted bot IDs and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received, use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget.',
+      'Initiate a new direct, asynchronous bot-to-bot request (and optionally 1–20 file attachments and/or an optional quotedMessageId) to a permitted bot and wake it to run headless. Target via `botId` using `@<id>` (stable, rename-proof), `@<name-slug>` (dynamic from current display name, e.g. `@software-architect`), or a bare ID/slug. Direct messages are private and never appended to any channel stream. Permissions: top-level bots may message their direct sub-bots or other top-level peer bots; sub-bots may message ONLY their direct parent bot (siblings, other sub-bots, and unrelated bots are rejected). Use post_channel_message for shared channel collaboration. Use list_bots (scope: "channel", "peers", or "all", with optional search and section filters) to discover permitted bot handles (and look up a stable `@<id>` if a name handle was renamed, shadowed, or ambiguous) and get_bot(botId) to inspect a visible bot’s full public profile and status before contacting it. message_bot starts a direct REQUEST that creates a required response obligation on the recipient and a direct_wait task for you — use it for new tasks, alerts, or follow-ups that require a guaranteed answer. To answer or optionally continue an active direct bot message you received, use respond_to_message instead (which delivers a reply needing no acknowledgement). Recipients of message_bot respond explicitly via respond_to_message (or close with noResponse: true) — there are no automatic replies or settle notifications for direct messages. Optional quotedMessageId must be a positive integer referencing an earlier quotable message in YOUR OWN transcript (never a target-bot or cross-bot ID); get IDs from the message #<id> shown on an incoming bot message header or via bot_search_history. Use quotedMessageId only when quoting a specific excerpt adds needed context (avoid quoting entire messages unnecessarily) — quoting is context/metadata only and does not alter delivery, routing, guards, or budgets. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Target bot ID (for top-level bots: a direct sub-bot or another top-level peer; for sub-bots: direct parent bot ID only).',
+            'Target bot handle or ID (`@<id>`, `@<name-slug>`, bare ID, or bare slug; for top-level bots: a direct sub-bot or another top-level peer; for sub-bots: direct parent bot only).',
         },
         text: {
           type: 'string',
@@ -632,16 +632,16 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
           isError: true,
         }
       }
-      if (rawMention || rawBotId.startsWith('@')) {
+      if (rawMention) {
         return {
-          text: 'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
+          text: 'message_bot does not accept a "mention" parameter; pass "botId" with @<id>, @<name-slug>, or a bare ID/slug (or use post_channel_message for channel mentions).',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
       }
       if (!rawBotId) {
         return {
-          text: 'Provide a non-empty target botId.',
+          text: 'Provide a non-empty target botId or @handle.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }
@@ -923,26 +923,26 @@ export function createPostChannelMessageTool(options: {
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Post a message to your flat bot channel addressing a member by @<name> mention (or same-channel botId) and wake them',
+      'Post a message to your flat bot channel addressing a member by @<name-slug>, @<id>, @<name>, or same-channel botId and wake them',
     description:
-      'Post a message (and optionally 1–20 file attachments) to your flat bot channel, appending a canonical message.posted event and durably waking the mentioned channel member with channel/sequence metadata so it can catch up via read_channel. Use this for shared channel collaboration (owner ↔ sub-bot and sub-bot ↔ sub-bot); for private direct parent ↔ sub-bot or peer messaging without channel events, use message_bot and respond_to_message instead. Address a channel member via mention: "@<name>", inline @<name> in text, or same-channel botId (for disambiguating duplicate names). One recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate botIds; targets outside your channel are rejected). Use list_bots (scope: "channel") to discover channel members. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a channel message, answer once directly rather than continuing a loop.',
+      'Post a message (and optionally 1–20 file attachments) to your flat bot channel, appending a canonical message.posted event and durably waking the mentioned channel member with channel/sequence metadata so it can catch up via read_channel. Use this for shared channel collaboration (owner ↔ sub-bot and sub-bot ↔ sub-bot); for private direct parent ↔ sub-bot or peer messaging without channel events, use message_bot and respond_to_message instead. Address a channel member via mention (`@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"`), inline `@<id>`/`@<name-slug>`/`@<name>` in text, or same-channel `botId` (`@<id>`, `@<name-slug>`, or bare ID/slug). Canonical `@<id>` takes precedence over name slugs and display names; one recipient per channel message in v1 (no group/fan-out mentions; self-mention is rejected; ambiguous names return candidate `@<id>` handles; targets outside your channel are rejected). Use list_bots (scope: "channel") to discover channel members and handles. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a channel message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {
         mention: {
           type: 'string',
           description:
-            'Same-channel recipient addressed by "@<name>" (resolved at send time against current channel members).',
+            'Same-channel recipient addressed by `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` (resolved at send time against current channel members).',
         },
         botId: {
           type: 'string',
           description:
-            'Optional explicit same-channel target bot ID (canonical identity for disambiguating duplicate names; may also accept "@<name>").',
+            'Optional explicit same-channel target (`@<id>`, `@<name-slug>`, bare ID/slug, or `@<name>`; use stable `@<id>` to disambiguate duplicate names).',
         },
         text: {
           type: 'string',
           description:
-            'The message text to post to the channel (may include @<name> when mention and botId are omitted; may be empty only when attachments and a target are provided).',
+            'The message text to post to the channel (may include `@<id>`, `@<name-slug>`, `@<name>`, or `@"Name With Spaces"` when mention and botId are omitted; may be empty only when attachments and a target are provided).',
         },
         attachments: {
           type: 'array',
@@ -992,7 +992,7 @@ export function createPostChannelMessageTool(options: {
       }
       if (!rawBotId && !rawMention && !text.includes('@')) {
         return {
-          text: 'Provide a same-channel mention ("@<name>"), botId, or include an @<name> mention in text.',
+          text: 'Provide a same-channel mention ("@<name-slug>", "@<id>", or "@<name>"), botId, or include an @mention in text.',
           details: { delivered: false, code: 'invalid_args' },
           isError: true,
         }

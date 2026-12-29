@@ -81,6 +81,28 @@ export {
 } from './botTasks'
 
 export {
+  computeBotHandleMetadata,
+  deriveBotNameSlug,
+  formatBotHandle,
+  formatBotHandleDisplay,
+  formatBotNameHandle,
+  listVisibleBotsForCaller,
+  matchBotCandidatesByRef,
+  parseBotTargetInput,
+  resolveBotTarget,
+  type BotHandleAliasKind,
+  type BotHandleMetadata,
+  type BotHandleNode,
+  type BotTargetCandidate,
+  type BotTargetScope,
+  type ParsedBotTargetInput,
+  type ResolveBotTargetErrorCode,
+  type ResolveBotTargetResult,
+  type ResolveBotTargetVisibleHintKind,
+} from './botHandles'
+import { formatBotHandle, formatBotNameHandle } from './botHandles'
+
+export {
   areBotsInSameChannel,
   BOT_CHANNEL_EVENT_TYPES,
   BOT_CHANNEL_LIFECYCLE_EVENT_TYPES,
@@ -100,6 +122,7 @@ export {
   resolveBotChannelId,
   resolveChannelDisplayName,
   resolveChannelMentionFromText,
+  resolveChannelMessageTarget,
   resolveExplicitChannelMention,
   type BotChannelAttachmentMeta,
   type BotChannelCursor,
@@ -3061,7 +3084,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const intro = section
     ? `You are "${bot.name.trim()}", a persistent AI assistant inside opengit. You belong to the "${formatSectionNameForIntro(section)}" section.`
     : `You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`
-  const sections: string[] = [intro]
+  const ownIdHandle = formatBotHandle(bot.id)
+  const ownNameHandle = formatBotNameHandle(bot.name)
+  const ownHandleLine =
+    ownNameHandle && ownNameHandle !== ownIdHandle
+      ? `Your handles are \`${ownNameHandle}\` (dynamic, follows your current name) and \`${ownIdHandle}\` (stable ID).`
+      : `Your handle is \`${ownIdHandle}\` (stable ID).`
+  const sections: string[] = [intro, ownHandleLine]
   if (bot.homeDir?.trim()) {
     sections.push(`Your dedicated home folder is ${bot.homeDir.trim()}.`)
   }
@@ -3118,13 +3147,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, direct parent only, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
+          '- Channels (`post_channel_message`/`read_channel`) are separate (no `respond_to_message`); address `@<name-slug>`/`@<id>`.',
         ].join('\n')
       : [
           '## Bot-to-bot messaging',
           '',
           '- Direct requests (`message_bot`, direct sub-bots or top-level peers, no channel events) require `respond_to_message` (reply or `{ noResponse: true }`); replies need no acknowledgement.',
-          '- Channels (`post_channel_message`/`read_channel`) are separate with no `respond_to_message` obligation.',
+          '- Channels (`post_channel_message`/`read_channel`) are separate (no `respond_to_message`); address `@<name-slug>`/`@<id>`.',
         ].join('\n'),
   )
   const subBotLines = [
@@ -3136,11 +3165,17 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
+    const parentIdHandle = formatBotHandle(parentId)
+    const parentNameHandle = parentName ? formatBotNameHandle(parentName) : null
+    const parentHandleSuffix =
+      parentNameHandle && parentNameHandle !== parentIdHandle
+        ? ` Parent handles: \`${parentNameHandle}\` / \`${parentIdHandle}\`.`
+        : ` Parent handle: \`${parentIdHandle}\`.`
     subBotLines.push(
       '',
       parentName
-        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.`
-        : `You are a sub-bot (parent id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.`,
+        ? `You are a sub-bot of "${parentName}" (id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`
+        : `You are a sub-bot (parent id: ${parentId}). Direct-message only your parent (\`message_bot\`/\`respond_to_message\`); use \`post_channel_message\`/\`read_channel\` for channel communication.${parentHandleSuffix}`,
     )
   }
   sections.push(subBotLines.join('\n'))

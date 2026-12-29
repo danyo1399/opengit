@@ -89,6 +89,7 @@ import {
   collectReferencedAttachmentIds,
   compactToolEventForTransport,
   compactTranscriptItemsForPayload,
+  computeBotHandleMetadata,
   defaultBotBuiltinGroupCollapseState,
   DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS,
   DEFAULT_BOT_MAX_LIVE_SESSIONS,
@@ -115,7 +116,7 @@ import {
   isValidBotAvatarKind,
   isValidBotGroupId,
   isValidBotId,
-  listChannelMembers,
+  listVisibleBotsForCaller,
   makeQuoteExcerpt,
   normalizeBotSettings,
   parseBotInboxPartitionKey,
@@ -129,9 +130,9 @@ import {
   renderBotAgentsMd,
   renderBotPersonaPrompt,
   resolveBotChannelId,
+  resolveBotTarget,
   resolveChannelDisplayName,
-  resolveChannelMentionFromText,
-  resolveExplicitChannelMention,
+  resolveChannelMessageTarget,
   sortBotSummariesForList,
   validateBotAvatarEmoji,
   validateBotBackendCreateConfig,
@@ -153,6 +154,7 @@ import {
   type BotCliHarnessInfo,
   type BotDetail,
   type BotGroup,
+  type BotHandleMetadata,
   type BotInboxAttachmentRef,
   type BotInboxItem,
   type BotKnowledgeListOptions,
@@ -252,9 +254,7 @@ import {
   type RespondToMessageResult,
 } from './botCommunication'
 import {
-  canBotManageDescendant,
   canBotMessagePeer,
-  canBotPostToChannelTarget,
   canCreateSubBot,
   formatBotAboutPreview,
   formatChannelSettleWakeText,
@@ -3755,6 +3755,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sectionId: string | null
       about: string
       aboutTruncated: boolean
+      handles?: BotHandleMetadata
     },
   ): SubBotStatusSnapshot {
     const live = resolvedLive.get(record.id)
@@ -3763,6 +3764,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return {
       id: record.id,
       name: record.name,
+      ...(metadata.handles
+        ? {
+            handle: metadata.handles.handle,
+            nameHandle: metadata.handles.nameHandle,
+            handles: metadata.handles.handles,
+            nameHandleShadowed: metadata.handles.nameHandleShadowed,
+            nameHandleAmbiguous: metadata.handles.nameHandleAmbiguous,
+          }
+        : {}),
       botKind: metadata.botKind,
       parentBotId: record.parentBotId,
       parentBotName: metadata.parentBotName,
@@ -5617,33 +5627,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const rawTargetId = typeof input.targetBotId === 'string' ? input.targetBotId.trim() : ''
-    if (!rawTargetId || rawTargetId.startsWith('@')) {
+    const resolvedTarget = resolveBotTarget({
+      callerBotId: input.senderBotId,
+      ref: input.targetBotId,
+      bots: allBots,
+      scope: 'direct_message',
+    })
+    if (!resolvedTarget.ok) {
       return {
         ok: false,
-        code: 'invalid_args',
-        reason:
-          'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
+        code:
+          resolvedTarget.code === 'self_target'
+            ? 'self_message'
+            : resolvedTarget.code === 'ambiguous_target'
+              ? 'ambiguous_mention'
+              : resolvedTarget.code,
+        reason: resolvedTarget.reason,
+        ...(resolvedTarget.candidates ? { candidates: resolvedTarget.candidates } : {}),
       }
     }
-
-    const target = allBots.find((b) => b.id === rawTargetId)
-    if (!target) {
-      return {
-        ok: false,
-        code: 'not_found',
-        reason: `Target bot "${rawTargetId}" does not exist.`,
-      }
-    }
-
-    const access = canBotMessagePeer(input.senderBotId, rawTargetId, allBots)
-    if (!access.allowed) {
-      return {
-        ok: false,
-        code: access.code,
-        reason: access.reason,
-      }
-    }
+    const target = resolvedTarget.bot
 
     let resolvedQuote: MessageQuote | undefined
     let resolvedQuotedMessageId: number | undefined
@@ -5885,105 +5888,30 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const senderChannelId = resolveBotChannelId(input.senderBotId, allBots)
-    if (!senderChannelId) {
+    const resolved = resolveChannelMessageTarget({
+      senderBotId: input.senderBotId,
+      targetBotId: input.targetBotId,
+      mention: input.mention,
+      text: input.text,
+      allBots,
+    })
+    if (!resolved.ok) {
       return {
         ok: false,
-        code: 'not_found',
-        reason: `Channel for bot "${input.senderBotId}" does not exist.`,
+        code: resolved.code,
+        reason: resolved.reason,
+        ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
       }
-    }
-    const channelMembers = listChannelMembers(senderChannelId, allBots)
-
-    let resolvedTargetBotId = ''
-    let resolvedMention: BotChannelMention | null = null
-    const rawTargetId = typeof input.targetBotId === 'string' ? input.targetBotId.trim() : ''
-    const rawMention = typeof input.mention === 'string' ? input.mention.trim() : ''
-
-    if (rawMention || rawTargetId.startsWith('@')) {
-      const mentionInput = rawMention || rawTargetId
-      const mentionResult = resolveExplicitChannelMention({
-        rawMention: mentionInput,
-        senderBotId: input.senderBotId,
-        members: channelMembers,
-      })
-      if (!mentionResult.ok) {
-        return {
-          ok: false,
-          code:
-            mentionResult.code === 'self_mention'
-              ? 'self_message'
-              : mentionResult.code === 'invalid_mention'
-                ? 'invalid_args'
-                : mentionResult.code,
-          reason: mentionResult.reason,
-          ...(mentionResult.candidates ? { candidates: mentionResult.candidates } : {}),
-        }
-      }
-      if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== mentionResult.mention.botId) {
-        return {
-          ok: false,
-          code: 'multiple_recipients',
-          reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${mentionInput}" (${mentionResult.mention.botId}). Only one recipient is allowed per channel message.`,
-        }
-      }
-      resolvedTargetBotId = mentionResult.mention.botId
-      resolvedMention = mentionResult.mention
-    } else if (rawTargetId) {
-      resolvedTargetBotId = rawTargetId
-    } else {
-      const textMentionResult = resolveChannelMentionFromText({
-        text: input.text,
-        senderBotId: input.senderBotId,
-        members: channelMembers,
-      })
-      if (!textMentionResult.ok) {
-        return {
-          ok: false,
-          code:
-            textMentionResult.code === 'self_mention'
-              ? 'self_message'
-              : textMentionResult.code === 'invalid_mention'
-                ? 'invalid_args'
-                : textMentionResult.code,
-          reason: textMentionResult.reason,
-          ...(textMentionResult.candidates ? { candidates: textMentionResult.candidates } : {}),
-        }
-      }
-      resolvedTargetBotId = textMentionResult.mention.botId
-      resolvedMention = textMentionResult.mention
-    }
-
-    const target = allBots.find((b) => b.id === resolvedTargetBotId)
-    if (!target) {
-      return {
-        ok: false,
-        code: 'not_found',
-        reason: `Target bot "${resolvedTargetBotId}" does not exist.`,
-      }
-    }
-
-    const access = canBotPostToChannelTarget(input.senderBotId, resolvedTargetBotId, allBots)
-    if (!access.allowed) {
-      return {
-        ok: false,
-        code: access.code,
-        reason: access.reason,
-      }
-    }
-
-    if (!resolvedMention) {
-      resolvedMention = { botId: target.id, nameAtSend: target.name }
     }
 
     return deliverResolvedBotMessage({
       store,
       senderRecord,
-      target,
+      target: resolved.target,
       text: input.text,
       attachments: input.attachments,
-      channelId: senderChannelId,
-      resolvedMention,
+      channelId: resolved.channelId,
+      resolvedMention: resolved.mention,
       attachmentAuditLabel: 'Post channel message attachments',
       allowDirectContinuation: false,
     })
@@ -6853,19 +6781,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }): Promise<GetSubBotStatusResult> {
     const store = ensureDb()
     const allBots = store.listBots()
-    const access = canBotManageDescendant(input.callerBotId, input.targetBotId, allBots, 'inspect')
-    if (!access.allowed) {
-      return { ok: false, code: access.code, reason: access.reason }
+    const resolved = resolveBotTarget({
+      callerBotId: input.callerBotId,
+      ref: input.targetBotId,
+      bots: allBots,
+      scope: 'inspect_channel',
+    })
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        code: resolved.code === 'self_target' ? 'access_denied' : resolved.code,
+        reason: resolved.reason,
+        ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+      }
     }
-    const target = allBots.find((b) => b.id === input.targetBotId)
-    if (!target) {
-      return { ok: false, code: 'not_found', reason: `Target bot "${input.targetBotId}" does not exist.` }
-    }
+    const target = resolved.bot
     const botsById = new Map(allBots.map((bot) => [bot.id, bot]))
     const groupsById = new Map(store.listGroups().map((group) => [group.id, group]))
     const resolvedSection = resolveEffectiveBotSection(target, botsById, groupsById)
     const parentMeta = resolveBotParentMetadata(target, botsById)
     const aboutPreview = formatBotAboutPreview(target.about)
+    const visibleBots = listVisibleBotsForCaller(input.callerBotId, allBots)
+    const handleMeta = computeBotHandleMetadata(target, visibleBots)
     return {
       ok: true,
       status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots), {
@@ -6875,6 +6812,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         sectionId: resolvedSection.sectionId,
         about: aboutPreview.about,
         aboutTruncated: aboutPreview.aboutTruncated,
+        handles: handleMeta,
       }),
     }
   }
@@ -6893,7 +6831,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       groups,
     })
     if (!queried.ok) {
-      return { ok: false, code: queried.code, reason: queried.reason }
+      return {
+        ok: false,
+        code: queried.code,
+        reason: queried.reason,
+        ...(queried.candidates ? { candidates: queried.candidates } : {}),
+      }
     }
     const match = queried.bot
     const snapshot = statusSnapshotOfRecord(match, match.depth, {
@@ -6903,12 +6846,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sectionId: match.sectionId,
       about: match.about,
       aboutTruncated: false,
+      handles: {
+        handle: match.handle,
+        nameHandle: match.nameHandle,
+        handles: match.handles,
+        nameHandleShadowed: match.nameHandleShadowed,
+        nameHandleAmbiguous: match.nameHandleAmbiguous,
+      },
     })
     return {
       ok: true,
       bot: {
         id: snapshot.id,
         name: snapshot.name,
+        handle: match.handle,
+        nameHandle: match.nameHandle,
+        handles: match.handles,
+        nameHandleShadowed: match.nameHandleShadowed,
+        nameHandleAmbiguous: match.nameHandleAmbiguous,
         about: match.about,
         botKind: snapshot.botKind,
         parentBotId: snapshot.parentBotId,
@@ -6968,6 +6923,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           sectionId: match.sectionId,
           about: match.aboutPreview,
           aboutTruncated: match.aboutTruncated,
+          handles: {
+            handle: match.handle,
+            nameHandle: match.nameHandle,
+            handles: match.handles,
+            nameHandleShadowed: match.nameHandleShadowed,
+            nameHandleAmbiguous: match.nameHandleAmbiguous,
+          },
         }),
       ),
     }
@@ -6990,7 +6952,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const allBots = store.listBots()
     const access = resolveOwnedTargetBot(input.callerBotId, input.targetBotId, allBots)
     if (!access.allowed) {
-      return { ok: false, code: access.code, reason: access.reason }
+      return {
+        ok: false,
+        code: access.code,
+        reason: access.reason,
+        ...(access.candidates ? { candidates: access.candidates } : {}),
+      }
     }
     const target = store.getBot(access.targetBotId)
     if (!target) {
@@ -7226,14 +7193,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }): Promise<StopSubBotResult> {
     const store = ensureDb()
     const allBots = store.listBots()
-    const access = canBotManageDescendant(input.callerBotId, input.targetBotId, allBots, 'stop')
-    if (!access.allowed) {
-      return { ok: false, code: access.code, reason: access.reason }
+    const resolved = resolveBotTarget({
+      callerBotId: input.callerBotId,
+      ref: input.targetBotId,
+      bots: allBots,
+      scope: 'stop_sub_bot',
+    })
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        code: resolved.code === 'self_target' ? 'access_denied' : resolved.code,
+        reason: resolved.reason,
+        ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+      }
     }
-    const target = allBots.find((b) => b.id === input.targetBotId)
-    if (!target) {
-      return { ok: false, code: 'not_found', reason: `Target bot "${input.targetBotId}" does not exist.` }
-    }
+    const target = resolved.bot
     const live = resolvedLive.get(target.id)
     const wasRunning = Boolean(live && !live.disposed && (live.transcript.busy || live.compacting))
     if (live && !live.disposed) {
@@ -8966,20 +8940,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
             const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
             const text = typeof args.text === 'string' ? args.text : ''
-            if (rawMention || rawTargetId.startsWith('@')) {
+            if (rawMention) {
               return {
                 reason:
-                  'message_bot is for direct bot-to-bot messages by botId only. Use post_channel_message for @<name> channel mentions.',
+                  'message_bot does not accept a "mention" parameter; pass "botId" with @<id>, @<name-slug>, or a bare ID/slug (or use post_channel_message for channel mentions).',
               }
             }
             if (rawTargetId) {
-              const access = canBotMessagePeer(session!.botId, rawTargetId, allBots)
-              if (!access.allowed) {
-                return { reason: access.reason }
+              const resolved = resolveBotTarget({
+                callerBotId: session!.botId,
+                ref: rawTargetId,
+                bots: allBots,
+                scope: 'direct_message',
+              })
+              if (!resolved.ok) {
+                return { reason: resolved.reason }
               }
               const check = communicationGuard.evaluate({
                 senderBotId: session!.botId,
-                targetBotId: rawTargetId,
+                targetBotId: resolved.botId,
                 activeChain: session!.activeChain ?? null,
                 estimatedTokens: estimatePromptTokens(text),
                 originKind: 'bot',
@@ -9016,46 +8995,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const rawTargetId = typeof args.botId === 'string' ? args.botId.trim() : ''
             const rawMention = typeof args.mention === 'string' ? args.mention.trim() : ''
             const text = typeof args.text === 'string' ? args.text : ''
-            const allBots = ensureDb().listBots()
-            const senderChannelId = resolveBotChannelId(session!.botId, allBots)
-            const members = senderChannelId ? listChannelMembers(senderChannelId, allBots) : []
-            let resolvedTargetId = ''
-            if (rawMention || rawTargetId.startsWith('@')) {
-              const resolved = resolveExplicitChannelMention({
-                rawMention: rawMention || rawTargetId,
+            if (rawTargetId || rawMention || text.includes('@')) {
+              const allBots = ensureDb().listBots()
+              const resolved = resolveChannelMessageTarget({
                 senderBotId: session!.botId,
-                members,
-              })
-              if (!resolved.ok) {
-                return { reason: resolved.reason }
-              }
-              if (rawTargetId && !rawTargetId.startsWith('@') && rawTargetId !== resolved.mention.botId) {
-                return {
-                  reason: `Conflicting targets: botId "${rawTargetId}" does not match mention "${rawMention || rawTargetId}" (${resolved.mention.botId}). Only one recipient is allowed per channel message.`,
-                }
-              }
-              resolvedTargetId = resolved.mention.botId
-            } else if (rawTargetId) {
-              resolvedTargetId = rawTargetId
-            } else if (text.includes('@')) {
-              const resolved = resolveChannelMentionFromText({
+                targetBotId: rawTargetId || undefined,
+                mention: rawMention || undefined,
                 text,
-                senderBotId: session!.botId,
-                members,
+                allBots,
               })
               if (!resolved.ok) {
                 return { reason: resolved.reason }
-              }
-              resolvedTargetId = resolved.mention.botId
-            }
-            if (resolvedTargetId) {
-              const access = canBotPostToChannelTarget(session!.botId, resolvedTargetId, allBots)
-              if (!access.allowed) {
-                return { reason: access.reason }
               }
               const check = communicationGuard.evaluate({
                 senderBotId: session!.botId,
-                targetBotId: resolvedTargetId,
+                targetBotId: resolved.target.id,
                 activeChain: session!.activeChain ?? null,
                 estimatedTokens: estimatePromptTokens(text),
                 originKind: 'bot',
@@ -9089,9 +9043,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const args = mgmtCall.input && typeof mgmtCall.input === 'object' ? (mgmtCall.input as Record<string, unknown>) : {}
             const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
             if (targetBotId) {
-              const action = mgmtCall.toolName === 'stop_bot' ? 'stop' : 'inspect'
-              const access = canBotManageDescendant(session!.botId, targetBotId, allBots, action)
-              if (!access.allowed) return { reason: access.reason }
+              const resolved = resolveBotTarget({
+                callerBotId: session!.botId,
+                ref: targetBotId,
+                bots: allBots,
+                scope: mgmtCall.toolName === 'stop_bot' ? 'stop_sub_bot' : 'inspect_channel',
+              })
+              if (!resolved.ok) return { reason: resolved.reason }
             }
           }
           return options.checkAgentManagementPolicy?.(mgmtCall) ?? null

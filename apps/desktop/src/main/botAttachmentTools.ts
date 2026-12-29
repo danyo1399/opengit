@@ -108,7 +108,7 @@ export interface CreateAttachmentBotToolsOptions {
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
 } as const
 
 function formatTargetSuffix(targetBotId: string, targetName: string | undefined, isSelf: boolean): string {

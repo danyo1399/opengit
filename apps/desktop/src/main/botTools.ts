@@ -254,7 +254,7 @@ function resolveOptionalSourceMessageId(
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
 } as const
 
 /** Build the SQLite-backed retrieval, pin, rule, and skill `BotTool` definitions. */

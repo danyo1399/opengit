@@ -164,7 +164,7 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         botId: {
           type: 'string',
           description:
-            'Optional target bot ID. Omit to list your own tasks. Top-level bots may also pass a direct sub-bot ID; sub-bots can only target themselves.',
+            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to list your own tasks. Top-level bots may also pass a direct sub-bot; sub-bots can only target themselves.',
         },
         activeOnly: {
           type: 'boolean',
@@ -322,7 +322,8 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         },
         botId: {
           type: 'string',
-          description: 'Optional target bot ID (self or owned direct sub-bot).',
+          description:
+            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug; self or owned direct sub-bot).',
         },
       },
       required: ['taskId'],
@@ -417,7 +418,8 @@ export function createBotTaskTools(options: CreateBotTaskToolsOptions): BotTool[
         },
         botId: {
           type: 'string',
-          description: 'Optional target bot ID (self or owned direct sub-bot).',
+          description:
+            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug; self or owned direct sub-bot).',
         },
       },
       required: ['taskId'],

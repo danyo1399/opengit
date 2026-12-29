@@ -308,7 +308,7 @@ export interface CreateWorkflowBotToolsOptions {
 const OPTIONAL_TARGET_BOT_ID_SCHEMA = {
   type: 'string',
   description:
-    'Optional target bot ID. Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
+    'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to operate on yourself; channel owners may specify one of their direct sub-bots.',
 } as const
 
 type WorkflowTargetResolution =
@@ -322,7 +322,7 @@ type WorkflowTargetResolution =
     }
   | {
       ok: false
-      code: 'invalid_args' | 'not_found' | 'access_denied'
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
       reason: string
     }
 
@@ -479,11 +479,14 @@ export function createWorkflowBotTools(options: CreateWorkflowBotToolsOptions): 
       const query = stringParam(p.query)
       const enabled = typeof p.enabled === 'boolean' ? p.enabled : undefined
 
-      if (isBot && targetBotId && requestedOwner && requestedOwner !== targetBotId) {
-        return {
-          text: `Access denied: bots can only inspect workflows owned by ${targetBotId}, not workflows owned by "${requestedOwner}".`,
-          details: { denied: true, count: 0, workflows: [] },
-          isError: true,
+      if (isBot && targetBotId && requestedOwner) {
+        const ownerResolved = resolveTarget(ctx, requestedOwner)
+        if (!ownerResolved.ok || ownerResolved.targetBotId !== targetBotId) {
+          return {
+            text: `Access denied: bots can only inspect workflows owned by ${targetBotId}, not workflows owned by "${requestedOwner}".`,
+            details: { denied: true, count: 0, workflows: [] },
+            isError: true,
+          }
         }
       }
 

@@ -1073,7 +1073,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.statusAfterStop.text).toContain('State: idle')
     expect(results.stopIdle.text).toContain('already idle')
     expect(results.stopOther.blocked).toBe(true)
-    expect(results.stopOther.text).toMatch(/not a sub-bot in this channel/i)
+    expect(results.stopOther.text).toMatch(/not found|not visible/i)
+    expect(results.stopOther.text).not.toContain('Child B')
     expect(results.statusOther.blocked).toBe(true)
 
     // Aborted child run must NOT append bot.turn.settled or emit a channel settle wake.
@@ -1273,7 +1274,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(results.legacyDescendants.text).toContain('Alpha Sibling')
 
     expect(results.peers.isError).toBe(false)
-    expect(results.peers.text).toContain(`Beta Peer (${peerB.id})`)
+    expect(results.peers.text).toContain(`Beta Peer (@beta-peer / @${peerB.id})`)
     expect(results.peers.text).toContain('peer')
     expect(results.peers.text).toContain('unread:')
     expect(results.peers.text).toMatch(/idle|running/)
@@ -2080,7 +2081,9 @@ describe('get_bot read-only tool: helpers, validation, visibility, privacy, live
       { recordAudit: (e) => auditEvents.push(e) },
     )
     expect(blankRes.isError).toBeFalsy()
-    expect(blankRes.text).toContain('Bot "Blank Bot" (bot-blank)')
+    expect(blankRes.text).toContain('Bot "Blank Bot" (@blank-bot / @bot-blank)')
+    expect(blankRes.text).toContain('- ID: bot-blank')
+    expect(blankRes.text).toContain('- Handles: @blank-bot / @bot-blank')
     expect(blankRes.text).toContain('- Kind: top-level (depth 0)')
     expect(blankRes.text).toContain('- Relationship: peer')
     expect(blankRes.text).toContain('- Section: Ungrouped')

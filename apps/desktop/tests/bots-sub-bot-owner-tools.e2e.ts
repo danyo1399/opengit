@@ -391,8 +391,9 @@ describe('Bots: owner-scoped sub-bot management tools E2E (#186)', () => {
         .filter({ hasText: 'OWNER_SUBBOT_MANAGEMENT_COMPLETE' })
         .waitFor({ timeout: 30_000 })
 
-      // Verify unauthorized & invalid calls failed and did not mutate foreignSub
-      expect(toolResultsById.get('call_unauth_foreign')).toMatch(/access denied/i)
+      // Verify unauthorized & invalid calls failed and did not mutate foreignSub (scope-first security: no name leak!)
+      expect(toolResultsById.get('call_unauth_foreign')).toMatch(/not found|not accessible/i)
+      expect(toolResultsById.get('call_unauth_foreign')).not.toContain('Foreign Sub')
       expect(toolResultsById.get('call_invalid_backend')).toMatch(/not supported|immutable|unknown field|validation failed/i)
       expect(toolResultsById.get('call_update_bot')).not.toContain('private-avatar-upload.png')
 

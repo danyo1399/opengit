@@ -18,10 +18,15 @@ import {
   BOT_BACKEND_KINDS,
   BOT_UNGROUPED_SECTION_NAME,
   botNameError,
+  computeBotHandleMetadata,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
+  deriveBotNameSlug,
+  formatBotHandleDisplay,
   isValidBotAvatarColor,
   isValidBotAvatarKind,
+  listVisibleBotsForCaller,
   resolveBotChannelId,
+  resolveBotTarget,
   resolveEffectiveBotSection,
   SUPPORTED_CLI_BOT_HARNESSES,
   validateBotAvatarEmoji,
@@ -33,7 +38,9 @@ import {
   type BotBackendKind,
   type BotCliHarnessId,
   type BotGroup,
+  type BotHandleMetadata,
   type BotKind,
+  type BotTargetCandidate,
   type ResolvedBotSection,
 } from '../shared/bots'
 
@@ -68,96 +75,50 @@ export type BotAccessCheckResult =
 
 export type BotOwnerTargetResult<T extends BotParentageNode = BotParentageNode> =
   | { allowed: true; targetBotId: string; isSelf: boolean; target: T }
-  | { allowed: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
-
-function formatAllowedOwnerTargetsHint(
-  caller: BotParentageNode,
-  bots: ReadonlyArray<BotParentageNode>,
-): string {
-  const callerLabel = caller.name ? `"${caller.name}" (${caller.id})` : caller.id
-  if (caller.parentBotId !== null) {
-    return `Allowed target: self (${callerLabel}).`
-  }
-  const children = bots.filter((b) => b.parentBotId === caller.id)
-  if (children.length === 0) {
-    return `Allowed target: self (${callerLabel}); this bot has no direct sub-bots.`
-  }
-  const preview = children
-    .slice(0, 10)
-    .map((c) => (c.name ? `"${c.name}" (${c.id})` : c.id))
-    .join(', ')
-  const suffix = children.length > 10 ? `, …and ${children.length - 10} more` : ''
-  return `Allowed targets: self (${caller.id}) or owned direct sub-bots: ${preview}${suffix}.`
-}
+  | {
+      allowed: false
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
+      reason: string
+      candidates?: BotTargetCandidate[]
+    }
 
 /**
- * Shared owner-target authorization helper (FR-2, FR-8, TR-1, TR-4):
+ * Shared owner-target authorization helper (FR-2, FR-8, TR-1, TR-4, #204):
  * - Omitted/null `requestedTargetBotId` defaults to `callerBotId` (self).
+ * - Accepts `@<id>`, `@<name-slug>`, bare `<id>`, and bare `<name-slug>` via `resolveBotTarget`.
  * - Self is always allowed (for both top-level bots and sub-bots).
  * - Top-level bots may also target their own direct sub-bots (`target.parentBotId === callerBotId`).
  * - Sub-bots may NEVER target parent, sibling, peer, or any other bot.
  * - Top-level bots may NEVER target peer top-level bots or another channel's sub-bots.
+ * - Scope-before-resolution security: out-of-scope invisible bots return generic `not_found`
+ *   without leaking names or IDs; visible non-owned bots return `access_denied` with allowed hints.
  */
 export function resolveOwnedTargetBot<T extends BotParentageNode>(
   callerBotId: string,
   requestedTargetBotId: unknown,
   bots: ReadonlyArray<T>,
 ): BotOwnerTargetResult<T> {
-  if (requestedTargetBotId !== undefined && requestedTargetBotId !== null) {
-    if (typeof requestedTargetBotId !== 'string' || !requestedTargetBotId.trim()) {
-      return {
-        allowed: false,
-        code: 'invalid_args',
-        reason: 'Invalid "botId": provide a non-empty bot ID string, or omit "botId" to target yourself.',
-      }
-    }
-  }
-  const byId = new Map<string, T>()
-  for (const bot of bots) byId.set(bot.id, bot)
-
-  const caller = byId.get(callerBotId)
-  if (!caller) {
+  const resolved = resolveBotTarget({
+    callerBotId,
+    ref: requestedTargetBotId,
+    bots,
+    scope: 'owner_manage',
+    defaultToSelf: true,
+  })
+  if (!resolved.ok) {
     return {
       allowed: false,
-      code: 'not_found',
-      reason: `Caller bot "${callerBotId}" does not exist.`,
+      code: resolved.code === 'self_target' ? 'access_denied' : resolved.code,
+      reason: resolved.reason,
+      ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
     }
   }
-
-  const targetBotId =
-    typeof requestedTargetBotId === 'string' && requestedTargetBotId.trim()
-      ? requestedTargetBotId.trim()
-      : callerBotId
-  const target = byId.get(targetBotId)
-  if (!target) {
-    return {
-      allowed: false,
-      code: 'not_found',
-      reason: `Target bot "${targetBotId}" does not exist. ${formatAllowedOwnerTargetsHint(caller, bots)}`,
-    }
+  return {
+    allowed: true,
+    targetBotId: resolved.botId,
+    isSelf: resolved.isSelf,
+    target: resolved.bot,
   }
-
-  if (target.id === caller.id) {
-    return { allowed: true, targetBotId: caller.id, isSelf: true, target }
-  }
-
-  if (caller.parentBotId !== null) {
-    return {
-      allowed: false,
-      code: 'access_denied',
-      reason: `Access denied: sub-bot "${caller.name || caller.id}" (${caller.id}) can only manage itself, not "${target.name || target.id}" (${target.id}). ${formatAllowedOwnerTargetsHint(caller, bots)}`,
-    }
-  }
-
-  if (target.parentBotId !== caller.id) {
-    return {
-      allowed: false,
-      code: 'access_denied',
-      reason: `Access denied: cannot manage "${target.name || target.id}" (${target.id}) because it is not a direct sub-bot owned by this bot. ${formatAllowedOwnerTargetsHint(caller, bots)}`,
-    }
-  }
-
-  return { allowed: true, targetBotId: target.id, isSelf: false, target }
 }
 
 function buildNodeMap(bots: ReadonlyArray<BotParentageNode>): Map<string, BotParentageNode> {
@@ -351,7 +312,8 @@ export function matchesBotSectionFilter(resolved: ResolvedBotSection, sectionFil
 }
 
 /**
- * Case-insensitive multi-term AND search over bot name, full stored `about`, and bot ID.
+ * Case-insensitive multi-term AND search over bot name, full stored `about`, bot ID,
+ * and derived `@<name-slug>` / `@<id>` handles.
  * Never searches rules, skills, routines, workflows, tasks, attachments, or parent names.
  */
 export function matchesBotSearchTerms(
@@ -362,7 +324,16 @@ export function matchesBotSearchTerms(
   const nameLower = (bot.name ?? '').toLowerCase()
   const aboutLower = (bot.about ?? '').toLowerCase()
   const idLower = (bot.id ?? '').toLowerCase()
-  return terms.every((term) => nameLower.includes(term) || aboutLower.includes(term) || idLower.includes(term))
+  const slugLower = deriveBotNameSlug(bot.name) ?? ''
+  return terms.every((term) => {
+    const stripped = term.startsWith('@') && term.length > 1 ? term.slice(1) : term
+    return (
+      nameLower.includes(term) ||
+      aboutLower.includes(term) ||
+      idLower.includes(stripped) ||
+      (slugLower !== '' && slugLower.includes(stripped))
+    )
+  })
 }
 
 export interface ListBotsQueryNode extends BotParentageNode {
@@ -379,6 +350,11 @@ export type ListBotsQueryMatch<T extends ListBotsQueryNode> = T & {
   sectionId: string | null
   aboutPreview: string
   aboutTruncated: boolean
+  handle: string
+  nameHandle: string | null
+  handles: string[]
+  nameHandleShadowed: boolean
+  nameHandleAmbiguous: boolean
 }
 
 export type QueryBotsForListResult<T extends ListBotsQueryNode> =
@@ -427,6 +403,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
   }
   const groupsById = new Map<string, Pick<BotGroup, 'id' | 'name'>>()
   for (const group of input.groups) groupsById.set(group.id, group)
+  const visibleBots = listVisibleBotsForCaller(input.callerBotId, input.bots)
 
   const matches: Array<ListBotsQueryMatch<T>> = []
   for (const bot of listed.bots) {
@@ -443,6 +420,7 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
     }
     const parentMeta = resolveBotParentMetadata(bot, botsById)
     const preview = formatBotAboutPreview(bot.about)
+    const handleMeta = computeBotHandleMetadata(bot, visibleBots)
     matches.push({
       ...bot,
       botKind: parentMeta.botKind,
@@ -451,6 +429,11 @@ export function queryBotsForList<T extends ListBotsQueryNode>(input: {
       sectionId: resolvedSection.sectionId,
       aboutPreview: preview.about,
       aboutTruncated: preview.aboutTruncated,
+      handle: handleMeta.handle,
+      nameHandle: handleMeta.nameHandle,
+      handles: handleMeta.handles,
+      nameHandleShadowed: handleMeta.nameHandleShadowed,
+      nameHandleAmbiguous: handleMeta.nameHandleAmbiguous,
     })
   }
 
@@ -474,6 +457,11 @@ export type ResolvedBotForGet<T extends ListBotsQueryNode> = T & {
   section: string
   sectionId: string | null
   about: string
+  handle: string
+  nameHandle: string | null
+  handles: string[]
+  nameHandleShadowed: boolean
+  nameHandleAmbiguous: boolean
 }
 
 export type QueryBotForGetResult<T extends ListBotsQueryNode> =
@@ -483,8 +471,9 @@ export type QueryBotForGetResult<T extends ListBotsQueryNode> =
     }
   | {
       ok: false
-      code: 'not_found'
+      code: 'invalid_args' | 'not_found' | 'ambiguous_target'
       reason: string
+      candidates?: BotTargetCandidate[]
     }
 
 /**
@@ -507,8 +496,9 @@ export function isBotVisibleToCaller(
 
 /**
  * Resolve one visible bot's public profile metadata (full untruncated `about`, live effective
- * section/parent metadata, `botKind`, `depth`, and caller-relative `relationship`) using the
- * shared visibility domain from `list_bots`.
+ * section/parent metadata, `botKind`, `depth`, caller-relative `relationship`, and handle
+ * metadata) using the shared `resolveBotTarget()` resolver strictly within `callerBotId`'s
+ * visible domain.
  *
  * Nonexistent and invisible/unauthorized targets return the exact same `not_found` error
  * message so hidden bots cannot be probed for existence or metadata.
@@ -531,14 +521,26 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
     }
   }
 
-  const target = botsById.get(input.targetBotId)
-  if (!target || !isBotVisibleToCaller(caller.id, target.id, input.bots)) {
+  const resolved = resolveBotTarget({
+    callerBotId: caller.id,
+    ref: input.targetBotId,
+    bots: input.bots,
+    scope: 'visible',
+  })
+  if (!resolved.ok) {
     return {
       ok: false,
-      code: 'not_found',
-      reason: `Bot "${input.targetBotId}" was not found or is not visible to this bot.`,
+      code:
+        resolved.code === 'invalid_args'
+          ? 'invalid_args'
+          : resolved.code === 'ambiguous_target'
+            ? 'ambiguous_target'
+            : 'not_found',
+      reason: resolved.reason,
+      ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
     }
   }
+  const target = resolved.bot
 
   let relationship: BotProfileRelationship
   if (target.id === caller.id) {
@@ -569,6 +571,8 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
     groupsById,
   )
   const parentMeta = resolveBotParentMetadata(target, botsById)
+  const visibleBots = listVisibleBotsForCaller(caller.id, input.bots)
+  const handleMeta = computeBotHandleMetadata(target, visibleBots)
 
   return {
     ok: true,
@@ -581,6 +585,11 @@ export function queryBotForGet<T extends ListBotsQueryNode>(input: {
       section: resolvedSection.section,
       sectionId: resolvedSection.sectionId,
       about: normalizeBotFullAbout(target.about),
+      handle: handleMeta.handle,
+      nameHandle: handleMeta.nameHandle,
+      handles: handleMeta.handles,
+      nameHandleShadowed: handleMeta.nameHandleShadowed,
+      nameHandleAmbiguous: handleMeta.nameHandleAmbiguous,
     },
   }
 }
@@ -1062,6 +1071,11 @@ export function parseCreateBotModelArg(raw: unknown): { ok: true; model: AiModel
 export interface SubBotStatusSnapshot {
   id: string
   name: string
+  handle?: string
+  nameHandle?: string | null
+  handles?: string[]
+  nameHandleShadowed?: boolean
+  nameHandleAmbiguous?: boolean
   botKind: BotKind
   parentBotId: string | null
   parentBotName: string | null
@@ -1110,6 +1124,11 @@ export type CreateSubBotResult =
 export interface BotProfileSnapshot {
   id: string
   name: string
+  handle?: string
+  nameHandle?: string | null
+  handles?: string[]
+  nameHandleShadowed?: boolean
+  nameHandleAmbiguous?: boolean
   about: string
   botKind: BotKind
   parentBotId: string | null
@@ -1135,11 +1154,21 @@ export interface BotProfileSnapshot {
 
 export type GetBotResult =
   | { ok: true; bot: BotProfileSnapshot }
-  | { ok: false; code: 'invalid_args' | 'not_found'; reason: string }
+  | {
+      ok: false
+      code: 'invalid_args' | 'not_found' | 'ambiguous_target'
+      reason: string
+      candidates?: BotTargetCandidate[]
+    }
 
 export type GetSubBotStatusResult =
   | { ok: true; status: SubBotStatusSnapshot }
-  | { ok: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
+  | {
+      ok: false
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
+      reason: string
+      candidates?: BotTargetCandidate[]
+    }
 
 export type ListSubBotsResult =
   | {
@@ -1154,7 +1183,12 @@ export type ListSubBotsResult =
 
 export type StopSubBotResult =
   | { ok: true; botId: string; botName: string; wasRunning: boolean }
-  | { ok: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
+  | {
+      ok: false
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target'
+      reason: string
+      candidates?: BotTargetCandidate[]
+    }
 
 export interface UpdateBotFromToolPatch {
   name?: string
@@ -1205,8 +1239,9 @@ export type UpdateBotFromToolResult =
     }
   | {
       ok: false
-      code: 'invalid_args' | 'not_found' | 'access_denied' | 'aborted' | 'error'
+      code: 'invalid_args' | 'not_found' | 'access_denied' | 'ambiguous_target' | 'aborted' | 'error'
       reason: string
+      candidates?: BotTargetCandidate[]
     }
 
 export interface CreateSubBotToolsOptions {
@@ -1439,13 +1474,14 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: false,
     promptSnippet: 'Check a same-channel member’s state (running/idle, last message, unread)',
     description:
-      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its last message preview and timestamp, unread count, queued messages, role, and model. Scoped strictly to members of the caller’s channel (use get_bot for full public profile/about/section details on any visible bot including self and peers).',
+      'Inspect the current state of another member in this bot’s channel (the channel owner or a direct sub-bot): whether it is running or idle, its handles, last message preview and timestamp, unread count, queued messages, role, and model. Accepts `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or a bare ID/slug. Scoped strictly to members of the caller’s channel (use get_bot for full public profile/about/section details on any visible bot including self and peers).',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
-          description: 'The ID of the channel member to inspect.',
+          description:
+            'The channel member to inspect: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
         },
       },
       required: ['botId'],
@@ -1462,20 +1498,38 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const params = asRecord(args)
       const targetBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
       if (!targetBotId) {
-        return { text: 'Provide a non-empty target botId.', details: { code: 'invalid_args' }, isError: true }
+        return {
+          text: 'Provide a non-empty target botId or @handle.',
+          details: { code: 'invalid_args' },
+          isError: true,
+        }
       }
       const result = await options.getBotStatus({ callerBotId: ctx.botId, targetBotId })
       if (!result.ok) {
         return {
           text: result.reason,
-          details: { code: result.code, reason: result.reason },
+          details: {
+            code: result.code,
+            reason: result.reason,
+            ...(result.candidates ? { candidates: result.candidates } : {}),
+          },
           isError: true,
         }
       }
       const s = result.status
       const roleLabel = s.parentBotId === null ? 'Channel owner' : 'Sub-bot'
+      const handleMeta: Pick<BotHandleMetadata, 'handle' | 'nameHandle'> | undefined =
+        s.handle !== undefined ? { handle: s.handle, nameHandle: s.nameHandle ?? null } : undefined
+      const handleDisplay = formatBotHandleDisplay({ id: s.id, name: s.name }, handleMeta)
+      const handleNote = s.nameHandleShadowed
+        ? ` (name handle shadowed by another bot’s ID; use ${s.handle ?? `@${s.id}`})`
+        : s.nameHandleAmbiguous
+          ? ` (name handle ambiguous; use ${s.handle ?? `@${s.id}`})`
+          : ''
       const lines = [
-        `${roleLabel} "${s.name}" (${s.id})`,
+        `${roleLabel} "${s.name}" (${handleDisplay})`,
+        `- ID: ${s.id}`,
+        `- Handles: ${handleDisplay}${handleNote}`,
         `- State: ${s.state}${s.compacting ? ' (compacting)' : ''}${s.waitingApproval ? ' (waiting for approval)' : ''}`,
         `- Parent: ${s.parentBotId ?? 'none'} (depth ${s.depth})`,
         `- Unread: ${s.unread}`,
@@ -1498,9 +1552,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     readOnlySafe: true,
     mutating: false,
     promptSnippet:
-      'List or search channel members or peer bots by scope, search terms, or section with status, section, kind/parent, and bounded about preview',
+      'List or search channel members or peer bots by scope, search terms, or section with @handles, status, section, kind/parent, and bounded about preview',
     description:
-      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between parent and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, and bot ID; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns ID, name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) after discovering a candidate to read its full untruncated about description and complete public profile/status. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
+      'List or discover bots visible to this caller by scope, optional search terms, and optional section filter. Scopes: "channel" (default: other members of this flat channel — direct sub-bots for the owner, or owner + fellow sub-bots for a sub-bot; message them via post_channel_message for channel communication, or message_bot directly between parent and direct sub-bot), "children" / "descendants" (direct sub-bots of a top-level owner), "peers" (other top-level bots messageable via message_bot for top-level callers; same-channel members for sub-bots with zero cross-channel discovery), or "all" (all reachable bots). Filters compose with scope using AND semantics within authorized visibility (never broadening access): "search" matches all whitespace-separated terms case-insensitively across bot name, full stored about, bot ID, and `@<name-slug>`/`@<id>` handles; "section" matches effective section name (custom section name such as "Support", or "Ungrouped", inherited from the root parent for sub-bots; pinned bots retain their assigned section) or custom section ID case-insensitively. Returns unprefixed `id`, `handle` (`@<id>`, stable and rename-proof), `nameHandle` (`@<name-slug>` when unambiguous and unshadowed, else null), `handles` (unambiguous resolvable handles only — shadowed or colliding aliases are omitted), name, role, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, section, sectionId, bounded about preview (max 500 chars) with aboutTruncated, running/idle state, waiting-approval tag, unread count, and last message. Use get_bot(botId) (accepting `@<name-slug>`, `@<id>`, or bare ID/slug) after discovering a candidate to read its full untruncated about description and complete public profile/status. Private bot config (rules, skills, routines, workflows, tasks, attachments, prompts, or settings) is never searched or returned.',
     parameters: {
       type: 'object',
       properties: {
@@ -1629,6 +1683,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       }
       const lines = result.bots.map((b) => {
         const safeName = sanitizeInlineListText(b.name) || b.id
+        const handleMeta: Pick<BotHandleMetadata, 'handle' | 'nameHandle'> | undefined =
+          b.handle !== undefined ? { handle: b.handle, nameHandle: b.nameHandle ?? null } : undefined
+        const handleDisplay = formatBotHandleDisplay({ id: b.id, name: b.name }, handleMeta)
         const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
         const last = b.lastMessage ? `last: "${sanitizeInlineListText(b.lastMessage)}"` : 'no messages yet'
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
@@ -1648,7 +1705,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
               })()
         const aboutInline = sanitizeInlineListText(b.about)
         const aboutSuffix = aboutInline ? `, about: "${aboutInline}"` : ''
-        return `- ${safeName} (${b.id}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}`
+        return `- ${safeName} (${handleDisplay}) — ${relation}, section: ${safeSection}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}${aboutSuffix}`
       })
       return {
         text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}`,
@@ -1668,15 +1725,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     botEligible: true,
     workflowEligible: false,
     promptSnippet:
-      'Get full public profile (full about, section, bot kind/parent, relationship) and live status for a visible bot by botId',
+      'Get full public profile (handles, full about, section, bot kind/parent, relationship) and live status for a visible bot by @handle or botId',
     description:
-      'Retrieve the full public profile and live status snapshot for one visible bot by botId (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "owner", "sub-bot", or "channel-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level callers may inspect self, owned direct sub-bots, and top-level peers (never foreign sub-bots); sub-bot callers may inspect self, their direct parent/owner, and fellow same-channel members (never other channels or peers). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain owner-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike channel-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
+      'Retrieve the full public profile and live status snapshot for one visible bot by `@<id>` (stable), `@<name-slug>` (dynamic from current display name), or bare ID/slug (read-only, no side effects). Use after discovering a candidate with list_bots(search/section/scope) to read its complete untruncated about description (beyond list_bots’s 500-char preview) and verify handles (`handle`, `nameHandle`, `handles`), section, botKind ("top-level" or "sub-bot"), parentBotId, live-resolved parentBotName, relationship ("self", "peer", "owner", "sub-bot", or "channel-member"), depth, and safe status/model fields before contacting it via permitted messaging tools. Visibility matches list_bots exactly: top-level callers may inspect self, owned direct sub-bots, and top-level peers (never foreign sub-bots); sub-bot callers may inspect self, their direct parent/owner, and fellow same-channel members (never other channels or peers). Never returns private bot content (rules, skills, routines, workflows, tasks, attachments, knowledge, prompts, AGENTS.md/context, session history, tools/MCP configuration, or secrets), which remain owner-scoped through existing tools. Reading a bot does not grant permission to message it. Unlike channel-scoped bot_status, get_bot returns full public profile/about/section details for any visible bot.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
-          description: 'The non-empty ID of the visible bot to inspect.',
+          description:
+            'The visible bot to inspect: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
         },
       },
       required: ['botId'],
@@ -1708,7 +1766,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       }
       if (typeof params.botId !== 'string' || !params.botId.trim()) {
         return {
-          text: 'Invalid "botId": provide a non-empty bot ID string.',
+          text: 'Invalid "botId": provide a non-empty bot ID or @handle string.',
           details: { code: 'invalid_args' },
           isError: true,
         }
@@ -1725,12 +1783,24 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       if (!result.ok) {
         return {
           text: result.reason,
-          details: { code: result.code, reason: result.reason },
+          details: {
+            code: result.code,
+            reason: result.reason,
+            ...(result.candidates ? { candidates: result.candidates } : {}),
+          },
           isError: true,
         }
       }
       const b = result.bot
       const safeName = sanitizeInlineListText(b.name) || b.id
+      const handleMeta: Pick<BotHandleMetadata, 'handle' | 'nameHandle'> | undefined =
+        b.handle !== undefined ? { handle: b.handle, nameHandle: b.nameHandle ?? null } : undefined
+      const handleDisplay = formatBotHandleDisplay({ id: b.id, name: b.name }, handleMeta)
+      const handleNote = b.nameHandleShadowed
+        ? ` (name handle shadowed by another bot’s ID; use ${b.handle ?? `@${b.id}`})`
+        : b.nameHandleAmbiguous
+          ? ` (name handle ambiguous; use ${b.handle ?? `@${b.id}`})`
+          : ''
       const safeSection = sanitizeInlineListText(b.section) || BOT_UNGROUPED_SECTION_NAME
       const kindLine =
         b.botKind === 'sub-bot'
@@ -1757,7 +1827,9 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
           : `- About: ${b.about}`
         : '- About: No description'
       const lines = [
-        `Bot "${safeName}" (${b.id})`,
+        `Bot "${safeName}" (${handleDisplay})`,
+        `- ID: ${b.id}`,
+        `- Handles: ${handleDisplay}${handleNote}`,
         `- Kind: ${kindLine}`,
         `- Relationship: ${b.relationship}`,
         `- Section: ${sectionLine}`,
@@ -1783,13 +1855,14 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: true,
     promptSnippet: 'Abort a live run on one of this channel owner’s direct sub-bots (owner-only)',
     description:
-      'Abort an active live run on one of this channel owner’s direct sub-bots. Management is owner-only: sub-bots cannot stop other bots.',
+      'Abort an active live run on one of this channel owner’s direct sub-bots. Accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Management is owner-only: sub-bots cannot stop other bots.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
-          description: 'The ID of the descendant sub-bot whose live run should be stopped.',
+          description:
+            'The direct sub-bot whose live run should be stopped: `@<id>` (stable), `@<name-slug>` (dynamic), or a bare bot ID/slug.',
         },
       },
       required: ['botId'],
@@ -1806,13 +1879,22 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
       const params = asRecord(args)
       const targetBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
       if (!targetBotId) {
-        return { text: 'Provide a non-empty target botId.', details: { stopped: false, code: 'invalid_args' }, isError: true }
+        return {
+          text: 'Provide a non-empty target botId or @handle.',
+          details: { stopped: false, code: 'invalid_args' },
+          isError: true,
+        }
       }
       const result = await options.stopSubBot({ callerBotId: ctx.botId, targetBotId })
       if (!result.ok) {
         return {
           text: result.reason,
-          details: { stopped: false, code: result.code, reason: result.reason },
+          details: {
+            stopped: false,
+            code: result.code,
+            reason: result.reason,
+            ...(result.candidates ? { candidates: result.candidates } : {}),
+          },
           isError: true,
         }
       }
@@ -1844,14 +1926,14 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     promptSnippet:
       'Update this bot or one of its owned direct sub-bots (name, about, avatar emoji/color/image, model/CLI config, or MCP servers)',
     description:
-      'Partially update the profile, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). Supports name, about, avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, and top-level-only fields (pin/section) cannot be changed.',
+      'Partially update the profile, avatar appearance, model/CLI configuration, or MCP server assignments of this bot (when botId is omitted) or one of this channel owner’s direct sub-bots (owner-only; sub-bots may only update themselves). `botId` accepts `@<id>` (stable), `@<name-slug>` (dynamic), or a bare ID/slug. Supports name, about, avatarEmoji (single grapheme), avatarColor (palette color ID), avatarKind ("emoji" or "image"), avatarImagePath (local PNG/JPEG/WebP file up to 5 MB processed and stripped of metadata), removeAvatarImage (reverts to retained emoji+color), Pi model/reasoningEffort/mcpServers, or CLI cliModel/cliReasoningEffort. Backend, CLI harness, parentage, and top-level-only fields (pin/section) cannot be changed.',
     parameters: {
       type: 'object',
       properties: {
         botId: {
           type: 'string',
           description:
-            'Optional target bot ID. Omit to update yourself; channel owners may specify one of their direct sub-bots.',
+            'Optional target bot (`@<id>`, `@<name-slug>`, or bare ID/slug). Omit to update yourself; channel owners may specify one of their direct sub-bots.',
         },
         name: {
           type: 'string',
@@ -2197,7 +2279,12 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         return {
           text: redact(result.reason),
           activityError: redact(result.reason),
-          details: { updated: false, code: result.code, reason: redact(result.reason) },
+          details: {
+            updated: false,
+            code: result.code,
+            reason: redact(result.reason),
+            ...(result.candidates ? { candidates: result.candidates } : {}),
+          },
           isError: true,
         }
       }
