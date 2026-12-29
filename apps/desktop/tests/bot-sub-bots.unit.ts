@@ -967,7 +967,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await manager.api.prompt(root.id, 'CREATE_CHILD_ALLOW')
     await allowWait
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
-    expect(childId).toMatch(/^bot-[0-9a-f]{10}$/)
+    expect(childId).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(childId.startsWith('bot-')).toBe(false)
     const childAgentsPath = path.join(dataDir, 'bots', childId, 'AGENTS.md')
     expect(existsSync(childAgentsPath)).toBe(true)
     expect(parseBotAgentsMd(await fs.readFile(childAgentsPath, 'utf8'))).toMatchObject({

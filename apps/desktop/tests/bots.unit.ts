@@ -1078,7 +1078,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
 })
 
 describe('BotsApi lifecycle and edge cases', () => {
-  it('mints unique short opaque bot IDs independent of display names', async () => {
+  it('mints unique unprefixed coolname bot IDs independent of display names', async () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     const manager = createBotsApi({
@@ -1094,8 +1094,9 @@ describe('BotsApi lifecycle and edge cases', () => {
 
     for (const name of names) {
       const bot = await manager.api.create({ name, about: '' })
-      expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
-      expect(bot.id).toHaveLength(14)
+      expect(bot.id).toMatch(/^[a-z]+-[a-z]+$/)
+      expect(bot.id.startsWith('bot-')).toBe(false)
+      expect(bot.id.length).toBeLessThanOrEqual(64)
       expect(isValidBotId(bot.id)).toBe(true)
       for (const word of forbiddenSlugs) {
         expect(bot.id).not.toContain(word)
@@ -1104,6 +1105,185 @@ describe('BotsApi lifecycle and edge cases', () => {
     }
 
     expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('retries coolname bot ID collisions against DB rows and orphan home folders, rejects invalid candidates, and falls back to legacy hex after retry cap or generator error', async () => {
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+
+    // 1. DB collision + orphan home-folder collision + invalid candidate retry
+    const orphanId = 'mottled-crab'
+    await fs.mkdir(path.join(dataDir, 'bots', orphanId), { recursive: true })
+
+    const scripted = [
+      '',
+      '../escape',
+      'UPPER-CASE',
+      'a'.repeat(65),
+      orphanId, // collides with orphan folder on disk
+      'prudent-armadillo', // succeeds for first bot
+      'prudent-armadillo', // collides with DB row for second bot
+      'beneficial-bee', // succeeds for second bot
+    ]
+    let cursor = 0
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+      generateBotIdSlug: () => scripted[cursor++] ?? 'fallback-unused',
+    })
+    closeables.push(() => manager.shutdown())
+
+    const first = await manager.api.create({ name: 'First Bot', about: '' })
+    expect(first.id).toBe('prudent-armadillo')
+    expect(isValidBotId(first.id)).toBe(true)
+
+    const second = await manager.api.create({ name: 'Second Bot', about: '' })
+    expect(second.id).toBe('beneficial-bee')
+    expect(isValidBotId(second.id)).toBe(true)
+
+    // 2. Retry-cap exhaustion falls back cleanly to legacy `bot-<10 lowercase hex>`.
+    const cappedDir = await makeTempDir()
+    await fs.mkdir(path.join(cappedDir, 'bots', 'always-taken'), { recursive: true })
+    let attempts = 0
+    const cappedManager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => cappedDir,
+      emitEvent: () => undefined,
+      generateBotIdSlug: () => {
+        attempts++
+        return 'always-taken'
+      },
+    })
+    closeables.push(() => cappedManager.shutdown())
+
+    const fallbackBot = await cappedManager.api.create({ name: 'Fallback Bot', about: '' })
+    expect(attempts).toBe(100)
+    expect(fallbackBot.id).toMatch(/^bot-[0-9a-f]{10}$/)
+    expect(isValidBotId(fallbackBot.id)).toBe(true)
+
+    // 3. Generator error falls back immediately to legacy `bot-<10 lowercase hex>`.
+    const throwingDir = await makeTempDir()
+    const throwingManager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => throwingDir,
+      emitEvent: () => undefined,
+      generateBotIdSlug: () => {
+        throw new Error('simulated rng failure')
+      },
+    })
+    closeables.push(() => throwingManager.shutdown())
+
+    const recoveredBot = await throwingManager.api.create({ name: 'Recovered Bot', about: '' })
+    expect(recoveredBot.id).toMatch(/^bot-[0-9a-f]{10}$/)
+    expect(isValidBotId(recoveredBot.id)).toBe(true)
+  })
+
+  it('serializes concurrent bot creation so colliding coolname draws never produce duplicate IDs', async () => {
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const candidates = [
+      'mottled-crab',
+      'mottled-crab',
+      'prudent-armadillo',
+      'mottled-crab',
+      'prudent-armadillo',
+      'beneficial-bee',
+      'clever-otter',
+      'gentle-falcon',
+    ]
+    let cursor = 0
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+      generateBotIdSlug: () => candidates[cursor++] ?? `extra-slug-${cursor}`,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const created = await Promise.all([
+      manager.api.create({ name: 'Bot 1', about: '' }),
+      manager.api.create({ name: 'Bot 2', about: '' }),
+      manager.api.create({ name: 'Bot 3', about: '' }),
+      manager.api.create({ name: 'Bot 4', about: '' }),
+      manager.api.create({ name: 'Bot 5', about: '' }),
+    ])
+
+    const ids = created.map((b) => b.id)
+    expect(new Set(ids).size).toBe(5)
+    expect(ids).toEqual(['mottled-crab', 'prudent-armadillo', 'beneficial-bee', 'clever-otter', 'gentle-falcon'])
+    for (const bot of created) {
+      expect(existsSync(path.join(dataDir, 'bots', bot.id, 'AGENTS.md'))).toBe(true)
+    }
+  })
+
+  it('preserves full backward compatibility with existing persisted legacy bot-<10 hex> IDs alongside new coolname IDs', async () => {
+    const dataDir = await makeTempDir()
+    const legacyId = 'bot-8af3c1d2e4'
+    const legacyHome = path.join(dataDir, 'bots', legacyId)
+    await fs.mkdir(legacyHome, { recursive: true })
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    db.insertBot({
+      id: legacyId,
+      name: 'Legacy Helper',
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      about: 'Persisted before coolname IDs.',
+      model: { provider: 'standin', id: 'stand-in' },
+      reasoningEffort: 'low',
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.close()
+
+    const fake = createFakeBackend()
+    const settledWaiters: Array<() => void> = []
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const newBot = await manager.api.create({
+      name: 'Fresh Helper',
+      about: 'Created with coolname ID.',
+      model: { provider: 'standin', id: 'stand-in' },
+    })
+    expect(newBot.id).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(newBot.id.startsWith('bot-')).toBe(false)
+
+    const listed = await manager.api.list()
+    expect(listed.bots.map((b) => b.id)).toEqual(expect.arrayContaining([legacyId, newBot.id]))
+
+    const legacyDetail = await manager.api.open(legacyId)
+    expect(legacyDetail.bot.id).toBe(legacyId)
+    expect(legacyDetail.bot.name).toBe('Legacy Helper')
+
+    const updated = await manager.api.update(legacyId, { about: 'Still editable.' })
+    expect(updated.id).toBe(legacyId)
+    expect(updated.about).toBe('Still editable.')
+
+    const waitSettled = new Promise<void>((resolve) => settledWaiters.push(resolve))
+    await manager.api.prompt(legacyId, 'Hello legacy bot')
+    await waitSettled
+    const afterPrompt = await manager.api.open(legacyId)
+    expect(afterPrompt.transcript.items.some((item) => item.kind === 'assistant')).toBe(true)
+
+    const channel = await manager.api.getChannel(legacyId)
+    expect(channel.channelId).toBe(legacyId)
+
+    await manager.api.delete(legacyId)
+    expect((await manager.api.list()).bots.map((b) => b.id)).toEqual([newBot.id])
   })
 
   it('creates home folder + AGENTS.md without pi/, creates chat-history.jsonl lazily on first prompt, supports quotes, updates, and deletes', async () => {
@@ -1131,7 +1311,9 @@ describe('BotsApi lifecycle and edge cases', () => {
       about: 'Inspect code carefully.',
       model: { provider: 'standin', id: 'stand-in' },
     })
-    expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
+    expect(bot.id).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(bot.id.startsWith('bot-')).toBe(false)
+    expect(isValidBotId(bot.id)).toBe(true)
     expect(bot.piSessionFile).toBeNull()
     expect(fake.createdSessions).toHaveLength(0)
 

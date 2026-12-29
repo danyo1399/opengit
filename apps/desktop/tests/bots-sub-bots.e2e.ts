@@ -215,7 +215,8 @@ describe('Bots: sub-bots and monitoring', () => {
 
     const folders = await fs.readdir(botsDir)
     const childId = folders.find((id) => id !== parentId)
-    expect(childId).toMatch(/^bot-[0-9a-f]{10}$/)
+    expect(childId).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(childId!.startsWith('bot-')).toBe(false)
 
     const agentsMd = await fs.readFile(path.join(botsDir, childId!, 'AGENTS.md'), 'utf8')
     expect(agentsMd).toContain('\n\n## About\n\nWrite concise release summaries.')

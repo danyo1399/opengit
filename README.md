@@ -381,4 +381,4 @@ to the terminal the app was started from, which is handy with `pnpm dev`.
 
 ## License
 
-MIT. The terms are in [LICENSE](LICENSE).
+MIT. The terms are in [LICENSE](LICENSE). Third-party attributions and licenses (including the BSD-2-Clause `coolname` port and dictionary data) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

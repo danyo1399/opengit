@@ -9,6 +9,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
+import { generateSlug as generateCoolnameSlug } from './coolname'
 import {
   applyAgentChatEvent,
   COMPACTION_INTERRUPTED_NOTICE_TEXT,
@@ -660,7 +661,14 @@ export interface CreateBotsApiOptions {
   cliBotTimings?: CliBotTimingOptions
   /** Optional hidden PTY factory override for CLI bot tests. */
   createCliPty?: (options: CreateHiddenPtyOptions) => HiddenPtySession
+  /** Optional bot ID slug generator override (defaults to coolname pattern 2; used for collision/fallback tests). */
+  generateBotIdSlug?: () => string
 }
+
+/** Default coolname pattern used to mint new human-readable unprefixed bot IDs (e.g. `mottled-crab`). */
+export const DEFAULT_BOT_ID_COOLNAME_PATTERN = 2
+/** Maximum bounded collision retry attempts per allocator phase in `mintBotId()`. */
+export const BOT_ID_MINT_MAX_ATTEMPTS = 100
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -947,6 +955,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
   const moveSession = options.moveSessionFile ?? ((from: string, to: string) => fs.rename(from, to))
   const removeFile = options.removeFile ?? ((target: string) => fs.rm(target, { force: true }))
+  const generateBotIdSlug = options.generateBotIdSlug ?? (() => generateCoolnameSlug(DEFAULT_BOT_ID_COOLNAME_PATTERN))
   async function removeFileSafe(target: string | null | undefined, context: { botId: string; kind: string }): Promise<void> {
     if (!target) return
     try {
@@ -2167,11 +2176,31 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { agentsMdPath, sessionFile }
   }
 
-  function mintBotId(): string {
-    const store = ensureDb()
-    for (let attempt = 0; attempt < 100; attempt++) {
+  function isBotIdAvailable(store: BotsDb, candidate: string): boolean {
+    if (!isValidBotId(candidate)) return false
+    return !store.getBot(candidate) && !existsSync(path.join(botsRootDir(), candidate))
+  }
+
+  function mintBotId(storeArg?: BotsDb): string {
+    const store = storeArg ?? ensureDb()
+    for (let attempt = 0; attempt < BOT_ID_MINT_MAX_ATTEMPTS; attempt++) {
+      let candidate: string
+      try {
+        candidate = generateBotIdSlug()
+      } catch (error) {
+        log.warn('coolname bot ID generation failed; falling back to legacy hex allocator', {
+          attempt,
+          error,
+        })
+        break
+      }
+      if (isBotIdAvailable(store, candidate)) {
+        return candidate
+      }
+    }
+    for (let attempt = 0; attempt < BOT_ID_MINT_MAX_ATTEMPTS; attempt++) {
       const candidate = `bot-${randomBytes(5).toString('hex')}`
-      if (!store.getBot(candidate) && !existsSync(path.join(botsRootDir(), candidate))) {
+      if (isBotIdAvailable(store, candidate)) {
         return candidate
       }
     }
@@ -6655,7 +6684,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
                 : (defaultMcpServers ?? [])
 
         const timestamp = now()
-        const id = mintBotId()
+        const id = mintBotId(lockedStore)
         const homeDir = botHomeDir(id)
         const nextRecord: BotRecord = {
           id,

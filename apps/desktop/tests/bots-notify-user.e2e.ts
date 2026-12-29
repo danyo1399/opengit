@@ -303,8 +303,10 @@ describe('Bots notify_user tool: durable chat cards, desktop bell/OS suppression
         if (md.includes('name: Nightly Monitor')) targetBgBotId = id
         if (md.includes('name: Release Watcher')) releaseBotId = id
       }
-      expect(targetBgBotId).toMatch(/^bot-/)
-      expect(releaseBotId).toMatch(/^bot-/)
+      expect(targetBgBotId).toMatch(/^[a-z]+-[a-z]+$/)
+      expect(releaseBotId).toMatch(/^[a-z]+-[a-z]+$/)
+      expect(targetBgBotId.startsWith('bot-')).toBe(false)
+      expect(releaseBotId.startsWith('bot-')).toBe(false)
 
       // Launch Playwright Chromium (desktop viewport) for Remote Web and log in.
       const remoteUrl = `http://127.0.0.1:${remotePort}`
