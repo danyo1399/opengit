@@ -8,11 +8,16 @@
  * - `add_skill` / `remove_skill` local-only collision/protection checks
  * - Skill Library UI & Bot Knowledge panel inclusion/conflict states
  */
+import { createHash } from 'node:crypto'
+import path from 'node:path'
 import {
   detectSkillScriptRuntime,
   normalizeSkillNameKey,
+  type BotAttachmentRecord,
   type BotKnowledgeItem,
   type BotPromptSkill,
+  type BotStaleSkillNotice,
+  type StaleSkillUnavailableReason,
 } from '../shared/bots'
 import {
   evaluateEffectiveSkillInclusion,
@@ -1059,4 +1064,260 @@ export function listEffectivelyIncludingBotIds(
     }
   }
   return out
+}
+
+export interface SkillFingerprintAttachmentEntry {
+  /** Attachment ID (local/library) or relative path (external). */
+  path?: string | null
+  relativePath?: string | null
+  originalName?: string | null
+  mimeType?: string | null
+  sizeBytes?: number | null
+  executable?: boolean | null
+  runtime?: string | null
+  shebang?: string | null
+  contentHash?: string | null
+}
+
+export interface ComputeSkillFingerprintInput {
+  source: SkillSourceKind
+  name: string
+  description: string
+  content: string
+  /** Optional raw `SKILL.md` SHA-256 hash for external skills. */
+  contentHash?: string | null
+  attachments?: readonly SkillFingerprintAttachmentEntry[]
+  manifestTruncated?: boolean
+}
+
+/**
+ * Shared deterministic SHA-256 fingerprint for a skill across local, Skill Library,
+ * and external folder sources. Covers skill name, description, instructions/SKILL.md hash,
+ * and sorted attachment/script manifest entries (purely in-memory, no disk I/O).
+ */
+export function computeSkillFingerprint(input: ComputeSkillFingerprintInput): string {
+  const normalizedManifest = (input.attachments ?? [])
+    .map((entry) => ({
+      path: (entry.relativePath ?? entry.path ?? '').trim(),
+      originalName: (entry.originalName ?? '').trim(),
+      mimeType: (entry.mimeType ?? '').trim().toLowerCase(),
+      sizeBytes: typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes) ? entry.sizeBytes : 0,
+      executable: Boolean(entry.executable),
+      runtime: entry.runtime ? String(entry.runtime).trim().toLowerCase() : '',
+      shebang: entry.shebang ? String(entry.shebang).trim() : '',
+      contentHash: entry.contentHash ? String(entry.contentHash).trim() : '',
+    }))
+    .sort((a, b) => {
+      return (
+        a.path.localeCompare(b.path) ||
+        a.originalName.localeCompare(b.originalName) ||
+        a.mimeType.localeCompare(b.mimeType) ||
+        a.sizeBytes - b.sizeBytes ||
+        a.runtime.localeCompare(b.runtime) ||
+        Number(a.executable) - Number(b.executable) ||
+        a.shebang.localeCompare(b.shebang) ||
+        a.contentHash.localeCompare(b.contentHash)
+      )
+    })
+
+  const payload = JSON.stringify({
+    v: 1,
+    source: input.source,
+    name: input.name,
+    description: input.description,
+    content: input.content,
+    contentHash: input.contentHash ?? null,
+    manifestTruncated: Boolean(input.manifestTruncated),
+    manifest: normalizedManifest,
+  })
+  return createHash('sha256').update(payload).digest('hex')
+}
+
+export function computeLocalSkillFingerprint(
+  skill: Pick<BotKnowledgeItem, 'name' | 'description' | 'content'>,
+  attachments: readonly Pick<BotAttachmentRecord, 'id' | 'originalName' | 'mimeType' | 'sizeBytes' | 'contentHash'>[],
+): string {
+  return computeSkillFingerprint({
+    source: 'local',
+    name: skill.name ?? '',
+    description: skill.description ?? '',
+    content: skill.content,
+    attachments: attachments.map((att) => ({
+      path: att.id,
+      originalName: att.originalName,
+      mimeType: att.mimeType,
+      sizeBytes: att.sizeBytes,
+      executable: false,
+      runtime: detectSkillScriptRuntime(att.originalName),
+      contentHash: att.contentHash ?? null,
+    })),
+  })
+}
+
+export function computeLibrarySkillFingerprint(
+  skill: Pick<ProfileSkillRowRecord, 'name' | 'description' | 'content'>,
+  attachments: readonly Pick<
+    ProfileSkillAttachmentRecord,
+    'id' | 'originalName' | 'mimeType' | 'sizeBytes' | 'contentHash'
+  >[],
+): string {
+  return computeSkillFingerprint({
+    source: 'library',
+    name: skill.name,
+    description: skill.description,
+    content: skill.content,
+    attachments: attachments.map((att) => ({
+      path: att.id,
+      originalName: att.originalName,
+      mimeType: att.mimeType,
+      sizeBytes: att.sizeBytes,
+      executable: false,
+      runtime: detectSkillScriptRuntime(att.originalName),
+      contentHash: att.contentHash ?? null,
+    })),
+  })
+}
+
+export function computeExternalSkillFingerprint(skill: {
+  name: string | null
+  description: string | null
+  content: string
+  contentHash?: string | null
+  manifest: readonly ExternalSkillFileEntry[]
+  manifestTruncated?: boolean
+}): string {
+  return computeSkillFingerprint({
+    source: 'external',
+    name: skill.name ?? '',
+    description: skill.description ?? '',
+    content: skill.content,
+    contentHash: skill.contentHash ?? null,
+    manifestTruncated: Boolean(skill.manifestTruncated),
+    attachments: skill.manifest.map((entry) => ({
+      relativePath: entry.relativePath,
+      originalName: path.posix.basename(entry.relativePath),
+      mimeType: entry.mimeType,
+      sizeBytes: entry.sizeBytes,
+      executable: entry.executable,
+      runtime: entry.runtime,
+      shebang: entry.shebang ?? null,
+    })),
+  })
+}
+
+/** DB-only fingerprint for an effective skill entry (zero disk I/O). */
+export function computeEffectiveSkillFingerprint(
+  db: BotsDb,
+  botId: string,
+  entry: EffectiveSkillEntry,
+): string {
+  if (entry.source === 'local') {
+    const attachments = db.listAttachmentsByKnowledge(botId, entry.localId)
+    return computeLocalSkillFingerprint(entry.knowledgeItem, attachments)
+  }
+  if (entry.source === 'library') {
+    const attachments = db.skillLibrary.listProfileAttachments(entry.libraryId)
+    return computeLibrarySkillFingerprint(entry.profileSkill, attachments)
+  }
+  return computeExternalSkillFingerprint(entry.externalSkill)
+}
+
+export interface PendingStaleSkillNotice extends BotStaleSkillNotice {
+  /** Fingerprint recorded when the bot originally loaded this skill. */
+  loadedHash: string
+  /** Current fingerprint for `'updated'` notices; `null` for `'unavailable'` notices. */
+  currentHash: string | null
+}
+
+/**
+ * Strictly DB-only comparison of a bot's persisted `bot_loaded_skills` rows against
+ * its current effective/resolvable skills at next-turn dispatch (no disk scans).
+ */
+export function detectStaleLoadedSkillsForBot(db: BotsDb, botId: string): PendingStaleSkillNotice[] {
+  const loadedRows = db.listLoadedSkillsForBot(botId)
+  if (loadedRows.length === 0) return []
+
+  const { effective, conflictedExternalById } = resolveEffectiveSkillsForBot(db, botId)
+  const effectiveByKey = new Map<string, EffectiveSkillEntry>()
+  for (const entry of effective) {
+    const ref =
+      entry.source === 'local'
+        ? String(entry.localId)
+        : entry.source === 'library'
+          ? String(entry.libraryId)
+          : entry.externalId
+    effectiveByKey.set(`${entry.source}:${ref}`, entry)
+  }
+
+  const pending: PendingStaleSkillNotice[] = []
+
+  for (const row of loadedRows) {
+    const key = `${row.source}:${row.skillRef}`
+    const handle = formatSkillHandle(row.source, row.skillRef)
+    const current = effectiveByKey.get(key)
+
+    if (current) {
+      const currentHash = computeEffectiveSkillFingerprint(db, botId, current)
+      if (currentHash === row.loadedHash) continue
+      if (row.notifiedHash === currentHash) continue
+      pending.push({
+        kind: 'updated',
+        source: row.source,
+        skillRef: row.skillRef,
+        handle,
+        skillNameAtLoad: row.skillNameAtLoad,
+        currentName: current.name,
+        loadedHash: row.loadedHash,
+        currentHash,
+      })
+      continue
+    }
+
+    let reason: StaleSkillUnavailableReason = 'deleted'
+    if (row.source === 'local') {
+      reason = 'deleted'
+    } else if (row.source === 'library') {
+      const libId = Number(row.skillRef)
+      const exists = Number.isSafeInteger(libId) && libId > 0 && db.skillLibrary.getProfileSkill(libId) !== null
+      reason = exists ? 'excluded' : 'deleted'
+    } else {
+      if (conflictedExternalById.has(row.skillRef)) {
+        reason = 'conflicted'
+      } else {
+        const ext = db.skillLibrary.getExternalSkill(row.skillRef)
+        if (!ext) {
+          reason = 'deleted'
+        } else {
+          const src = db.skillLibrary.getSource(ext.sourceId)
+          if (!src || !src.enabled) {
+            reason = 'excluded'
+          } else if (ext.status === 'invalid') {
+            reason = 'invalid'
+          } else if (ext.status === 'missing') {
+            reason = 'missing'
+          } else {
+            reason = 'excluded'
+          }
+        }
+      }
+    }
+
+    pending.push({
+      kind: 'unavailable',
+      source: row.source,
+      skillRef: row.skillRef,
+      handle,
+      skillNameAtLoad: row.skillNameAtLoad,
+      currentName: null,
+      reason,
+      loadedHash: row.loadedHash,
+      currentHash: null,
+    })
+  }
+
+  return pending.sort((a, b) => {
+    const nameDiff = a.skillNameAtLoad.localeCompare(b.skillNameAtLoad)
+    if (nameDiff !== 0) return nameDiff
+    return a.handle.localeCompare(b.handle)
+  })
 }

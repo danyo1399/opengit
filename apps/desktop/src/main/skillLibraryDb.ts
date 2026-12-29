@@ -1197,11 +1197,19 @@ export function createSkillLibraryDb(db: SqliteDatabase): SkillLibraryDb {
           existing.scriptCount !== input.scriptCount ||
           existing.manifestTruncated !== input.manifestTruncated
         const validationChanged = existing.validationError !== input.validationError
+        const contentHashChanged = existing.contentHash !== input.contentHash
         const pathChanged =
           existing.folderPath !== input.folderPath || existing.skillMdPath !== input.skillMdPath
         const nextUpdatedAt = metadataChanged || availabilityChanged ? now : existing.updatedAt
 
-        if (metadataChanged || availabilityChanged || manifestChanged || validationChanged || pathChanged) {
+        if (
+          metadataChanged ||
+          availabilityChanged ||
+          manifestChanged ||
+          validationChanged ||
+          contentHashChanged ||
+          pathChanged
+        ) {
           stmtFtsDeleteExternalSkill.run(
             existing.seq,
             existing.content,

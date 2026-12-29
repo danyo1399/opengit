@@ -32,6 +32,7 @@ import {
   type BotKnowledgeKind,
   type BotMessagePinAttribution,
 } from '../shared/bots'
+import type { SkillSourceKind } from '../shared/skillLibrary'
 import type { AgentCustomTool } from './aiBackend'
 import { hardDeleteBotKnowledge, removeAttachmentFilesFromDisk } from './botAttachmentStore'
 import type { BotMessageRole, BotMessageSearchKind, BotsDb } from './botsDb'
@@ -39,6 +40,9 @@ import { resolveOwnedTargetBot } from './botSubBots'
 import { BotToolRegistry, recordBotToolActivity, type BotTool, type BotToolContext } from './botToolRegistry'
 import {
   checkBotLocalSkillNameCollision,
+  computeExternalSkillFingerprint,
+  computeLibrarySkillFingerprint,
+  computeLocalSkillFingerprint,
   resolveSingleEffectiveSkill,
   searchEffectiveSkillsForBot,
 } from './effectiveSkills'
@@ -186,6 +190,13 @@ export interface CreateRetrievalBotToolsOptions {
   onAttachmentsRemoved?: (botId: string, attachments: BotAttachmentRecord[]) => void
   /** Optional callback fired after pinned messages change so UI panes update live. */
   onPinsChanged?: (botId: string) => void | Promise<void>
+  /** Optional callback fired when a bot loads or self-mutates a skill so active turns can suppress stale pending notices. */
+  onSkillLoaded?: (event: {
+    botId: string
+    source: SkillSourceKind
+    skillRef: string
+    loadedHash: string | null
+  }) => void
 }
 
 function formatAttachmentAuditList(attachments: readonly Pick<BotAttachmentRecord, 'id' | 'originalName'>[]): string {
@@ -267,6 +278,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     onAttachmentsLinked,
     onAttachmentsRemoved,
     onPinsChanged,
+    onSkillLoaded,
   } = options
 
   const searchHistoryTool: BotTool = {
@@ -1300,6 +1312,22 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (effective.source === 'local') {
         const skill = effective.knowledgeItem
         const attachments = db.listAttachmentsByKnowledge(targetBotId, skill.id)
+        if (isSelf) {
+          const loadedHash = computeLocalSkillFingerprint(skill, attachments)
+          db.upsertLoadedSkill({
+            botId: targetBotId,
+            source: 'local',
+            skillRef: String(skill.id),
+            skillNameAtLoad: skill.name ?? String(skill.id),
+            loadedHash,
+          })
+          onSkillLoaded?.({
+            botId: targetBotId,
+            source: 'local',
+            skillRef: String(skill.id),
+            loadedHash,
+          })
+        }
         const sections: string[] = [
           `Skill "${skill.name}" (id: ${skill.id})`,
           ...(skill.description ? [`Description: ${skill.description}`] : []),
@@ -1353,6 +1381,22 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (effective.source === 'library') {
         const lib = effective.profileSkill
         const attachments = db.skillLibrary.listProfileAttachments(lib.id)
+        if (isSelf) {
+          const loadedHash = computeLibrarySkillFingerprint(lib, attachments)
+          db.upsertLoadedSkill({
+            botId: targetBotId,
+            source: 'library',
+            skillRef: String(lib.id),
+            skillNameAtLoad: lib.name,
+            loadedHash,
+          })
+          onSkillLoaded?.({
+            botId: targetBotId,
+            source: 'library',
+            skillRef: String(lib.id),
+            loadedHash,
+          })
+        }
         const sections: string[] = [
           `Skill "${lib.name}" (handle: ${effective.handle}, source: Skill Library [read-only])`,
           ...(lib.description ? [`Description: ${lib.description}`] : []),
@@ -1455,6 +1499,43 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const freshContent = freshBundle.content
       const freshFiles = freshBundle.manifest
       const freshScripts = freshFiles.filter((f) => f.isScript)
+
+      const freshFingerprint = computeExternalSkillFingerprint(freshBundle)
+      const cachedFingerprint = computeExternalSkillFingerprint(effective.externalSkill)
+      if (freshFingerprint !== cachedFingerprint) {
+        db.skillLibrary.upsertExternalSkill({
+          id: effective.externalId,
+          sourceId: effective.sourceId,
+          relativePath: effective.relativePath,
+          folderPath: effective.folderPath,
+          skillMdPath: effective.skillMdPath,
+          name: freshBundle.name,
+          description: freshBundle.description,
+          content: freshBundle.content,
+          status: freshBundle.status,
+          validationError: freshBundle.validationError,
+          contentHash: freshBundle.contentHash,
+          manifest: freshBundle.manifest,
+          fileCount: freshBundle.fileCount,
+          scriptCount: freshBundle.scriptCount,
+          manifestTruncated: freshBundle.manifestTruncated,
+        })
+      }
+      if (isSelf) {
+        db.upsertLoadedSkill({
+          botId: targetBotId,
+          source: 'external',
+          skillRef: effective.externalId,
+          skillNameAtLoad: freshName,
+          loadedHash: freshFingerprint,
+        })
+        onSkillLoaded?.({
+          botId: targetBotId,
+          source: 'external',
+          skillRef: effective.externalId,
+          loadedHash: freshFingerprint,
+        })
+      }
 
       const sections: string[] = [
         `Skill "${freshName}" (handle: ${effective.handle}, source: External [${effective.sourceLabel}/${effective.relativePath}], read-only)`,
@@ -1709,6 +1790,22 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
         }
       }
       const currentAttachments = db.listAttachmentsByKnowledge(targetBotId, result.item.id)
+      if (isSelf) {
+        const updatedHash = computeLocalSkillFingerprint(result.item, currentAttachments)
+        db.updateLoadedSkillIfPresent({
+          botId: targetBotId,
+          source: 'local',
+          skillRef: String(result.item.id),
+          skillNameAtLoad: result.item.name ?? String(result.item.id),
+          loadedHash: updatedHash,
+        })
+        onSkillLoaded?.({
+          botId: targetBotId,
+          source: 'local',
+          skillRef: String(result.item.id),
+          loadedHash: updatedHash,
+        })
+      }
 
       return {
         text: textLines.join('\n'),
@@ -1868,6 +1965,15 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const deleted = await hardDeleteBotKnowledge(db, targetBotId, targetSkill.id, 'skill')
       if (!deleted) {
         return { text: `Skill #${targetSkill.id} was not found${targetSuffix || ' for this bot'}.`, details: { removed: false }, isError: true }
+      }
+      if (isSelf) {
+        db.deleteLoadedSkill(targetBotId, 'local', String(deleted.item.id))
+        onSkillLoaded?.({
+          botId: targetBotId,
+          source: 'local',
+          skillRef: String(deleted.item.id),
+          loadedHash: null,
+        })
       }
       if (deleted.removedAttachments.length > 0) {
         onAttachmentsRemoved?.(targetBotId, deleted.removedAttachments)

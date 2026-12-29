@@ -162,6 +162,7 @@ import {
   type BotMessageSearchQuery,
   type BotNewConversationResult,
   type BotPromptOptions,
+  type BotStaleSkillNotice,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
   type BotTaskCancelResult,
@@ -290,9 +291,12 @@ import {
 import { registerRetrievalBotTools } from './botTools'
 import {
   checkBotLocalSkillNameCollision,
+  detectStaleLoadedSkillsForBot,
   listEffectiveSkillsForAgentsMd,
   resolveEffectiveSkillsForBot,
+  type PendingStaleSkillNotice,
 } from './effectiveSkills'
+import type { SkillSourceKind } from '../shared/skillLibrary'
 import { createSkillLibraryService, type SkillLibraryService } from './skillLibraryService'
 import { registerSkillScriptBotTools } from './botSkillScripts'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
@@ -475,6 +479,10 @@ interface LiveBotSession {
   runToken: number
   /** Active mutating built-in sandbox tool executions awaiting `tool_end` for activity logging. */
   pendingBuiltinAudit: Map<string, PendingBuiltinAudit>
+  /** Pending stale-skill notices injected for the active turn, committed only after successful model delivery + finish. */
+  pendingSkillNotices: PendingStaleSkillNotice[]
+  /** True once the active turn receives a non-error model output/tool event confirming model delivery. */
+  activeTurnModelDelivered: boolean
   /** Most recent chat exchange ID captured in the active turn (linked to tool call metrics). */
   lastChatExchangeId: string | null
   /** In-flight tool call metric metadata keyed by `toolCallId` (handles parallel calls, denials, blocks, and skill inputs). */
@@ -2941,6 +2949,51 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     tryEnsureDb()?.setIdleCompactionAnchor(session.botId, normalized)
   }
 
+  function clearLoadedSkillsAfterCompaction(session: LiveBotSession): void {
+    session.pendingSkillNotices = []
+    try {
+      tryEnsureDb()?.clearLoadedSkillsForBot(session.botId)
+    } catch (error) {
+      log.warn('failed to clear bot_loaded_skills after compaction', { botId: session.botId, error })
+    }
+  }
+
+  function suppressPendingSkillNotice(
+    botId: string,
+    source: SkillSourceKind,
+    skillRef: string,
+    fallbackSession?: LiveBotSession | null,
+  ): void {
+    const target = resolvedLive.get(botId) ?? (fallbackSession?.botId === botId ? fallbackSession : null)
+    if (target && !target.disposed && target.pendingSkillNotices.length > 0) {
+      target.pendingSkillNotices = target.pendingSkillNotices.filter(
+        (notice) => !(notice.source === source && notice.skillRef === skillRef),
+      )
+    }
+  }
+
+  function commitPendingSkillNotices(botId: string, notices: readonly PendingStaleSkillNotice[]): void {
+    if (notices.length === 0) return
+    const store = tryEnsureDb()
+    if (!store) return
+    for (const notice of notices) {
+      try {
+        if (notice.kind === 'updated' && notice.currentHash) {
+          store.markLoadedSkillNotified(botId, notice.source, notice.skillRef, notice.currentHash, notice.loadedHash)
+        } else if (notice.kind === 'unavailable') {
+          store.deleteLoadedSkill(botId, notice.source, notice.skillRef, notice.loadedHash)
+        }
+      } catch (error) {
+        log.warn('failed to commit stale-skill notice acknowledgment', {
+          botId,
+          source: notice.source,
+          skillRef: notice.skillRef,
+          error,
+        })
+      }
+    }
+  }
+
   function compactionOutcomeFailedOrCancelled(session: LiveBotSession): boolean {
     return session.compactionTerminalOutcome === 'failed' || session.compactionTerminalOutcome === 'cancelled'
   }
@@ -3683,11 +3736,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         channelId?: string
         channelSeq?: number
       }
+      staleSkillNotices?: readonly BotStaleSkillNotice[]
     },
   ): string {
     return renderBotPersonaPrompt({
       ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
       ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
+      ...(activeContext?.staleSkillNotices && activeContext.staleSkillNotices.length > 0
+        ? { staleSkillNotices: activeContext.staleSkillNotices }
+        : {}),
     })
   }
 
@@ -3813,6 +3870,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.lastChatExchangeId = null
     session.pendingAssistantReservedId = null
     session.pendingToolMetrics.clear()
+    session.pendingSkillNotices = []
+    session.activeTurnModelDelivered = false
   }
 
   function applyPendingShellTool(session: LiveBotSession): void {
@@ -4112,6 +4171,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.lastChatExchangeId = null
     session.pendingAssistantReservedId = null
     session.pendingToolMetrics.clear()
+    session.pendingSkillNotices = []
+    session.activeTurnModelDelivered = false
     rollbackStagedAttachments(session)
 
     if (botsSettings.recordAiMetrics) {
@@ -4164,8 +4225,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         notifyWaitTasksChanged(updatedWait.ownerBotId, 'wait_running')
       }
     }
+    const storeForNotices = tryEnsureDb()
+    const pendingSkillNotices = storeForNotices ? detectStaleLoadedSkillsForBot(storeForNotices, session.botId) : []
+    session.pendingSkillNotices = pendingSkillNotices
     session.handle.setPersonaPrompt?.(
-      buildPersonaPromptForRecord(activePromptContextFor(entry.item.origin, entry.item.chain, userMessageId)),
+      buildPersonaPromptForRecord({
+        ...activePromptContextFor(entry.item.origin, entry.item.chain, userMessageId),
+        ...(pendingSkillNotices.length > 0 ? { staleSkillNotices: pendingSkillNotices } : {}),
+      }),
     )
     const modelMessage = buildModelMessageForDispatch(
       session.botId,
@@ -7341,6 +7408,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         !compactionOutcomeFailedOrCancelled(session)
       ) {
         recordIdleCompactionAnchor(session, now())
+        clearLoadedSkillsAfterCompaction(session)
       }
     } catch (error: unknown) {
       if (!closed && !session.disposed) {
@@ -7567,7 +7635,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return messageId
     }
 
+    if (stamped.type === 'thinking') {
+      session.activeTurnModelDelivered = true
+    }
+
     if (stamped.type === 'text') {
+      session.activeTurnModelDelivered = true
       session.activeTurnReplyText += stamped.delta
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       return undefined
@@ -7597,6 +7670,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const preview = botMessagePreview(item.text) || formatAttachmentSummaryPreview(item.attachments)
         if (item.error?.trim()) {
           session.activeTurnError = item.error.trim()
+        } else if (!stamped.error) {
+          session.activeTurnModelDelivered = true
         }
         const shouldResetAnchor = resetsIdleCompactionAnchor(session.activeOrigin)
         if (preview) {
@@ -7637,6 +7712,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     if (stamped.type === 'tool_start') {
+      session.activeTurnModelDelivered = true
       const idx = items.length - 1
       const rowId = persistItemAt(session, idx, at)
       let messageId: string | undefined
@@ -7814,6 +7890,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           session.compactionTerminalOutcome = 'succeeded'
           if (!session.compacting) {
             recordIdleCompactionAnchor(session, at)
+            clearLoadedSkillsAfterCompaction(session)
           }
         }
       }
@@ -8202,6 +8279,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const settledPromptText = session.activeTurnPromptText
       const settledReplyText = session.activeTurnReplyText
       const settledTurnError = session.activeTurnError
+      const settledPendingSkillNotices = session.pendingSkillNotices.slice()
+      const settledModelDelivered = session.activeTurnModelDelivered
       const wasManualAbort = session.manualAbortPending
       const wasTaskCancelAbort = session.taskCancelAbortPending
       const settledWaitTaskIds = [...session.activeWaitTaskIds]
@@ -8316,6 +8395,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       const turnStartRowId = session.activeTurnStartRowId
       const settledImageIds = session.pendingImageDescriptions.splice(0)
+      if (!settledTurnError && settledModelDelivered && settledPendingSkillNotices.length > 0) {
+        commitPendingSkillNotices(session.botId, settledPendingSkillNotices)
+      }
       commitStagedAttachments(session, settledImageIds, event.at ?? now(), turnStartRowId)
       if (settledImageIds.length > 0) {
         runBackgroundImageDescriptions(
@@ -8753,6 +8835,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         },
         onPinsChanged: (id) => {
           broadcastPins(id)
+        },
+        onSkillLoaded: ({ botId, source, skillRef }) => {
+          suppressPendingSkillNotice(botId, source, skillRef, session)
         },
       })
       registerSkillScriptBotTools(registry, {
@@ -9217,6 +9302,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           session.activeTurnPromptText = text
           session.activeTurnReplyText = ''
           session.activeTurnError = null
+          session.pendingSkillNotices = []
+          session.activeTurnModelDelivered = false
           clearAllIdleTimers(record.id)
           emit(session, { type: 'user', text, at })
           broadcastList()
@@ -9225,6 +9312,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           if (closed || !session || session.disposed) return
           if (outcome === 'succeeded') {
             recordIdleCompactionAnchor(session, at)
+            clearLoadedSkillsAfterCompaction(session)
           }
           broadcastList()
           if (getDurableQueuedCount(record.id) > 0) {
@@ -9316,6 +9404,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeTurnUserMessageId: null,
       runToken: 0,
       pendingBuiltinAudit: new Map(),
+      pendingSkillNotices: [],
+      activeTurnModelDelivered: false,
       lastChatExchangeId: null,
       pendingToolMetrics: new Map(),
       pendingUnlinkedOutgoingByToolName: new Map(),
@@ -10910,6 +11000,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           !compactionOutcomeFailedOrCancelled(live)
         ) {
           recordIdleCompactionAnchor(live, now())
+          clearLoadedSkillsAfterCompaction(live)
         }
         return result
       } catch (error: unknown) {
@@ -11132,6 +11223,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           liveNow.activeTurnStartRowId = null
           liveNow.activeTurnUserMessageId = null
           liveNow.pendingBuiltinAudit.clear()
+          liveNow.pendingSkillNotices = []
+          liveNow.activeTurnModelDelivered = false
           liveNow.lastChatExchangeId = null
           liveNow.pendingToolMetrics.clear()
           liveNow.pendingUnlinkedOutgoingByToolName.clear()
@@ -12442,6 +12535,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
       onPinsChanged: (id) => {
         broadcastPins(id)
+      },
+      onSkillLoaded: ({ botId, source, skillRef }) => {
+        suppressPendingSkillNotice(botId, source, skillRef)
       },
     })
     registerSkillScriptBotTools(sharedCatalog, {

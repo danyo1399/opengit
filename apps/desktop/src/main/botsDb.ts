@@ -132,6 +132,7 @@ import {
   type RoutineTriggerKind,
 } from '../shared/routines'
 import { parseBotQueuedLineage, type BotQueuedLineage } from '../shared/botMetrics'
+import { isValidSkillSourceKind, type SkillSourceKind } from '../shared/skillLibrary'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import { createBotMetricsStore, type BotMetricsStore } from './botMetricsStore'
@@ -378,7 +379,39 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 28
+export const BOTS_SCHEMA_VERSION = 29
+
+export interface BotLoadedSkillRecord {
+  botId: string
+  source: SkillSourceKind
+  skillRef: string
+  skillNameAtLoad: string
+  loadedHash: string
+  loadedAt: number
+  notifiedHash: string | null
+}
+
+export interface UpsertLoadedSkillInput {
+  botId: string
+  source: SkillSourceKind
+  skillRef: string
+  skillNameAtLoad: string
+  loadedHash: string
+  loadedAt?: number
+}
+
+function rowToLoadedSkillRecord(row: Record<string, unknown>): BotLoadedSkillRecord {
+  const source: SkillSourceKind = isValidSkillSourceKind(row.source) ? row.source : 'local'
+  return {
+    botId: String(row.bot_id),
+    source,
+    skillRef: String(row.skill_ref),
+    skillNameAtLoad: String(row.skill_name_at_load ?? ''),
+    loadedHash: String(row.loaded_hash ?? ''),
+    loadedAt: Number(row.loaded_at ?? 0),
+    notifiedHash: row.notified_hash === null || row.notified_hash === undefined ? null : String(row.notified_hash),
+  }
+}
 
 function rowToWaitTaskRecord(row: Record<string, unknown>): BotWaitTaskRecord {
   const kind: BotWaitTaskKind = isBotWaitTaskKind(row.kind) ? row.kind : 'direct_wait'
@@ -1168,6 +1201,7 @@ export interface ClearBotConversationDbResult {
   removedAttachments: BotAttachmentRecord[]
   knowledgeSourceIdsCleared: number
   detachedWaitSourceMessageCount: number
+  clearedLoadedSkills: number
   previousPiSessionFile: string | null
   previousCliSessionId: string | null
 }
@@ -1297,6 +1331,24 @@ export interface BotsDb {
   ): BotKnowledgeItem[]
   listKnowledgeForAgentsMd(botId: string): BotKnowledgeItem[]
   listSkillsForAgentsMd(botId: string): BotKnowledgeItem[]
+  upsertLoadedSkill(input: UpsertLoadedSkillInput): BotLoadedSkillRecord
+  updateLoadedSkillIfPresent(input: UpsertLoadedSkillInput): BotLoadedSkillRecord | null
+  getLoadedSkill(botId: string, source: SkillSourceKind, skillRef: string): BotLoadedSkillRecord | null
+  listLoadedSkillsForBot(botId: string): BotLoadedSkillRecord[]
+  markLoadedSkillNotified(
+    botId: string,
+    source: SkillSourceKind,
+    skillRef: string,
+    notifiedHash: string,
+    expectedLoadedHash?: string,
+  ): boolean
+  deleteLoadedSkill(
+    botId: string,
+    source: SkillSourceKind,
+    skillRef: string,
+    expectedLoadedHash?: string,
+  ): boolean
+  clearLoadedSkillsForBot(botId: string): number
   getKnowledge(
     botId: string,
     options: { id?: number; name?: string; kind?: BotKnowledgeKind; touch?: boolean; now?: number },
@@ -3014,6 +3066,26 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 29,
+    description: 'Add bot_loaded_skills table for passive stale-skill turn notices',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_loaded_skills (
+          bot_id             TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          source             TEXT NOT NULL CHECK (source IN ('local', 'library', 'external')),
+          skill_ref          TEXT NOT NULL,
+          skill_name_at_load TEXT NOT NULL,
+          loaded_hash        TEXT NOT NULL,
+          loaded_at          INTEGER NOT NULL,
+          notified_hash      TEXT,
+          PRIMARY KEY (bot_id, source, skill_ref)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_loaded_skills_bot
+          ON bot_loaded_skills(bot_id, loaded_at DESC);
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3568,6 +3640,54 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListSkillsForAgentsMd = db.prepare(
     "SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = 'skill' ORDER BY updated_at DESC, id DESC",
   )
+  const stmtUpsertLoadedSkill = db.prepare(`
+    INSERT INTO bot_loaded_skills (
+      bot_id, source, skill_ref, skill_name_at_load, loaded_hash, loaded_at, notified_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+    ON CONFLICT(bot_id, source, skill_ref) DO UPDATE SET
+      skill_name_at_load = excluded.skill_name_at_load,
+      loaded_hash = excluded.loaded_hash,
+      loaded_at = excluded.loaded_at,
+      notified_hash = NULL
+  `)
+  const stmtUpdateLoadedSkillIfPresent = db.prepare(`
+    UPDATE bot_loaded_skills
+    SET skill_name_at_load = ?, loaded_hash = ?, loaded_at = ?, notified_hash = NULL
+    WHERE bot_id = ? AND source = ? AND skill_ref = ?
+  `)
+  const stmtGetLoadedSkill = db.prepare(`
+    SELECT bot_id, source, skill_ref, skill_name_at_load, loaded_hash, loaded_at, notified_hash
+    FROM bot_loaded_skills
+    WHERE bot_id = ? AND source = ? AND skill_ref = ?
+  `)
+  const stmtListLoadedSkillsForBot = db.prepare(`
+    SELECT bot_id, source, skill_ref, skill_name_at_load, loaded_hash, loaded_at, notified_hash
+    FROM bot_loaded_skills
+    WHERE bot_id = ?
+    ORDER BY loaded_at DESC, source ASC, skill_ref ASC
+  `)
+  const stmtMarkLoadedSkillNotified = db.prepare(`
+    UPDATE bot_loaded_skills
+    SET notified_hash = ?
+    WHERE bot_id = ? AND source = ? AND skill_ref = ?
+  `)
+  const stmtMarkLoadedSkillNotifiedIfLoadedHash = db.prepare(`
+    UPDATE bot_loaded_skills
+    SET notified_hash = ?
+    WHERE bot_id = ? AND source = ? AND skill_ref = ? AND loaded_hash = ?
+  `)
+  const stmtDeleteLoadedSkill = db.prepare(`
+    DELETE FROM bot_loaded_skills
+    WHERE bot_id = ? AND source = ? AND skill_ref = ?
+  `)
+  const stmtDeleteLoadedSkillIfLoadedHash = db.prepare(`
+    DELETE FROM bot_loaded_skills
+    WHERE bot_id = ? AND source = ? AND skill_ref = ? AND loaded_hash = ?
+  `)
+  const stmtClearLoadedSkillsForBot = db.prepare(`
+    DELETE FROM bot_loaded_skills
+    WHERE bot_id = ?
+  `)
   const stmtGetKnowledgeForBot = db.prepare(
     'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE id = ? AND bot_id = ?',
   )
@@ -4412,6 +4532,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             stmtDetachWaitTaskSourceMessages.run(botId).changes ?? 0,
           )
 
+          const clearedLoadedSkills = Number(stmtClearLoadedSkillsForBot.run(botId).changes ?? 0)
+
           stmtResetBotConversationState.run(clearedAt, botId)
 
           const updatedRow = stmtGetBot.get(botId)
@@ -4423,6 +4545,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             removedAttachments,
             knowledgeSourceIdsCleared,
             detachedWaitSourceMessageCount,
+            clearedLoadedSkills,
             previousPiSessionFile: existing.piSessionFile,
             previousCliSessionId: existing.cliSessionId,
           }
@@ -6890,6 +7013,73 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         },
         'IMMEDIATE',
       )
+    },
+    upsertLoadedSkill(input) {
+      const loadedAt = input.loadedAt ?? Date.now()
+      return withTransaction(
+        db,
+        () => {
+          stmtUpsertLoadedSkill.run(
+            input.botId,
+            input.source,
+            input.skillRef,
+            input.skillNameAtLoad,
+            input.loadedHash,
+            loadedAt,
+          )
+          const row = stmtGetLoadedSkill.get(input.botId, input.source, input.skillRef)
+          if (!row) {
+            throw new Error(`Failed to persist loaded skill record for ${input.botId} (${input.source}:${input.skillRef}).`)
+          }
+          return rowToLoadedSkillRecord(row)
+        },
+        'IMMEDIATE',
+      )
+    },
+    updateLoadedSkillIfPresent(input) {
+      const loadedAt = input.loadedAt ?? Date.now()
+      return withTransaction(
+        db,
+        () => {
+          const res = stmtUpdateLoadedSkillIfPresent.run(
+            input.skillNameAtLoad,
+            input.loadedHash,
+            loadedAt,
+            input.botId,
+            input.source,
+            input.skillRef,
+          )
+          if (Number(res.changes ?? 0) === 0) return null
+          const row = stmtGetLoadedSkill.get(input.botId, input.source, input.skillRef)
+          return row ? rowToLoadedSkillRecord(row) : null
+        },
+        'IMMEDIATE',
+      )
+    },
+    getLoadedSkill(botId, source, skillRef) {
+      const row = stmtGetLoadedSkill.get(botId, source, skillRef)
+      return row ? rowToLoadedSkillRecord(row) : null
+    },
+    listLoadedSkillsForBot(botId) {
+      return stmtListLoadedSkillsForBot.all(botId).map(rowToLoadedSkillRecord)
+    },
+    markLoadedSkillNotified(botId, source, skillRef, notifiedHash, expectedLoadedHash) {
+      const res =
+        expectedLoadedHash !== undefined
+          ? stmtMarkLoadedSkillNotifiedIfLoadedHash.run(notifiedHash, botId, source, skillRef, expectedLoadedHash)
+          : stmtMarkLoadedSkillNotified.run(notifiedHash, botId, source, skillRef)
+      return Number(res.changes ?? 0) > 0
+    },
+    deleteLoadedSkill(botId, source, skillRef, expectedLoadedHash) {
+      const res =
+        expectedLoadedHash !== undefined
+          ? stmtDeleteLoadedSkillIfLoadedHash.run(botId, source, skillRef, expectedLoadedHash)
+          : stmtDeleteLoadedSkill.run(botId, source, skillRef)
+      return Number(res.changes ?? 0) > 0
+    },
+    clearLoadedSkillsForBot(botId) {
+      const res = stmtClearLoadedSkillsForBot.run(botId)
+      return Number(res.changes ?? 0)
     },
     close() {
       db.close()

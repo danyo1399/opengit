@@ -251,7 +251,7 @@ describe('v23 -> v24 migration: nested tree flattening, channel event seeding, a
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(28)
+    expect(BOTS_SCHEMA_VERSION).toBe(29)
 
     // All descendants are reparented directly to bot-root.
     expect(db.getBot('bot-root')?.parentBotId).toBeNull()

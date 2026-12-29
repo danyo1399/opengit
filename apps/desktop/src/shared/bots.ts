@@ -3438,8 +3438,87 @@ export function formatDirectResponseObligationReminder(input: {
   ].join(' ')
 }
 
+export type StaleSkillUnavailableReason = 'deleted' | 'excluded' | 'invalid' | 'missing' | 'conflicted'
+
+export interface BotStaleSkillNotice {
+  kind: 'updated' | 'unavailable'
+  source: 'local' | 'library' | 'external'
+  skillRef: string
+  handle: string
+  skillNameAtLoad: string
+  currentName?: string | null
+  reason?: StaleSkillUnavailableReason
+}
+
+/** Maximum individual stale-skill notice lines rendered per turn before appending an overflow hint. */
+export const BOT_STALE_SKILL_NOTICE_MAX_ITEMS = 10
+
+// eslint-disable-next-line no-control-regex
+const STALE_SKILL_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g
+
+function sanitizeStaleSkillInlineText(value: string): string {
+  return value.replace(STALE_SKILL_CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function staleSkillUnavailableReasonLabel(reason: StaleSkillUnavailableReason | undefined): string {
+  switch (reason) {
+    case 'deleted':
+      return 'removed'
+    case 'excluded':
+      return 'no longer included'
+    case 'invalid':
+      return 'invalid'
+    case 'missing':
+      return 'missing'
+    case 'conflicted':
+      return 'name conflict'
+    default:
+      return 'unavailable'
+  }
+}
+
+/** Render the compact, informational stale-skill notice block for persona prompts (Pi system section / CLI prefix). */
+export function renderStaleSkillNoticesSection(
+  notices: readonly BotStaleSkillNotice[],
+  maxItems = BOT_STALE_SKILL_NOTICE_MAX_ITEMS,
+): string {
+  if (!notices || notices.length === 0) return ''
+  const cap = Math.max(1, Math.floor(maxItems))
+  const shown = notices.slice(0, cap)
+  const overflow = notices.length - shown.length
+  const lines: string[] = [
+    '## Stale loaded skills (informational)',
+    'Informational only — do not reply to or acknowledge this notice separately; continue handling the current turn normally (including any required tool calls such as `respond_to_message` or `complete_routine`).',
+  ]
+  for (const notice of shown) {
+    const oldName = sanitizeStaleSkillInlineText(notice.skillNameAtLoad) || sanitizeStaleSkillInlineText(notice.handle)
+    const handle = sanitizeStaleSkillInlineText(notice.handle)
+    if (notice.kind === 'updated') {
+      const currentName = notice.currentName ? sanitizeStaleSkillInlineText(notice.currentName) : ''
+      if (currentName && currentName !== oldName) {
+        lines.push(
+          `- Skill "${oldName}" (now "${currentName}", ${handle}) changed since you loaded it; call \`get_skill("${handle}")\` before relying on its instructions.`,
+        )
+      } else {
+        lines.push(
+          `- Skill "${oldName}" (${handle}) changed since you loaded it; call \`get_skill("${handle}")\` before relying on its instructions.`,
+        )
+      }
+    } else {
+      const reasonLabel = staleSkillUnavailableReasonLabel(notice.reason)
+      lines.push(
+        `- Skill "${oldName}" (${handle}) is no longer available to you (${reasonLabel}); do not rely on previously loaded instructions.`,
+      )
+    }
+  }
+  if (overflow > 0) {
+    lines.push(`- ...and ${overflow} more — call \`list_skills\`.`)
+  }
+  return lines.join('\n')
+}
+
 /**
- * Render dynamic per-turn prompt additions (active-turn origin and system-notification guidance).
+ * Render dynamic per-turn prompt additions (active-turn origin, system-notification guidance, and passive stale-skill notices).
  * Identity, home folder, about, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` / `## Skills` live solely in `AGENTS.md`.
  */
 export function renderBotPersonaPrompt(
@@ -3463,6 +3542,7 @@ export function renderBotPersonaPrompt(
       channelId?: string
       channelSeq?: number
     }
+    staleSkillNotices?: readonly BotStaleSkillNotice[]
   } = {},
 ): string {
   const sections: string[] = []
@@ -3574,6 +3654,10 @@ export function renderBotPersonaPrompt(
       lines.push('Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.')
       sections.push(lines.join('\n'))
     }
+  }
+  if (bot.staleSkillNotices && bot.staleSkillNotices.length > 0) {
+    const staleSection = renderStaleSkillNoticesSection(bot.staleSkillNotices)
+    if (staleSection) sections.push(staleSection)
   }
   return sections.join('\n\n')
 }
