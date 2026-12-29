@@ -19,6 +19,8 @@ import {
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_PROMPT_MAX_ITEMS,
   BOT_SKILL_PROMPT_MAX_TOKENS,
+  EXTERNAL_SKILL_DESCRIPTION_MAX_CHARS,
+  LIBRARY_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botInitials,
   botMessagePreview,
@@ -5798,8 +5800,10 @@ describe('schema v12 migration, generalized bot_knowledge store, skills, and kno
 })
 
 describe('bounded skill catalog in AGENTS.md and concise skill description validation', () => {
-  it('validates and normalizes skill descriptions at 0/1/200/201 chars, collapses multiline whitespace, and rejects control characters', () => {
-    expect(BOT_SKILL_DESCRIPTION_MAX_CHARS).toBe(200)
+  it('validates and normalizes skill descriptions at 0/1/201-1000/1001 chars, collapses multiline whitespace, and rejects control characters', () => {
+    expect(BOT_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_000)
+    expect(LIBRARY_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_000)
+    expect(EXTERNAL_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_024)
     expect(BOT_SKILL_PROMPT_MAX_ITEMS).toBe(50)
     expect(BOT_SKILL_PROMPT_MAX_TOKENS).toBe(4_000)
 
@@ -5813,33 +5817,36 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     expect(skillDescriptionError('')).toBe('Skill description is required.')
     expect(validateSkillDescription(null as unknown as string).ok).toBe(false)
 
-    // 1 char and exact 200 chars accepted.
+    // 1 char, 201-999 chars, and exact 1,000 chars accepted.
     expect(validateSkillDescription('x')).toEqual({ ok: true, description: 'x' })
-    const exact200 = 'a'.repeat(200)
-    expect(validateSkillDescription(exact200)).toEqual({ ok: true, description: exact200 })
-    expect(skillDescriptionError(exact200)).toBeUndefined()
+    const mid500 = 'm'.repeat(500)
+    expect(validateSkillDescription(mid500)).toEqual({ ok: true, description: mid500 })
+    expect(skillDescriptionError(mid500)).toBeUndefined()
+    const exact1000 = 'a'.repeat(1_000)
+    expect(validateSkillDescription(exact1000)).toEqual({ ok: true, description: exact1000 })
+    expect(skillDescriptionError(exact1000)).toBeUndefined()
 
-    // 201 chars rejected with clear message.
-    const over201 = 'a'.repeat(201)
-    const res201 = validateSkillDescription(over201)
-    expect(res201.ok).toBe(false)
-    if (!res201.ok) {
-      expect(res201.error).toContain('200')
-      expect(res201.error).toContain('201')
+    // 1,001 chars rejected with clear message.
+    const over1001 = 'a'.repeat(1_001)
+    const res1001 = validateSkillDescription(over1001)
+    expect(res1001.ok).toBe(false)
+    if (!res1001.ok) {
+      expect(res1001.error).toContain('1000')
+      expect(res1001.error).toContain('1001')
     }
-    expect(skillDescriptionError(over201)).toContain('200')
+    expect(skillDescriptionError(over1001)).toContain('1000')
 
     // Multiline, tabs, and repeated spaces collapse to single spaces before length check.
     expect(normalizeSkillDescription('  First line\n\tSecond   line\r\n  Third  ')).toBe(
       'First line Second line Third',
     )
-    const padded200 = `  \n\t${'b'.repeat(100)}\n\n   \t${'c'.repeat(99)}  \r\n`
-    expect(validateSkillDescription(padded200)).toEqual({
+    const padded1000 = `  \n\t${'b'.repeat(500)}\n\n   \t${'c'.repeat(499)}  \r\n`
+    expect(validateSkillDescription(padded1000)).toEqual({
       ok: true,
-      description: `${'b'.repeat(100)} ${'c'.repeat(99)}`,
+      description: `${'b'.repeat(500)} ${'c'.repeat(499)}`,
     })
-    const padded201 = `  ${'b'.repeat(100)}\n${'c'.repeat(100)}  `
-    expect(validateSkillDescription(padded201).ok).toBe(false)
+    const padded1001 = `  ${'b'.repeat(500)}\n${'c'.repeat(500)}  `
+    expect(validateSkillDescription(padded1001).ok).toBe(false)
 
     // Remaining control characters and bidi overrides are rejected.
     for (const bad of ['bad\u0000desc', 'bad\u0007desc', 'bad\u000Bdesc', 'bad\u000Cdesc', 'bad\u001Bdesc', 'bad\u007Fdesc', 'bad\u202Edesc']) {
@@ -5864,8 +5871,8 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     expect(withoutSkills).not.toContain('\n## Skills\n')
 
     // Verbatim rendering, placement after ## OpenGit tools / ## Scheduled routines / ## Rules, and parseBotAgentsMd compat.
-    const exact200Desc = `Use for end-to-end release checks: ${'r'.repeat(200 - 35)}`
-    expect(exact200Desc.length).toBe(200)
+    const exact1000Desc = `Use for end-to-end release checks: ${'r'.repeat(1_000 - 35)}`
+    expect(exact1000Desc.length).toBe(1_000)
     const withRulesAndSkills = renderBotAgentsMd({
       id: 'bot-catalog',
       name: 'Catalog Bot',
@@ -5873,12 +5880,12 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
       about: 'Catalog helper.',
       rules: [{ content: 'Prefer pnpm.' }],
       skills: [
-        { name: 'release-check', description: exact200Desc },
+        { name: 'release-check', description: exact1000Desc },
         { name: 'bug-triage', description: 'Triage incoming bug reports and apply labels.' },
       ],
     })
     expect(withRulesAndSkills).toContain(
-      `\n\n## Skills\n\n- release-check: ${exact200Desc}\n- bug-triage: Triage incoming bug reports and apply labels.\n`,
+      `\n\n## Skills\n\n- release-check: ${exact1000Desc}\n- bug-triage: Triage incoming bug reports and apply labels.\n`,
     )
     expect(withRulesAndSkills.indexOf('\n## OpenGit tools\n')).toBeLessThan(
       withRulesAndSkills.indexOf('\n## Rules\n'),
@@ -5943,13 +5950,16 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     expect(renderBotPersonaPrompt()).not.toContain('## Skills')
   })
 
-  it('retains legacy >200-char skills without silent truncation, renders them in AGENTS.md when in budget, and blocks edit save until shortened', async () => {
+  it('allows editing previously-legacy 201-1000 char skills, retains legacy >1000-char skills without silent truncation, renders them in AGENTS.md when in budget, and blocks edit save until shortened', async () => {
     const dataDir = await makeTempDir('opengit-bot-legacy-skill-')
     const dbPath = path.join(dataDir, 'bots.sqlite')
-    const legacyDesc = `Legacy stored summary exceeding two hundred characters: ${'L'.repeat(210)}`
-    expect(legacyDesc.length).toBeGreaterThan(200)
+    const mediumDesc = `Previously over 200 chars, now valid under 1000: ${'M'.repeat(260)}`
+    expect(mediumDesc.length).toBeGreaterThan(200)
+    expect(mediumDesc.length).toBeLessThanOrEqual(1_000)
+    const legacyDesc = `Legacy stored summary exceeding one thousand characters: ${'L'.repeat(1_010)}`
+    expect(legacyDesc.length).toBeGreaterThan(1_000)
 
-    // Seed a bot and a legacy >200-char skill directly in SQLite (simulating pre-#158 stored data).
+    // Seed a bot, a 201-1000 char skill, and a legacy >1000-char skill directly in SQLite.
     const seedDb = openBotsDb(dbPath)
     seedDb.insertBot({
       id: 'legacy-skill-bot',
@@ -5969,8 +5979,16 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     seedDb.close()
 
     const raw = openSqliteConnection(dbPath)
+    let mediumSkillId = 0
     let legacySkillId = 0
     try {
+      const insertedMedium = raw
+        .prepare(
+          `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at, last_used_at)
+           VALUES (?, 'skill', ?, ?, ?, 1400, 1400, 1400)`,
+        )
+        .run('legacy-skill-bot', 'rich-deploy', mediumDesc, '## Steps\n1. Run rich steps')
+      mediumSkillId = Number(insertedMedium.lastInsertRowid)
       const inserted = raw
         .prepare(
           `INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at, last_used_at)
@@ -5994,15 +6012,27 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
     await mgr.ready
 
     const listed = await mgr.api.listKnowledge('legacy-skill-bot', { kind: 'skill' })
-    expect(listed).toHaveLength(1)
-    expect(listed[0].description).toBe(legacyDesc)
+    expect(listed).toHaveLength(2)
+    expect(listed.find((s) => s.id === legacySkillId)?.description).toBe(legacyDesc)
+    expect(listed.find((s) => s.id === mediumSkillId)?.description).toBe(mediumDesc)
 
     const agentsMdPath = path.join(dataDir, 'bots', 'legacy-skill-bot', 'AGENTS.md')
     const startupAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
-    expect(startupAgentsMd).toContain(`## Skills\n\n- legacy-deploy: ${legacyDesc}\n`)
+    expect(startupAgentsMd).toContain(`## Skills\n\n- legacy-deploy: ${legacyDesc}\n- rich-deploy: ${mediumDesc}\n`)
     expect(startupAgentsMd).not.toContain('Run legacy steps')
 
-    // Attempting to save an edit while description is still >200 chars is rejected without mutating SQLite or AGENTS.md.
+    // Stored 201-1000 char skill is now editable and saves cleanly without shortening.
+    const savedMedium = await mgr.api.saveSkill('legacy-skill-bot', {
+      id: mediumSkillId,
+      name: 'rich-deploy',
+      description: mediumDesc,
+      content: '## Steps\n1. Updated rich steps',
+    })
+    expect(savedMedium.description).toBe(mediumDesc)
+    expect(savedMedium.content).toBe('## Steps\n1. Updated rich steps')
+    const afterMediumAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+
+    // Attempting to save an edit while description is still >1000 chars is rejected without mutating SQLite or AGENTS.md.
     await expect(
       mgr.api.saveSkill('legacy-skill-bot', {
         id: legacySkillId,
@@ -6010,22 +6040,26 @@ describe('bounded skill catalog in AGENTS.md and concise skill description valid
         description: legacyDesc,
         content: '## Steps\n1. Modified steps that should not save',
       }),
-    ).rejects.toThrow(/200/)
+    ).rejects.toThrow(/1000/)
 
-    const afterRejected = await mgr.api.listKnowledge('legacy-skill-bot', { kind: 'skill' })
-    expect(afterRejected[0].description).toBe(legacyDesc)
-    expect(afterRejected[0].content).toBe('## Steps\n1. Run legacy steps')
-    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(startupAgentsMd)
+    const afterRejected = (await mgr.api.listKnowledge('legacy-skill-bot', { kind: 'skill' })).find(
+      (s) => s.id === legacySkillId,
+    )!
+    expect(afterRejected.description).toBe(legacyDesc)
+    expect(afterRejected.content).toBe('## Steps\n1. Run legacy steps')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterMediumAgentsMd)
 
-    // Shortening to <=200 chars succeeds and updates AGENTS.md.
+    // Shortening to <=1000 chars (including a rich >200-char summary) succeeds and updates AGENTS.md.
+    const shortenedRaw = `  Shortened   deploy\n\tchecklist ${'s'.repeat(300)}  `
+    const shortenedExpected = `Shortened deploy checklist ${'s'.repeat(300)}`
     const shortened = await mgr.api.saveSkill('legacy-skill-bot', {
       id: legacySkillId,
       name: 'legacy-deploy',
-      description: 'Shortened   deploy\n\tchecklist',
+      description: shortenedRaw,
       content: '## Steps\n1. Updated steps',
     })
-    expect(shortened.description).toBe('Shortened deploy checklist')
-    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('## Skills\n\n- legacy-deploy: Shortened deploy checklist\n')
+    expect(shortened.description).toBe(shortenedExpected)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-deploy: ${shortenedExpected}\n`)
   })
 
   it('refreshes AGENTS.md on UI and bot skill mutations in stable updated_at DESC order, skips reads/unchanged, and isolates write failures', async () => {

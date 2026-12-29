@@ -214,14 +214,14 @@ and bot-scoped `remove_rule`) render saved rules in stable `updated_at DESC, id 
 (capped at 50 items and 4,000 tokens with a truncation note) into each bot's
 `AGENTS.md` `## Rules` section and refresh the file best-effort on rule
 changes (`apps/desktop/tests/bots-rules.e2e.ts`, `apps/desktop/tests/remote-web-rules.e2e.ts`), while skill tools (`list_skills`, `get_skill` with first-class `scripts` list and attachment
-manifest pointing to `run_skill_script` / `bot_read_attachment`, `add_skill` with shared Agent Skills slug, single-line ≤200-char
+manifest pointing to `run_skill_script` / `bot_read_attachment`, `add_skill` with shared Agent Skills slug, single-line ≤1,000-char
 description normalization/validation, content validation, upsert-by-name, and atomic bot-managed `attachmentIds`/`removeAttachmentIds` linking/removal, `remove_skill` with cascade file cleanup, and sandbox tool `run_skill_script` for executing `.sh`/`.bash`, `.ps1`, `.py`, and `.js`/`.mjs`/`.cjs` skill scripts via literal argv inside a staged temporary workspace with controlled environment, 30s default / 120s max timeout, 64 KiB per-stream output cap, read-only blocking, workflow ineligibility, and bot-scoped activity auditing) store reusable
 skills whose concise descriptions render verbatim into each bot's `AGENTS.md`
 `## Skills` catalog (`updated_at DESC, id DESC`, capped at 50 skills / 4,000
 estimated tokens with whole-line inclusion and an overflow note, refreshing
 best-effort on UI, Remote Web, and bot skill metadata/content mutations while skipping `AGENTS.md` rewrites on attachment-only updates, keeping full
 instructions and optional skill-owned attachments in `bot_attachments.knowledge_id`
-on demand via `get_skill` with cascade file cleanup, visibly distinguishing script attachments with runtime badges in the Knowledge skill detail and editor views, and retaining legacy >200-char
+on demand via `get_skill` with cascade file cleanup, visibly distinguishing script attachments with runtime badges in the Knowledge skill detail and editor views, and retaining legacy >1,000-char
 descriptions with an editor warning until shortened); users can search, filter (`All · Rules · Skills`),
 open skills in a rendered GFM Markdown detail view (via clickable/keyboard-accessible
 skill rows or the `…` **View** action, showing description, linked attachments,
@@ -352,7 +352,7 @@ endpoints), `apps/desktop/tests/bots-repo-metadata.e2e.ts` (1 test, verifying UI
 stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (3 tests: Knowledge panel,
 rules regression, skills authoring/attachments, `AGENTS.md` bounded `## Skills`
 catalog rendering/overflow and model context discovery without `list_skills`,
-editor 200-char description counter/rejection and legacy long-description
+editor 1,000-char description counter/rejection and legacy long-description
 retention/warning, bot `add_skill`/`remove_skill` `AGENTS.md` refresh,
 `list_skills` → `get_skill` stand-in model flow, rendered Markdown skill detail
 view with row-click/keyboard/`View` navigation, Back list-state preservation,

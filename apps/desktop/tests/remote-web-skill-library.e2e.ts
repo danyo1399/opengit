@@ -147,10 +147,22 @@ describe('Remote Web Skill Library, Include in all bots, and External Sources E2
 
       // Create a managed library skill with uploaded script attachment and Include in all bots enabled.
       await page.getByTestId('skill-library-new').click()
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('0 / 1000')
       await page.getByTestId('skill-library-name').fill('rw-checklist')
-      await page.getByTestId('skill-library-description').fill('Remote Web shared checklist')
+      await page.getByTestId('skill-library-description').fill('x'.repeat(1_005))
       await page.getByTestId('skill-library-include-all-checkbox').check()
       await page.getByTestId('skill-library-content').fill('# RW Checklist\n\n- Step 1\n- Step 2')
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('1005 / 1000')
+      await page.getByTestId('skill-library-description-warning').waitFor()
+      await page.getByTestId('skill-library-save').click()
+      await page.getByTestId('skill-library-error').waitFor()
+      expect(await page.getByTestId('skill-library-error').textContent()).toContain('1000')
+
+      const rwLibDesc = `Remote Web shared checklist: ${'c'.repeat(211)}`
+      expect(rwLibDesc.length).toBe(240)
+      await page.getByTestId('skill-library-description').fill(rwLibDesc)
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('240 / 1000')
+      expect(await page.getByTestId('skill-library-description-warning').count()).toBe(0)
       await page.getByTestId('skill-library-file-input').setInputFiles({
         name: 'run.mjs',
         mimeType: 'text/javascript',

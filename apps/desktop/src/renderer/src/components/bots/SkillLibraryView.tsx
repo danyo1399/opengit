@@ -4,7 +4,7 @@
  *
  * Manages:
  * - Profile-scoped managed skills (CRUD, debounced FTS search, GFM detail view,
- *   full-height editor with 200-char description counter, attachments/script badges,
+ *   full-height editor with 1,000-char description counter, attachments/script badges,
  *   Include in all bots toggle, collision feedback, and delete impact confirmation)
  * - Read-only external user-level skill sources (default ~/.agents/skills, custom
  *   folders, enable/disable/remove, manual rescan, Reveal folder, trust warnings,
@@ -228,7 +228,7 @@ function LibrarySkillEditorForm({
             </span>
           ) : (
             <span className="og-bots__skill-hint">
-              Single-line summary rendered verbatim in AGENTS.md (≤{BOT_SKILL_DESCRIPTION_MAX_CHARS} chars).
+              Single-line summary shown verbatim in AGENTS.md (≤{BOT_SKILL_DESCRIPTION_MAX_CHARS} chars).
             </span>
           )}
         </label>

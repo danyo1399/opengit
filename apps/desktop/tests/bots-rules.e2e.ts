@@ -859,7 +859,7 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     ).toBe(0)
   })
 
-  test('renders bounded ## Skills catalog in AGENTS.md and model context without list_skills, enforces 200-char editor counter/warnings and legacy retention, and updates on bot add_skill/remove_skill', async () => {
+  test('renders bounded ## Skills catalog in AGENTS.md and model context without list_skills, enforces 1,000-char editor counter/warnings and legacy retention, and updates on bot add_skill/remove_skill', async () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-skill-catalog-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
@@ -975,32 +975,34 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     expect(initialAgents).not.toContain('never listed in this file')
     expect(initialAgents).toContain('listed under `## Skills`')
 
-    // Open Knowledge -> New skill: verify live character counter & 200-char rejection.
+    // Open Knowledge -> New skill: verify live character counter & 1,000-char rejection.
     await page.getByTestId('bot-knowledge-toggle').click()
     await page.getByTestId('bot-knowledge-view').waitFor()
     await page.getByTestId('bot-knowledge-new-skill').click()
     await page.getByTestId('bot-skill-editor').waitFor()
 
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('0 / 200')
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('0 / 1000')
     expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
 
     await page.getByTestId('bot-skill-name').fill('release-playbook')
-    const tooLongDesc = 'x'.repeat(205)
+    const tooLongDesc = 'x'.repeat(1_005)
     await page.getByTestId('bot-skill-description').fill(tooLongDesc)
     await page.getByTestId('bot-skill-content').fill('CANARY-PLAYBOOK-STEP: verify release build')
 
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('205 / 200')
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('1005 / 1000')
     await page.getByTestId('bot-skill-description-warning').waitFor()
     await page.getByTestId('bot-skill-save').click()
     await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('200')
+    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('1000')
     expect(await page.getByTestId('bot-skill-editor').isVisible()).toBe(true)
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('release-playbook')
 
-    // Shorten to <=200 chars -> warning clears, save succeeds, AGENTS.md updates immediately.
-    const conciseDesc = 'Verify release builds, changelog entries, and canary rollout steps'
+    // Shorten to a rich 201-1,000 char description -> warning clears, save succeeds, AGENTS.md updates immediately.
+    const conciseDesc = `Verify release builds, changelog entries, and canary rollout steps with detailed routing context: ${'v'.repeat(160)}`
+    expect(conciseDesc.length).toBeGreaterThan(200)
+    expect(conciseDesc.length).toBeLessThanOrEqual(1_000)
     await page.getByTestId('bot-skill-description').fill(conciseDesc)
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe(`${conciseDesc.length} / 200`)
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe(`${conciseDesc.length} / 1000`)
     expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
     await page.getByTestId('bot-skill-save').click()
     await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
@@ -1061,13 +1063,13 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('bot-skill-detail').waitFor({ state: 'detached' })
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Skills\n')
 
-    // Close app, seed a legacy >200-char skill + 51 additional skills in bots.sqlite (52 total -> overflow of 2),
+    // Close app, seed a legacy >1,000-char skill + 51 additional skills in bots.sqlite (52 total -> overflow of 2),
     // then relaunch to verify startup retention, overflow note, editor legacy warning, rejection, and fix-on-save.
     await app.close()
     app = null
 
-    const legacyDesc = `Legacy stored summary over 200 characters: ${'L'.repeat(197)}`
-    expect(legacyDesc.length).toBe(240)
+    const legacyDesc = `Legacy stored summary over 1000 characters: ${'L'.repeat(996)}`
+    expect(legacyDesc.length).toBe(1_040)
     const db = openSqliteConnection(path.join(userDataDir, 'bots.sqlite'))
     try {
       const insertStmt = db.prepare(
@@ -1078,7 +1080,7 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
         const ts = 10_000 + i
         insertStmt.run(botId, `catalog-skill-${String(i).padStart(2, '0')}`, `Summary for skill ${i}`, `Steps ${i}`, ts, ts, ts)
       }
-      // Insert legacy >200-char skill with newest timestamp so it appears first in AGENTS.md and Knowledge list.
+      // Insert legacy >1,000-char skill with newest timestamp so it appears first in AGENTS.md and Knowledge list.
       insertStmt.run(botId, 'legacy-long-skill', legacyDesc, '# Legacy Skill\n\nStill readable.', 99_999, 99_999, 99_999)
       db.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
     } finally {
@@ -1092,7 +1094,7 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('welcome-bots').click()
     await page.getByTestId('bots-pane').waitFor()
 
-    // Startup refresh rendered 50 whole skills (including the full legacy >200-char description) + overflow of 2.
+    // Startup refresh rendered 50 whole skills (including the full legacy >1,000-char description) + overflow of 2.
     await expect.poll(async () => await fs.readFile(agentsMdPath, 'utf8')).toContain('…and 2 more skills; use `list_skills` and `get_skill`.')
     const relaunchedAgents = await fs.readFile(agentsMdPath, 'utf8')
     expect(relaunchedAgents).toContain(`- legacy-long-skill: ${legacyDesc}`)
@@ -1116,28 +1118,30 @@ describe('Bots unified Knowledge panel and skills E2E', () => {
     await page.getByTestId('bot-skill-detail').waitFor()
     expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(legacyDesc)
 
-    // Opening in editor shows immediate legacy >200 warning and blocks save until shortened.
+    // Opening in editor shows immediate legacy >1,000 warning and blocks save until shortened.
     await page.getByTestId('bot-skill-detail-edit').click()
     await page.getByTestId('bot-skill-editor').waitFor()
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('240 / 200')
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('1040 / 1000')
     const legacyWarning = page.getByTestId('bot-skill-description-warning')
     await legacyWarning.waitFor()
-    expect(await legacyWarning.textContent()).toContain('200')
+    expect(await legacyWarning.textContent()).toContain('1000')
 
     await page.getByTestId('bot-skill-save').click()
     await page.getByTestId('bot-skill-error').waitFor()
-    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('200')
+    expect(await page.getByTestId('bot-skill-error').textContent()).toContain('1000')
     expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-long-skill: ${legacyDesc}`)
 
-    // Shortening the legacy description clears the warning, saves cleanly, and updates AGENTS.md.
-    await page.getByTestId('bot-skill-description').fill('Shortened legacy skill summary')
-    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('30 / 200')
+    // Shortening the legacy description to <=1,000 chars (including >200 chars) clears the warning, saves cleanly, and updates AGENTS.md.
+    const shortenedLegacy = `Shortened legacy skill summary: ${'s'.repeat(228)}`
+    expect(shortenedLegacy.length).toBe(260)
+    await page.getByTestId('bot-skill-description').fill(shortenedLegacy)
+    expect(await page.getByTestId('bot-skill-description-count').textContent()).toBe('260 / 1000')
     expect(await page.getByTestId('bot-skill-description-warning').count()).toBe(0)
     await page.getByTestId('bot-skill-save').click()
     await page.getByTestId('bot-skill-editor').waitFor({ state: 'detached' })
     await page.getByTestId('bot-skill-detail').waitFor()
-    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe('Shortened legacy skill summary')
-    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain('- legacy-long-skill: Shortened legacy skill summary')
+    expect(await page.getByTestId('bot-skill-detail-description').textContent()).toBe(shortenedLegacy)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toContain(`- legacy-long-skill: ${shortenedLegacy}`)
   })
 
   test('updates saved rules in place via list_rules -> update_rule preserving #id/source_message_id, refreshes AGENTS.md and persists across restart, handles no-op/duplicate collisions, and excludes update_rule in read-only mode', async () => {

@@ -880,13 +880,37 @@ describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, a
       'helper',
       expect.objectContaining({ name: 'deploy', description: 'Deploy steps', content: '1. Build' }),
     )
+    const richDesc = `Rich deploy workflow: ${'r'.repeat(600 - 22)}`
+    expect(
+      (
+        await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ name: 'deploy-rich', description: `  ${richDesc}\n`, content: '1. Build' }),
+        })
+      ).status,
+    ).toBe(200)
+    expect(bots.saveSkill).toHaveBeenCalledWith(
+      'helper',
+      expect.objectContaining({ name: 'deploy-rich', description: richDesc, content: '1. Build' }),
+    )
+    const exact1000Desc = 'z'.repeat(1_000)
+    expect(
+      (
+        await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ name: 'deploy-1000', description: `  ${exact1000Desc}\t`, content: '1. Build' }),
+        })
+      ).status,
+    ).toBe(200)
     const overLimitSkillRes = await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ name: 'too-long', description: 'x'.repeat(201), content: '1. Build' }),
+      body: JSON.stringify({ name: 'too-long', description: 'x'.repeat(1_001), content: '1. Build' }),
     })
     expect(overLimitSkillRes.status).toBe(400)
-    expect(((await overLimitSkillRes.json()) as { error: string }).error).toContain('200')
+    expect(((await overLimitSkillRes.json()) as { error: string }).error).toContain('1000')
     const controlCharSkillRes = await fetch(`${status.url}/api/bots/helper/knowledge/skills`, {
       method: 'POST',
       headers,

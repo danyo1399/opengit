@@ -154,7 +154,6 @@ export {
   EXTERNAL_SKILL_MAX_STAGE_TOTAL_BYTES,
   EXTERNAL_SKILL_TRUST_WARNING,
   LIBRARY_ATTACHMENT_HANDLE_PREFIX,
-  LIBRARY_SKILL_DESCRIPTION_MAX_CHARS,
   SKILL_HANDLE_PREFIX_EXTERNAL,
   SKILL_HANDLE_PREFIX_LIBRARY,
   SKILL_HANDLE_PREFIX_LOCAL,
@@ -1554,7 +1553,9 @@ export const BOT_SKILL_SCRIPT_MAX_OUTPUT_BYTES = 64 * 1024
 export const BOT_SKILL_SCRIPT_MAX_CONCURRENCY = 4
 
 export const BOT_SKILL_NAME_MAX_CHARS = 64
-export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 200
+export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 1_000
+/** Managed profile Skill Library skills share the same authored description limit as bot-local skills. */
+export const LIBRARY_SKILL_DESCRIPTION_MAX_CHARS = BOT_SKILL_DESCRIPTION_MAX_CHARS
 /** Agent Skills convention: lowercase ASCII letters, digits, and single internal hyphens (1–64 chars). */
 export const BOT_SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
@@ -1590,7 +1591,7 @@ export type ValidatedSkillDescription =
  * Validate and normalize a skill's concise single-line routing description:
  * - collapses whitespace runs (including line breaks and tabs) to single spaces and trims
  * - rejects remaining control characters / bidi overrides
- * - requires non-empty text of at most `BOT_SKILL_DESCRIPTION_MAX_CHARS` (200) characters.
+ * - requires non-empty text of at most `BOT_SKILL_DESCRIPTION_MAX_CHARS` (1,000) characters.
  */
 export function validateSkillDescription(description: unknown): ValidatedSkillDescription {
   if (typeof description !== 'string') {

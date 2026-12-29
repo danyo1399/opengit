@@ -223,7 +223,7 @@ function LibrarySkillEditorForm({
           </span>
         ) : (
           <span className="rw-field__hint">
-            Single-line summary rendered verbatim in AGENTS.md (≤{BOT_SKILL_DESCRIPTION_MAX_CHARS} chars).
+            Single-line summary shown verbatim in AGENTS.md (≤{BOT_SKILL_DESCRIPTION_MAX_CHARS} chars).
           </span>
         )}
       </label>

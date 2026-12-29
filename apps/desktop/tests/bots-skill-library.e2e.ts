@@ -275,9 +275,21 @@ describe('Desktop Profile Skill Library, Include in all bots, and External Sourc
       await fs.writeFile(tempScriptPath, 'console.log("LIB_SCRIPT_OK|" + process.argv.slice(2).join(","));\n', 'utf8')
 
       await page.getByTestId('skill-library-new').click()
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('0 / 1000')
       await page.getByTestId('skill-library-name').fill('shared-release')
-      await page.getByTestId('skill-library-description').fill('Shared release verification skill')
+      await page.getByTestId('skill-library-description').fill('x'.repeat(1_005))
       await page.getByTestId('skill-library-content').fill('# Shared Release\n\nRun `verify.mjs`.')
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('1005 / 1000')
+      await page.getByTestId('skill-library-description-warning').waitFor()
+      await page.getByTestId('skill-library-save').click()
+      await page.getByTestId('skill-library-error').waitFor()
+      expect(await page.getByTestId('skill-library-error').textContent()).toContain('1000')
+
+      const richLibDesc = `Shared release verification skill: ${'r'.repeat(205)}`
+      expect(richLibDesc.length).toBe(240)
+      await page.getByTestId('skill-library-description').fill(richLibDesc)
+      expect(await page.getByTestId('skill-library-description-count').textContent()).toBe('240 / 1000')
+      expect(await page.getByTestId('skill-library-description-warning').count()).toBe(0)
       await page.getByTestId('skill-library-file-input').setInputFiles(tempScriptPath)
       await page.getByTestId('skill-library-attachment-pending').filter({ hasText: 'verify.mjs' }).waitFor()
       await page.getByTestId('skill-library-save').click()

@@ -16,6 +16,8 @@
  */
 import { formatBotSearchHistorySummary, toolSummary } from '../shared/agentChat'
 import {
+  BOT_SKILL_DESCRIPTION_MAX_CHARS,
+  BOT_SKILL_NAME_MAX_CHARS,
   EXTERNAL_FILE_HANDLE_PREFIX,
   LIBRARY_ATTACHMENT_HANDLE_PREFIX,
   detectSkillScriptRuntime,
@@ -1544,20 +1546,20 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Save or update a reusable skill (name, ≤200-char description, instructions, and optional linked/removed attachments)',
+    promptSnippet: `Save or update a reusable skill (name, ≤${BOT_SKILL_DESCRIPTION_MAX_CHARS}-char description, instructions, and optional linked/removed attachments)`,
     description:
-      'Save a reusable skill for this bot (or an owned direct sub-bot when botId is passed by its channel owner), or update an existing skill with the same normalized name. Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is a required concise single-line routing summary (≤200 chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached target-bot-owned attachment IDs — e.g. files stored via bot_attachment_add for that bot — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.',
+      `Save a reusable skill for this bot (or an owned direct sub-bot when botId is passed by its channel owner), or update an existing skill with the same normalized name. Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤${BOT_SKILL_NAME_MAX_CHARS} chars), description is a required concise single-line routing summary (≤${BOT_SKILL_DESCRIPTION_MAX_CHARS} chars) shown verbatim in AGENTS.md explaining when to use the skill, and content is the full Markdown instructions. Optionally pass attachmentIds (existing unattached target-bot-owned attachment IDs — e.g. files stored via bot_attachment_add for that bot — or attachments already linked to this skill) to link files/scripts to the skill, and removeAttachmentIds to permanently delete attachments currently linked to this skill. Message-owned attachments cannot be stolen directly (create an unattached copy with bot_attachment_add(..., dedupe: false) first); all validations are atomic.`,
     parameters: {
       type: 'object',
       properties: {
         botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
         name: {
           type: 'string',
-          description: 'Unique skill slug: lowercase letters, digits, and single internal hyphens (≤64 chars), e.g. "release-checklist".',
+          description: `Unique skill slug: lowercase letters, digits, and single internal hyphens (≤${BOT_SKILL_NAME_MAX_CHARS} chars), e.g. "release-checklist".`,
         },
         description: {
           type: 'string',
-          description: 'Concise single-line routing summary of what the skill does and when to use it (required, ≤200 chars; rendered verbatim in AGENTS.md).',
+          description: `Concise single-line routing summary of what the skill does and when to use it (required, ≤${BOT_SKILL_DESCRIPTION_MAX_CHARS} chars; rendered verbatim in AGENTS.md).`,
         },
         content: {
           type: 'string',

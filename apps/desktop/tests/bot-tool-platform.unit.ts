@@ -1676,7 +1676,17 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const toolsB = registry.buildSessionToolSet({ botId: 'bot-b', botName: 'Bot B', homeDir: dir }).customTools
     const addSkillB = toolsB.find((t) => t.name === 'add_skill')!
 
-    // Validation: invalid slug, overly long name/description (>200), control characters, missing content.
+    // Validation: invalid slug, overly long name/description (>1,000), control characters, missing content.
+    // add_skill metadata states the 1,000-char description limit (no stale 200-char text).
+    expect(addSkillA.promptSnippet).toContain('1000')
+    expect(addSkillA.promptSnippet).not.toContain('200')
+    expect(addSkillA.description).toContain('1000')
+    expect(addSkillA.description).not.toContain('200')
+    const descParamSchema = (addSkillA.parameters as { properties: { description: { description: string } } })
+      .properties.description.description
+    expect(descParamSchema).toContain('1000')
+    expect(descParamSchema).not.toContain('200')
+
     expect((await addSkillA.execute({ name: 'BadSlug', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: '-leading', description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'trailing-', description: 'desc', content: 'steps' })).isError).toBe(true)
@@ -1684,7 +1694,10 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect((await addSkillA.execute({ name: 'a'.repeat(65), description: 'desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'ok-slug', description: '', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'ok-slug', description: '   \n\t  ', content: 'steps' })).isError).toBe(true)
-    expect((await addSkillA.execute({ name: 'ok-slug', description: 'x'.repeat(201), content: 'steps' })).isError).toBe(true)
+    const tooLongRes = await addSkillA.execute({ name: 'ok-slug', description: 'x'.repeat(1_001), content: 'steps' })
+    expect(tooLongRes.isError).toBe(true)
+    expect(tooLongRes.text).toContain('1000')
+    expect(tooLongRes.text).toContain('1001')
     expect((await addSkillA.execute({ name: 'ok-slug', description: 'bad\u0007desc', content: 'steps' })).isError).toBe(true)
     expect((await addSkillA.execute({ name: 'ok-slug', description: 'desc', content: '   ' })).isError).toBe(true)
     expect(changes).toEqual([])
@@ -1710,16 +1723,31 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(upserted.text).toContain('Updated skill "release-checklist"')
     expect((upserted.details as { skill: { id: number } }).skill.id).toBe(skillId)
 
-    // Exact 200-char description is accepted.
-    const exact200 = 'd'.repeat(200)
-    const saved200 = await addSkillA.execute({
-      name: 'exact-200',
-      description: `  ${exact200}\n`,
-      content: 'Exact 200 steps',
+    // Rich 201-999 char and exact 1,000-char descriptions are accepted and returned verbatim by list_skills / get_skill.
+    const rich500 = `Rich routing summary: ${'r'.repeat(500 - 22)}`
+    const saved500 = await addSkillA.execute({
+      name: 'rich-500',
+      description: rich500,
+      content: 'Rich 500 steps',
     })
-    expect(saved200.isError).toBeUndefined()
-    expect((saved200.details as { skill: { description: string } }).skill.description).toBe(exact200)
-    await removeSkillA.execute({ name: 'exact-200' })
+    expect(saved500.isError).toBeUndefined()
+    expect((saved500.details as { skill: { description: string } }).skill.description).toBe(rich500)
+    await removeSkillA.execute({ name: 'rich-500' })
+
+    const exact1000 = 'd'.repeat(1_000)
+    const saved1000 = await addSkillA.execute({
+      name: 'exact-1000',
+      description: `  ${exact1000}\n`,
+      content: 'Exact 1000 steps',
+    })
+    expect(saved1000.isError).toBeUndefined()
+    expect((saved1000.details as { skill: { description: string } }).skill.description).toBe(exact1000)
+    const listed1000 = await listSkillsA.execute({ query: 'Exact 1000 steps' })
+    expect(listed1000.text).toContain(`- exact-1000: ${exact1000}`)
+    const fetched1000 = await getSkillA.execute({ name: 'exact-1000' })
+    expect(fetched1000.isError).toBeUndefined()
+    expect(fetched1000.text).toContain(`Description: ${exact1000}`)
+    await removeSkillA.execute({ name: 'exact-1000' })
 
     // Bot B can have its own skill with the same slug (bot-scoped unique index).
     const savedB = await addSkillB.execute({

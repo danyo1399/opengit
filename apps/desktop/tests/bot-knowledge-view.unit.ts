@@ -96,6 +96,14 @@ describe('Skill detail and full-height editor layout contracts', () => {
     join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'components', 'KnowledgeSubView.tsx'),
     'utf8',
   )
+  const skillLibraryTsx = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'bots', 'SkillLibraryView.tsx'),
+    'utf8',
+  )
+  const remoteSkillLibraryTsx = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'remote-web', 'src', 'components', 'SkillLibrarySubView.tsx'),
+    'utf8',
+  )
 
   function cssBlock(selector: string): string {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -154,14 +162,22 @@ describe('Skill detail and full-height editor layout contracts', () => {
     expect(detailList).toContain('overflow-y: visible;')
   })
 
-  it('uses shared 200-char description validation, live counter, and legacy over-limit warnings in both Desktop and Remote Web editors without silent maxLength clipping', () => {
-    for (const source of [knowledgeTsx, remoteKnowledgeTsx]) {
+  it('uses shared 1,000-char description validation, live counter, and legacy over-limit warnings in all Desktop and Remote Web Knowledge and Skill Library editors without hardcoded 200 or silent maxLength clipping', () => {
+    for (const [source, countTestId, warnTestId] of [
+      [knowledgeTsx, 'bot-skill-description-count', 'bot-skill-description-warning'],
+      [remoteKnowledgeTsx, 'bot-skill-description-count', 'bot-skill-description-warning'],
+      [skillLibraryTsx, 'skill-library-description-count', 'skill-library-description-warning'],
+      [remoteSkillLibraryTsx, 'skill-library-description-count', 'skill-library-description-warning'],
+    ] as const) {
       expect(source).toContain('BOT_SKILL_DESCRIPTION_MAX_CHARS')
       expect(source).toContain('validateSkillDescription')
       expect(source).toContain('normalizeSkillDescription')
-      expect(source).toContain('data-testid="bot-skill-description-count"')
-      expect(source).toContain('data-testid="bot-skill-description-warning"')
+      expect(source).toContain(`data-testid="${countTestId}"`)
+      expect(source).toContain(`data-testid="${warnTestId}"`)
       expect(source).not.toContain('maxLength={1024}')
+      expect(source).not.toContain('maxLength={1000}')
+      expect(source).not.toContain('maxLength={200}')
+      expect(source).not.toMatch(/\/ 200\b|≤200|200-char|200 characters/)
     }
 
     // Invalid input border overrides must appear after base and focus rules in both stylesheets.

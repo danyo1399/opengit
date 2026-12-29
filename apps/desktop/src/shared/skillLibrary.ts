@@ -6,7 +6,6 @@
 import type { AgentAttachment, AgentAttachmentKind } from './agentChat'
 import {
   BOT_MEDIA_PROTOCOL,
-  BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_NAME_MAX_CHARS,
   BOT_SKILL_NAME_PATTERN,
   normalizeSkillDescription,
@@ -473,5 +472,5 @@ export function evaluateEffectiveSkillInclusion(
 export const EXTERNAL_SKILL_TRUST_WARNING =
   'Third-party external skills can contain instructions, scripts, and binaries that execute with your OS user permissions. Only include external skills from folders you trust.'
 
-/** Re-export managed description cap for UI consistency. */
-export const LIBRARY_SKILL_DESCRIPTION_MAX_CHARS = BOT_SKILL_DESCRIPTION_MAX_CHARS
+/** Re-export managed description cap for UI consistency (live re-export avoids circular init TDZ/undefined). */
+export { BOT_SKILL_DESCRIPTION_MAX_CHARS as LIBRARY_SKILL_DESCRIPTION_MAX_CHARS } from './bots'

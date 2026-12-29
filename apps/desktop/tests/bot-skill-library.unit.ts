@@ -18,11 +18,16 @@ import { createRemoteWebServer } from '../src/main/remoteWebServer'
 import type { AiBackend } from '../src/main/aiBackend'
 import { extractSkillUsageMetrics, parseSkillToolCallInput } from '../src/shared/botMetrics'
 import {
+  BOT_SKILL_DESCRIPTION_MAX_CHARS,
+  EXTERNAL_SKILL_DESCRIPTION_MAX_CHARS,
+  LIBRARY_SKILL_DESCRIPTION_MAX_CHARS,
   formatExternalFileHandle,
   formatLibraryAttachmentHandle,
   formatSkillHandle,
   renderBotAgentsMd,
+  validateExternalSkillDescription,
 } from '../src/shared/bots'
+import { LIBRARY_SKILL_DESCRIPTION_MAX_CHARS as LIBRARY_SKILL_DESCRIPTION_MAX_CHARS_DIRECT } from '../src/shared/skillLibrary'
 
 function createMinimalBackend(): AiBackend {
   return {
@@ -423,6 +428,106 @@ describe('Managed Skill Library CRUD, profile attachments, inclusions, collision
     // Activity audit logged for library mutations.
     const botAudit = activityLog('bot')
     expect(botAudit.some((e) => `${e.label} ${e.detail}`.includes('deploy-helper'))).toBe(true)
+  })
+
+  it('enforces the 1,000-char description limit on managed library skills, retains legacy >1,000-char descriptions read-only until shortened, and keeps external SKILL.md at 1,024 chars', async () => {
+    expect(BOT_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_000)
+    expect(LIBRARY_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_000)
+    expect(LIBRARY_SKILL_DESCRIPTION_MAX_CHARS_DIRECT).toBe(1_000)
+    expect(EXTERNAL_SKILL_DESCRIPTION_MAX_CHARS).toBe(1_024)
+
+    const { dataDir, bots } = await createTestBotsEnv()
+    const bot = await bots.create({ name: 'DescLimitBot', about: '' })
+
+    // Managed library skill accepts 201-1,000 chars (including padded exact 1,000) and renders verbatim in AGENTS.md.
+    const exact1000 = `Managed summary: ${'m'.repeat(1_000 - 17)}`
+    expect(exact1000.length).toBe(1_000)
+    const saved1000 = await bots.saveLibrarySkill({
+      name: 'managed-1000',
+      description: `  ${exact1000}\n\t  `,
+      content: '# Managed 1000',
+    })
+    expect(saved1000.skill.description).toBe(exact1000)
+    await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(saved1000.skill.id) }, 'include')
+    expect(await fs.readFile(path.join(bot.homeDir, 'AGENTS.md'), 'utf8')).toContain(
+      `- managed-1000: ${exact1000}`,
+    )
+
+    // 1,001 chars rejected for managed library skill with clear 1000-char error.
+    await expect(
+      bots.saveLibrarySkill({
+        name: 'managed-too-long',
+        description: 'x'.repeat(1_001),
+        content: '# Too long',
+      }),
+    ).rejects.toThrow(/1000/)
+
+    // Stored legacy >1,000-char library skill remains readable and renders in AGENTS.md when in budget,
+    // but editing it is blocked until shortened to <=1,000.
+    const legacy1050 = `Legacy library description: ${'L'.repeat(1_050 - 28)}`
+    expect(legacy1050.length).toBe(1_050)
+    const raw = openSqliteConnection(path.join(dataDir, 'bots.sqlite'))
+    let legacyLibId = 0
+    try {
+      const ins = raw
+        .prepare(
+          `INSERT INTO profile_skills (name, name_key, description, content, include_in_all_bots, created_at, updated_at)
+           VALUES ('legacy-lib', 'legacy-lib', ?, '# Legacy Lib', 0, 2000, 2000)`,
+        )
+        .run(legacy1050)
+      legacyLibId = Number(ins.lastInsertRowid)
+      raw.exec("INSERT INTO profile_skills_fts(profile_skills_fts) VALUES('rebuild');")
+    } finally {
+      raw.close()
+    }
+
+    const detail = await bots.getLibrarySkillDetail({ source: 'library', id: String(legacyLibId) })
+    expect(detail?.source === 'library' && detail.skill.description).toBe(legacy1050)
+    await bots.setBotSkillInclusion(bot.id, { source: 'library', id: String(legacyLibId) }, 'include')
+    expect(await fs.readFile(path.join(bot.homeDir, 'AGENTS.md'), 'utf8')).toContain(
+      `- legacy-lib: ${legacy1050}`,
+    )
+
+    await expect(
+      bots.saveLibrarySkill({
+        id: legacyLibId,
+        name: 'legacy-lib',
+        description: legacy1050,
+        content: '# Modified blocked',
+      }),
+    ).rejects.toThrow(/1000/)
+
+    // Shortening to a rich <=1,000-char description succeeds.
+    const shortened400 = `Shortened library summary: ${'s'.repeat(400 - 27)}`
+    const savedShort = await bots.saveLibrarySkill({
+      id: legacyLibId,
+      name: 'legacy-lib',
+      description: shortened400,
+      content: '# Updated Lib',
+    })
+    expect(savedShort.skill.description).toBe(shortened400)
+    expect(await fs.readFile(path.join(bot.homeDir, 'AGENTS.md'), 'utf8')).toContain(
+      `- legacy-lib: ${shortened400}`,
+    )
+
+    // External Agent Skills SKILL.md retains the 1,024-character bound (accepts 1,024; rejects 1,025).
+    const ext1024 = 'e'.repeat(1_024)
+    expect(validateExternalSkillDescription(ext1024)).toEqual({ ok: true, description: ext1024 })
+    const ext1025 = validateExternalSkillDescription('e'.repeat(1_025))
+    expect(ext1025.ok).toBe(false)
+    if (!ext1025.ok) expect(ext1025.error).toContain('1024')
+
+    const extRoot = await makeTempDir('opengit-ext-desc-bound-')
+    await createExternalBundle(extRoot, 'ext-1024', { description: ext1024 })
+    await createExternalBundle(extRoot, 'ext-1025', { description: 'e'.repeat(1_025) })
+    await bots.addExternalSkillSource({ rootPath: extRoot, label: 'Ext Bounds' })
+    const listed = await bots.listSkillLibrary()
+    const validExt = listed.external.find((e) => e.relativePath === 'ext-1024')
+    const invalidExt = listed.external.find((e) => e.relativePath === 'ext-1025')
+    expect(validExt?.status).toBe('valid')
+    expect(validExt?.description).toBe(ext1024)
+    expect(invalidExt?.status).toBe('invalid')
+    expect(invalidExt?.validationError).toContain('1024')
   })
 
   it('enforces effective-name uniqueness across include, local save, library rename, and bot tools (FR-8, FR-9)', async () => {
@@ -1936,6 +2041,33 @@ describe('AGENTS.md budget, source-aware analytics, and Remote Web API/SSE sanit
     expect(retrySave.status).toBe(200)
     const retryJson = (await retrySave.json()) as { skill: { attachmentCount: number } }
     expect(retryJson.skill.attachmentCount).toBe(1)
+
+    // Verify POST /api/skill-library/skills accepts 201-1,000 char descriptions and rejects 1,001 chars with HTTP 400.
+    const rwLongDesc = `Remote Web library summary: ${'w'.repeat(600 - 28)}`
+    const rwLongSave = await fetch(`${baseUrl}/api/skill-library/skills`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({
+        name: 'web-lib-long-ok',
+        description: `  ${rwLongDesc}\n`,
+        content: '# Long OK',
+      }),
+    })
+    expect(rwLongSave.status).toBe(200)
+    const rwLongJson = (await rwLongSave.json()) as { skill: { description: string } }
+    expect(rwLongJson.skill.description).toBe(rwLongDesc)
+
+    const rwTooLongSave = await fetch(`${baseUrl}/api/skill-library/skills`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-OpenGit-Remote': '1' },
+      body: JSON.stringify({
+        name: 'web-lib-too-long',
+        description: 'x'.repeat(1_001),
+        content: '# Too Long',
+      }),
+    })
+    expect(rwTooLongSave.status).toBe(400)
+    expect(((await rwTooLongSave.json()) as { error: string }).error).toContain('1000')
 
     // Verify real SSE stream (/api/events) delivers `bots:skill-library` live on library mutation!
     const sseAbort = new AbortController()
