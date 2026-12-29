@@ -4,7 +4,7 @@
  * attachment chips/images, thinking traces, collapsible tools, inline
  * approval controls, copy buttons, and elapsed activity timers.
  */
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bell,
   CalendarClock,
@@ -27,8 +27,16 @@ import {
 } from 'lucide-react'
 import {
   formatElapsed,
+  formatToolDiagnosticCopyText,
+  formatToolInputCopyText,
+  formatToolOutputCopyText,
+  formatToolSafetyCapNotice,
+  LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE,
+  resolveToolCallDetails,
+  TOOL_DETAIL_LOADING_LABEL,
   toolCallDisplayText,
   toolCallSectionLabel,
+  toolItemNeedsDetailFetch,
   toolSummaryPreview,
   type AgentApproval,
   type AgentApprovalState,
@@ -37,6 +45,7 @@ import {
   type AgentTranscriptItem,
   type MessageQuote,
 } from '@shared/agentChat'
+import { ToolDetailDialog, type ToolCopyPhase } from '@renderer/components/chat/ToolDetailDialog'
 import {
   fallbackBotAvatarColor,
   formatAttachmentSummaryPreview,
@@ -444,31 +453,49 @@ function ToolRow({
   onAnswer,
   cachedToolOutput,
   onLoadToolOutput,
+  onToast,
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
   botName: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void>
   cachedToolOutput?: BotToolOutputDetail
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
+  onToast?: (tone: 'info' | 'error', title: string, detail?: string) => void
 }) {
   const [open, setOpen] = useState(false)
+  const [fullViewOpen, setFullViewOpen] = useState(false)
   const [loadingFull, setLoadingFull] = useState(false)
   const [loadFullError, setLoadFullError] = useState<string | null>(null)
   const [retrySeq, setRetrySeq] = useState(0)
+  const [copyStates, setCopyStates] = useState<{
+    all: ToolCopyPhase
+    input: ToolCopyPhase
+    output: ToolCopyPhase
+  }>({ all: 'idle', input: 'idle', output: 'idle' })
+  const copyTimersRef = useRef<Partial<Record<'all' | 'input' | 'output', number>>>({})
+  const mountedRef = useRef(true)
   const waiting = item.approval?.answer === 'pending'
   const running = item.status === 'running' && !waiting
   const Icon = waiting ? CircleHelp : running ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
   const parsedToolMessageId = parseNumericMessageId(item.messageId)
-  const needsFullFetch = Boolean(
-    open &&
-      (item.outputTruncated || item.inputTruncated) &&
-      parsedToolMessageId !== null &&
-      !cachedToolOutput &&
-      onLoadToolOutput,
+  const needsFetch = toolItemNeedsDetailFetch(item, cachedToolOutput)
+  const shouldFetchFull = Boolean(
+    (open || fullViewOpen) && needsFetch && parsedToolMessageId !== null && onLoadToolOutput,
   )
 
   useEffect(() => {
-    if (!needsFullFetch || parsedToolMessageId === null || !onLoadToolOutput) return
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const id of Object.values(copyTimersRef.current)) {
+        if (id !== undefined) window.clearTimeout(id)
+      }
+      copyTimersRef.current = {}
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!shouldFetchFull || parsedToolMessageId === null || !onLoadToolOutput) return
     let active = true
     setLoadingFull(true)
     setLoadFullError(null)
@@ -476,7 +503,7 @@ function ToolRow({
       .then((result) => {
         if (!active) return
         setLoadingFull(false)
-        if (!result) setLoadFullError('Full tool output is no longer available.')
+        if (!result) setLoadFullError('Full tool details are no longer available.')
       })
       .catch((cause) => {
         if (!active) return
@@ -486,45 +513,238 @@ function ToolRow({
     return () => {
       active = false
     }
-  }, [needsFullFetch, parsedToolMessageId, onLoadToolOutput, retrySeq])
+  }, [shouldFetchFull, parsedToolMessageId, onLoadToolOutput, retrySeq])
 
-  const resolvedItem =
-    cachedToolOutput !== undefined
-      ? {
-          ...item,
-          ...(cachedToolOutput.input !== undefined ? { input: cachedToolOutput.input } : {}),
-          ...(cachedToolOutput.output !== undefined ? { output: cachedToolOutput.output } : {}),
-        }
-      : item
-  const fullCall = toolCallDisplayText(resolvedItem)
+  const resolved = resolveToolCallDetails(item, cachedToolOutput, {
+    treatMissingAsLegacy: parsedToolMessageId !== null,
+  })
+  const fullCall = resolved.inputText
+  const resolvedOutput = resolved.outputText
   const headerSummary = toolSummaryPreview(item.summary)
-  const showCall = Boolean(fullCall) && (open || waiting)
-  const showOutput = open && Boolean(resolvedItem.output || loadingFull || loadFullError || item.outputTruncated)
+  const inputLabel = toolCallSectionLabel(item.name)
+  const isLongOrDetailed = Boolean(
+    item.inputTruncated ||
+      item.outputTruncated ||
+      resolved.hasRawArgs ||
+      resolved.inputStorageTruncated ||
+      resolved.outputStorageTruncated ||
+      fullCall.length > 140 ||
+      fullCall.includes('\n') ||
+      resolvedOutput.length > 140 ||
+      resolvedOutput.includes('\n'),
+  )
+  const showCall = Boolean(
+    (fullCall || resolved.isLegacyMissingRawArgs || item.inputTruncated || item.hasRawArgs) &&
+      (open || waiting),
+  )
+  const showOutput = open && Boolean(resolvedOutput || item.outputTruncated)
+  const showTopFetchStatus = open && (loadingFull || Boolean(loadFullError)) && !cachedToolOutput
+
+  const handleCopy = useCallback(
+    async (scope: 'all' | 'input' | 'output') => {
+      if (copyStates[scope] === 'loading') return
+      let detailToUse = cachedToolOutput
+      if (toolItemNeedsDetailFetch(item, detailToUse) && parsedToolMessageId !== null && onLoadToolOutput) {
+        setCopyStates((prev) => ({ ...prev, [scope]: 'loading' }))
+        try {
+          const fetched = await onLoadToolOutput(parsedToolMessageId)
+          if (!mountedRef.current) return
+          if (!fetched) {
+            setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+            onToast?.('error', 'Could not load full tool details', 'Full tool details are no longer available.')
+            return
+          }
+          detailToUse = fetched
+        } catch (cause) {
+          if (!mountedRef.current) return
+          setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+          onToast?.(
+            'error',
+            'Could not load full tool details',
+            cause instanceof Error ? cause.message : String(cause),
+          )
+          return
+        }
+      }
+
+      const freshResolved = resolveToolCallDetails(item, detailToUse, {
+        treatMissingAsLegacy: parsedToolMessageId !== null,
+      })
+      const text =
+        scope === 'all'
+          ? formatToolDiagnosticCopyText(item, freshResolved)
+          : scope === 'input'
+            ? formatToolInputCopyText(freshResolved)
+            : formatToolOutputCopyText(freshResolved)
+
+      try {
+        await navigator.clipboard.writeText(text)
+        if (!mountedRef.current) return
+        setCopyStates((prev) => ({ ...prev, [scope]: 'copied' }))
+        const prevTimer = copyTimersRef.current[scope]
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer)
+        copyTimersRef.current[scope] = window.setTimeout(() => {
+          if (!mountedRef.current) return
+          setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+        }, 1500)
+      } catch (cause) {
+        if (!mountedRef.current) return
+        setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+        onToast?.(
+          'error',
+          'The tool call could not be copied',
+          cause instanceof Error ? cause.message : String(cause),
+        )
+      }
+    },
+    [cachedToolOutput, copyStates, item, onLoadToolOutput, onToast, parsedToolMessageId],
+  )
+
+  const renderCopyIcon = (phase: ToolCopyPhase) => {
+    if (phase === 'loading') return <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
+    if (phase === 'copied') return <Check className="rw-icon-xs" aria-hidden />
+    return <Copy className="rw-icon-xs" aria-hidden />
+  }
 
   return (
     <div
       className={cx('rw-tool', `rw-tool--${item.status}`, waiting && 'rw-tool--waiting')}
       data-testid="bot-tool"
     >
-      <button type="button" className="rw-tool__head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <ChevronRight className={cx('rw-chevron', open && 'rw-chevron--open')} aria-hidden />
-        <Icon className={cx('rw-icon', running && 'rw-spin')} aria-hidden />
-        <span className="rw-tool__name">{item.name}</span>
-        <span className="rw-tool__summary">{headerSummary}</span>
-        {item.approval && !waiting && (
-          <span className={cx('rw-tool__answer', `rw-tool__answer--${item.approval.answer}`)}>
-            {ANSWERED_LABEL[item.approval.answer]}
-          </span>
-        )}
-        {running ? (
-          <ElapsedTimer since={item.startedAt} />
-        ) : (
-          !waiting && item.durationMs !== undefined && <span className="rw-timer">{formatElapsed(item.durationMs)}</span>
-        )}
-      </button>
+      <div className="rw-tool__header">
+        <button type="button" className="rw-tool__head" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <ChevronRight className={cx('rw-chevron', open && 'rw-chevron--open')} aria-hidden />
+          <Icon className={cx('rw-icon', running && 'rw-spin')} aria-hidden />
+          <span className="rw-tool__name">{item.name}</span>
+          <span className="rw-tool__summary">{headerSummary}</span>
+          {item.approval && !waiting && (
+            <span className={cx('rw-tool__answer', `rw-tool__answer--${item.approval.answer}`)}>
+              {ANSWERED_LABEL[item.approval.answer]}
+            </span>
+          )}
+          {running ? (
+            <ElapsedTimer since={item.startedAt} />
+          ) : (
+            !waiting && item.durationMs !== undefined && <span className="rw-timer">{formatElapsed(item.durationMs)}</span>
+          )}
+        </button>
+        <div className="rw-tool__head-actions">
+          {isLongOrDetailed && (
+            <button
+              type="button"
+              className="rw-tool__icon-btn"
+              aria-label="Full view"
+              title="Full view"
+              data-testid="bot-tool-head-fullview"
+              onClick={(event) => {
+                event.stopPropagation()
+                setFullViewOpen(true)
+              }}
+            >
+              <Maximize2 className="rw-icon-xs" aria-hidden />
+            </button>
+          )}
+          <button
+            type="button"
+            className={cx('rw-tool__icon-btn', copyStates.all === 'copied' && 'rw-tool__icon-btn--done')}
+            aria-label={
+              copyStates.all === 'loading'
+                ? TOOL_DETAIL_LOADING_LABEL
+                : copyStates.all === 'copied'
+                  ? 'Copied'
+                  : 'Copy tool call'
+            }
+            title={
+              copyStates.all === 'loading'
+                ? TOOL_DETAIL_LOADING_LABEL
+                : copyStates.all === 'copied'
+                  ? 'Copied'
+                  : 'Copy tool call'
+            }
+            disabled={copyStates.all === 'loading'}
+            data-testid="bot-tool-copy"
+            onClick={(event) => {
+              event.stopPropagation()
+              void handleCopy('all')
+            }}
+          >
+            {renderCopyIcon(copyStates.all)}
+          </button>
+        </div>
+      </div>
+      {open && (fullCall || resolvedOutput || item.inputTruncated || item.outputTruncated || resolved.hasRawArgs) && (
+        <div className="rw-tool__toolbar">
+          <button
+            type="button"
+            className="rw-tool__fullview-btn"
+            aria-label="Open full tool call view"
+            data-testid="bot-tool-fullview"
+            onClick={() => setFullViewOpen(true)}
+          >
+            <Maximize2 className="rw-icon-xs" aria-hidden />
+            <span>Full view</span>
+          </button>
+        </div>
+      )}
+      {showTopFetchStatus && (
+        <div className="rw-tool__fetch-banner">
+          {loadingFull && !cachedToolOutput && (
+            <div className="rw-tool__loading" data-testid="bot-tool-output-loading">
+              <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
+              <span>{TOOL_DETAIL_LOADING_LABEL}</span>
+            </div>
+          )}
+          {loadFullError && !cachedToolOutput && (
+            <div className="rw-tool__error" data-testid="bot-tool-output-error">
+              <span>{loadFullError}</span>
+              <button
+                type="button"
+                className="rw-btn rw-btn--ghost rw-btn--sm"
+                data-testid="bot-tool-output-retry"
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {showCall && (
         <div className="rw-tool__section">
-          <div className="rw-tool__label">{toolCallSectionLabel(item.name)}</div>
+          <div className="rw-tool__section-head">
+            <div className="rw-tool__label">
+              <span>{inputLabel}</span>
+              {resolved.hasRawArgs && <span className="rw-tool__badge">JSON</span>}
+            </div>
+            <button
+              type="button"
+              className={cx('rw-tool__section-copy', copyStates.input === 'copied' && 'rw-tool__section-copy--done')}
+              aria-label={
+                copyStates.input === 'copied'
+                  ? `Copied ${inputLabel.toLowerCase()}`
+                  : `Copy ${inputLabel.toLowerCase()}`
+              }
+              title={copyStates.input === 'copied' ? 'Copied' : `Copy ${inputLabel.toLowerCase()}`}
+              disabled={copyStates.input === 'loading'}
+              data-testid="bot-tool-copy-input"
+              onClick={(event) => {
+                event.stopPropagation()
+                void handleCopy('input')
+              }}
+            >
+              {renderCopyIcon(copyStates.input)}
+            </button>
+          </div>
+          {!needsFetch && resolved.inputStorageTruncated && (
+            <div className="rw-tool__note rw-tool__note--warning" data-testid="bot-tool-input-truncated">
+              {formatToolSafetyCapNotice(resolved.inputText.length, resolved.inputTotalChars)}
+            </div>
+          )}
+          {!needsFetch && !resolved.inputStorageTruncated && resolved.isLegacyMissingRawArgs && (
+            <div className="rw-tool__note" data-testid="bot-tool-legacy-note">
+              {LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE}
+            </div>
+          )}
           <pre className="rw-tool__pre selectable" data-testid="bot-tool-call">
             {fullCall}
           </pre>
@@ -541,32 +761,51 @@ function ToolRow({
       )}
       {showOutput && (
         <div className="rw-tool__section">
-          <div className="rw-tool__label">Output</div>
-          {loadingFull && !cachedToolOutput && (
-            <div className="rw-tool__loading" data-testid="bot-tool-output-loading">
-              <LoaderCircle className="rw-icon-xs rw-spin" aria-hidden />
-              <span>Loading full output…</span>
+          <div className="rw-tool__section-head">
+            <div className="rw-tool__label">Output</div>
+            <button
+              type="button"
+              className={cx('rw-tool__section-copy', copyStates.output === 'copied' && 'rw-tool__section-copy--done')}
+              aria-label={copyStates.output === 'copied' ? 'Copied output' : 'Copy output'}
+              title={copyStates.output === 'copied' ? 'Copied' : 'Copy output'}
+              disabled={copyStates.output === 'loading'}
+              data-testid="bot-tool-copy-output"
+              onClick={(event) => {
+                event.stopPropagation()
+                void handleCopy('output')
+              }}
+            >
+              {renderCopyIcon(copyStates.output)}
+            </button>
+          </div>
+          {!needsFetch && resolved.outputStorageTruncated && (
+            <div className="rw-tool__note rw-tool__note--warning" data-testid="bot-tool-output-truncated">
+              {formatToolSafetyCapNotice(resolved.outputText.length, resolved.outputTotalChars)}
             </div>
           )}
-          {loadFullError && !cachedToolOutput && (
-            <div className="rw-tool__error" data-testid="bot-tool-output-error">
-              <span>{loadFullError}</span>
-              <button
-                type="button"
-                className="rw-btn rw-btn--ghost rw-btn--sm"
-                data-testid="bot-tool-output-retry"
-                onClick={() => setRetrySeq((n) => n + 1)}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-          {resolvedItem.output && (
+          {resolvedOutput && (
             <pre className="rw-tool__pre selectable" data-testid="bot-tool-output">
-              {resolvedItem.output}
+              {resolvedOutput}
             </pre>
           )}
         </div>
+      )}
+      {fullViewOpen && (
+        <ToolDetailDialog
+          item={item}
+          resolved={resolved}
+          actorLabel={botName}
+          loadingFull={loadingFull && !cachedToolOutput}
+          loadFullError={!cachedToolOutput ? loadFullError : null}
+          onRetryLoad={() => setRetrySeq((n) => n + 1)}
+          copyStates={copyStates}
+          onCopyAll={() => void handleCopy('all')}
+          onCopyInput={() => void handleCopy('input')}
+          onCopyOutput={() => void handleCopy('output')}
+          onClose={() => setFullViewOpen(false)}
+          variant="remote-web"
+          testIdPrefix="bot"
+        />
       )}
     </div>
   )
@@ -682,6 +921,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   deletedAttachmentIds,
   cachedToolOutput,
   onLoadToolOutput,
+  onToast,
   onTogglePin,
   onQuote,
   onJumpToMessage,
@@ -707,6 +947,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
   deletedAttachmentIds?: ReadonlySet<string>
   cachedToolOutput?: BotToolOutputDetail
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
+  onToast?: (tone: 'info' | 'error', title: string, detail?: string) => void
   onTogglePin: (messageId: number, pinned: boolean) => void
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
@@ -1122,6 +1363,7 @@ export const TranscriptBubble = memo(function TranscriptBubble({
           onAnswer={onAnswerApproval}
           cachedToolOutput={cachedToolOutput}
           onLoadToolOutput={onLoadToolOutput}
+          onToast={onToast}
         />
       )
     case 'approval':

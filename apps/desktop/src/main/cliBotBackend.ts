@@ -21,6 +21,9 @@ import { existsSync, promises as fs, rmSync, watch as watchFs, type FSWatcher } 
 import path from 'node:path'
 import {
   COMPACTION_START_NOTICE_TEXT,
+  capToolDetailAtSafetyLimit,
+  serializeToolRawArgs,
+  toolInput,
   toolSummary,
   type AgentAttachment,
   type AgentChatEvent,
@@ -34,6 +37,7 @@ import {
 } from '../shared/agents'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
+  BOT_TOOL_INPUT_PREVIEW_CHARS,
   cliBotHarnessDisplayName,
   type BotCliHarnessId,
   type BotCliHarnessInfo,
@@ -1213,24 +1217,6 @@ function buildSyntheticCliModelInfo(
   }
 }
 
-function formatToolInputJson(toolName: string, input: unknown): string | undefined {
-  if (input === undefined) return undefined
-  if (typeof input === 'string') return input
-  let sanitized = input
-  if (toolName === 'update_bot' && input && typeof input === 'object' && !Array.isArray(input)) {
-    const rec = { ...(input as Record<string, unknown>) }
-    if ('avatarImagePath' in rec) {
-      rec.avatarImagePath = '(uploaded image)'
-    }
-    sanitized = rec
-  }
-  try {
-    return JSON.stringify(sanitized, null, 2)
-  } catch {
-    return String(sanitized)
-  }
-}
-
 export async function createCliBotSessionHandle(
   options: CreateCliBotSessionHandleOptions,
 ): Promise<CliBotSessionHandle> {
@@ -1764,13 +1750,28 @@ export async function createCliBotSessionHandle(
     const summary =
       options.registry.summarizeTool(tracked.name, tracked.input) ||
       toolSummary(tracked.name, tracked.input)
-    const formattedInput = formatToolInputJson(tracked.name, tracked.input)
+    const raw = serializeToolRawArgs(tracked.name, tracked.input)
+    const displayInput =
+      toolInput(tracked.name, tracked.input, summary) ??
+      (raw
+        ? raw.text.length > BOT_TOOL_INPUT_PREVIEW_CHARS
+          ? `${raw.text.slice(0, BOT_TOOL_INPUT_PREVIEW_CHARS).trimEnd()}…`
+          : raw.text
+        : undefined)
     emitEvent({
       type: 'tool_start',
       id: tracked.rowId,
       name: tracked.name,
       summary,
-      ...(formattedInput ? { input: formattedInput } : {}),
+      ...(displayInput !== undefined ? { input: displayInput } : {}),
+      ...(raw
+        ? {
+            rawArgs: raw.text,
+            hasRawArgs: true,
+            rawArgsTotalChars: raw.totalChars,
+            ...(raw.truncated ? { rawArgsTruncated: true } : {}),
+          }
+        : {}),
       at: params.at,
     })
     return tracked
@@ -1786,10 +1787,13 @@ export async function createCliBotSessionHandle(
     claimedMcpToolCallIds.delete(tracked.rowId)
     const startTs =
       params.fromTranscript && tracked.transcriptStartedAt !== null ? tracked.transcriptStartedAt : tracked.startedAt
+    const boundedOutput = capToolDetailAtSafetyLimit(params.output)
     emitEvent({
       type: 'tool_end',
       id: tracked.rowId,
-      output: params.output,
+      output: boundedOutput.text,
+      outputTotalChars: boundedOutput.totalChars,
+      ...(boundedOutput.truncated ? { outputStorageTruncated: true } : {}),
       isError: params.isError,
       durationMs: Math.max(0, params.at - startTs),
       at: params.at,

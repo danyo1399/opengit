@@ -3178,6 +3178,7 @@ function BotChatPanel({
                               deletedAttachmentIds={hasAttachments ? deletedAttachmentIds : undefined}
                               cachedToolOutput={cachedToolOutput}
                               onLoadToolOutput={item.kind === 'tool' ? handleLoadToolOutput : undefined}
+                              onToast={pushToast}
                               onTogglePin={handleTogglePin}
                               onQuote={handleQuote}
                               onJumpToMessage={jumpToMessage}

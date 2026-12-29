@@ -338,6 +338,8 @@ export interface CreateChatSessionOptions {
   mcp?: CreateChatSessionMcpOptions
   /** Optional read-only AI exchange trace sink (wired only for bot sessions; omitted for Agent Chat). */
   traceSink?: AiExchangeTraceSink
+  /** When true, captures canonical raw tool arguments and full tool output up to the 262,144-char safety cap (used by Bots). */
+  captureFullToolDetails?: boolean
 }
 
 /** Black-box AI and agent chat engine. */

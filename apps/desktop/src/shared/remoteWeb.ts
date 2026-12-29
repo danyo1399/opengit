@@ -929,6 +929,15 @@ function sanitizeTranscriptItemForWeb(item: AgentTranscriptItem, botId: string):
       ...(item.at !== undefined ? { at: item.at } : {}),
     }
   }
+  if (item.kind === 'tool' && item.rawArgs !== undefined) {
+    const { rawArgs, ...rest } = item
+    return {
+      ...rest,
+      hasRawArgs: true,
+      rawArgsTotalChars: item.rawArgsTotalChars ?? rawArgs.length,
+      ...(item.messageId ? { inputTruncated: true, inputTotalChars: item.rawArgsTotalChars ?? rawArgs.length } : {}),
+    }
+  }
   return item
 }
 
@@ -1072,6 +1081,16 @@ export function sanitizeChatEventForWeb(event: AgentChatEvent, botId: string): A
       ...(event.messageId ? { messageId: event.messageId } : {}),
       ...(event.at !== undefined ? { at: event.at } : {}),
       ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}),
+    }
+  }
+  if (event.type === 'tool_start' && event.rawArgs !== undefined && event.messageId) {
+    const { rawArgs, ...rest } = event
+    return {
+      ...rest,
+      hasRawArgs: true,
+      rawArgsTotalChars: event.rawArgsTotalChars ?? rawArgs.length,
+      inputTruncated: true,
+      inputTotalChars: event.rawArgsTotalChars ?? rawArgs.length,
     }
   }
   return event

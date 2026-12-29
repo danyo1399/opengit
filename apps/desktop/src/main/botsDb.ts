@@ -1044,8 +1044,17 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       name: typeof obj.name === 'string' ? obj.name : 'tool',
       summary: typeof obj.summary === 'string' ? obj.summary : '',
       ...(typeof obj.input === 'string' ? { input: obj.input } : {}),
+      ...(typeof obj.rawArgs === 'string' ? { rawArgs: obj.rawArgs, hasRawArgs: true } : obj.hasRawArgs === true ? { hasRawArgs: true } : {}),
+      ...(obj.rawArgsTruncated === true ? { rawArgsTruncated: true } : {}),
+      ...(typeof obj.rawArgsTotalChars === 'number' && Number.isFinite(obj.rawArgsTotalChars) && obj.rawArgsTotalChars >= 0
+        ? { rawArgsTotalChars: Math.floor(obj.rawArgsTotalChars) }
+        : {}),
       status,
       output: typeof obj.output === 'string' ? obj.output : '',
+      ...(typeof obj.outputTotalChars === 'number' && Number.isFinite(obj.outputTotalChars) && obj.outputTotalChars >= 0
+        ? { outputTotalChars: Math.floor(obj.outputTotalChars) }
+        : {}),
+      ...(obj.outputStorageTruncated === true ? { outputStorageTruncated: true } : {}),
       at: row.at,
       ...(typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs) ? { durationMs: obj.durationMs } : {}),
       ...(typeof obj.linkedOutgoingMessageId === 'string' && obj.linkedOutgoingMessageId.trim()

@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { parseBotAgentsMd } from '../src/shared/bots'
 import { effectivePiShellTool } from '../src/shared/settings'
 import { cleanupFixtures, createFixture } from './fixture'
@@ -1727,14 +1727,17 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LONG_SHELL' }).waitFor()
 
-    // Reveal traces and expand the tool chip to inspect both the full command and output.
+    // Reveal traces and expand the tool chip to inspect both the full command arguments and output.
     await page.getByTestId('bot-toggle-traces').click()
     const tool = page.getByTestId('bot-tool').first()
     await tool.waitFor()
-    await tool.getByRole('button').click()
+    await tool.locator('button.og-chat__tool-head').click()
     await page.getByTestId('bot-tool-call').waitFor()
     await page.getByTestId('bot-tool-output').waitFor()
-    expect(await page.getByTestId('bot-tool-call').textContent()).toBe(longCommand)
+    await vi.waitFor(async () => {
+      const callText = (await page.getByTestId('bot-tool-call').textContent()) ?? ''
+      expect(JSON.parse(callText)).toEqual({ command: longCommand })
+    })
     expect(await page.getByTestId('bot-tool-output').textContent()).toContain('BOT_TAIL_MARKER')
 
     // Activity Log -> Bots expands the full command detail on click.

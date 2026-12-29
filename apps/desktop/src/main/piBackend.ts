@@ -8,7 +8,17 @@
 import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { COMPACTION_START_NOTICE_TEXT, toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo, type MessageOrigin } from '../shared/agentChat'
+import {
+  COMPACTION_START_NOTICE_TEXT,
+  extractFullToolOutput,
+  serializeToolRawArgs,
+  toolInput,
+  toolOutput,
+  toolSummary,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type MessageOrigin,
+} from '../shared/agentChat'
 import { formatMcpToolLabel, isMcpResourceToolName, isMcpToolName } from '../shared/mcp'
 import {
   clampReasoningEffort,
@@ -468,6 +478,7 @@ export function forwardAgentSessionEvent(
   event: AgentSessionEvent,
   emit: (event: AgentChatEvent) => void,
   summarizeTool?: (toolName: string, args: unknown) => string | undefined,
+  options?: { captureFullDetails?: boolean },
 ): void {
   switch (event.type) {
     case 'message_update': {
@@ -489,24 +500,48 @@ export function forwardAgentSessionEvent(
       const customSummary = summarizeTool?.(event.toolName, event.args)
       const summary = customSummary !== undefined ? customSummary : toolSummary(event.toolName, event.args)
       const input = toolInput(event.toolName, event.args, summary)
+      const raw = options?.captureFullDetails ? serializeToolRawArgs(event.toolName, event.args) : undefined
       emit({
         type: 'tool_start',
         id: event.toolCallId,
         name: event.toolName,
         summary,
         ...(input !== undefined ? { input } : {}),
+        ...(raw
+          ? {
+              rawArgs: raw.text,
+              hasRawArgs: true,
+              rawArgsTotalChars: raw.totalChars,
+              ...(raw.truncated ? { rawArgsTruncated: true } : {}),
+            }
+          : {}),
       })
       break
     }
-    case 'tool_execution_end':
-      emit({
-        type: 'tool_end',
-        id: event.toolCallId,
-        isError: event.isError,
-        output: toolOutput(event.result),
-        durationMs: (event as { durationMs?: number }).durationMs,
-      })
+    case 'tool_execution_end': {
+      const durationMs = (event as { durationMs?: number }).durationMs
+      if (options?.captureFullDetails) {
+        const fullOut = extractFullToolOutput(event.result)
+        emit({
+          type: 'tool_end',
+          id: event.toolCallId,
+          isError: event.isError,
+          output: fullOut.text,
+          outputTotalChars: fullOut.totalChars,
+          ...(fullOut.truncated ? { outputStorageTruncated: true } : {}),
+          durationMs,
+        })
+      } else {
+        emit({
+          type: 'tool_end',
+          id: event.toolCallId,
+          isError: event.isError,
+          output: toolOutput(event.result),
+          durationMs,
+        })
+      }
       break
+    }
     case 'auto_retry_start':
       emit({ type: 'notice', tone: 'info', text: `Retrying (${event.attempt} of ${event.maxAttempts}): ${event.errorMessage}` })
       break
@@ -1131,8 +1166,14 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     event: AgentSessionEvent,
     emit: (event: AgentChatEvent) => void,
     summarizeTool?: (toolName: string, args: unknown) => string | undefined,
+    captureFullDetails?: boolean,
   ): void {
-    forwardAgentSessionEvent(event, emit, summarizeTool)
+    forwardAgentSessionEvent(
+      event,
+      emit,
+      summarizeTool,
+      captureFullDetails ? { captureFullDetails: true } : undefined,
+    )
   }
 
   async function createChatSession(sessionOptions: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
@@ -2006,7 +2047,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             lastSteeringCount = event.steering.length
             return
           }
-          forwardEvent(event, listener, effectiveSummarizeTool)
+          forwardEvent(event, listener, effectiveSummarizeTool, Boolean(sessionOptions.captureFullToolDetails))
         })
       },
       prepareAttachments(attachments) {

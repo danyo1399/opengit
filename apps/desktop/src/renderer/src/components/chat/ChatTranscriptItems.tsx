@@ -2,7 +2,7 @@
  * Reusable transcript rendering primitives shared between repository Agent Chat
  * (`AgentChatView`) and persistent profile-scoped Bots (`BotsPane`).
  */
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import {
   Check,
   ChevronRight,
@@ -32,8 +32,16 @@ import {
 import { cx } from '@renderer/util/cx'
 import {
   formatElapsed,
+  formatToolDiagnosticCopyText,
+  formatToolInputCopyText,
+  formatToolOutputCopyText,
+  formatToolSafetyCapNotice,
+  LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE,
+  resolveToolCallDetails,
+  TOOL_DETAIL_LOADING_LABEL,
   toolCallDisplayText,
   toolCallSectionLabel,
+  toolItemNeedsDetailFetch,
   toolSummaryPreview,
   toolTooltipPreview,
   type AgentApproval,
@@ -42,6 +50,7 @@ import {
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
+import { ToolDetailDialog, type ToolCopyPhase } from '@renderer/components/chat/ToolDetailDialog'
 import {
   botAttachmentMediaUrl,
   botAttachmentThumbnailUrl,
@@ -753,7 +762,7 @@ function useIsOverflowing(ref: RefObject<HTMLElement | null>, content: string): 
   return overflowing
 }
 
-/** Collapsible tool-call chip with status, full call text, output, timer, and optional inline approval buttons. */
+/** Collapsible tool-call chip with status, full call text, output, timer, copy/full-view actions, and optional inline approval buttons. */
 export function ToolItem({
   item,
   actorLabel,
@@ -761,6 +770,7 @@ export function ToolItem({
   readOnly = false,
   cachedToolOutput,
   onLoadToolOutput,
+  enableToolInspection = false,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
@@ -769,12 +779,22 @@ export function ToolItem({
   readOnly?: boolean
   cachedToolOutput?: BotToolOutputDetail
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
+  /** Enables bot tool inspection features (header/section copy, full-view modal, raw args, safety-cap/legacy notes). */
+  enableToolInspection?: boolean
   testIdPrefix?: string
 }) {
   const [open, setOpen] = useState(false)
+  const [fullViewOpen, setFullViewOpen] = useState(false)
   const [loadingFull, setLoadingFull] = useState(false)
   const [loadFullError, setLoadFullError] = useState<string | null>(null)
   const [retrySeq, setRetrySeq] = useState(0)
+  const [copyStates, setCopyStates] = useState<{
+    all: ToolCopyPhase
+    input: ToolCopyPhase
+    output: ToolCopyPhase
+  }>({ all: 'idle', input: 'idle', output: 'idle' })
+  const copyTimersRef = useRef<Partial<Record<'all' | 'input' | 'output', number>>>({})
+  const mountedRef = useRef(true)
   const summaryRef = useRef<HTMLSpanElement>(null)
   const waiting = item.approval?.answer === 'pending'
   const running = item.status === 'running' && !waiting
@@ -784,16 +804,22 @@ export function ToolItem({
     const num = Number(item.messageId)
     return Number.isInteger(num) && num > 0 ? num : null
   })()
-  const needsFullFetch = Boolean(
-    open &&
-      (item.outputTruncated || item.inputTruncated) &&
-      parsedToolMessageId !== null &&
-      !cachedToolOutput &&
-      onLoadToolOutput,
-  )
+  const needsFetch = toolItemNeedsDetailFetch(item, cachedToolOutput)
+  const shouldFetchFull = Boolean((open || fullViewOpen) && needsFetch && parsedToolMessageId !== null && onLoadToolOutput)
 
   useEffect(() => {
-    if (!needsFullFetch || parsedToolMessageId === null || !onLoadToolOutput) return
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const id of Object.values(copyTimersRef.current)) {
+        if (id !== undefined) window.clearTimeout(id)
+      }
+      copyTimersRef.current = {}
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!shouldFetchFull || parsedToolMessageId === null || !onLoadToolOutput) return
     let active = true
     setLoadingFull(true)
     setLoadFullError(null)
@@ -801,7 +827,7 @@ export function ToolItem({
       .then((result) => {
         if (!active) return
         setLoadingFull(false)
-        if (!result) setLoadFullError('Full tool output is no longer available.')
+        if (!result) setLoadFullError('Full tool details are no longer available.')
       })
       .catch((cause) => {
         if (!active) return
@@ -811,70 +837,272 @@ export function ToolItem({
     return () => {
       active = false
     }
-  }, [needsFullFetch, parsedToolMessageId, onLoadToolOutput, retrySeq])
+  }, [shouldFetchFull, parsedToolMessageId, onLoadToolOutput, retrySeq])
 
-  const resolvedItem =
-    cachedToolOutput !== undefined
-      ? {
-          ...item,
-          ...(cachedToolOutput.input !== undefined ? { input: cachedToolOutput.input } : {}),
-          ...(cachedToolOutput.output !== undefined ? { output: cachedToolOutput.output } : {}),
-        }
-      : item
-  const fullCall = toolCallDisplayText(resolvedItem)
+  const resolved = resolveToolCallDetails(item, cachedToolOutput, {
+    treatMissingAsLegacy: enableToolInspection && parsedToolMessageId !== null,
+  })
+  const fullCall = enableToolInspection
+    ? resolved.inputText
+    : toolCallDisplayText(
+        cachedToolOutput !== undefined
+          ? {
+              ...item,
+              ...(cachedToolOutput.input !== undefined ? { input: cachedToolOutput.input } : {}),
+              ...(cachedToolOutput.output !== undefined ? { output: cachedToolOutput.output } : {}),
+            }
+          : item,
+      )
+  const resolvedOutput = resolved.outputText
   const headerSummary = toolSummaryPreview(item.summary)
   const overflowing = useIsOverflowing(summaryRef, headerSummary)
   const hasHiddenCallDetails = Boolean(
     fullCall &&
       (overflowing ||
         item.summary.includes('\n') ||
-        (resolvedItem.input !== undefined && resolvedItem.input !== item.summary) ||
+        (item.input !== undefined && item.input !== item.summary) ||
+        resolved.hasRawArgs ||
         item.inputTruncated),
   )
-  const showCall = Boolean(fullCall) && (open || (waiting && hasHiddenCallDetails))
-  const showOutput = open && Boolean(resolvedItem.output || loadingFull || loadFullError || item.outputTruncated)
+  const isLongOrDetailed = Boolean(
+    item.inputTruncated ||
+      item.outputTruncated ||
+      resolved.hasRawArgs ||
+      resolved.inputStorageTruncated ||
+      resolved.outputStorageTruncated ||
+      overflowing ||
+      fullCall.length > 140 ||
+      fullCall.includes('\n') ||
+      resolvedOutput.length > 140 ||
+      resolvedOutput.includes('\n'),
+  )
+  const showCall = Boolean(
+    (fullCall || (enableToolInspection && (resolved.isLegacyMissingRawArgs || item.inputTruncated || item.hasRawArgs))) &&
+      (open || (waiting && hasHiddenCallDetails)),
+  )
+  const showOutput = open && Boolean(resolvedOutput || item.outputTruncated || (!enableToolInspection && (loadingFull || loadFullError)))
+  const showTopFetchStatus = enableToolInspection && open && (loadingFull || Boolean(loadFullError)) && !cachedToolOutput
+  const inputLabel = toolCallSectionLabel(item.name)
+
+  const handleCopy = useCallback(
+    async (scope: 'all' | 'input' | 'output') => {
+      if (copyStates[scope] === 'loading') return
+      let detailToUse = cachedToolOutput
+      if (toolItemNeedsDetailFetch(item, detailToUse) && parsedToolMessageId !== null && onLoadToolOutput) {
+        setCopyStates((prev) => ({ ...prev, [scope]: 'loading' }))
+        try {
+          const fetched = await onLoadToolOutput(parsedToolMessageId)
+          if (!mountedRef.current) return
+          if (!fetched) {
+            setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+            toast('error', 'Could not load full tool details', 'Full tool details are no longer available.')
+            return
+          }
+          detailToUse = fetched
+        } catch (cause) {
+          if (!mountedRef.current) return
+          setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+          toast('error', 'Could not load full tool details', errorMessage(cause))
+          return
+        }
+      }
+
+      const freshResolved = resolveToolCallDetails(item, detailToUse, {
+        treatMissingAsLegacy: enableToolInspection && parsedToolMessageId !== null,
+      })
+      const text =
+        scope === 'all'
+          ? formatToolDiagnosticCopyText(item, freshResolved)
+          : scope === 'input'
+            ? formatToolInputCopyText(freshResolved)
+            : formatToolOutputCopyText(freshResolved)
+
+      try {
+        await navigator.clipboard.writeText(text)
+        if (!mountedRef.current) return
+        setCopyStates((prev) => ({ ...prev, [scope]: 'copied' }))
+        const prevTimer = copyTimersRef.current[scope]
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer)
+        copyTimersRef.current[scope] = window.setTimeout(() => {
+          if (!mountedRef.current) return
+          setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+        }, 1500)
+      } catch (cause) {
+        if (!mountedRef.current) return
+        setCopyStates((prev) => ({ ...prev, [scope]: 'idle' }))
+        toast('error', 'The tool call could not be copied', errorMessage(cause))
+      }
+    },
+    [cachedToolOutput, copyStates, enableToolInspection, item, onLoadToolOutput, parsedToolMessageId],
+  )
+
+  const renderCopyIcon = (phase: ToolCopyPhase) => {
+    if (phase === 'loading') return <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+    if (phase === 'copied') return <Check className="og-btn__icon" aria-hidden />
+    return <Copy className="og-btn__icon" aria-hidden />
+  }
+
   return (
     <div
       className={cx('og-chat__tool', `og-chat__tool--${item.status}`, running && 'og-chat__tool--active', waiting && 'og-chat__tool--waiting')}
       data-testid={`${testIdPrefix}-tool`}
     >
-      <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
-        <Icon className={cx('og-btn__icon', running && 'og-chat__spin og-chat__active-icon')} aria-hidden />
-        {actorLabel && (
-          <span className="og-chat__tool-actor" data-testid={`${testIdPrefix}-tool-actor`}>
-            {actorLabel}
-          </span>
-        )}
-        <span className="og-chat__tool-name">{item.name}</span>
-        <span
-          ref={summaryRef}
-          className="og-chat__tool-summary"
-          data-testid={`${testIdPrefix}-tool-summary`}
-          data-tip={!showCall && hasHiddenCallDetails ? toolTooltipPreview(fullCall) : undefined}
-        >
-          {headerSummary}
-        </span>
-        {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
-        {waiting && (readOnly || !onAnswer) && (
-          <span className="og-chat__tool-answer og-chat__tool-answer--pending" data-testid={`${testIdPrefix}-approval-status`}>
-            awaiting approval
-          </span>
-        )}
-        {running ? (
-          <ElapsedTimer since={item.startedAt} testId={`${testIdPrefix}-tool-timer`} />
-        ) : (
-          !waiting &&
-          item.durationMs !== undefined && (
-            <span className="og-chat__timer" data-testid={`${testIdPrefix}-tool-timer`}>
-              {formatElapsed(item.durationMs)}
+      <div className="og-chat__tool-header">
+        <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
+          <Icon className={cx('og-btn__icon', running && 'og-chat__spin og-chat__active-icon')} aria-hidden />
+          {actorLabel && (
+            <span className="og-chat__tool-actor" data-testid={`${testIdPrefix}-tool-actor`}>
+              {actorLabel}
             </span>
-          )
+          )}
+          <span className="og-chat__tool-name">{item.name}</span>
+          <span
+            ref={summaryRef}
+            className="og-chat__tool-summary"
+            data-testid={`${testIdPrefix}-tool-summary`}
+            data-tip={!showCall && hasHiddenCallDetails ? toolTooltipPreview(fullCall) : undefined}
+          >
+            {headerSummary}
+          </span>
+          {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
+          {waiting && (readOnly || !onAnswer) && (
+            <span className="og-chat__tool-answer og-chat__tool-answer--pending" data-testid={`${testIdPrefix}-approval-status`}>
+              awaiting approval
+            </span>
+          )}
+          {running ? (
+            <ElapsedTimer since={item.startedAt} testId={`${testIdPrefix}-tool-timer`} />
+          ) : (
+            !waiting &&
+            item.durationMs !== undefined && (
+              <span className="og-chat__timer" data-testid={`${testIdPrefix}-tool-timer`}>
+                {formatElapsed(item.durationMs)}
+              </span>
+            )
+          )}
+        </button>
+        {enableToolInspection && (
+          <div className="og-chat__tool-head-actions">
+            {isLongOrDetailed && (
+              <button
+                type="button"
+                className="og-chat__tool-icon-btn"
+                aria-label="Full view"
+                data-tip="Full view"
+                data-testid={`${testIdPrefix}-tool-head-fullview`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setFullViewOpen(true)
+                }}
+              >
+                <Maximize2 className="og-btn__icon" aria-hidden />
+              </button>
+            )}
+            <button
+              type="button"
+              className={cx('og-chat__tool-icon-btn', copyStates.all === 'copied' && 'og-chat__tool-icon-btn--done')}
+              aria-label={
+                copyStates.all === 'loading'
+                  ? TOOL_DETAIL_LOADING_LABEL
+                  : copyStates.all === 'copied'
+                    ? 'Copied'
+                    : 'Copy tool call'
+              }
+              data-tip={
+                copyStates.all === 'loading'
+                  ? TOOL_DETAIL_LOADING_LABEL
+                  : copyStates.all === 'copied'
+                    ? 'Copied'
+                    : 'Copy tool call'
+              }
+              disabled={copyStates.all === 'loading'}
+              data-testid={`${testIdPrefix}-tool-copy`}
+              onClick={(event) => {
+                event.stopPropagation()
+                void handleCopy('all')
+              }}
+            >
+              {renderCopyIcon(copyStates.all)}
+            </button>
+          </div>
         )}
-      </button>
+      </div>
+      {enableToolInspection && open && (fullCall || resolvedOutput || item.inputTruncated || item.outputTruncated || resolved.hasRawArgs) && (
+        <div className="og-chat__tool-toolbar">
+          <button
+            type="button"
+            className="og-chat__tool-fullview-btn"
+            aria-label="Open full tool call view"
+            data-testid={`${testIdPrefix}-tool-fullview`}
+            onClick={() => setFullViewOpen(true)}
+          >
+            <Maximize2 className="og-btn__icon" aria-hidden />
+            <span>Full view</span>
+          </button>
+        </div>
+      )}
+      {showTopFetchStatus && (
+        <div className="og-chat__tool-fetch-banner">
+          {loadingFull && !cachedToolOutput && (
+            <div className="og-chat__tool-loading" data-testid={`${testIdPrefix}-tool-output-loading`}>
+              <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+              <span>{TOOL_DETAIL_LOADING_LABEL}</span>
+            </div>
+          )}
+          {loadFullError && !cachedToolOutput && (
+            <div className="og-chat__tool-error" data-testid={`${testIdPrefix}-tool-output-error`}>
+              <span>{loadFullError}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid={`${testIdPrefix}-tool-output-retry`}
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
       {showCall && (
         <div className="og-chat__tool-section og-chat__tool-section--call">
-          <div className="og-chat__tool-section-label">{toolCallSectionLabel(item.name)}</div>
+          <div className="og-chat__tool-section-head">
+            <div className="og-chat__tool-section-label">
+              <span>{inputLabel}</span>
+              {enableToolInspection && resolved.hasRawArgs && <span className="og-chat__tool-badge">JSON</span>}
+            </div>
+            {enableToolInspection && (
+              <button
+                type="button"
+                className={cx('og-chat__tool-section-copy', copyStates.input === 'copied' && 'og-chat__tool-section-copy--done')}
+                aria-label={
+                  copyStates.input === 'copied'
+                    ? `Copied ${inputLabel.toLowerCase()}`
+                    : `Copy ${inputLabel.toLowerCase()}`
+                }
+                data-tip={copyStates.input === 'copied' ? 'Copied' : `Copy ${inputLabel.toLowerCase()}`}
+                disabled={copyStates.input === 'loading'}
+                data-testid={`${testIdPrefix}-tool-copy-input`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  void handleCopy('input')
+                }}
+              >
+                {renderCopyIcon(copyStates.input)}
+              </button>
+            )}
+          </div>
+          {enableToolInspection && !needsFetch && resolved.inputStorageTruncated && (
+            <div className="og-chat__tool-note og-chat__tool-note--warning" data-testid={`${testIdPrefix}-tool-input-truncated`}>
+              {formatToolSafetyCapNotice(resolved.inputText.length, resolved.inputTotalChars)}
+            </div>
+          )}
+          {enableToolInspection && !needsFetch && !resolved.inputStorageTruncated && resolved.isLegacyMissingRawArgs && (
+            <div className="og-chat__tool-note" data-testid={`${testIdPrefix}-tool-legacy-note`}>
+              {LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE}
+            </div>
+          )}
           <pre className="og-chat__tool-call selectable" data-testid={`${testIdPrefix}-tool-call`}>
             {fullCall}
           </pre>
@@ -892,14 +1120,32 @@ export function ToolItem({
       )}
       {showOutput && (
         <div className="og-chat__tool-section og-chat__tool-section--output">
-          <div className="og-chat__tool-section-label">Output</div>
-          {loadingFull && !cachedToolOutput && (
+          <div className="og-chat__tool-section-head">
+            <div className="og-chat__tool-section-label">Output</div>
+            {enableToolInspection && (
+              <button
+                type="button"
+                className={cx('og-chat__tool-section-copy', copyStates.output === 'copied' && 'og-chat__tool-section-copy--done')}
+                aria-label={copyStates.output === 'copied' ? 'Copied output' : 'Copy output'}
+                data-tip={copyStates.output === 'copied' ? 'Copied' : 'Copy output'}
+                disabled={copyStates.output === 'loading'}
+                data-testid={`${testIdPrefix}-tool-copy-output`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  void handleCopy('output')
+                }}
+              >
+                {renderCopyIcon(copyStates.output)}
+              </button>
+            )}
+          </div>
+          {!enableToolInspection && loadingFull && !cachedToolOutput && (
             <div className="og-chat__tool-loading" data-testid={`${testIdPrefix}-tool-output-loading`}>
               <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
-              <span>Loading full output…</span>
+              <span>{TOOL_DETAIL_LOADING_LABEL}</span>
             </div>
           )}
-          {loadFullError && !cachedToolOutput && (
+          {!enableToolInspection && loadFullError && !cachedToolOutput && (
             <div className="og-chat__tool-error" data-testid={`${testIdPrefix}-tool-output-error`}>
               <span>{loadFullError}</span>
               <Button
@@ -912,12 +1158,34 @@ export function ToolItem({
               </Button>
             </div>
           )}
-          {resolvedItem.output && (
+          {enableToolInspection && !needsFetch && resolved.outputStorageTruncated && (
+            <div className="og-chat__tool-note og-chat__tool-note--warning" data-testid={`${testIdPrefix}-tool-output-truncated`}>
+              {formatToolSafetyCapNotice(resolved.outputText.length, resolved.outputTotalChars)}
+            </div>
+          )}
+          {resolvedOutput && (
             <pre className="og-chat__tool-output selectable" data-testid={`${testIdPrefix}-tool-output`}>
-              {resolvedItem.output}
+              {resolvedOutput}
             </pre>
           )}
         </div>
+      )}
+      {enableToolInspection && fullViewOpen && (
+        <ToolDetailDialog
+          item={item}
+          resolved={resolved}
+          actorLabel={actorLabel}
+          loadingFull={loadingFull && !cachedToolOutput}
+          loadFullError={!cachedToolOutput ? loadFullError : null}
+          onRetryLoad={() => setRetrySeq((n) => n + 1)}
+          copyStates={copyStates}
+          onCopyAll={() => void handleCopy('all')}
+          onCopyInput={() => void handleCopy('input')}
+          onCopyOutput={() => void handleCopy('output')}
+          onClose={() => setFullViewOpen(false)}
+          variant="desktop"
+          testIdPrefix={testIdPrefix}
+        />
       )}
     </div>
   )

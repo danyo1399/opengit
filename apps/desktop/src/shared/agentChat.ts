@@ -163,8 +163,35 @@ export type AgentChatEvent =
       messageId?: string
       timestamp?: number
     }
-  | { type: 'tool_start'; id: string; name: string; summary: string; input?: string; at?: number; timestamp?: number }
-  | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; linkedOutgoingMessageId?: string; at?: number }
+  | {
+      type: 'tool_start'
+      id: string
+      messageId?: string
+      name: string
+      summary: string
+      input?: string
+      inputTruncated?: boolean
+      inputTotalChars?: number
+      rawArgs?: string
+      hasRawArgs?: boolean
+      rawArgsTruncated?: boolean
+      rawArgsTotalChars?: number
+      at?: number
+      timestamp?: number
+    }
+  | {
+      type: 'tool_end'
+      id: string
+      messageId?: string
+      isError: boolean
+      output: string
+      outputTruncated?: boolean
+      outputTotalChars?: number
+      outputStorageTruncated?: boolean
+      durationMs?: number
+      linkedOutgoingMessageId?: string
+      at?: number
+    }
   /** A tool call waits for the user to allow it. */
   | {
       type: 'approval'
@@ -258,16 +285,26 @@ export type AgentTranscriptItem =
       name: string
       summary: string
       input?: string
-      /** True when `input` in this payload was truncated for transport and can be expanded on demand. */
+      /** True when `input` / raw arguments in this payload are a transport preview and can be expanded on demand. */
       inputTruncated?: boolean
-      /** Full character count of persisted `input` when `inputTruncated` is true. */
+      /** Full character count of persisted raw arguments (or display `input` for legacy rows). */
       inputTotalChars?: number
+      /** Canonical raw JSON tool arguments up to `MAX_BOT_TOOL_DETAIL_CHARS`; persisted in SQLite and omitted from preview payloads. */
+      rawArgs?: string
+      /** True when canonical raw arguments were persisted for this tool call (omitted/false on legacy rows). */
+      hasRawArgs?: boolean
+      /** True when `rawArgs` exceeded the 262,144-character persistence safety cap. */
+      rawArgsTruncated?: boolean
+      /** Exact total character count of original raw arguments before any safety-cap truncation. */
+      rawArgsTotalChars?: number
       status: 'running' | 'done' | 'error'
       output: string
       /** True when `output` in this payload was truncated for transport and can be expanded on demand. */
       outputTruncated?: boolean
-      /** Full character count of persisted `output` when `outputTruncated` is true. */
+      /** Full character count of original tool output before any transport or safety-cap truncation. */
       outputTotalChars?: number
+      /** True when persisted `output` exceeded the 262,144-character persistence safety cap. */
+      outputStorageTruncated?: boolean
       /** Optional epoch ms timestamp for when this tool call started. */
       at?: number
       /** Epoch ms when the tool started running (reset once approved). */
@@ -1121,6 +1158,117 @@ export function requiresApproval(tool: string, access: AgentAccessMode): boolean
 
 const MAX_OUTPUT_CHARS = 4_000
 export const MAX_TOOL_INPUT_CHARS = 4_000
+/** Documented per-field safety cap (256 KiB / 262,144 characters) for persisted bot tool raw arguments and full output. */
+export const MAX_BOT_TOOL_DETAIL_CHARS = 262_144
+/** Shared loading label used when fetching full persisted tool details (arguments and/or output) on demand. */
+export const TOOL_DETAIL_LOADING_LABEL = 'Loading full tool details…'
+/** Explicit note displayed and copied when inspecting legacy tool rows that did not capture canonical raw arguments. */
+export const LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE =
+  'Raw tool arguments were not captured for this earlier tool call; showing the recorded summary/display input.'
+
+export interface BoundedToolField {
+  text: string
+  totalChars: number
+  truncated: boolean
+}
+
+/** Bound a persisted bot tool detail field (raw arguments or output) at the 262,144-character safety cap without silent loss. */
+export function capToolDetailAtSafetyLimit(
+  text: string,
+  maxChars: number = MAX_BOT_TOOL_DETAIL_CHARS,
+): BoundedToolField {
+  const limit = Math.max(1, Math.floor(maxChars))
+  if (text.length > limit) {
+    return { text: text.slice(0, limit), totalChars: text.length, truncated: true }
+  }
+  return { text, totalChars: text.length, truncated: false }
+}
+
+/** Format an explicit safety-cap truncation notice showing displayed and total character counts. */
+export function formatToolSafetyCapNotice(shownChars: number, totalChars: number): string {
+  const shown = Math.max(0, Math.floor(shownChars)).toLocaleString('en-US')
+  const total = Math.max(0, Math.floor(totalChars)).toLocaleString('en-US')
+  return `Showing first ${shown} of ${total} characters — truncated at safety limit`
+}
+
+/** Sanitize tool arguments before canonical persistence (e.g. redact `update_bot.avatarImagePath`). */
+export function sanitizeToolArgsForPersistence(toolName: string, args: unknown): unknown {
+  if (toolName === 'update_bot' && args && typeof args === 'object' && !Array.isArray(args)) {
+    const rec = { ...(args as Record<string, unknown>) }
+    if ('avatarImagePath' in rec) {
+      rec.avatarImagePath = '(uploaded image)'
+    }
+    return rec
+  }
+  return args
+}
+
+function safePrettyJson(value: unknown): string {
+  const seen = new WeakSet<object>()
+  try {
+    const serialized = JSON.stringify(
+      value,
+      (_key, val: unknown) => {
+        if (typeof val === 'bigint') return val.toString()
+        if (val && typeof val === 'object') {
+          if (seen.has(val as object)) return '[Circular]'
+          seen.add(val as object)
+        }
+        return val
+      },
+      2,
+    )
+    return serialized ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/**
+ * Serialize canonical raw tool call arguments (pretty-printed JSON where structured)
+ * independently of friendly `toolInput()` display strings, capped only by `MAX_BOT_TOOL_DETAIL_CHARS`.
+ */
+export function serializeToolRawArgs(
+  toolName: string,
+  args: unknown,
+  maxChars: number = MAX_BOT_TOOL_DETAIL_CHARS,
+): BoundedToolField | undefined {
+  if (args === undefined) return undefined
+  let serialized: string
+  if (typeof args === 'string') {
+    const trimmed = args.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        serialized = safePrettyJson(sanitizeToolArgsForPersistence(toolName, parsed))
+      } catch {
+        serialized = args
+      }
+    } else {
+      serialized = args
+    }
+  } else {
+    serialized = safePrettyJson(sanitizeToolArgsForPersistence(toolName, args))
+  }
+  return capToolDetailAtSafetyLimit(serialized, maxChars)
+}
+
+/** Extract the complete text output of a tool result, bounded only by `MAX_BOT_TOOL_DETAIL_CHARS`. */
+export function extractFullToolOutput(
+  result: unknown,
+  maxChars: number = MAX_BOT_TOOL_DETAIL_CHARS,
+): BoundedToolField {
+  const content = (result as { content?: unknown } | null)?.content
+  const text = Array.isArray(content)
+    ? content
+        .filter((part): part is { type: 'text'; text: string } => (part as { type?: unknown })?.type === 'text')
+        .map((part) => part.text)
+        .join('\n')
+    : typeof result === 'string'
+      ? result
+      : ''
+  return capToolDetailAtSafetyLimit(text, maxChars)
+}
 
 function capToolText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters)` : text
@@ -1955,6 +2103,163 @@ export function toolTooltipPreview(text: string, maxChars = 600): string {
   return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1).trimEnd()}…` : trimmed
 }
 
+/** Tool detail snapshot returned by on-demand detail fetch (structural subset of `BotToolOutputDetail`). */
+export interface ToolDetailSnapshot {
+  input?: string
+  rawArgs?: string
+  hasRawArgs?: boolean
+  inputTotalChars?: number
+  inputStorageTruncated?: boolean
+  output?: string
+  outputTotalChars?: number
+  outputStorageTruncated?: boolean
+}
+
+export interface ResolvedToolCallDetails {
+  /** Text to render/copy for the Input/Command section (canonical rawArgs JSON when available, else display fallback). */
+  inputText: string
+  /** True when canonical raw arguments were captured for this call. */
+  hasRawArgs: boolean
+  /** True when this is a legacy persisted bot tool call whose raw arguments were not captured. */
+  isLegacyMissingRawArgs: boolean
+  /** True when input/raw arguments were truncated at the 262,144-character persistence safety cap. */
+  inputStorageTruncated: boolean
+  /** Exact total character count of the original input/raw arguments. */
+  inputTotalChars: number
+  /** Complete available output text. */
+  outputText: string
+  /** True when output was truncated at the 262,144-character persistence safety cap. */
+  outputStorageTruncated: boolean
+  /** Exact total character count of the original output. */
+  outputTotalChars: number
+}
+
+/** True when a tool card only has transport previews (or stripped rawArgs) and must fetch full details via `getToolOutput`. */
+export function toolItemNeedsDetailFetch(
+  item: Pick<
+    Extract<AgentTranscriptItem, { kind: 'tool' }>,
+    'messageId' | 'inputTruncated' | 'outputTruncated' | 'hasRawArgs' | 'rawArgs'
+  >,
+  cachedDetail?: ToolDetailSnapshot,
+): boolean {
+  if (cachedDetail !== undefined) return false
+  if (!item.messageId) return false
+  const num = Number(item.messageId)
+  if (!Number.isInteger(num) || num <= 0) return false
+  return Boolean(
+    item.inputTruncated ||
+      item.outputTruncated ||
+      (item.hasRawArgs === true && item.rawArgs === undefined),
+  )
+}
+
+/** Resolve display/copy details for a tool call by combining transcript item metadata with any fetched `BotToolOutputDetail`. */
+export function resolveToolCallDetails(
+  item: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  cachedDetail?: ToolDetailSnapshot,
+  options?: { treatMissingAsLegacy?: boolean },
+): ResolvedToolCallDetails {
+  const hasPersistedMessageId = Boolean(item.messageId && Number.isInteger(Number(item.messageId)) && Number(item.messageId) > 0)
+  const rawArgs = cachedDetail?.rawArgs ?? item.rawArgs
+  const hasRawArgs = Boolean(
+    rawArgs !== undefined ||
+      cachedDetail?.hasRawArgs === true ||
+      (cachedDetail === undefined && item.hasRawArgs === true),
+  )
+  const isLegacyMissingRawArgs = Boolean(
+    !hasRawArgs &&
+      (options?.treatMissingAsLegacy ?? hasPersistedMessageId) &&
+      (cachedDetail !== undefined
+        ? cachedDetail.hasRawArgs !== true && cachedDetail.rawArgs === undefined
+        : hasPersistedMessageId && item.hasRawArgs !== true && item.rawArgs === undefined),
+  )
+  const displayFallback = cachedDetail?.input ?? item.input ?? item.summary
+  const inputText = rawArgs !== undefined ? rawArgs : displayFallback
+  const inputStorageTruncated = Boolean(
+    cachedDetail?.inputStorageTruncated ?? item.rawArgsTruncated,
+  )
+  const inputTotalChars =
+    cachedDetail?.inputTotalChars ??
+    item.rawArgsTotalChars ??
+    item.inputTotalChars ??
+    inputText.length
+  const outputText = cachedDetail?.output !== undefined ? cachedDetail.output : item.output
+  const outputStorageTruncated = Boolean(
+    cachedDetail?.outputStorageTruncated ?? item.outputStorageTruncated,
+  )
+  const outputTotalChars =
+    cachedDetail?.outputTotalChars ??
+    item.outputTotalChars ??
+    outputText.length
+
+  return {
+    inputText,
+    hasRawArgs,
+    isLegacyMissingRawArgs,
+    inputStorageTruncated,
+    inputTotalChars,
+    outputText,
+    outputStorageTruncated,
+    outputTotalChars,
+  }
+}
+
+/** Build the plain-text payload copied by the Input/Command section copy button. */
+export function formatToolInputCopyText(resolved: ResolvedToolCallDetails): string {
+  const parts: string[] = []
+  if (resolved.inputText) parts.push(resolved.inputText)
+  if (resolved.inputStorageTruncated) {
+    parts.push(`[${formatToolSafetyCapNotice(resolved.inputText.length, resolved.inputTotalChars)}]`)
+  } else if (resolved.isLegacyMissingRawArgs) {
+    parts.push(`[Note: ${LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE}]`)
+  }
+  return parts.join('\n\n')
+}
+
+/** Build the plain-text payload copied by the Output section copy button. */
+export function formatToolOutputCopyText(resolved: ResolvedToolCallDetails): string {
+  const parts: string[] = []
+  if (resolved.outputText) parts.push(resolved.outputText)
+  if (resolved.outputStorageTruncated) {
+    parts.push(`[${formatToolSafetyCapNotice(resolved.outputText.length, resolved.outputTotalChars)}]`)
+  }
+  return parts.join('\n\n')
+}
+
+/** Build a complete plain-text diagnostic block for the header Copy tool call action. */
+export function formatToolDiagnosticCopyText(
+  item: Extract<AgentTranscriptItem, { kind: 'tool' }>,
+  resolved: ResolvedToolCallDetails,
+): string {
+  const statusBase = item.status === 'done' ? 'completed' : item.status
+  let statusLine = statusBase
+  if (item.approval?.answer === 'pending') {
+    statusLine = 'awaiting approval'
+  } else if (item.approval?.answer === 'denied') {
+    statusLine = `${statusBase} (denied)`
+  } else if (item.approval?.answer === 'allowed') {
+    statusLine = `${statusBase} (allowed)`
+  }
+
+  const lines: string[] = [`Tool: ${item.name}`, `Status: ${statusLine}`]
+  if (item.durationMs !== undefined) {
+    lines.push(`Duration: ${formatElapsed(item.durationMs)}`)
+  }
+  if (item.summary.trim()) {
+    lines.push(`Summary: ${item.summary}`)
+  }
+
+  const inputHeading = resolved.hasRawArgs ? 'Arguments (JSON):' : `${toolCallSectionLabel(item.name)}:`
+  const inputBody = formatToolInputCopyText(resolved)
+  lines.push('', inputHeading, inputBody || '(none)')
+
+  const outputBody = formatToolOutputCopyText(resolved)
+  const fallbackOutput = item.status === 'running' ? '(running)' : '(no output)'
+  lines.push('', 'Output:', outputBody || fallbackOutput)
+
+  return lines.join('\n')
+}
+
 /** The text of a tool's result, cut to a length the view can show. */
 export function toolOutput(result: unknown): string {
   const content = (result as { content?: unknown } | null)?.content
@@ -2192,9 +2497,16 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         items: appendItem({
           kind: 'tool',
           id: event.id,
+          ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
           name: event.name,
           summary: event.summary,
           ...(event.input !== undefined ? { input: event.input } : {}),
+          ...(event.inputTruncated !== undefined ? { inputTruncated: event.inputTruncated } : {}),
+          ...(event.inputTotalChars !== undefined ? { inputTotalChars: event.inputTotalChars } : {}),
+          ...(event.rawArgs !== undefined ? { rawArgs: event.rawArgs } : {}),
+          ...(event.hasRawArgs !== undefined ? { hasRawArgs: event.hasRawArgs } : {}),
+          ...(event.rawArgsTruncated !== undefined ? { rawArgsTruncated: event.rawArgsTruncated } : {}),
+          ...(event.rawArgsTotalChars !== undefined ? { rawArgsTotalChars: event.rawArgsTotalChars } : {}),
           status: 'running',
           output: '',
           ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
@@ -2209,9 +2521,16 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             (item) => item.kind === 'tool' && item.id === event.id,
             (item) => {
               const closed = closeTool(item as ToolItem, event.isError ? 'error' : 'done', event.output, event.at, event.durationMs)
-              return event.linkedOutgoingMessageId && !event.isError
-                ? { ...closed, linkedOutgoingMessageId: event.linkedOutgoingMessageId }
-                : closed
+              return {
+                ...closed,
+                ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+                ...(event.outputTruncated !== undefined ? { outputTruncated: event.outputTruncated } : {}),
+                ...(event.outputTotalChars !== undefined ? { outputTotalChars: event.outputTotalChars } : {}),
+                ...(event.outputStorageTruncated !== undefined ? { outputStorageTruncated: event.outputStorageTruncated } : {}),
+                ...(event.linkedOutgoingMessageId && !event.isError
+                  ? { linkedOutgoingMessageId: event.linkedOutgoingMessageId }
+                  : {}),
+              }
             },
           ),
         },

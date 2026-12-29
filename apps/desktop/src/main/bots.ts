@@ -86,6 +86,7 @@ import {
   cliBotHarnessDisplayName,
   collectPageMessageIds,
   collectReferencedAttachmentIds,
+  compactToolEventForTransport,
   compactTranscriptItemsForPayload,
   defaultBotBuiltinGroupCollapseState,
   DEFAULT_BOT_IDLE_SESSION_DISPOSE_MS,
@@ -7519,7 +7520,19 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (stamped.type === 'tool_start') {
       const idx = items.length - 1
-      persistItemAt(session, idx, at)
+      const rowId = persistItemAt(session, idx, at)
+      let messageId: string | undefined
+      if (rowId !== null) {
+        messageId = String(rowId)
+        const currentItem = items[idx]
+        if (currentItem?.kind === 'tool' && currentItem.messageId !== messageId) {
+          const nextItem: AgentTranscriptItem = { ...currentItem, messageId, at }
+          const nextItems = items.slice()
+          nextItems[idx] = nextItem
+          session.transcript = { ...session.transcript, items: nextItems }
+          setItemRowId(session, nextItem, rowId)
+        }
+      }
       const mcpBridgeManaged =
         isCliSessionHandle(session.handle) && session.handle.isMcpBridgeManagedToolCall(stamped.id)
       if (!mcpBridgeManaged) {
@@ -7537,13 +7550,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           }
         }
       }
-      emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
+      emitAppEvent('bots:event', {
+        botId: session.botId,
+        event: compactToolEventForTransport({ ...stamped, timestamp: at }, messageId),
+      })
       return
     }
 
     if (stamped.type === 'tool_end') {
       const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
       let reconciledOutgoingId: string | undefined
+      let toolRowId: number | null = null
       if (idx >= 0) {
         const currentTool = items[idx]
         if (
@@ -7580,13 +7597,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               }
             }
             session.transcript = { ...session.transcript, items: nextItems }
-            const toolRowId = getItemRowId(session, currentTool)
-            if (toolRowId !== undefined) {
-              setItemRowId(session, updatedTool, toolRowId)
+            const existingRowId = getItemRowId(session, currentTool)
+            if (existingRowId !== undefined) {
+              setItemRowId(session, updatedTool, existingRowId)
             }
           }
         }
-        persistItemAt(session, idx, at)
+        toolRowId = persistItemAt(session, idx, at)
       }
       const mcpBridgeManaged =
         isCliSessionHandle(session.handle) && session.handle.isMcpBridgeManagedToolCall(stamped.id)
@@ -7632,9 +7649,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (session.transcript.items.length > liveTranscriptWindowLimit * 2) {
         trimLiveTranscriptWindow(session, { allowDuringTurn: true })
       }
+      const toolEndEvent: AgentChatEvent = reconciledOutgoingId
+        ? { ...stamped, linkedOutgoingMessageId: reconciledOutgoingId }
+        : stamped
       emitAppEvent('bots:event', {
         botId: session.botId,
-        event: reconciledOutgoingId ? { ...stamped, linkedOutgoingMessageId: reconciledOutgoingId } : stamped,
+        event: compactToolEventForTransport(toolEndEvent, toolRowId !== null ? String(toolRowId) : undefined),
       })
       return
     }
@@ -9146,6 +9166,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           : {}),
         beforeSettle: beforeSettleHook,
         beforeToolCall: beforeToolCallHook,
+        captureFullToolDetails: true,
       })
     }
 
@@ -10368,11 +10389,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       const found = store.getPersistedMessageItem(botId, messageId)
       if (!found || found.item.kind !== 'tool') return null
+      const toolItem = found.item
+      const hasRawArgs = toolItem.rawArgs !== undefined
+      const inputTotalChars = hasRawArgs
+        ? (toolItem.rawArgsTotalChars ?? toolItem.rawArgs!.length)
+        : (toolItem.inputTotalChars ?? toolItem.input?.length)
+      const outputTotalChars = toolItem.outputTotalChars ?? toolItem.output.length
       return {
         messageId: found.id,
-        toolCallId: found.item.id,
-        ...(found.item.input !== undefined ? { input: found.item.input } : {}),
-        output: found.item.output,
+        toolCallId: toolItem.id,
+        ...(toolItem.input !== undefined ? { input: toolItem.input } : {}),
+        ...(hasRawArgs ? { rawArgs: toolItem.rawArgs } : {}),
+        hasRawArgs,
+        ...(inputTotalChars !== undefined ? { inputTotalChars } : {}),
+        inputStorageTruncated: Boolean(toolItem.rawArgsTruncated),
+        output: toolItem.output,
+        outputTotalChars,
+        outputStorageTruncated: Boolean(toolItem.outputStorageTruncated),
       }
     },
 

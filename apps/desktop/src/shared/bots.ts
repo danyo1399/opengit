@@ -2275,12 +2275,26 @@ export interface BotDetailCounts {
   activeTasks?: number
 }
 
-/** Full persisted tool call input/output fetched on demand when expanding a truncated tool card. */
+/** Full persisted tool call arguments and output fetched on demand when expanding or copying a tool card. */
 export interface BotToolOutputDetail {
   messageId: number
   toolCallId: string
+  /** Legacy or formatted display input when present. */
   input?: string
+  /** Canonical raw JSON tool arguments (up to 262,144 characters), omitted for legacy rows. */
+  rawArgs?: string
+  /** True when canonical raw arguments were persisted for this tool call; false for legacy rows. */
+  hasRawArgs?: boolean
+  /** Exact total character count of original raw arguments (or display input for legacy rows). */
+  inputTotalChars?: number
+  /** True when persisted raw arguments exceeded the 262,144-character safety cap. */
+  inputStorageTruncated?: boolean
+  /** Full persisted tool output (up to 262,144 characters). */
   output: string
+  /** Exact total character count of original tool output before any safety-cap truncation. */
+  outputTotalChars?: number
+  /** True when persisted tool output exceeded the 262,144-character safety cap. */
+  outputStorageTruncated?: boolean
 }
 
 /** Keyset pagination cursor metadata for a bot's loaded transcript window. */
@@ -2650,8 +2664,6 @@ export function compactTranscriptItemsForPayload(
 
     if (item.kind === 'tool') {
       const waitingApproval = item.approval?.answer === 'pending'
-      if (item.status === 'running' || waitingApproval) return item
-
       const rowId =
         typeof resolveRowId === 'function'
           ? resolveRowId(item, index)
@@ -2659,33 +2671,59 @@ export function compactTranscriptItemsForPayload(
             ? resolveRowId.get(index)
             : parsePositiveIntId(item.messageId) ?? undefined
       const messageIdStr = item.messageId ?? (rowId !== undefined ? String(rowId) : undefined)
-      const shouldTruncateOutput = Boolean(messageIdStr) && !item.outputTruncated && item.output.length > maxOutput
-      const shouldTruncateInput =
+      const hasInlineRawArgs = item.rawArgs !== undefined
+      const hasRawArgsFlag = hasInlineRawArgs || item.hasRawArgs === true
+      const rawArgsTotalChars = item.rawArgsTotalChars ?? (hasInlineRawArgs ? item.rawArgs!.length : undefined)
+
+      // Strip full rawArgs from any persisted tool item in transport payloads; keep bounded preview + metadata.
+      const canCompactOutput = item.status !== 'running' && !waitingApproval
+      const shouldTruncateOutput =
+        canCompactOutput && Boolean(messageIdStr) && !item.outputTruncated && item.output.length > maxOutput
+      const shouldTruncateDisplayInput =
         Boolean(messageIdStr) &&
         !item.inputTruncated &&
         typeof item.input === 'string' &&
         item.input.length > maxInput
+      const shouldStripRawArgs = Boolean(messageIdStr) && hasInlineRawArgs
+      const shouldMarkRawArgsFetchable = Boolean(messageIdStr) && hasRawArgsFlag && !item.inputTruncated
 
-      if (!shouldTruncateOutput && !shouldTruncateInput && (item.messageId === messageIdStr || !messageIdStr)) {
+      if (
+        !shouldTruncateOutput &&
+        !shouldTruncateDisplayInput &&
+        !shouldStripRawArgs &&
+        !shouldMarkRawArgsFetchable &&
+        (item.messageId === messageIdStr || !messageIdStr)
+      ) {
         return item
       }
 
       changed = true
+      const { rawArgs: _strippedRawArgs, ...rest } = item
+      const nextInputTotalChars =
+        rawArgsTotalChars ??
+        (shouldTruncateDisplayInput && item.input ? item.input.length : item.inputTotalChars)
+      const nextOutputTotalChars = item.outputTotalChars ?? item.output.length
       return {
-        ...item,
+        ...rest,
         ...(messageIdStr ? { messageId: messageIdStr } : {}),
+        ...(hasRawArgsFlag ? { hasRawArgs: true } : {}),
+        ...(rawArgsTotalChars !== undefined ? { rawArgsTotalChars } : {}),
+        ...(shouldTruncateDisplayInput && item.input
+          ? {
+              input: `${item.input.slice(0, maxInput).trimEnd()}…`,
+            }
+          : {}),
+        ...(shouldTruncateDisplayInput || shouldStripRawArgs || shouldMarkRawArgsFetchable
+          ? {
+              inputTruncated: true,
+              ...(nextInputTotalChars !== undefined ? { inputTotalChars: nextInputTotalChars } : {}),
+            }
+          : {}),
         ...(shouldTruncateOutput
           ? {
               output: `${item.output.slice(0, maxOutput).trimEnd()}…`,
               outputTruncated: true,
-              outputTotalChars: item.output.length,
-            }
-          : {}),
-        ...(shouldTruncateInput && item.input
-          ? {
-              input: `${item.input.slice(0, maxInput).trimEnd()}…`,
-              inputTruncated: true,
-              inputTotalChars: item.input.length,
+              outputTotalChars: nextOutputTotalChars,
             }
           : {}),
       }
@@ -2695,6 +2733,75 @@ export function compactTranscriptItemsForPayload(
   })
 
   return changed ? compacted : (items as AgentTranscriptItem[])
+}
+
+/**
+ * Compact a live `tool_start` / `tool_end` event before broadcasting over IPC or Remote Web SSE
+ * so bounded previews are sent in real time while full raw arguments / full output remain in SQLite
+ * and are fetched on demand via `getToolOutput`.
+ */
+export function compactToolEventForTransport(
+  event: AgentChatEvent,
+  messageId?: string,
+  options?: {
+    maxToolOutputChars?: number
+    maxToolInputChars?: number
+  },
+): AgentChatEvent {
+  const maxOutput = Math.max(32, Math.floor(options?.maxToolOutputChars ?? BOT_TOOL_OUTPUT_PREVIEW_CHARS))
+  const maxInput = Math.max(32, Math.floor(options?.maxToolInputChars ?? BOT_TOOL_INPUT_PREVIEW_CHARS))
+
+  if (event.type === 'tool_start') {
+    const resolvedMessageId = messageId ?? event.messageId
+    if (!resolvedMessageId) return event
+    const hasInlineRawArgs = event.rawArgs !== undefined
+    const hasRawArgsFlag = hasInlineRawArgs || event.hasRawArgs === true
+    const rawArgsTotalChars = event.rawArgsTotalChars ?? (hasInlineRawArgs ? event.rawArgs!.length : undefined)
+    const shouldTruncateInput = typeof event.input === 'string' && event.input.length > maxInput
+    const shouldMarkInputTruncated = hasRawArgsFlag || shouldTruncateInput || Boolean(event.inputTruncated)
+    const { rawArgs: _strippedRawArgs, ...rest } = event
+    const nextInputTotalChars =
+      rawArgsTotalChars ??
+      (shouldTruncateInput && event.input ? event.input.length : event.inputTotalChars)
+    return {
+      ...rest,
+      messageId: resolvedMessageId,
+      ...(hasRawArgsFlag ? { hasRawArgs: true } : {}),
+      ...(rawArgsTotalChars !== undefined ? { rawArgsTotalChars } : {}),
+      ...(shouldTruncateInput && event.input
+        ? { input: `${event.input.slice(0, maxInput).trimEnd()}…` }
+        : {}),
+      ...(shouldMarkInputTruncated
+        ? {
+            inputTruncated: true,
+            ...(nextInputTotalChars !== undefined ? { inputTotalChars: nextInputTotalChars } : {}),
+          }
+        : {}),
+    }
+  }
+
+  if (event.type === 'tool_end') {
+    const resolvedMessageId = messageId ?? event.messageId
+    if (!resolvedMessageId) return event
+    const shouldTruncateOutput = !event.outputTruncated && event.output.length > maxOutput
+    const totalChars = event.outputTotalChars ?? event.output.length
+    if (!shouldTruncateOutput && event.messageId === resolvedMessageId) {
+      return event
+    }
+    return {
+      ...event,
+      messageId: resolvedMessageId,
+      ...(shouldTruncateOutput
+        ? {
+            output: `${event.output.slice(0, maxOutput).trimEnd()}…`,
+            outputTruncated: true,
+            outputTotalChars: totalChars,
+          }
+        : {}),
+    }
+  }
+
+  return event
 }
 
 export interface BotDetail {

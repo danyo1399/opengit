@@ -571,11 +571,41 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
       const nextPageState = pageState
         ? applyLiveEventsToPaginationState(pageState, events, nextTranscript.items.length)
         : undefined
+      let nextToolOutputsByBot: typeof current.toolOutputsByBot | undefined
+      const existingCache = current.toolOutputsByBot[botId]
+      if (existingCache) {
+        const finishedToolIds = new Set<string>()
+        const finishedMessageIds = new Set<number>()
+        for (const ev of events) {
+          if (ev.type === 'tool_end') {
+            finishedToolIds.add(ev.id)
+            if (ev.messageId) {
+              const num = Number(ev.messageId)
+              if (Number.isInteger(num) && num > 0) finishedMessageIds.add(num)
+            }
+          }
+        }
+        if (finishedToolIds.size > 0 || finishedMessageIds.size > 0) {
+          let cacheChanged = false
+          const updatedBotCache = { ...existingCache }
+          for (const [key, detail] of Object.entries(existingCache)) {
+            const msgId = Number(key)
+            if (finishedMessageIds.has(msgId) || finishedToolIds.has(detail.toolCallId)) {
+              delete updatedBotCache[msgId]
+              cacheChanged = true
+            }
+          }
+          if (cacheChanged) {
+            nextToolOutputsByBot = { ...current.toolOutputsByBot, [botId]: updatedBotCache }
+          }
+        }
+      }
       return {
         transcripts: { ...current.transcripts, [botId]: nextTranscript },
         ...(nextPageState && nextPageState !== pageState
           ? { transcriptPagination: { ...current.transcriptPagination, [botId]: nextPageState } }
           : {}),
+        ...(nextToolOutputsByBot ? { toolOutputsByBot: nextToolOutputsByBot } : {}),
       }
     })
   })

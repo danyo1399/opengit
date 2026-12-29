@@ -770,6 +770,7 @@ export const BotTranscriptItem = memo(function BotTranscriptItem({
           readOnly={readOnly}
           cachedToolOutput={cachedToolOutput}
           onLoadToolOutput={onLoadToolOutput}
+          enableToolInspection
           testIdPrefix="bot"
         />
       )
