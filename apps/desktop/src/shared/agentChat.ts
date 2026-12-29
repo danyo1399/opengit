@@ -3,6 +3,7 @@
  * process and the renderer. Independent of any specific agent harness.
  */
 import { normalizeSessionName } from './agents'
+import { formatCanonicalAntigravityToolSummary, resolveAntigravityNativeToolAlias } from './antigravityTools'
 import type { AiReasoningEffort } from './types'
 import { getTranscriptItemsChange, recordTranscriptItemsChange } from './transcriptProjection'
 
@@ -168,6 +169,8 @@ export type AgentChatEvent =
       id: string
       messageId?: string
       name: string
+      /** Original raw provider tool name when it differs from canonical `name` (e.g. `read_file` -> `read`). */
+      rawToolName?: string
       summary: string
       input?: string
       inputTruncated?: boolean
@@ -283,6 +286,8 @@ export type AgentTranscriptItem =
       /** Optional persisted SQLite row id for on-demand full tool detail/output retrieval. */
       messageId?: string
       name: string
+      /** Original raw provider tool name when it differs from canonical `name` (e.g. `read_file` -> `read`). */
+      rawToolName?: string
       summary: string
       input?: string
       /** True when `input` / raw arguments in this payload are a transport preview and can be expanded on demand. */
@@ -1363,6 +1368,7 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'cancel_task':
       return withTargetBot(text('taskId'))
     case 'read':
+      return formatCanonicalAntigravityToolSummary('read', input)
     case 'write':
     case 'edit':
       return text('path') || text('file_path')
@@ -2092,7 +2098,8 @@ export function toolSummaryPreview(summary: string): string {
 
 /** Label for the expanded tool call input section. */
 export function toolCallSectionLabel(toolName: string): 'Command' | 'Input' {
-  return toolName === 'bash' || toolName === 'powershell' || toolName === 'git' || toolName === 'run_in_background'
+  const canonical = resolveAntigravityNativeToolAlias(toolName) ?? toolName
+  return canonical === 'bash' || canonical === 'powershell' || canonical === 'git' || canonical === 'run_in_background'
     ? 'Command'
     : 'Input'
 }
@@ -2105,6 +2112,7 @@ export function toolTooltipPreview(text: string, maxChars = 600): string {
 
 /** Tool detail snapshot returned by on-demand detail fetch (structural subset of `BotToolOutputDetail`). */
 export interface ToolDetailSnapshot {
+  rawToolName?: string
   input?: string
   rawArgs?: string
   hasRawArgs?: boolean
@@ -2242,6 +2250,9 @@ export function formatToolDiagnosticCopyText(
   }
 
   const lines: string[] = [`Tool: ${item.name}`, `Status: ${statusLine}`]
+  if (item.rawToolName && item.rawToolName !== item.name) {
+    lines.push(`Provider tool: ${item.rawToolName}`)
+  }
   if (item.durationMs !== undefined) {
     lines.push(`Duration: ${formatElapsed(item.durationMs)}`)
   }
@@ -2499,6 +2510,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
           id: event.id,
           ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
           name: event.name,
+          ...(event.rawToolName !== undefined ? { rawToolName: event.rawToolName } : {}),
           summary: event.summary,
           ...(event.input !== undefined ? { input: event.input } : {}),
           ...(event.inputTruncated !== undefined ? { inputTruncated: event.inputTruncated } : {}),

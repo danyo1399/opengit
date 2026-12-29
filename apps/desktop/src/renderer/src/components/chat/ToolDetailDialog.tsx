@@ -25,6 +25,7 @@ import {
   type AgentTranscriptItem,
   type ResolvedToolCallDetails,
 } from '@shared/agentChat'
+import { projectLegacyAntigravityToolItem } from '@shared/antigravityTools'
 import { cx } from '@renderer/util/cx'
 
 export type ToolCopyPhase = 'idle' | 'loading' | 'copied'
@@ -73,7 +74,7 @@ export interface ToolDetailDialogProps {
 }
 
 export function ToolDetailDialog({
-  item,
+  item: rawItem,
   resolved,
   actorLabel,
   loadingFull = false,
@@ -88,6 +89,7 @@ export function ToolDetailDialog({
   variant,
   testIdPrefix = 'bot',
 }: ToolDetailDialogProps) {
+  const item = projectLegacyAntigravityToolItem(rawItem)
   const titleId = useId()
   const panelRef = useRef<HTMLDivElement>(null)
   const closeBtnRef = useRef<HTMLButtonElement>(null)
@@ -186,6 +188,11 @@ export function ToolDetailDialog({
             <h2 id={titleId} className={`${p}__title`}>
               {item.name}
             </h2>
+            {item.rawToolName && item.rawToolName !== item.name && (
+              <span className={`${p}__badge`} data-testid={`${testIdPrefix}-tool-modal-raw-name`}>
+                {item.rawToolName}
+              </span>
+            )}
             <span className={cx(`${p}__status`, `${p}__status--${item.status}`)}>
               {STATUS_LABELS[item.status]}
             </span>

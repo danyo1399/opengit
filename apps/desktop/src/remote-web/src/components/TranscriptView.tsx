@@ -45,6 +45,7 @@ import {
   type AgentTranscriptItem,
   type MessageQuote,
 } from '@shared/agentChat'
+import { projectLegacyAntigravityToolItem } from '@shared/antigravityTools'
 import { ToolDetailDialog, type ToolCopyPhase } from '@renderer/components/chat/ToolDetailDialog'
 import {
   fallbackBotAvatarColor,
@@ -448,7 +449,7 @@ function ThinkingBlock({ item }: { item: Extract<AgentTranscriptItem, { kind: 'a
 }
 
 function ToolRow({
-  item,
+  item: rawItem,
   botName,
   onAnswer,
   cachedToolOutput,
@@ -462,6 +463,7 @@ function ToolRow({
   onLoadToolOutput?: (messageId: number) => Promise<BotToolOutputDetail | null>
   onToast?: (tone: 'info' | 'error', title: string, detail?: string) => void
 }) {
+  const item = projectLegacyAntigravityToolItem(rawItem)
   const [open, setOpen] = useState(false)
   const [fullViewOpen, setFullViewOpen] = useState(false)
   const [loadingFull, setLoadingFull] = useState(false)

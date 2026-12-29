@@ -50,6 +50,7 @@ import {
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
+import { projectLegacyAntigravityToolItem } from '@shared/antigravityTools'
 import { ToolDetailDialog, type ToolCopyPhase } from '@renderer/components/chat/ToolDetailDialog'
 import {
   botAttachmentMediaUrl,
@@ -764,7 +765,7 @@ function useIsOverflowing(ref: RefObject<HTMLElement | null>, content: string): 
 
 /** Collapsible tool-call chip with status, full call text, output, timer, copy/full-view actions, and optional inline approval buttons. */
 export function ToolItem({
-  item,
+  item: rawItem,
   actorLabel,
   onAnswer,
   readOnly = false,
@@ -783,6 +784,7 @@ export function ToolItem({
   enableToolInspection?: boolean
   testIdPrefix?: string
 }) {
+  const item = projectLegacyAntigravityToolItem(rawItem)
   const [open, setOpen] = useState(false)
   const [fullViewOpen, setFullViewOpen] = useState(false)
   const [loadingFull, setLoadingFull] = useState(false)

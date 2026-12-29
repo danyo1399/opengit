@@ -3,7 +3,22 @@ import { existsSync, promises as fs, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
+import {
+  LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE,
+  toolCallSectionLabel,
+  toolInput,
+  toolSummary,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type AgentTranscriptItem,
+} from '../src/shared/agentChat'
+import {
+  ANTIGRAVITY_NATIVE_TOOL_ALIASES,
+  LEGACY_ANTIGRAVITY_TRUNCATED_SUMMARY,
+  extractLegacyAntigravityArgsFromJson,
+  normalizeAntigravityNativeToolCall,
+  projectLegacyAntigravityToolItem,
+} from '../src/shared/antigravityTools'
 import {
   agentCommand,
   agentResumeCommand,
@@ -1820,17 +1835,20 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         expect(new Set(starts.map((s) => s.id)).size).toBe(7)
         expect(new Set(ends.map((e) => e.id))).toEqual(new Set(starts.map((s) => s.id)))
 
-        // Check exact pairing for read_file /a.ts vs /b.ts despite reversed hook order!
-        const readA = toolItems.find((t) => t.name === 'read_file' && t.input?.includes('/repo/a.ts'))
-        const readB = toolItems.find((t) => t.name === 'read_file' && t.input?.includes('/repo/b.ts'))
-        expect(readA).toMatchObject({ status: 'done', output: 'CONTENTS_OF_A_TS' })
-        expect(readB).toMatchObject({ status: 'done', output: 'CONTENTS_OF_B_TS' })
+        // Check exact pairing for read_file -> read /a.ts vs /b.ts despite reversed hook order!
+        const readA = toolItems.find((t) => t.name === 'read' && t.summary.includes('/repo/a.ts'))
+        const readB = toolItems.find((t) => t.name === 'read' && t.summary.includes('/repo/b.ts'))
+        expect(readA).toMatchObject({ status: 'done', output: 'CONTENTS_OF_A_TS', rawToolName: 'read_file', summary: '/repo/a.ts:1' })
+        expect(readB).toMatchObject({ status: 'done', output: 'CONTENTS_OF_B_TS', rawToolName: 'read_file', summary: '/repo/b.ts:1' })
+        expect(readA?.input).toBeUndefined()
+        expect(readB?.input).toBeUndefined()
         expect(readA?.durationMs).toBeGreaterThanOrEqual(0)
         expect(readB?.durationMs).toBeGreaterThanOrEqual(0)
 
-        // Check failing run_command has error status & output.
-        const cmdFail = toolItems.find((t) => t.name === 'run_command' && t.input?.includes('pnpm test'))
-        expect(cmdFail).toMatchObject({ status: 'error' })
+        // Check failing run_command -> bash has error status, friendly summary, & output.
+        const cmdFail = toolItems.find((t) => t.name === 'bash' && t.summary === 'pnpm test')
+        expect(cmdFail).toMatchObject({ status: 'error', rawToolName: 'run_command' })
+        expect(cmdFail?.input).toBeUndefined()
         expect(cmdFail?.output).toContain('Test failed: assertion mismatch')
 
         // Check MCP tools closed cleanly as done.
@@ -1840,31 +1858,42 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         expect(addRuleTool?.status).toBe('done')
 
         // Check both identical `pwd` calls kept separate rows and paired in order.
-        const pwdTools = toolItems.filter((t) => t.name === 'run_command' && t.input?.includes('pwd'))
+        const pwdTools = toolItems.filter((t) => t.name === 'bash' && t.summary === 'pwd')
         expect(pwdTools).toHaveLength(2)
         expect(pwdTools.map((t) => t.output)).toEqual(['/repo/first-pwd', '/repo/second-pwd'])
-        expect(pwdTools.every((t) => t.status === 'done')).toBe(true)
+        expect(pwdTools.every((t) => t.status === 'done' && t.rawToolName === 'run_command')).toBe(true)
 
-        // 2. Metrics integrity: exact 7 tool metrics (no duplicates, no bogus "Tool did not complete"/"Interrupted"),
+        // 2. Metrics integrity: exact 7 tool metrics with canonical names & sandbox/builtin/mutating classification
+        //    (no duplicates, no rawToolName leakage, no bogus "Tool did not complete"/"Interrupted"),
         //    1 resolved skill metric, and turn tool_calls = 7!
         const rawDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
         try {
           const metricRows = rawDb
             .prepare(
-              'SELECT tool_name, status, error_category FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC',
+              'SELECT tool_name, category, source, mutating, status, error_category FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC',
             )
-            .all(bot.id) as Array<{ tool_name: string; status: string; error_category: string | null }>
+            .all(bot.id) as Array<{
+              tool_name: string
+              category: string
+              source: string
+              mutating: number | null
+              status: string
+              error_category: string | null
+            }>
           expect(metricRows).toHaveLength(7)
-          expect(metricRows.filter((r) => r.tool_name === 'read_file')).toHaveLength(2)
-          expect(metricRows.filter((r) => r.tool_name === 'read_file').every((r) => r.status === 'ok')).toBe(true)
-          expect(metricRows.filter((r) => r.tool_name === 'get_skill')).toEqual([
+          expect(metricRows.filter((r) => r.tool_name === 'read_file' || r.tool_name === 'run_command')).toHaveLength(0)
+          const readMetrics = metricRows.filter((r) => r.tool_name === 'read')
+          expect(readMetrics).toHaveLength(2)
+          expect(readMetrics.every((r) => r.status === 'ok' && r.category === 'sandbox' && r.source === 'builtin' && r.mutating === 0)).toBe(true)
+          expect(metricRows.filter((r) => r.tool_name === 'get_skill')).toMatchObject([
             { tool_name: 'get_skill', status: 'ok', error_category: null },
           ])
-          expect(metricRows.filter((r) => r.tool_name === 'add_rule')).toEqual([
+          expect(metricRows.filter((r) => r.tool_name === 'add_rule')).toMatchObject([
             { tool_name: 'add_rule', status: 'ok', error_category: null },
           ])
-          const cmdMetrics = metricRows.filter((r) => r.tool_name === 'run_command')
+          const cmdMetrics = metricRows.filter((r) => r.tool_name === 'bash')
           expect(cmdMetrics).toHaveLength(3)
+          expect(cmdMetrics.every((r) => r.category === 'sandbox' && r.source === 'builtin' && r.mutating === 1)).toBe(true)
           expect(cmdMetrics.filter((r) => r.status === 'ok')).toHaveLength(2)
           expect(cmdMetrics.filter((r) => r.status === 'error')).toHaveLength(1)
 
@@ -1970,19 +1999,29 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         (i): i is Extract<(typeof hookDetail.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
       )
       expect(hookTools).toHaveLength(3)
-      expect(hookTools.find((t) => t.name === 'read_file')).toMatchObject({ status: 'done', output: 'hook ok output' })
-      expect(hookTools.find((t) => t.name === 'run_command')).toMatchObject({ status: 'error', output: 'hook command failed' })
+      expect(hookTools.find((t) => t.name === 'read')).toMatchObject({
+        status: 'done',
+        output: 'hook ok output',
+        rawToolName: 'read_file',
+        summary: '/repo/only-hook.ts',
+      })
+      expect(hookTools.find((t) => t.name === 'bash')).toMatchObject({
+        status: 'error',
+        output: 'hook command failed',
+        rawToolName: 'run_command',
+        summary: 'exit 2',
+      })
       expect(hookTools.find((t) => t.name === 'add_rule')).toMatchObject({ status: 'done' })
 
       const db1 = openSqliteConnection(path.join(dir1, 'bots.sqlite'))
       try {
         const rows = db1
-          .prepare('SELECT tool_name, status FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC')
-          .all(hookBot.id) as Array<{ tool_name: string; status: string }>
+          .prepare('SELECT tool_name, category, source, mutating, status FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC')
+          .all(hookBot.id) as Array<{ tool_name: string; category: string; source: string; mutating: number | null; status: string }>
         expect(rows).toEqual([
-          { tool_name: 'read_file', status: 'ok' },
-          { tool_name: 'run_command', status: 'error' },
-          { tool_name: 'add_rule', status: 'ok' },
+          { tool_name: 'read', category: 'sandbox', source: 'builtin', mutating: 0, status: 'ok' },
+          { tool_name: 'bash', category: 'sandbox', source: 'builtin', mutating: 1, status: 'error' },
+          { tool_name: 'add_rule', category: 'retrieval', source: 'custom', mutating: 0, status: 'ok' },
         ])
       } finally {
         db1.close()
@@ -2082,8 +2121,18 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
         (i): i is Extract<(typeof dTurn0.transcript.items)[number], { kind: 'tool' }> => i.kind === 'tool',
       )
       expect(turn0Tools).toHaveLength(3)
-      expect(turn0Tools.find((t) => t.name === 'read_file')).toMatchObject({ status: 'done', output: 'ok file content' })
-      expect(turn0Tools.find((t) => t.name === 'run_command')).toMatchObject({ status: 'error', output: 'Interrupted.' })
+      expect(turn0Tools.find((t) => t.name === 'read')).toMatchObject({
+        status: 'done',
+        output: 'ok file content',
+        rawToolName: 'read_file',
+        summary: '/repo/ok.ts',
+      })
+      expect(turn0Tools.find((t) => t.name === 'bash')).toMatchObject({
+        status: 'error',
+        output: 'Interrupted.',
+        rawToolName: 'run_command',
+        summary: 'sleep 999',
+      })
       expect(turn0Tools.find((t) => t.name === 'message_bot')).toMatchObject({ status: 'done' })
 
       // Verify #180 outgoing-message row persisted and linked tool chip is suppressed!
@@ -2114,8 +2163,8 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       )
       expect(allToolsAfterManual).toHaveLength(5)
       expect(allToolsAfterManual.filter((t) => t.status === 'running')).toHaveLength(0)
-      expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m1.ts'))?.output).toBe('MANUAL_1')
-      expect(allToolsAfterManual.find((t) => t.input?.includes('/repo/m2.ts'))?.output).toBe('MANUAL_2')
+      expect(allToolsAfterManual.find((t) => t.summary === '/repo/m1.ts')?.output).toBe('MANUAL_1')
+      expect(allToolsAfterManual.find((t) => t.summary === '/repo/m2.ts')?.output).toBe('MANUAL_2')
       await svc2.api.detachCliTerminal(senderBot.id)
     })
 
@@ -2220,23 +2269,562 @@ describe('CLI-agent-backed bots (Issue #173)', () => {
       expect(new Set(starts.map((s) => s.id)).size).toBe(2)
       expect(new Set(ends.map((e) => e.id))).toEqual(new Set(starts.map((s) => s.id)))
 
-      const fullRead = toolItems.find((t) => t.input && !t.input.includes('StartLine'))
-      const rangedRead = toolItems.find((t) => t.input && t.input.includes('StartLine'))
-      expect(fullRead).toMatchObject({ status: 'done', output: 'FULL_FOO_TS' })
-      expect(rangedRead).toMatchObject({ status: 'done', output: 'FOO_FROM_LINE_10' })
+      const fullRead = toolItems.find((t) => t.name === 'read' && t.summary === '/repo/foo.ts')
+      const rangedRead = toolItems.find((t) => t.name === 'read' && t.summary === '/repo/foo.ts:10')
+      expect(fullRead).toMatchObject({ status: 'done', output: 'FULL_FOO_TS', rawToolName: 'read_file' })
+      expect(rangedRead).toMatchObject({ status: 'done', output: 'FOO_FROM_LINE_10', rawToolName: 'read_file' })
 
       const rawDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
       try {
         const metrics = rawDb
-          .prepare('SELECT tool_name, status FROM bot_tool_call_metrics WHERE bot_id = ?')
-          .all(bot.id) as Array<{ tool_name: string; status: string }>
+          .prepare('SELECT tool_name, category, source, mutating, status FROM bot_tool_call_metrics WHERE bot_id = ?')
+          .all(bot.id) as Array<{ tool_name: string; category: string; source: string; mutating: number | null; status: string }>
         expect(metrics).toEqual([
-          { tool_name: 'read_file', status: 'ok' },
-          { tool_name: 'read_file', status: 'ok' },
+          { tool_name: 'read', category: 'sandbox', source: 'builtin', mutating: 0, status: 'ok' },
+          { tool_name: 'read', category: 'sandbox', source: 'builtin', mutating: 0, status: 'ok' },
         ])
       } finally {
         rawDb.close()
       }
+    })
+  })
+
+  describe('Antigravity native tool canonicalization & legacy fallback (Issue #197)', () => {
+    it('normalizes all mapped Antigravity native tools and arg keys purely from rawToolName without duplicating keys or altering line bounds (FR-1, TR-1)', () => {
+      const cases: Array<{
+        rawName: string
+        rawArgs: Record<string, unknown>
+        expectedName: string
+        expectedRawToolName?: string
+        expectedInput: Record<string, unknown>
+        expectedSummary: string
+      }> = [
+        {
+          rawName: 'read_file',
+          rawArgs: { Path: '/repo/src/app.ts', StartLine: 120, EndLine: 150, ByteOffset: 0 },
+          expectedName: 'read',
+          expectedRawToolName: 'read_file',
+          expectedInput: { path: '/repo/src/app.ts', startLine: 120, endLine: 150, ByteOffset: 0 },
+          expectedSummary: '/repo/src/app.ts:120-150',
+        },
+        {
+          rawName: 'view_file',
+          rawArgs: { AbsolutePath: '/repo/README.md', StartLine: 10 },
+          expectedName: 'read',
+          expectedRawToolName: 'view_file',
+          expectedInput: { path: '/repo/README.md', startLine: 10 },
+          expectedSummary: '/repo/README.md:10',
+        },
+        {
+          rawName: 'write_file',
+          rawArgs: { Path: '/repo/out.ts', Content: 'export const ok = true\n', Overwrite: true },
+          expectedName: 'write',
+          expectedRawToolName: 'write_file',
+          expectedInput: { path: '/repo/out.ts', content: 'export const ok = true\n', Overwrite: true },
+          expectedSummary: '/repo/out.ts',
+        },
+        {
+          rawName: 'write_to_file',
+          rawArgs: { TargetFile: '/repo/notes.md', Content: '# Notes\n' },
+          expectedName: 'write',
+          expectedRawToolName: 'write_to_file',
+          expectedInput: { path: '/repo/notes.md', content: '# Notes\n' },
+          expectedSummary: '/repo/notes.md',
+        },
+        {
+          rawName: 'edit_file',
+          rawArgs: { Path: '/repo/src/a.ts', Target: 'foo', Replacement: 'bar' },
+          expectedName: 'edit',
+          expectedRawToolName: 'edit_file',
+          expectedInput: { path: '/repo/src/a.ts', Target: 'foo', Replacement: 'bar' },
+          expectedSummary: '/repo/src/a.ts',
+        },
+        {
+          rawName: 'replace_file_content',
+          rawArgs: { TargetFile: '/repo/src/b.ts', StartLine: 5, EndLine: 8 },
+          expectedName: 'edit',
+          expectedRawToolName: 'replace_file_content',
+          expectedInput: { path: '/repo/src/b.ts', StartLine: 5, EndLine: 8 },
+          expectedSummary: '/repo/src/b.ts',
+        },
+        {
+          rawName: 'multi_replace_file_content',
+          rawArgs: { TargetFile: '/repo/src/c.ts', ReplacementChunks: [{ StartLine: 1 }] },
+          expectedName: 'edit',
+          expectedRawToolName: 'multi_replace_file_content',
+          expectedInput: { path: '/repo/src/c.ts', ReplacementChunks: [{ StartLine: 1 }] },
+          expectedSummary: '/repo/src/c.ts',
+        },
+        {
+          rawName: 'run_command',
+          rawArgs: { CommandLine: 'cd /repo && rg foo', toolSummary: 'Search foo', WaitMsBeforeAsync: 5000 },
+          expectedName: 'bash',
+          expectedRawToolName: 'run_command',
+          expectedInput: { command: 'cd /repo && rg foo', toolSummary: 'Search foo', WaitMsBeforeAsync: 5000 },
+          expectedSummary: 'cd /repo && rg foo',
+        },
+        {
+          rawName: 'grep_search',
+          rawArgs: { Query: 'normalizeAntigravity', SearchPath: '/repo/apps', FixedStrings: true },
+          expectedName: 'grep',
+          expectedRawToolName: 'grep_search',
+          expectedInput: { pattern: 'normalizeAntigravity', path: '/repo/apps', FixedStrings: true },
+          expectedSummary: 'normalizeAntigravity in /repo/apps',
+        },
+        {
+          rawName: 'grep',
+          rawArgs: { Pattern: 'TODO', Path: '/repo/src' },
+          expectedName: 'grep',
+          expectedRawToolName: undefined,
+          expectedInput: { pattern: 'TODO', path: '/repo/src' },
+          expectedSummary: 'TODO in /repo/src',
+        },
+        {
+          rawName: 'find_files',
+          rawArgs: { Pattern: '*.unit.ts', SearchDirectory: '/repo/apps/desktop/tests' },
+          expectedName: 'find',
+          expectedRawToolName: 'find_files',
+          expectedInput: { pattern: '*.unit.ts', path: '/repo/apps/desktop/tests' },
+          expectedSummary: '*.unit.ts in /repo/apps/desktop/tests',
+        },
+        {
+          rawName: 'find_by_name',
+          rawArgs: { Pattern: 'bots.ts', Path: '/repo' },
+          expectedName: 'find',
+          expectedRawToolName: 'find_by_name',
+          expectedInput: { pattern: 'bots.ts', path: '/repo' },
+          expectedSummary: 'bots.ts in /repo',
+        },
+        {
+          rawName: 'list_directory',
+          rawArgs: { DirectoryPath: '/repo/docs/specs' },
+          expectedName: 'ls',
+          expectedRawToolName: 'list_directory',
+          expectedInput: { path: '/repo/docs/specs' },
+          expectedSummary: '/repo/docs/specs',
+        },
+        {
+          rawName: 'list_dir',
+          rawArgs: { Path: '/repo/packages' },
+          expectedName: 'ls',
+          expectedRawToolName: 'list_dir',
+          expectedInput: { path: '/repo/packages' },
+          expectedSummary: '/repo/packages',
+        },
+      ]
+
+      // Ensure every entry in ANTIGRAVITY_NATIVE_TOOL_ALIASES is exercised.
+      expect(new Set(cases.map((c) => c.rawName))).toEqual(new Set(Object.keys(ANTIGRAVITY_NATIVE_TOOL_ALIASES)))
+
+      for (const tc of cases) {
+        const res = normalizeAntigravityToolCall(tc.rawName, tc.rawArgs)
+        expect(res.toolName).toBe(tc.expectedName)
+        expect(res.rawToolName).toBe(tc.expectedRawToolName)
+        expect(res.isOpengitMcpTool).toBe(false)
+        expect(res.input).toEqual(tc.expectedInput)
+        // Original rawInput preserves original PascalCase key casing without mutation.
+        expect(res.rawInput).toEqual(tc.rawArgs)
+        expect(toolSummary(res.toolName, res.input)).toBe(tc.expectedSummary)
+        expect(toolInput(res.toolName, res.input, tc.expectedSummary)).toBeUndefined()
+
+        // Empty-args aliasing works purely from rawToolName (used by tool_result fallback).
+        const emptyRes = normalizeAntigravityToolCall(tc.rawName, {})
+        expect(emptyRes.toolName).toBe(tc.expectedName)
+        expect(emptyRes.rawToolName).toBe(tc.expectedRawToolName)
+        expect(emptyRes.isOpengitMcpTool).toBe(false)
+        expect(emptyRes.input).toEqual({})
+      }
+
+      // Canonical key wins over alias when both are present, and aliased key is NOT duplicated.
+      const dedup = normalizeAntigravityNativeToolCall('read_file', {
+        path: '/canonical.ts',
+        Path: '/alias.ts',
+        AbsolutePath: '/alias2.ts',
+      })
+      expect(dedup.input).toEqual({ path: '/canonical.ts' })
+      expect(Object.keys(dedup.input as Record<string, unknown>)).toEqual(['path'])
+
+      // Unknown / non-filesystem Antigravity native tools pass through untouched with isOpengitMcpTool = false.
+      const unknown = normalizeAntigravityToolCall('ask_question', { questions: [{ question: 'Proceed?' }] })
+      expect(unknown).toEqual({
+        toolName: 'ask_question',
+        input: { questions: [{ question: 'Proceed?' }] },
+        isOpengitMcpTool: false,
+      })
+
+      // Opengit MCP tools keep unchanged normalization and isOpengitMcpTool = true.
+      const mcp = normalizeAntigravityToolCall('call_mcp_tool', {
+        ServerName: 'opengit-bot_tools',
+        ToolName: 'list_repositories',
+        Arguments: { query: 'opengit' },
+      })
+      expect(mcp).toEqual({
+        toolName: 'list_repositories',
+        input: { query: 'opengit' },
+        isOpengitMcpTool: true,
+      })
+
+      // Section label maps canonical bash and legacy run_command to Command.
+      expect(toolCallSectionLabel('bash')).toBe('Command')
+      expect(toolCallSectionLabel('run_command')).toBe('Command')
+      expect(toolCallSectionLabel('read')).toBe('Input')
+      expect(toolCallSectionLabel('read_file')).toBe('Input')
+    })
+
+    it('preserves full raw provider args with original key casing, redacts update_bot avatarImagePath, strips rawArgs on transport, and leaves historical metrics untouched (FR-1, FR-2, FR-3)', async () => {
+      const dir = await makeTempDir('opengit-197-full-args-')
+      const binDir = await makeTempDir('opengit-197-full-args-bin-')
+      const fakeCli = await createFakeInteractiveAntigravityBin(binDir)
+      const emittedEvents: AgentChatEvent[] = []
+
+      const svc = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => dir,
+        toolCatalog: new BotToolRegistry(),
+        antigravityCliBin: fakeCli.binPath,
+        cliBotTimings: { readyFallbackMs: 800, readyAfterOutputMs: 120, activeSyncPollMs: 30, submitDelayMs: 25 },
+        initialBotsSettings: {
+          resumeCompactIdleMs: 60 * 60 * 1_000,
+          resumeCompactMinTokens: 100_000,
+          proactiveIdleCompact: false,
+          recordAiExchanges: false,
+          recordAiMetrics: true,
+        },
+        emitEvent: (channel, payload) => {
+          if (channel === 'bots:event') {
+            emittedEvents.push((payload as AppEvents['bots:event']).event)
+          }
+        },
+      })
+      closeables.push(() => svc.shutdown())
+
+      const bot = await svc.api.create({
+        name: 'Canonical Native Bot',
+        about: 'Tests canonicalization, rawArgs, redaction, and metrics.',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      // Seed a historical pre-rollout metric row to verify rollout cutover never rewrites historical rows.
+      const seedDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+      try {
+        const histAt = Date.now() - 60_000
+        seedDb
+          .prepare(
+            `INSERT INTO bot_tool_call_metrics (
+              call_id, exchange_id, turn_id, trace_id, bot_id, bot_name,
+              tool_name, category, source, mutating, status, error_category,
+              duration_ms, created_at, completed_at
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          )
+          .run(
+            'hist-call-1',
+            'hist-turn-1',
+            'hist-trace-1',
+            bot.id,
+            bot.name,
+            'read_file',
+            'unknown',
+            'unknown',
+            null,
+            'ok',
+            15,
+            histAt,
+            histAt + 15,
+          )
+      } finally {
+        seedDb.close()
+      }
+
+      await fakeCli.setScript({
+        conversationId: 'agy-197-full-args-conv',
+        useHookRelay: true,
+        turns: [
+          {
+            omitTranscriptToolIds: true,
+            toolSteps: [
+              {
+                hookBeforeTranscript: true,
+                nativeCalls: [
+                  {
+                    name: 'read_file',
+                    args: { Path: '/repo/src/main.ts', StartLine: 120, EndLine: 165 },
+                    hookCallId: 'call_197_read',
+                    output: 'lines 120..165',
+                  },
+                  {
+                    name: 'run_command',
+                    args: { CommandLine: 'git status --short', toolSummary: 'Check git status', WaitMsBeforeAsync: 5000 },
+                    hookCallId: 'call_197_bash',
+                    output: 'M apps/desktop/src/main/cliBotBackend.ts',
+                  },
+                  {
+                    name: 'grep_search',
+                    args: { Query: 'toolSummary', SearchPath: '/repo/apps' },
+                    hookCallId: 'call_197_grep',
+                    output: 'agentChat.ts:1388',
+                  },
+                ],
+                mcpCalls: [
+                  {
+                    name: 'update_bot',
+                    args: { name: 'Canonical Native Bot Renamed', avatarImagePath: '/Users/secret/private-avatar.png' },
+                    hookCallId: 'call_197_update_bot',
+                  },
+                ],
+              },
+            ],
+            response: 'Normalized native tools and redacted update_bot.',
+          },
+        ],
+      })
+
+      await svc.api.prompt(bot.id, 'Inspect main.ts, check git status, search toolSummary, and update profile.')
+      await vi.waitFor(
+        async () => {
+          const d = await svc.api.open(bot.id)
+          expect(d.bot.busy).toBe(false)
+          expect(d.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Normalized native tools'))).toBe(
+            true,
+          )
+        },
+        { timeout: 10_000 },
+      )
+
+      // Live tool_start events MUST strip rawArgs and carry canonical names + friendly summaries.
+      const toolStarts = emittedEvents.filter(
+        (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start',
+      )
+      expect(toolStarts).toHaveLength(4)
+      expect(toolStarts.every((e) => e.rawArgs === undefined && e.hasRawArgs === true)).toBe(true)
+
+      const detail = await svc.api.open(bot.id)
+      const toolItems = detail.transcript.items.filter(
+        (i): i is Extract<AgentTranscriptItem, { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(toolItems).toHaveLength(4)
+
+      const readItem = toolItems.find((t) => t.name === 'read')!
+      expect(readItem).toMatchObject({
+        name: 'read',
+        rawToolName: 'read_file',
+        summary: '/repo/src/main.ts:120-165',
+        hasRawArgs: true,
+        inputTruncated: true,
+      })
+      expect(readItem.input).toBeUndefined()
+      expect(readItem.rawArgs).toBeUndefined()
+
+      // On-demand getToolOutput returns full raw provider JSON with original PascalCase keys!
+      const readDetail = await svc.api.getToolOutput(bot.id, Number(readItem.messageId))
+      expect(readDetail).not.toBeNull()
+      expect(readDetail?.hasRawArgs).toBe(true)
+      expect(readDetail?.rawToolName).toBe('read_file')
+      expect(JSON.parse(readDetail!.rawArgs!)).toEqual({
+        Path: '/repo/src/main.ts',
+        StartLine: 120,
+        EndLine: 165,
+      })
+
+      const bashItem = toolItems.find((t) => t.name === 'bash')!
+      expect(bashItem).toMatchObject({
+        name: 'bash',
+        rawToolName: 'run_command',
+        summary: 'git status --short',
+        hasRawArgs: true,
+      })
+      expect(bashItem.input).toBeUndefined()
+      const bashDetail = await svc.api.getToolOutput(bot.id, Number(bashItem.messageId))
+      expect(JSON.parse(bashDetail!.rawArgs!)).toEqual({
+        CommandLine: 'git status --short',
+        toolSummary: 'Check git status',
+        WaitMsBeforeAsync: 5000,
+      })
+
+      const grepItem = toolItems.find((t) => t.name === 'grep')!
+      expect(grepItem).toMatchObject({
+        name: 'grep',
+        rawToolName: 'grep_search',
+        summary: 'toolSummary in /repo/apps',
+      })
+
+      // update_bot avatarImagePath MUST be redacted in summary, input, AND rawArgs!
+      const updateItem = toolItems.find((t) => t.name === 'update_bot')!
+      expect(updateItem.summary).not.toContain('private-avatar.png')
+      expect(updateItem.input ?? '').not.toContain('private-avatar.png')
+      const updateDetail = await svc.api.getToolOutput(bot.id, Number(updateItem.messageId))
+      expect(updateDetail?.rawArgs).toContain('(uploaded image)')
+      expect(updateDetail?.rawArgs).not.toContain('private-avatar.png')
+
+      // Historical pre-rollout row stays untouched alongside new canonical rows!
+      const verifyDb = openSqliteConnection(path.join(dir, 'bots.sqlite'))
+      try {
+        const rows = verifyDb
+          .prepare('SELECT call_id, tool_name, category, source, mutating FROM bot_tool_call_metrics WHERE bot_id = ? ORDER BY created_at ASC')
+          .all(bot.id) as Array<{ call_id: string; tool_name: string; category: string; source: string; mutating: number | null }>
+        expect(rows.find((r) => r.call_id === 'hist-call-1')).toEqual({
+          call_id: 'hist-call-1',
+          tool_name: 'read_file',
+          category: 'unknown',
+          source: 'unknown',
+          mutating: null,
+        })
+        expect(rows.find((r) => r.tool_name === 'read')).toMatchObject({ category: 'sandbox', source: 'builtin', mutating: 0 })
+        expect(rows.find((r) => r.tool_name === 'bash')).toMatchObject({ category: 'sandbox', source: 'builtin', mutating: 1 })
+        expect(rows.find((r) => r.tool_name === 'grep')).toMatchObject({ category: 'sandbox', source: 'builtin', mutating: 0 })
+      } finally {
+        verifyDb.close()
+      }
+    })
+
+    it('normalizes legacy persisted Antigravity tool rows on read before compaction without rewriting SQLite, including truncated JSON fallback (FR-4, TR-3)', async () => {
+      const dir = await makeTempDir('opengit-197-legacy-')
+      const svc = createBotsApi({
+        backend: createFakePiBackend().backend,
+        dataDir: () => dir,
+        toolCatalog: new BotToolRegistry(),
+        emitEvent: () => undefined,
+      })
+      closeables.push(() => svc.shutdown())
+
+      const bot = await svc.api.create({
+        name: 'Legacy Transcript Bot',
+        about: 'Has pre-197 raw Antigravity rows.',
+        backend: 'cli-agent',
+        harnessId: 'antigravity',
+      })
+
+      const dbPath = path.join(dir, 'bots.sqlite')
+      const db = openBotsDb(dbPath)
+      closeables.push(() => db.close())
+
+      const longBody = 'A'.repeat(1_200)
+      const legacyValidInputTruncatedSummary: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'legacy-1',
+        name: 'write_file',
+        // Summary truncated at 200 chars BEFORE "Path" even appears!
+        summary: `{"Content":"${'A'.repeat(185)}`,
+        // Full 1,200+ char input in SQLite is valid JSON, >600 chars so transport compaction would truncate it if not projected first!
+        input: JSON.stringify({ Content: longBody, Path: '/Users/me/project/src/generated.ts' }, null, 2),
+        status: 'done',
+        output: 'Wrote file',
+      }
+      const legacyBothTruncatedWithPath: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'legacy-2',
+        name: 'read_file',
+        summary: '{"Path":"/Users/me/repo/src/cliBotBackend.ts","StartLine":120,"EndLine":150,"Note":"' + 'x'.repeat(130),
+        input: '{\n  "Path": "/Users/me/repo/src/cliBotBackend.ts",\n  "StartLine": 120,\n  "EndLine": 150,\n  "Note": "' + 'x'.repeat(800),
+        status: 'done',
+        output: 'file lines',
+      }
+      const legacyTruncatedCommandLine: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'legacy-3',
+        name: 'run_command',
+        summary: '{"CommandLine":"cd /Users/me/repo && rg -n \\"normalizeAntigravity\\" apps/desktop/src/main/cliBotBackend.ts && echo ' + 'z'.repeat(100),
+        input: '{\n  "CommandLine": "cd /Users/me/repo && rg -n \\"normalizeAntigravity\\" apps/desktop/src/main/cliBotBackend.ts && echo ' + 'z'.repeat(700),
+        status: 'done',
+        output: 'matches',
+      }
+      const legacyUnextractableTruncated: AgentTranscriptItem = {
+        kind: 'tool',
+        id: 'legacy-4',
+        name: 'write_file',
+        summary: '{"Content":"{\\"Path\\":\\"/spoofed.ts\\"} ' + 'B'.repeat(170),
+        input: '{\n  "Content": "{\\"Path\\":\\"/spoofed.ts\\"} ' + 'B'.repeat(700),
+        status: 'done',
+        output: 'ok',
+      }
+
+      const rowId1 = db.insertMessage(bot.id, legacyValidInputTruncatedSummary, 1_000)
+      const rowId2 = db.insertMessage(bot.id, legacyBothTruncatedWithPath, 2_000)
+      const rowId3 = db.insertMessage(bot.id, legacyTruncatedCommandLine, 3_000)
+      const rowId4 = db.insertMessage(bot.id, legacyUnextractableTruncated, 4_000)
+
+      // Snapshot raw SQLite payloads before reading.
+      const rawConn = openSqliteConnection(dbPath)
+      const rawPayloadsBefore = rawConn
+        .prepare('SELECT id, tool_name, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC')
+        .all(bot.id) as Array<{ id: number; tool_name: string; payload: string }>
+
+      // Open via bots API (hydrates and then runs compactTranscriptItemsForPayload).
+      const opened = await svc.api.open(bot.id)
+      const tools = opened.transcript.items.filter(
+        (i): i is Extract<AgentTranscriptItem, { kind: 'tool' }> => i.kind === 'tool',
+      )
+      expect(tools).toHaveLength(4)
+
+      // 1. Pre-compaction hydration extracted Path from valid 1,200-char input even though 200-char summary & compacted 600-char input omitted Path!
+      expect(tools[0]).toMatchObject({
+        id: 'legacy-1',
+        name: 'write',
+        rawToolName: 'write_file',
+        summary: '/Users/me/project/src/generated.ts',
+        inputTruncated: true,
+      })
+      expect(tools[0].hasRawArgs).toBeUndefined()
+
+      // 2. Truncated invalid JSON in both summary & input still extracts Path + line bounds safely.
+      expect(tools[1]).toMatchObject({
+        id: 'legacy-2',
+        name: 'read',
+        rawToolName: 'read_file',
+        summary: '/Users/me/repo/src/cliBotBackend.ts:120-150',
+      })
+      expect(tools[1].hasRawArgs).toBeUndefined()
+
+      // 3. Truncated CommandLine extracts readable command with escapes unescaped & single ellipsis.
+      expect(tools[2]).toMatchObject({
+        id: 'legacy-3',
+        name: 'bash',
+        rawToolName: 'run_command',
+      })
+      expect(tools[2].summary).toContain('cd /Users/me/repo && rg -n "normalizeAntigravity"')
+      expect(tools[2].summary.startsWith('{')).toBe(false)
+      expect(tools[2].summary.endsWith('…')).toBe(true)
+      expect(tools[2].summary.endsWith('……')).toBe(false)
+
+      // 4. Unextractable truncated JSON with spoofed inner "Path" does NOT spoof and renders safe fallback summary.
+      expect(tools[3]).toMatchObject({
+        id: 'legacy-4',
+        name: 'write',
+        rawToolName: 'write_file',
+        summary: LEGACY_ANTIGRAVITY_TRUNCATED_SUMMARY,
+      })
+      expect(tools[3].summary).not.toContain('/spoofed.ts')
+
+      // Verify getToolOutput keeps legacy hasRawArgs=false accurate and returns full stored legacy input.
+      const legacyDetail1 = await svc.api.getToolOutput(bot.id, rowId1)
+      expect(legacyDetail1?.hasRawArgs).toBe(false)
+      expect(legacyDetail1?.rawArgs).toBeUndefined()
+      expect(legacyDetail1?.input).toContain('/Users/me/project/src/generated.ts')
+
+      // Verify ZERO SQLite rows were rewritten or backfilled!
+      const rawPayloadsAfter = rawConn
+        .prepare('SELECT id, tool_name, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC')
+        .all(bot.id) as Array<{ id: number; tool_name: string; payload: string }>
+      expect(rawPayloadsAfter).toEqual(rawPayloadsBefore)
+      expect(rawPayloadsAfter.map((r) => [r.id, r.tool_name])).toEqual([
+        [rowId1, 'write_file'],
+        [rowId2, 'read_file'],
+        [rowId3, 'run_command'],
+        [rowId4, 'write_file'],
+      ])
+      rawConn.close()
+
+      // Verify direct extractor + display fallback handles already-compacted rows identically and is idempotent.
+      expect(extractLegacyAntigravityArgsFromJson('read', '{"Path":"/a.ts","StartLine":5,"EndLine":9,"Rest":"cut')).toEqual({
+        path: '/a.ts',
+        startLine: 5,
+        endLine: 9,
+      })
+      const projectedOnce = projectLegacyAntigravityToolItem(legacyBothTruncatedWithPath)
+      expect(projectedOnce.name).toBe('read')
+      expect(projectedOnce.summary).toBe('/Users/me/repo/src/cliBotBackend.ts:120-150')
+      expect(projectLegacyAntigravityToolItem(projectedOnce)).toBe(projectedOnce)
+      expect(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE).toContain('Raw tool arguments were not captured')
     })
   })
 })

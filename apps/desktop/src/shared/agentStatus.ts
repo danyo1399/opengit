@@ -53,6 +53,8 @@ export function agentStatusArgs(
   }
 }
 
+import { ANTIGRAVITY_NATIVE_TOOL_ALIASES, type CanonicalAntigravityNativeToolName } from './antigravityTools'
+
 /** The first line of `text`, cut to a length a row can hold. */
 const brief = (text: unknown, max = 100): string => (typeof text === 'string' ? text.trim().split('\n')[0].slice(0, max) : '')
 
@@ -61,16 +63,21 @@ const fileName = (value: unknown): string => (typeof value === 'string' ? (value
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' ? (value as Record<string, unknown>) : {})
 
+const STATUS_LABEL_BY_CANONICAL_TOOL: Partial<Record<CanonicalAntigravityNativeToolName, string>> = {
+  read: 'Read',
+  write: 'Write',
+  edit: 'Edit',
+  bash: 'Bash',
+}
+
 /** Other agents' tools by the names Claude Code gives the like: Antigravity CLI's, and GitHub Copilot's. */
 const TOOL_NAMES: Record<string, string> = {
-  write_file: 'Write',
-  write_to_file: 'Write',
-  edit_file: 'Edit',
-  replace_file_content: 'Edit',
-  multi_replace_file_content: 'Edit',
-  read_file: 'Read',
-  view_file: 'Read',
-  run_command: 'Bash',
+  ...Object.fromEntries(
+    Object.entries(ANTIGRAVITY_NATIVE_TOOL_ALIASES).flatMap(([rawName, canonical]) => {
+      const label = STATUS_LABEL_BY_CANONICAL_TOOL[canonical]
+      return label ? [[rawName, label]] : []
+    }),
+  ),
   bash: 'Bash',
   powershell: 'PowerShell',
   edit: 'Edit',

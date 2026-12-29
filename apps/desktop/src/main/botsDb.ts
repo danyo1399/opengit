@@ -30,6 +30,7 @@ import {
   type OutgoingBotMessageTargetRole,
   type OutgoingBotMessageToolName,
 } from '../shared/agentChat'
+import { projectLegacyAntigravityToolItem } from '../shared/antigravityTools'
 import {
   BOT_AI_EXCHANGE_MAX_AGE_MS,
   BOT_AI_EXCHANGE_MAX_PER_BOT,
@@ -1042,6 +1043,7 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       id: typeof obj.id === 'string' ? obj.id : String(row.id),
       messageId: String(row.id),
       name: typeof obj.name === 'string' ? obj.name : 'tool',
+      ...(typeof obj.rawToolName === 'string' && obj.rawToolName.trim() ? { rawToolName: obj.rawToolName.trim() } : {}),
       summary: typeof obj.summary === 'string' ? obj.summary : '',
       ...(typeof obj.input === 'string' ? { input: obj.input } : {}),
       ...(typeof obj.rawArgs === 'string' ? { rawArgs: obj.rawArgs, hasRawArgs: true } : obj.hasRawArgs === true ? { hasRawArgs: true } : {}),
@@ -6353,7 +6355,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           const parsed = parsePersistedItem(row)
           if (!parsed) continue
           rowIds.set(items.length, row.id)
-          items.push(parsed)
+          items.push(parsed.kind === 'tool' ? projectLegacyAntigravityToolItem(parsed) : parsed)
         }
         const sanitized = sanitizePersistedTranscript({ items, busy: false })
         let finalItems: AgentTranscriptItem[] | null = null
@@ -6459,7 +6461,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         const parsed = parsePersistedItem(row)
         if (!parsed) continue
         rowIds.set(items.length, row.id)
-        items.push(parsed)
+        items.push(parsed.kind === 'tool' ? projectLegacyAntigravityToolItem(parsed) : parsed)
       }
       const sanitized = sanitizePersistedTranscript({ items, busy: false })
       let finalItems: AgentTranscriptItem[] | null = null

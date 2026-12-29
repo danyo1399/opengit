@@ -468,31 +468,72 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--done').count()).toBe(3)
     expect(await page.locator('[data-testid="bot-tool"].og-chat__tool--error').count()).toBe(1)
 
-    // Expand every tool row and confirm expected outputs attached to the exact right rows.
+    // Issue #197: verify canonical names (read, bash) and friendly summaries (zero raw JSON headers).
+    const toolNames = await page.locator('[data-testid="bot-tool"] .og-chat__tool-name').allTextContents()
+    expect(toolNames.filter((n) => n === 'read')).toHaveLength(2)
+    expect(toolNames.filter((n) => n === 'bash')).toHaveLength(1)
+    expect(toolNames.filter((n) => n === 'add_rule')).toHaveLength(1)
+    expect(toolNames).not.toContain('read_file')
+    expect(toolNames).not.toContain('run_command')
+
+    const toolSummaries = await page.getByTestId('bot-tool-summary').allTextContents()
+    expect(toolSummaries).toContain('/repo/alpha.ts')
+    expect(toolSummaries).toContain('/repo/beta.ts')
+    expect(toolSummaries).toContain('false')
+    expect(toolSummaries.every((s) => !s.trim().startsWith('{'))).toBe(true)
+
+    // Expand every tool row and confirm expected outputs, Command section label on bash, and raw provider args.
     const toolCount = await page.getByTestId('bot-tool').count()
     for (let i = 0; i < toolCount; i++) {
       await page.getByTestId('bot-tool').nth(i).locator('.og-chat__tool-head').click()
     }
+    const bashCard = page.locator('[data-testid="bot-tool"]', { hasText: 'bash' }).first()
+    await expect.poll(() => bashCard.locator('.og-chat__tool-section-label').first().textContent()).toContain('Command')
+    await expect.poll(() => bashCard.getByTestId('bot-tool-call').textContent()).toContain('"CommandLine": "false"')
+
     const renderedOutputs = await page.getByTestId('bot-tool-output').allTextContents()
     expect(renderedOutputs.some((text) => text.includes('ALPHA_CONTENT_191'))).toBe(true)
     expect(renderedOutputs.some((text) => text.includes('BETA_CONTENT_191'))).toBe(true)
     expect(renderedOutputs.some((text) => text.includes('EXIT_1_ERROR_191'))).toBe(true)
 
-    // Verify tool metrics dashboard reports exactly 4 tool calls (no duplicate/bogus entries).
+    // Verify tool metrics dashboard reports exactly 4 tool calls with canonical names & sandbox/builtin classification.
     const toolsMetrics = await page.evaluate(async (id: string) => {
       const nowMs = Date.now()
       const res = (await window.opengit.invoke('bots.getToolsMetricsDashboard', [
         { from: nowMs - 86_400_000, to: nowMs + 60_000, botIds: [id] },
       ])) as {
         ok: boolean
-        value: { kpis: { totalCalls: number }; tools: Array<{ toolName: string; calls: number; okCount: number; errorCount: number }> }
+        value: {
+          kpis: { totalCalls: number }
+          tools: Array<{
+            toolName: string
+            category: string
+            source: string
+            calls: number
+            okCount: number
+            errorCount: number
+          }>
+        }
       }
       return res.value
     }, botId)
     expect(toolsMetrics.kpis.totalCalls).toBe(4)
-    expect(toolsMetrics.tools.find((t) => t.toolName === 'read_file')).toMatchObject({ calls: 2, okCount: 2, errorCount: 0 })
-    expect(toolsMetrics.tools.find((t) => t.toolName === 'run_command')).toMatchObject({ calls: 1, okCount: 0, errorCount: 1 })
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'read')).toMatchObject({
+      category: 'sandbox',
+      source: 'builtin',
+      calls: 2,
+      okCount: 2,
+      errorCount: 0,
+    })
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'bash')).toMatchObject({
+      category: 'sandbox',
+      source: 'builtin',
+      calls: 1,
+      okCount: 0,
+      errorCount: 1,
+    })
     expect(toolsMetrics.tools.find((t) => t.toolName === 'add_rule')).toMatchObject({ calls: 1, okCount: 1, errorCount: 0 })
+    expect(toolsMetrics.tools.find((t) => t.toolName === 'read_file' || t.toolName === 'run_command')).toBeUndefined()
   })
 
   test('Desktop E2E: parent Pi bot creates Antigravity CLI sub-bot, sends video attachment via message_bot, receives respond_to_message over MCP, and continues same CLI conversation on follow-up', async () => {
@@ -823,6 +864,14 @@ describe('CLI-agent-backed bots E2E (Issue #173)', () => {
     expect(await page.locator('[data-testid="bot-tool"].rw-tool--running').count()).toBe(0)
     expect(await page.locator('[data-testid="bot-tool"] .rw-spin').count()).toBe(0)
     expect(await page.locator('[data-testid="bot-tool"].rw-tool--done').count()).toBe(3)
+    // Issue #197: Remote Web displays canonical names & friendly summaries (zero raw JSON headers).
+    const rwToolNames = await page.locator('[data-testid="bot-tool"] .rw-tool__name').allTextContents()
+    expect(rwToolNames.filter((n) => n === 'read')).toHaveLength(2)
+    expect(rwToolNames).not.toContain('read_file')
+    const rwToolSummaries = await page.locator('[data-testid="bot-tool"] .rw-tool__summary').allTextContents()
+    expect(rwToolSummaries).toContain('/repo/rw-1.ts')
+    expect(rwToolSummaries).toContain('/repo/rw-2.ts')
+    expect(rwToolSummaries.every((s) => !s.trim().startsWith('{'))).toBe(true)
 
     // Open Edit Bot dialog: backend fixed, update CLI model/effort, send follow-up -> resumes same conversation!
     await page.getByTestId('bot-cli-configure').click()

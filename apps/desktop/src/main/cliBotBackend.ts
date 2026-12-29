@@ -35,9 +35,9 @@ import {
   findAgentById,
   redactCliBotLaunchCommand,
 } from '../shared/agents'
+import { normalizeAntigravityNativeToolCall } from '../shared/antigravityTools'
 import {
   ANTIGRAVITY_CLI_REASONING_EFFORTS,
-  BOT_TOOL_INPUT_PREVIEW_CHARS,
   cliBotHarnessDisplayName,
   type BotCliHarnessId,
   type BotCliHarnessInfo,
@@ -184,7 +184,9 @@ export interface CliBotParsedStreamEvent {
   text?: string
   toolCallId?: string
   toolName?: string
+  rawToolName?: string
   toolInput?: unknown
+  rawToolInput?: unknown
   toolOutput?: string
   isOpengitMcpTool?: boolean
   durationMs?: number
@@ -207,7 +209,9 @@ export interface CliBotHookEvent {
   invocationNum?: number
   toolCallId?: string
   toolName?: string
+  rawToolName?: string
   toolInput?: unknown
+  rawToolInput?: unknown
   isOpengitMcpTool?: boolean
   toolOutput?: string
   toolError?: string
@@ -373,14 +377,26 @@ function areToolInputsCompatible(rawA: unknown, rawB: unknown): boolean {
 }
 
 /**
- * Normalize an Antigravity `call_mcp_tool` step or `mcp:<server>/<tool>` transcript tool name
- * so opengit bot tools surface under their canonical tool name (e.g. `respond_to_message`)
- * with unwrapped `Arguments`, and other MCP tools surface as `<ServerName>/<ToolName>`.
+ * Normalize an Antigravity tool call across MCP (`call_mcp_tool` / `mcp:<server>/<tool>`)
+ * and native Antigravity tools (`read_file`, `run_command`, `write_file`, etc.):
+ * - Opengit MCP tools surface under their canonical tool name with unwrapped `Arguments`.
+ * - External MCP tools surface as `<ServerName>/<ToolName>`.
+ * - Native Antigravity file/shell/search tools map purely from `rawToolName` to canonical
+ *   bot tool names (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) with aliased
+ *   arg keys replaced in place, `isOpengitMcpTool: false`, `rawToolName` retained when
+ *   different, and original unaliased `rawInput` preserved for full raw-args persistence.
+ * - Unknown / non-filesystem native tools pass through untouched.
  */
 export function normalizeAntigravityToolCall(
   rawToolName: string,
   rawParameters: unknown,
-): { toolName: string; input: unknown; isOpengitMcpTool: boolean } {
+): {
+  toolName: string
+  rawToolName?: string
+  input: unknown
+  rawInput?: unknown
+  isOpengitMcpTool: boolean
+} {
   const parsedParameters = parseMaybeJsonValue(rawParameters)
   const params = asRecord(parsedParameters)
   if (rawToolName === 'call_mcp_tool' && params) {
@@ -424,7 +440,14 @@ export function normalizeAntigravityToolCall(
     }
     return { toolName: rest || 'tool', input: parsedParameters ?? {}, isOpengitMcpTool: true }
   }
-  return { toolName: rawToolName || 'tool', input: parsedParameters ?? {}, isOpengitMcpTool: false }
+  const native = normalizeAntigravityNativeToolCall(rawToolName, parsedParameters)
+  return {
+    toolName: native.toolName || 'tool',
+    ...(native.rawToolName ? { rawToolName: native.rawToolName } : {}),
+    input: native.input ?? {},
+    ...(native.matchedAlias ? { rawInput: native.rawInput ?? {} } : {}),
+    isOpengitMcpTool: false,
+  }
 }
 
 /**
@@ -641,7 +664,9 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
 
   let toolCallId: string | undefined
   let toolName: string | undefined
+  let rawToolName: string | undefined
   let toolInput: unknown
+  let rawToolInput: unknown
   let isOpengitMcpTool: boolean | undefined
   const toolCall = asRecord(obj.toolCall)
   if (toolCall) {
@@ -657,7 +682,9 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
     const rawArgs = toolCall.args ?? toolCall.arguments ?? toolCall.input ?? {}
     const normalized = normalizeAntigravityToolCall(rawName, rawArgs)
     toolName = normalized.toolName
+    rawToolName = normalized.rawToolName
     toolInput = normalized.input
+    rawToolInput = normalized.rawInput
     isOpengitMcpTool = normalized.isOpengitMcpTool
   }
 
@@ -706,7 +733,9 @@ export function parseAntigravityBotHookLine(line: string): CliBotHookEvent | nul
     ...(invocationNum !== undefined ? { invocationNum } : {}),
     ...(toolCallId ? { toolCallId } : {}),
     ...(toolName ? { toolName } : {}),
+    ...(rawToolName ? { rawToolName } : {}),
     ...(toolInput !== undefined ? { toolInput } : {}),
+    ...(rawToolInput !== undefined ? { rawToolInput } : {}),
     ...(isOpengitMcpTool !== undefined ? { isOpengitMcpTool } : {}),
     ...(toolOutput !== undefined ? { toolOutput } : {}),
     ...(eventName === 'PostToolUse' && error ? { toolError: error } : {}),
@@ -968,7 +997,9 @@ export function createAntigravityCliBotAdapter(
                 type: 'tool_start',
                 toolCallId,
                 toolName: normalized.toolName,
+                ...(normalized.rawToolName ? { rawToolName: normalized.rawToolName } : {}),
                 toolInput: normalized.input,
+                ...(normalized.rawInput !== undefined ? { rawToolInput: normalized.rawInput } : {}),
                 ...(normalized.isOpengitMcpTool ? { isOpengitMcpTool: true } : {}),
               })
             }
@@ -979,7 +1010,9 @@ export function createAntigravityCliBotAdapter(
                 type: 'tool_start',
                 toolCallId,
                 toolName: normalized.toolName,
+                ...(normalized.rawToolName ? { rawToolName: normalized.rawToolName } : {}),
                 toolInput: normalized.input,
+                ...(normalized.rawInput !== undefined ? { rawToolInput: normalized.rawInput } : {}),
                 ...(isOpengitMcpTool ? { isOpengitMcpTool: true } : {}),
               })
             } else if (stepIndex >= 0) {
@@ -1311,7 +1344,9 @@ export async function createCliBotSessionHandle(
   interface TrackedToolCall {
     rowId: string
     name: string
+    rawToolName?: string
     input: unknown
+    rawInput: unknown
     canonicalArgs: string
     hookCallId: string | null
     hookCallIdSynthetic: boolean
@@ -1708,7 +1743,9 @@ export async function createCliBotSessionHandle(
   function startTrackedTool(params: {
     rowId: string
     name: string
+    rawToolName?: string
     input: unknown
+    rawInput: unknown
     canonicalArgs: string
     hookCallId: string | null
     hookCallIdSynthetic: boolean
@@ -1722,7 +1759,9 @@ export async function createCliBotSessionHandle(
     const tracked: TrackedToolCall = {
       rowId: params.rowId,
       name: params.name,
+      ...(params.rawToolName ? { rawToolName: params.rawToolName } : {}),
       input: params.input,
+      rawInput: params.rawInput,
       canonicalArgs: params.canonicalArgs,
       hookCallId: params.hookCallId,
       hookCallIdSynthetic: params.hookCallIdSynthetic,
@@ -1750,18 +1789,13 @@ export async function createCliBotSessionHandle(
     const summary =
       options.registry.summarizeTool(tracked.name, tracked.input) ||
       toolSummary(tracked.name, tracked.input)
-    const raw = serializeToolRawArgs(tracked.name, tracked.input)
-    const displayInput =
-      toolInput(tracked.name, tracked.input, summary) ??
-      (raw
-        ? raw.text.length > BOT_TOOL_INPUT_PREVIEW_CHARS
-          ? `${raw.text.slice(0, BOT_TOOL_INPUT_PREVIEW_CHARS - 1).trimEnd()}…`
-          : raw.text
-        : undefined)
+    const displayInput = toolInput(tracked.name, tracked.input, summary)
+    const raw = serializeToolRawArgs(tracked.name, tracked.rawInput)
     emitEvent({
       type: 'tool_start',
       id: tracked.rowId,
       name: tracked.name,
+      ...(tracked.rawToolName ? { rawToolName: tracked.rawToolName } : {}),
       summary,
       ...(displayInput !== undefined ? { input: displayInput } : {}),
       ...(raw
@@ -1907,7 +1941,9 @@ export async function createCliBotSessionHandle(
       startTrackedTool({
         rowId: transcriptCallId,
         name: normalized.toolName,
+        ...(normalized.rawToolName ? { rawToolName: normalized.rawToolName } : {}),
         input: normalized.input,
+        rawInput: normalized.rawInput !== undefined ? normalized.rawInput : normalized.input,
         canonicalArgs,
         hookCallId: null,
         hookCallIdSynthetic: false,
@@ -2314,7 +2350,9 @@ export async function createCliBotSessionHandle(
       startTrackedTool({
         rowId: hookCallId,
         name: ev.toolName,
+        ...(ev.rawToolName ? { rawToolName: ev.rawToolName } : {}),
         input: ev.toolInput,
+        rawInput: ev.rawToolInput !== undefined ? ev.rawToolInput : ev.toolInput,
         canonicalArgs,
         hookCallId,
         hookCallIdSynthetic,

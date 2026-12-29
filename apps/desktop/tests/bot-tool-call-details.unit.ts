@@ -1406,20 +1406,21 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
         e.type === 'tool_start' && e.id === 'cli-write-fallback-1',
     )!
     expect(writeFallbackStart).toBeDefined()
+    expect(writeFallbackStart.name).toBe('write')
+    expect(writeFallbackStart.summary).toBe('src/big.ts')
+    // Pi displayInput parity: built-in `write` leaves display `input` undefined while persisting full `rawArgs`.
+    expect(writeFallbackStart.input).toBeUndefined()
     expect(writeFallbackStart.hasRawArgs).toBe(true)
     expect(writeFallbackStart.rawArgs).toContain('CLI_BUILTIN_TAIL')
-    expect(writeFallbackStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS)
-    expect(writeFallbackStart.input!.endsWith('…')).toBe(true)
-    expect(writeFallbackStart.input!.endsWith('……')).toBe(false)
 
-    // Verify transport compaction and payload compaction do NOT double-truncate displayInput into `……`.
+    // Verify transport compaction strips rawArgs without fabricating truncated display input for `write`.
     const compactedFallbackStart = compactToolEventForTransport(writeFallbackStart, '100') as Extract<
       AgentChatEvent,
       { type: 'tool_start' }
     >
     expect(compactedFallbackStart.rawArgs).toBeUndefined()
-    expect(compactedFallbackStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS)
-    expect(compactedFallbackStart.input!.endsWith('……')).toBe(false)
+    expect(compactedFallbackStart.hasRawArgs).toBe(true)
+    expect(compactedFallbackStart.inputTruncated).toBe(true)
 
     const builtinStart = events.find(
       (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start' && e.id === 'cli-builtin-1',
@@ -1428,6 +1429,10 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       (e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.id === 'cli-builtin-1',
     )!
     expect(builtinStart).toBeDefined()
+    expect(builtinStart.name).toBe('write')
+    expect(builtinStart.rawToolName).toBe('write_file')
+    expect(builtinStart.summary).toBe('src/big2.ts')
+    expect(builtinStart.input).toBeUndefined()
     expect(builtinStart.hasRawArgs).toBe(true)
     expect(builtinStart.rawArgs).toContain('CLI_BUILTIN_TAIL')
     const compactedStart = compactToolEventForTransport(builtinStart, '101') as Extract<
@@ -1435,7 +1440,7 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
       { type: 'tool_start' }
     >
     expect(compactedStart.rawArgs).toBeUndefined()
-    expect(compactedStart.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS + 1)
+    expect(compactedStart.hasRawArgs).toBe(true)
     expect(builtinEnd.output).toBe(longBuiltinOutput)
     expect(builtinEnd.outputTotalChars).toBe(longBuiltinOutput.length)
 
@@ -1448,6 +1453,15 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     )!
     expect(mcp1Start.name).toBe('github/create_comment')
     expect(mcp1Start.rawArgs).toContain('CLI_MCP_ARG_TAIL')
+    // Verify >600-char toolInput() on MCP/unknown tool compacts cleanly with single ellipsis (never `……`).
+    const compactedMcp1 = compactToolEventForTransport(mcp1Start, '102') as Extract<
+      AgentChatEvent,
+      { type: 'tool_start' }
+    >
+    expect(compactedMcp1.rawArgs).toBeUndefined()
+    expect(compactedMcp1.input!.length).toBeLessThanOrEqual(BOT_TOOL_INPUT_PREVIEW_CHARS + 1)
+    expect(compactedMcp1.input!.endsWith('…')).toBe(true)
+    expect(compactedMcp1.input!.endsWith('……')).toBe(false)
     expect(mcp1End.output.length).toBe(MAX_BOT_TOOL_DETAIL_CHARS)
     expect(mcp1End.outputTotalChars).toBe(MAX_BOT_TOOL_DETAIL_CHARS + 2_048)
     expect(mcp1End.outputStorageTruncated).toBe(true)
@@ -1510,5 +1524,110 @@ describe('Bot tool-call full argument/output capture & safety cap (Issue #196)',
     expect(visibleFailed).toBeDefined()
     expect(visibleFailed?.hasRawArgs).toBe(true)
     expect(visibleFailed?.inputTruncated).toBe(true)
+  })
+
+  it('renders already-compacted legacy Antigravity read_file and run_command rows with canonical names, extracted summaries, Command section label, and rawToolName in Desktop ToolItem, ToolDetailDialog, and Remote Web ToolRow (Issue #197)', async () => {
+    const { ToolItem } = await import('../src/renderer/src/components/chat/ChatTranscriptItems')
+    const { ToolDetailDialog } = await import('../src/renderer/src/components/chat/ToolDetailDialog')
+    const { TranscriptBubble } = await import('../src/remote-web/src/components/TranscriptView')
+
+    const legacyRead: Extract<AgentTranscriptItem, { kind: 'tool' }> = {
+      kind: 'tool',
+      id: 'legacy-read-ui',
+      messageId: '301',
+      name: 'read_file',
+      summary: '{"Path":"/Users/dev/app.ts","StartLine":42,"EndLine":88,"Extra":"' + 'x'.repeat(140),
+      input: '{\n  "Path": "/Users/dev/app.ts",\n  "StartLine": 42,\n  "EndLine": 88\n…',
+      inputTruncated: true,
+      status: 'done',
+      output: 'line 42',
+    }
+    const legacyCmd: Extract<AgentTranscriptItem, { kind: 'tool' }> = {
+      kind: 'tool',
+      id: 'legacy-cmd-ui',
+      messageId: '302',
+      name: 'run_command',
+      summary: '{"CommandLine":"pnpm --filter opengit typecheck","WaitMsBeforeAsync":5000}',
+      status: 'done',
+      output: 'ok',
+    }
+
+    // Desktop ToolItem renders canonical names and friendly summaries (no raw JSON in header).
+    const desktopReadHtml = renderToStaticMarkup(
+      createElement(ToolItem, { item: legacyRead, enableToolInspection: true, testIdPrefix: 'bot' }),
+    )
+    expect(desktopReadHtml).toContain('>read<')
+    expect(desktopReadHtml).toContain('/Users/dev/app.ts:42-88')
+    expect(desktopReadHtml).not.toContain('{&quot;Path&quot;')
+
+    const desktopCmdHtml = renderToStaticMarkup(
+      createElement(ToolItem, { item: legacyCmd, enableToolInspection: true, testIdPrefix: 'bot' }),
+    )
+    expect(desktopCmdHtml).toContain('>bash<')
+    expect(desktopCmdHtml).toContain('pnpm --filter opengit typecheck')
+    expect(desktopCmdHtml).not.toContain('{&quot;CommandLine&quot;')
+
+    // Remote Web ToolRow renders identical canonical names & friendly summaries with zero inline styles.
+    const sharedRwProps = {
+      showThinking: false,
+      botId: 'bot-1',
+      botName: 'CLI Bot',
+      highlighted: false,
+      onTogglePin: () => {},
+      onQuote: () => {},
+      onJumpToMessage: () => {},
+      onAnswerApproval: async () => {},
+      onPreviewImage: () => {},
+      onInspectAttachment: () => {},
+    }
+    const rwReadHtml = renderToStaticMarkup(
+      createElement(TranscriptBubble, {
+        ...sharedRwProps,
+        item: legacyRead,
+      }),
+    )
+    expect(rwReadHtml).toContain('>read<')
+    expect(rwReadHtml).toContain('/Users/dev/app.ts:42-88')
+    expect(rwReadHtml).not.toContain('style=')
+
+    const rwCmdHtml = renderToStaticMarkup(
+      createElement(TranscriptBubble, {
+        ...sharedRwProps,
+        item: legacyCmd,
+      }),
+    )
+    expect(rwCmdHtml).toContain('>bash<')
+    expect(rwCmdHtml).toContain('pnpm --filter opengit typecheck')
+    expect(rwCmdHtml).not.toContain('style=')
+
+    // ToolDetailDialog maps legacy run_command to Command label, displays rawToolName badge, and preserves legacy note.
+    const resolvedLegacyCmd = resolveToolCallDetails(legacyCmd, undefined, { treatMissingAsLegacy: true })
+    const modalHtml = renderToStaticMarkup(
+      createElement(ToolDetailDialog, {
+        item: legacyCmd,
+        resolved: resolvedLegacyCmd,
+        copyStates: { all: 'idle', input: 'idle', output: 'idle' },
+        onCopyAll: () => {},
+        onCopyInput: () => {},
+        onCopyOutput: () => {},
+        onClose: () => {},
+        variant: 'desktop',
+        testIdPrefix: 'bot',
+      }),
+    )
+    expect(modalHtml).toContain('>bash<')
+    expect(modalHtml).toContain('>run_command<')
+    expect(modalHtml).toContain('>Command<')
+    expect(modalHtml).toContain(LEGACY_TOOL_ARGS_UNAVAILABLE_NOTE)
+    expect(modalHtml).not.toContain('style=')
+
+    // Diagnostic copy includes canonical Tool, Provider tool, and Command heading.
+    const copyText = formatToolDiagnosticCopyText(
+      { ...legacyCmd, name: 'bash', rawToolName: 'run_command', summary: 'pnpm --filter opengit typecheck' },
+      resolvedLegacyCmd,
+    )
+    expect(copyText).toContain('Tool: bash')
+    expect(copyText).toContain('Provider tool: run_command')
+    expect(copyText).toContain('Command:')
   })
 })

@@ -2279,6 +2279,8 @@ export interface BotDetailCounts {
 export interface BotToolOutputDetail {
   messageId: number
   toolCallId: string
+  /** Original raw provider tool name when it differs from canonical tool name (e.g. `read_file` -> `read`). */
+  rawToolName?: string
   /** Legacy or formatted display input when present. */
   input?: string
   /** Canonical raw JSON tool arguments (up to 262,144 characters), omitted for legacy rows. */

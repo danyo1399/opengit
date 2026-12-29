@@ -10398,6 +10398,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return {
         messageId: found.id,
         toolCallId: toolItem.id,
+        ...(toolItem.rawToolName ? { rawToolName: toolItem.rawToolName } : {}),
         ...(toolItem.input !== undefined ? { input: toolItem.input } : {}),
         ...(hasRawArgs ? { rawArgs: toolItem.rawArgs } : {}),
         hasRawArgs,
