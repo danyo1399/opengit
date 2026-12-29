@@ -2397,4 +2397,322 @@ describe('CLI bot prompt dispatch readiness, acceptance, and diagnostics (Issue 
       expect(f.diagnostics.some((d) => d.type === 'terminal_failure' && d.failureKind === 'write_failed')).toBe(true)
     }
   })
+
+  it('7. resets stale-turn hook depth cleanly on mismatched Stop.lastUserInput, turn cleanup, and subsequent acceptance (Review finding #1)', async () => {
+    const f = await createControlledSessionFixture({
+      initialConversationId: 'conv-stale-depth-1',
+      timings: {
+        readyFallbackMs: 200,
+        readyAfterOutputMs: 40,
+        promptAcceptanceTimeoutMs: 180,
+        activeSyncPollMs: 25,
+        submitDelayMs: 5,
+      },
+    })
+
+    // Make PTY ready.
+    const attachP = f.handle.attachTerminal({ attachmentId: 'sd-att' })
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    const ptyCtrl = f.spawned[0]
+    await ptyCtrl.appendHook({ hookEventName: 'SessionStart', conversationId: 'conv-stale-depth-1' })
+    await attachP
+    f.handle.detachTerminal('sd-att')
+
+    // (a) Stale PreInvocation + stale Stop WITH mismatched lastUserInput must decrement ignoringStaleTurnDepth
+    // so a valid PreToolUse + Stop for the CURRENT turn still accepts and completes cleanly!
+    const diagBeforeA = f.diagnostics.length
+    const turnA = f.handle.prompt('Current turn A prompt')
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-stale-depth-1',
+      lastUserInput: 'Stale earlier prompt X',
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-stale-depth-1',
+      lastUserInput: 'Stale earlier prompt X',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-stale-depth-1',
+      toolCall: { id: 'call-turn-a-1', name: 'read_file', args: { Path: '/tmp/a.txt' } },
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'PostToolUse',
+      conversationId: 'conv-stale-depth-1',
+      toolCall: { id: 'call-turn-a-1', name: 'read_file', args: { Path: '/tmp/a.txt' } },
+      output: 'file contents A',
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-stale-depth-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn A succeeded after stale Stop with lastUserInput.',
+    })
+    await turnA
+
+    const diagsA = f.diagnostics.slice(diagBeforeA)
+    expect(diagsA.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('PreToolUse')
+    expect(diagsA.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    expect(f.events.some((e) => e.type === 'text' && e.delta.includes('Turn A succeeded'))).toBe(true)
+
+    // (b) Unmatched stale PreInvocation (no stale Stop arrives before timeout) leaves Turn B timed out,
+    // and Turn C on the SAME persistent PTY must NOT inherit ignoringStaleTurnDepth > 0!
+    const diagBeforeB = f.diagnostics.length
+    const turnB = f.handle.prompt('Current turn B dropped prompt')
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(2))
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-stale-depth-1',
+      lastUserInput: 'Orphaned stale prompt Y',
+    })
+    await turnB
+    expect(f.diagnostics.slice(diagBeforeB).some((d) => d.type === 'acceptance_timeout')).toBe(true)
+
+    // Follow-up Turn C accepts via PreToolUse (no PreInvocation) and completes cleanly!
+    const diagBeforeC = f.diagnostics.length
+    const turnC = f.handle.prompt('Follow-up turn C after unmatched stale PreInvocation')
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(3))
+    await ptyCtrl.appendHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-stale-depth-1',
+      toolCall: { id: 'call-turn-c-1', name: 'read_file', args: { Path: '/tmp/c.txt' } },
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'PostToolUse',
+      conversationId: 'conv-stale-depth-1',
+      toolCall: { id: 'call-turn-c-1', name: 'read_file', args: { Path: '/tmp/c.txt' } },
+      output: 'file contents C',
+    })
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-stale-depth-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      lastAssistantMessage: 'Turn C succeeded cleanly.',
+    })
+    await turnC
+
+    const diagsC = f.diagnostics.slice(diagBeforeC)
+    expect(diagsC.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('PreToolUse')
+    expect(diagsC.some((d) => d.type === 'acceptance_timeout')).toBe(false)
+    expect(f.events.some((e) => e.type === 'text' && e.delta.includes('Turn C succeeded cleanly.'))).toBe(true)
+  })
+
+  it('8. suppresses stale transcript turn batches (USER_INPUT + PLANNER_RESPONSE + tool calls) while accepting subsequent matching turns cleanly (Review finding #2)', async () => {
+    const f = await createControlledSessionFixture({
+      initialConversationId: 'conv-stale-batch-1',
+      timings: {
+        readyFallbackMs: 200,
+        readyAfterOutputMs: 40,
+        promptAcceptanceTimeoutMs: 180,
+        activeSyncPollMs: 25,
+        submitDelayMs: 5,
+      },
+    })
+    const transcriptPath = path.join(f.homeDir, '.fake-transcript', 'transcript_full.jsonl')
+    await fs.mkdir(path.dirname(transcriptPath), { recursive: true })
+    await fs.writeFile(transcriptPath, '', 'utf8')
+
+    const attachP = f.handle.attachTerminal({ attachmentId: 'sb-att' })
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    const ptyCtrl = f.spawned[0]
+    await ptyCtrl.appendHook({
+      hookEventName: 'SessionStart',
+      conversationId: 'conv-stale-batch-1',
+      transcriptPath,
+    })
+    await attachP
+    f.handle.detachTerminal('sb-att')
+
+    // (a) Single batch containing stale USER_INPUT + stale PLANNER_RESPONSE (thinking, content, tool_call) + stale GENERIC result:
+    // MUST NOT accept, MUST NOT emit stale text/thinking/tool events, and MUST time out cleanly!
+    const diagBefore1 = f.diagnostics.length
+    const eventsBefore1 = f.events.length
+    const turn1 = f.handle.prompt('Current dropped turn one')
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(1))
+
+    const staleBatchLines = [
+      JSON.stringify({
+        step_index: 10,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\nStale earlier turn prompt\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        thinking: 'STALE_THINKING_SHOULD_NOT_EMIT',
+        content: 'STALE_ASSISTANT_PROSE_SHOULD_NOT_EMIT',
+        tool_calls: [{ id: 'stale-batch-tc-1', name: 'read_file', args: { Path: '/tmp/stale.txt' } }],
+      }),
+      JSON.stringify({
+        step_index: 12,
+        type: 'GENERIC',
+        tool_call_id: 'stale-batch-tc-1',
+        tool_name: 'read_file',
+        content: 'STALE_TOOL_OUTPUT',
+        status: 'DONE',
+      }),
+    ].join('\n') + '\n'
+    await fs.appendFile(transcriptPath, staleBatchLines, 'utf8')
+
+    await turn1
+    const turn1Diags = f.diagnostics.slice(diagBefore1)
+    const turn1Events = f.events.slice(eventsBefore1)
+    expect(turn1Diags.some((d) => d.type === 'prompt_accepted')).toBe(false)
+    expect(turn1Diags.some((d) => d.type === 'acceptance_timeout')).toBe(true)
+    expect(turn1Events.some((e) => e.type === 'thinking' && e.delta.includes('STALE_THINKING'))).toBe(false)
+    expect(turn1Events.some((e) => e.type === 'text' && e.delta.includes('STALE_ASSISTANT_PROSE'))).toBe(false)
+    expect(turn1Events.some((e) => e.type === 'tool_start')).toBe(false)
+
+    // (b) Single batch containing a stale turn IMMEDIATELY followed by a matching current turn:
+    // stale items are suppressed, while the matching current turn accepts and emits ONLY its fresh reply!
+    const diagBefore2 = f.diagnostics.length
+    const eventsBefore2 = f.events.length
+    const turn2 = f.handle.prompt('Current valid turn two')
+    await vi.waitFor(() => expect(ptyCtrl.promptWrites).toHaveLength(2))
+
+    const mixedBatchLines = [
+      JSON.stringify({
+        step_index: 20,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\nAnother stale earlier prompt\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 21,
+        type: 'PLANNER_RESPONSE',
+        content: 'STALE_MIXED_REPLY_MUST_NOT_APPEAR',
+      }),
+      JSON.stringify({
+        step_index: 22,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\nCurrent valid turn two\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 23,
+        type: 'PLANNER_RESPONSE',
+        content: 'FRESH_MATCHING_REPLY_OK',
+      }),
+    ].join('\n') + '\n'
+    await fs.appendFile(transcriptPath, mixedBatchLines, 'utf8')
+
+    await vi.waitFor(() => expect(f.diagnostics.slice(diagBefore2).some((d) => d.type === 'prompt_accepted')).toBe(true))
+    await ptyCtrl.appendHook({
+      hookEventName: 'Stop',
+      conversationId: 'conv-stale-batch-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+    })
+    await turn2
+
+    const turn2Diags = f.diagnostics.slice(diagBefore2)
+    const turn2Events = f.events.slice(eventsBefore2)
+    expect(turn2Diags.find((d) => d.type === 'prompt_accepted')?.acceptanceSignal).toBe('transcript_growth')
+    expect(turn2Events.some((e) => e.type === 'text' && e.delta.includes('STALE_MIXED_REPLY'))).toBe(false)
+    expect(turn2Events.some((e) => e.type === 'text' && e.delta.includes('FRESH_MATCHING_REPLY_OK'))).toBe(true)
+  })
+
+  it('9. re-checks disposal/abort after pre-spawn async setup (including loadPersistedSyncState) and avoids recreating deleted bot home on disposal diagnostics (Review finding #3 + cleanup)', async () => {
+    // (a) Abort or dispose specifically during `loadPersistedSyncState` (after ensureMcpAndHooksWired,
+    // immediately before readyPromise/readyFallbackTimer/createPty) must NOT spawn a PTY or leak timers!
+    for (const mode of ['abort', 'dispose'] as const) {
+      const homeDir = await makeTempDir(`opengit-cli-prespawn-${mode}-`)
+      const mcpBridge = createBotMcpBridgeServer()
+      closeables.push(() => mcpBridge.close())
+      const adapter = createAntigravityCliBotAdapter({ antigravityBin: process.execPath })
+      let createPtyCalls = 0
+
+      // Seed cli-sync-state.json so loadPersistedSyncState performs an async readFile right before createPty.
+      const syncStatePath = path.join(homeDir, '.agents', 'cli-sync-state.json')
+      await fs.mkdir(path.dirname(syncStatePath), { recursive: true })
+      await fs.writeFile(
+        syncStatePath,
+        JSON.stringify({
+          conversationId: 'conv-prespawn-1',
+          transcriptPath: null,
+          byteOffset: 0,
+          lineCount: 0,
+          lastTurnId: null,
+          pendingToolCalls: [],
+          reconciledKeys: [],
+        }),
+        'utf8',
+      )
+
+      let releaseSyncRead!: () => void
+      const origReadFile = fs.readFile.bind(fs)
+      let syncReadStarted!: () => void
+      const syncReadStartedPromise = new Promise<void>((resolve) => {
+        syncReadStarted = resolve
+      })
+      const readSpy = vi.spyOn(fs, 'readFile').mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+        if (String(args[0]) === syncStatePath) {
+          syncReadStarted()
+          await new Promise<void>((r) => {
+            releaseSyncRead = r
+          })
+        }
+        return origReadFile(...args)
+      }) as typeof fs.readFile)
+
+      try {
+        const handle = await createCliBotSessionHandle({
+          botId: `bot-prespawn-${mode}`,
+          getBotName: () => 'Prespawn Bot',
+          homeDir,
+          harnessId: 'antigravity',
+          adapter,
+          mcpBridge,
+          registry: new BotToolRegistry(),
+          getProfileIdentity: () => defaultBotProfileIdentity(),
+          initialModel: null,
+          initialReasoningEffort: null,
+          initialConversationId: 'conv-prespawn-1',
+          timings: { readyFallbackMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+          createPty: () => {
+            createPtyCalls++
+            throw new Error('createPty must not be called after abort/dispose')
+          },
+        })
+        closeables.push(() => handle.dispose())
+
+        const started = Date.now()
+        const p = handle.prompt('Prompt interrupted during loadPersistedSyncState')
+        await syncReadStartedPromise
+        if (mode === 'abort') {
+          void handle.abort()
+        } else {
+          handle.dispose()
+        }
+        releaseSyncRead()
+        await p
+        expect(Date.now() - started).toBeLessThan(1_500)
+        expect(createPtyCalls).toBe(0)
+        expect(handle.isStreaming).toBe(false)
+      } finally {
+        readSpy.mockRestore()
+      }
+    }
+
+    // (b) Deleting bot home before dispose must NOT recreate homeDir/logs/cli-lifecycle.jsonl!
+    const f = await createControlledSessionFixture({
+      timings: { readyFallbackMs: 10_000, promptAcceptanceTimeoutMs: 10_000 },
+    })
+    const p = f.handle.prompt('Turn whose bot home is deleted before dispose')
+    await vi.waitFor(() => expect(f.spawned).toHaveLength(1))
+    await fs.rm(f.homeDir, { recursive: true, force: true })
+    expect(existsSync(f.homeDir)).toBe(false)
+    f.handle.dispose()
+    await p
+    expect(existsSync(f.homeDir)).toBe(false)
+    expect(existsSync(cliBotLifecycleLogFilePath(f.homeDir))).toBe(false)
+  })
 })

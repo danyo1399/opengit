@@ -1443,6 +1443,7 @@ export async function createCliBotSessionHandle(
   const priorAttemptToolCallIds = new Set<string>()
   const staleConversationIds = new Set<string>()
   let ignoringStaleTurnDepth = 0
+  let ignoringStaleTranscriptTurn = false
 
   interface ActiveTurnAttempt {
     dispatchAttempt: number
@@ -1657,7 +1658,9 @@ export async function createCliBotSessionHandle(
     } else {
       log.info(`cli bot ${event.type}`, event)
     }
-    appendPerBotLifecycleDiagnostic(lifecycleLogPath, event)
+    if (existsSync(options.homeDir)) {
+      appendPerBotLifecycleDiagnostic(lifecycleLogPath, event)
+    }
     try {
       options.onLifecycleDiagnostic?.(event)
     } catch (error) {
@@ -1673,6 +1676,8 @@ export async function createCliBotSessionHandle(
   }
 
   function clearActiveTurnAttempt(): void {
+    ignoringStaleTurnDepth = 0
+    ignoringStaleTranscriptTurn = false
     if (!activeTurnAttempt) return
     clearAcceptanceTimer(activeTurnAttempt)
     activeTurnAttempt = null
@@ -1681,6 +1686,8 @@ export async function createCliBotSessionHandle(
   function markTurnAccepted(signal: CliBotAcceptanceSignal, detail?: string): void {
     const attempt = activeTurnAttempt
     if (!attempt || attempt.accepted || disposed) return
+    ignoringStaleTurnDepth = 0
+    ignoringStaleTranscriptTurn = false
     attempt.accepted = true
     attempt.acceptanceSignal = signal
     attempt.acceptanceDetail = detail ?? signal
@@ -2151,6 +2158,7 @@ export async function createCliBotSessionHandle(
   interface TranscriptBatchSummary {
     sawNewValidItem: boolean
     sawStaleUserMessage: boolean
+    inStaleTurn: boolean
   }
 
   function applyCanonicalTranscriptItem(
@@ -2166,16 +2174,26 @@ export async function createCliBotSessionHandle(
     if (item.kind === 'user_message') {
       if (activeTurnAttempt && !activeTurnAttempt.accepted) {
         if (doesPromptTextMatch(item.text, activeTurnAttempt.promptNormalized)) {
+          ignoringStaleTranscriptTurn = false
+          if (batchSummary) batchSummary.inStaleTurn = false
           markTurnAccepted('transcript_growth', 'user_message')
           if (batchSummary) batchSummary.sawNewValidItem = true
         } else {
-          if (batchSummary) batchSummary.sawStaleUserMessage = true
+          ignoringStaleTranscriptTurn = true
+          if (batchSummary) {
+            batchSummary.sawStaleUserMessage = true
+            batchSummary.inStaleTurn = true
+          }
           if (suppressNextUserInputCount > 0) {
             // Stale mismatched USER_INPUT from an earlier attempt: ignore without consuming
             // automated-turn suppression or emitting a bogus manual user message.
             return
           }
+          return
         }
+      } else {
+        ignoringStaleTranscriptTurn = false
+        if (batchSummary) batchSummary.inStaleTurn = false
       }
       if (suppressNextUserInputCount > 0) {
         suppressNextUserInputCount--
@@ -2192,9 +2210,18 @@ export async function createCliBotSessionHandle(
       return
     }
 
+    const suppressStaleTranscriptItem =
+      Boolean(batchSummary?.inStaleTurn) ||
+      Boolean(
+        activeTurnAttempt &&
+          !activeTurnAttempt.accepted &&
+          (ignoringStaleTurnDepth > 0 || ignoringStaleTranscriptTurn),
+      )
+
     if (item.kind === 'thinking') {
       if (!item.text) return
-      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+      if (suppressStaleTranscriptItem) return
+      if (activeTurnAttempt && !activeTurnAttempt.accepted) {
         markTurnAccepted('assistant_output', 'thinking')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
@@ -2206,7 +2233,8 @@ export async function createCliBotSessionHandle(
 
     if (item.kind === 'assistant_message') {
       if (!item.text) return
-      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+      if (suppressStaleTranscriptItem) return
+      if (activeTurnAttempt && !activeTurnAttempt.accepted) {
         markTurnAccepted('assistant_output', 'assistant_message')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
@@ -2218,13 +2246,14 @@ export async function createCliBotSessionHandle(
     }
 
     if (item.kind === 'tool_call') {
+      if (suppressStaleTranscriptItem) return
       const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
       const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
       const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
       if (!transcriptCallIdSynthetic && priorAttemptToolCallIds.has(transcriptCallId)) {
         return
       }
-      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+      if (activeTurnAttempt && !activeTurnAttempt.accepted) {
         markTurnAccepted('transcript_growth', 'tool_call')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
@@ -2279,6 +2308,7 @@ export async function createCliBotSessionHandle(
     }
 
     if (item.kind === 'tool_result') {
+      if (suppressStaleTranscriptItem) return
       let tracked = item.toolCallId ? resolveTrackedToolById(item.toolCallId) : undefined
       if (!tracked && item.toolName) {
         const normalizedName = normalizeAntigravityToolCall(item.toolName, {}).toolName
@@ -2289,7 +2319,7 @@ export async function createCliBotSessionHandle(
         tracked = turnTools.find((entry) => !entry.completed)
       }
       if (!tracked) return
-      if (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTurnDepth === 0) {
+      if (activeTurnAttempt && !activeTurnAttempt.accepted) {
         markTurnAccepted('transcript_growth', 'tool_result')
       }
       if (batchSummary) batchSummary.sawNewValidItem = true
@@ -2307,6 +2337,11 @@ export async function createCliBotSessionHandle(
     }
 
     if (item.kind === 'turn_completed') {
+      if (batchSummary?.inStaleTurn || (activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTranscriptTurn)) {
+        ignoringStaleTranscriptTurn = false
+        if (batchSummary) batchSummary.inStaleTurn = false
+        return
+      }
       if (activeTurnWaiter) {
         if (activeTurnAttempt && !activeTurnAttempt.accepted) {
           if (ignoringStaleTurnDepth > 0) {
@@ -2343,11 +2378,28 @@ export async function createCliBotSessionHandle(
     const batchSummary: TranscriptBatchSummary = {
       sawNewValidItem: false,
       sawStaleUserMessage: false,
+      inStaleTurn: Boolean(activeTurnAttempt && !activeTurnAttempt.accepted && ignoringStaleTranscriptTurn),
     }
     const preBound = new Map<string, TrackedToolCall>()
     const reserved = new Set<TrackedToolCall>()
+    let preBindInStaleTurn = batchSummary.inStaleTurn
     for (const item of items) {
-      if (item.kind !== 'tool_call' || reconciledKeys.has(item.sourceKey)) continue
+      if (reconciledKeys.has(item.sourceKey)) continue
+      if (item.kind === 'user_message') {
+        if (activeTurnAttempt && !activeTurnAttempt.accepted) {
+          preBindInStaleTurn = !doesPromptTextMatch(item.text, activeTurnAttempt.promptNormalized)
+        } else {
+          preBindInStaleTurn = false
+        }
+        continue
+      }
+      if (item.kind === 'turn_completed') {
+        if (preBindInStaleTurn) {
+          preBindInStaleTurn = false
+        }
+        continue
+      }
+      if (preBindInStaleTurn || item.kind !== 'tool_call') continue
       const normalized = normalizeAntigravityToolCall(item.toolName, parseMaybeJsonValue(item.input))
       const transcriptCallId = item.toolCallId || `agy_tc_${item.sourceKey}`
       const transcriptCallIdSynthetic = !item.toolCallId || isSyntheticTranscriptToolCallId(item.toolCallId)
@@ -2613,6 +2665,8 @@ export async function createCliBotSessionHandle(
 
   function resetPerTurnTracking(): void {
     rememberTurnToolCallIds()
+    ignoringStaleTurnDepth = 0
+    ignoringStaleTranscriptTurn = false
     currentTurnEmittedAssistant = false
     currentTurnEmittedThinking = false
     currentTurnEmittedUserManual = false
@@ -2859,6 +2913,9 @@ export async function createCliBotSessionHandle(
       if (activeTurnWaiter) {
         if (activeTurnAttempt && !activeTurnAttempt.accepted) {
           if (ev.lastUserInput && !doesPromptTextMatch(ev.lastUserInput, activeTurnAttempt.promptNormalized)) {
+            if (ignoringStaleTurnDepth > 0) {
+              ignoringStaleTurnDepth--
+            }
             return
           }
           if (ignoringStaleTurnDepth > 0) {
@@ -3286,6 +3343,7 @@ export async function createCliBotSessionHandle(
       currentLaunchReadinessSource = null
       currentLaunchReadinessDetail = null
       ignoringStaleTurnDepth = 0
+      ignoringStaleTranscriptTurn = false
       ptySignalWindow = ''
 
       const launchCorr = resolveTurnCorrelation()
@@ -3355,9 +3413,18 @@ export async function createCliBotSessionHandle(
 
       if (conversationId) {
         await loadPersistedSyncState(conversationId)
+        if (disposed) throw new Error('CLI bot session has been disposed.')
+        if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+          throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
+        }
         if (transcriptPath && !transcriptWatcher) {
           startTranscriptWatcher(transcriptPath)
         }
+      }
+
+      if (disposed) throw new Error('CLI bot session has been disposed.')
+      if (abortRequested && (streaming || compacting) && !isTerminalAttached()) {
+        throw new Error(`${cliBotHarnessDisplayName(options.harnessId)} launch aborted.`)
       }
 
       setStatus('starting')
@@ -4513,6 +4580,7 @@ export async function createCliBotSessionHandle(
       suppressNextUserInputCount = 0
       lastAbortWasManualTerminalCancel = false
       ignoringStaleTurnDepth = 0
+      ignoringStaleTranscriptTurn = false
       priorAttemptToolCallIds.clear()
       options.onConversationId?.(null)
       await clearPersistedSyncState()

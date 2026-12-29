@@ -67,12 +67,6 @@ export interface FakeInteractiveAgyNativeCall {
   output?: string
   isError?: boolean
   exitCode?: number
-  /** Simulate dropped input: echo locally if requested and emit no hooks or transcript entries. */
-  dropPrompt?: boolean
-  /** Echo submitted prompt text locally to PTY stdout (even when `dropPrompt` is true). */
-  echoPrompt?: boolean
-  /** Emit `PreInvocation` without `SessionStart` and without `lastUserInput` if requested. */
-  omitPreInvocation?: boolean
   delayMs?: number
   /** Omit GENERIC result and PostToolUse to simulate a genuinely unresolved call. */
   leaveUnresolved?: boolean
@@ -101,7 +95,7 @@ export interface FakeInteractiveAgyTurnScript {
   dropPrompt?: boolean
   /** Echo submitted prompt text locally to PTY stdout (even when `dropPrompt` is true). */
   echoPrompt?: boolean
-  /** Emit `PreInvocation` without `SessionStart` and without `lastUserInput` if requested. */
+  /** Skip emitting the `PreInvocation` hook for this turn. */
   omitPreInvocation?: boolean
   delayMs?: number
   ignoreEsc?: boolean
