@@ -309,6 +309,29 @@ describe('coolname grammar nodes and sampling', () => {
     })
     expect(['alpha', 'beta']).toContain(degenerate.generateSlug())
   })
+
+  it('ignores unreferenced numeric keys without generator: true while still registering independent generator: true patterns', () => {
+    const restricted = createDefaultCoolnameConfig()
+    restricted.all.lists = ['2']
+
+    const gen = new RandomGenerator(restricted, createSeededRng(203))
+    expect(gen.getCombinationsCount()).toBe(370_170)
+    expect(gen.getCombinationsCount(2)).toBe(370_170)
+    expect(gen.generateSlug()).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(gen.generateSlug(2)).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(() => gen.generateSlug(3)).toThrow(RangeError)
+    expect(() => gen.generateSlug(4)).toThrow(RangeError)
+
+    // Unreferenced numeric key explicitly marked generator: true is still built and callable.
+    const withStandaloneNumeric = createDefaultCoolnameConfig()
+    withStandaloneNumeric.all.lists = ['2']
+    withStandaloneNumeric['3'].generator = true
+    const genWithStandalone = new RandomGenerator(withStandaloneNumeric, createSeededRng(203))
+    expect(genWithStandalone.getCombinationsCount()).toBe(370_170)
+    expect(genWithStandalone.getCombinationsCount(3)).toBe(365_733_117)
+    expect(genWithStandalone.generateSlug(3)).toMatch(/^[a-z]+(?:-[a-z]+)+$/)
+    expect(() => genWithStandalone.generateSlug(4)).toThrow(RangeError)
+  })
 })
 
 describe('coolname rejection constraints and validation', () => {

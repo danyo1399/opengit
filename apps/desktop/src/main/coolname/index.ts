@@ -171,10 +171,13 @@ export class RandomGenerator {
       if (listConfig[CONF.FIELD.GENERATOR] && !built.has(key)) {
         createLists(workingConfig, built, key, [])
       }
-      if (key === 'all' || /^\d+$/.test(key) || listConfig[CONF.FIELD.GENERATOR]) {
+    }
+
+    for (const [key, rawNode] of built.entries()) {
+      const listConfig = workingConfig[key]
+      if (key === 'all' || /^\d+$/.test(key) || listConfig?.[CONF.FIELD.GENERATOR]) {
         const patternKey: string | number | null =
           key === 'all' ? null : /^\d+$/.test(key) ? Number.parseInt(key, 10) : key
-        const rawNode = built.get(key)!
         const genList = rawNode.multiword ? rawNode : new TopLevelMultiWrapper(rawNode)
         this.lists.set(patternKey, genList)
       }
