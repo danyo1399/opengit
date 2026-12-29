@@ -1567,8 +1567,9 @@ export function toolSummary(tool: string, args: unknown): string {
       return withTargetBot(fieldSummary)
     }
     case 'bot_status':
+    case 'get_bot':
     case 'stop_bot':
-      return text('botId')
+      return text('botId').trim()
     case 'list_bots': {
       const scope = text('scope')
       const scopeLabel =
@@ -1817,6 +1818,7 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'remove_skill':
     case 'run_skill_script':
     case 'bot_status':
+    case 'get_bot':
     case 'stop_bot':
     case 'list_bots':
       return undefined

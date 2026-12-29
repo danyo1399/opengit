@@ -626,4 +626,184 @@ describe('Bots: sub-bots and monitoring', () => {
     expect(listReplyText).not.toContain('E2E_PRIVATE_RULE_SENTINEL_777')
     expect(privateSearchReplyText).toContain('No bots matched (scope: "all", search: "E2E_PRIVATE_RULE_SENTINEL_777").')
   })
+
+  test('top-level bot uses list_bots -> get_bot to fetch full >500-char about and live status without leaking private rules or foreign sub-bot existence', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# get_bot demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-get-bot-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let supportBotId = ''
+    let foreignSubId = ''
+    let listReplyText = ''
+    let getSupportReplyText = ''
+    let getForeignReplyText = ''
+    let getMissingReplyText = ''
+    let callerStep = 0
+
+    const endpoint = await startMultiTurnAi((req) => {
+      if (req.system.includes('You are "Support Desk"')) {
+        const last = req.messages.at(-1)
+        if (last?.role === 'tool') return 'Done.'
+        if (req.lastUser.includes('Seed secret rule')) {
+          return {
+            type: 'tool_call',
+            id: 'call-seed-secret',
+            name: 'add_rule',
+            args: { content: 'E2E_GET_BOT_SECRET_RULE_888 confidential' },
+          }
+        }
+        if (req.lastUser.includes('Handle refund #909')) {
+          return {
+            type: 'tool_call',
+            id: 'call-reply-909',
+            name: 'respond_to_message',
+            args: { text: 'Refund #909 handled after full profile check.' },
+          }
+        }
+      }
+
+      if (req.system.includes('You are "Triage Lead"')) {
+        const last = req.messages.at(-1)
+        if (req.lastUser.includes('Refund #909 handled after full profile check.')) {
+          return 'Confirmed Support Desk handled refund #909.'
+        }
+        if (last?.role === 'tool') {
+          if (callerStep === 1) {
+            listReplyText = last.text
+            callerStep = 2
+            return {
+              type: 'tool_call',
+              id: 'call-get-support',
+              name: 'get_bot',
+              args: { botId: supportBotId },
+            }
+          }
+          if (callerStep === 2) {
+            getSupportReplyText = last.text
+            callerStep = 3
+            return {
+              type: 'tool_call',
+              id: 'call-get-foreign',
+              name: 'get_bot',
+              args: { botId: foreignSubId },
+            }
+          }
+          if (callerStep === 3) {
+            getForeignReplyText = last.text
+            callerStep = 4
+            return {
+              type: 'tool_call',
+              id: 'call-get-missing',
+              name: 'get_bot',
+              args: { botId: 'bot-nonexistent88' },
+            }
+          }
+          if (callerStep === 4) {
+            getMissingReplyText = last.text
+            callerStep = 5
+            return {
+              type: 'tool_call',
+              id: 'call-msg-support',
+              name: 'message_bot',
+              args: { botId: supportBotId, text: 'Handle refund #909' },
+            }
+          }
+          return 'Dispatched refund #909 after inspecting full profile.'
+        }
+        if (req.lastUser.includes('Inspect Support Desk profile')) {
+          callerStep = 1
+          return {
+            type: 'tool_call',
+            id: 'call-list-peers',
+            name: 'list_bots',
+            args: { scope: 'peers', section: 'Support' },
+          }
+        }
+      }
+      return 'OK.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    const supportGroup = (await page.evaluate(() =>
+      window.opengit.invoke('bots.createGroup', ['Support']),
+    )) as { ok: boolean; value: { id: string } }
+    const supportGroupId = supportGroup.value.id
+
+    const lead = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [{ name: 'Triage Lead', about: 'Top-level coordinator.' }]),
+    )) as { ok: boolean; value: { id: string } }
+    const leadId = lead.value.id
+
+    const fullAbout = `Handles enterprise billing refunds and escalations. ${'B'.repeat(540)} E2E_FULL_ABOUT_TAIL_909`
+    const supportDesk = (await page.evaluate(
+      (about: string) =>
+        window.opengit.invoke('bots.create', [{ name: 'Support Desk', about }]),
+      fullAbout,
+    )) as { ok: boolean; value: { id: string } }
+    supportBotId = supportDesk.value.id
+
+    const foreignSub = (await page.evaluate(
+      (pid: string) =>
+        window.opengit.invoke('bots.create', [
+          { name: 'Hidden Support Sub', about: 'Private sub-bot.', parentBotId: pid },
+        ]),
+      supportBotId,
+    )) as { ok: boolean; value: { id: string } }
+    foreignSubId = foreignSub.value.id
+
+    await page.evaluate(
+      ([botId, groupId]: [string, string]) => window.opengit.invoke('bots.setBotGroup', [botId, groupId]),
+      [supportBotId, supportGroupId] as [string, string],
+    )
+
+    // Seed private rule on Support Desk.
+    await page.evaluate((bid: string) => window.opengit.invoke('bots.prompt', [bid, 'Seed secret rule']), supportBotId)
+    await expect
+      .poll(async () => {
+        const res = (await page.evaluate(
+          (bid: string) => window.opengit.invoke('bots.listKnowledge', [bid, { kind: 'rule' }]),
+          supportBotId,
+        )) as { ok: boolean; value?: Array<{ content: string }> }
+        return res.value?.some((r) => r.content.includes('E2E_GET_BOT_SECRET_RULE_888')) ?? false
+      })
+      .toBe(true)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.locator(`[data-testid="bot-row"][data-bot-id="${leadId}"]`).click()
+
+    await page.getByTestId('bot-input').fill('Inspect Support Desk profile')
+    await page.getByTestId('bot-input').press('Enter')
+
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Confirmed Support Desk handled refund #909.' })
+      .waitFor({ timeout: 20_000 })
+
+    // Zero approval prompts.
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+
+    // list_bots truncated preview omits the tail beyond 500 chars; get_bot returns full untruncated about + section + kind + relationship!
+    expect(listReplyText).toContain(`Support Desk (${supportBotId})`)
+    expect(listReplyText).not.toContain('E2E_FULL_ABOUT_TAIL_909')
+
+    expect(getSupportReplyText).toContain(`Bot "Support Desk" (${supportBotId})`)
+    expect(getSupportReplyText).toContain('- Kind: top-level (depth 0)')
+    expect(getSupportReplyText).toContain('- Relationship: peer')
+    expect(getSupportReplyText).toContain(`- Section: Support (${supportGroupId})`)
+    expect(getSupportReplyText).toContain('E2E_FULL_ABOUT_TAIL_909')
+    expect(getSupportReplyText).not.toContain('E2E_GET_BOT_SECRET_RULE_888')
+
+    // Foreign sub-bot and nonexistent bot return indistinguishable errors without leaking foreign sub-bot details.
+    expect(getForeignReplyText).toBe(`Bot "${foreignSubId}" was not found or is not visible to this bot.`)
+    expect(getMissingReplyText).toBe('Bot "bot-nonexistent88" was not found or is not visible to this bot.')
+    expect(getForeignReplyText).not.toContain('Hidden Support Sub')
+  })
 })

@@ -403,6 +403,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('post_channel_message')
     expect(rendered).toContain('message_bot')
     expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(rendered).toContain('get_bot')
     expect(rendered).toContain('bot.turn.settled')
     expect(rendered).toContain('read_channel')
     expect(rendered).toContain('\n\n## OpenGit tools\n\n')
@@ -852,6 +853,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(listBots.description).toMatch(/parentBotName/)
     expect(listBots.description).toMatch(/sectionId/)
     expect(listBots.description).toMatch(/aboutTruncated/)
+    expect(listBots.description).toMatch(/get_bot/)
     expect(listBots.description).toMatch(/never searched or returned/i)
     expect(listBots.promptSnippet).toMatch(/search/i)
     expect(listBots.promptSnippet).toMatch(/section/i)
@@ -859,10 +861,27 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(listBotsParams?.search?.description).toMatch(/full stored about/i)
     expect(listBotsParams?.section?.description).toMatch(/Ungrouped/)
 
+    const getBot = toolOf('get_bot')
+    expect(getBot.category).toBe('agent-management')
+    expect(getBot.approval).toBe('none')
+    expect(getBot.readOnlySafe).toBe(true)
+    expect(getBot.mutating).toBe(false)
+    expect(getBot.workflowEligible).toBe(false)
+    expect(getBot.description).toMatch(/list_bots/)
+    expect(getBot.description).toMatch(/untruncated about/i)
+    expect(getBot.description).toMatch(/botKind/)
+    expect(getBot.description).toMatch(/parentBotId/)
+    expect(getBot.description).toMatch(/parentBotName/)
+    expect(getBot.description).toMatch(/relationship/)
+    expect(getBot.description).toMatch(/never returns private bot content/i)
+    expect(getBot.description).toMatch(/bot_status/)
+    expect(getBot.promptSnippet).toMatch(/full public profile/i)
+
     const botStatus = toolOf('bot_status')
     expect(botStatus.description).toMatch(/running or idle/i)
     expect(botStatus.description).toMatch(/unread/i)
     expect(botStatus.description).toMatch(/caller’s channel/i)
+    expect(botStatus.description).toMatch(/get_bot/)
 
     const stopBot = toolOf('stop_bot')
     expect(stopBot.description).toMatch(/live run/i)
@@ -1541,6 +1560,7 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'update_bot',
       'bot_status',
       'list_bots',
+      'get_bot',
       'stop_bot',
     ])
 

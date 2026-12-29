@@ -3127,8 +3127,8 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     '## Sub-bots and monitoring',
     '',
     parentId
-      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section (profile/section/parent only; private config owner-scoped); `update_bot` is self-only. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled` and wake owner to `read_channel`.'
-      : '- Flat channels (no nested sub-bots); discover visible bots by search/section (profile/section/parent only; private config owner-scoped); manage self/direct sub-bots via `update_bot`/`botId`. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled` and wake owner to `read_channel`.',
+      ? '- Flat channels (no nested sub-bots); discover same-channel bots by search/section, inspect profile/section/parent/status via `get_bot` (private config owner-scoped); `update_bot` is self-only. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled`, waking owner to `read_channel`.'
+      : '- Flat channels (no nested sub-bots); discover visible bots by search/section, inspect profile/section/parent/status via `get_bot` (private config owner-scoped); manage via `update_bot`/`botId`. Direct/routine turns never auto-notify; channel turns append `bot.turn.settled`, waking owner to `read_channel`.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()

@@ -258,6 +258,7 @@ import {
   formatBotAboutPreview,
   formatChannelSettleWakeText,
   getBotDepth,
+  queryBotForGet,
   queryBotsForList,
   registerSubBotTools,
   resolveBotParentMetadata,
@@ -265,6 +266,7 @@ import {
   resolveOwnedTargetBot,
   type BotKind,
   type CreateSubBotResult,
+  type GetBotResult,
   type GetSubBotStatusResult,
   type ListBotsScope,
   type ListSubBotsResult,
@@ -6848,6 +6850,61 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  async function getBotFromTool(input: {
+    callerBotId: string
+    targetBotId: string
+  }): Promise<GetBotResult> {
+    const store = ensureDb()
+    const allBots = store.listBots()
+    const groups = store.listGroups()
+    const queried = queryBotForGet({
+      callerBotId: input.callerBotId,
+      targetBotId: input.targetBotId,
+      bots: allBots,
+      groups,
+    })
+    if (!queried.ok) {
+      return { ok: false, code: queried.code, reason: queried.reason }
+    }
+    const match = queried.bot
+    const snapshot = statusSnapshotOfRecord(match, match.depth, {
+      botKind: match.botKind,
+      parentBotName: match.parentBotName,
+      section: match.section,
+      sectionId: match.sectionId,
+      about: match.about,
+      aboutTruncated: false,
+    })
+    return {
+      ok: true,
+      bot: {
+        id: snapshot.id,
+        name: snapshot.name,
+        about: match.about,
+        botKind: snapshot.botKind,
+        parentBotId: snapshot.parentBotId,
+        parentBotName: snapshot.parentBotName,
+        depth: snapshot.depth,
+        relationship: match.relationship,
+        section: snapshot.section,
+        sectionId: snapshot.sectionId,
+        backend: snapshot.backend,
+        cliHarnessId: snapshot.cliHarnessId,
+        cliModel: snapshot.cliModel,
+        cliReasoningEffort: snapshot.cliReasoningEffort,
+        state: snapshot.state,
+        busy: snapshot.busy,
+        compacting: snapshot.compacting,
+        waitingApproval: snapshot.waitingApproval,
+        lastMessage: snapshot.lastMessage,
+        lastMessageAt: snapshot.lastMessageAt,
+        unread: snapshot.unread,
+        queuedCount: snapshot.queuedCount,
+        model: snapshot.model,
+      },
+    }
+  }
+
   async function listBotsFromTool(input: {
     callerBotId: string
     scope: ListBotsScope
@@ -8779,6 +8836,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         maxDepth: maxSubBotDepth,
         createSubBot: createSubBotFromTool,
         updateBot: updateBotFromTool,
+        getBot: getBotFromTool,
         getBotStatus: getSubBotStatusFromTool,
         listBots: listBotsFromTool,
         stopSubBot: stopSubBotFromTool,
@@ -12472,6 +12530,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       maxDepth: maxSubBotDepth,
       createSubBot: createSubBotFromTool,
       updateBot: updateBotFromTool,
+      getBot: getBotFromTool,
       getBotStatus: getSubBotStatusFromTool,
       listBots: listBotsFromTool,
       stopSubBot: stopSubBotFromTool,

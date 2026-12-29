@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
+import { toolInput, toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   parseBotAgentsMd,
@@ -19,10 +19,12 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { BotCommunicationGuard } from '../src/main/botCommunication'
+import { createBotMcpBridgeServer } from '../src/main/botMcpBridge'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import { defaultBotProfileIdentity } from '../src/main/toolCatalog'
 import {
+  BOT_SUB_BOT_TOOL_NAMES,
   BOT_UNGROUPED_SECTION_NAME,
   canBotManageDescendant,
   canBotMessagePeer,
@@ -34,19 +36,23 @@ import {
   formatChannelSettleWakeText,
   formatSubBotSettleSummary,
   getBotDepth,
+  isBotVisibleToCaller,
   isDescendantBot,
   LIST_BOTS_ABOUT_PREVIEW_MAX_CHARS,
   listBotsByScope,
   listDescendantBots,
   matchesBotSearchTerms,
   matchesBotSectionFilter,
+  normalizeBotFullAbout,
   parseCreateBotModelArg,
+  queryBotForGet,
   queryBotsForList,
   registerSubBotTools,
   resolveBotParentMetadata,
   resolveEffectiveBotSection,
   resolveListBotsFilters,
   resolveListBotsScope,
+  type BotProfileSnapshot,
   type SubBotStatusSnapshot,
 } from '../src/main/botSubBots'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
@@ -1795,5 +1801,766 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(res.text).toContain('sub-bot (depth 0, parent: bot-missing-parent)')
     expect(res.text).toContain('section: Ungrouped')
     expect(res.text).toContain('about: "Handles fallback."')
+  })
+})
+
+describe('get_bot read-only tool: helpers, validation, visibility, privacy, live status, and Pi/CLI MCP parity', () => {
+  it('enforces shared visibility authorization, relationships, full about normalization, and indistinguishable errors in pure helpers', () => {
+    const groups = [{ id: 'grp-support', name: 'Support' }]
+    const longAbout = `Line 1: Customer support.\r\n\r\nLine 2: ${'Z'.repeat(550)} FULL_TAIL_SENTINEL`
+    const bots = [
+      { id: 'bot-lead', name: 'Lead', parentBotId: null, groupId: 'grp-support', about: 'Top-level lead.' },
+      { id: 'bot-peer', name: 'Support Peer', parentBotId: null, groupId: 'grp-support', about: longAbout },
+      { id: 'bot-ungrouped', name: 'Solo Peer', parentBotId: null, groupId: 'grp-deleted', about: '   ' },
+      { id: 'bot-child-1', name: 'Lead Worker 1', parentBotId: 'bot-lead', groupId: null, about: 'Worker one.' },
+      { id: 'bot-child-2', name: 'Lead Worker 2', parentBotId: 'bot-lead', groupId: null, about: 'Worker two.' },
+      { id: 'bot-foreign-sub', name: 'Secret Support Sub', parentBotId: 'bot-peer', groupId: null, about: 'Hidden.' },
+      { id: 'bot-orphan', name: 'Orphan Sub', parentBotId: 'bot-deleted-parent', groupId: null, about: 'Orphaned.' },
+    ]
+
+    expect(normalizeBotFullAbout('  a\r\n\x07b\n  ')).toBe('a\nb')
+    expect(normalizeBotFullAbout('   \r\n  ')).toBe('')
+
+    // Visibility matrix via isBotVisibleToCaller.
+    expect(isBotVisibleToCaller('bot-lead', 'bot-lead', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-lead', 'bot-child-1', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-lead', 'bot-peer', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-lead', 'bot-foreign-sub', bots)).toBe(false)
+    expect(isBotVisibleToCaller('bot-lead', 'bot-missing', bots)).toBe(false)
+
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-child-1', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-lead', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-child-2', bots)).toBe(true)
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-peer', bots)).toBe(false)
+    expect(isBotVisibleToCaller('bot-child-1', 'bot-foreign-sub', bots)).toBe(false)
+
+    // Top-level -> self, sub-bot, peer (with full untruncated >500 char multiline about), deleted-group -> Ungrouped.
+    const selfRes = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-lead', bots, groups })
+    expect(selfRes).toMatchObject({
+      ok: true,
+      bot: {
+        id: 'bot-lead',
+        botKind: 'top-level',
+        parentBotId: null,
+        parentBotName: null,
+        depth: 0,
+        relationship: 'self',
+        section: 'Support',
+        sectionId: 'grp-support',
+      },
+    })
+
+    const peerRes = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-peer', bots, groups })
+    expect(peerRes.ok).toBe(true)
+    if (peerRes.ok) {
+      expect(peerRes.bot.relationship).toBe('peer')
+      expect(peerRes.bot.botKind).toBe('top-level')
+      expect(peerRes.bot.about.length).toBeGreaterThan(550)
+      expect(peerRes.bot.about).toContain('\n\nLine 2:')
+      expect(peerRes.bot.about).toContain('FULL_TAIL_SENTINEL')
+    }
+
+    const childRes = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-child-1', bots, groups })
+    expect(childRes).toMatchObject({
+      ok: true,
+      bot: {
+        id: 'bot-child-1',
+        botKind: 'sub-bot',
+        parentBotId: 'bot-lead',
+        parentBotName: 'Lead',
+        depth: 1,
+        relationship: 'sub-bot',
+        section: 'Support',
+        sectionId: 'grp-support',
+      },
+    })
+
+    const ungroupedRes = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-ungrouped', bots, groups })
+    expect(ungroupedRes).toMatchObject({
+      ok: true,
+      bot: {
+        id: 'bot-ungrouped',
+        section: BOT_UNGROUPED_SECTION_NAME,
+        sectionId: null,
+        about: '',
+      },
+    })
+
+    // Sub-bot -> self, owner, fellow channel-member.
+    expect(queryBotForGet({ callerBotId: 'bot-child-1', targetBotId: 'bot-child-1', bots, groups })).toMatchObject({
+      ok: true,
+      bot: { relationship: 'self', botKind: 'sub-bot', parentBotId: 'bot-lead', parentBotName: 'Lead' },
+    })
+    expect(queryBotForGet({ callerBotId: 'bot-child-1', targetBotId: 'bot-lead', bots, groups })).toMatchObject({
+      ok: true,
+      bot: { relationship: 'owner', botKind: 'top-level', parentBotId: null, parentBotName: null },
+    })
+    expect(queryBotForGet({ callerBotId: 'bot-child-1', targetBotId: 'bot-child-2', bots, groups })).toMatchObject({
+      ok: true,
+      bot: { relationship: 'channel-member', botKind: 'sub-bot', parentBotId: 'bot-lead', parentBotName: 'Lead' },
+    })
+
+    // Orphan sub-bot inspecting self falls back safely to parentBotName: null and Ungrouped.
+    expect(queryBotForGet({ callerBotId: 'bot-orphan', targetBotId: 'bot-orphan', bots, groups })).toMatchObject({
+      ok: true,
+      bot: {
+        relationship: 'self',
+        botKind: 'sub-bot',
+        parentBotId: 'bot-deleted-parent',
+        parentBotName: null,
+        section: BOT_UNGROUPED_SECTION_NAME,
+        sectionId: null,
+      },
+    })
+
+    // Invisible foreign sub-bot vs nonexistent bot return identical error semantics without leaking name/existence.
+    const foreignErr = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-foreign-sub', bots, groups })
+    const missingErr = queryBotForGet({ callerBotId: 'bot-lead', targetBotId: 'bot-does-not-exist', bots, groups })
+    expect(foreignErr).toEqual({
+      ok: false,
+      code: 'not_found',
+      reason: 'Bot "bot-foreign-sub" was not found or is not visible to this bot.',
+    })
+    expect(missingErr).toEqual({
+      ok: false,
+      code: 'not_found',
+      reason: 'Bot "bot-does-not-exist" was not found or is not visible to this bot.',
+    })
+    if (!foreignErr.ok) {
+      expect(foreignErr.reason).not.toContain('Secret Support Sub')
+      expect(foreignErr.reason).not.toContain('sub-bot')
+      expect(foreignErr.reason).not.toContain('bot-peer')
+    }
+  })
+
+  it('registers get_bot with read-only policy, readOnlyTools exposure, strict schema validation, and clear text formatting', async () => {
+    expect(BOT_SUB_BOT_TOOL_NAMES).toContain('get_bot')
+    expect(toolSummary('get_bot', { botId: '  bot-123  ' })).toBe('bot-123')
+    expect(toolInput('get_bot', { botId: 'bot-123' })).toBeUndefined()
+
+    let getBotCalls = 0
+    const registry = new BotToolRegistry()
+    registerSubBotTools(registry, {
+      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      listBots: async () => ({ ok: true, bots: [] }),
+      getBot: async ({ targetBotId }) => {
+        getBotCalls++
+        if (targetBotId === 'bot-blank') {
+          return {
+            ok: true,
+            bot: {
+              id: 'bot-blank',
+              name: 'Blank Bot',
+              about: '',
+              botKind: 'top-level',
+              parentBotId: null,
+              parentBotName: null,
+              depth: 0,
+              relationship: 'peer',
+              section: 'Ungrouped',
+              sectionId: null,
+              backend: 'pi',
+              cliHarnessId: null,
+              cliModel: null,
+              cliReasoningEffort: null,
+              state: 'idle',
+              busy: false,
+              compacting: false,
+              waitingApproval: false,
+              lastMessage: null,
+              lastMessageAt: null,
+              unread: 0,
+              queuedCount: 0,
+              model: null,
+            },
+          }
+        }
+        return {
+          ok: true,
+          bot: {
+            id: 'bot-orphan-1',
+            name: 'Orphan CLI Worker',
+            about: 'First line\nSecond line',
+            botKind: 'sub-bot',
+            parentBotId: 'bot-deleted-owner',
+            parentBotName: null,
+            depth: 0,
+            relationship: 'self',
+            section: 'Ungrouped',
+            sectionId: null,
+            backend: 'cli-agent',
+            cliHarnessId: 'antigravity',
+            cliModel: 'gemini-2.5-pro',
+            cliReasoningEffort: 'high',
+            state: 'running',
+            busy: true,
+            compacting: false,
+            waitingApproval: true,
+            lastMessage: 'Working on task',
+            lastMessageAt: Date.UTC(2026, 11, 29, 12, 0, 0),
+            unread: 2,
+            queuedCount: 1,
+            model: null,
+          },
+        }
+      },
+      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+
+    const entry = registry.get('get_bot')
+    expect(entry).toBeDefined()
+    expect(entry?.category).toBe('agent-management')
+    expect(entry?.scope).toBe('bot')
+    expect(entry?.approval).toBe('none')
+    expect(entry?.readOnlySafe).toBe(true)
+    expect(entry?.mutating).toBe(false)
+    expect(entry?.botEligible).toBe(true)
+    expect(entry?.workflowEligible).toBe(false)
+    expect(registry.evaluatePolicy('get_bot', { botId: 'bot-blank' }, { botId: 'caller' })).toMatchObject({
+      decision: 'allow',
+      category: 'agent-management',
+      effectiveApproval: 'none',
+      mutating: false,
+    })
+
+    // Exposed in BOTH normal activeTools and readOnlyTools alongside list_bots.
+    const toolSet = registry.buildSessionToolSet({
+      botId: 'caller',
+      homeDir: '/tmp/caller',
+    })
+    expect(toolSet.activeTools).toContain('get_bot')
+    expect(toolSet.readOnlyTools).toContain('get_bot')
+    expect(toolSet.readOnlyTools).toContain('list_bots')
+
+    const auditEvents: unknown[] = []
+    const ctx = {
+      botId: 'caller',
+      profileIdentity: defaultBotProfileIdentity(),
+      emit: () => undefined,
+    }
+
+    // Invalid args rejected BEFORE calling options.getBot.
+    const invalidInputs: unknown[] = [
+      undefined,
+      null,
+      'bot-1',
+      ['bot-1'],
+      {},
+      { botId: '' },
+      { botId: '   ' },
+      { botId: 123 },
+      { botId: null },
+      { botId: 'bot-blank', extra: true },
+      { botId: 'bot-blank', scope: 'peers' },
+    ]
+    for (const bad of invalidInputs) {
+      const res = await registry.executeTool('get_bot', bad, ctx, {
+        recordAudit: (e) => auditEvents.push(e),
+      })
+      expect(res.isError, `Expected invalid_args for ${JSON.stringify(bad)}`).toBe(true)
+      expect((res.details as { code?: string })?.code).toBe('invalid_args')
+    }
+    expect(getBotCalls).toBe(0)
+
+    // Aborted signal fails cleanly without calling options.getBot.
+    const ac = new AbortController()
+    ac.abort()
+    const aborted = await registry.executeTool('get_bot', { botId: 'bot-blank' }, { ...ctx, signal: ac.signal })
+    expect(aborted.isError).toBe(true)
+    expect((aborted.details as { aborted?: boolean })?.aborted).toBe(true)
+    expect(getBotCalls).toBe(0)
+
+    // Blank about renders explicit "- About: No description".
+    const blankRes = await registry.executeTool(
+      'get_bot',
+      { botId: '  bot-blank  ' },
+      ctx,
+      { recordAudit: (e) => auditEvents.push(e) },
+    )
+    expect(blankRes.isError).toBeFalsy()
+    expect(blankRes.text).toContain('Bot "Blank Bot" (bot-blank)')
+    expect(blankRes.text).toContain('- Kind: top-level (depth 0)')
+    expect(blankRes.text).toContain('- Relationship: peer')
+    expect(blankRes.text).toContain('- Section: Ungrouped')
+    expect(blankRes.text).toContain('- About: No description')
+    expect(blankRes.text).toContain('- Model: app default')
+    expect(blankRes.text).toContain('- Last message: none')
+
+    // Sub-bot with deleted parent fallback + CLI backend + multiline about.
+    const orphanRes = await registry.executeTool(
+      'get_bot',
+      { botId: 'bot-orphan-1' },
+      ctx,
+      { recordAudit: (e) => auditEvents.push(e) },
+    )
+    expect(orphanRes.isError).toBeFalsy()
+    expect(orphanRes.text).toContain('- Kind: sub-bot (depth 0, parent: bot-deleted-owner)')
+    expect(orphanRes.text).toContain('- State: running (waiting for approval)')
+    expect(orphanRes.text).toContain('- Model: cli-agent/antigravity (gemini-2.5-pro), effort: high')
+    expect(orphanRes.text).toContain('- About:\nFirst line\nSecond line')
+    // Zero audit records emitted for read-only get_bot calls.
+    expect(auditEvents).toHaveLength(0)
+  })
+
+  it('enforces end-to-end visibility matrix, full about, privacy isolation, live status/renames, zero side effects, and CLI MCP bridge parity', async () => {
+    clearActivity('bot')
+    const dataDir = await makeTempDir('opengit-get-bot-integration-')
+    const results: Record<string, FakeToolResult> = {}
+    let leadId = ''
+    let leadChildId = ''
+    let leadSiblingId = ''
+    let supportBotId = ''
+    let pinnedSupportBotId = ''
+    let tempPeerId = ''
+    let foreignSubBotId = ''
+    let supportGroupId = ''
+    let tempGroupId = ''
+    const holdControl: { release?: () => void } = {}
+    let supportRunningResolve: (() => void) | null = null
+    const supportRunning = new Promise<void>((resolve) => {
+      supportRunningResolve = resolve
+    })
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, emit, callTool }) => {
+        if (sessionId === supportBotId && message === 'SEED_SUPPORT_PRIVATE') {
+          const tempAttachment = path.join(dataDir, 'support-secret-doc.txt')
+          await fs.writeFile(tempAttachment, 'GET_BOT_PRIVATE_ATTACHMENT_BODY_999', 'utf8')
+          results.seedRule = await callTool('add_rule', {
+            content: 'GET_BOT_PRIVATE_RULE_991 secret rule',
+          })
+          results.seedSkill = await callTool('add_skill', {
+            name: 'secret-skill',
+            description: 'GET_BOT_PRIVATE_SKILL_DESC_992 desc',
+            content: 'GET_BOT_PRIVATE_SKILL_BODY_993 steps',
+          })
+          results.seedAttachment = await callTool('bot_attachment_add', {
+            path: tempAttachment,
+            name: 'GET_BOT_PRIVATE_ATT_NAME_996.txt',
+          })
+        } else if (sessionId === supportBotId && message === 'HOLD_SUPPORT_BUSY') {
+          supportRunningResolve?.()
+          await new Promise<void>((resolve) => {
+            holdControl.release = resolve
+          })
+        } else if (sessionId === leadId && message === 'RUN_GET_BOT_TOP_LEVEL') {
+          results.rootSelf = await callTool('get_bot', { botId: leadId })
+          results.rootOwnChild = await callTool('get_bot', { botId: leadChildId })
+          results.rootPeerSupport = await callTool('get_bot', { botId: supportBotId })
+          results.rootPinnedPeer = await callTool('get_bot', { botId: pinnedSupportBotId })
+          results.rootTempPeer = await callTool('get_bot', { botId: tempPeerId })
+          results.rootForeignSub = await callTool('get_bot', { botId: foreignSubBotId })
+          results.rootMissing = await callTool('get_bot', { botId: 'bot-doesnotexist' })
+          results.rootExtraProp = await callTool('get_bot', { botId: supportBotId, includePrivate: true })
+          results.rootEmptyId = await callTool('get_bot', { botId: '   ' })
+        } else if (sessionId === leadChildId && message === 'RUN_GET_BOT_SUB') {
+          results.subSelf = await callTool('get_bot', { botId: leadChildId })
+          results.subOwner = await callTool('get_bot', { botId: leadId })
+          results.subSibling = await callTool('get_bot', { botId: leadSiblingId })
+          results.subOtherPeer = await callTool('get_bot', { botId: supportBotId })
+          results.subForeignSub = await callTool('get_bot', { botId: foreignSubBotId })
+          results.subMissing = await callTool('get_bot', { botId: 'bot-submissing' })
+          // Reading sibling via get_bot must NOT grant permission to message_bot sibling!
+          results.subMessageSiblingAfterGet = await callTool('message_bot', {
+            botId: leadSiblingId,
+            text: 'Should still be blocked',
+          })
+        } else if (sessionId === leadId && message === 'RUN_GET_BOT_AFTER_LIVE_UPDATES') {
+          results.afterRenameChild = await callTool('get_bot', { botId: leadChildId })
+          results.afterDeleteGroupTemp = await callTool('get_bot', { botId: tempPeerId })
+          results.afterSupportRunning = await callTool('get_bot', { botId: supportBotId })
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const events: Array<AppEvents['bots:event']> = []
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event') events.push(payload as AppEvents['bots:event'])
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const supportGroup = await manager.api.createGroup('Support')
+    const tempGroup = await manager.api.createGroup('Temporary')
+    supportGroupId = supportGroup.id
+    tempGroupId = tempGroup.id
+
+    const longSupportAbout = `Customer support escalation specialist.\n\nDetails: ${'S'.repeat(560)} FULL_ABOUT_BEYOND_500_MARKER`
+    const lead = await manager.api.create({ name: 'Triage Lead', about: 'Coordinates triage.' })
+    const supportBot = await manager.api.create({ name: 'Support Desk', about: longSupportAbout })
+    const pinnedSupportBot = await manager.api.create({ name: 'Pinned Escalations', about: '' })
+    const tempPeer = await manager.api.create({ name: 'Temp Peer', about: 'Handles temporary tasks.' })
+    const leadChild = await manager.api.create({
+      name: 'Lead Worker',
+      about: 'Sub-bot for triage.',
+      parentBotId: lead.id,
+    })
+    const leadSibling = await manager.api.create({
+      name: 'Lead Reviewer',
+      about: 'Second sub-bot for triage.',
+      parentBotId: lead.id,
+    })
+    const foreignSub = await manager.api.create({
+      name: 'Hidden Support Worker',
+      about: 'Secret foreign sub-bot.',
+      parentBotId: supportBot.id,
+    })
+
+    leadId = lead.id
+    leadChildId = leadChild.id
+    leadSiblingId = leadSibling.id
+    supportBotId = supportBot.id
+    pinnedSupportBotId = pinnedSupportBot.id
+    tempPeerId = tempPeer.id
+    foreignSubBotId = foreignSub.id
+
+    await manager.api.setBotGroup(lead.id, supportGroup.id)
+    await manager.api.setBotGroup(supportBot.id, supportGroup.id)
+    await manager.api.setBotGroup(pinnedSupportBot.id, supportGroup.id)
+    await manager.api.setPinned(pinnedSupportBot.id, true)
+    await manager.api.setBotGroup(tempPeer.id, tempGroup.id)
+    // Assign an MCP server to supportBot to verify mcpServers is never leaked by get_bot.
+    await manager.api.update(supportBot.id, { mcpServers: ['private-mcp-server-secret'] })
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    db.createRoutine({
+      id: 'routine-get-bot-994',
+      botId: supportBot.id,
+      name: 'GET_BOT_PRIVATE_ROUTINE_NAME_994',
+      instructions: 'GET_BOT_PRIVATE_ROUTINE_BODY_995',
+      scheduleKind: 'cron',
+      runAt: null,
+      cronExpression: '0 9 * * *',
+      enabled: true,
+      nextRunAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    })
+
+    await manager.api.prompt(supportBot.id, 'SEED_SUPPORT_PRIVATE')
+    await waitFor(() => results.seedAttachment, (v) => Boolean(v))
+
+    // Snapshot Support Desk DB state and activity log count before calling get_bot.
+    const supportBefore = db.getBot(supportBotId)!
+    const supportMsgsBefore = db.listMessages(supportBotId).length
+    const supportKnowledgeBefore = db.listKnowledge(supportBotId).length
+    clearActivity('bot')
+
+    // Execute top-level and sub-bot get_bot suites.
+    await manager.api.prompt(lead.id, 'RUN_GET_BOT_TOP_LEVEL')
+    await waitFor(() => results.rootEmptyId, (v) => Boolean(v))
+
+    await manager.api.prompt(leadChild.id, 'RUN_GET_BOT_SUB')
+    await waitFor(() => results.subMessageSiblingAfterGet, (v) => Boolean(v))
+
+    // Zero approval prompts and zero activity log entries from get_bot reads.
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
+    expect(
+      activityLog('bot').filter((e) => e.detail.includes('get_bot') || e.label.includes('Get bot')),
+    ).toHaveLength(0)
+
+    // Zero side effects on target bot record, messages, or knowledge.
+    const supportAfter = db.getBot(supportBotId)!
+    expect(supportAfter.updatedAt).toBe(supportBefore.updatedAt)
+    expect(supportAfter.unread).toBe(supportBefore.unread)
+    expect(supportAfter.lastMessage).toBe(supportBefore.lastMessage)
+    expect(db.listMessages(supportBotId).length).toBe(supportMsgsBefore)
+    expect(db.listKnowledge(supportBotId).length).toBe(supportKnowledgeBefore)
+
+    // 1. Top-level visibility matrix + returned fields.
+    expect(results.rootSelf.isError).toBe(false)
+    expect((results.rootSelf.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: leadId,
+      name: 'Triage Lead',
+      about: 'Coordinates triage.',
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      depth: 0,
+      relationship: 'self',
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+
+    expect(results.rootOwnChild.isError).toBe(false)
+    expect((results.rootOwnChild.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: leadChildId,
+      name: 'Lead Worker',
+      about: 'Sub-bot for triage.',
+      botKind: 'sub-bot',
+      parentBotId: leadId,
+      parentBotName: 'Triage Lead',
+      depth: 1,
+      relationship: 'sub-bot',
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+    expect(results.rootOwnChild.text).toContain(`parent: Triage Lead (${leadId})`)
+    expect(results.rootOwnChild.text).toContain('- Relationship: sub-bot')
+
+    // Peer with >500-char multiline about: returned in FULL (never truncated!).
+    expect(results.rootPeerSupport.isError).toBe(false)
+    const supportSnapshot = (results.rootPeerSupport.details as { bot: BotProfileSnapshot }).bot
+    expect(supportSnapshot).toMatchObject({
+      id: supportBotId,
+      name: 'Support Desk',
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      depth: 0,
+      relationship: 'peer',
+      section: 'Support',
+      sectionId: supportGroupId,
+      backend: 'pi',
+      state: 'idle',
+      busy: false,
+      compacting: false,
+      waitingApproval: false,
+    })
+    expect(supportSnapshot.about).toBe(longSupportAbout)
+    expect(supportSnapshot.about.length).toBeGreaterThan(600)
+    expect(supportSnapshot.about).toContain('FULL_ABOUT_BEYOND_500_MARKER')
+    expect(results.rootPeerSupport.text).toContain('FULL_ABOUT_BEYOND_500_MARKER')
+    expect(results.rootPeerSupport.text).toContain('- Section: Support')
+
+    // Pinned peer retains assigned custom section (never "Pinned") and displays explicit "No description" for empty about.
+    expect(results.rootPinnedPeer.isError).toBe(false)
+    expect((results.rootPinnedPeer.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: pinnedSupportBotId,
+      about: '',
+      section: 'Support',
+      sectionId: supportGroupId,
+      relationship: 'peer',
+    })
+    expect(results.rootPinnedPeer.text).toContain('- About: No description')
+
+    // 2. Privacy isolation: NO private config/tokens/keys in get_bot text or details.
+    const serializedSupport = JSON.stringify(results.rootPeerSupport)
+    for (const secretToken of [
+      'GET_BOT_PRIVATE_RULE_991',
+      'GET_BOT_PRIVATE_SKILL_DESC_992',
+      'GET_BOT_PRIVATE_SKILL_BODY_993',
+      'GET_BOT_PRIVATE_ROUTINE_NAME_994',
+      'GET_BOT_PRIVATE_ROUTINE_BODY_995',
+      'GET_BOT_PRIVATE_ATT_NAME_996',
+      'GET_BOT_PRIVATE_ATTACHMENT_BODY_999',
+      'private-mcp-server-secret',
+      'SEED_SUPPORT_PRIVATE',
+    ]) {
+      expect(serializedSupport).not.toContain(secretToken)
+    }
+    for (const forbiddenKey of [
+      'rules',
+      'skills',
+      'routines',
+      'workflows',
+      'tasks',
+      'attachments',
+      'knowledge',
+      'prompts',
+      'agentsMd',
+      'homeDir',
+      'piSessionFile',
+      'cliSessionId',
+      'mcpServers',
+      'tools',
+      'settings',
+      'secrets',
+      'pinned',
+    ]) {
+      expect(supportSnapshot).not.toHaveProperty(forbiddenKey)
+    }
+
+    // 3. Unauthorized foreign sub-bot vs nonexistent bot: indistinguishable error, zero leakage!
+    expect(results.rootForeignSub.isError).toBe(true)
+    expect(results.rootMissing.isError).toBe(true)
+    expect(results.rootForeignSub.text).toBe(`Bot "${foreignSubBotId}" was not found or is not visible to this bot.`)
+    expect(results.rootMissing.text).toBe('Bot "bot-doesnotexist" was not found or is not visible to this bot.')
+    expect((results.rootForeignSub.details as { code?: string })?.code).toBe('not_found')
+    expect((results.rootMissing.details as { code?: string })?.code).toBe('not_found')
+    expect(JSON.stringify(results.rootForeignSub)).not.toContain('Hidden Support Worker')
+    expect(JSON.stringify(results.rootForeignSub)).not.toContain('Secret foreign sub-bot')
+
+    // Invalid args rejected cleanly.
+    expect(results.rootExtraProp.isError).toBe(true)
+    expect((results.rootExtraProp.details as { code?: string })?.code).toBe('invalid_args')
+    expect(results.rootEmptyId.isError).toBe(true)
+    expect((results.rootEmptyId.details as { code?: string })?.code).toBe('invalid_args')
+
+    // 4. Sub-bot visibility matrix: self, owner, fellow channel-member allowed; peer and foreign sub-bot denied identically.
+    expect(results.subSelf.isError).toBe(false)
+    expect((results.subSelf.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: leadChildId,
+      relationship: 'self',
+      botKind: 'sub-bot',
+      parentBotId: leadId,
+      parentBotName: 'Triage Lead',
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+    expect(results.subOwner.isError).toBe(false)
+    expect((results.subOwner.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: leadId,
+      relationship: 'owner',
+      botKind: 'top-level',
+      parentBotId: null,
+      parentBotName: null,
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+    expect(results.subSibling.isError).toBe(false)
+    expect((results.subSibling.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      id: leadSiblingId,
+      relationship: 'channel-member',
+      botKind: 'sub-bot',
+      parentBotId: leadId,
+      parentBotName: 'Triage Lead',
+      section: 'Support',
+      sectionId: supportGroupId,
+    })
+
+    for (const deniedKey of ['subOtherPeer', 'subForeignSub', 'subMissing'] as const) {
+      expect(results[deniedKey].isError).toBe(true)
+      expect((results[deniedKey].details as { code?: string })?.code).toBe('not_found')
+      expect(results[deniedKey].text).toMatch(/was not found or is not visible to this bot\.$/)
+    }
+    expect(JSON.stringify(results.subOtherPeer)).not.toContain('Support Desk')
+    expect(JSON.stringify(results.subForeignSub)).not.toContain('Hidden Support Worker')
+
+    // Reading fellow channel-member via get_bot did NOT grant direct message_bot permission!
+    expect(results.subMessageSiblingAfterGet.isError).toBe(true)
+
+    // 5. Live metadata & live running status updates: rename section, delete temp group, rename parent, hold supportBot busy!
+    await manager.api.renameGroup(supportGroupId, 'Customer Care')
+    await manager.api.deleteGroup(tempGroupId)
+    await manager.api.update(leadId, { name: 'Triage Commander' })
+
+    const holdPrompt = manager.api.prompt(supportBotId, 'HOLD_SUPPORT_BUSY')
+    await supportRunning
+    // Enqueue a second message while busy so queuedCount > 0 is also verified!
+    await manager.api.prompt(supportBotId, 'QUEUED_WHILE_BUSY')
+
+    await manager.api.prompt(lead.id, 'RUN_GET_BOT_AFTER_LIVE_UPDATES')
+    await waitFor(() => results.afterSupportRunning, (v) => Boolean(v))
+
+    holdControl.release?.()
+    await holdPrompt
+
+    expect((results.afterRenameChild.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      parentBotId: leadId,
+      parentBotName: 'Triage Commander',
+      section: 'Customer Care',
+      sectionId: supportGroupId,
+    })
+    expect(results.afterRenameChild.text).toContain(`parent: Triage Commander (${leadId})`)
+
+    expect((results.afterDeleteGroupTemp.details as { bot: BotProfileSnapshot }).bot).toMatchObject({
+      section: 'Ungrouped',
+      sectionId: null,
+    })
+
+    const runningSupport = (results.afterSupportRunning.details as { bot: BotProfileSnapshot }).bot
+    expect(runningSupport.state).toBe('running')
+    expect(runningSupport.busy).toBe(true)
+    expect(runningSupport.queuedCount).toBeGreaterThanOrEqual(1)
+    expect(results.afterSupportRunning.text).toContain('- State: running')
+
+    // 6. Pi + CLI MCP bridge parity: expose get_bot via BotMcpBridgeServer and verify tools/list + tools/call.
+    const mcpBridge = createBotMcpBridgeServer()
+    closeables.push(() => mcpBridge.close())
+    const mcpRegistry = new BotToolRegistry()
+    registerSubBotTools(mcpRegistry, {
+      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      listBots: async () => ({ ok: true, bots: [] }),
+      getBot: async ({ callerBotId, targetBotId }) => {
+        const allBots = db.listBots()
+        const groups = db.listGroups()
+        const q = queryBotForGet({ callerBotId, targetBotId, bots: allBots, groups })
+        if (!q.ok) return { ok: false, code: q.code, reason: q.reason }
+        return {
+          ok: true,
+          bot: {
+            id: q.bot.id,
+            name: q.bot.name,
+            about: q.bot.about,
+            botKind: q.bot.botKind,
+            parentBotId: q.bot.parentBotId,
+            parentBotName: q.bot.parentBotName,
+            depth: q.bot.depth,
+            relationship: q.bot.relationship,
+            section: q.bot.section,
+            sectionId: q.bot.sectionId,
+            backend: q.bot.backend,
+            cliHarnessId: q.bot.cliHarnessId,
+            cliModel: q.bot.cliModel,
+            cliReasoningEffort: q.bot.cliReasoningEffort,
+            state: 'idle',
+            busy: false,
+            compacting: false,
+            waitingApproval: false,
+            lastMessage: q.bot.lastMessage,
+            lastMessageAt: q.bot.lastMessageAt,
+            unread: q.bot.unread,
+            queuedCount: 0,
+            model: q.bot.model,
+          },
+        }
+      },
+      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    const binding = await mcpBridge.registerSession({
+      botId: leadId,
+      getBotName: () => 'Triage Commander',
+      homeDir: path.join(dataDir, 'bots', leadId),
+      registry: mcpRegistry,
+      getProfileIdentity: defaultBotProfileIdentity,
+      emit: () => undefined,
+    })
+    closeables.push(() => binding.revoke())
+
+    const rpc = async (method: string, params?: unknown) => {
+      const res = await fetch(binding.endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${binding.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      expect(res.status).toBe(200)
+      return (await res.json()) as { result?: Record<string, unknown> }
+    }
+
+    const listed = await rpc('tools/list')
+    const mcpTools = (listed.result?.tools as Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>) ?? []
+    const mcpGetBot = mcpTools.find((t) => t.name === 'get_bot')
+    expect(mcpGetBot).toBeDefined()
+    expect(mcpGetBot?.description).toContain('full public profile')
+    expect(mcpGetBot?.inputSchema).toMatchObject({
+      type: 'object',
+      required: ['botId'],
+      additionalProperties: false,
+    })
+
+    const mcpOk = await rpc('tools/call', { name: 'get_bot', arguments: { botId: supportBotId } })
+    expect(mcpOk.result?.isError).toBeFalsy()
+    const mcpOkText = ((mcpOk.result?.content as Array<{ text?: string }>)?.[0]?.text) ?? ''
+    expect(mcpOkText).toContain('FULL_ABOUT_BEYOND_500_MARKER')
+    expect(mcpOkText).toContain('Customer Care')
+    expect(mcpOkText).not.toContain('GET_BOT_PRIVATE_RULE_991')
+
+    const mcpDenied = await rpc('tools/call', { name: 'get_bot', arguments: { botId: foreignSubBotId } })
+    expect(mcpDenied.result?.isError).toBe(true)
+    const mcpDeniedText = ((mcpDenied.result?.content as Array<{ text?: string }>)?.[0]?.text) ?? ''
+    expect(mcpDeniedText).toBe(`Bot "${foreignSubBotId}" was not found or is not visible to this bot.`)
   })
 })
