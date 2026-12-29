@@ -536,8 +536,8 @@ export interface CreateBotsApiOptions {
   initialSettings?: AiSettings
   /** Profile-level idle compaction settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
   initialBotsSettings?: BotsSettings
-  /** Profile-level user context (optional display name and required IANA timezone). */
-  initialUserContext?: UserContextSettings
+  /** Profile-level user context (optional display name, required IANA timezone, optional free-form aboutMe). */
+  initialUserContext?: Partial<UserContextSettings>
   /** Optional clock override for deterministic idle-threshold testing. */
   now?: () => number
   /** Resolve the active profile's git identity for `BotToolContext`. */
@@ -813,7 +813,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     keptQueued: number
     pruned: number
   }
-  /** Read the current profile-level user context (`{ name, timezone }`). */
+  /** Read the current profile-level user context (`{ name, timezone, aboutMe }`). */
   getUserContext: () => UserContextSettings
   /** Return the currently resolved shell tool (`'bash'` or `'powershell'`) for bot command parity. */
   getActiveShellTool: () => AiWindowsShellTool
@@ -829,7 +829,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   locks: LockService
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
-  syncUserContext: (next: UserContextSettings) => Promise<void>
+  syncUserContext: (next: Partial<UserContextSettings>) => Promise<void>
   /** Synchronously stop timers, sessions, and databases, and return a promise that resolves once in-flight background work settles. */
   shutdown: () => Promise<void>
 } {
@@ -12753,9 +12753,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         armIdleDisposeTimer(live.botId, live)
       }
     },
-    async syncUserContext(next: UserContextSettings) {
+    async syncUserContext(next: Partial<UserContextSettings>) {
       const normalized = normalizeUserContextSettings(next, userContext)
-      if (normalized.name === userContext.name && normalized.timezone === userContext.timezone) {
+      if (
+        normalized.name === userContext.name &&
+        normalized.timezone === userContext.timezone &&
+        normalized.aboutMe === userContext.aboutMe
+      ) {
         return
       }
       const timezoneChanged = normalized.timezone !== userContext.timezone

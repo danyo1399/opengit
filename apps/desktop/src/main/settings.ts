@@ -155,7 +155,6 @@ export async function loadSettings(): Promise<AppSettings> {
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  cache = settings
   const encryptAvailable = canEncrypt()
   const providerKeysEncrypted: Record<string, string> = {}
   const storedProviders = settings.ai.providers.map((provider) => {
@@ -179,6 +178,7 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   }
   await fs.mkdir(path.dirname(settingsFile()), { recursive: true })
   await fs.writeFile(settingsFile(), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  cache = settings
   log.debug('settings saved', { file: settingsFile(), encryptedKeys: Object.keys(providerKeysEncrypted).length })
 }
 

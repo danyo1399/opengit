@@ -120,7 +120,7 @@ export interface AppState {
   dismissSavedAgentSessionsForCwd: (cwd: string) => void
   /** Keep paused saved agent sessions on disk (e.g. after a failed worktree removal closed their terminals). */
   preserveSavedAgentSessions: (sessions: readonly SavedAgentSession[]) => void
-  updateSettings: (patch: SettingsPatch) => Promise<void>
+  updateSettings: (patch: SettingsPatch) => Promise<boolean>
   /** Accept settings pushed from the main process unless this window still has its own saves in flight. */
   receiveSettings: (settings: AppSettings) => void
   /** Cache the canonical Git commonDir for `repoPath` so alias lookups resolve without extra IPC. */
@@ -518,11 +518,12 @@ export const useApp = create<AppState>()((set, get) => ({
     try {
       const settings = await saved
       // Only the last save's answer is taken: an earlier one would undo what was typed since.
-      if (savingSettings !== queued) return
+      if (savingSettings !== queued) return true
       const current = get().settings
       applyTheme(settings)
       set({ settings })
       syncConflictChecks(current, settings, get().repoStores)
+      return true
     } catch (error) {
       if (savingSettings === queued) {
         const current = get().settings
@@ -531,6 +532,7 @@ export const useApp = create<AppState>()((set, get) => ({
         syncConflictChecks(current, previous, get().repoStores)
       }
       toast('error', 'Could not save settings', errorMessage(error))
+      return false
     } finally {
       pendingSettingsSaves--
     }

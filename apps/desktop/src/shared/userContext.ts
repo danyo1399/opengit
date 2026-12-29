@@ -3,6 +3,9 @@ import type { UserContextSettings } from './types'
 /** Maximum character length for the optional profile-level user display name. */
 export const USER_CONTEXT_NAME_MAX_CHARS = 100
 
+/** Maximum character length for the optional profile-level free-form "About you" text. */
+export const USER_CONTEXT_ABOUT_MAX_CHARS = 4_000
+
 /** Fallback IANA timezone identifier used when the host timezone cannot be resolved. */
 export const DEFAULT_USER_CONTEXT_TIMEZONE = 'UTC'
 
@@ -11,6 +14,8 @@ const OFFSET_TIMEZONE_PATTERN = /^[+-]\d/
 const CONTROL_CHAR_TEST_PATTERN = /[\u0000-\u001F\u007F-\u009F]/
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_STRIP_PATTERN = /[\u0000-\u001F\u007F-\u009F]/g
+// eslint-disable-next-line no-control-regex
+const MULTILINE_CONTROL_CHAR_STRIP_PATTERN = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g
 
 let cachedSupportedTimezones: readonly string[] | null = null
 
@@ -104,11 +109,36 @@ export function normalizeUserContextName(raw: unknown): string {
   return singleLine.slice(0, USER_CONTEXT_NAME_MAX_CHARS).trimEnd()
 }
 
-/** Fresh default profile-level user context (blank name, resolved system IANA timezone or `'UTC'`). */
+/**
+ * Normalize the optional profile-level free-form "About you" text:
+ * converts CRLF/CR line endings to LF, strips NUL and disallowed control characters
+ * while preserving tabs and newlines, trims outer whitespace, and safely clamps persisted/API
+ * values at `USER_CONTEXT_ABOUT_MAX_CHARS` (without splitting UTF-16 surrogate pairs).
+ * Empty or whitespace-only values normalize to `''`.
+ */
+export function normalizeUserContextAboutMe(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(MULTILINE_CONTROL_CHAR_STRIP_PATTERN, '')
+    .trim()
+  if (normalized.length <= USER_CONTEXT_ABOUT_MAX_CHARS) return normalized
+  let clamped = normalized.slice(0, USER_CONTEXT_ABOUT_MAX_CHARS)
+  if (clamped.length > 0) {
+    const lastCode = clamped.charCodeAt(clamped.length - 1)
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      clamped = clamped.slice(0, -1)
+    }
+  }
+  return clamped.trimEnd()
+}
+
+/** Fresh default profile-level user context (blank name, resolved system IANA timezone or `'UTC'`, blank aboutMe). */
 export function defaultUserContextSettings(): UserContextSettings {
   return {
     name: '',
     timezone: resolveSystemTimezone(),
+    aboutMe: '',
   }
 }
 
@@ -118,7 +148,7 @@ export const DEFAULT_USER_CONTEXT_SETTINGS: UserContextSettings = defaultUserCon
 /**
  * Normalize profile-level user context settings from disk or a partial patch.
  * Missing or invalid timezones fall back to `base.timezone` (when valid) or the resolved
- * system timezone / `'UTC'`, without discarding a valid stored timezone on unrelated updates.
+ * system timezone / `'UTC'`, without discarding valid stored fields on unrelated or partial updates.
  */
 export function normalizeUserContextSettings(
   raw: unknown,
@@ -126,11 +156,13 @@ export function normalizeUserContextSettings(
 ): UserContextSettings {
   const baseName = typeof base?.name === 'string' ? normalizeUserContextName(base.name) : ''
   const baseTimezone = normalizeIanaTimezone(base?.timezone) ?? resolveSystemTimezone()
+  const baseAboutMe = typeof base?.aboutMe === 'string' ? normalizeUserContextAboutMe(base.aboutMe) : ''
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { name: baseName, timezone: baseTimezone }
+    return { name: baseName, timezone: baseTimezone, aboutMe: baseAboutMe }
   }
   const obj = raw as Record<string, unknown>
   const name = 'name' in obj && typeof obj.name === 'string' ? normalizeUserContextName(obj.name) : baseName
   const timezone = 'timezone' in obj ? (normalizeIanaTimezone(obj.timezone) ?? baseTimezone) : baseTimezone
-  return { name, timezone }
+  const aboutMe = 'aboutMe' in obj && typeof obj.aboutMe === 'string' ? normalizeUserContextAboutMe(obj.aboutMe) : baseAboutMe
+  return { name, timezone, aboutMe }
 }

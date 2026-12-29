@@ -273,6 +273,8 @@ export interface UserContextSettings {
   name: string
   /** Required valid IANA timezone identifier (defaults to resolved system timezone or `'UTC'`). */
   timezone: string
+  /** Optional free-form Markdown/plain text about the user shared with all bots in the profile (blank allowed). */
+  aboutMe: string
 }
 
 /** Profile-level configuration for persistent AI bots. */

@@ -11,9 +11,11 @@ import {
   normalizeConflictPrevention,
   normalizeConflictRepoKey,
   normalizeIanaTimezone,
+  normalizeUserContextAboutMe,
   normalizeUserContextName,
   parseBaseBranchPatternsText,
   PREVIEW_FEATURES,
+  USER_CONTEXT_ABOUT_MAX_CHARS,
   USER_CONTEXT_NAME_MAX_CHARS,
   visibleGraphColumnCount,
   type GraphColumnKey,
@@ -2865,17 +2867,82 @@ function BotsSection() {
 
   const savedName = userContext.name
   const savedTimezone = userContext.timezone
+  const savedAboutMe = userContext.aboutMe
   const [nameText, setNameText] = useState(savedName)
+  const [aboutMeText, setAboutMeText] = useState(savedAboutMe)
+  const [aboutMeSaveStatus, setAboutMeSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const aboutMeSaveSeqRef = useRef(0)
+  const aboutMeSavedTimerRef = useRef<number | null>(null)
+  const aboutMeId = useId()
+  const aboutMeHintId = `${aboutMeId}-hint`
+  const aboutMeCounterId = `${aboutMeId}-counter`
+  const aboutMeErrorId = `${aboutMeId}-error`
+
+  const clearAboutMeSavedTimer = () => {
+    if (aboutMeSavedTimerRef.current !== null) {
+      window.clearTimeout(aboutMeSavedTimerRef.current)
+      aboutMeSavedTimerRef.current = null
+    }
+  }
+
+  useEffect(() => clearAboutMeSavedTimer, [])
 
   useEffect(() => {
     setNameText(savedName)
   }, [savedName])
+
+  useEffect(() => {
+    setAboutMeText(savedAboutMe)
+  }, [savedAboutMe])
+
+  useEffect(() => {
+    aboutMeSaveSeqRef.current++
+    clearAboutMeSavedTimer()
+    setAboutMeSaveStatus('idle')
+  }, [profiles.current])
 
   const commitUserName = () => {
     const normalized = normalizeUserContextName(nameText)
     setNameText(normalized)
     if (normalized !== savedName) {
       void update({ userContext: { name: normalized } })
+    }
+  }
+
+  const aboutMeLength = aboutMeText.replace(/\r\n?/g, '\n').length
+  const isAboutMeOverLimit = aboutMeLength > USER_CONTEXT_ABOUT_MAX_CHARS
+  const aboutMeError = isAboutMeOverLimit
+    ? `About you must be ${USER_CONTEXT_ABOUT_MAX_CHARS.toLocaleString('en-US')} characters or fewer.`
+    : aboutMeSaveStatus === 'error'
+      ? 'Could not save changes. Please try again.'
+      : undefined
+  const aboutMeDescribedBy = [aboutMeHintId, aboutMeCounterId, aboutMeError ? aboutMeErrorId : undefined]
+    .filter(Boolean)
+    .join(' ')
+
+  const commitUserAboutMe = async () => {
+    if (isAboutMeOverLimit) return
+    const normalized = normalizeUserContextAboutMe(aboutMeText)
+    setAboutMeText(normalized)
+    if (normalized === savedAboutMe) {
+      if (aboutMeSaveStatus === 'error') setAboutMeSaveStatus('idle')
+      return
+    }
+    const seq = ++aboutMeSaveSeqRef.current
+    clearAboutMeSavedTimer()
+    setAboutMeSaveStatus('saving')
+    const ok = await update({ userContext: { aboutMe: normalized } })
+    if (aboutMeSaveSeqRef.current !== seq) return
+    if (ok) {
+      setAboutMeSaveStatus('saved')
+      aboutMeSavedTimerRef.current = window.setTimeout(() => {
+        aboutMeSavedTimerRef.current = null
+        if (aboutMeSaveSeqRef.current === seq) {
+          setAboutMeSaveStatus('idle')
+        }
+      }, 2500)
+    } else {
+      setAboutMeSaveStatus('error')
     }
   }
 
@@ -2983,6 +3050,81 @@ function BotsSection() {
               onChange={(timezone) => void update({ userContext: { timezone } })}
             />
           </Row>
+          <div className="og-pref__row og-pref__row--stack og-pref__bots-about">
+            <div className="og-pref__label">
+              <label className="og-pref__bots-about-label" htmlFor={aboutMeId}>
+                About you
+              </label>
+              <div id={aboutMeHintId} className="og-hint">
+                Optional. Free-form plain text or Markdown shared with every bot in this profile and written into each
+                bot&apos;s generated AGENTS.md (up to {USER_CONTEXT_ABOUT_MAX_CHARS.toLocaleString('en-US')} characters).
+                Do not include secrets or credentials.
+              </div>
+            </div>
+            <div className="og-pref__bots-about-field">
+              <textarea
+                id={aboutMeId}
+                data-testid="bots-user-about"
+                rows={6}
+                className={cx('og-textarea og-pref__bots-about-textarea', aboutMeError && 'og-input--invalid')}
+                aria-describedby={aboutMeDescribedBy}
+                aria-invalid={aboutMeError ? true : undefined}
+                placeholder="Role, working preferences, tech stack, or standing context every bot should know…"
+                value={aboutMeText}
+                onChange={(event) => {
+                  setAboutMeText(event.target.value)
+                  if (aboutMeSaveStatus !== 'idle') {
+                    clearAboutMeSavedTimer()
+                    setAboutMeSaveStatus('idle')
+                  }
+                }}
+                onBlur={() => void commitUserAboutMe()}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    if (aboutMeText !== savedAboutMe || aboutMeSaveStatus !== 'idle') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      aboutMeSaveSeqRef.current++
+                      clearAboutMeSavedTimer()
+                      setAboutMeText(savedAboutMe)
+                      setAboutMeSaveStatus('idle')
+                    }
+                  }
+                }}
+              />
+              <div className="og-pref__bots-about-meta">
+                <div className="og-pref__bots-about-feedback">
+                  {aboutMeError ? (
+                    <span id={aboutMeErrorId} role="alert" className="og-error-text" data-testid="bots-user-about-error">
+                      {aboutMeError}
+                    </span>
+                  ) : aboutMeSaveStatus === 'saving' ? (
+                    <span className="og-pref__bots-about-status" role="status" aria-live="polite" data-testid="bots-user-about-status">
+                      Saving…
+                    </span>
+                  ) : aboutMeSaveStatus === 'saved' ? (
+                    <span
+                      className="og-pref__bots-about-status og-pref__bots-about-status--saved"
+                      role="status"
+                      aria-live="polite"
+                      data-testid="bots-user-about-saved"
+                    >
+                      Saved
+                    </span>
+                  ) : (
+                    <span className="og-pref__bots-about-status">Saves when you leave this field. Press Escape to revert.</span>
+                  )}
+                </div>
+                <span
+                  id={aboutMeCounterId}
+                  className={cx('og-pref__bots-about-counter', isAboutMeOverLimit && 'og-pref__bots-about-counter--over')}
+                  data-testid="bots-user-about-counter"
+                >
+                  {aboutMeLength.toLocaleString('en-US')} / {USER_CONTEXT_ABOUT_MAX_CHARS.toLocaleString('en-US')}
+                </span>
+              </div>
+            </div>
+          </div>
         </Group>
       ),
     },

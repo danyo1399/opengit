@@ -515,13 +515,13 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(parseBotAgentsMd(withRules).about).toBe('Be direct.')
   })
 
-  it('renders ## About the user after ## About and before ## Chat history with optional name, required IANA timezone, and sub-bot support', () => {
+  it('renders ## About the user after ## About and before ## Chat history with optional name, required IANA timezone, optional free-form aboutMe, and sub-bot support', () => {
     const withName = renderBotAgentsMd({
       id: 'bot-aabbcc',
       name: 'Planner',
       createdAt: Date.UTC(2026, 11, 20),
       about: 'Help plan releases.',
-      userContext: { name: '  Ada\nLovelace  ', timezone: 'America/New_York' },
+      userContext: { name: '  Ada\nLovelace  ', timezone: 'America/New_York', aboutMe: '' },
     })
     const expectedWithName = [
       '## About the user',
@@ -534,7 +534,62 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(withName).not.toMatch(/UTC[+-]\d|GMT[+-]\d/i)
     expect(parseBotAgentsMd(withName).about).toBe('Help plan releases.')
 
-    // Blank name omits the Name bullet while keeping Timezone and the interpretation bullet.
+    // Blank / whitespace-only aboutMe produces byte-for-byte identical output to omitted aboutMe.
+    const withWhitespaceAbout = renderBotAgentsMd({
+      id: 'bot-aabbcc',
+      name: 'Planner',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Help plan releases.',
+      userContext: { name: 'Ada Lovelace', timezone: 'America/New_York', aboutMe: '   \r\n\t  ' },
+    })
+    expect(withWhitespaceAbout).toBe(withName)
+
+    // Non-empty aboutMe appends verbatim normalized Markdown after the timezone bullet and before ## Chat history.
+    const withAboutMe = renderBotAgentsMd({
+      id: 'bot-aabbcc',
+      name: 'Planner',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: 'Help plan releases.',
+      userContext: {
+        name: 'Ada Lovelace',
+        timezone: 'America/New_York',
+        aboutMe: '  Staff engineer working on distributed systems.\r\n\r\n- Prefer terse diffs\r- Avoid emojis\u0000  ',
+      },
+    })
+    const expectedWithAboutMe = [
+      '## About the user',
+      '',
+      '- Name: Ada Lovelace',
+      '- Timezone: America/New_York',
+      '- Interpret dates and times in this timezone unless the user specifies another.',
+      '',
+      'Staff engineer working on distributed systems.',
+      '',
+      '- Prefer terse diffs',
+      '- Avoid emojis',
+    ].join('\n')
+    expect(withAboutMe).toContain(`\n\n## About\n\nHelp plan releases.\n\n${expectedWithAboutMe}\n\n## Chat history\n`)
+    expect(parseBotAgentsMd(withAboutMe).about).toBe('Help plan releases.')
+
+    // Markdown headings inside userContext.aboutMe (including ## About / ## Profile) never corrupt parseBotAgentsMd,
+    // even when the bot itself has an empty ## About section.
+    const emptyBotWithHeadingsInUserAbout = renderBotAgentsMd({
+      id: 'bot-head01',
+      name: 'Empty Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      about: '',
+      userContext: {
+        name: '',
+        timezone: 'UTC',
+        aboutMe: '## About\n\nUser bio heading\n\n## Profile\n\nAnother heading',
+      },
+    })
+    expect(emptyBotWithHeadingsInUserAbout).toContain(
+      '## About the user\n\n- Timezone: UTC\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## About\n\nUser bio heading\n\n## Profile\n\nAnother heading\n\n## Chat history\n',
+    )
+    expect(parseBotAgentsMd(emptyBotWithHeadingsInUserAbout).about).toBe('')
+
+    // Blank name omits the Name bullet while keeping Timezone, interpretation bullet, and optional aboutMe.
     const blankName = renderBotAgentsMd({
       id: 'bot-ddeeff',
       name: 'Helper',
@@ -552,7 +607,7 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(blankName).not.toContain('- Name:')
     expect(parseBotAgentsMd(blankName).about).toBe('General assistant.')
 
-    // Sub-bots also receive ## About the user and round-trip ## About cleanly.
+    // Sub-bots also receive ## About the user (including aboutMe) and round-trip ## About cleanly.
     const subBot = renderBotAgentsMd({
       id: 'bot-sub111',
       name: 'Child Worker',
@@ -560,9 +615,15 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       about: 'Focused child worker.',
       parentBotId: 'bot-aabbcc',
       parentBotName: 'Planner',
-      userContext: { name: 'Ada', timezone: 'Europe/London' },
+      userContext: {
+        name: 'Ada',
+        timezone: 'Europe/London',
+        aboutMe: 'Prefer strict TypeScript and small PRs.',
+      },
     })
-    expect(subBot).toContain('\n\n## About the user\n\n- Name: Ada\n- Timezone: Europe/London\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
+    expect(subBot).toContain(
+      '\n\n## About the user\n\n- Name: Ada\n- Timezone: Europe/London\n- Interpret dates and times in this timezone unless the user specifies another.\n\nPrefer strict TypeScript and small PRs.\n\n## Chat history\n',
+    )
     expect(parseBotAgentsMd(subBot)).toEqual({
       id: 'bot-sub111',
       name: 'Child Worker',
@@ -572,9 +633,9 @@ describe('AGENTS.md generation and parsing round-trip', () => {
       about: 'Focused child worker.',
     })
 
-    // Guidance word count remains concise (<= 250 words).
-    const guidanceStart = withName.indexOf('## Conversation history and rules')
-    const guidanceWords = withName.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
+    // Guidance word count remains concise (<= 275 words) and unaffected by aboutMe.
+    const guidanceStart = withAboutMe.indexOf('## Conversation history and rules')
+    const guidanceWords = withAboutMe.slice(guidanceStart).trim().split(/\s+/).filter(Boolean)
     expect(guidanceWords.length).toBeLessThanOrEqual(275)
   })
 
@@ -4924,14 +4985,45 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(writtenTargets).toEqual([])
 
     // 4. Calling syncUserContext with unchanged values performs zero writes (content-diffed).
-    await mgr1.syncUserContext({ name: '  Ada  ', timezone: 'utc' })
+    await mgr1.syncUserContext({ name: '  Ada  ', timezone: 'utc', aboutMe: '  \n ' })
     expect(writtenTargets).toEqual([])
 
-    // 5. Changing userContext rewrites all bots' AGENTS.md (including sub-bot) and live session picks it up next turn.
-    await mgr1.syncUserContext({ name: 'Grace', timezone: 'America/New_York' })
+    // 5. Changing only aboutMe rewrites all bots' AGENTS.md (including sub-bot) and live session picks it up next turn.
+    await mgr1.syncUserContext({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: 'Principal engineer.\r\n\r\n- Prefer minimal patches',
+    })
     expect(writtenTargets.sort()).toEqual([childPath, parentPath].sort())
-    expect(await fs.readFile(parentPath, 'utf8')).toContain('## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
-    expect(await fs.readFile(childPath, 'utf8')).toContain('## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
+    expect(await fs.readFile(parentPath, 'utf8')).toContain(
+      '## About the user\n\n- Name: Ada\n- Timezone: UTC\n- Interpret dates and times in this timezone unless the user specifies another.\n\nPrincipal engineer.\n\n- Prefer minimal patches\n\n## Chat history\n',
+    )
+    expect(await fs.readFile(childPath, 'utf8')).toContain(
+      '## About the user\n\n- Name: Ada\n- Timezone: UTC\n- Interpret dates and times in this timezone unless the user specifies another.\n\nPrincipal engineer.\n\n- Prefer minimal patches\n\n## Chat history\n',
+    )
+
+    // Unchanged aboutMe (equivalent after normalization) performs zero writes.
+    writtenTargets.length = 0
+    await mgr1.syncUserContext({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: '  Principal engineer.\n\n- Prefer minimal patches  ',
+    })
+    expect(writtenTargets).toEqual([])
+
+    // 5b. Changing name/timezone/aboutMe rewrites all bots' AGENTS.md (including sub-bot) and live session picks it up next turn.
+    await mgr1.syncUserContext({
+      name: 'Grace',
+      timezone: 'America/New_York',
+      aboutMe: 'Focus on compiler reliability.',
+    })
+    expect(writtenTargets.sort()).toEqual([childPath, parentPath].sort())
+    expect(await fs.readFile(parentPath, 'utf8')).toContain(
+      '## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\nFocus on compiler reliability.\n\n## Chat history\n',
+    )
+    expect(await fs.readFile(childPath, 'utf8')).toContain(
+      '## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\nFocus on compiler reliability.\n\n## Chat history\n',
+    )
 
     const s2 = waitSettled()
     await mgr1.api.prompt(parent.id, 'Turn 2')
@@ -4942,40 +5034,53 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       .join('\n')
     expect(sys2).toContain('- Name: Grace')
     expect(sys2).toContain('- Timezone: America/New_York')
+    expect(sys2).toContain('Focus on compiler reliability.')
 
-    // 6. Update bot still includes current userContext.
+    // 6. Update bot still includes current userContext (including aboutMe).
     await mgr1.api.update(parent.id, { about: 'Updated lead.' })
     const afterUpdate = await fs.readFile(parentPath, 'utf8')
-    expect(afterUpdate).toContain('## About\n\nUpdated lead.\n\n## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n')
+    expect(afterUpdate).toContain(
+      '## About\n\nUpdated lead.\n\n## About the user\n\n- Name: Grace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\nFocus on compiler reliability.\n\n## Chat history\n',
+    )
 
     // 7. Write failure during syncUserContext is best-effort: does not throw and leaves existing files intact.
     const parentBeforeFailure = await fs.readFile(parentPath, 'utf8')
     failWrites = true
-    await expect(mgr1.syncUserContext({ name: 'Alan', timezone: 'Europe/London' })).resolves.toBeUndefined()
+    await expect(
+      mgr1.syncUserContext({ name: 'Alan', timezone: 'Europe/London', aboutMe: 'Cryptography lead.' }),
+    ).resolves.toBeUndefined()
     expect(await fs.readFile(parentPath, 'utf8')).toBe(parentBeforeFailure)
     failWrites = false
 
     // 8. Access refresh (open) reconciles the updated userContext into AGENTS.md.
     await mgr1.api.open(parent.id)
-    expect(await fs.readFile(parentPath, 'utf8')).toContain('## About the user\n\n- Name: Alan\n- Timezone: Europe/London\n')
+    expect(await fs.readFile(parentPath, 'utf8')).toContain(
+      '## About the user\n\n- Name: Alan\n- Timezone: Europe/London\n- Interpret dates and times in this timezone unless the user specifies another.\n\nCryptography lead.\n\n## Chat history\n',
+    )
     mgr1.shutdown()
 
-    // 9. Startup refresh reconciles stale AGENTS.md on disk with the manager's initialUserContext.
+    // 9. Startup refresh reconciles stale AGENTS.md on disk with the manager's initialUserContext (blank aboutMe removes block cleanly).
     const mgr2 = createBotsApi({
       backend,
       dataDir: () => dataDir,
       initialSettings: aiSettings,
-      initialUserContext: { name: '', timezone: 'Asia/Tokyo' },
+      initialUserContext: { name: '', timezone: 'Asia/Tokyo', aboutMe: '' },
       emitEvent: () => undefined,
     })
     closeables.push(() => mgr2.shutdown())
     await mgr2.ready
     const parentAfterStartup = await fs.readFile(parentPath, 'utf8')
     const childAfterStartup = await fs.readFile(childPath, 'utf8')
-    expect(parentAfterStartup).toContain('## About the user\n\n- Timezone: Asia/Tokyo\n')
+    expect(parentAfterStartup).toContain(
+      '## About the user\n\n- Timezone: Asia/Tokyo\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n',
+    )
     expect(parentAfterStartup).not.toContain('- Name:')
-    expect(childAfterStartup).toContain('## About the user\n\n- Timezone: Asia/Tokyo\n')
+    expect(parentAfterStartup).not.toContain('Cryptography lead.')
+    expect(childAfterStartup).toContain(
+      '## About the user\n\n- Timezone: Asia/Tokyo\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n',
+    )
     expect(childAfterStartup).not.toContain('- Name:')
+    expect(childAfterStartup).not.toContain('Cryptography lead.')
   })
 })
 

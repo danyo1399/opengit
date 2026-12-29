@@ -1545,3 +1545,72 @@
   color: var(--text-muted);
   font-size: var(--font-size-sm);
 }
+
+/* Profile-level "About you" textarea in Preferences › Bots › About me */
+.og-pref__bots-about {
+  border-bottom: 0;
+}
+
+.og-pref__bots-about-label {
+  display: inline-block;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.og-pref__bots-about-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.og-pref__bots-about-textarea {
+  width: 100%;
+  min-height: 120px;
+  max-height: 360px;
+  resize: vertical;
+  overflow-y: auto;
+}
+
+.og-pref__bots-about-textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-pref__bots-about-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: 18px;
+}
+
+.og-pref__bots-about-feedback {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.og-pref__bots-about-status {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-pref__bots-about-status--saved {
+  color: var(--success);
+}
+
+.og-pref__bots-about-counter {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.og-pref__bots-about-counter--over {
+  color: var(--danger);
+  font-weight: 600;
+}

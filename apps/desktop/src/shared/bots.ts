@@ -3023,7 +3023,7 @@ export interface BotAgentsMdData {
   model?: AiModelRef | null
   rules?: readonly BotPromptRule[]
   skills?: readonly BotPromptSkill[]
-  userContext?: UserContextSettings
+  userContext?: Partial<UserContextSettings>
 }
 
 /**
@@ -3078,6 +3078,9 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     `- Timezone: ${userContext.timezone}`,
     '- Interpret dates and times in this timezone unless the user specifies another.',
   )
+  if (userContext.aboutMe) {
+    aboutUserLines.push('', userContext.aboutMe)
+  }
   sections.push(aboutUserLines.join('\n'))
   sections.push(
     isCliBot
@@ -3213,9 +3216,11 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   }
   const rawBody = match[2]
   let about = ''
+  const aboutUserHeading = /(?:^|\n)## About the user[ \t]*(?:\n|$)/.exec(rawBody)
+  const aboutSearchScope = aboutUserHeading ? rawBody.slice(0, aboutUserHeading.index) : rawBody
   const aboutHeading =
-    /(?:^|\n)## About[ \t]*(?:\n|$)/.exec(rawBody) ??
-    /(?:^|\n)## Profile[ \t]*(?:\n|$)/.exec(rawBody)
+    /(?:^|\n)## About[ \t]*(?:\n|$)/.exec(aboutSearchScope) ??
+    /(?:^|\n)## Profile[ \t]*(?:\n|$)/.exec(aboutSearchScope)
   if (aboutHeading) {
     let after = rawBody.slice(aboutHeading.index + aboutHeading[0].length)
     if (after.startsWith('\n')) after = after.slice(1)

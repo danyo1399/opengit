@@ -120,11 +120,16 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
     await page.keyboard.press('ArrowLeft')
     expect(await aboutMeTab.getAttribute('aria-selected')).toBe('true')
 
-    // Defaults: blank name and detected system timezone (or UTC).
+    // Defaults: blank name, detected system timezone (or UTC), and blank About you textarea with 0 / 4,000 counter.
     const nameInput = page.getByTestId('bots-user-name')
     const tzInput = page.getByTestId('bots-user-timezone')
+    const aboutInput = page.getByTestId('bots-user-about')
+    const aboutCounter = page.getByTestId('bots-user-about-counter')
     expect(await nameInput.inputValue()).toBe('')
     expect(await tzInput.inputValue()).toBe(expectedDefaultTimezone)
+    expect(await aboutInput.inputValue()).toBe('')
+    expect(await aboutCounter.textContent()).toBe('0 / 4,000')
+    expect(await page.getByRole('tabpanel', { name: 'About me' }).textContent()).toContain('Do not include secrets')
 
     // Invalid timezone cannot be saved and shows inline validation error while preserving stored timezone.
     await tzInput.fill('Mars/Olympus')
@@ -162,6 +167,82 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
     await expect
       .poll(async () => fs.readFile(childAgentsPath, 'utf8'))
       .toContain('## About\n\nHandle delegated tasks.\n\n## About the user\n\n- Name: Ada Lovelace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n')
+
+    // Typing into About you updates the counter without rewriting AGENTS.md on keystrokes; Escape reverts.
+    const parentStatBeforeAboutDraft = await fs.stat(parentAgentsPath)
+    const childStatBeforeAboutDraft = await fs.stat(childAgentsPath)
+    await aboutInput.click()
+    await aboutInput.fill('Unsaved draft text')
+    expect(await aboutCounter.textContent()).toBe('18 / 4,000')
+    expect((await fs.stat(parentAgentsPath)).mtimeMs).toBe(parentStatBeforeAboutDraft.mtimeMs)
+    expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatBeforeAboutDraft.mtimeMs)
+    await aboutInput.press('Escape')
+    expect(await aboutInput.inputValue()).toBe('')
+    expect(await aboutCounter.textContent()).toBe('0 / 4,000')
+
+    // Over-limit text (> 4,000 chars) shows inline error, refuses to save on blur, and leaves AGENTS.md untouched.
+    const overLimitText = 'A'.repeat(4_005)
+    await aboutInput.fill(overLimitText)
+    expect(await aboutCounter.textContent()).toBe('4,005 / 4,000')
+    await page.getByTestId('bots-user-about-error').waitFor()
+    await nameInput.focus()
+    expect((await fs.stat(parentAgentsPath)).mtimeMs).toBe(parentStatBeforeAboutDraft.mtimeMs)
+    expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatBeforeAboutDraft.mtimeMs)
+    await aboutInput.focus()
+    await aboutInput.press('Escape')
+    expect(await aboutInput.inputValue()).toBe('')
+    expect(await page.getByTestId('bots-user-about-error').count()).toBe(0)
+
+    // Valid multiline Markdown About you saves on blur, shows Saved indicator, and refreshes all bots' AGENTS.md.
+    const aboutMeMarkdown = 'Staff engineer working on developer tools.\n\n- Prefer concise responses\n- Use TypeScript examples'
+    await aboutInput.fill(`  ${aboutMeMarkdown}  `)
+    await nameInput.focus()
+    await page.getByTestId('bots-user-about-saved').waitFor()
+    expect(await aboutInput.inputValue()).toBe(aboutMeMarkdown)
+    expect(await aboutCounter.textContent()).toBe(`${aboutMeMarkdown.length} / 4,000`)
+
+    const expectedAboutUserBlock = [
+      '## About the user',
+      '',
+      '- Name: Ada Lovelace',
+      '- Timezone: America/New_York',
+      '- Interpret dates and times in this timezone unless the user specifies another.',
+      '',
+      aboutMeMarkdown,
+    ].join('\n')
+    await expect
+      .poll(async () => fs.readFile(parentAgentsPath, 'utf8'))
+      .toContain(`## About\n\nCoordinate engineering work.\n\n${expectedAboutUserBlock}\n\n## Chat history\n`)
+    await expect
+      .poll(async () => fs.readFile(childAgentsPath, 'utf8'))
+      .toContain(`## About\n\nHandle delegated tasks.\n\n${expectedAboutUserBlock}\n\n## Chat history\n`)
+
+    // Blurring without changes does not rewrite AGENTS.md.
+    const parentStatAfterAbout = await fs.stat(parentAgentsPath)
+    const childStatAfterAbout = await fs.stat(childAgentsPath)
+    await aboutInput.focus()
+    await nameInput.focus()
+    expect((await fs.stat(parentAgentsPath)).mtimeMs).toBe(parentStatAfterAbout.mtimeMs)
+    expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatAfterAbout.mtimeMs)
+
+    // Persistence failure surfaces an inline error without falsely claiming Saved, keeps prior saved text, and skips AGENTS.md rewrite.
+    const settingsPath = path.join(userDataDir, 'settings.json')
+    await fs.chmod(settingsPath, 0o444)
+    try {
+      await aboutInput.fill('Should fail to persist while read-only')
+      await nameInput.focus()
+      await page.getByTestId('bots-user-about-error').waitFor()
+      expect(await page.getByTestId('bots-user-about-saved').count()).toBe(0)
+      await expect.poll(() => aboutInput.inputValue()).toBe(aboutMeMarkdown)
+      expect((await fs.stat(parentAgentsPath)).mtimeMs).toBe(parentStatAfterAbout.mtimeMs)
+      expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatAfterAbout.mtimeMs)
+    } finally {
+      await fs.chmod(settingsPath, 0o644)
+    }
+    // Escape clears the save error cleanly.
+    await aboutInput.focus()
+    await aboutInput.press('Escape')
+    expect(await page.getByTestId('bots-user-about-error').count()).toBe(0)
 
     // Editing Idle compaction from its tab saves settings without rewriting AGENTS.md.
     const parentStatBeforeIdle = await fs.stat(parentAgentsPath)
@@ -203,11 +284,12 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
 
     // Verify settings.json persisted userContext alongside bots settings.
     const stored = JSON.parse(await fs.readFile(path.join(userDataDir, 'settings.json'), 'utf8')) as {
-      userContext?: { name: string; timezone: string }
+      userContext?: { name: string; timezone: string; aboutMe: string }
     }
     expect(stored.userContext).toEqual({
       name: 'Ada Lovelace',
       timezone: 'America/New_York',
+      aboutMe: aboutMeMarkdown,
     })
 
     // Restart the Electron app and confirm About me fields persist across restart.
@@ -225,5 +307,23 @@ describe('Bots profile user context (About me) & Preferences › Bots tabs E2E',
 
     expect(await page.getByTestId('bots-user-name').inputValue()).toBe('Ada Lovelace')
     expect(await page.getByTestId('bots-user-timezone').inputValue()).toBe('America/New_York')
+    expect(await page.getByTestId('bots-user-about').inputValue()).toBe(aboutMeMarkdown)
+    expect(await page.getByTestId('bots-user-about-counter').textContent()).toBe(`${aboutMeMarkdown.length} / 4,000`)
+
+    // Clearing About you back to blank persists and removes the free-form block cleanly without extra blank lines.
+    await page.getByTestId('bots-user-about').fill('   ')
+    await page.getByTestId('bots-user-name').focus()
+    await expect.poll(() => page.getByTestId('bots-user-about').inputValue()).toBe('')
+    expect(await page.getByTestId('bots-user-about-counter').textContent()).toBe('0 / 4,000')
+    await expect
+      .poll(async () => fs.readFile(parentAgentsPath, 'utf8'))
+      .toContain(
+        '## About\n\nCoordinate engineering work.\n\n## About the user\n\n- Name: Ada Lovelace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n',
+      )
+    await expect
+      .poll(async () => fs.readFile(childAgentsPath, 'utf8'))
+      .toContain(
+        '## About\n\nHandle delegated tasks.\n\n## About the user\n\n- Name: Ada Lovelace\n- Timezone: America/New_York\n- Interpret dates and times in this timezone unless the user specifies another.\n\n## Chat history\n',
+      )
   })
 })

@@ -19,10 +19,12 @@ import {
   normalizeIanaTimezone,
   normalizeLiveServerRoot,
   normalizeLiveServerRoots,
+  normalizeUserContextAboutMe,
   normalizeUserContextName,
   normalizeUserContextSettings,
   removeLiveServerRoot,
   resolveSystemTimezone,
+  USER_CONTEXT_ABOUT_MAX_CHARS,
   USER_CONTEXT_NAME_MAX_CHARS,
   validAutoFetchInterval,
   validWindowsShellTool,
@@ -358,15 +360,21 @@ describe('profile-level bots idle compaction settings', () => {
 })
 
 describe('profile-level user context settings', () => {
-  it('defaults missing userContext to blank name and resolved system IANA timezone (or UTC)', () => {
+  it('defaults missing userContext to blank name, resolved system IANA timezone (or UTC), and blank aboutMe', () => {
     const detected = resolveSystemTimezone()
     expect(normalizeIanaTimezone(detected)).toBe(detected)
-    expect(DEFAULT_USER_CONTEXT_SETTINGS).toEqual({ name: '', timezone: detected })
+    expect(DEFAULT_USER_CONTEXT_SETTINGS).toEqual({ name: '', timezone: detected, aboutMe: '' })
     expect(DEFAULT_SETTINGS.userContext).toEqual(DEFAULT_USER_CONTEXT_SETTINGS)
-    expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: detected })
-    expect(normalizeUserContextSettings(null)).toEqual({ name: '', timezone: detected })
-    expect(normalizeUserContextSettings('invalid')).toEqual({ name: '', timezone: detected })
-    expect(normalizeUserContextSettings([])).toEqual({ name: '', timezone: detected })
+    expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: detected, aboutMe: '' })
+    expect(normalizeUserContextSettings(null)).toEqual({ name: '', timezone: detected, aboutMe: '' })
+    expect(normalizeUserContextSettings('invalid')).toEqual({ name: '', timezone: detected, aboutMe: '' })
+    expect(normalizeUserContextSettings([])).toEqual({ name: '', timezone: detected, aboutMe: '' })
+    // Legacy settings objects missing `aboutMe` normalize cleanly without losing existing fields.
+    expect(normalizeUserContextSettings({ name: 'Ada', timezone: 'UTC' })).toEqual({
+      name: 'Ada',
+      timezone: 'UTC',
+      aboutMe: '',
+    })
   })
 
   it('falls back to UTC when system timezone cannot be resolved via Intl', () => {
@@ -375,7 +383,7 @@ describe('profile-level user context settings', () => {
     })
     try {
       expect(resolveSystemTimezone()).toBe(DEFAULT_USER_CONTEXT_TIMEZONE)
-      expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: 'UTC' })
+      expect(normalizeUserContextSettings(undefined)).toEqual({ name: '', timezone: 'UTC', aboutMe: '' })
     } finally {
       spy.mockRestore()
     }
@@ -406,10 +414,12 @@ describe('profile-level user context settings', () => {
     expect(normalizeUserContextSettings({ name: 'Ada', timezone: 'Mars/Olympus' })).toEqual({
       name: 'Ada',
       timezone: detected,
+      aboutMe: '',
     })
     expect(normalizeUserContextSettings({ timezone: '+05:00' })).toEqual({
       name: '',
       timezone: detected,
+      aboutMe: '',
     })
   })
 
@@ -425,16 +435,47 @@ describe('profile-level user context settings', () => {
     expect(normalizeUserContextName(longName)).toBe('A'.repeat(USER_CONTEXT_NAME_MAX_CHARS))
   })
 
-  it('preserves a valid stored timezone and name across unrelated settings merges and explicit overrides', () => {
+  it('normalizes aboutMe preserving Markdown/newlines/tabs, stripping control chars, and clamping at 4,000 chars', () => {
+    expect(USER_CONTEXT_ABOUT_MAX_CHARS).toBe(4_000)
+    expect(normalizeUserContextAboutMe('')).toBe('')
+    expect(normalizeUserContextAboutMe('   \t\r\n  ')).toBe('')
+    expect(normalizeUserContextAboutMe(null)).toBe('')
+    expect(normalizeUserContextAboutMe(42)).toBe('')
+
+    expect(
+      normalizeUserContextAboutMe('\r\n  Staff engineer.\r\n\r\n- Prefer TypeScript\r- Keep answers concise\n\t- Indented note  \n'),
+    ).toBe('Staff engineer.\n\n- Prefer TypeScript\n- Keep answers concise\n\t- Indented note')
+
+    expect(normalizeUserContextAboutMe('Hello\u0000\u0007\u000B\u001F\u007F\u009F\tworld\nLine 2')).toBe(
+      'Hello\tworld\nLine 2',
+    )
+
+    const exactLimit = 'X'.repeat(USER_CONTEXT_ABOUT_MAX_CHARS)
+    expect(normalizeUserContextAboutMe(exactLimit)).toBe(exactLimit)
+
+    const overLimit = `${'A'.repeat(USER_CONTEXT_ABOUT_MAX_CHARS + 120)}`
+    expect(normalizeUserContextAboutMe(overLimit)).toBe('A'.repeat(USER_CONTEXT_ABOUT_MAX_CHARS))
+
+    // Does not leave a dangling UTF-16 high surrogate at the 4,000-character clamp boundary.
+    const surrogateBoundary = `${'A'.repeat(USER_CONTEXT_ABOUT_MAX_CHARS - 1)}🚀extra`
+    expect(normalizeUserContextAboutMe(surrogateBoundary)).toBe('A'.repeat(USER_CONTEXT_ABOUT_MAX_CHARS - 1))
+  })
+
+  it('preserves valid stored timezone, name, and aboutMe across unrelated settings merges and partial patches', () => {
     const saved = mergeSettings(DEFAULT_SETTINGS, {
-      userContext: { name: '  Grace Hopper  ', timezone: 'America/New_York' },
+      userContext: {
+        name: '  Grace Hopper  ',
+        timezone: 'America/New_York',
+        aboutMe: '  Compiler pioneer.\r\n\r\n- Prefer terse summaries  ',
+      },
     })
     expect(saved.userContext).toEqual({
       name: 'Grace Hopper',
       timezone: 'America/New_York',
+      aboutMe: 'Compiler pioneer.\n\n- Prefer terse summaries',
     })
 
-    // Unrelated updates must not reset stored timezone or name.
+    // Unrelated updates must not reset stored timezone, name, or aboutMe.
     const afterUnrelated = mergeSettings(saved, {
       wordDiff: false,
       bots: { resumeCompactIdleMs: 15 * 60_000 },
@@ -442,33 +483,46 @@ describe('profile-level user context settings', () => {
     expect(afterUnrelated.userContext).toEqual({
       name: 'Grace Hopper',
       timezone: 'America/New_York',
+      aboutMe: 'Compiler pioneer.\n\n- Prefer terse summaries',
     })
 
-    // Partial userContext patch keeps the other field intact.
+    // Partial userContext patch keeps the other fields intact.
     const renamedOnly = mergeSettings(afterUnrelated, {
       userContext: { name: 'Grace' },
     })
     expect(renamedOnly.userContext).toEqual({
       name: 'Grace',
       timezone: 'America/New_York',
+      aboutMe: 'Compiler pioneer.\n\n- Prefer terse summaries',
     })
 
-    // Invalid timezone patch preserves prior valid stored timezone.
-    const invalidPatch = mergeSettings(renamedOnly, {
-      userContext: { timezone: 'Mars/Olympus' },
+    const aboutOnly = mergeSettings(renamedOnly, {
+      userContext: { aboutMe: 'Updated profile notes.' },
+    })
+    expect(aboutOnly.userContext).toEqual({
+      name: 'Grace',
+      timezone: 'America/New_York',
+      aboutMe: 'Updated profile notes.',
+    })
+
+    // Invalid timezone or non-string aboutMe patch preserves prior valid stored values.
+    const invalidPatch = mergeSettings(aboutOnly, {
+      userContext: { timezone: 'Mars/Olympus', aboutMe: null as unknown as string },
     })
     expect(invalidPatch.userContext).toEqual({
       name: 'Grace',
       timezone: 'America/New_York',
+      aboutMe: 'Updated profile notes.',
     })
 
-    // Explicit timezone override persists and blank name is allowed.
+    // Explicit override persists and blank name/aboutMe are allowed.
     const explicitOverride = mergeSettings(invalidPatch, {
-      userContext: { name: '   ', timezone: 'Europe/London' },
+      userContext: { name: '   ', timezone: 'Europe/London', aboutMe: '   \n\t  ' },
     })
     expect(explicitOverride.userContext).toEqual({
       name: '',
       timezone: 'Europe/London',
+      aboutMe: '',
     })
   })
 
