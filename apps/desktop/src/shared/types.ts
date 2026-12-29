@@ -16,6 +16,7 @@ import type {
   BotConversationClearedEvent,
   BotGroup,
   BotKnowledgeItem,
+  BotMemoryTagItem,
   BotMessagePin,
   BotSummary,
   BotsDatabaseDegradedInfo,
@@ -1236,8 +1237,8 @@ export interface AppEvents {
   'bots:channel': BotChannelLiveEventPayload
   /** A bot's durable attachment store changed (added, extracted, or deleted). */
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
-  /** A bot's saved knowledge entries (rules or skills) changed (added, updated, pruned, or removed). */
-  'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
+  /** A bot's saved knowledge entries (rules, skills, or memories) or memory tags changed. */
+  'bots:knowledge': { botId: string; items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }
   /** Profile Skill Library, inclusions, or external skill sources changed. */
   'bots:skill-library': SkillLibraryChangedEvent
   /** A bot's pinned chat messages changed (pinned or unpinned by user or bot). */

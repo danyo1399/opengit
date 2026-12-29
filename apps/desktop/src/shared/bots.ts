@@ -1451,10 +1451,13 @@ export interface BotCompactionResult {
   estimatedTokensAfter?: number
 }
 
-export type BotKnowledgeKind = 'rule' | 'skill'
+export * from './botMemory'
+import type { BotMemoryTagRef } from './botMemory'
+
+export type BotKnowledgeKind = 'rule' | 'skill' | 'memory'
 
 export function isValidBotKnowledgeKind(value: unknown): value is BotKnowledgeKind {
-  return value === 'rule' || value === 'skill'
+  return value === 'rule' || value === 'skill' || value === 'memory'
 }
 
 export interface BotKnowledgeItem {
@@ -1464,6 +1467,8 @@ export interface BotKnowledgeItem {
   name: string | null
   description: string | null
   content: string
+  /** Assigned tags (populated for `kind === 'memory'` items). */
+  tags?: BotMemoryTagRef[]
   sourceMessageId: number | null
   createdAt: number
   updatedAt: number
@@ -1473,6 +1478,7 @@ export interface BotKnowledgeItem {
 export interface BotKnowledgeListOptions {
   kind?: BotKnowledgeKind
   query?: string
+  tags?: string[]
 }
 
 export interface SaveBotSkillInput {
@@ -3121,9 +3127,10 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## Conversation history and rules',
       '',
-      '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
-      '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements relevant to future unrelated sessions and absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; revise in place (`list_rules`/`update_rule`) or delete (`remove_rule`).',
-      '- Skills are reusable procedures listed under `## Skills`; load with `get_skill`, search with `list_skills`, run scripts with `run_skill_script` (never via shell), and manage local skills with `add_skill`/`remove_skill`.',
+      '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for earlier details.',
+      '- Rules store stable cross-session context only (preferences, standing instructions, enduring constraints/conventions, recurring entities, reference facts). Use `add_rule` for concise, standalone statements for future unrelated sessions absent from issues/docs/attachments; never specs, plans, acceptance criteria, open questions, deliberation, or task details (skip if unsure). Listed under `## Rules`; revise in place (`list_rules`/`update_rule`) or delete (`remove_rule`).',
+      '- Memory holds on-demand long-form Markdown notes (never injected here); retrieve with `list_memories`/`get_memory` and manage with `save_memory`/`remove_memory`/`list_memory_tags`/`manage_memory_tags`.',
+      '- Skills are reusable procedures listed under `## Skills`; use `list_skills`, `get_skill`, `run_skill_script` (never shell), `add_skill`, and `remove_skill`.',
     ].join('\n'),
   )
   sections.push(
@@ -3131,13 +3138,13 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       ? [
           '## Attachments',
           '',
-          '- Attached files (including video, audio, images, and documents) are stored under `attachments/` in your home folder and listed in an `<attachments-manifest>` block with each attachment’s `id`, kind, MIME type, size, and `storedPath`.',
-          '- Inspect attached files directly at their `storedPath` using your native file/multimodal capabilities, or use `bot_read_attachment` for metadata and extracted text.',
+          '- Attached files live under `attachments/` in your home folder and appear in `<attachments-manifest>` (`id`, kind, MIME, size, `storedPath`).',
+          '- Inspect files at `storedPath` natively or call `bot_read_attachment` for metadata and extracted text.',
         ].join('\n')
       : [
           '## Attachments',
           '',
-          '- User-attached files are copied into your durable store (`attachments/` in your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
+          '- User-attached files live under `attachments/` in your home folder and appear in `<attachments-manifest>` (`id`, path, MIME, size).',
           '- Document text is never auto-inlined unless it is a small plain-text file; read attachments on demand.',
         ].join('\n'),
   )

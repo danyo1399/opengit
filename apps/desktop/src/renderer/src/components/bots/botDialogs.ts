@@ -433,15 +433,21 @@ export async function confirmDeleteAttachment(botId: string, attachment: BotAtta
   return useBots.getState().deleteBotAttachment(botId, attachment.id)
 }
 
-/** Ask for confirmation and permanently delete a saved bot knowledge entry (rule or skill). */
+/** Ask for confirmation and permanently delete a saved bot knowledge entry (rule, skill, or memory). */
 export async function confirmDeleteKnowledge(botId: string, item: BotKnowledgeItem): Promise<boolean> {
-  const isSkill = item.kind === 'skill'
-  const confirmed = await confirm({
-    title: isSkill ? 'Remove skill?' : 'Remove rule?',
-    description: isSkill
+  const kind = item.kind
+  const title = kind === 'skill' ? 'Remove skill?' : kind === 'memory' ? 'Remove memory?' : 'Remove rule?'
+  const confirmLabel = kind === 'skill' ? 'Remove skill' : kind === 'memory' ? 'Remove memory' : 'Remove rule'
+  const description =
+    kind === 'skill'
       ? `${item.name ?? `Skill #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Any attachments linked to this skill will also be permanently removed.`
-      : item.content,
-    confirmLabel: isSkill ? 'Remove skill' : 'Remove rule',
+      : kind === 'memory'
+        ? `${item.name ?? `Memory #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Tag links and any attachments linked to this memory will also be permanently removed.`
+        : item.content
+  const confirmed = await confirm({
+    title,
+    description,
+    confirmLabel,
     danger: true,
   })
   if (!confirmed) return false

@@ -218,6 +218,7 @@ import type {
   BotKnowledgeItem,
   BotKnowledgeListOptions,
   BotListInfo,
+  BotMemoryTagItem,
   BotMessagePin,
   BotMessageSearchHit,
   BotMessageSearchQuery,
@@ -233,6 +234,8 @@ import type {
   CreateBotInput,
   ProfileSkillAttachmentRecord,
   SaveBotAttachmentThumbnailInput,
+  SaveBotMemoryInput,
+  SaveBotMemoryResult,
   SaveBotSkillInput,
   SetBotAvatarImageInput,
   UpdateBotInput,
@@ -1189,11 +1192,37 @@ export interface BotsApi {
   ): Promise<BotAttachmentRecord | null>
   /** Resolve an opaque local `opengit-media://` URL for a stored attachment or a known path-only attachment belonging to this bot. */
   getAttachmentMediaUrl(botId: string, ref: { attachmentId?: string; path?: string }): Promise<string | null>
-  /** List saved knowledge entries (rules and/or skills) for a bot, optionally filtered by kind and/or FTS query (does not touch `last_used_at`). */
+  /** List saved knowledge entries (rules, skills, and/or memories) for a bot, optionally filtered by kind, tags, and/or FTS query (does not touch `last_used_at`). */
   listKnowledge(botId: string, options?: BotKnowledgeListOptions): Promise<BotKnowledgeItem[]>
   /** Create or update a user-authored or bot-authored skill (and optionally add/remove its linked attachments). */
   saveSkill(botId: string, input: SaveBotSkillInput): Promise<BotKnowledgeItem>
-  /** Permanently delete a saved knowledge entry (rule or skill) along with its FTS row and any linked attachments. */
+  /** Create or update a bot memory document (enforcing normalized title uniqueness, optional atomic tag replacement, and atomic wikilink rename updates). */
+  saveMemory(botId: string, input: SaveBotMemoryInput): Promise<SaveBotMemoryResult>
+  /** List all memory tags defined for a bot with document counts. */
+  listMemoryTags(botId: string): Promise<BotMemoryTagItem[]>
+  /** Explicitly create a memory tag for a bot (idempotent on duplicate normalized name). */
+  createMemoryTag(botId: string, name: string): Promise<{ tag: BotMemoryTagItem; created: boolean }>
+  /** Rename a bot memory tag in place, preserving all document links. */
+  renameMemoryTag(
+    botId: string,
+    tagId: number,
+    newName: string,
+  ): Promise<{ tag: BotMemoryTagItem; previousName: string; updated: boolean }>
+  /** Delete a bot memory tag and cascade-remove all its document links. */
+  deleteMemoryTag(botId: string, tagId: number): Promise<boolean>
+  /** Assign an existing bot memory tag to a memory document belonging to the same bot. */
+  assignMemoryTag(
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }>
+  /** Remove a memory tag assignment from a memory document. */
+  removeMemoryTag(
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }>
+  /** Permanently delete a saved knowledge entry (rule, skill, or memory) along with its FTS row, tag links, and any linked attachments. */
   deleteKnowledge(botId: string, id: number): Promise<boolean>
   /** List all saved rules for a bot ordered most-recently-used / updated first (thin compatibility wrapper over `listKnowledge`). */
   listRules(botId: string): Promise<BotRuleItem[]>

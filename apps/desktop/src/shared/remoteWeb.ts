@@ -52,6 +52,7 @@ import {
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
+  type BotMemoryTagItem,
   type BotMessagePin,
   type BotSummary,
   type BotTranscriptPageMeta,
@@ -532,7 +533,7 @@ export interface RemoteWebSseEventMap {
   'bots:conversation-cleared': BotConversationClearedEvent
   'bots:channel': BotChannelLiveEventPayload
   'bots:attachments': { botId: string; attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }
-  'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
+  'bots:knowledge': { botId: string; items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }
   'bots:skill-library': SkillLibraryChangedEvent
   'bots:pins': { botId: string; pins: BotMessagePin[] }
   'bots:routines': BotRoutinesChangedPayload

@@ -1,18 +1,30 @@
 /**
  * Lightweight, CSP-safe Markdown renderer for the Remote Web client.
- * Renders GFM headings, lists, tables, blockquotes, links, and fenced code
- * blocks with copy-to-clipboard buttons. Zero Electron dependencies.
+ * Renders GFM headings, lists, tables, blockquotes, links, internal memory
+ * wikilinks (when enabled), and fenced code blocks with copy-to-clipboard
+ * buttons. Zero Electron dependencies.
  */
-import { createContext, memo, useContext, useEffect, useRef, useState, type ComponentProps, type CSSProperties } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react'
 import { Check, Copy } from 'lucide-react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { cx } from '@renderer/util/cx'
 import { extractCodeBlockText, findCodeChild, hastClassName, isFencedCodeBlock, type HastNode } from '@renderer/util/markdownCode'
+import {
+  MEMORY_WIKILINK_HREF_PREFIX,
+  parseMemoryWikilinkHref,
+  preprocessMemoryWikilinksForMarkdown,
+} from '@shared/botMemory'
 
 export const REMOTE_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
 
+export interface RemoteMarkdownMemoryLinksConfig {
+  resolve: (target: string) => { id: number; name: string } | null
+  onNavigate: (memoryId: number) => void
+}
+
 const SourceContext = createContext('')
+const MemoryLinksContext = createContext<RemoteMarkdownMemoryLinksConfig | undefined>(undefined)
 
 function CodeCopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -102,24 +114,79 @@ function isSafeExternalHref(href: string | undefined): boolean {
   return /^https?:\/\//i.test(href) || /^mailto:/i.test(href)
 }
 
+function RemoteMarkdownLink({ href, children }: ComponentProps<'a'>) {
+  const memoryLinks = useContext(MemoryLinksContext)
+  if (memoryLinks) {
+    const wikilinkTarget = parseMemoryWikilinkHref(href)
+    if (wikilinkTarget !== null) {
+      const resolved = memoryLinks.resolve(wikilinkTarget)
+      if (resolved) {
+        return (
+          <button
+            type="button"
+            className="rw-wikilink rw-wikilink--resolved"
+            data-testid="memory-wikilink"
+            data-wikilink-status="resolved"
+            data-wikilink-target={wikilinkTarget}
+            data-memory-id={resolved.id}
+            title={`Open memory "${resolved.name}"`}
+            onClick={(event) => {
+              event.preventDefault()
+              memoryLinks.onNavigate(resolved.id)
+            }}
+          >
+            {children}
+          </button>
+        )
+      }
+      return (
+        <span
+          className="rw-wikilink rw-wikilink--unresolved"
+          data-testid="memory-wikilink"
+          data-wikilink-status="unresolved"
+          data-wikilink-target={wikilinkTarget}
+          title={`Unresolved memory link: ${wikilinkTarget}`}
+        >
+          {children}
+        </span>
+      )
+    }
+  }
+  return isSafeExternalHref(href) ? (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ) : (
+    <span className="rw-md__plain-link">{children}</span>
+  )
+}
+
 export const REMOTE_MARKDOWN_COMPONENTS: Components = {
   pre: MarkdownPre as Components['pre'],
   table: MarkdownTable as Components['table'],
   th: MarkdownTh as Components['th'],
   td: MarkdownTd as Components['td'],
-  a: ({ href, children }) =>
-    isSafeExternalHref(href) ? (
-      <a href={href} target="_blank" rel="noopener noreferrer">
-        {children}
-      </a>
-    ) : (
-      <span className="rw-md__plain-link">{children}</span>
-    ),
+  a: RemoteMarkdownLink as Components['a'],
 }
 
-const RemoteMarkdownBody = memo(function RemoteMarkdownBody({ source }: { source: string }) {
+function remoteUrlTransformWithMemoryLinks(url: string): string {
+  if (url.startsWith(MEMORY_WIKILINK_HREF_PREFIX)) return url
+  return defaultUrlTransform(url)
+}
+
+const RemoteMarkdownBody = memo(function RemoteMarkdownBody({
+  source,
+  enableMemoryLinks,
+}: {
+  source: string
+  enableMemoryLinks: boolean
+}) {
   return (
-    <ReactMarkdown remarkPlugins={REMOTE_MARKDOWN_REMARK_PLUGINS} components={REMOTE_MARKDOWN_COMPONENTS}>
+    <ReactMarkdown
+      remarkPlugins={REMOTE_MARKDOWN_REMARK_PLUGINS}
+      components={REMOTE_MARKDOWN_COMPONENTS}
+      urlTransform={enableMemoryLinks ? remoteUrlTransformWithMemoryLinks : defaultUrlTransform}
+    >
       {source}
     </ReactMarkdown>
   )
@@ -128,10 +195,17 @@ const RemoteMarkdownBody = memo(function RemoteMarkdownBody({ source }: { source
 export const MarkdownContent = memo(function MarkdownContent({
   source,
   streaming = false,
+  memoryLinks,
 }: {
   source: string
   streaming?: boolean
+  memoryLinks?: RemoteMarkdownMemoryLinksConfig
 }) {
+  const enableMemoryLinks = Boolean(memoryLinks)
+  const renderedSource = useMemo(
+    () => (enableMemoryLinks ? preprocessMemoryWikilinksForMarkdown(source) : source),
+    [enableMemoryLinks, source],
+  )
   if (streaming) {
     const blocks = source.split(/\n{2,}/)
     return (
@@ -146,9 +220,11 @@ export const MarkdownContent = memo(function MarkdownContent({
   }
   return (
     <div className="rw-md selectable" data-testid="markdown-view">
-      <SourceContext.Provider value={source}>
-        <RemoteMarkdownBody source={source} />
-      </SourceContext.Provider>
+      <MemoryLinksContext.Provider value={memoryLinks}>
+        <SourceContext.Provider value={renderedSource}>
+          <RemoteMarkdownBody source={renderedSource} enableMemoryLinks={enableMemoryLinks} />
+        </SourceContext.Provider>
+      </MemoryLinksContext.Provider>
     </div>
   )
 })

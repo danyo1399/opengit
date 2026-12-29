@@ -654,9 +654,9 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v29 matching BOTS_SCHEMA_VERSION = 29 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(29)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29])
+  it('exports BOTS_MIGRATIONS v1..v30 matching BOTS_SCHEMA_VERSION = 30 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(30)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
@@ -696,7 +696,7 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(29)
+    expect(db.getSchemaVersion()).toBe(30)
     expect(appliedSteps).toEqual([
       '1->2',
       '2->3',
@@ -726,6 +726,7 @@ describe('bots.sqlite integration with migration framework', () => {
       '26->27',
       '27->28',
       '28->29',
+      '29->30',
     ])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.backend).toBe('pi')

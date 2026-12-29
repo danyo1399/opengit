@@ -1561,6 +1561,49 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'remove_skill':
       return withTargetBot(text('name') || (input.id !== undefined ? `#${String(input.id)}` : ''))
+    case 'save_memory': {
+      const title = text('name') || text('title') || (input.id !== undefined ? `#${String(input.id)}` : '')
+      const summary = text('summary').replace(/\s+/g, ' ').trim()
+      const tagCount = Array.isArray(input.tags) ? input.tags.length : 0
+      const tagSuffix = tagCount > 0 ? ` (${tagCount} ${tagCount === 1 ? 'tag' : 'tags'})` : ''
+      const combined = (title && summary ? `${title}: ${summary}` : title || summary) + tagSuffix
+      const base = combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+      return withTargetBot(base)
+    }
+    case 'list_memories': {
+      const query = text('query')
+      const singleTag = text('tag')
+      const multiTags = Array.isArray(input.tags)
+        ? input.tags.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        : []
+      const allTags = [
+        ...(singleTag ? [singleTag] : []),
+        ...multiTags,
+      ].map((t) => (t.startsWith('#') ? t : `#${t}`))
+      const parts = [query, allTags.length > 0 ? allTags.join(' ') : ''].filter(Boolean)
+      return withTargetBot(parts.join(' · ') || 'recent')
+    }
+    case 'get_memory':
+      return withTargetBot(text('name') || text('title') || (input.id !== undefined ? `#${String(input.id)}` : ''))
+    case 'remove_memory':
+      return withTargetBot(text('name') || text('title') || (input.id !== undefined ? `#${String(input.id)}` : ''))
+    case 'list_memory_tags':
+      return withTargetBot('tags')
+    case 'manage_memory_tags': {
+      const action = text('action')
+      const tag = text('tag')
+      const newName = text('newName')
+      const memRef =
+        text('memoryName') ||
+        (input.memoryId !== undefined && input.memoryId !== null ? `#${String(input.memoryId)}` : '')
+      const tagLabel = tag ? (tag.startsWith('#') ? tag : `#${tag}`) : ''
+      const parts: string[] = []
+      if (action) parts.push(action)
+      if (tagLabel) parts.push(tagLabel)
+      if (action === 'rename' && newName) parts.push(`→ ${newName.startsWith('#') ? newName : `#${newName}`}`)
+      if ((action === 'add' || action === 'remove') && memRef) parts.push(`(${memRef})`)
+      return withTargetBot(parts.join(' '))
+    }
     case 'run_skill_script': {
       const skill =
         typeof input.skill === 'number' && Number.isFinite(input.skill)
@@ -1927,6 +1970,11 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'list_skills':
     case 'get_skill':
     case 'remove_skill':
+    case 'list_memories':
+    case 'get_memory':
+    case 'remove_memory':
+    case 'list_memory_tags':
+    case 'manage_memory_tags':
     case 'run_skill_script':
     case 'bot_status':
     case 'get_bot':
@@ -2013,6 +2061,24 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
       const parts = [
         ...(name ? [`name: ${name}`] : []),
         ...(description ? [`description: ${description}`] : []),
+        ...(content ? [content] : []),
+      ]
+      const full = parts.join('\n\n')
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'save_memory': {
+      const title = (text('name') || text('title')).trim()
+      const summaryText = text('summary').trim()
+      const tags = Array.isArray(input.tags)
+        ? input.tags
+            .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            .map((t) => (t.startsWith('#') ? t : `#${t}`))
+        : []
+      const content = text('content').trim()
+      const parts = [
+        ...(title ? [`title: ${title}`] : []),
+        ...(summaryText ? [`summary: ${summaryText}`] : []),
+        ...(tags.length > 0 ? [`tags: ${tags.join(', ')}`] : []),
         ...(content ? [content] : []),
       ]
       const full = parts.join('\n\n')

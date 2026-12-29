@@ -7,15 +7,19 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   BookMarked,
   BookOpen,
+  Check,
   Copy,
   Ellipsis,
   ExternalLink,
   Eye,
+  FileText,
   FolderOpen,
   Globe,
+  Link2,
   MessageSquare,
   Paperclip,
   Pencil,
@@ -24,12 +28,14 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Tag,
   Terminal,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react'
 import {
+  BOT_MEMORY_TAG_MAX_CHARS,
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_SCRIPT_EXTENSIONS,
   EXTERNAL_SKILL_TRUST_WARNING,
@@ -37,14 +43,20 @@ import {
   detectSkillScriptRuntime,
   formatAttachmentBytes,
   libraryAttachmentMediaUrl,
+  memoryContentError,
+  memoryTitleError,
+  normalizeMemoryTitleKey,
   normalizeSkillDescription,
+  resolveMemoryOutgoingLinks,
   skillContentError,
   skillNameError,
   skillScriptRuntimeLabel,
+  validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentRecord,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
+  type BotMemoryTagItem,
   type BotSkillInclusionItem,
   type BotSkillInclusionMode,
   type BotSummary,
@@ -68,11 +80,15 @@ import {
 } from '@renderer/components/chat/useFileAttachments'
 import { confirmDeleteKnowledge } from './botDialogs'
 import {
+  findActiveMemory,
   findActiveSkill,
   initialKnowledgeViewMode,
   knowledgeModeAfterCancel,
   knowledgeModeAfterSave,
+  openEditMemoryEditor,
   openEditSkillEditor,
+  openMemoryDetail,
+  openNewMemoryEditor,
   openNewSkillEditor,
   openSkillDetail,
   reconcileKnowledgeViewMode,
@@ -82,6 +98,7 @@ import {
 const INITIAL_VISIBLE_ITEMS = 5
 const SEARCH_DEBOUNCE_MS = 180
 const EMPTY_KNOWLEDGE: BotKnowledgeItem[] = []
+const EMPTY_MEMORY_TAGS: BotMemoryTagItem[] = []
 const EMPTY_ATTACHMENTS: BotAttachmentRecord[] = []
 const EMPTY_INCLUSIONS: BotSkillInclusionItem[] = []
 
@@ -833,6 +850,451 @@ function IncludedSharedSkillDetailView({
   )
 }
 
+interface MemoryEditorProps {
+  botId: string
+  memory: BotKnowledgeItem | null
+  availableTags: readonly BotMemoryTagItem[]
+  onCancel: () => void
+  onSaved: (saved: BotKnowledgeItem) => void
+}
+
+function MemoryEditorForm({ botId, memory, availableTags, onCancel, onSaved }: MemoryEditorProps) {
+  const [title, setTitle] = useState(memory?.name ?? '')
+  const [summary, setSummary] = useState(memory?.description ?? '')
+  const [content, setContent] = useState(memory?.content ?? '')
+  const [selectedTags, setSelectedTags] = useState<string[]>(() => (memory?.tags ?? []).map((t) => t.name))
+  const [newTagInput, setNewTagInput] = useState('')
+  const [creatingTag, setCreatingTag] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  const toggleTag = (tagName: string) => {
+    setSelectedTags((prev) =>
+      prev.includes(tagName) ? prev.filter((name) => name !== tagName) : [...prev, tagName],
+    )
+  }
+
+  const handleCreateTagInline = async () => {
+    const parsed = validateMemoryTag(newTagInput)
+    if (!parsed.ok) {
+      setError(parsed.error)
+      return
+    }
+    setCreatingTag(true)
+    setError(null)
+    try {
+      const res = await useBots.getState().createBotMemoryTag(botId, parsed.name)
+      setSelectedTags((prev) => (prev.includes(res.tag.name) ? prev : [...prev, res.tag.name]))
+      setNewTagInput('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setCreatingTag(false)
+    }
+  }
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    const validationErr = memoryTitleError(title) ?? memoryContentError(content)
+    if (validationErr) {
+      setError(validationErr)
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      const saved = await useBots.getState().saveBotMemory(botId, {
+        ...(memory ? { id: memory.id } : {}),
+        name: title.trim(),
+        description: summary.trim() || null,
+        content: content.trim(),
+        tags: selectedTags,
+      })
+      onSaved(saved.item)
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form className="og-bots__skill-editor" data-testid="bot-memory-editor" onSubmit={(e) => void handleSubmit(e)}>
+      <div className="og-bots__skill-editor-body">
+        <div className="og-bots__skill-editor-head">
+          <span className="og-bots__skill-editor-title">
+            {memory ? `Edit memory: ${memory.name}` : 'New memory'}
+          </span>
+        </div>
+
+        <label className="og-bots__skill-field">
+          <span className="og-bots__skill-label">Title</span>
+          <input
+            type="text"
+            className="og-bots__skill-input"
+            data-testid="bot-memory-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="e.g. Architecture Decisions"
+            autoFocus
+            disabled={saving}
+          />
+          <span className="og-bots__skill-hint">
+            Unique per bot (case/whitespace normalized). Renaming updates matching [[Wikilinks]] across memories.
+          </span>
+        </label>
+
+        <label className="og-bots__skill-field">
+          <span className="og-bots__skill-label">Summary (optional)</span>
+          <input
+            type="text"
+            className="og-bots__skill-input"
+            data-testid="bot-memory-summary"
+            value={summary}
+            onChange={(e) => setSummary(e.target.value)}
+            placeholder="Short summary shown in memory lists"
+            disabled={saving}
+          />
+        </label>
+
+        <div className="og-bots__skill-field" data-testid="bot-memory-editor-tags">
+          <span className="og-bots__skill-label">Tags</span>
+          {availableTags.length > 0 && (
+            <div className="og-bots__memory-tag-picker">
+              {availableTags.map((tag) => {
+                const active = selectedTags.includes(tag.name)
+                return (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    aria-pressed={active}
+                    className={cx('og-bots__memory-tag-chip', active && 'og-bots__memory-tag-chip--active')}
+                    data-testid="bot-memory-editor-tag-toggle"
+                    data-tag-name={tag.name}
+                    disabled={saving}
+                    onClick={() => toggleTag(tag.name)}
+                  >
+                    #{tag.name}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          <div className="og-bots__memory-tag-inline-create">
+            <input
+              type="text"
+              className="og-bots__skill-input"
+              data-testid="bot-memory-editor-new-tag-input"
+              value={newTagInput}
+              onChange={(e) => setNewTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleCreateTagInline()
+                }
+              }}
+              placeholder={`Create a tag (≤${BOT_MEMORY_TAG_MAX_CHARS} chars, no commas)`}
+              disabled={saving || creatingTag}
+            />
+            <Button
+              type="button"
+              size="sm"
+              disabled={saving || creatingTag || !newTagInput.trim()}
+              data-testid="bot-memory-editor-new-tag-btn"
+              onClick={() => void handleCreateTagInline()}
+            >
+              Add tag
+            </Button>
+          </div>
+        </div>
+
+        <label className="og-bots__skill-field og-bots__skill-field--grow">
+          <span className="og-bots__skill-label">Content (Markdown)</span>
+          <textarea
+            className="og-bots__skill-textarea"
+            data-testid="bot-memory-content"
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder="Long-form Markdown notes. Link other memories with [[Document Title]] or [[Document Title|Display Label]]."
+            disabled={saving}
+          />
+        </label>
+
+        {error && (
+          <div className="og-bots__skill-error" role="alert" data-testid="bot-memory-error">
+            {error}
+          </div>
+        )}
+      </div>
+
+      <div className="og-bots__skill-editor-footer">
+        <Button type="button" size="sm" disabled={saving} data-testid="bot-memory-cancel" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="submit" size="sm" variant="primary" disabled={saving} data-testid="bot-memory-save">
+          {saving ? 'Saving…' : memory ? 'Save changes' : 'Create memory'}
+        </Button>
+      </div>
+    </form>
+  )
+}
+
+interface MemoryDetailViewProps {
+  bot: BotSummary
+  memory: BotKnowledgeItem
+  allMemories: readonly BotKnowledgeItem[]
+  availableTags: readonly BotMemoryTagItem[]
+  degraded: boolean
+  onBackToKnowledge: () => void
+  onEdit: () => void
+  onRemove: () => void
+  onJumpToMessage: (messageId: number) => void
+  onOpenMemory: (memoryId: number) => void
+  onOpenBotFile: (relPath: string) => void
+}
+
+function MemoryDetailView({
+  bot,
+  memory,
+  allMemories,
+  availableTags,
+  degraded,
+  onBackToKnowledge,
+  onEdit,
+  onRemove,
+  onJumpToMessage,
+  onOpenMemory,
+  onOpenBotFile,
+}: MemoryDetailViewProps) {
+  const [selectedTagIdToAdd, setSelectedTagIdToAdd] = useState('')
+  const [tagBusy, setTagBusy] = useState(false)
+
+  const assignedTags = memory.tags ?? []
+  const assignedTagIds = useMemo(() => new Set(assignedTags.map((t) => t.id)), [assignedTags])
+  const unassignedTags = useMemo(
+    () => availableTags.filter((tag) => !assignedTagIds.has(tag.id)),
+    [availableTags, assignedTagIds],
+  )
+
+  const outgoingLinks = useMemo(
+    () => resolveMemoryOutgoingLinks(memory.content, allMemories),
+    [memory.content, allMemories],
+  )
+
+  const memoryByKey = useMemo(() => {
+    const map = new Map<string, { id: number; name: string }>()
+    for (const item of allMemories) {
+      if (item.kind !== 'memory' || !item.name) continue
+      const key = normalizeMemoryTitleKey(item.name)
+      if (key && !map.has(key)) {
+        map.set(key, { id: item.id, name: item.name })
+      }
+    }
+    return map
+  }, [allMemories])
+
+  const memoryLinks = useMemo(
+    () => ({
+      resolve: (target: string) => memoryByKey.get(normalizeMemoryTitleKey(target)) ?? null,
+      onNavigate: (targetId: number) => onOpenMemory(targetId),
+    }),
+    [memoryByKey, onOpenMemory],
+  )
+
+  const handleAssignTag = async () => {
+    const tagId = Number(selectedTagIdToAdd)
+    if (!Number.isInteger(tagId) || tagId <= 0) return
+    setTagBusy(true)
+    try {
+      await useBots.getState().assignBotMemoryTag(bot.id, memory.id, tagId)
+      setSelectedTagIdToAdd('')
+    } catch (cause) {
+      toast('error', 'Could not assign tag', errorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const handleRemoveTag = async (tagId: number) => {
+    setTagBusy(true)
+    try {
+      await useBots.getState().removeBotMemoryTag(bot.id, memory.id, tagId)
+    } catch (cause) {
+      toast('error', 'Could not remove tag', errorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div className="og-bots__knowledge-header og-bots__skill-detail-header" data-testid="bot-memory-detail-header">
+        <div className="og-bots__skill-detail-nav">
+          <button
+            type="button"
+            className="og-bots__knowledge-back"
+            data-testid="bot-memory-detail-back"
+            onClick={onBackToKnowledge}
+          >
+            <ArrowLeft className="og-btn__icon" aria-hidden />
+            <span>Back to Knowledge</span>
+          </button>
+          <div className="og-bots__skill-detail-actions">
+            {memory.sourceMessageId !== null && (
+              <IconButton
+                icon={MessageSquare}
+                label="Jump to source message"
+                tip={`Jump to source message #${memory.sourceMessageId}`}
+                size="sm"
+                data-testid="bot-memory-detail-jump"
+                onClick={() => onJumpToMessage(memory.sourceMessageId!)}
+              />
+            )}
+            <Button
+              size="sm"
+              icon={Pencil}
+              disabled={degraded}
+              data-testid="bot-memory-detail-edit"
+              onClick={onEdit}
+            >
+              Edit
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={Trash2}
+              disabled={degraded}
+              data-testid="bot-memory-detail-remove"
+              onClick={onRemove}
+            >
+              Remove
+            </Button>
+          </div>
+        </div>
+        <div className="og-bots__skill-detail-title-row">
+          <span className="og-bots__knowledge-badge og-bots__knowledge-badge--memory">Memory</span>
+          <span className="og-bots__skill-detail-name" data-testid="bot-memory-detail-title">
+            {memory.name ?? `Memory #${memory.id}`}
+          </span>
+        </div>
+      </div>
+
+      <div className="og-bots__knowledge-body og-bots__skill-detail-body" data-testid="bot-memory-detail">
+        {memory.description && (
+          <p className="og-bots__skill-detail-desc selectable" data-testid="bot-memory-detail-summary">
+            {memory.description}
+          </p>
+        )}
+
+        <section className="og-bots__memory-detail-tags" data-testid="bot-memory-detail-tags">
+          <div className="og-bots__memory-detail-tags-list">
+            <Tag className="og-btn__icon og-bots__memory-detail-tags-icon" aria-hidden />
+            {assignedTags.length === 0 ? (
+              <span className="og-bots__memory-detail-tags-empty">No tags assigned</span>
+            ) : (
+              assignedTags.map((tag) => (
+                <span
+                  key={tag.id}
+                  className="og-bots__memory-tag-pill"
+                  data-testid="bot-memory-detail-tag"
+                  data-tag-name={tag.name}
+                >
+                  <span>#{tag.name}</span>
+                  <button
+                    type="button"
+                    className="og-bots__memory-tag-pill-remove"
+                    aria-label={`Remove tag #${tag.name}`}
+                    data-testid="bot-memory-detail-tag-remove"
+                    disabled={degraded || tagBusy}
+                    onClick={() => void handleRemoveTag(tag.id)}
+                  >
+                    <X className="og-btn__icon" aria-hidden />
+                  </button>
+                </span>
+              ))
+            )}
+          </div>
+          {!degraded && unassignedTags.length > 0 && (
+            <div className="og-bots__memory-detail-tag-assign">
+              <select
+                className="og-bots__memory-tag-select"
+                aria-label="Assign tag"
+                data-testid="bot-memory-detail-tag-select"
+                value={selectedTagIdToAdd}
+                disabled={tagBusy}
+                onChange={(e) => setSelectedTagIdToAdd(e.target.value)}
+              >
+                <option value="">Assign tag…</option>
+                {unassignedTags.map((tag) => (
+                  <option key={tag.id} value={String(tag.id)}>
+                    #{tag.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                size="sm"
+                disabled={tagBusy || !selectedTagIdToAdd}
+                data-testid="bot-memory-detail-tag-add"
+                onClick={() => void handleAssignTag()}
+              >
+                Assign
+              </Button>
+            </div>
+          )}
+        </section>
+
+        <div className="og-bots__skill-detail-content" data-testid="bot-memory-detail-content">
+          <MarkdownView
+            source={memory.content}
+            path=""
+            repoPath=""
+            onOpenFile={onOpenBotFile}
+            copyCodeBlocks
+            memoryLinks={memoryLinks}
+          />
+        </div>
+
+        {outgoingLinks.length > 0 && (
+          <section className="og-bots__memory-links-section" data-testid="bot-memory-detail-links">
+            <div className="og-bots__skill-detail-section-head">
+              <Link2 className="og-btn__icon" aria-hidden />
+              <span>Outgoing wikilinks ({outgoingLinks.length})</span>
+            </div>
+            <ul className="og-bots__memory-links-list">
+              {outgoingLinks.map((link) => (
+                <li
+                  key={`${link.normalizedTarget}:${link.label ?? ''}`}
+                  className="og-bots__memory-link-row"
+                  data-testid="bot-memory-outgoing-link"
+                  data-link-status={link.status}
+                >
+                  {link.status === 'resolved' && link.resolvedId !== null ? (
+                    <button
+                      type="button"
+                      className="og-bots__memory-link-btn"
+                      onClick={() => onOpenMemory(link.resolvedId!)}
+                    >
+                      <span>{link.label ?? link.resolvedName ?? link.target}</span>
+                      {link.label && <span className="og-bots__memory-link-target">→ {link.resolvedName}</span>}
+                    </button>
+                  ) : (
+                    <span className="og-bots__memory-link-unresolved">
+                      <AlertTriangle className="og-btn__icon" aria-hidden />
+                      <span>{link.label ?? link.target}</span>
+                      <span className="og-bots__memory-link-target">unresolved</span>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+      </div>
+    </>
+  )
+}
+
 export function BotKnowledgeView({
   bot,
   onBack,
@@ -847,6 +1309,7 @@ export function BotKnowledgeView({
   onOpenSkillLibrary?: (ref?: { source: SharedSkillSourceKind; id: string } | null) => void
 }) {
   const allItems = useBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
+  const memoryTags = useBots((state) => state.memoryTagsByBot[bot.id] ?? EMPTY_MEMORY_TAGS)
   const loaded = useBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
   const loading = useBots((state) => Boolean(state.knowledgeLoadingByBot[bot.id]))
   const loadError = useBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
@@ -858,6 +1321,13 @@ export function BotKnowledgeView({
   const degraded = useBots((state) => Boolean(state.degraded))
 
   const [filter, setFilter] = useState<KnowledgeFilter>('all')
+  const [selectedTagFilter, setSelectedTagFilter] = useState<string[]>([])
+  const [tagManagerOpen, setTagManagerOpen] = useState(false)
+  const [newTagName, setNewTagName] = useState('')
+  const [tagActionError, setTagActionError] = useState<string | null>(null)
+  const [tagBusy, setTagBusy] = useState(false)
+  const [renamingTagId, setRenamingTagId] = useState<number | null>(null)
+  const [renamingTagName, setRenamingTagName] = useState('')
   const [searchText, setSearchText] = useState('')
   const [searchResults, setSearchResults] = useState<BotKnowledgeItem[] | null>(null)
   const [searching, setSearching] = useState(false)
@@ -873,6 +1343,11 @@ export function BotKnowledgeView({
   useEffect(() => {
     setExpanded(false)
     setFilter('all')
+    setSelectedTagFilter([])
+    setTagManagerOpen(false)
+    setNewTagName('')
+    setTagActionError(null)
+    setRenamingTagId(null)
     setSearchText('')
     setSearchResults(null)
     setMode(initialKnowledgeViewMode())
@@ -883,6 +1358,16 @@ export function BotKnowledgeView({
     void useBots.getState().loadBotKnowledge(bot.id)
     void useBots.getState().loadBotSkillInclusions(bot.id, { force: true })
   }, [bot.id])
+
+  // Drop stale tag filters if a tag is deleted/renamed externally.
+  useEffect(() => {
+    if (selectedTagFilter.length === 0) return
+    const validNames = new Set(memoryTags.map((t) => t.name))
+    setSelectedTagFilter((prev) => {
+      const next = prev.filter((name) => validNames.has(name))
+      return next.length === prev.length ? prev : next
+    })
+  }, [memoryTags, selectedTagFilter.length])
 
   useEffect(() => {
     setMode((prev) => reconcileKnowledgeViewMode(prev, allItems, loaded))
@@ -930,9 +1415,10 @@ export function BotKnowledgeView({
   }, [bot.id, needsSkillAttachments, attachmentsLoaded])
 
   const trimmedQuery = searchText.trim()
+  const activeTagFilter = filter === 'all' || filter === 'memory' ? selectedTagFilter : []
 
   useEffect(() => {
-    if (!trimmedQuery) {
+    if (!trimmedQuery && activeTagFilter.length === 0) {
       setSearchResults(null)
       setSearching(false)
       return
@@ -943,7 +1429,8 @@ export function BotKnowledgeView({
       void api.bots
         .listKnowledge(bot.id, {
           ...(filter !== 'all' ? { kind: filter } : {}),
-          query: trimmedQuery,
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(activeTagFilter.length > 0 ? { tags: activeTagFilter } : {}),
         })
         .then((rows) => {
           if (!cancelled) {
@@ -957,12 +1444,12 @@ export function BotKnowledgeView({
             setSearching(false)
           }
         })
-    }, SEARCH_DEBOUNCE_MS)
+    }, trimmedQuery ? SEARCH_DEBOUNCE_MS : 0)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [bot.id, filter, trimmedQuery, allItems])
+  }, [bot.id, filter, trimmedQuery, activeTagFilter.join('\0'), allItems])
 
   const includedSharedSkills = useMemo(
     () => skillInclusions.filter((entry) => entry.effective),
@@ -970,24 +1457,38 @@ export function BotKnowledgeView({
   )
 
   const filteredIncludedSharedSkills = useMemo(() => {
-    if (filter === 'rule') return []
+    if (filter === 'rule' || filter === 'memory' || activeTagFilter.length > 0) return []
     if (!trimmedQuery) return includedSharedSkills
     const needle = trimmedQuery.toLowerCase()
     return includedSharedSkills.filter((entry) => {
       const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''}`.toLowerCase()
       return hay.includes(needle)
     })
-  }, [includedSharedSkills, filter, trimmedQuery])
+  }, [includedSharedSkills, filter, trimmedQuery, activeTagFilter.length])
+
+  const allMemories = useMemo(() => allItems.filter((item) => item.kind === 'memory'), [allItems])
+
+  const unresolvedCountByMemoryId = useMemo(() => {
+    const map = new Map<number, number>()
+    for (const mem of allMemories) {
+      const links = resolveMemoryOutgoingLinks(mem.content, allMemories)
+      const unresolved = links.filter((l) => l.status === 'unresolved').length
+      if (unresolved > 0) map.set(mem.id, unresolved)
+    }
+    return map
+  }, [allMemories])
 
   const counts = useMemo(() => {
     let rules = 0
     let skills = 0
+    let memories = 0
     for (const item of allItems) {
       if (item.kind === 'skill') skills++
+      else if (item.kind === 'memory') memories++
       else rules++
     }
     const sharedCount = includedSharedSkills.length
-    return { all: allItems.length + sharedCount, rule: rules, skill: skills + sharedCount }
+    return { all: allItems.length + sharedCount, rule: rules, skill: skills + sharedCount, memory: memories }
   }, [allItems, includedSharedSkills])
 
   const attachmentsByKnowledgeId = useMemo(() => {
@@ -1002,16 +1503,17 @@ export function BotKnowledgeView({
   }, [allAttachments])
 
   const displayedItems = useMemo(() => {
-    if (trimmedQuery) return searchResults ?? []
+    if (trimmedQuery || activeTagFilter.length > 0) return searchResults ?? []
     if (filter === 'all') return allItems
     return allItems.filter((item) => item.kind === filter)
-  }, [trimmedQuery, searchResults, filter, allItems])
+  }, [trimmedQuery, activeTagFilter.length, searchResults, filter, allItems])
 
-  const hasOverflow = !trimmedQuery && displayedItems.length > INITIAL_VISIBLE_ITEMS
+  const hasOverflow = !trimmedQuery && activeTagFilter.length === 0 && displayedItems.length > INITIAL_VISIBLE_ITEMS
   const visibleItems = expanded || !hasOverflow ? displayedItems : displayedItems.slice(0, INITIAL_VISIBLE_ITEMS)
   const hiddenCount = Math.max(0, displayedItems.length - INITIAL_VISIBLE_ITEMS)
 
   const activeSkill = useMemo(() => findActiveSkill(mode, allItems), [mode, allItems])
+  const activeMemory = useMemo(() => findActiveMemory(mode, allItems), [mode, allItems])
   const selectedSharedEntry = useMemo(
     () =>
       selectedSharedRef
@@ -1021,8 +1523,11 @@ export function BotKnowledgeView({
         : null,
     [selectedSharedRef, skillInclusions],
   )
-  const isEditing = mode.view === 'edit'
+  const isEditingSkill = mode.view === 'edit'
+  const isEditingMemory = mode.view === 'memory-edit'
+  const isEditing = isEditingSkill || isEditingMemory
   const isViewingDetail = mode.view === 'detail' && activeSkill !== null
+  const isViewingMemoryDetail = mode.view === 'memory-detail' && activeMemory !== null
   const isViewingSharedDetail = selectedSharedEntry !== null
 
   const handleOpenBotFile = useCallback(
@@ -1137,6 +1642,78 @@ export function BotKnowledgeView({
     [bot.name, handleSetInclusion],
   )
 
+  const handleCreateTag = async (event: FormEvent) => {
+    event.preventDefault()
+    const parsed = validateMemoryTag(newTagName)
+    if (!parsed.ok) {
+      setTagActionError(parsed.error)
+      return
+    }
+    setTagBusy(true)
+    setTagActionError(null)
+    try {
+      await useBots.getState().createBotMemoryTag(bot.id, parsed.name)
+      setNewTagName('')
+    } catch (cause) {
+      setTagActionError(errorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const handleRenameTagSave = async (tagId: number) => {
+    const parsed = validateMemoryTag(renamingTagName)
+    if (!parsed.ok) {
+      setTagActionError(parsed.error)
+      return
+    }
+    setTagBusy(true)
+    setTagActionError(null)
+    try {
+      const oldTag = memoryTags.find((t) => t.id === tagId)
+      const res = await useBots.getState().renameBotMemoryTag(bot.id, tagId, parsed.name)
+      if (oldTag && selectedTagFilter.includes(oldTag.name)) {
+        setSelectedTagFilter((prev) => prev.map((name) => (name === oldTag.name ? res.tag.name : name)))
+      }
+      setRenamingTagId(null)
+      setRenamingTagName('')
+    } catch (cause) {
+      setTagActionError(errorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const handleDeleteTag = async (tag: BotMemoryTagItem) => {
+    const confirmed = await confirm({
+      title: `Delete tag #${tag.name}?`,
+      description:
+        tag.memoryCount > 0
+          ? `This deletes #${tag.name} and unlinks it from ${tag.memoryCount} ${tag.memoryCount === 1 ? 'memory' : 'memories'}. The memory documents themselves are kept.`
+          : `This permanently deletes the tag #${tag.name}.`,
+      confirmLabel: 'Delete tag',
+      danger: true,
+    })
+    if (!confirmed) return
+    setTagBusy(true)
+    setTagActionError(null)
+    try {
+      await useBots.getState().deleteBotMemoryTag(bot.id, tag.id)
+      setSelectedTagFilter((prev) => prev.filter((name) => name !== tag.name))
+    } catch (cause) {
+      setTagActionError(errorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const toggleTagFilter = (tagName: string) => {
+    setSelectedTagFilter((prev) =>
+      prev.includes(tagName) ? prev.filter((t) => t !== tagName) : [...prev, tagName],
+    )
+    setExpanded(false)
+  }
+
   return (
     <div className="og-bots__knowledge-view" data-testid="bot-knowledge-view">
       {isViewingSharedDetail ? (
@@ -1158,6 +1735,20 @@ export function BotKnowledgeView({
           }
           onUnlinkOrOptOut={() => void handleRemoveSharedFromBot(selectedSharedEntry)}
           onPreviewImage={onPreviewImage}
+        />
+      ) : isViewingMemoryDetail ? (
+        <MemoryDetailView
+          bot={bot}
+          memory={activeMemory}
+          allMemories={allMemories}
+          availableTags={memoryTags}
+          degraded={degraded}
+          onBackToKnowledge={() => setMode({ view: 'list' })}
+          onEdit={() => setMode(openEditMemoryEditor(activeMemory.id, 'memory-detail'))}
+          onRemove={() => void handleRemoveFromDetail(activeMemory)}
+          onJumpToMessage={onJumpToMessage}
+          onOpenMemory={(targetId) => setMode(openMemoryDetail(targetId))}
+          onOpenBotFile={handleOpenBotFile}
         />
       ) : isViewingDetail ? (
         <SkillDetailView
@@ -1193,20 +1784,45 @@ export function BotKnowledgeView({
               </span>
             </div>
             {!isEditing && (
-              <Button
-                size="sm"
-                variant="primary"
-                icon={Plus}
-                disabled={degraded}
-                data-testid="bot-knowledge-new-skill"
-                onClick={() => setMode(openNewSkillEditor())}
-              >
-                New skill
-              </Button>
+              <div className="og-bots__knowledge-header-actions">
+                <Button
+                  size="sm"
+                  icon={Plus}
+                  disabled={degraded}
+                  data-testid="bot-knowledge-new-memory"
+                  onClick={() => setMode(openNewMemoryEditor())}
+                >
+                  New memory
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={Plus}
+                  disabled={degraded}
+                  data-testid="bot-knowledge-new-skill"
+                  onClick={() => setMode(openNewSkillEditor())}
+                >
+                  New skill
+                </Button>
+              </div>
             )}
           </div>
 
-          {isEditing ? (
+          {isEditingMemory ? (
+            <div className="og-bots__knowledge-body og-bots__knowledge-body--editor">
+              <MemoryEditorForm
+                key={activeMemory ? `edit-memory-${activeMemory.id}` : 'new-memory'}
+                botId={bot.id}
+                memory={activeMemory}
+                availableTags={memoryTags}
+                onCancel={() => setMode((prev) => knowledgeModeAfterCancel(prev))}
+                onSaved={(saved) => {
+                  setMode((prev) => knowledgeModeAfterSave(prev, saved.id))
+                  void useBots.getState().loadBotKnowledge(bot.id, { force: true })
+                }}
+              />
+            </div>
+          ) : isEditingSkill ? (
             <div className="og-bots__knowledge-body og-bots__knowledge-body--editor">
               <SkillEditorForm
                 key={activeSkill ? `edit-${activeSkill.id}` : 'new'}
@@ -1232,7 +1848,7 @@ export function BotKnowledgeView({
                     type="search"
                     className="og-bots__knowledge-search"
                     data-testid="bot-knowledge-search"
-                    placeholder="Search rules and skills…"
+                    placeholder="Search rules, skills, and memories…"
                     aria-label="Search knowledge"
                     value={searchText}
                     onChange={(e) => {
@@ -1257,6 +1873,7 @@ export function BotKnowledgeView({
                       { id: 'all', label: 'All', count: counts.all },
                       { id: 'rule', label: 'Rules', count: counts.rule },
                       { id: 'skill', label: 'Skills', count: counts.skill },
+                      { id: 'memory', label: 'Memories', count: counts.memory },
                     ] as const
                   ).map((chip) => (
                     <button
@@ -1279,6 +1896,172 @@ export function BotKnowledgeView({
                     </button>
                   ))}
                 </div>
+
+                {(filter === 'memory' || (filter === 'all' && memoryTags.length > 0)) && (
+                  <div className="og-bots__memory-tags-bar" data-testid="bot-memory-tags-bar">
+                    <div className="og-bots__memory-tags-chips">
+                      <Tag className="og-btn__icon og-bots__memory-tags-bar-icon" aria-hidden />
+                      {memoryTags.map((tag) => {
+                        const active = selectedTagFilter.includes(tag.name)
+                        return (
+                          <button
+                            key={tag.id}
+                            type="button"
+                            aria-pressed={active}
+                            className={cx(
+                              'og-bots__memory-tag-chip',
+                              active && 'og-bots__memory-tag-chip--active',
+                            )}
+                            data-testid="bot-memory-tag-filter"
+                            data-tag-name={tag.name}
+                            onClick={() => toggleTagFilter(tag.name)}
+                          >
+                            <span>#{tag.name}</span>
+                            <span className="og-bots__knowledge-chip-count">{tag.memoryCount}</span>
+                          </button>
+                        )
+                      })}
+                      {selectedTagFilter.length > 0 && (
+                        <button
+                          type="button"
+                          className="og-bots__memory-tag-clear"
+                          data-testid="bot-memory-tag-filter-clear"
+                          onClick={() => setSelectedTagFilter([])}
+                        >
+                          Clear tags
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="og-bots__memory-manage-tags-btn"
+                      data-testid="bot-memory-manage-tags-toggle"
+                      aria-expanded={tagManagerOpen}
+                      onClick={() => {
+                        setTagManagerOpen((prev) => !prev)
+                        setTagActionError(null)
+                      }}
+                    >
+                      Manage tags ({memoryTags.length})
+                    </button>
+                  </div>
+                )}
+
+                {tagManagerOpen && (filter === 'memory' || filter === 'all') && (
+                  <div className="og-bots__memory-tags-manager" data-testid="bot-memory-tags-manager">
+                    <form
+                      className="og-bots__memory-tag-create-form"
+                      onSubmit={(e) => void handleCreateTag(e)}
+                    >
+                      <input
+                        type="text"
+                        className="og-bots__skill-input"
+                        data-testid="bot-memory-tag-create-input"
+                        value={newTagName}
+                        onChange={(e) => setNewTagName(e.target.value)}
+                        placeholder={`New tag name (≤${BOT_MEMORY_TAG_MAX_CHARS} chars)`}
+                        disabled={degraded || tagBusy}
+                      />
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="primary"
+                        disabled={degraded || tagBusy || !newTagName.trim()}
+                        data-testid="bot-memory-tag-create-submit"
+                      >
+                        Create tag
+                      </Button>
+                    </form>
+                    {tagActionError && (
+                      <div className="og-bots__skill-error" role="alert" data-testid="bot-memory-tag-error">
+                        {tagActionError}
+                      </div>
+                    )}
+                    {memoryTags.length === 0 ? (
+                      <p className="og-bots__library-picker-empty">No tags created yet.</p>
+                    ) : (
+                      <ul className="og-bots__memory-tags-manager-list">
+                        {memoryTags.map((tag) => {
+                          const isRenaming = renamingTagId === tag.id
+                          return (
+                            <li
+                              key={tag.id}
+                              className="og-bots__memory-tag-row"
+                              data-testid="bot-memory-tag-row"
+                              data-tag-id={tag.id}
+                              data-tag-name={tag.name}
+                            >
+                              {isRenaming ? (
+                                <div className="og-bots__memory-tag-rename-form">
+                                  <input
+                                    type="text"
+                                    className="og-bots__skill-input"
+                                    data-testid="bot-memory-tag-rename-input"
+                                    value={renamingTagName}
+                                    onChange={(e) => setRenamingTagName(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault()
+                                        void handleRenameTagSave(tag.id)
+                                      } else if (e.key === 'Escape') {
+                                        setRenamingTagId(null)
+                                      }
+                                    }}
+                                    disabled={tagBusy}
+                                    autoFocus
+                                  />
+                                  <IconButton
+                                    icon={Check}
+                                    label="Save tag name"
+                                    size="sm"
+                                    data-testid="bot-memory-tag-rename-save"
+                                    disabled={tagBusy}
+                                    onClick={() => void handleRenameTagSave(tag.id)}
+                                  />
+                                  <IconButton
+                                    icon={X}
+                                    label="Cancel rename"
+                                    size="sm"
+                                    onClick={() => setRenamingTagId(null)}
+                                  />
+                                </div>
+                              ) : (
+                                <>
+                                  <span className="og-bots__memory-tag-row-name">#{tag.name}</span>
+                                  <span className="og-bots__memory-tag-row-count">
+                                    {tag.memoryCount} {tag.memoryCount === 1 ? 'memory' : 'memories'}
+                                  </span>
+                                  <div className="og-bots__knowledge-row-actions">
+                                    <IconButton
+                                      icon={Pencil}
+                                      label={`Rename tag #${tag.name}`}
+                                      size="sm"
+                                      disabled={degraded || tagBusy}
+                                      data-testid="bot-memory-tag-rename-btn"
+                                      onClick={() => {
+                                        setRenamingTagId(tag.id)
+                                        setRenamingTagName(tag.name)
+                                        setTagActionError(null)
+                                      }}
+                                    />
+                                    <IconButton
+                                      icon={Trash2}
+                                      label={`Delete tag #${tag.name}`}
+                                      size="sm"
+                                      disabled={degraded || tagBusy}
+                                      data-testid="bot-memory-tag-delete-btn"
+                                      onClick={() => void handleDeleteTag(tag)}
+                                    />
+                                  </div>
+                                </>
+                              )}
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="og-bots__knowledge-body">
@@ -1302,9 +2085,23 @@ export function BotKnowledgeView({
                 ) : searching && searchResults === null ? (
                   <EmptyState title="Searching…" />
                 ) : displayedItems.length === 0 && filteredIncludedSharedSkills.length === 0 ? (
-                  trimmedQuery ? (
+                  trimmedQuery || activeTagFilter.length > 0 ? (
                     <EmptyState title="No matching knowledge">
-                      No {filter === 'all' ? 'rules or skills' : filter === 'rule' ? 'rules' : 'skills'} matched “{trimmedQuery}”.
+                      No{' '}
+                      {filter === 'all'
+                        ? activeTagFilter.length > 0
+                          ? 'memories'
+                          : 'rules, skills, or memories'
+                        : filter === 'rule'
+                          ? 'rules'
+                          : filter === 'skill'
+                            ? 'skills'
+                            : 'memories'}{' '}
+                      matched{trimmedQuery ? ` “${trimmedQuery}”` : ''}
+                      {activeTagFilter.length > 0
+                        ? ` with ${activeTagFilter.map((t) => `#${t}`).join(', ')}`
+                        : ''}
+                      .
                     </EmptyState>
                   ) : filter === 'rule' ? (
                     <EmptyState title="No rules saved yet">
@@ -1314,9 +2111,13 @@ export function BotKnowledgeView({
                     <EmptyState title="No skills saved yet">
                       Create a skill with <strong>New skill</strong>, include one from the <strong>Skill Library</strong> below, or let the bot save one with <code>add_skill</code>.
                     </EmptyState>
+                  ) : filter === 'memory' ? (
+                    <EmptyState title="No memories saved yet">
+                      Create a memory with <strong>New memory</strong> or let the bot save long-form notes with <code>save_memory</code>.
+                    </EmptyState>
                   ) : (
                     <EmptyState title="No knowledge saved yet">
-                      Bots add rules with <code>add_rule</code> and skills with <code>add_skill</code>, or you can author a skill with <strong>New skill</strong> or include from the <strong>Skill Library</strong>.
+                      Bots add rules with <code>add_rule</code>, skills with <code>add_skill</code>, and memories with <code>save_memory</code>, or you can author a skill or memory above.
                     </EmptyState>
                   )
                 ) : (
@@ -1426,7 +2227,10 @@ export function BotKnowledgeView({
                       })}
                       {visibleItems.map((item) => {
                         const isSkill = item.kind === 'skill'
+                        const isMemory = item.kind === 'memory'
                         const linkedAtts = attachmentsByKnowledgeId.get(item.id) ?? EMPTY_ATTACHMENTS
+                        const unresolvedCount = isMemory ? (unresolvedCountByMemoryId.get(item.id) ?? 0) : 0
+                        const actionLabel = isSkill ? 'Skill actions' : isMemory ? 'Memory actions' : 'Rule actions'
                         const rowActions = (
                           <div className="og-bots__knowledge-row-actions">
                             {item.sourceMessageId !== null && (
@@ -1441,8 +2245,8 @@ export function BotKnowledgeView({
                             )}
                             <IconButton
                               icon={Ellipsis}
-                              label={isSkill ? 'Skill actions' : 'Rule actions'}
-                              tip={isSkill ? 'Skill actions' : 'Rule actions'}
+                              label={actionLabel}
+                              tip={actionLabel}
                               size="sm"
                               data-testid="bot-knowledge-menu"
                               onClick={(event) => {
@@ -1466,6 +2270,20 @@ export function BotKnowledgeView({
                                       onSelect: () => void handleCopyToLibrary(item),
                                     },
                                   )
+                                } else if (isMemory) {
+                                  menuItems.push(
+                                    {
+                                      label: 'View',
+                                      icon: <Eye />,
+                                      onSelect: () => setMode(openMemoryDetail(item.id)),
+                                    },
+                                    {
+                                      label: 'Edit',
+                                      icon: <Pencil />,
+                                      disabled: degraded,
+                                      onSelect: () => setMode(openEditMemoryEditor(item.id, 'list')),
+                                    },
+                                  )
                                 }
                                 menuItems.push({
                                   label: 'Remove',
@@ -1478,6 +2296,79 @@ export function BotKnowledgeView({
                             />
                           </div>
                         )
+
+                        if (isMemory) {
+                          const itemTags = item.tags ?? []
+                          return (
+                            <li
+                              key={item.id}
+                              className="og-bots__knowledge-item og-bots__knowledge-item--skill og-bots__knowledge-item--memory"
+                              data-testid="bot-knowledge-item"
+                              data-knowledge-id={item.id}
+                              data-knowledge-kind={item.kind}
+                            >
+                              <button
+                                type="button"
+                                className="og-bots__knowledge-item-trigger"
+                                data-testid="bot-knowledge-open-memory"
+                                aria-label={`View memory ${item.name ?? `#${item.id}`}`}
+                                onClick={() => setMode(openMemoryDetail(item.id))}
+                              >
+                                <span className="og-bots__knowledge-icon" aria-hidden>
+                                  <FileText className="og-btn__icon" />
+                                </span>
+                                <span className="og-bots__knowledge-main">
+                                  <span className="og-bots__knowledge-meta">
+                                    <span
+                                      className="og-bots__knowledge-badge og-bots__knowledge-badge--memory"
+                                      data-testid="bot-knowledge-kind-badge"
+                                    >
+                                      Memory
+                                    </span>
+                                    {item.name && (
+                                      <span
+                                        className="og-bots__knowledge-memory-title"
+                                        data-testid="bot-knowledge-memory-title"
+                                      >
+                                        {item.name}
+                                      </span>
+                                    )}
+                                    {unresolvedCount > 0 && (
+                                      <span
+                                        className="og-bots__knowledge-badge og-bots__knowledge-badge--warn"
+                                        data-testid="bot-knowledge-unresolved-badge"
+                                      >
+                                        {unresolvedCount} unresolved {unresolvedCount === 1 ? 'link' : 'links'}
+                                      </span>
+                                    )}
+                                  </span>
+                                  {item.description && (
+                                    <span
+                                      className="og-bots__knowledge-content"
+                                      data-testid="bot-knowledge-description"
+                                    >
+                                      {item.description}
+                                    </span>
+                                  )}
+                                  {itemTags.length > 0 && (
+                                    <span className="og-bots__memory-row-tags">
+                                      {itemTags.map((tag) => (
+                                        <span
+                                          key={tag.id}
+                                          className="og-bots__memory-tag-pill og-bots__memory-tag-pill--sm"
+                                          data-testid="bot-knowledge-memory-tag"
+                                        >
+                                          #{tag.name}
+                                        </span>
+                                      ))}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              {rowActions}
+                            </li>
+                          )
+                        }
 
                         if (isSkill) {
                           return (
@@ -1584,7 +2475,7 @@ export function BotKnowledgeView({
                   </>
                 )}
 
-                {filter !== 'rule' && (
+                {filter !== 'rule' && filter !== 'memory' && activeTagFilter.length === 0 && (
                   <section
                     className="og-bots__library-picker"
                     aria-label="Library skills"

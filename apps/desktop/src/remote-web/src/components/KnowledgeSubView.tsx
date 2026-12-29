@@ -6,12 +6,16 @@
  */
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   BookMarked,
   BookOpen,
+  Check,
   Copy,
   Download,
+  FileText,
   Globe,
+  Link2,
   MessageSquare,
   Paperclip,
   Pencil,
@@ -20,24 +24,32 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Tag,
   Terminal,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react'
 import {
+  BOT_MEMORY_TAG_MAX_CHARS,
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_SCRIPT_EXTENSIONS,
   EXTERNAL_SKILL_TRUST_WARNING,
   detectSkillScriptRuntime,
   formatAttachmentBytes,
+  memoryContentError,
+  memoryTitleError,
+  normalizeMemoryTitleKey,
   normalizeSkillDescription,
+  resolveMemoryOutgoingLinks,
   skillContentError,
   skillNameError,
   skillScriptRuntimeLabel,
+  validateMemoryTag,
   validateSkillDescription,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
+  type BotMemoryTagItem,
   type BotSkillInclusionItem,
   type BotSkillInclusionMode,
   type SharedSkillSourceKind,
@@ -57,10 +69,211 @@ import { MarkdownContent } from './MarkdownContent'
 const INITIAL_VISIBLE_ITEMS = 5
 const SEARCH_DEBOUNCE_MS = 180
 const EMPTY_KNOWLEDGE: BotKnowledgeItem[] = []
+const EMPTY_MEMORY_TAGS: BotMemoryTagItem[] = []
 const EMPTY_ATTACHMENTS: RemoteWebAttachmentRecord[] = []
 const EMPTY_INCLUSIONS: BotSkillInclusionItem[] = []
 
 type KnowledgeFilter = 'all' | BotKnowledgeKind
+
+function MemoryEditorForm({
+  botId,
+  memory,
+  availableTags,
+  onCancel,
+  onSaved,
+}: {
+  botId: string
+  memory: BotKnowledgeItem | null
+  availableTags: readonly BotMemoryTagItem[]
+  onCancel: () => void
+  onSaved: (saved: BotKnowledgeItem) => void
+}) {
+  const saveBotMemory = useRemoteBots((state) => state.saveBotMemory)
+  const createBotMemoryTag = useRemoteBots((state) => state.createBotMemoryTag)
+
+  const [title, setTitle] = useState(memory?.name ?? '')
+  const [summary, setSummary] = useState(memory?.description ?? '')
+  const [content, setContent] = useState(memory?.content ?? '')
+  const [selectedTags, setSelectedTags] = useState<string[]>(() => (memory?.tags ?? []).map((t) => t.name))
+  const [newTagInput, setNewTagInput] = useState('')
+  const [creatingTag, setCreatingTag] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const toggleTag = (name: string) => {
+    setSelectedTags((prev) => (prev.includes(name) ? prev.filter((t) => t !== name) : [...prev, name]))
+  }
+
+  const handleCreateTagInline = async () => {
+    const parsed = validateMemoryTag(newTagInput)
+    if (!parsed.ok) {
+      setError(parsed.error)
+      return
+    }
+    setCreatingTag(true)
+    setError(null)
+    try {
+      const res = await createBotMemoryTag(botId, parsed.name)
+      setSelectedTags((prev) => (prev.includes(res.tag.name) ? prev : [...prev, res.tag.name]))
+      setNewTagInput('')
+    } catch (cause) {
+      setError(remoteErrorMessage(cause))
+    } finally {
+      setCreatingTag(false)
+    }
+  }
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    const validationErr = memoryTitleError(title) ?? memoryContentError(content)
+    if (validationErr) {
+      setError(validationErr)
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      const res = await saveBotMemory(botId, {
+        ...(memory ? { id: memory.id } : {}),
+        name: title.trim(),
+        description: summary.trim() || null,
+        content: content.trim(),
+        tags: selectedTags,
+      })
+      onSaved(res.item)
+    } catch (cause) {
+      setError(remoteErrorMessage(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form className="rw-skill-editor" data-testid="bot-memory-editor" onSubmit={(e) => void handleSubmit(e)}>
+      <div className="rw-skill-editor__title">{memory ? `Edit memory: ${memory.name}` : 'New memory'}</div>
+
+      <label className="rw-field">
+        <span className="rw-field__label">Title</span>
+        <input
+          type="text"
+          className="rw-input"
+          data-testid="bot-memory-title"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="e.g. Architecture Decisions"
+          autoFocus
+          disabled={saving}
+        />
+        <span className="rw-field__hint">
+          Unique per bot (case/whitespace normalized). Renaming updates matching [[Wikilinks]].
+        </span>
+      </label>
+
+      <label className="rw-field">
+        <span className="rw-field__label">Summary (optional)</span>
+        <input
+          type="text"
+          className="rw-input"
+          data-testid="bot-memory-summary"
+          value={summary}
+          onChange={(e) => setSummary(e.target.value)}
+          placeholder="Short summary shown in memory lists"
+          disabled={saving}
+        />
+      </label>
+
+      <div className="rw-field" data-testid="bot-memory-editor-tags">
+        <span className="rw-field__label">Tags</span>
+        {availableTags.length > 0 && (
+          <div className="rw-memory-tags-chips">
+            {availableTags.map((tag) => {
+              const active = selectedTags.includes(tag.name)
+              return (
+                <button
+                  key={tag.id}
+                  type="button"
+                  aria-pressed={active}
+                  className={cx('rw-memory-tag-chip', active && 'rw-memory-tag-chip--active')}
+                  data-testid="bot-memory-editor-tag-toggle"
+                  data-tag-name={tag.name}
+                  disabled={saving}
+                  onClick={() => toggleTag(tag.name)}
+                >
+                  #{tag.name}
+                </button>
+              )
+            })}
+          </div>
+        )}
+        <div className="rw-memory-tag-form">
+          <input
+            type="text"
+            className="rw-input"
+            data-testid="bot-memory-editor-new-tag-input"
+            value={newTagInput}
+            onChange={(e) => setNewTagInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void handleCreateTagInline()
+              }
+            }}
+            placeholder={`Create a tag (≤${BOT_MEMORY_TAG_MAX_CHARS} chars, no commas)`}
+            disabled={saving || creatingTag}
+          />
+          <button
+            type="button"
+            className="rw-btn rw-btn--sm"
+            disabled={saving || creatingTag || !newTagInput.trim()}
+            data-testid="bot-memory-editor-new-tag-btn"
+            onClick={() => void handleCreateTagInline()}
+          >
+            Add tag
+          </button>
+        </div>
+      </div>
+
+      <label className="rw-field">
+        <span className="rw-field__label">Content (Markdown)</span>
+        <textarea
+          className="rw-textarea"
+          data-testid="bot-memory-content"
+          rows={8}
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="Long-form Markdown notes. Link other memories with [[Document Title]] or [[Document Title|Display Label]]."
+          disabled={saving}
+        />
+      </label>
+
+      {error && (
+        <div className="rw-field__warning" role="alert" data-testid="bot-memory-error">
+          {error}
+        </div>
+      )}
+
+      <div className="rw-skill-editor__footer">
+        <button
+          type="button"
+          className="rw-btn rw-btn--sm"
+          disabled={saving}
+          data-testid="bot-memory-cancel"
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          className="rw-btn rw-btn--primary rw-btn--sm"
+          disabled={saving}
+          data-testid="bot-memory-save"
+        >
+          {saving ? 'Saving…' : memory ? 'Save changes' : 'Create memory'}
+        </button>
+      </div>
+    </form>
+  )
+}
 
 function SkillEditorForm({
   botId,
@@ -379,6 +592,7 @@ export function KnowledgeSubView({
   onOpenSkillLibrary?: (ref?: { source: SharedSkillSourceKind; id: string } | null) => void
 }) {
   const allItems = useRemoteBots((state) => state.knowledgeByBot[bot.id] ?? EMPTY_KNOWLEDGE)
+  const memoryTags = useRemoteBots((state) => state.memoryTagsByBot[bot.id] ?? EMPTY_MEMORY_TAGS)
   const loaded = useRemoteBots((state) => Boolean(state.knowledgeLoadedByBot[bot.id]))
   const loading = useRemoteBots((state) => Boolean(state.knowledgeLoadingByBot[bot.id]))
   const loadError = useRemoteBots((state) => state.knowledgeErrorByBot[bot.id] ?? null)
@@ -396,15 +610,35 @@ export function KnowledgeSubView({
   const setBotSkillInclusion = useRemoteBots((state) => state.setBotSkillInclusion)
   const copyBotSkillToLibrary = useRemoteBots((state) => state.copyBotSkillToLibrary)
   const duplicateLibrarySkillToBot = useRemoteBots((state) => state.duplicateLibrarySkillToBot)
+  const createBotMemoryTag = useRemoteBots((state) => state.createBotMemoryTag)
+  const renameBotMemoryTag = useRemoteBots((state) => state.renameBotMemoryTag)
+  const deleteBotMemoryTag = useRemoteBots((state) => state.deleteBotMemoryTag)
+  const assignBotMemoryTag = useRemoteBots((state) => state.assignBotMemoryTag)
+  const removeBotMemoryTag = useRemoteBots((state) => state.removeBotMemoryTag)
   const pushToast = useRemoteBots((state) => state.pushToast)
 
   const [filter, setFilter] = useState<KnowledgeFilter>('all')
+  const [selectedTagFilter, setSelectedTagFilter] = useState<string[]>([])
+  const [tagManagerOpen, setTagManagerOpen] = useState(false)
+  const [newTagName, setNewTagName] = useState('')
+  const [tagActionError, setTagActionError] = useState<string | null>(null)
+  const [tagBusy, setTagBusy] = useState(false)
+  const [renamingTagId, setRenamingTagId] = useState<number | null>(null)
+  const [renamingTagName, setRenamingTagName] = useState('')
+  const [selectedTagIdToAdd, setSelectedTagIdToAdd] = useState('')
   const [searchText, setSearchText] = useState('')
   const [searchResults, setSearchResults] = useState<BotKnowledgeItem[] | null>(null)
   const [searching, setSearching] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const [editing, setEditing] = useState<{ mode: 'new' } | { mode: 'edit'; skill: BotKnowledgeItem } | null>(null)
+  const [editing, setEditing] = useState<
+    | { mode: 'new' }
+    | { mode: 'edit'; skill: BotKnowledgeItem }
+    | { mode: 'new-memory' }
+    | { mode: 'edit-memory'; memory: BotKnowledgeItem }
+    | null
+  >(null)
   const [selectedLocalSkillId, setSelectedLocalSkillId] = useState<number | null>(null)
+  const [selectedMemoryId, setSelectedMemoryId] = useState<number | null>(null)
   const [selectedSharedRef, setSelectedSharedRef] = useState<{ source: SharedSkillSourceKind; id: string } | null>(null)
   const [sharedDetail, setSharedDetail] = useState<RemoteWebSkillLibraryDetailResponse | null>(null)
   const [sharedDetailLoading, setSharedDetailLoading] = useState(false)
@@ -415,15 +649,31 @@ export function KnowledgeSubView({
   useEffect(() => {
     setExpanded(false)
     setFilter('all')
+    setSelectedTagFilter([])
+    setTagManagerOpen(false)
+    setNewTagName('')
+    setTagActionError(null)
+    setRenamingTagId(null)
+    setSelectedTagIdToAdd('')
     setSearchText('')
     setSearchResults(null)
     setEditing(null)
     setSelectedLocalSkillId(null)
+    setSelectedMemoryId(null)
     setSelectedSharedRef(null)
     setSharedDetail(null)
     setInclusionError(null)
     void loadBotSkillInclusions(bot.id, { force: true })
   }, [bot.id, loadBotSkillInclusions])
+
+  useEffect(() => {
+    if (selectedTagFilter.length === 0) return
+    const valid = new Set(memoryTags.map((t) => t.name))
+    setSelectedTagFilter((prev) => {
+      const next = prev.filter((name) => valid.has(name))
+      return next.length === prev.length ? prev : next
+    })
+  }, [memoryTags, selectedTagFilter.length])
 
   useEffect(() => {
     if (!loaded && !loading && !loadError) {
@@ -473,9 +723,10 @@ export function KnowledgeSubView({
   }, [bot.id, needsSkillAttachments, attachmentsLoaded, attachmentsLoading, attachmentsError, loadBotAttachments])
 
   const trimmedQuery = searchText.trim()
+  const activeTagFilter = filter === 'all' || filter === 'memory' ? selectedTagFilter : []
 
   useEffect(() => {
-    if (!trimmedQuery) {
+    if (!trimmedQuery && activeTagFilter.length === 0) {
       setSearchResults(null)
       setSearching(false)
       return
@@ -486,7 +737,8 @@ export function KnowledgeSubView({
       void remoteApi
         .listKnowledge(bot.id, {
           ...(filter !== 'all' ? { kind: filter } : {}),
-          query: trimmedQuery,
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(activeTagFilter.length > 0 ? { tags: activeTagFilter } : {}),
         })
         .then((rows) => {
           if (!cancelled) {
@@ -500,12 +752,12 @@ export function KnowledgeSubView({
             setSearching(false)
           }
         })
-    }, SEARCH_DEBOUNCE_MS)
+    }, trimmedQuery ? SEARCH_DEBOUNCE_MS : 0)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [bot.id, filter, trimmedQuery, allItems])
+  }, [bot.id, filter, trimmedQuery, activeTagFilter.join('\0'), allItems])
 
   const includedSharedSkills = useMemo(
     () => skillInclusions.filter((entry) => entry.effective),
@@ -513,24 +765,48 @@ export function KnowledgeSubView({
   )
 
   const filteredIncludedSharedSkills = useMemo(() => {
-    if (filter === 'rule') return []
+    if (filter === 'rule' || filter === 'memory' || activeTagFilter.length > 0) return []
     if (!trimmedQuery) return includedSharedSkills
     const needle = trimmedQuery.toLowerCase()
     return includedSharedSkills.filter((entry) => {
       const hay = `${entry.name ?? ''} ${entry.description ?? ''} ${entry.sourceLabel ?? ''} ${entry.relativePath ?? ''}`.toLowerCase()
       return hay.includes(needle)
     })
-  }, [includedSharedSkills, filter, trimmedQuery])
+  }, [includedSharedSkills, filter, trimmedQuery, activeTagFilter.length])
+
+  const allMemories = useMemo(() => allItems.filter((item) => item.kind === 'memory'), [allItems])
+
+  const memoryByKey = useMemo(() => {
+    const map = new Map<string, { id: number; name: string }>()
+    for (const mem of allMemories) {
+      if (!mem.name) continue
+      const key = normalizeMemoryTitleKey(mem.name)
+      if (key && !map.has(key)) map.set(key, { id: mem.id, name: mem.name })
+    }
+    return map
+  }, [allMemories])
+
+  const unresolvedCountByMemoryId = useMemo(() => {
+    const map = new Map<number, number>()
+    for (const mem of allMemories) {
+      const links = resolveMemoryOutgoingLinks(mem.content, allMemories)
+      const unresolved = links.filter((l) => l.status === 'unresolved').length
+      if (unresolved > 0) map.set(mem.id, unresolved)
+    }
+    return map
+  }, [allMemories])
 
   const counts = useMemo(() => {
     let rules = 0
     let skills = 0
+    let memories = 0
     for (const item of allItems) {
       if (item.kind === 'skill') skills++
+      else if (item.kind === 'memory') memories++
       else rules++
     }
     const shared = includedSharedSkills.length
-    return { all: allItems.length + shared, rule: rules, skill: skills + shared }
+    return { all: allItems.length + shared, rule: rules, skill: skills + shared, memory: memories }
   }, [allItems, includedSharedSkills])
 
   const attachmentsByKnowledgeId = useMemo(() => {
@@ -545,21 +821,36 @@ export function KnowledgeSubView({
   }, [allAttachments])
 
   const displayedItems = useMemo(() => {
-    if (trimmedQuery) return searchResults ?? []
+    if (trimmedQuery || activeTagFilter.length > 0) return searchResults ?? []
     if (filter === 'all') return allItems
     return allItems.filter((item) => item.kind === filter)
-  }, [trimmedQuery, searchResults, filter, allItems])
+  }, [trimmedQuery, activeTagFilter.length, searchResults, filter, allItems])
 
-  const hasOverflow = !trimmedQuery && displayedItems.length > INITIAL_VISIBLE_ITEMS
+  const hasOverflow = !trimmedQuery && activeTagFilter.length === 0 && displayedItems.length > INITIAL_VISIBLE_ITEMS
   const visibleItems = expanded || !hasOverflow ? displayedItems : displayedItems.slice(0, INITIAL_VISIBLE_ITEMS)
   const hiddenCount = Math.max(0, displayedItems.length - INITIAL_VISIBLE_ITEMS)
   const editingSkill = editing?.mode === 'edit' ? editing.skill : null
+  const editingMemory = editing?.mode === 'edit-memory' ? editing.memory : null
   const selectedLocalSkill = useMemo(
     () =>
       selectedLocalSkillId !== null
         ? (allItems.find((item) => item.id === selectedLocalSkillId && item.kind === 'skill') ?? null)
         : null,
     [selectedLocalSkillId, allItems],
+  )
+  const selectedMemory = useMemo(
+    () =>
+      selectedMemoryId !== null
+        ? (allItems.find((item) => item.id === selectedMemoryId && item.kind === 'memory') ?? null)
+        : null,
+    [selectedMemoryId, allItems],
+  )
+  const memoryLinks = useMemo(
+    () => ({
+      resolve: (target: string) => memoryByKey.get(normalizeMemoryTitleKey(target)) ?? null,
+      onNavigate: (targetId: number) => setSelectedMemoryId(targetId),
+    }),
+    [memoryByKey],
   )
   const selectedSharedEntry = useMemo(
     () =>
@@ -828,6 +1119,266 @@ export function KnowledgeSubView({
     )
   }
 
+  const handleCreateTag = async (event: FormEvent) => {
+    event.preventDefault()
+    const parsed = validateMemoryTag(newTagName)
+    if (!parsed.ok) {
+      setTagActionError(parsed.error)
+      return
+    }
+    setTagBusy(true)
+    setTagActionError(null)
+    try {
+      await createBotMemoryTag(bot.id, parsed.name)
+      setNewTagName('')
+    } catch (cause) {
+      setTagActionError(remoteErrorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const handleRenameTagSave = async (tagId: number) => {
+    const parsed = validateMemoryTag(renamingTagName)
+    if (!parsed.ok) {
+      setTagActionError(parsed.error)
+      return
+    }
+    setTagBusy(true)
+    setTagActionError(null)
+    try {
+      const oldTag = memoryTags.find((t) => t.id === tagId)
+      const res = await renameBotMemoryTag(bot.id, tagId, parsed.name)
+      if (oldTag && selectedTagFilter.includes(oldTag.name)) {
+        setSelectedTagFilter((prev) => prev.map((name) => (name === oldTag.name ? res.tag.name : name)))
+      }
+      setRenamingTagId(null)
+      setRenamingTagName('')
+    } catch (cause) {
+      setTagActionError(remoteErrorMessage(cause))
+    } finally {
+      setTagBusy(false)
+    }
+  }
+
+  const requestDeleteTag = (tag: BotMemoryTagItem) => {
+    setConfirmState({
+      title: `Delete tag #${tag.name}?`,
+      description:
+        tag.memoryCount > 0
+          ? `This deletes #${tag.name} and unlinks it from ${tag.memoryCount} ${tag.memoryCount === 1 ? 'memory' : 'memories'}. The memory documents themselves are kept.`
+          : `This permanently deletes the tag #${tag.name}.`,
+      confirmLabel: 'Delete tag',
+      danger: true,
+      onConfirm: async () => {
+        setTagBusy(true)
+        setTagActionError(null)
+        try {
+          await deleteBotMemoryTag(bot.id, tag.id)
+          setSelectedTagFilter((prev) => prev.filter((name) => name !== tag.name))
+        } catch (cause) {
+          setTagActionError(remoteErrorMessage(cause))
+        } finally {
+          setTagBusy(false)
+        }
+      },
+    })
+  }
+
+  const toggleTagFilter = (tagName: string) => {
+    setSelectedTagFilter((prev) =>
+      prev.includes(tagName) ? prev.filter((t) => t !== tagName) : [...prev, tagName],
+    )
+    setExpanded(false)
+  }
+
+  if (selectedMemory && !editing) {
+    const assignedTags = selectedMemory.tags ?? []
+    const assignedIds = new Set(assignedTags.map((t) => t.id))
+    const unassignedTags = memoryTags.filter((tag) => !assignedIds.has(tag.id))
+    const outgoingLinks = resolveMemoryOutgoingLinks(selectedMemory.content, allMemories)
+
+    const handleAssignDetailTag = async () => {
+      const tagId = Number(selectedTagIdToAdd)
+      if (!Number.isInteger(tagId) || tagId <= 0) return
+      setTagBusy(true)
+      try {
+        await assignBotMemoryTag(bot.id, selectedMemory.id, tagId)
+        setSelectedTagIdToAdd('')
+      } catch (cause) {
+        pushToast('error', 'Could not assign tag', remoteErrorMessage(cause))
+      } finally {
+        setTagBusy(false)
+      }
+    }
+
+    const handleRemoveDetailTag = async (tagId: number) => {
+      setTagBusy(true)
+      try {
+        await removeBotMemoryTag(bot.id, selectedMemory.id, tagId)
+      } catch (cause) {
+        pushToast('error', 'Could not remove tag', remoteErrorMessage(cause))
+      } finally {
+        setTagBusy(false)
+      }
+    }
+
+    return (
+      <div className="rw-subview" data-testid="bot-knowledge-view">
+        <div className="rw-subview__head" data-testid="bot-memory-detail-header">
+          <button
+            type="button"
+            className="rw-btn rw-btn--ghost rw-btn--sm"
+            data-testid="bot-memory-detail-back"
+            onClick={() => setSelectedMemoryId(null)}
+          >
+            <ArrowLeft className="rw-icon" aria-hidden />
+            <span>Knowledge</span>
+          </button>
+          <div className="rw-subview__meta">
+            <span className="rw-pill rw-pill--memory">Memory</span>
+            <span className="rw-knowledge-item__name" data-testid="bot-memory-detail-title">
+              {selectedMemory.name ?? `Memory #${selectedMemory.id}`}
+            </span>
+          </div>
+          <div className="rw-knowledge-item__actions">
+            {selectedMemory.sourceMessageId !== null && (
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Jump to source message"
+                data-testid="bot-memory-detail-jump"
+                onClick={() => onJumpToMessage(selectedMemory.sourceMessageId!)}
+              >
+                <MessageSquare className="rw-icon" aria-hidden />
+              </button>
+            )}
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              disabled={degraded}
+              data-testid="bot-memory-detail-edit"
+              onClick={() => setEditing({ mode: 'edit-memory', memory: selectedMemory })}
+            >
+              <Pencil className="rw-icon" aria-hidden />
+              <span>Edit</span>
+            </button>
+            <button
+              type="button"
+              className="rw-icon-btn rw-icon-btn--danger"
+              aria-label="Remove memory"
+              disabled={degraded}
+              data-testid="bot-memory-detail-remove"
+              onClick={() => onRequestDelete(selectedMemory)}
+            >
+              <Trash2 className="rw-icon" aria-hidden />
+            </button>
+          </div>
+        </div>
+        <div className="rw-subview__body rw-skill-detail" data-testid="bot-memory-detail">
+          {selectedMemory.description && (
+            <p className="rw-skill-detail__desc selectable" data-testid="bot-memory-detail-summary">
+              {selectedMemory.description}
+            </p>
+          )}
+          <section className="rw-memory-detail-tags" data-testid="bot-memory-detail-tags">
+            <div className="rw-memory-tags-chips">
+              <Tag className="rw-icon" aria-hidden />
+              {assignedTags.length === 0 ? (
+                <span className="rw-chip__meta">No tags assigned</span>
+              ) : (
+                assignedTags.map((tag) => (
+                  <span
+                    key={tag.id}
+                    className="rw-memory-tag-pill"
+                    data-testid="bot-memory-detail-tag"
+                    data-tag-name={tag.name}
+                  >
+                    <span>#{tag.name}</span>
+                    <button
+                      type="button"
+                      className="rw-memory-tag-pill__remove"
+                      aria-label={`Remove tag #${tag.name}`}
+                      data-testid="bot-memory-detail-tag-remove"
+                      disabled={degraded || tagBusy}
+                      onClick={() => void handleRemoveDetailTag(tag.id)}
+                    >
+                      <X className="rw-icon-xs" aria-hidden />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+            {!degraded && unassignedTags.length > 0 && (
+              <div className="rw-memory-tag-form">
+                <select
+                  className="rw-input"
+                  aria-label="Assign tag"
+                  data-testid="bot-memory-detail-tag-select"
+                  value={selectedTagIdToAdd}
+                  disabled={tagBusy}
+                  onChange={(e) => setSelectedTagIdToAdd(e.target.value)}
+                >
+                  <option value="">Assign tag…</option>
+                  {unassignedTags.map((tag) => (
+                    <option key={tag.id} value={String(tag.id)}>
+                      #{tag.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="rw-btn rw-btn--sm"
+                  disabled={tagBusy || !selectedTagIdToAdd}
+                  data-testid="bot-memory-detail-tag-add"
+                  onClick={() => void handleAssignDetailTag()}
+                >
+                  Assign
+                </button>
+              </div>
+            )}
+          </section>
+          <div className="rw-skill-detail__content" data-testid="bot-memory-detail-content">
+            <MarkdownContent source={selectedMemory.content} memoryLinks={memoryLinks} />
+          </div>
+          {outgoingLinks.length > 0 && (
+            <section className="rw-memory-links-section" data-testid="bot-memory-detail-links">
+              <div className="rw-field__label">
+                <Link2 className="rw-icon-xs" aria-hidden /> Outgoing wikilinks ({outgoingLinks.length})
+              </div>
+              <ul className="rw-memory-links-list">
+                {outgoingLinks.map((link) => (
+                  <li
+                    key={`${link.normalizedTarget}:${link.label ?? ''}`}
+                    data-testid="bot-memory-outgoing-link"
+                    data-link-status={link.status}
+                  >
+                    {link.status === 'resolved' && link.resolvedId !== null ? (
+                      <button
+                        type="button"
+                        className="rw-memory-link-btn"
+                        onClick={() => setSelectedMemoryId(link.resolvedId!)}
+                      >
+                        <span>{link.label ?? link.resolvedName ?? link.target}</span>
+                        {link.label && <span className="rw-chip__meta">→ {link.resolvedName}</span>}
+                      </button>
+                    ) : (
+                      <span className="rw-memory-link-unresolved">
+                        <AlertTriangle className="rw-icon-xs" aria-hidden />
+                        <span>{link.label ?? link.target}</span>
+                        <span className="rw-chip__meta">unresolved</span>
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   if (selectedLocalSkill && !editing) {
     const linkedAtts = attachmentsByKnowledgeId.get(selectedLocalSkill.id) ?? EMPTY_ATTACHMENTS
     return (
@@ -936,20 +1487,47 @@ export function KnowledgeSubView({
           </span>
         </div>
         {!editing && (
-          <button
-            type="button"
-            className="rw-btn rw-btn--primary rw-btn--sm"
-            disabled={degraded}
-            data-testid="bot-knowledge-new-skill"
-            onClick={() => setEditing({ mode: 'new' })}
-          >
-            <Plus className="rw-icon" aria-hidden />
-            <span>New skill</span>
-          </button>
+          <div className="rw-knowledge-item__actions">
+            <button
+              type="button"
+              className="rw-btn rw-btn--sm"
+              disabled={degraded}
+              data-testid="bot-knowledge-new-memory"
+              onClick={() => setEditing({ mode: 'new-memory' })}
+            >
+              <Plus className="rw-icon" aria-hidden />
+              <span>New memory</span>
+            </button>
+            <button
+              type="button"
+              className="rw-btn rw-btn--primary rw-btn--sm"
+              disabled={degraded}
+              data-testid="bot-knowledge-new-skill"
+              onClick={() => setEditing({ mode: 'new' })}
+            >
+              <Plus className="rw-icon" aria-hidden />
+              <span>New skill</span>
+            </button>
+          </div>
         )}
       </div>
 
-      {editing ? (
+      {editing?.mode === 'new-memory' || editing?.mode === 'edit-memory' ? (
+        <div className="rw-subview__body">
+          <MemoryEditorForm
+            key={editingMemory ? `edit-memory-${editingMemory.id}` : 'new-memory'}
+            botId={bot.id}
+            memory={editingMemory}
+            availableTags={memoryTags}
+            onCancel={() => setEditing(null)}
+            onSaved={(saved) => {
+              setEditing(null)
+              setSelectedMemoryId(saved.id)
+              void loadBotKnowledge(bot.id, { force: true })
+            }}
+          />
+        </div>
+      ) : editing ? (
         <div className="rw-subview__body">
           <SkillEditorForm
             key={editingSkill ? `edit-${editingSkill.id}` : 'new'}
@@ -975,7 +1553,7 @@ export function KnowledgeSubView({
                 type="search"
                 className="rw-search-box__input"
                 data-testid="bot-knowledge-search"
-                placeholder="Search rules and skills…"
+                placeholder="Search rules, skills, and memories…"
                 aria-label="Search knowledge"
                 value={searchText}
                 onChange={(e) => {
@@ -1000,6 +1578,7 @@ export function KnowledgeSubView({
                   { id: 'all', label: 'All', count: counts.all },
                   { id: 'rule', label: 'Rules', count: counts.rule },
                   { id: 'skill', label: 'Skills', count: counts.skill },
+                  { id: 'memory', label: 'Memories', count: counts.memory },
                 ] as const
               ).map((chip) => (
                 <button
@@ -1019,6 +1598,173 @@ export function KnowledgeSubView({
                 </button>
               ))}
             </div>
+
+            {(filter === 'memory' || (filter === 'all' && memoryTags.length > 0)) && (
+              <div className="rw-memory-tags-bar" data-testid="bot-memory-tags-bar">
+                <div className="rw-memory-tags-chips">
+                  <Tag className="rw-icon-xs" aria-hidden />
+                  {memoryTags.map((tag) => {
+                    const active = selectedTagFilter.includes(tag.name)
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        aria-pressed={active}
+                        className={cx('rw-memory-tag-chip', active && 'rw-memory-tag-chip--active')}
+                        data-testid="bot-memory-tag-filter"
+                        data-tag-name={tag.name}
+                        onClick={() => toggleTagFilter(tag.name)}
+                      >
+                        <span>#{tag.name}</span>
+                        <span className="rw-filter-chip__count">{tag.memoryCount}</span>
+                      </button>
+                    )
+                  })}
+                  {selectedTagFilter.length > 0 && (
+                    <button
+                      type="button"
+                      className="rw-btn rw-btn--ghost rw-btn--sm"
+                      data-testid="bot-memory-tag-filter-clear"
+                      onClick={() => setSelectedTagFilter([])}
+                    >
+                      Clear tags
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="rw-btn rw-btn--sm"
+                  data-testid="bot-memory-manage-tags-toggle"
+                  aria-expanded={tagManagerOpen}
+                  onClick={() => {
+                    setTagManagerOpen((prev) => !prev)
+                    setTagActionError(null)
+                  }}
+                >
+                  Manage tags ({memoryTags.length})
+                </button>
+              </div>
+            )}
+
+            {tagManagerOpen && (filter === 'memory' || filter === 'all') && (
+              <div className="rw-memory-tags-manager" data-testid="bot-memory-tags-manager">
+                <form className="rw-memory-tag-form" onSubmit={(e) => void handleCreateTag(e)}>
+                  <input
+                    type="text"
+                    className="rw-input"
+                    data-testid="bot-memory-tag-create-input"
+                    value={newTagName}
+                    onChange={(e) => setNewTagName(e.target.value)}
+                    placeholder={`New tag name (≤${BOT_MEMORY_TAG_MAX_CHARS} chars)`}
+                    disabled={degraded || tagBusy}
+                  />
+                  <button
+                    type="submit"
+                    className="rw-btn rw-btn--primary rw-btn--sm"
+                    disabled={degraded || tagBusy || !newTagName.trim()}
+                    data-testid="bot-memory-tag-create-submit"
+                  >
+                    Create tag
+                  </button>
+                </form>
+                {tagActionError && (
+                  <div className="rw-field__warning" role="alert" data-testid="bot-memory-tag-error">
+                    {tagActionError}
+                  </div>
+                )}
+                {memoryTags.length === 0 ? (
+                  <div className="rw-chip__meta">No tags created yet.</div>
+                ) : (
+                  <ul className="rw-memory-tags-list">
+                    {memoryTags.map((tag) => {
+                      const isRenaming = renamingTagId === tag.id
+                      return (
+                        <li
+                          key={tag.id}
+                          className="rw-memory-tag-row"
+                          data-testid="bot-memory-tag-row"
+                          data-tag-id={tag.id}
+                          data-tag-name={tag.name}
+                        >
+                          {isRenaming ? (
+                            <div className="rw-memory-tag-form" style={{ width: '100%' }}>
+                              <input
+                                type="text"
+                                className="rw-input"
+                                data-testid="bot-memory-tag-rename-input"
+                                value={renamingTagName}
+                                onChange={(e) => setRenamingTagName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    void handleRenameTagSave(tag.id)
+                                  } else if (e.key === 'Escape') {
+                                    setRenamingTagId(null)
+                                  }
+                                }}
+                                disabled={tagBusy}
+                                autoFocus
+                              />
+                              <button
+                                type="button"
+                                className="rw-icon-btn"
+                                aria-label="Save tag name"
+                                data-testid="bot-memory-tag-rename-save"
+                                disabled={tagBusy}
+                                onClick={() => void handleRenameTagSave(tag.id)}
+                              >
+                                <Check className="rw-icon" aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className="rw-icon-btn"
+                                aria-label="Cancel rename"
+                                onClick={() => setRenamingTagId(null)}
+                              >
+                                <X className="rw-icon" aria-hidden />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="rw-memory-tag-row__name">#{tag.name}</span>
+                              <span className="rw-memory-tag-row__count">
+                                {tag.memoryCount} {tag.memoryCount === 1 ? 'memory' : 'memories'}
+                              </span>
+                              <div className="rw-knowledge-item__actions">
+                                <button
+                                  type="button"
+                                  className="rw-icon-btn"
+                                  aria-label={`Rename tag #${tag.name}`}
+                                  disabled={degraded || tagBusy}
+                                  data-testid="bot-memory-tag-rename-btn"
+                                  onClick={() => {
+                                    setRenamingTagId(tag.id)
+                                    setRenamingTagName(tag.name)
+                                    setTagActionError(null)
+                                  }}
+                                >
+                                  <Pencil className="rw-icon" aria-hidden />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rw-icon-btn rw-icon-btn--danger"
+                                  aria-label={`Delete tag #${tag.name}`}
+                                  disabled={degraded || tagBusy}
+                                  data-testid="bot-memory-tag-delete-btn"
+                                  onClick={() => requestDeleteTag(tag)}
+                                >
+                                  <Trash2 className="rw-icon" aria-hidden />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="rw-subview__body">
@@ -1043,11 +1789,19 @@ export function KnowledgeSubView({
               <div className="rw-empty">Searching…</div>
             ) : displayedItems.length === 0 && filteredIncludedSharedSkills.length === 0 ? (
               <div className="rw-empty">
-                <strong>{trimmedQuery ? 'No matching knowledge' : 'No knowledge saved yet'}</strong>
+                <strong>
+                  {trimmedQuery || activeTagFilter.length > 0
+                    ? 'No matching knowledge'
+                    : filter === 'memory'
+                      ? 'No memories saved yet'
+                      : 'No knowledge saved yet'}
+                </strong>
                 <p>
-                  {trimmedQuery
-                    ? `No entries matched “${trimmedQuery}”.`
-                    : 'Create a skill with New skill, include one from the Skill Library below, or let the bot save rules and skills during conversation.'}
+                  {trimmedQuery || activeTagFilter.length > 0
+                    ? `No entries matched${trimmedQuery ? ` “${trimmedQuery}”` : ''}${activeTagFilter.length > 0 ? ` with ${activeTagFilter.map((t) => `#${t}`).join(', ')}` : ''}.`
+                    : filter === 'memory'
+                      ? 'Create a memory with New memory or let the bot save long-form notes with save_memory.'
+                      : 'Create a skill or memory above, include a skill from the Skill Library below, or let the bot save rules, skills, and memories during conversation.'}
                 </p>
               </div>
             ) : (
@@ -1133,16 +1887,69 @@ export function KnowledgeSubView({
                   })}
                   {visibleItems.map((item) => {
                     const isSkill = item.kind === 'skill'
+                    const isMemory = item.kind === 'memory'
                     const linkedAtts = attachmentsByKnowledgeId.get(item.id) ?? EMPTY_ATTACHMENTS
+                    const unresolvedCount = isMemory ? (unresolvedCountByMemoryId.get(item.id) ?? 0) : 0
+                    const itemTags = isMemory ? (item.tags ?? []) : []
                     return (
                       <li
                         key={item.id}
-                        className={cx('rw-knowledge-item', isSkill && 'rw-knowledge-item--clickable')}
+                        className={cx(
+                          'rw-knowledge-item',
+                          (isSkill || isMemory) && 'rw-knowledge-item--clickable',
+                        )}
                         data-testid="bot-knowledge-item"
                         data-knowledge-id={item.id}
                         data-knowledge-kind={item.kind}
                       >
-                        {isSkill ? (
+                        {isMemory ? (
+                          <button
+                            type="button"
+                            className="rw-knowledge-item__trigger"
+                            data-testid="bot-knowledge-open-memory"
+                            aria-label={`View memory ${item.name ?? `#${item.id}`}`}
+                            onClick={() => setSelectedMemoryId(item.id)}
+                          >
+                            <span className="rw-knowledge-item__icon" aria-hidden>
+                              <FileText className="rw-icon" />
+                            </span>
+                            <span className="rw-knowledge-item__main">
+                              <span className="rw-knowledge-item__meta">
+                                <span className="rw-pill rw-pill--memory" data-testid="bot-knowledge-kind-badge">
+                                  Memory
+                                </span>
+                                {item.name && (
+                                  <span className="rw-knowledge-item__name" data-testid="bot-knowledge-memory-title">
+                                    {item.name}
+                                  </span>
+                                )}
+                                {unresolvedCount > 0 && (
+                                  <span className="rw-pill rw-pill--warn" data-testid="bot-knowledge-unresolved-badge">
+                                    {unresolvedCount} unresolved {unresolvedCount === 1 ? 'link' : 'links'}
+                                  </span>
+                                )}
+                              </span>
+                              {item.description && (
+                                <span className="rw-knowledge-item__content" data-testid="bot-knowledge-description">
+                                  {item.description}
+                                </span>
+                              )}
+                              {itemTags.length > 0 && (
+                                <span className="rw-memory-tags-chips">
+                                  {itemTags.map((tag) => (
+                                    <span
+                                      key={tag.id}
+                                      className="rw-pill"
+                                      data-testid="bot-knowledge-memory-tag"
+                                    >
+                                      #{tag.name}
+                                    </span>
+                                  ))}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                        ) : isSkill ? (
                           <button
                             type="button"
                             className="rw-knowledge-item__trigger"
@@ -1231,10 +2038,22 @@ export function KnowledgeSubView({
                               </button>
                             </>
                           )}
+                          {isMemory && (
+                            <button
+                              type="button"
+                              className="rw-icon-btn"
+                              aria-label={`Edit ${item.name ?? 'memory'}`}
+                              disabled={degraded}
+                              data-testid="bot-knowledge-edit"
+                              onClick={() => setEditing({ mode: 'edit-memory', memory: item })}
+                            >
+                              <Pencil className="rw-icon" aria-hidden />
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="rw-icon-btn rw-icon-btn--danger"
-                            aria-label={isSkill ? 'Remove skill' : 'Remove rule'}
+                            aria-label={isSkill ? 'Remove skill' : isMemory ? 'Remove memory' : 'Remove rule'}
                             data-testid="bot-knowledge-delete"
                             onClick={() => onRequestDelete(item)}
                           >
@@ -1258,7 +2077,7 @@ export function KnowledgeSubView({
               </>
             )}
 
-            {filter !== 'rule' && (
+            {filter !== 'rule' && filter !== 'memory' && activeTagFilter.length === 0 && (
               <section
                 className="rw-library-picker"
                 aria-label="Library skills"

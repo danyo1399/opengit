@@ -111,6 +111,42 @@
   text-decoration: underline;
 }
 
+.og-markdown__wikilink {
+  display: inline;
+  padding: 0 4px;
+  border-radius: 4px;
+  font: inherit;
+  line-height: inherit;
+}
+
+.og-markdown__wikilink--resolved {
+  border: none;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: solid;
+  text-underline-offset: 2px;
+}
+
+.og-markdown__wikilink--resolved:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.og-markdown__wikilink--resolved:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-markdown__wikilink--unresolved {
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-underline-offset: 2px;
+  cursor: default;
+}
+
 .og-markdown blockquote {
   padding: 0 1em;
   border-left: 4px solid var(--border);

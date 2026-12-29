@@ -30,7 +30,17 @@ import {
   resolveMarkdownLink,
 } from '@renderer/util/markdownLinks'
 import { isMermaidLanguage } from '@renderer/util/mermaidRender'
+import {
+  MEMORY_WIKILINK_HREF_PREFIX,
+  parseMemoryWikilinkHref,
+  preprocessMemoryWikilinksForMarkdown,
+} from '@shared/botMemory'
 import './MarkdownView.css'
+
+export interface MarkdownMemoryLinksConfig {
+  resolve: (target: string) => { id: number; name: string } | null
+  onNavigate: (memoryId: number) => void
+}
 
 /** True for the files that are Markdown, which are shown rendered. */
 export const isMarkdownPath = (file: string): boolean => /\.(md|markdown|mdown|mkd)$/i.test(file)
@@ -46,6 +56,7 @@ const MarkdownEnvContext = createContext<{
   baseDir?: string
   fallbackToRepoRoot?: boolean
   onOpenFile: (path: string) => void
+  memoryLinks?: MarkdownMemoryLinksConfig
 }>({
   path: '',
   repoPath: '',
@@ -246,6 +257,12 @@ interface MarkdownViewProps {
    * instead of re-parsing full Markdown/code highlighting on every token frame.
    */
   streaming?: boolean
+  /**
+   * Optional per-bot memory wikilink resolver/navigator. When provided, `[[Target]]`
+   * and `[[Target|Label]]` links outside code spans/fenced blocks are rendered via
+   * internal navigation controls (never external-link openers or raw HTML).
+   */
+  memoryLinks?: MarkdownMemoryLinksConfig
 }
 
 /** Inline `<code>` element rendered inside prose paragraphs. */
@@ -255,7 +272,43 @@ function MarkdownInlineCode({ children }: ComponentProps<'code'>) {
 
 /** Link element opening repository files in-app, `file://` URLs via the OS, and web URLs in the browser. */
 function MarkdownLink({ href, children }: ComponentProps<'a'>) {
-  const { path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile } = useContext(MarkdownEnvContext)
+  const { path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile, memoryLinks } = useContext(MarkdownEnvContext)
+  if (memoryLinks) {
+    const wikilinkTarget = parseMemoryWikilinkHref(href)
+    if (wikilinkTarget !== null) {
+      const resolved = memoryLinks.resolve(wikilinkTarget)
+      if (resolved) {
+        return (
+          <button
+            type="button"
+            className="og-markdown__wikilink og-markdown__wikilink--resolved"
+            data-testid="memory-wikilink"
+            data-wikilink-status="resolved"
+            data-wikilink-target={wikilinkTarget}
+            data-memory-id={resolved.id}
+            title={`Open memory "${resolved.name}"`}
+            onClick={(event) => {
+              event.preventDefault()
+              memoryLinks.onNavigate(resolved.id)
+            }}
+          >
+            {children}
+          </button>
+        )
+      }
+      return (
+        <span
+          className="og-markdown__wikilink og-markdown__wikilink--unresolved"
+          data-testid="memory-wikilink"
+          data-wikilink-status="unresolved"
+          data-wikilink-target={wikilinkTarget}
+          title={`Unresolved memory link: ${wikilinkTarget}`}
+        >
+          {children}
+        </span>
+      )
+    }
+  }
   const target = resolveMarkdownLink(
     href,
     path,
@@ -341,13 +394,24 @@ export const MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
 }
 
+function markdownUrlTransformWithMemoryLinks(url: string): string {
+  if (url.startsWith(MEMORY_WIKILINK_HREF_PREFIX)) return url
+  return markdownUrlTransform(url)
+}
+
 /** Memoized markdown parse boundary keyed strictly on the Markdown body string. */
-const MarkdownBody = memo(function MarkdownBody({ body }: { body: string }) {
+const MarkdownBody = memo(function MarkdownBody({
+  body,
+  enableMemoryLinks,
+}: {
+  body: string
+  enableMemoryLinks: boolean
+}) {
   return (
     <ReactMarkdown
       remarkPlugins={MARKDOWN_REMARK_PLUGINS}
       components={MARKDOWN_COMPONENTS}
-      urlTransform={markdownUrlTransform}
+      urlTransform={enableMemoryLinks ? markdownUrlTransformWithMemoryLinks : markdownUrlTransform}
     >
       {body}
     </ReactMarkdown>
@@ -364,18 +428,24 @@ export const MarkdownView = memo(function MarkdownView({
   copyCodeBlocks = false,
   frontmatter = path !== '',
   streaming = false,
+  memoryLinks,
 }: MarkdownViewProps) {
   const extracted = useMemo(
     () => (streaming || !frontmatter ? { frontmatter: null, body: source } : extractFrontmatter(source)),
     [frontmatter, source, streaming],
   )
+  const enableMemoryLinks = Boolean(memoryLinks)
+  const renderedBody = useMemo(
+    () => (enableMemoryLinks ? preprocessMemoryWikilinksForMarkdown(extracted.body) : extracted.body),
+    [enableMemoryLinks, extracted.body],
+  )
   const blockContext = useMemo(
-    () => ({ source: extracted.body, copyCodeBlocks }),
-    [extracted.body, copyCodeBlocks],
+    () => ({ source: renderedBody, copyCodeBlocks }),
+    [renderedBody, copyCodeBlocks],
   )
   const envContext = useMemo(
-    () => ({ path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile }),
-    [path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile],
+    () => ({ path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile, memoryLinks }),
+    [path, repoPath, baseDir, fallbackToRepoRoot, onOpenFile, memoryLinks],
   )
   if (streaming) {
     const blocks = source.split(/\n{2,}/)
@@ -394,7 +464,7 @@ export const MarkdownView = memo(function MarkdownView({
       <MarkdownBlockContext.Provider value={blockContext}>
         <div className="og-markdown" data-testid="markdown-view">
           {extracted.frontmatter && <MarkdownFrontmatter frontmatter={extracted.frontmatter} resetKey={path} />}
-          <MarkdownBody body={extracted.body} />
+          <MarkdownBody body={renderedBody} enableMemoryLinks={enableMemoryLinks} />
         </div>
       </MarkdownBlockContext.Provider>
     </MarkdownEnvContext.Provider>

@@ -3982,13 +3982,19 @@ export function App() {
   }
 
   const requestDeleteKnowledge = (botId: string, item: BotKnowledgeItem) => {
-    const isSkill = item.kind === 'skill'
-    setConfirmState({
-      title: isSkill ? 'Remove skill?' : 'Remove rule?',
-      description: isSkill
+    const kind = item.kind
+    const title = kind === 'skill' ? 'Remove skill?' : kind === 'memory' ? 'Remove memory?' : 'Remove rule?'
+    const confirmLabel = kind === 'skill' ? 'Remove skill' : kind === 'memory' ? 'Remove memory' : 'Remove rule'
+    const description =
+      kind === 'skill'
         ? `${item.name ?? `Skill #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Linked attachments will also be deleted.`
-        : item.content,
-      confirmLabel: isSkill ? 'Remove skill' : 'Remove rule',
+        : kind === 'memory'
+          ? `${item.name ?? `Memory #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Tag links and any linked attachments will also be deleted.`
+          : item.content
+    setConfirmState({
+      title,
+      description,
+      confirmLabel,
       onConfirm: async () => {
         await deleteBotKnowledge(botId, item.id)
       },

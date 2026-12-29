@@ -16,6 +16,7 @@
  */
 import { formatBotSearchHistorySummary, toolSummary } from '../shared/agentChat'
 import {
+  BOT_MEMORY_TAG_MAX_CHARS,
   BOT_SKILL_DESCRIPTION_MAX_CHARS,
   BOT_SKILL_NAME_MAX_CHARS,
   EXTERNAL_FILE_HANDLE_PREFIX,
@@ -25,11 +26,15 @@ import {
   formatAttachmentBytes,
   formatLibraryAttachmentHandle,
   parseSkillHandle,
+  resolveMemoryOutgoingLinks,
   skillContentError,
   skillNameError,
+  unwrapWikilinkTarget,
+  validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentRecord,
   type BotKnowledgeKind,
+  type BotMemoryOutgoingLink,
   type BotMessagePinAttribution,
 } from '../shared/bots'
 import type { SkillSourceKind } from '../shared/skillLibrary'
@@ -63,6 +68,12 @@ export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'get_skill',
   'add_skill',
   'remove_skill',
+  'save_memory',
+  'list_memories',
+  'get_memory',
+  'remove_memory',
+  'list_memory_tags',
+  'manage_memory_tags',
 ]
 
 export const BOT_INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set(BOT_RETRIEVAL_TOOL_NAMES)
@@ -1996,6 +2007,828 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     },
   }
 
+  const formatOutgoingLinksText = (links: readonly BotMemoryOutgoingLink[]): string[] => {
+    if (links.length === 0) return []
+    const lines = [`Outgoing wikilinks (${links.length}):`]
+    for (const link of links) {
+      const labelPart = link.label ? ` as "${link.label}"` : ''
+      if (link.status === 'resolved' && link.resolvedId !== null) {
+        lines.push(`- [[${link.target}]]${labelPart} -> #${link.resolvedId} "${link.resolvedName}" (resolved)`)
+      } else {
+        lines.push(`- [[${link.target}]]${labelPart} -> unresolved`)
+      }
+    }
+    return lines
+  }
+
+  const resolveMemoryByIdOrName = (
+    db: BotsDb,
+    targetBotId: string,
+    targetSuffix: string,
+    rawId: unknown,
+    rawName: unknown,
+    actionLabel: string,
+  ):
+    | { ok: true; memory: NonNullable<ReturnType<BotsDb['getKnowledge']>> }
+    | { ok: false; text: string; details: Record<string, unknown> } => {
+    const hasIdArg = rawId !== undefined && rawId !== null && rawId !== ''
+    const parsedId = hasIdArg ? parsePositiveIntId(rawId) : null
+    const rawNameStr = typeof rawName === 'string' ? rawName.trim() : ''
+    const unwrappedName = rawNameStr ? unwrapWikilinkTarget(rawNameStr) : ''
+
+    if (!hasIdArg && !unwrappedName) {
+      return {
+        ok: false,
+        text: `Provide a memory id or title to ${actionLabel}.`,
+        details: { ok: false },
+      }
+    }
+    if (hasIdArg && parsedId === null) {
+      return {
+        ok: false,
+        text: 'Provide a valid positive numeric memory id.',
+        details: { ok: false },
+      }
+    }
+
+    if (parsedId !== null && unwrappedName) {
+      const byId = db.getKnowledge(targetBotId, { id: parsedId, kind: 'memory', touch: false })
+      const byName = db.getKnowledge(targetBotId, { name: unwrappedName, kind: 'memory', touch: false })
+      if (!byId && !byName) {
+        return {
+          ok: false,
+          text: `Memory "${unwrappedName}" (#${parsedId}) was not found${targetSuffix || ' for this bot'}.`,
+          details: { ok: false },
+        }
+      }
+      if (!byId || !byName || byId.id !== byName.id) {
+        return {
+          ok: false,
+          text: `Ambiguous memory reference: id #${parsedId} and title "${unwrappedName}" do not refer to the same memory.`,
+          details: { ok: false, ambiguous: true },
+        }
+      }
+      return { ok: true, memory: byId }
+    }
+
+    const found = db.getKnowledge(targetBotId, {
+      ...(parsedId !== null ? { id: parsedId } : { name: unwrappedName }),
+      kind: 'memory',
+      touch: false,
+    })
+    if (!found) {
+      const label = unwrappedName ? `"${unwrappedName}"` : `#${parsedId}`
+      return {
+        ok: false,
+        text: `Memory ${label} was not found${targetSuffix || ' for this bot'}.`,
+        details: { ok: false },
+      }
+    }
+    return { ok: true, memory: found }
+  }
+
+  const saveMemoryTool: BotTool = {
+    name: 'save_memory',
+    label: 'Save memory',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Create or update a tagged Markdown memory document (supports [[Wikilinks]])',
+    description:
+      'Create or update a durable per-bot Markdown memory document (for this bot, or an owned direct sub-bot when botId is passed by its channel owner). Creating requires `name` (title) and `content`. Updating by `id` may rename the document and atomically updates matching [[Wikilinks]] across the bot’s memory documents (preserving aliases and code spans). When `tags` is provided, replaces the document’s tags atomically using existing tags (unknown tags fail instead of being silently created); omit `tags` to preserve existing tags.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        id: {
+          type: 'integer',
+          description: 'Optional numeric memory id to update (allows renaming via `name`).',
+        },
+        name: {
+          type: 'string',
+          description: 'Memory document title (unique per bot after case/whitespace normalization).',
+        },
+        summary: {
+          type: 'string',
+          description: 'Optional concise summary shown in memory listings (pass empty string to clear).',
+        },
+        content: {
+          type: 'string',
+          description: 'Markdown document body (required when creating; omit when updating to keep existing body).',
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of existing tag names to replace the document’s tag set atomically; omit to preserve existing tags.',
+        },
+        sourceMessageId: {
+          type: 'integer',
+          description: 'Optional numeric message id from the target bot’s transcript that prompted this memory.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('save_memory', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { saved: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
+      const id = hasIdArg ? parsePositiveIntId(params.id) : null
+      if (hasIdArg && id === null) {
+        return { text: 'Provide a valid positive numeric memory id.', details: { saved: false }, isError: true }
+      }
+
+      const name = typeof params.name === 'string' ? params.name : undefined
+      if (params.name !== undefined && typeof params.name !== 'string') {
+        return { text: 'Memory title (`name`) must be a string.', details: { saved: false }, isError: true }
+      }
+      const summary =
+        params.summary === undefined
+          ? undefined
+          : params.summary === null
+            ? null
+            : typeof params.summary === 'string'
+              ? params.summary
+              : (() => undefined)()
+      if (params.summary !== undefined && params.summary !== null && typeof params.summary !== 'string') {
+        return { text: 'Memory `summary` must be a string or null.', details: { saved: false }, isError: true }
+      }
+      const content = typeof params.content === 'string' ? params.content : undefined
+      if (params.content !== undefined && typeof params.content !== 'string') {
+        return { text: 'Memory `content` must be a string.', details: { saved: false }, isError: true }
+      }
+
+      let tags: string[] | undefined
+      if (params.tags !== undefined) {
+        if (!Array.isArray(params.tags) || params.tags.some((t) => typeof t !== 'string')) {
+          return {
+            text: 'Invalid `tags`: expected an array of tag name strings.',
+            details: { saved: false },
+            isError: true,
+          }
+        }
+        tags = params.tags as string[]
+      }
+
+      const sourceMsg = resolveOptionalSourceMessageId(
+        db,
+        targetBotId,
+        target.name,
+        params.sourceMessageId,
+        getLatestMessageId,
+      )
+      if (!sourceMsg.ok) {
+        return { text: sourceMsg.error, details: { saved: false }, isError: true }
+      }
+
+      let result: ReturnType<BotsDb['saveMemory']>
+      try {
+        result = db.saveMemory(targetBotId, {
+          ...(id !== null ? { id } : {}),
+          ...(name !== undefined ? { name } : {}),
+          ...(summary !== undefined ? { description: summary } : {}),
+          ...(content !== undefined ? { content } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          sourceMessageId: sourceMsg.sourceMessageId,
+        })
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        return { text: message, details: { saved: false, error: message }, isError: true }
+      }
+
+      await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+
+      const tagNames = (result.item.tags ?? []).map((t) => `#${t.name}`)
+      const lines = [
+        `${result.updated ? 'Updated' : 'Saved'} memory "${result.item.name}" (id: #${result.item.id})${targetSuffix}.`,
+      ]
+      if (result.renamedFrom) {
+        const rewrittenNote =
+          result.rewrittenDocumentIds.length > 0
+            ? ` (updated wikilinks in ${result.rewrittenDocumentIds.length} ${result.rewrittenDocumentIds.length === 1 ? 'document' : 'documents'})`
+            : ''
+        lines.push(`Renamed from "${result.renamedFrom}"${rewrittenNote}.`)
+      }
+      if (result.item.description) {
+        lines.push(`Summary: ${result.item.description}`)
+      }
+      lines.push(`Tags: ${tagNames.length > 0 ? tagNames.join(', ') : '(none)'}`)
+      lines.push(...formatOutgoingLinksText(result.outgoingLinks))
+
+      const auditParts = [
+        `${result.updated ? 'Updated' : 'Saved'} memory "${result.item.name}" (#${result.item.id})${targetSuffix}`,
+      ]
+      if (result.renamedFrom) auditParts.push(`renamed from "${result.renamedFrom}"`)
+      if (tags !== undefined) auditParts.push(`tags: ${tagNames.length > 0 ? tagNames.join(', ') : 'none'}`)
+
+      return {
+        text: lines.join('\n'),
+        activityDetail: redact(auditParts.join('; ')),
+        details: {
+          saved: true,
+          updated: result.updated,
+          ...(isSelf ? {} : { targetBotId }),
+          memory: result.item,
+          tags: result.item.tags ?? [],
+          renamedFrom: result.renamedFrom ?? null,
+          rewrittenDocumentIds: result.rewrittenDocumentIds,
+          outgoingLinks: result.outgoingLinks,
+        },
+      }
+    },
+  }
+
+  const listMemoriesTool: BotTool = {
+    name: 'list_memories',
+    label: 'List memories',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Search or list saved memory documents by query and/or tags',
+    description:
+      'List or full-text search durable memory documents for this bot (or an owned direct sub-bot when botId is passed by its channel owner). Filter optionally by `query`, `tag`, and/or `tags` (AND semantics across tags via tag links). Returns ids, titles, summaries, tags, and timestamps without touching last_used_at.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        query: {
+          type: 'string',
+          description: 'Optional full-text search query across titles, summaries, and Markdown content.',
+        },
+        tag: {
+          type: 'string',
+          description: 'Optional single tag name to filter by (optional leading #).',
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of tag names (memories must have all specified tags).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Max number of memory documents to return (1–50, default 20).',
+          minimum: 1,
+          maximum: 50,
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('list_memories', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { count: 0, memories: [], code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const query = typeof params.query === 'string' ? params.query.trim() : ''
+      const limit = Math.max(1, Math.min(50, optionalInt(params.limit) ?? 20))
+      const filterTags: string[] = []
+      if (params.tag !== undefined) {
+        if (typeof params.tag !== 'string') {
+          return { text: 'Invalid `tag`: expected a string.', details: { count: 0, memories: [] }, isError: true }
+        }
+        const parsed = validateMemoryTag(params.tag)
+        if (!parsed.ok) {
+          return { text: parsed.error, details: { count: 0, memories: [] }, isError: true }
+        }
+        filterTags.push(parsed.name)
+      }
+      if (params.tags !== undefined) {
+        if (!Array.isArray(params.tags) || params.tags.some((t) => typeof t !== 'string')) {
+          return {
+            text: 'Invalid `tags`: expected an array of strings.',
+            details: { count: 0, memories: [] },
+            isError: true,
+          }
+        }
+        for (const rawTag of params.tags as string[]) {
+          const parsed = validateMemoryTag(rawTag)
+          if (!parsed.ok) {
+            return { text: parsed.error, details: { count: 0, memories: [] }, isError: true }
+          }
+          filterTags.push(parsed.name)
+        }
+      }
+
+      const items = db.listKnowledge(targetBotId, {
+        kind: 'memory',
+        ...(query ? { query } : {}),
+        ...(filterTags.length > 0 ? { tags: filterTags } : {}),
+        limit,
+      })
+
+      const memories = items.map((item) => ({
+        id: item.id,
+        name: item.name ?? `Memory #${item.id}`,
+        summary: item.description,
+        tags: (item.tags ?? []).map((t) => t.name),
+        tagRefs: item.tags ?? [],
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        lastUsedAt: item.lastUsedAt,
+        sourceMessageId: item.sourceMessageId,
+      }))
+
+      if (memories.length === 0) {
+        const filterDesc = [
+          query ? `query "${query}"` : '',
+          filterTags.length > 0 ? `tags [${filterTags.map((t) => `#${t}`).join(', ')}]` : '',
+        ]
+          .filter(Boolean)
+          .join(' and ')
+        return {
+          text: filterDesc
+            ? `No memory documents matched ${filterDesc}${targetSuffix}.`
+            : `No memory documents saved${targetSuffix} yet.`,
+          details: { count: 0, ...(isSelf ? {} : { targetBotId }), memories: [] },
+        }
+      }
+
+      const lines = [
+        `Found ${memories.length} memory ${memories.length === 1 ? 'document' : 'documents'}${targetSuffix}:`,
+      ]
+      for (const mem of memories) {
+        const tagText = mem.tags.length > 0 ? ` [${mem.tags.map((t) => `#${t}`).join(', ')}]` : ''
+        const summaryText = mem.summary ? ` — ${mem.summary}` : ''
+        lines.push(`- #${mem.id} "${mem.name}"${tagText}${summaryText}`)
+      }
+      return {
+        text: lines.join('\n'),
+        details: {
+          count: memories.length,
+          ...(isSelf ? {} : { targetBotId }),
+          memories,
+        },
+      }
+    },
+  }
+
+  const getMemoryTool: BotTool = {
+    name: 'get_memory',
+    label: 'Get memory',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Read a full memory document by id, title, or [[Wikilink]] target',
+    description:
+      'Read the full Markdown content, tags, timestamps, and resolved outgoing [[Wikilink]] metadata for one memory document belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner). Accepts numeric `id`, title, or wikilink target (`[[Title]]` / `[[Title|Label]]`). Touches last_used_at; never creates missing targets.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        id: {
+          type: 'integer',
+          description: 'Numeric id of the memory document.',
+        },
+        name: {
+          type: 'string',
+          description: 'Memory title or wikilink target (e.g. "Auth Flow" or "[[Auth Flow|login]]").',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('get_memory', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { found: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
+      const parsedId = hasIdArg ? parsePositiveIntId(params.id) : null
+      const rawName = typeof params.name === 'string' ? params.name.trim() : ''
+      const targetName = rawName ? unwrapWikilinkTarget(rawName) : ''
+
+      if (!hasIdArg && !targetName) {
+        return {
+          text: 'Provide a memory id, title, or wikilink target to read.',
+          details: { found: false },
+          isError: true,
+        }
+      }
+      if (hasIdArg && parsedId === null) {
+        return { text: 'Provide a valid positive numeric memory id.', details: { found: false }, isError: true }
+      }
+
+      const memory = db.getKnowledge(targetBotId, {
+        ...(parsedId !== null ? { id: parsedId } : { name: targetName }),
+        kind: 'memory',
+        touch: true,
+      })
+
+      if (!memory) {
+        const label = targetName ? `"${targetName}"` : `#${parsedId}`
+        return {
+          text: `Memory ${label} was not found${targetSuffix || ' for this bot'}.`,
+          details: { found: false, ...(isSelf ? {} : { targetBotId }) },
+          isError: true,
+        }
+      }
+
+      const allBotMemories = db.listKnowledge(targetBotId, { kind: 'memory' })
+      const outgoingLinks = resolveMemoryOutgoingLinks(memory.content, allBotMemories)
+      const tagNames = (memory.tags ?? []).map((t) => `#${t.name}`)
+
+      const lines = [
+        `# ${memory.name ?? `Memory #${memory.id}`} (#${memory.id})`,
+        ...(memory.description ? [`Summary: ${memory.description}`] : []),
+        `Tags: ${tagNames.length > 0 ? tagNames.join(', ') : '(none)'}`,
+        ...formatOutgoingLinksText(outgoingLinks),
+        '',
+        memory.content,
+      ]
+
+      return {
+        text: lines.join('\n'),
+        details: {
+          found: true,
+          ...(isSelf ? {} : { targetBotId }),
+          memory,
+          tags: memory.tags ?? [],
+          outgoingLinks,
+        },
+      }
+    },
+  }
+
+  const removeMemoryTool: BotTool = {
+    name: 'remove_memory',
+    label: 'Remove memory',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Delete one saved memory document by id or title',
+    description:
+      'Permanently delete a saved memory document belonging to this bot (or an owned direct sub-bot when botId is passed by its channel owner) by numeric `id` or title (`name`), removing its FTS entry, tag links, and any linked attachments.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        id: {
+          type: 'integer',
+          description: 'Numeric id of the memory document to remove.',
+        },
+        name: {
+          type: 'string',
+          description: 'Title (or wikilink target) of the memory document to remove.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('remove_memory', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { removed: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const resolved = resolveMemoryByIdOrName(db, targetBotId, targetSuffix, params.id, params.name, 'remove')
+      if (!resolved.ok) {
+        return { text: resolved.text, details: { removed: false, ...resolved.details }, isError: true }
+      }
+
+      const deleted = await hardDeleteBotKnowledge(db, targetBotId, resolved.memory.id, 'memory')
+      if (!deleted) {
+        return {
+          text: `Memory #${resolved.memory.id} was not found${targetSuffix || ' for this bot'}.`,
+          details: { removed: false },
+          isError: true,
+        }
+      }
+      if (deleted.removedAttachments.length > 0) {
+        onAttachmentsRemoved?.(targetBotId, deleted.removedAttachments)
+      }
+      await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+      const deletedAttSummary =
+        deleted.removedAttachments.length > 0
+          ? `; deleted attachments: ${formatAttachmentAuditList(deleted.removedAttachments)}`
+          : ''
+      return {
+        text: `Removed memory "${deleted.item.name}" (id: #${deleted.item.id})${targetSuffix}.`,
+        activityDetail: redact(
+          `Removed memory "${deleted.item.name}" (#${deleted.item.id})${targetSuffix}${deletedAttSummary}`,
+        ),
+        details: {
+          removed: true,
+          ...(isSelf ? {} : { targetBotId }),
+          memory: deleted.item,
+          removedAttachments: deleted.removedAttachments.length,
+        },
+      }
+    },
+  }
+
+  const listMemoryTagsTool: BotTool = {
+    name: 'list_memory_tags',
+    label: 'List memory tags',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List all memory tags and their document counts',
+    description:
+      'List all memory tags defined for this bot (or an owned direct sub-bot when botId is passed by its channel owner), including the number of memory documents linked to each tag.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('list_memory_tags', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { count: 0, tags: [], code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const tags = db.listMemoryTags(targetBotId)
+      if (tags.length === 0) {
+        return {
+          text: `No memory tags defined${targetSuffix} yet.`,
+          details: { count: 0, ...(isSelf ? {} : { targetBotId }), tags: [] },
+        }
+      }
+      const lines = [`Memory tags (${tags.length})${targetSuffix}:`]
+      for (const tag of tags) {
+        lines.push(
+          `- #${tag.name} (id: ${tag.id}, ${tag.memoryCount} ${tag.memoryCount === 1 ? 'memory' : 'memories'})`,
+        )
+      }
+      return {
+        text: lines.join('\n'),
+        details: {
+          count: tags.length,
+          ...(isSelf ? {} : { targetBotId }),
+          tags,
+        },
+      }
+    },
+  }
+
+  const manageMemoryTagsTool: BotTool = {
+    name: 'manage_memory_tags',
+    label: 'Manage memory tags',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Create, assign, remove, rename, or delete memory tags',
+    description:
+      `Manage per-bot memory tags (for this bot, or an owned direct sub-bot when botId is passed by its channel owner). Actions: "create" (explicit & idempotent, max ${BOT_MEMORY_TAG_MAX_CHARS} chars, no newlines/commas), "add" (assign existing tag to a memory by memoryId/memoryName; errors on unknown tag), "remove" (unassign tag from a memory), "rename" (rename tag preserving all links via newName), "delete" (delete tag and its links atomically).`,
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: OPTIONAL_TARGET_BOT_ID_SCHEMA,
+        action: {
+          type: 'string',
+          enum: ['create', 'add', 'remove', 'rename', 'delete'],
+          description: 'Tag action to perform.',
+        },
+        tag: {
+          type: 'string',
+          description: 'Tag name (optional leading # is normalized; display casing is preserved).',
+        },
+        memoryId: {
+          type: 'integer',
+          description: 'Numeric memory id (for action "add" or "remove").',
+        },
+        memoryName: {
+          type: 'string',
+          description: 'Memory title or wikilink target (for action "add" or "remove").',
+        },
+        newName: {
+          type: 'string',
+          description: 'New tag name (required when action is "rename").',
+        },
+      },
+      required: ['action', 'tag'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      return toolSummary('manage_memory_tags', args)
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const db = getDb()
+      const targetCheck = resolveOwnedTargetBot(ctx.botId, params.botId, db.listBots())
+      if (!targetCheck.allowed) {
+        return {
+          text: targetCheck.reason,
+          details: { ok: false, code: targetCheck.code, denied: targetCheck.code === 'access_denied' },
+          isError: true,
+        }
+      }
+      const { targetBotId, isSelf, target } = targetCheck
+      const targetSuffix = formatTargetSuffix(targetBotId, target.name, isSelf)
+
+      const action = typeof params.action === 'string' ? params.action.trim() : ''
+      if (!['create', 'add', 'remove', 'rename', 'delete'].includes(action)) {
+        return {
+          text: 'Invalid action. Use one of: create, add, remove, rename, delete.',
+          details: { ok: false },
+          isError: true,
+        }
+      }
+      if (typeof params.tag !== 'string' || !params.tag.trim()) {
+        return { text: 'Provide a non-empty `tag` name.', details: { ok: false }, isError: true }
+      }
+      const parsedTag = validateMemoryTag(params.tag)
+      if (!parsedTag.ok) {
+        return { text: parsedTag.error, details: { ok: false }, isError: true }
+      }
+
+      try {
+        if (action === 'create') {
+          const res = db.createMemoryTag(targetBotId, parsedTag.name)
+          if (res.created) {
+            await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+          }
+          const msg = res.created
+            ? `Created tag #${res.tag.name} (id: ${res.tag.id})${targetSuffix}.`
+            : `Tag #${res.tag.name} (id: ${res.tag.id}) already exists${targetSuffix}.`
+          return {
+            text: msg,
+            activityDetail: redact(msg),
+            details: { ok: true, action, created: res.created, ...(isSelf ? {} : { targetBotId }), tag: res.tag },
+          }
+        }
+
+        if (action === 'rename') {
+          if (typeof params.newName !== 'string' || !params.newName.trim()) {
+            return { text: 'Provide a non-empty `newName` to rename the tag.', details: { ok: false }, isError: true }
+          }
+          const res = db.renameMemoryTag(targetBotId, { name: parsedTag.name }, params.newName)
+          if (res.updated) {
+            await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+          }
+          const msg = res.updated
+            ? `Renamed tag #${res.previousName} to #${res.tag.name} (id: ${res.tag.id}, ${res.tag.memoryCount} ${res.tag.memoryCount === 1 ? 'memory' : 'memories'} preserved)${targetSuffix}.`
+            : `Tag #${res.tag.name} already has that name${targetSuffix}.`
+          return {
+            text: msg,
+            activityDetail: redact(msg),
+            details: {
+              ok: true,
+              action,
+              updated: res.updated,
+              previousName: res.previousName,
+              ...(isSelf ? {} : { targetBotId }),
+              tag: res.tag,
+            },
+          }
+        }
+
+        if (action === 'delete') {
+          const res = db.deleteMemoryTag(targetBotId, { name: parsedTag.name })
+          if (!res) {
+            return {
+              text: `Tag #${parsedTag.name} was not found${targetSuffix || ' for this bot'}.`,
+              details: { ok: false, action },
+              isError: true,
+            }
+          }
+          await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+          const msg = `Deleted tag #${res.tag.name} (id: ${res.tag.id}, unlinked from ${res.unlinkedCount} ${res.unlinkedCount === 1 ? 'memory' : 'memories'})${targetSuffix}.`
+          return {
+            text: msg,
+            activityDetail: redact(msg),
+            details: {
+              ok: true,
+              action,
+              deleted: true,
+              unlinkedCount: res.unlinkedCount,
+              ...(isSelf ? {} : { targetBotId }),
+              tag: res.tag,
+            },
+          }
+        }
+
+        // action === 'add' | 'remove'
+        const resolvedMem = resolveMemoryByIdOrName(
+          db,
+          targetBotId,
+          targetSuffix,
+          params.memoryId,
+          params.memoryName,
+          `${action} tag`,
+        )
+        if (!resolvedMem.ok) {
+          return { text: resolvedMem.text, details: { ok: false, action, ...resolvedMem.details }, isError: true }
+        }
+
+        if (action === 'add') {
+          const res = db.addTagToMemory(targetBotId, resolvedMem.memory.id, { name: parsedTag.name })
+          if (res.added) {
+            await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+          }
+          const msg = res.added
+            ? `Added tag #${res.tag.name} to memory "${res.memory.name}" (#${res.memory.id})${targetSuffix}.`
+            : `Memory "${res.memory.name}" (#${res.memory.id}) already has tag #${res.tag.name}${targetSuffix}.`
+          return {
+            text: msg,
+            activityDetail: redact(msg),
+            details: {
+              ok: true,
+              action,
+              added: res.added,
+              ...(isSelf ? {} : { targetBotId }),
+              tag: res.tag,
+              memory: res.memory,
+            },
+          }
+        }
+
+        const res = db.removeTagFromMemory(targetBotId, resolvedMem.memory.id, { name: parsedTag.name })
+        if (res.removed) {
+          await onKnowledgeChanged?.(targetBotId, 'memory', { metadataChanged: false })
+        }
+        const msg = res.removed
+          ? `Removed tag #${res.tag.name} from memory "${res.memory.name}" (#${res.memory.id})${targetSuffix}.`
+          : `Memory "${res.memory.name}" (#${res.memory.id}) did not have tag #${res.tag.name}${targetSuffix}.`
+        return {
+          text: msg,
+          activityDetail: redact(msg),
+          details: {
+            ok: true,
+            action,
+            removed: res.removed,
+            ...(isSelf ? {} : { targetBotId }),
+            tag: res.tag,
+            memory: res.memory,
+          },
+        }
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        return { text: message, details: { ok: false, action, error: message }, isError: true }
+      }
+    },
+  }
+
   return [
     searchHistoryTool,
     readMessageTool,
@@ -2010,6 +2843,12 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     getSkillTool,
     addSkillTool,
     removeSkillTool,
+    saveMemoryTool,
+    listMemoriesTool,
+    getMemoryTool,
+    removeMemoryTool,
+    listMemoryTagsTool,
+    manageMemoryTagsTool,
   ]
 }
 

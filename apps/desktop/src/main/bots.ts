@@ -158,6 +158,7 @@ import {
   type BotHandleMetadata,
   type BotInboxAttachmentRef,
   type BotInboxItem,
+  type BotKnowledgeItem,
   type BotKnowledgeListOptions,
   type BotListInfo,
   type BotMessageSearchQuery,
@@ -182,7 +183,10 @@ import {
   type OutgoingBotMessageTargetRole,
   type OutgoingBotMessageToolName,
   type SaveBotAttachmentThumbnailInput,
+  type SaveBotMemoryInput,
+  type SaveBotMemoryResult,
   type SaveBotSkillInput,
+  type BotMemoryTagItem,
   type SetBotAvatarImageInput,
   type UpdateBotInput,
   buildBotActiveTasksSummary,
@@ -3285,7 +3289,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (closed || !db) return
     try {
       const items = db.listKnowledge(botId)
-      emitAppEvent('bots:knowledge', { botId, items })
+      const memoryTags = db.listMemoryTags(botId)
+      emitAppEvent('bots:knowledge', { botId, items, memoryTags })
       options.eventBus?.publish('rule.changed', { botId, items })
     } catch (error) {
       log.warn('failed to broadcast bot knowledge', { botId, error })
@@ -8789,9 +8794,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       registerRetrievalBotTools(registry, {
         getDb: ensureDb,
         getLatestMessageId: latestMessageIdFor,
-        onKnowledgeChanged: async (id, _kind, meta) => {
+        onKnowledgeChanged: async (id, kind, meta) => {
           broadcastKnowledge(id)
-          if (meta?.metadataChanged === false) return
+          if (kind === 'memory' || meta?.metadataChanged === false) return
           if (closed || !db || deletingBots.has(id)) return
           const current = db.getBot(id)
           if (current) {
@@ -11639,7 +11644,181 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return store.listKnowledge(botId, {
         ...(options?.kind ? { kind: options.kind } : {}),
         ...(options?.query?.trim() ? { query: options.query } : {}),
+        ...(options?.tags?.length ? { tags: options.tags } : {}),
       })
+    },
+
+    async saveMemory(botId: string, input: SaveBotMemoryInput): Promise<SaveBotMemoryResult> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const isEdit = input.id !== undefined
+      const result = store.saveMemory(botId, {
+        id: input.id,
+        name: input.name,
+        description: input.description,
+        content: input.content,
+        tags: input.tags,
+        sourceMessageId: input.sourceMessageId,
+        now: startedAt,
+        rejectDuplicateName: !isEdit,
+      })
+      const detailParts = [
+        `${isEdit ? 'Updated' : 'Added'} memory "${result.item.name}" (#${result.item.id}) for ${botRecord.name}`,
+      ]
+      if (result.renamedFrom) {
+        detailParts.push(`renamed from "${result.renamedFrom}"`)
+      }
+      if (result.rewrittenDocumentIds.length > 0) {
+        detailParts.push(`rewrote wikilinks in ${result.rewrittenDocumentIds.length} doc(s)`)
+      }
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: isEdit ? 'User: Edit bot memory' : 'User: Add bot memory',
+        detail: detailParts.join('; '),
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastKnowledge(botId)
+      // Never rewrite AGENTS.md for memory mutations.
+      return result
+    },
+
+    async listMemoryTags(botId: string): Promise<BotMemoryTagItem[]> {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      return store.listMemoryTags(botId)
+    },
+
+    async createMemoryTag(botId: string, name: string): Promise<{ tag: BotMemoryTagItem; created: boolean }> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const res = store.createMemoryTag(botId, name, startedAt)
+      if (res.created) {
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Create bot memory tag',
+          detail: `Created tag #${res.tag.name} (#${res.tag.id}) for ${botRecord.name}`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+        broadcastKnowledge(botId)
+      }
+      return res
+    },
+
+    async renameMemoryTag(
+      botId: string,
+      tagId: number,
+      newName: string,
+    ): Promise<{ tag: BotMemoryTagItem; previousName: string; updated: boolean }> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const res = store.renameMemoryTag(botId, { id: tagId }, newName, startedAt)
+      if (res.updated) {
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Rename bot memory tag',
+          detail: `Renamed tag #${res.previousName} to #${res.tag.name} (#${res.tag.id}) for ${botRecord.name}`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+        broadcastKnowledge(botId)
+      }
+      return res
+    },
+
+    async deleteMemoryTag(botId: string, tagId: number): Promise<boolean> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const removed = store.deleteMemoryTag(botId, { id: tagId })
+      if (!removed) return false
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Delete bot memory tag',
+        detail: `Deleted tag #${removed.tag.name} (#${removed.tag.id}, unlinked ${removed.unlinkedCount}) for ${botRecord.name}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastKnowledge(botId)
+      return true
+    },
+
+    async assignMemoryTag(
+      botId: string,
+      memoryId: number,
+      tagId: number,
+    ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const res = store.addTagToMemory(botId, memoryId, { id: tagId }, startedAt)
+      if (res.added) {
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Assign bot memory tag',
+          detail: `Assigned tag #${res.tag.name} to memory "${res.memory.name}" (#${res.memory.id}) for ${botRecord.name}`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+        broadcastKnowledge(botId)
+      }
+      return res
+    },
+
+    async removeMemoryTag(
+      botId: string,
+      memoryId: number,
+      tagId: number,
+    ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }> {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const res = store.removeTagFromMemory(botId, memoryId, { id: tagId })
+      if (res.removed) {
+        recordActivity({
+          scope: 'bot',
+          botId,
+          repoPath: null,
+          at: startedAt,
+          label: 'User: Remove bot memory tag',
+          detail: `Removed tag #${res.tag.name} from memory "${res.memory.name}" (#${res.memory.id}) for ${botRecord.name}`,
+          durationMs: Math.max(0, now() - startedAt),
+          ok: true,
+          error: '',
+        })
+        broadcastKnowledge(botId)
+      }
+      return res
     },
 
     async saveSkill(botId: string, input: SaveBotSkillInput) {
@@ -11745,7 +11924,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       for (const att of removed.removedAttachments) {
         abortExtraction(att.id)
       }
-      const isSkill = removed.item.kind === 'skill'
+      const kind = removed.item.kind
       const deletedAttSuffix =
         removed.removedAttachments.length > 0
           ? `; deleted attachments: ${removed.removedAttachments.map((a) => `${a.originalName} (${a.id})`).join(', ')}`
@@ -11755,17 +11934,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         botId,
         repoPath: null,
         at: startedAt,
-        label: isSkill ? 'User: Remove bot skill' : 'User: Remove bot rule',
-        detail: isSkill
-          ? `Removed skill "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}${deletedAttSuffix}`
-          : `Removed rule #${removed.item.id} for ${botRecord.name}: ${removed.item.content}`,
+        label:
+          kind === 'skill'
+            ? 'User: Remove bot skill'
+            : kind === 'memory'
+              ? 'User: Remove bot memory'
+              : 'User: Remove bot rule',
+        detail:
+          kind === 'skill'
+            ? `Removed skill "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}${deletedAttSuffix}`
+            : kind === 'memory'
+              ? `Removed memory "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}${deletedAttSuffix}`
+              : `Removed rule #${removed.item.id} for ${botRecord.name}: ${removed.item.content}`,
         durationMs: Math.max(0, now() - startedAt),
         ok: true,
         error: '',
       })
       broadcastKnowledge(botId)
       if (removed.removedAttachments.length > 0) broadcastAttachments(botId)
-      await syncBotAgentsMd(botRecord, store)
+      // Do not rewrite AGENTS.md for memory deletions.
+      if (kind !== 'memory') {
+        await syncBotAgentsMd(botRecord, store)
+      }
       return true
     },
 
@@ -12487,9 +12677,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(sharedCatalog, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageIdForBot,
-      onKnowledgeChanged: async (id, _kind, meta) => {
+      onKnowledgeChanged: async (id, kind, meta) => {
         broadcastKnowledge(id)
-        if (meta?.metadataChanged === false) return
+        if (kind === 'memory' || meta?.metadataChanged === false) return
         if (closed || !db || deletingBots.has(id)) return
         const current = db.getBot(id)
         if (current) {

@@ -326,7 +326,7 @@ describe('Bot AI exchange sanitization, image elision, and storage', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(29)
+    expect(BOTS_SCHEMA_VERSION).toBe(30)
 
     const now = 1_750_000_000_000
     db.insertBot({

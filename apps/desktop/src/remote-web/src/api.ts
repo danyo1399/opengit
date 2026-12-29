@@ -10,6 +10,7 @@ import type {
   BotGroup,
   BotKnowledgeItem,
   BotKnowledgeListOptions,
+  BotMemoryTagItem,
   BotMessagePin,
   BotMessageSearchHit,
   BotNewConversationResult,
@@ -30,6 +31,8 @@ import type {
   DuplicateLibrarySkillToBotResult,
   ExternalSkillSourceRescanResult,
   LibrarySkillDeleteImpact,
+  SaveBotMemoryInput,
+  SaveBotMemoryResult,
   SaveLibrarySkillResult,
   SetSkillIncludeAllResult,
   SharedSkillSourceKind,
@@ -475,11 +478,86 @@ export const remoteApi = {
     const params = new URLSearchParams()
     if (options?.kind) params.set('kind', options.kind)
     if (options?.query?.trim()) params.set('query', options.query.trim())
+    if (options?.tags?.length) {
+      for (const tag of options.tags) {
+        if (tag.trim()) params.append('tag', tag.trim())
+      }
+    }
     const qs = params.toString()
-    const res = await requestJson<{ items: BotKnowledgeItem[] }>(
+    const res = await requestJson<{ items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }>(
       `/api/bots/${encodeURIComponent(botId)}/knowledge${qs ? `?${qs}` : ''}`,
     )
     return res.items
+  },
+
+  async listKnowledgeSnapshot(
+    botId: string,
+  ): Promise<{ items: BotKnowledgeItem[]; memoryTags: BotMemoryTagItem[] }> {
+    const res = await requestJson<{ items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge`,
+    )
+    return { items: res.items, memoryTags: res.memoryTags ?? [] }
+  },
+
+  saveMemory(botId: string, input: SaveBotMemoryInput): Promise<SaveBotMemoryResult> {
+    return requestJson<SaveBotMemoryResult>(`/api/bots/${encodeURIComponent(botId)}/knowledge/memories`, {
+      method: 'POST',
+      body: input,
+    })
+  },
+
+  async listMemoryTags(botId: string): Promise<BotMemoryTagItem[]> {
+    const res = await requestJson<{ tags: BotMemoryTagItem[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/tags`,
+    )
+    return res.tags
+  },
+
+  createMemoryTag(botId: string, name: string): Promise<{ tag: BotMemoryTagItem; created: boolean }> {
+    return requestJson<{ tag: BotMemoryTagItem; created: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/tags`,
+      { method: 'POST', body: { name } },
+    )
+  },
+
+  renameMemoryTag(
+    botId: string,
+    tagId: number,
+    name: string,
+  ): Promise<{ tag: BotMemoryTagItem; previousName: string; updated: boolean }> {
+    return requestJson<{ tag: BotMemoryTagItem; previousName: string; updated: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/tags/${encodeURIComponent(String(tagId))}`,
+      { method: 'PATCH', body: { name } },
+    )
+  },
+
+  deleteMemoryTag(botId: string, tagId: number): Promise<{ deleted: boolean }> {
+    return requestJson<{ deleted: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/tags/${encodeURIComponent(String(tagId))}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  assignMemoryTag(
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }> {
+    return requestJson<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/memories/${encodeURIComponent(String(memoryId))}/tags`,
+      { method: 'POST', body: { tagId } },
+    )
+  },
+
+  removeMemoryTag(
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ): Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }> {
+    return requestJson<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/memories/${encodeURIComponent(String(memoryId))}/tags/${encodeURIComponent(String(tagId))}`,
+      { method: 'DELETE' },
+    )
   },
 
   saveSkill(

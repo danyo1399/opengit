@@ -34,6 +34,7 @@ import {
   type BotDetailCounts,
   type BotGroup,
   type BotKnowledgeItem,
+  type BotMemoryTagItem,
   type BotMessagePin,
   type BotSkillInclusionItem,
   type BotSkillInclusionMode,
@@ -48,6 +49,8 @@ import {
   type DuplicateLibrarySkillToBotResult,
   type ExternalSkillSourceRescanResult,
   type MessageQuote,
+  type SaveBotMemoryInput,
+  type SaveBotMemoryResult,
   type SaveLibrarySkillResult,
   type SetSkillIncludeAllResult,
   type SharedSkillSourceKind,
@@ -178,6 +181,7 @@ export interface RemoteBotsStore {
   attachmentsErrorByBot: Record<string, string | null>
   referencedAttachmentsByBot: Record<string, Record<string, RemoteWebAttachmentRecord | null>>
   knowledgeByBot: Record<string, BotKnowledgeItem[]>
+  memoryTagsByBot: Record<string, BotMemoryTagItem[]>
   knowledgeLoadedByBot: Record<string, boolean>
   knowledgeLoadingByBot: Record<string, boolean>
   knowledgeErrorByBot: Record<string, string | null>
@@ -299,6 +303,24 @@ export interface RemoteBotsStore {
   loadBotAttachments: (botId: string, options?: { force?: boolean }) => Promise<RemoteWebAttachmentRecord[]>
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
   loadBotKnowledge: (botId: string, options?: { force?: boolean }) => Promise<BotKnowledgeItem[]>
+  saveBotMemory: (botId: string, input: SaveBotMemoryInput) => Promise<SaveBotMemoryResult>
+  createBotMemoryTag: (botId: string, name: string) => Promise<{ tag: BotMemoryTagItem; created: boolean }>
+  renameBotMemoryTag: (
+    botId: string,
+    tagId: number,
+    name: string,
+  ) => Promise<{ tag: BotMemoryTagItem; previousName: string; updated: boolean }>
+  deleteBotMemoryTag: (botId: string, tagId: number) => Promise<boolean>
+  assignBotMemoryTag: (
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ) => Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }>
+  removeBotMemoryTag: (
+    botId: string,
+    memoryId: number,
+    tagId: number,
+  ) => Promise<{ memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }>
   saveBotSkill: (
     botId: string,
     input: {
@@ -395,6 +417,7 @@ const INITIAL_DATA_STATE = {
   attachmentsErrorByBot: {} as Record<string, string | null>,
   referencedAttachmentsByBot: {} as Record<string, Record<string, RemoteWebAttachmentRecord | null>>,
   knowledgeByBot: {} as Record<string, BotKnowledgeItem[]>,
+  memoryTagsByBot: {} as Record<string, BotMemoryTagItem[]>,
   knowledgeLoadedByBot: {} as Record<string, boolean>,
   knowledgeLoadingByBot: {} as Record<string, boolean>,
   knowledgeErrorByBot: {} as Record<string, string | null>,
@@ -1199,7 +1222,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           return
         }
         if (name === 'bots:knowledge') {
-          const data = payload as { botId: string; items: BotKnowledgeItem[] }
+          const data = payload as { botId: string; items: BotKnowledgeItem[]; memoryTags?: BotMemoryTagItem[] }
           set((state) => {
             const prevCounts = state.countsByBot[data.botId] ?? EMPTY_COUNTS
             const sharedCount = state.skillInclusionsLoadedByBot[data.botId]
@@ -1207,6 +1230,9 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [data.botId]: data.items },
+              ...(data.memoryTags !== undefined
+                ? { memoryTagsByBot: { ...state.memoryTagsByBot, [data.botId]: data.memoryTags } }
+                : {}),
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [data.botId]: true },
               knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [data.botId]: false },
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [data.botId]: null },
@@ -2246,6 +2272,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         const attachmentsErrorByBot = { ...state.attachmentsErrorByBot }
         const referencedAttachmentsByBot = { ...state.referencedAttachmentsByBot }
         const knowledgeByBot = { ...state.knowledgeByBot }
+        const memoryTagsByBot = { ...state.memoryTagsByBot }
         const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
         const knowledgeLoadingByBot = { ...state.knowledgeLoadingByBot }
         const knowledgeErrorByBot = { ...state.knowledgeErrorByBot }
@@ -2292,6 +2319,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           delete attachmentsErrorByBot[id]
           delete referencedAttachmentsByBot[id]
           delete knowledgeByBot[id]
+          delete memoryTagsByBot[id]
           delete knowledgeLoadedByBot[id]
           delete knowledgeLoadingByBot[id]
           delete knowledgeErrorByBot[id]
@@ -2341,6 +2369,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
           attachmentsErrorByBot,
           referencedAttachmentsByBot,
           knowledgeByBot,
+          memoryTagsByBot,
           knowledgeLoadedByBot,
           knowledgeLoadingByBot,
           knowledgeErrorByBot,
@@ -2627,9 +2656,15 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: true },
         knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
       }))
-      const promise = remoteApi
-        .listKnowledge(botId)
-        .then((items) => {
+      const promise = (
+        typeof remoteApi.listKnowledgeSnapshot === 'function'
+          ? remoteApi.listKnowledgeSnapshot(botId)
+          : remoteApi.listKnowledge(botId).then((items) => ({
+              items,
+              memoryTags: get().memoryTagsByBot[botId] ?? [],
+            }))
+      )
+        .then(({ items, memoryTags }) => {
           set((state) => {
             const prevCounts = state.countsByBot[botId] ?? EMPTY_COUNTS
             const sharedCount = state.skillInclusionsLoadedByBot[botId]
@@ -2637,6 +2672,7 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
               : (prevCounts.sharedSkills ?? 0)
             return {
               knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+              memoryTagsByBot: { ...state.memoryTagsByBot, [botId]: memoryTags },
               knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
               knowledgeLoadingByBot: { ...state.knowledgeLoadingByBot, [botId]: false },
               knowledgeErrorByBot: { ...state.knowledgeErrorByBot, [botId]: null },
@@ -2662,6 +2698,47 @@ export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
         })
       inflightKnowledge.set(botId, promise)
       return promise
+    },
+
+    saveBotMemory: async (botId, input) => {
+      const result = await remoteApi.saveMemory(botId, input)
+      await get().loadBotKnowledge(botId, { force: true })
+      return result
+    },
+
+    createBotMemoryTag: async (botId, name) => {
+      const res = await remoteApi.createMemoryTag(botId, name)
+      const tags = await remoteApi.listMemoryTags(botId)
+      set((state) => ({
+        memoryTagsByBot: { ...state.memoryTagsByBot, [botId]: tags },
+      }))
+      return res
+    },
+
+    renameBotMemoryTag: async (botId, tagId, name) => {
+      const res = await remoteApi.renameMemoryTag(botId, tagId, name)
+      await get().loadBotKnowledge(botId, { force: true })
+      return res
+    },
+
+    deleteBotMemoryTag: async (botId, tagId) => {
+      const res = await remoteApi.deleteMemoryTag(botId, tagId)
+      if (res.deleted) {
+        await get().loadBotKnowledge(botId, { force: true })
+      }
+      return res.deleted
+    },
+
+    assignBotMemoryTag: async (botId, memoryId, tagId) => {
+      const res = await remoteApi.assignMemoryTag(botId, memoryId, tagId)
+      await get().loadBotKnowledge(botId, { force: true })
+      return res
+    },
+
+    removeBotMemoryTag: async (botId, memoryId, tagId) => {
+      const res = await remoteApi.removeMemoryTag(botId, memoryId, tagId)
+      await get().loadBotKnowledge(botId, { force: true })
+      return res
     },
 
     saveBotSkill: async (botId, input) => {

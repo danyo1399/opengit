@@ -34,11 +34,14 @@ import {
   isValidBotGroupId,
   isValidBotId,
   isValidBotKnowledgeKind,
+  memoryContentError,
+  memoryTitleError,
   parseMessageQuote,
   sanitizeAttachmentFilename,
   skillContentError,
   skillNameError,
   validateBotAvatarEmoji,
+  validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentKind,
   type BotChannelEventFilter,
@@ -259,6 +262,13 @@ type OptionalRemoteBotsApiMethods =
   | 'listTasks'
   | 'getTask'
   | 'cancelTask'
+  | 'saveMemory'
+  | 'listMemoryTags'
+  | 'createMemoryTag'
+  | 'renameMemoryTag'
+  | 'deleteMemoryTag'
+  | 'assignMemoryTag'
+  | 'removeMemoryTag'
 
 export interface CreateRemoteWebServerOptions {
   dataDir: () => string
@@ -797,6 +807,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         broadcastSse('bots:knowledge', {
           botId: payload.botId,
           items: payload.items,
+          ...(payload.memoryTags !== undefined ? { memoryTags: payload.memoryTags } : {}),
         })
       }),
       options.eventBus.subscribe('bot.skillLibrary', (payload) => {
@@ -2881,7 +2892,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
         }
       }
 
-      // Knowledge: /api/bots/:botId/knowledge[/skills | /:knowledgeId]
+      // Knowledge: /api/bots/:botId/knowledge[/skills | /memories | /tags | /:knowledgeId]
       if (sub === 'knowledge') {
         if (segments.length === 4) {
           if (method !== 'GET') {
@@ -2890,6 +2901,7 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           }
           const rawKind = searchParams.get('kind')
           const rawQuery = searchParams.get('query') ?? undefined
+          const rawTags = searchParams.getAll('tag').filter((t) => t.trim().length > 0)
           const listOpts: BotKnowledgeListOptions = {}
           if (rawKind) {
             if (!isValidBotKnowledgeKind(rawKind)) {
@@ -2900,8 +2912,180 @@ export function createRemoteWebServer(options: CreateRemoteWebServerOptions): Re
           if (rawQuery?.trim()) {
             listOpts.query = rawQuery
           }
+          if (rawTags.length > 0) {
+            listOpts.tags = rawTags
+          }
           const items = await options.bots.listKnowledge(botId, listOpts)
-          sendJson(res, 200, { items }, responseHeaders)
+          const memoryTags =
+            typeof options.bots.listMemoryTags === 'function'
+              ? await options.bots.listMemoryTags(botId)
+              : []
+          sendJson(res, 200, { items, memoryTags }, responseHeaders)
+          return
+        }
+
+        if (segments.length === 5 && segments[4] === 'memories') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+          if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+          const id =
+            body.id !== undefined && body.id !== null
+              ? Number.isInteger(body.id) && (body.id as number) > 0
+                ? (body.id as number)
+                : (() => {
+                    throw new HttpError(400, 'Invalid memory ID.')
+                  })()
+              : undefined
+          const name = typeof body.name === 'string' ? body.name : ''
+          const content = typeof body.content === 'string' ? body.content : ''
+          const description =
+            body.description === undefined
+              ? undefined
+              : body.description === null
+                ? null
+                : typeof body.description === 'string'
+                  ? body.description
+                  : (() => {
+                      throw new HttpError(400, 'Invalid memory summary.')
+                    })()
+          const validationErr = memoryTitleError(name) ?? memoryContentError(content)
+          if (validationErr) {
+            throw new HttpError(400, validationErr)
+          }
+          let tags: string[] | undefined
+          if (body.tags !== undefined) {
+            if (!Array.isArray(body.tags) || body.tags.some((t) => typeof t !== 'string')) {
+              throw new HttpError(400, 'Invalid tags: expected an array of strings.')
+            }
+            for (const rawTag of body.tags as string[]) {
+              const parsed = validateMemoryTag(rawTag)
+              if (!parsed.ok) throw new HttpError(400, parsed.error)
+            }
+            tags = body.tags as string[]
+          }
+          if (!options.bots.saveMemory) throw new HttpError(501, 'Bot memories are unavailable.')
+          try {
+            const saved = await options.bots.saveMemory(botId, {
+              ...(id !== undefined ? { id } : {}),
+              name: name.trim(),
+              ...(description !== undefined ? { description } : {}),
+              content: content.trim(),
+              ...(tags !== undefined ? { tags } : {}),
+            })
+            sendJson(res, 200, saved, responseHeaders)
+          } catch (cause) {
+            const message = cause instanceof Error ? cause.message : String(cause)
+            throw new HttpError(400, message)
+          }
+          return
+        }
+
+        if (segments.length === 5 && segments[4] === 'tags') {
+          if (method === 'GET') {
+            if (!options.bots.listMemoryTags) throw new HttpError(501, 'Bot memory tags are unavailable.')
+            const tags = await options.bots.listMemoryTags(botId)
+            sendJson(res, 200, { tags }, responseHeaders)
+            return
+          }
+          if (method === 'POST') {
+            if (!options.bots.createMemoryTag) throw new HttpError(501, 'Bot memory tags are unavailable.')
+            const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+            if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+            const name = typeof body.name === 'string' ? body.name : ''
+            const parsed = validateMemoryTag(name)
+            if (!parsed.ok) throw new HttpError(400, parsed.error)
+            try {
+              const created = await options.bots.createMemoryTag(botId, parsed.name)
+              sendJson(res, 200, created, responseHeaders)
+            } catch (cause) {
+              throw new HttpError(400, cause instanceof Error ? cause.message : String(cause))
+            }
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, POST' })
+          return
+        }
+
+        if (segments.length === 6 && segments[4] === 'tags') {
+          const tagId = Number(segments[5])
+          if (!Number.isInteger(tagId) || tagId <= 0) {
+            throw new HttpError(400, 'Invalid tag ID.')
+          }
+          if (method === 'PATCH') {
+            if (!options.bots.renameMemoryTag) throw new HttpError(501, 'Bot memory tags are unavailable.')
+            const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+            if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+            const name = typeof body.name === 'string' ? body.name : ''
+            const parsed = validateMemoryTag(name)
+            if (!parsed.ok) throw new HttpError(400, parsed.error)
+            try {
+              const renamed = await options.bots.renameMemoryTag(botId, tagId, parsed.name)
+              sendJson(res, 200, renamed, responseHeaders)
+            } catch (cause) {
+              throw new HttpError(400, cause instanceof Error ? cause.message : String(cause))
+            }
+            return
+          }
+          if (method === 'DELETE') {
+            if (!options.bots.deleteMemoryTag) throw new HttpError(501, 'Bot memory tags are unavailable.')
+            const deleted = await options.bots.deleteMemoryTag(botId, tagId)
+            sendJson(res, 200, { deleted }, responseHeaders)
+            return
+          }
+          sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'PATCH, DELETE' })
+          return
+        }
+
+        // POST /api/bots/:botId/knowledge/memories/:memoryId/tags
+        if (segments.length === 7 && segments[4] === 'memories' && segments[6] === 'tags') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' })
+            return
+          }
+          if (!options.bots.assignMemoryTag) throw new HttpError(501, 'Bot memory tags are unavailable.')
+          const memoryId = Number(segments[5])
+          if (!Number.isInteger(memoryId) || memoryId <= 0) {
+            throw new HttpError(400, 'Invalid memory ID.')
+          }
+          const body = await readJsonBody(req, REMOTE_WEB_MAX_JSON_BODY_BYTES)
+          if (!isPlainObject(body)) throw new HttpError(400, 'Expected a JSON object.')
+          const tagId = Number(body.tagId)
+          if (!Number.isInteger(tagId) || tagId <= 0) {
+            throw new HttpError(400, 'Invalid tag ID.')
+          }
+          try {
+            const assigned = await options.bots.assignMemoryTag(botId, memoryId, tagId)
+            sendJson(res, 200, assigned, responseHeaders)
+          } catch (cause) {
+            throw new HttpError(400, cause instanceof Error ? cause.message : String(cause))
+          }
+          return
+        }
+
+        // DELETE /api/bots/:botId/knowledge/memories/:memoryId/tags/:tagId
+        if (segments.length === 8 && segments[4] === 'memories' && segments[6] === 'tags') {
+          if (method !== 'DELETE') {
+            sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'DELETE' })
+            return
+          }
+          if (!options.bots.removeMemoryTag) throw new HttpError(501, 'Bot memory tags are unavailable.')
+          const memoryId = Number(segments[5])
+          const tagId = Number(segments[7])
+          if (!Number.isInteger(memoryId) || memoryId <= 0) {
+            throw new HttpError(400, 'Invalid memory ID.')
+          }
+          if (!Number.isInteger(tagId) || tagId <= 0) {
+            throw new HttpError(400, 'Invalid tag ID.')
+          }
+          try {
+            const removed = await options.bots.removeMemoryTag(botId, memoryId, tagId)
+            sendJson(res, 200, removed, responseHeaders)
+          } catch (cause) {
+            throw new HttpError(400, cause instanceof Error ? cause.message : String(cause))
+          }
           return
         }
 

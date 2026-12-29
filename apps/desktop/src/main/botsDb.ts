@@ -66,8 +66,13 @@ import {
   legacyBotAvatarColorId,
   matchesChannelEventFilter,
   matchesChannelEventSearch,
+  memoryContentError,
+  memoryTitleError,
   nextDefaultBotGroupName,
   normalizeBotAvatarFields,
+  normalizeMemorySummary,
+  normalizeMemoryTagKey,
+  normalizeMemoryTitleKey,
   normalizeSkillNameKey,
   parseBotNotificationMeta,
   parseBotSettingsJson,
@@ -75,10 +80,13 @@ import {
   parseMessageChain,
   parseMessageOrigin,
   parseMessageQuote,
+  resolveMemoryOutgoingLinks,
+  rewriteMemoryWikilinks,
   serializeBotSettingsJson,
   skillContentError,
   skillNameError,
   validateBotAvatarEmoji,
+  validateMemoryTag,
   validateSkillDescription,
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
@@ -100,6 +108,9 @@ import {
   type BotGroup,
   type BotKnowledgeItem,
   type BotKnowledgeKind,
+  type BotMemoryOutgoingLink,
+  type BotMemoryTagItem,
+  type BotMemoryTagRef,
   type BotMessageKind,
   type BotMessagePin,
   type BotMessagePinAttribution,
@@ -110,6 +121,7 @@ import {
   type BotSettings,
   type BotTranscriptPageMeta,
   type CliBotLaunchConfigSnapshot,
+  type SaveBotMemoryResult,
 } from '../shared/bots'
 import {
   BOT_WAIT_TASK_RETENTION_MAX_AGE_MS,
@@ -275,12 +287,30 @@ export interface UpsertKnowledgeInput {
   name?: string | null
   description?: string | null
   content: string
+  tags?: readonly string[]
   sourceMessageId?: number | null
   now?: number
   /** Cap applied only when `kind === 'rule'` (defaults to `BOT_RULE_MAX_PER_BOT`). */
   maxRules?: number
-  /** When true and `id` is omitted for a skill, throw instead of updating an existing skill with the same normalized name. */
+  /** When true and `id` is omitted for a skill or memory, throw instead of updating an existing item with the same normalized name/title. */
   rejectDuplicateName?: boolean
+}
+
+export interface SaveMemoryDbInput {
+  id?: number
+  name?: string | null
+  description?: string | null
+  content?: string | null
+  tags?: readonly string[]
+  sourceMessageId?: number | null
+  now?: number
+  /** When true and `id` is omitted, throw instead of updating an existing memory with the same normalized title. */
+  rejectDuplicateName?: boolean
+}
+
+export interface MemoryTagRefInput {
+  id?: number
+  name?: string
 }
 
 export interface UpsertKnowledgeResult {
@@ -379,7 +409,7 @@ export interface InsertBotAiExchangeInput {
   turnId?: string | null
 }
 
-export const BOTS_SCHEMA_VERSION = 29
+export const BOTS_SCHEMA_VERSION = 30
 
 export interface BotLoadedSkillRecord {
   botId: string
@@ -721,7 +751,8 @@ function rowToMessagePin(row: Record<string, unknown>): BotMessagePin {
 }
 
 function rowToKnowledgeItem(row: Record<string, unknown>): BotKnowledgeItem {
-  const kind: BotKnowledgeKind = row.kind === 'skill' ? 'skill' : 'rule'
+  const kind: BotKnowledgeKind =
+    row.kind === 'skill' ? 'skill' : row.kind === 'memory' ? 'memory' : 'rule'
   return {
     id: Number(row.id),
     botId: String(row.bot_id),
@@ -734,6 +765,18 @@ function rowToKnowledgeItem(row: Record<string, unknown>): BotKnowledgeItem {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
+  }
+}
+
+function rowToMemoryTagItem(row: Record<string, unknown>): BotMemoryTagItem {
+  return {
+    id: Number(row.id),
+    botId: String(row.bot_id),
+    name: String(row.name ?? ''),
+    normalizedName: String(row.normalized_name ?? ''),
+    memoryCount: Number(row.memory_count ?? 0),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   }
 }
 
@@ -1327,10 +1370,31 @@ export interface BotsDb {
   hasActiveRoutineRunForBot(botId: string): boolean
   listKnowledge(
     botId: string,
-    options?: { kind?: BotKnowledgeKind; query?: string; limit?: number },
+    options?: { kind?: BotKnowledgeKind; query?: string; tags?: readonly string[]; limit?: number },
   ): BotKnowledgeItem[]
   listKnowledgeForAgentsMd(botId: string): BotKnowledgeItem[]
   listSkillsForAgentsMd(botId: string): BotKnowledgeItem[]
+  saveMemory(botId: string, input: SaveMemoryDbInput): SaveBotMemoryResult
+  listMemoryTags(botId: string): BotMemoryTagItem[]
+  createMemoryTag(botId: string, name: string, now?: number): { tag: BotMemoryTagItem; created: boolean }
+  renameMemoryTag(
+    botId: string,
+    tagRef: MemoryTagRefInput,
+    newName: string,
+    now?: number,
+  ): { tag: BotMemoryTagItem; previousName: string; updated: boolean }
+  deleteMemoryTag(botId: string, tagRef: MemoryTagRefInput): { tag: BotMemoryTagItem; unlinkedCount: number } | null
+  addTagToMemory(
+    botId: string,
+    memoryId: number,
+    tagRef: MemoryTagRefInput,
+    now?: number,
+  ): { memory: BotKnowledgeItem; tag: BotMemoryTagItem; added: boolean }
+  removeTagFromMemory(
+    botId: string,
+    memoryId: number,
+    tagRef: MemoryTagRefInput,
+  ): { memory: BotKnowledgeItem; tag: BotMemoryTagItem; removed: boolean }
   upsertLoadedSkill(input: UpsertLoadedSkillInput): BotLoadedSkillRecord
   updateLoadedSkillIfPresent(input: UpsertLoadedSkillInput): BotLoadedSkillRecord | null
   getLoadedSkill(botId: string, source: SkillSourceKind, skillRef: string): BotLoadedSkillRecord | null
@@ -1360,7 +1424,14 @@ export interface BotsDb {
   ): UpsertSkillWithAttachmentsResult
   searchKnowledge(
     botId: string,
-    options?: { kind?: BotKnowledgeKind; query?: string; limit?: number; now?: number; touch?: boolean },
+    options?: {
+      kind?: BotKnowledgeKind
+      query?: string
+      tags?: readonly string[]
+      limit?: number
+      now?: number
+      touch?: boolean
+    },
   ): BotKnowledgeItem[]
   deleteKnowledge(botId: string, id: number, kind?: BotKnowledgeKind): BotKnowledgeItem | null
   pruneKnowledge(botId: string, kind: BotKnowledgeKind, maxItems?: number): number
@@ -3086,6 +3157,62 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 30,
+    description: 'Add normalized bot_knowledge_tags and bot_knowledge_tag_links tables for per-bot memory tags',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_knowledge_tags (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          bot_id          TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          name            TEXT NOT NULL,
+          normalized_name TEXT NOT NULL,
+          created_at      INTEGER NOT NULL,
+          updated_at      INTEGER NOT NULL,
+          UNIQUE(bot_id, normalized_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_knowledge_tags_bot
+          ON bot_knowledge_tags(bot_id, normalized_name);
+
+        CREATE TABLE IF NOT EXISTS bot_knowledge_tag_links (
+          knowledge_id INTEGER NOT NULL REFERENCES bot_knowledge(id) ON DELETE CASCADE,
+          tag_id       INTEGER NOT NULL REFERENCES bot_knowledge_tags(id) ON DELETE CASCADE,
+          created_at   INTEGER NOT NULL,
+          PRIMARY KEY (knowledge_id, tag_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_knowledge_tag_links_tag
+          ON bot_knowledge_tag_links(tag_id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_knowledge_tag_links_validate_insert
+        BEFORE INSERT ON bot_knowledge_tag_links
+        BEGIN
+          SELECT RAISE(ABORT, 'Tag links require a memory document and tag belonging to the same bot')
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM bot_knowledge k
+            JOIN bot_knowledge_tags t ON t.id = NEW.tag_id
+            WHERE k.id = NEW.knowledge_id
+              AND k.kind = 'memory'
+              AND k.bot_id = t.bot_id
+          );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bot_knowledge_tag_links_validate_update
+        BEFORE UPDATE ON bot_knowledge_tag_links
+        BEGIN
+          SELECT RAISE(ABORT, 'Tag links require a memory document and tag belonging to the same bot')
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM bot_knowledge k
+            JOIN bot_knowledge_tags t ON t.id = NEW.tag_id
+            WHERE k.id = NEW.knowledge_id
+              AND k.kind = 'memory'
+              AND k.bot_id = t.bot_id
+          );
+        END;
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -3720,6 +3847,67 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtFtsDeleteKnowledge = db.prepare(
     "INSERT INTO bot_knowledge_fts(bot_knowledge_fts, rowid, content, name, description) VALUES ('delete', ?, ?, ?, ?)",
   )
+  const stmtGetKnowledgeByIdAny = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE id = ?',
+  )
+  const stmtUpdateKnowledgeContentOnly = db.prepare(
+    'UPDATE bot_knowledge SET content = ?, updated_at = ? WHERE id = ?',
+  )
+  const stmtListMemoryTags = db.prepare(`
+    SELECT
+      t.id, t.bot_id, t.name, t.normalized_name, t.created_at, t.updated_at,
+      COUNT(l.knowledge_id) AS memory_count
+    FROM bot_knowledge_tags t
+    LEFT JOIN bot_knowledge_tag_links l ON l.tag_id = t.id
+    WHERE t.bot_id = ?
+    GROUP BY t.id
+    ORDER BY t.normalized_name ASC, t.id ASC
+  `)
+  const stmtGetMemoryTagById = db.prepare(`
+    SELECT
+      t.id, t.bot_id, t.name, t.normalized_name, t.created_at, t.updated_at,
+      COUNT(l.knowledge_id) AS memory_count
+    FROM bot_knowledge_tags t
+    LEFT JOIN bot_knowledge_tag_links l ON l.tag_id = t.id
+    WHERE t.id = ?
+    GROUP BY t.id
+  `)
+  const stmtGetMemoryTagByNormalized = db.prepare(`
+    SELECT
+      t.id, t.bot_id, t.name, t.normalized_name, t.created_at, t.updated_at,
+      COUNT(l.knowledge_id) AS memory_count
+    FROM bot_knowledge_tags t
+    LEFT JOIN bot_knowledge_tag_links l ON l.tag_id = t.id
+    WHERE t.bot_id = ? AND t.normalized_name = ?
+    GROUP BY t.id
+  `)
+  const stmtInsertMemoryTag = db.prepare(`
+    INSERT INTO bot_knowledge_tags (bot_id, name, normalized_name, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+  `)
+  const stmtRenameMemoryTag = db.prepare(`
+    UPDATE bot_knowledge_tags
+    SET name = ?, normalized_name = ?, updated_at = ?
+    WHERE id = ? AND bot_id = ?
+  `)
+  const stmtDeleteMemoryTag = db.prepare('DELETE FROM bot_knowledge_tags WHERE id = ? AND bot_id = ?')
+  const stmtListTagLinksForKnowledge = db.prepare(`
+    SELECT t.id, t.name
+    FROM bot_knowledge_tag_links l
+    JOIN bot_knowledge_tags t ON t.id = l.tag_id
+    WHERE l.knowledge_id = ? AND t.bot_id = ?
+    ORDER BY t.normalized_name ASC, t.id ASC
+  `)
+  const stmtInsertTagLink = db.prepare(`
+    INSERT OR IGNORE INTO bot_knowledge_tag_links (knowledge_id, tag_id, created_at)
+    VALUES (?, ?, ?)
+  `)
+  const stmtDeleteTagLink = db.prepare(
+    'DELETE FROM bot_knowledge_tag_links WHERE knowledge_id = ? AND tag_id = ?',
+  )
+  const stmtClearTagLinksForKnowledge = db.prepare(
+    'DELETE FROM bot_knowledge_tag_links WHERE knowledge_id = ?',
+  )
 
   const stmtListToolApprovals = db.prepare(
     'SELECT bot_id, tool_name, policy, updated_at FROM bot_tool_approvals WHERE bot_id = ? ORDER BY tool_name ASC',
@@ -4078,19 +4266,340 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     return victims.length
   }
 
+  function normalizeTagFilterKeys(tags: readonly string[] | undefined): string[] {
+    if (!tags || tags.length === 0) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of tags) {
+      const key = normalizeMemoryTagKey(raw)
+      if (key && !seen.has(key)) {
+        seen.add(key)
+        out.push(key)
+      }
+    }
+    return out
+  }
+
+  function attachMemoryTags(botId: string, items: BotKnowledgeItem[]): BotKnowledgeItem[] {
+    const memoryIds = items.filter((item) => item.kind === 'memory').map((item) => item.id)
+    if (memoryIds.length === 0) return items
+    const placeholders = memoryIds.map(() => '?').join(', ')
+    const rows = db
+      .prepare(
+        `
+        SELECT l.knowledge_id, t.id AS tag_id, t.name AS tag_name
+        FROM bot_knowledge_tag_links l
+        JOIN bot_knowledge_tags t ON t.id = l.tag_id
+        WHERE l.knowledge_id IN (${placeholders}) AND t.bot_id = ?
+        ORDER BY t.normalized_name ASC, t.id ASC
+      `,
+      )
+      .all(...memoryIds, botId) as Record<string, unknown>[]
+    const byKnowledge = new Map<number, BotMemoryTagRef[]>()
+    for (const row of rows) {
+      const knowledgeId = Number(row.knowledge_id)
+      const list = byKnowledge.get(knowledgeId) ?? []
+      list.push({ id: Number(row.tag_id), name: String(row.tag_name ?? '') })
+      byKnowledge.set(knowledgeId, list)
+    }
+    return items.map((item) =>
+      item.kind === 'memory' ? { ...item, tags: byKnowledge.get(item.id) ?? [] } : item,
+    )
+  }
+
+  function resolveOwnedTagInTx(botId: string, tagRef: MemoryTagRefInput): BotMemoryTagItem {
+    if (typeof tagRef.id === 'number' && Number.isFinite(tagRef.id)) {
+      const id = Math.floor(tagRef.id)
+      if (id <= 0) throw new Error('Provide a valid positive tag id.')
+      const row = stmtGetMemoryTagById.get(id)
+      if (!row) throw new Error(`Tag #${id} was not found.`)
+      const tag = rowToMemoryTagItem(row)
+      if (tag.botId !== botId) {
+        throw new Error(`Tag #${id} belongs to another bot and cannot be used here.`)
+      }
+      return tag
+    }
+    if (typeof tagRef.name === 'string' && tagRef.name.trim()) {
+      const parsed = validateMemoryTag(tagRef.name)
+      if (!parsed.ok) throw new Error(parsed.error)
+      const row = stmtGetMemoryTagByNormalized.get(botId, parsed.normalizedName)
+      if (!row) {
+        throw new Error(
+          `Unknown tag "${parsed.name}". Create it first before assigning or modifying it.`,
+        )
+      }
+      return rowToMemoryTagItem(row)
+    }
+    throw new Error('Provide a tag id or name.')
+  }
+
+  function assertOwnedMemoryRowInTx(botId: string, memoryId: number): BotKnowledgeItem {
+    if (!Number.isFinite(memoryId) || Math.floor(memoryId) <= 0) {
+      throw new Error('Provide a valid positive memory id.')
+    }
+    const id = Math.floor(memoryId)
+    const row = stmtGetKnowledgeByIdAny.get(id)
+    if (!row) {
+      throw new Error(`Memory #${id} was not found for this bot.`)
+    }
+    const item = rowToKnowledgeItem(row)
+    if (item.botId !== botId) {
+      throw new Error(`Memory #${id} belongs to another bot and cannot be linked to this bot's tags.`)
+    }
+    if (item.kind !== 'memory') {
+      throw new Error(
+        `Knowledge item #${id} is a ${item.kind}, not a memory document; tags can only be linked to memory documents.`,
+      )
+    }
+    return item
+  }
+
+  function saveMemoryInTx(botId: string, input: SaveMemoryDbInput): SaveBotMemoryResult {
+    const now = input.now ?? Date.now()
+    const sourceMessageId =
+      typeof input.sourceMessageId === 'number' && Number.isFinite(input.sourceMessageId)
+        ? Math.floor(input.sourceMessageId)
+        : null
+
+    const existingMemories = stmtListKnowledgeByKind.all(botId, 'memory').map(rowToKnowledgeItem)
+    let existing: BotKnowledgeItem | null = null
+
+    if (typeof input.id === 'number' && Number.isFinite(input.id)) {
+      const targetId = Math.floor(input.id)
+      if (targetId <= 0) {
+        throw new Error('Provide a valid positive memory id.')
+      }
+      existing = existingMemories.find((row) => row.id === targetId) ?? null
+      if (!existing) {
+        throw new Error(`Memory #${targetId} was not found for this bot.`)
+      }
+    }
+
+    const rawTitle =
+      input.name !== undefined && input.name !== null ? input.name : (existing?.name ?? '')
+    const titleErr = memoryTitleError(rawTitle)
+    if (titleErr) throw new Error(titleErr)
+    const nextTitle = rawTitle.trim()
+    const nextTitleKey = normalizeMemoryTitleKey(nextTitle)
+
+    if (!existing) {
+      const duplicate = existingMemories.find(
+        (row) => row.name !== null && normalizeMemoryTitleKey(row.name) === nextTitleKey,
+      )
+      if (duplicate) {
+        if (input.rejectDuplicateName) {
+          throw new Error(`A memory titled "${duplicate.name}" (#${duplicate.id}) already exists.`)
+        }
+        existing = duplicate
+      }
+    } else {
+      const collision = existingMemories.find(
+        (row) =>
+          row.id !== existing!.id &&
+          row.name !== null &&
+          normalizeMemoryTitleKey(row.name) === nextTitleKey,
+      )
+      if (collision) {
+        throw new Error(`A memory titled "${collision.name}" (#${collision.id}) already exists.`)
+      }
+    }
+
+    const rawContent =
+      input.content !== undefined && input.content !== null
+        ? input.content
+        : existing
+          ? existing.content
+          : ''
+    const contentErr = memoryContentError(rawContent)
+    if (contentErr) throw new Error(contentErr)
+    const nextContent = rawContent.trim()
+
+    const nextDescription =
+      input.description === undefined
+        ? (existing?.description ?? null)
+        : normalizeMemorySummary(input.description)
+
+    // Atomically validate all requested tags BEFORE mutating anything.
+    let resolvedTags: BotMemoryTagItem[] | null = null
+    if (input.tags !== undefined) {
+      const seenTagKeys = new Set<string>()
+      const resolved: BotMemoryTagItem[] = []
+      for (const rawTag of input.tags) {
+        const parsed = validateMemoryTag(rawTag)
+        if (!parsed.ok) throw new Error(parsed.error)
+        if (seenTagKeys.has(parsed.normalizedName)) continue
+        seenTagKeys.add(parsed.normalizedName)
+        const tagRow = stmtGetMemoryTagByNormalized.get(botId, parsed.normalizedName)
+        if (!tagRow) {
+          throw new Error(
+            `Unknown tag "${parsed.name}". Create it first before assigning it to a memory document.`,
+          )
+        }
+        const tag = rowToMemoryTagItem(tagRow)
+        if (tag.botId !== botId) {
+          throw new Error(`Tag "${parsed.name}" belongs to another bot and cannot be linked here.`)
+        }
+        resolved.push(tag)
+      }
+      resolvedTags = resolved
+    }
+
+    let savedItem: BotKnowledgeItem
+    let updated: boolean
+    let renamedFrom: string | null = null
+    const rewrittenDocumentIds: number[] = []
+
+    if (existing) {
+      updated = true
+      if (existing.name && existing.name !== nextTitle) {
+        renamedFrom = existing.name
+      }
+      const nextSourceId = sourceMessageId ?? existing.sourceMessageId
+      stmtFtsDeleteKnowledge.run(existing.id, existing.content, existing.name, existing.description)
+      stmtUpdateKnowledge.run(nextTitle, nextDescription, nextContent, nextSourceId, now, now, existing.id)
+      stmtFtsInsertKnowledge.run(existing.id, nextContent, nextTitle, nextDescription)
+      savedItem = {
+        ...existing,
+        name: nextTitle,
+        description: nextDescription,
+        content: nextContent,
+        sourceMessageId: nextSourceId,
+        updatedAt: now,
+        lastUsedAt: now,
+      }
+    } else {
+      updated = false
+      const res = stmtInsertKnowledge.run(
+        botId,
+        'memory',
+        nextTitle,
+        nextDescription,
+        nextContent,
+        sourceMessageId,
+        now,
+        now,
+        now,
+      )
+      const id = Number(res.lastInsertRowid)
+      stmtFtsInsertKnowledge.run(id, nextContent, nextTitle, nextDescription)
+      savedItem = {
+        id,
+        botId,
+        kind: 'memory',
+        name: nextTitle,
+        description: nextDescription,
+        content: nextContent,
+        sourceMessageId,
+        createdAt: now,
+        updatedAt: now,
+        lastUsedAt: now,
+      }
+    }
+
+    if (resolvedTags !== null) {
+      stmtClearTagLinksForKnowledge.run(savedItem.id)
+      for (const tag of resolvedTags) {
+        stmtInsertTagLink.run(savedItem.id, tag.id, now)
+      }
+    }
+
+    // FR-7: On rename, atomically update matching wikilinks across all of this bot's memory documents.
+    if (renamedFrom) {
+      const currentMemories = stmtListKnowledgeByKind.all(botId, 'memory').map(rowToKnowledgeItem)
+      for (const doc of currentMemories) {
+        const rewritten = rewriteMemoryWikilinks(doc.content, renamedFrom, nextTitle)
+        if (!rewritten.changed) continue
+        stmtFtsDeleteKnowledge.run(doc.id, doc.content, doc.name, doc.description)
+        stmtUpdateKnowledgeContentOnly.run(rewritten.content, now, doc.id)
+        stmtFtsInsertKnowledge.run(doc.id, rewritten.content, doc.name, doc.description)
+        rewrittenDocumentIds.push(doc.id)
+        if (doc.id === savedItem.id) {
+          savedItem = { ...savedItem, content: rewritten.content, updatedAt: now }
+        }
+      }
+    }
+
+    const finalTags: BotMemoryTagRef[] = stmtListTagLinksForKnowledge
+      .all(savedItem.id, botId)
+      .map((row) => ({ id: Number(row.id), name: String(row.name ?? '') }))
+    savedItem = { ...savedItem, tags: finalTags }
+
+    const allMemoriesAfter = stmtListKnowledgeByKind.all(botId, 'memory').map(rowToKnowledgeItem)
+    const outgoingLinks: BotMemoryOutgoingLink[] = resolveMemoryOutgoingLinks(
+      savedItem.content,
+      allMemoriesAfter,
+    )
+
+    return {
+      item: savedItem,
+      updated,
+      renamedFrom,
+      rewrittenDocumentIds,
+      outgoingLinks,
+    }
+  }
+
+  function queryKnowledgeByTags(
+    botId: string,
+    tagKeys: readonly string[],
+    limit: number | undefined,
+  ): BotKnowledgeItem[] {
+    const placeholders = tagKeys.map(() => '?').join(', ')
+    const limitClause = limit !== undefined ? 'LIMIT ?' : ''
+    const sql = `
+      SELECT
+        k.id, k.bot_id, k.kind, k.name, k.description, k.content,
+        k.source_message_id, k.created_at, k.updated_at, k.last_used_at
+      FROM bot_knowledge k
+      JOIN bot_knowledge_tag_links l ON l.knowledge_id = k.id
+      JOIN bot_knowledge_tags t ON t.id = l.tag_id
+      WHERE k.bot_id = ?
+        AND k.kind = 'memory'
+        AND t.bot_id = ?
+        AND t.normalized_name IN (${placeholders})
+      GROUP BY k.id
+      HAVING COUNT(DISTINCT t.normalized_name) = ?
+      ORDER BY COALESCE(k.last_used_at, k.updated_at) DESC, k.updated_at DESC, k.id DESC
+      ${limitClause}
+    `
+    const params: unknown[] = [botId, botId, ...tagKeys, tagKeys.length]
+    if (limit !== undefined) params.push(limit)
+    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
+    return attachMemoryTags(botId, rows.map(rowToKnowledgeItem))
+  }
+
   function queryKnowledgeFts(
     botId: string,
     query: string,
     kind: BotKnowledgeKind | undefined,
     limit: number | undefined,
+    tagKeys: readonly string[] = [],
   ): BotKnowledgeItem[] {
+    if (tagKeys.length > 0 && kind !== undefined && kind !== 'memory') {
+      return []
+    }
     const queries = buildFtsQueries(query)
     if (!queries) return []
     const clauses = ['bot_knowledge_fts MATCH ?', 'k.bot_id = ?']
     const baseParams: unknown[] = [botId]
-    if (kind) {
+    const effectiveKind = tagKeys.length > 0 ? 'memory' : kind
+    if (effectiveKind) {
       clauses.push('k.kind = ?')
-      baseParams.push(kind)
+      baseParams.push(effectiveKind)
+    }
+    if (tagKeys.length > 0) {
+      const placeholders = tagKeys.map(() => '?').join(', ')
+      clauses.push(`
+        k.id IN (
+          SELECT l.knowledge_id
+          FROM bot_knowledge_tag_links l
+          JOIN bot_knowledge_tags t ON t.id = l.tag_id
+          WHERE t.bot_id = ? AND t.normalized_name IN (${placeholders})
+          GROUP BY l.knowledge_id
+          HAVING COUNT(DISTINCT t.normalized_name) = ?
+        )
+      `)
+      baseParams.push(botId, ...tagKeys, tagKeys.length)
     }
     const limitClause = limit !== undefined ? 'LIMIT ?' : ''
     const sql = `
@@ -4111,7 +4620,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     if (rows.length === 0 && queries.fallback) {
       rows = runQuery(queries.fallback)
     }
-    return rows.map(rowToKnowledgeItem)
+    return attachMemoryTags(botId, rows.map(rowToKnowledgeItem))
   }
 
   return {
@@ -5221,26 +5730,145 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         throw new Error(`Invalid knowledge kind: ${String(kind)}`)
       }
       const query = options.query?.trim() ?? ''
+      const tagKeys = normalizeTagFilterKeys(options.tags)
       const limit =
         options.limit !== undefined && Number.isFinite(options.limit)
           ? Math.max(1, Math.min(500, Math.floor(options.limit)))
           : undefined
 
+      if (tagKeys.length > 0 && kind !== undefined && kind !== 'memory') {
+        return []
+      }
       if (query) {
-        return queryKnowledgeFts(botId, query, kind, limit)
+        return queryKnowledgeFts(botId, query, kind, limit, tagKeys)
       }
-      if (limit !== undefined) {
-        return (kind ? stmtListRecentKnowledgeByKind.all(botId, kind, limit) : stmtListRecentKnowledgeAll.all(botId, limit)).map(
-          rowToKnowledgeItem,
-        )
+      if (tagKeys.length > 0) {
+        return queryKnowledgeByTags(botId, tagKeys, limit)
       }
-      return (kind ? stmtListKnowledgeByKind.all(botId, kind) : stmtListKnowledgeAll.all(botId)).map(rowToKnowledgeItem)
+      const rows =
+        limit !== undefined
+          ? kind
+            ? stmtListRecentKnowledgeByKind.all(botId, kind, limit)
+            : stmtListRecentKnowledgeAll.all(botId, limit)
+          : kind
+            ? stmtListKnowledgeByKind.all(botId, kind)
+            : stmtListKnowledgeAll.all(botId)
+      return attachMemoryTags(botId, rows.map(rowToKnowledgeItem))
     },
     listKnowledgeForAgentsMd(botId) {
       return stmtListKnowledgeForAgentsMd.all(botId).map(rowToKnowledgeItem)
     },
     listSkillsForAgentsMd(botId) {
       return stmtListSkillsForAgentsMd.all(botId).map(rowToKnowledgeItem)
+    },
+    saveMemory(botId, input) {
+      return withTransaction(db, () => saveMemoryInTx(botId, input))
+    },
+    listMemoryTags(botId) {
+      return stmtListMemoryTags.all(botId).map(rowToMemoryTagItem)
+    },
+    createMemoryTag(botId, name, now = Date.now()) {
+      const parsed = validateMemoryTag(name)
+      if (!parsed.ok) throw new Error(parsed.error)
+      return withTransaction(db, () => {
+        const existingRow = stmtGetMemoryTagByNormalized.get(botId, parsed.normalizedName)
+        if (existingRow) {
+          return { tag: rowToMemoryTagItem(existingRow), created: false }
+        }
+        const res = stmtInsertMemoryTag.run(botId, parsed.name, parsed.normalizedName, now, now)
+        const id = Number(res.lastInsertRowid)
+        const createdRow = stmtGetMemoryTagById.get(id)
+        return {
+          tag: createdRow
+            ? rowToMemoryTagItem(createdRow)
+            : {
+                id,
+                botId,
+                name: parsed.name,
+                normalizedName: parsed.normalizedName,
+                memoryCount: 0,
+                createdAt: now,
+                updatedAt: now,
+              },
+          created: true,
+        }
+      })
+    },
+    renameMemoryTag(botId, tagRef, newName, now = Date.now()) {
+      const parsed = validateMemoryTag(newName)
+      if (!parsed.ok) throw new Error(parsed.error)
+      return withTransaction(db, () => {
+        const existing = resolveOwnedTagInTx(botId, tagRef)
+        const conflictRow = stmtGetMemoryTagByNormalized.get(botId, parsed.normalizedName)
+        if (conflictRow && Number(conflictRow.id) !== existing.id) {
+          const conflict = rowToMemoryTagItem(conflictRow)
+          throw new Error(`A tag named "${conflict.name}" already exists for this bot.`)
+        }
+        if (existing.name === parsed.name && existing.normalizedName === parsed.normalizedName) {
+          return { tag: existing, previousName: existing.name, updated: false }
+        }
+        stmtRenameMemoryTag.run(parsed.name, parsed.normalizedName, now, existing.id, botId)
+        const updatedRow = stmtGetMemoryTagById.get(existing.id)
+        return {
+          tag: updatedRow
+            ? rowToMemoryTagItem(updatedRow)
+            : {
+                ...existing,
+                name: parsed.name,
+                normalizedName: parsed.normalizedName,
+                updatedAt: now,
+              },
+          previousName: existing.name,
+          updated: true,
+        }
+      })
+    },
+    deleteMemoryTag(botId, tagRef) {
+      return withTransaction(db, () => {
+        let existing: BotMemoryTagItem
+        try {
+          existing = resolveOwnedTagInTx(botId, tagRef)
+        } catch (cause) {
+          // Missing tag by id/name returns null (while cross-bot / invalid input still throws).
+          const msg = cause instanceof Error ? cause.message : String(cause)
+          if (msg.includes('was not found') || msg.startsWith('Unknown tag')) {
+            return null
+          }
+          throw cause
+        }
+        stmtDeleteMemoryTag.run(existing.id, botId)
+        return { tag: existing, unlinkedCount: existing.memoryCount }
+      })
+    },
+    addTagToMemory(botId, memoryId, tagRef, now = Date.now()) {
+      return withTransaction(db, () => {
+        const memory = assertOwnedMemoryRowInTx(botId, memoryId)
+        const tag = resolveOwnedTagInTx(botId, tagRef)
+        const res = stmtInsertTagLink.run(memory.id, tag.id, now)
+        const added = Number(res.changes ?? 0) > 0
+        const refreshedTagRow = stmtGetMemoryTagById.get(tag.id)
+        const hydrated = attachMemoryTags(botId, [memory])[0]
+        return {
+          memory: hydrated,
+          tag: refreshedTagRow ? rowToMemoryTagItem(refreshedTagRow) : tag,
+          added,
+        }
+      })
+    },
+    removeTagFromMemory(botId, memoryId, tagRef) {
+      return withTransaction(db, () => {
+        const memory = assertOwnedMemoryRowInTx(botId, memoryId)
+        const tag = resolveOwnedTagInTx(botId, tagRef)
+        const res = stmtDeleteTagLink.run(memory.id, tag.id)
+        const removed = Number(res.changes ?? 0) > 0
+        const refreshedTagRow = stmtGetMemoryTagById.get(tag.id)
+        const hydrated = attachMemoryTags(botId, [memory])[0]
+        return {
+          memory: hydrated,
+          tag: refreshedTagRow ? rowToMemoryTagItem(refreshedTagRow) : tag,
+          removed,
+        }
+      })
     },
     getKnowledge(botId, options) {
       const kind = options.kind
@@ -5258,25 +5886,57 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         }
       } else if (typeof options.name === 'string' && options.name.trim()) {
         const lookupKind: BotKnowledgeKind = kind ?? 'skill'
-        const targetKey = normalizeSkillNameKey(options.name)
         const trimmedName = options.name.trim()
         const rows = stmtListKnowledgeByKind.all(botId, lookupKind).map(rowToKnowledgeItem)
-        found =
-          rows.find((row) => row.name === trimmedName) ??
-          (targetKey ? rows.find((row) => row.name !== null && normalizeSkillNameKey(row.name) === targetKey) : undefined) ??
-          null
+        if (lookupKind === 'memory') {
+          const targetKey = normalizeMemoryTitleKey(trimmedName)
+          found =
+            (targetKey
+              ? rows.find((row) => row.name !== null && normalizeMemoryTitleKey(row.name) === targetKey)
+              : undefined) ?? null
+        } else {
+          const targetKey = normalizeSkillNameKey(trimmedName)
+          found =
+            rows.find((row) => row.name === trimmedName) ??
+            (targetKey
+              ? rows.find((row) => row.name !== null && normalizeSkillNameKey(row.name) === targetKey)
+              : undefined) ??
+            null
+        }
       }
 
-      if (found && options.touch) {
-        const now = options.now ?? Date.now()
-        stmtTouchKnowledge.run(now, found.id)
-        return { ...found, lastUsedAt: now }
+      if (found) {
+        if (options.touch) {
+          const now = options.now ?? Date.now()
+          stmtTouchKnowledge.run(now, found.id)
+          found = { ...found, lastUsedAt: now }
+        }
+        return attachMemoryTags(botId, [found])[0]
       }
-      return found
+      return null
     },
     upsertKnowledge(botId, input) {
       if (!isValidBotKnowledgeKind(input.kind)) {
         throw new Error(`Invalid knowledge kind: ${String(input.kind)}`)
+      }
+      if (input.kind === 'memory') {
+        const saved = withTransaction(db, () =>
+          saveMemoryInTx(botId, {
+            id: input.id,
+            name: input.name,
+            description: input.description,
+            content: input.content,
+            tags: input.tags,
+            sourceMessageId: input.sourceMessageId,
+            now: input.now,
+            rejectDuplicateName: input.rejectDuplicateName,
+          }),
+        )
+        return {
+          item: saved.item,
+          updated: saved.updated,
+          pruned: 0,
+        }
       }
       const now = input.now ?? Date.now()
       const sourceMessageId =
@@ -5664,15 +6324,25 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)))
       const now = options.now ?? Date.now()
       const query = options.query?.trim() ?? ''
+      const tagKeys = normalizeTagFilterKeys(options.tags)
       const shouldTouch = options.touch !== false
 
       let results: BotKnowledgeItem[]
-      if (query) {
-        results = queryKnowledgeFts(botId, query, kind, limit)
+      if (tagKeys.length > 0 && kind !== undefined && kind !== 'memory') {
+        results = []
+      } else if (query) {
+        results = queryKnowledgeFts(botId, query, kind, limit, tagKeys)
+      } else if (tagKeys.length > 0) {
+        results = queryKnowledgeByTags(botId, tagKeys, limit)
       } else {
-        results = (
-          kind ? stmtListRecentKnowledgeByKind.all(botId, kind, limit) : stmtListRecentKnowledgeAll.all(botId, limit)
-        ).map(rowToKnowledgeItem)
+        results = attachMemoryTags(
+          botId,
+          (
+            kind
+              ? stmtListRecentKnowledgeByKind.all(botId, kind, limit)
+              : stmtListRecentKnowledgeAll.all(botId, limit)
+          ).map(rowToKnowledgeItem),
+        )
       }
 
       if (shouldTouch && results.length > 0) {
